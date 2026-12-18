@@ -1677,7 +1677,9 @@ dependencies = [
 name = "wamn-mrp"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "mrp-core",
+ "rust_decimal",
  "sqlx",
  "tokio",
  "uuid",
