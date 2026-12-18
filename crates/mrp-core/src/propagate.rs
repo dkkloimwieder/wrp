@@ -1,0 +1,372 @@
+//! Project availability along actual assignments after netting (section 4.4).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
+
+use crate::{
+    EnabledSupply, ItemSource, OrderType, Pegging, PlanError, PlannedOrder, PlanningResult,
+    PlanningSnapshot, ReqId, SourceType, SupplyKind, SupplyOccurrence, SupplyRef, net, qty,
+    schedule::{CalendarIndex, add_gr_days, add_run_days},
+};
+
+#[cfg(test)]
+mod tests;
+
+/// In this order, max ignores usable stock and propagates any unknown input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Projected {
+    Immediate,
+    On(NaiveDate),
+    Unknown,
+}
+
+impl Projected {
+    fn date(self) -> Option<NaiveDate> {
+        match self {
+            Self::On(date) => Some(date),
+            Self::Immediate | Self::Unknown => None,
+        }
+    }
+}
+
+type Dates = BTreeMap<SupplyRef, Projected>;
+
+fn peg_date(peg: &Pegging, dates: &Dates) -> Projected {
+    if peg.supply_uncertain {
+        return Projected::Unknown;
+    }
+    match peg.supply {
+        SupplyRef::AggregatedInventory(_) | SupplyRef::HardInventory { .. } => Projected::Immediate,
+        SupplyRef::External { .. } | SupplyRef::Planned(_) => dates[&peg.supply],
+    }
+}
+
+struct Assignments {
+    unassigned: Decimal,
+    pegs: Vec<usize>,
+}
+
+impl Assignments {
+    fn coverage(&self, pegs: &[Pegging], dates: &Dates) -> Projected {
+        if self.unassigned > Decimal::ZERO {
+            return Projected::Unknown;
+        }
+        self.pegs.iter().fold(Projected::Immediate, |latest, &i| {
+            latest.max(peg_date(&pegs[i], dates))
+        })
+    }
+}
+
+enum Timing<'a> {
+    Existing(&'a SupplyOccurrence),
+    Planned {
+        order: &'a PlannedOrder,
+        source: &'a ItemSource,
+        gr_days: u32,
+    },
+}
+
+struct Supply<'a> {
+    timing: Timing<'a>,
+    inputs: Vec<ReqId>,
+}
+
+fn enabled_key(enabled: &EnabledSupply) -> SupplyRef {
+    let (kind, id) = match enabled {
+        EnabledSupply::WorkOrder(id) => (SupplyKind::WorkOrder, id),
+        EnabledSupply::TransferAwaitingDispatch(id) => (SupplyKind::TransferAwaitingDispatch, id),
+        EnabledSupply::Commitment(id) => (SupplyKind::Commitment, id),
+        EnabledSupply::PlannedOrder(id) => return SupplyRef::Planned(*id),
+    };
+    SupplyRef::External {
+        kind,
+        id: id.clone(),
+    }
+}
+
+struct Dependencies<'a> {
+    supplies: BTreeMap<SupplyRef, Supply<'a>>,
+    assignments: BTreeMap<ReqId, Assignments>,
+}
+
+/// Index actual inputs independently of today's sourcing routes.
+fn index<'a>(
+    snapshot: &'a PlanningSnapshot,
+    result: &'a PlanningResult,
+) -> Result<Dependencies<'a>, PlanError> {
+    let sites: BTreeSet<_> = snapshot
+        .sites
+        .iter()
+        .filter(|s| {
+            snapshot
+                .scope_subsidiary_id
+                .as_ref()
+                .is_none_or(|scope| scope == &s.subsidiary_id)
+        })
+        .map(|s| &s.site_location_id)
+        .collect();
+    let policies: BTreeMap<_, _> = snapshot
+        .policies
+        .iter()
+        .map(|p| ((&p.item_id, &p.site_location_id), p))
+        .collect();
+    let sources: BTreeMap<_, _> = snapshot.sources.iter().map(|s| (&s.id, s)).collect();
+    let mut supplies = BTreeMap::new();
+    for receipt in &snapshot.supplies {
+        if sites.contains(&receipt.node.site_location_id) {
+            let key = SupplyRef::External {
+                kind: receipt.kind,
+                id: receipt.id.clone(),
+            };
+            supplies.insert(
+                key,
+                Supply {
+                    timing: Timing::Existing(receipt),
+                    inputs: vec![],
+                },
+            );
+        }
+    }
+    for order in &result.planned_orders {
+        let policy = policies[&(&order.node.item_id, &order.node.site_location_id)];
+        let timing = Timing::Planned {
+            order,
+            source: sources[&order.item_source_id],
+            gr_days: policy.gr_processing_days,
+        };
+        supplies.insert(
+            SupplyRef::Planned(order.id),
+            Supply {
+                timing,
+                inputs: vec![],
+            },
+        );
+    }
+
+    let mut assignments = BTreeMap::new();
+    // Netting emits requirements in ReqId order and pegs in stable assignment order.
+    for row in &result.requirements {
+        let policy = policies[&(&row.node.item_id, &row.node.site_location_id)];
+        if policy.phantom && !policy.requires_engineering_def {
+            // Only the expanded leaves consume supply. They retain enables_supply.
+            continue;
+        }
+        assignments.insert(
+            row.id,
+            Assignments {
+                unassigned: row.required_qty,
+                pegs: vec![],
+            },
+        );
+        if let Some(enabled) = &row.enables_supply
+            && let Some(supply) = supplies.get_mut(&enabled_key(enabled))
+        {
+            // An in-scope dispatch can enable an out-of-scope transfer.
+            supply.inputs.push(row.id);
+        }
+    }
+    for (i, peg) in result.peggings.iter().enumerate() {
+        let Some(row) = assignments.get_mut(&peg.requirement_id) else {
+            unreachable!("peg must belong to a stock requirement: {peg:?}");
+        };
+        row.unassigned = qty::checked_sub(row.unassigned, peg.pegged_qty)?;
+        row.pegs.push(i);
+    }
+    Ok(Dependencies {
+        supplies,
+        assignments,
+    })
+}
+
+/// Project each supply once, then settle the dates on its pegs and consumer requirements.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "E4.4 connects propagation to plan()")
+)]
+pub(crate) fn run(
+    snapshot: &PlanningSnapshot,
+    calendars: &CalendarIndex<'_>,
+    result: &mut PlanningResult,
+) -> Result<(), PlanError> {
+    let dependencies = index(snapshot, result)?;
+    let dates = walk(
+        &dependencies,
+        &result.peggings,
+        snapshot.as_of_date,
+        calendars,
+    )?;
+    let assignments = dependencies.assignments;
+
+    for order in &mut result.planned_orders {
+        order.projected_available_date = dates[&SupplyRef::Planned(order.id)].date();
+    }
+    for row in &mut result.requirements {
+        let Some(input) = assignments.get(&row.id) else {
+            continue;
+        };
+        row.projected_coverage_date = match input.coverage(&result.peggings, &dates) {
+            Projected::Immediate => Some(snapshot.as_of_date),
+            other => other.date(),
+        };
+        for &i in &input.pegs {
+            let peg = &mut result.peggings[i];
+            let projected = peg_date(peg, &dates);
+            peg.effective_avail_date = projected.date();
+            peg.supply_uncertain = projected == Projected::Unknown;
+            peg.is_late = projected.date().is_some_and(|d| d > row.need_date);
+        }
+    }
+    Ok(())
+}
+
+fn walk(
+    dependencies: &Dependencies<'_>,
+    pegs: &[Pegging],
+    as_of: NaiveDate,
+    calendars: &CalendarIndex<'_>,
+) -> Result<Dates, PlanError> {
+    enum Step<'a> {
+        Visit(&'a SupplyRef),
+        Finish(&'a SupplyRef),
+    }
+    let Dependencies {
+        supplies,
+        assignments,
+    } = dependencies;
+    let mut dates = Dates::new();
+    let mut visiting = BTreeSet::new();
+    let mut stack = Vec::new();
+    for root in supplies.keys() {
+        stack.push(Step::Visit(root));
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Visit(key) => {
+                    if dates.contains_key(key) {
+                        continue;
+                    }
+                    if !visiting.insert(key) {
+                        // E4.2 records dependency_cycle here. The pending finishes
+                        // propagate Unknown back through every member of the cycle.
+                        dates.insert(key.clone(), Projected::Unknown);
+                        continue;
+                    }
+                    stack.push(Step::Finish(key));
+                    // Reverse both lists so the stack visits the first assignment first.
+                    let inputs = supplies[key]
+                        .inputs
+                        .iter()
+                        .flat_map(|id| &assignments[id].pegs);
+                    for &i in inputs.rev() {
+                        let child = &pegs[i].supply;
+                        if matches!(child, SupplyRef::External { .. } | SupplyRef::Planned(_)) {
+                            stack.push(Step::Visit(child));
+                        }
+                    }
+                }
+                Step::Finish(key) => {
+                    visiting.remove(key);
+                    let supply = &supplies[key];
+                    let latest = supply
+                        .inputs
+                        .iter()
+                        .map(|id| assignments[id].coverage(pegs, &dates))
+                        .max();
+                    let projected = supply.timing.project(latest, as_of, calendars)?;
+                    // E4.2 compares the settled date with the floor for late_component.
+                    dates.insert(key.clone(), projected);
+                }
+            }
+        }
+    }
+    Ok(dates)
+}
+
+impl Timing<'_> {
+    // None means no enabling requirements. Immediate means actual inputs, all in stock.
+    fn project(
+        &self,
+        latest: Option<Projected>,
+        as_of: NaiveDate,
+        calendars: &CalendarIndex<'_>,
+    ) -> Result<Projected, PlanError> {
+        if latest == Some(Projected::Unknown) {
+            return Ok(Projected::Unknown);
+        }
+        let input_date = latest.and_then(Projected::date);
+        match self {
+            Self::Planned {
+                order,
+                source,
+                gr_days,
+            } => {
+                let Some(start) = input_date.filter(|&date| date > order.release_date) else {
+                    return Ok(Projected::On(order.available_date));
+                };
+                let schedule = calendars.for_source(source)?.forward(start, *gr_days)?;
+                Ok(Projected::On(
+                    order.available_date.max(schedule.available_date),
+                ))
+            }
+            Self::Existing(receipt) => {
+                let (date, uncertain) = net::receipt_timing(receipt, as_of, calendars)?;
+                if latest.is_none() {
+                    return Ok(date
+                        .filter(|_| !uncertain)
+                        .map_or(Projected::Unknown, Projected::On));
+                }
+                // Keep the original floor and honor a later revised ETA so propagation
+                // never promises availability earlier than netting did.
+                let floor = receipt.available_date.max(date);
+                existing(receipt, floor, input_date, as_of, calendars)
+            }
+        }
+    }
+}
+
+fn existing(
+    receipt: &SupplyOccurrence,
+    floor: Option<NaiveDate>,
+    input_date: Option<NaiveDate>,
+    as_of: NaiveDate,
+    calendars: &CalendarIndex<'_>,
+) -> Result<Projected, PlanError> {
+    let order_type = match receipt.kind {
+        SupplyKind::WorkOrder => OrderType::Work,
+        SupplyKind::TransferAwaitingDispatch => OrderType::Transfer,
+        SupplyKind::Commitment => {
+            let Some(kind) = receipt.commitment_order_type else {
+                return Ok(Projected::Unknown);
+            };
+            kind
+        }
+        _ => unreachable!("only jobs, dispatches and commitments can have inputs: {receipt:?}"),
+    };
+    let dest = &receipt.node.site_location_id;
+    let (kind, origin) = match order_type {
+        OrderType::Work => (SourceType::Make, dest),
+        OrderType::Purchase => (SourceType::Buy, dest),
+        OrderType::Transfer => {
+            let Some(origin) = &receipt.src_site_location_id else {
+                unreachable!("validated transfer must have a dispatch site: {receipt:?}");
+            };
+            (SourceType::Transfer, origin)
+        }
+    };
+    let release = calendars.site(origin)?;
+    let start = release.next_working_day(receipt.start_date.unwrap_or(as_of).max(as_of))?;
+    let ready = input_date.unwrap_or(start).max(start);
+    let Some(days) = receipt.remaining_run_days else {
+        // Without a duration only an undelayed floor is defensible.
+        return Ok(floor
+            .filter(|_| ready == start)
+            .map_or(Projected::Unknown, Projected::On));
+    };
+    let destination = calendars.site(dest)?;
+    let arrival = add_run_days(kind, &release, &destination, ready, days)?;
+    let available = add_gr_days(&destination, arrival, receipt.gr_processing_days)?;
+    Ok(Projected::On(
+        floor.map_or(available, |date| date.max(available)),
+    ))
+}

@@ -10,6 +10,7 @@ pub mod graph;
 mod ids;
 pub mod lot_sizing;
 mod net;
+mod propagate;
 pub mod qty;
 mod result;
 pub mod schedule;

@@ -186,7 +186,8 @@ impl Route<'_> {
         Ok(self.forward(self.as_of_date, gr_days)?.available_date)
     }
 
-    fn forward(&self, start: NaiveDate, gr_days: u32) -> Result<Schedule, PlanError> {
+    /// Schedules from the earliest possible start, including any input delay.
+    pub(crate) fn forward(&self, start: NaiveDate, gr_days: u32) -> Result<Schedule, PlanError> {
         let (release_date, receipt_date) = run(
             self.kind,
             &self.release,

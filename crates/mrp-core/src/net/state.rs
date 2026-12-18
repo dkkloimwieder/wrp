@@ -131,11 +131,12 @@ impl<'a> PoolState<'a> {
     }
 }
 
-fn receipt_balance<'a>(
-    receipt: &'a SupplyOccurrence,
+/// Returns the netting date and whether it is unreliable, even if a stale date remains.
+pub(crate) fn receipt_timing(
+    receipt: &SupplyOccurrence,
     as_of: NaiveDate,
     calendars: &CalendarIndex<'_>,
-) -> Result<SupplyBalance<'a>, PlanError> {
+) -> Result<(Option<NaiveDate>, bool), PlanError> {
     let netting_date = match receipt.revised_eta {
         Some(eta) => {
             let site = calendars.site(&receipt.node.site_location_id)?;
@@ -144,11 +145,21 @@ fn receipt_balance<'a>(
         None => receipt.available_date,
     };
     let overdue = receipt.fixed_receipt_date.is_some_and(|date| date < as_of);
+    let uncertain = netting_date.is_none() || (overdue && receipt.revised_eta.is_none());
+    Ok((netting_date, uncertain))
+}
+
+fn receipt_balance<'a>(
+    receipt: &'a SupplyOccurrence,
+    as_of: NaiveDate,
+    calendars: &CalendarIndex<'_>,
+) -> Result<SupplyBalance<'a>, PlanError> {
+    let (netting_date, uncertain) = receipt_timing(receipt, as_of, calendars)?;
     Ok(SupplyBalance {
         receipt: Some(receipt),
         remaining_qty: receipt.remaining_qty,
         netting_date,
-        uncertain: netting_date.is_none() || (overdue && receipt.revised_eta.is_none()),
+        uncertain,
     })
 }
 

@@ -20,6 +20,8 @@ mod phantom;
 mod soft;
 mod state;
 
+pub(crate) use state::receipt_timing;
+
 /// Run-local output and the pools still waiting for their parents to finish.
 #[derive(Debug)]
 struct PlanState<'a> {
