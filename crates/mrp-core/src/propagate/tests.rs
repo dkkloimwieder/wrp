@@ -7,6 +7,8 @@ use crate::{
     validate,
 };
 
+mod reconcile;
+
 fn project(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
     validate(snapshot)?;
     let calendars = CalendarIndex::new(snapshot)?;
@@ -49,6 +51,19 @@ fn assert_unknown(result: &PlanningResult, demand: &DemandRef) {
     assert_eq!(peg.effective_avail_date, None);
     assert!(!peg.is_late);
     assert_eq!(requirement(result, demand).projected_coverage_date, None);
+}
+
+fn assert_coverage(
+    row: &Requirement,
+    [on_time, late, uncovered]: [i32; 3],
+    date: Option<i32>,
+    at_risk: bool,
+) {
+    assert_eq!(row.covered_on_time_qty, on_time.into());
+    assert_eq!(row.covered_late_qty, late.into());
+    assert_eq!(row.uncovered_qty, uncovered.into());
+    assert_eq!(row.projected_coverage_date, date.map(day));
+    assert_eq!(row.at_risk, at_risk);
 }
 
 fn work_target(job: &SupplyRef) -> ActionTarget {
@@ -156,14 +171,12 @@ fn row_11_shared_batch_delays_only_its_two_customers() -> Result<(), PlanError> 
         assert_eq!(peg.supply, job);
         assert_eq!(peg.pegged_qty, qty.into());
         assert_dated(&result, &sale, 9, true);
+        assert_coverage(requirement(&result, &sale), [0, qty, 0], Some(9), true);
     }
     let stock = only_peg(&result, &third);
     assert_eq!(stock.effective_avail_date, None);
     assert!(!stock.supply_uncertain && !stock.is_late);
-    assert_eq!(
-        requirement(&result, &third).projected_coverage_date,
-        Some(day(0))
-    );
+    assert_coverage(requirement(&result, &third), [1, 0, 0], Some(0), false);
     Ok(())
 }
 
@@ -188,6 +201,8 @@ fn row_12_only_undispatched_units_wait_for_origin_stock() -> Result<(), PlanErro
     assert_dated(&result, &dispatch, 6, true);
     assert_dated(&result, &first, 3, false);
     assert_dated(&result, &second, 9, true);
+    assert_coverage(requirement(&result, &first), [35, 0, 0], Some(3), false);
+    assert_coverage(requirement(&result, &second), [0, 40, 0], Some(9), true);
     Ok(())
 }
 
@@ -220,7 +235,7 @@ fn row_12_one_hard_reservation_spans_both_transfer_legs() -> Result<(), PlanErro
         assert_eq!(peg.effective_avail_date, Some(day(date)));
         assert_eq!(peg.is_late, late);
     }
-    assert_eq!(row.projected_coverage_date, Some(day(9)));
+    assert_coverage(row, [35, 15, 0], Some(9), true);
     Ok(())
 }
 
@@ -574,12 +589,14 @@ fn expanded_phantom_passes_leaf_delay_and_held_phantom_blocks() -> Result<(), Pl
     snapshot.policies[1].phantom = true;
     let result = project(&snapshot)?;
     assert_eq!(result.requirements[1].node, kit);
-    assert_eq!(result.requirements[1].projected_coverage_date, None);
+    assert_coverage(&result.requirements[1], [0, 1, 0], Some(3), true);
     assert_eq!(result.requirements[2].projected_coverage_date, Some(day(3)));
     assert_dated(&result, &sale, 5, true);
 
     snapshot.policies[1].requires_engineering_def = true;
-    assert_unknown(&project(&snapshot)?, &sale);
+    let held = project(&snapshot)?;
+    assert_unknown(&held, &sale);
+    assert_coverage(&held.requirements[1], [0, 0, 1], None, true);
     Ok(())
 }
 

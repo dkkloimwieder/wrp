@@ -12,6 +12,7 @@ use crate::{
     schedule::{CalendarIndex, add_gr_days, add_run_days},
 };
 
+mod reconcile;
 #[cfg(test)]
 mod tests;
 
@@ -206,13 +207,9 @@ pub(crate) fn run(
     for order in &mut result.planned_orders {
         order.projected_available_date = dates[&SupplyRef::Planned(order.id)].date();
     }
-    for row in &mut result.requirements {
+    for row in &result.requirements {
         let Some(input) = assignments.get(&row.id) else {
             continue;
-        };
-        row.projected_coverage_date = match input.coverage(&result.peggings, &dates) {
-            Projected::Immediate => Some(snapshot.as_of_date),
-            other => other.date(),
         };
         for &i in &input.pegs {
             let peg = &mut result.peggings[i];
@@ -222,7 +219,7 @@ pub(crate) fn run(
             peg.is_late = projected.date().is_some_and(|d| d > row.need_date);
         }
     }
-    Ok(())
+    reconcile::run(snapshot, result, &assignments)
 }
 
 fn walk(
