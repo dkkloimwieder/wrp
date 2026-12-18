@@ -16,12 +16,33 @@ use crate::{
 /// Each graph node owns its pools in ascending demand pool ID order.
 pub(super) type PendingNodes<'a> = BTreeMap<NodeKey, BTreeMap<ExtKey, PoolState<'a>>>;
 
+/// A phantom child retains its parent's demand key, so its lineage needs a run-local ID.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct PendingDemand {
+    pub(super) occurrence: DemandOccurrence,
+    pub(super) phantom_parent: Option<ReqId>,
+    /// Preserve the full BOM path even when the occurrence is rounded for display.
+    pub(super) basis: qty::RequirementBasis,
+}
+
+impl From<DemandOccurrence> for PendingDemand {
+    fn from(occurrence: DemandOccurrence) -> Self {
+        Self {
+            basis: occurrence.quantity.into(),
+            occurrence,
+            phantom_parent: None,
+        }
+    }
+}
+
 /// One balance per supply, shared by hard matching and the soft supply queue.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct PoolState<'a> {
-    pub(super) demands: Vec<DemandOccurrence>,
+    pub(super) demands: Vec<PendingDemand>,
     /// Unassigned quantities in requirement order, independent of dated coverage.
     pub(super) open_qty: BTreeMap<ReqId, Decimal>,
+    /// Only phantom rows continue expansion without a new lot quantity.
+    pub(super) phantom_basis: BTreeMap<ReqId, qty::RequirementBasis>,
     /// Priority follows the triggering requirement, even when other needs use the lot.
     pub(super) requirement_priority: BTreeMap<ReqId, i32>,
     pub(super) proposal_priority: BTreeMap<ProposalId, i32>,
@@ -46,12 +67,16 @@ pub(super) struct SupplyBalance {
     pub(super) uncertain: bool,
 }
 
-fn demand_key(demand: &DemandOccurrence) -> (NaiveDate, i32, &DemandRef, &Option<ExtKey>) {
+fn demand_key(
+    pending: &PendingDemand,
+) -> (NaiveDate, i32, &DemandRef, &Option<ExtKey>, Option<ReqId>) {
+    let demand = &pending.occurrence;
     (
         demand.need_date,
         demand.priority,
         &demand.demand,
         &demand.bom_operation_line_id,
+        pending.phantom_parent,
     )
 }
 
@@ -205,7 +230,7 @@ pub(super) fn group<'a>(
     let demands: BTreeMap<_, _> = snapshot.demands.iter().map(|d| (&d.demand, d)).collect();
     for demand in demands.values() {
         if let Some(pool) = pool_mut(&mut pending, &demand.node) {
-            pool.demands.push((*demand).clone());
+            pool.demands.push((*demand).clone().into());
         }
     }
     for allocation in &snapshot.hard_allocations {

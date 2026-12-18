@@ -21,7 +21,11 @@ pub(super) fn pre_match(
         return Ok(());
     }
     // Only snapshot demands can carry reservations. Validation makes their keys unique.
-    let by_demand: BTreeMap<_, _> = requirements.iter().map(|r| (&r.demand, r)).collect();
+    let by_demand: BTreeMap<_, _> = requirements
+        .iter()
+        .filter(|r| super::is_snapshot_requirement(r))
+        .map(|r| (&r.demand, r))
+        .collect();
     for allocation in &pool.allocations {
         let Some(&requirement) = by_demand.get(&allocation.demand) else {
             unreachable!("missing requirement for validated allocation {allocation:?}");

@@ -23,11 +23,47 @@ pub fn component_requirement(
     parent_stock_rate: Decimal,
     scrap_allowance_rate: Decimal,
 ) -> Result<Decimal, PlanError> {
+    component_basis(
+        parent_qty.into(),
+        quantity_per_unit,
+        comp_rate,
+        parent_stock_rate,
+        scrap_allowance_rate,
+    )?
+    .rounded()
+}
+
+/// A BOM path's products before division, independent of the displayed phantom quantities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RequirementBasis {
+    numerator: Decimal,
+    denominator: Decimal,
+    inexact_levels: u32,
+}
+
+impl From<Decimal> for RequirementBasis {
+    fn from(quantity: Decimal) -> Self {
+        Self {
+            numerator: quantity,
+            denominator: Decimal::ONE,
+            inexact_levels: 0,
+        }
+    }
+}
+
+/// Extend a requirement through one component line without dividing at a phantom.
+pub(crate) fn component_basis(
+    parent: RequirementBasis,
+    quantity_per_unit: Decimal,
+    comp_rate: Decimal,
+    parent_stock_rate: Decimal,
+    scrap_allowance_rate: Decimal,
+) -> Result<RequirementBasis, PlanError> {
     if parent_stock_rate.is_zero() {
         return Err(error::division_by_zero("parent_stock_rate"));
     }
     for (field, value) in [
-        ("parent_qty", parent_qty),
+        ("parent_qty", parent.numerator),
         ("quantity_per_unit", quantity_per_unit),
         ("comp_rate", comp_rate),
         ("parent_stock_rate", parent_stock_rate),
@@ -44,44 +80,57 @@ pub fn component_requirement(
     }
 
     let allowance = checked_add(Decimal::ONE, scrap_allowance_rate)?;
-    let (line_qty, line_inexact) = product_with_loss(parent_qty, quantity_per_unit)?;
+    let (line_qty, line_inexact) = product_with_loss(parent.numerator, quantity_per_unit)?;
     let (base_qty, base_inexact) = product_with_loss(line_qty, comp_rate)?;
     let (numerator, scrap_inexact) = product_with_loss(base_qty, allowance)?;
-    let required = round_requirement(
+    let (denominator, stock_inexact) = product_with_loss(parent.denominator, parent_stock_rate)?;
+    let inexact = line_inexact || base_inexact || scrap_inexact || stock_inexact;
+    let inexact_levels = parent
+        .inexact_levels
+        .checked_add(u32::from(inexact))
+        .ok_or_else(|| error::arithmetic_overflow("component precision"))?;
+    Ok(RequirementBasis {
         numerator,
-        parent_stock_rate,
-        line_inexact || base_inexact || scrap_inexact,
-    )?;
-    if required.is_zero() {
-        return Err(error::requirement_rounds_to_zero());
+        denominator,
+        inexact_levels,
+    })
+}
+
+impl RequirementBasis {
+    /// Round this row without changing the basis used by its children.
+    pub(crate) fn rounded(self) -> Result<Decimal, PlanError> {
+        let required = round_requirement(self.numerator, self.denominator, self.inexact_levels)?;
+        if required.is_zero() {
+            return Err(error::requirement_rounds_to_zero());
+        }
+        Ok(required)
     }
-    Ok(required)
 }
 
 fn round_requirement(
     numerator: Decimal,
-    parent_stock_rate: Decimal,
-    inexact_product: bool,
+    denominator: Decimal,
+    inexact_levels: u32,
 ) -> Result<Decimal, PlanError> {
     // Above this magnitude Decimal cannot retain the seventh decimal place.
     const MAX_WITH_GUARD_DIGIT: Decimal =
         Decimal::from_parts(u32::MAX, u32::MAX, u32::MAX, false, REQUIREMENT_SCALE + 1);
 
     let gross = numerator
-        .checked_div(parent_stock_rate)
+        .checked_div(denominator)
         .ok_or_else(|| error::arithmetic_overflow("component conversion"))?
         .normalize();
-    if inexact_product && near_midpoint(gross) {
+    if inexact_levels > 0 && near_midpoint(gross, inexact_levels) {
         return Err(error::arithmetic_overflow("component rounding"));
     }
-    if gross > MAX_WITH_GUARD_DIGIT && checked_mul(gross, parent_stock_rate)? != numerator {
+    if gross > MAX_WITH_GUARD_DIGIT && checked_mul(gross, denominator)? != numerator {
         return Err(error::arithmetic_overflow("component conversion"));
     }
 
     // Division can round a value just below a midpoint onto the midpoint.
     // Check the apparent tie against the original numerator before rounding.
     let at_midpoint = gross.scale() == REQUIREMENT_SCALE + 1 && gross.mantissa() % 10 == 5;
-    let strategy = if at_midpoint && below_midpoint(numerator, parent_stock_rate, gross) {
+    let strategy = if at_midpoint && below_midpoint(numerator, denominator, gross) {
         RoundingStrategy::ToZero
     } else {
         RoundingStrategy::MidpointAwayFromZero
@@ -89,21 +138,23 @@ fn round_requirement(
     Ok(gross.round_dp_with_strategy(REQUIREMENT_SCALE, strategy))
 }
 
-fn near_midpoint(gross: Decimal) -> bool {
+fn near_midpoint(gross: Decimal, inexact_levels: u32) -> bool {
     // Each accepted inexact product loses at most 1e-28 on a stored value
-    // >= 1e-10. The three relative errors compound to at most
-    // (1 + 1e-18)^3 - 1 < 4e-18. Division preserves that relative bound.
-    // Allow 5e-18 overall for division rounding too: near any midpoint the
-    // quotient is >= 1e-7, so one unit at scale 28 is at most 1e-21 relative.
-    // If the 96-bit mantissa fills first, it retains at least 28 digits.
+    // >= 1e-10. At most four products per level (three numerator, one
+    // denominator) give a relative error <= (1 - 1e-18)^(-4n) - 1
+    // <= 4n * 1e-18 / (1 - 4n * 1e-18) for n inexact levels.
+    // For any positive u32 n, 5n * 1e-18 also covers division rounding:
+    // near a midpoint the quotient is >= 1e-7, so a unit at scale 28 is
+    // at most 1e-21 relative, or the mantissa retains at least 28 digits.
     //
-    // Compare in integer units to avoid rounding the bound. A 96-bit
-    // mantissa times at most 10^7 and then 5 fits in u128.
+    // Split the scaled mantissa before multiplying so both terms fit in u128.
     let scale = gross.scale().max(REQUIREMENT_SCALE + 1);
     let units = gross.mantissa().unsigned_abs() * 10_u128.pow(scale - gross.scale());
     let step = 10_u128.pow(scale - REQUIREMENT_SCALE);
     let distance = (units % step).abs_diff(step / 2);
-    distance <= units * 5 / 10_u128.pow(18)
+    let factor = 5 * u128::from(inexact_levels);
+    let divisor = 10_u128.pow(18);
+    distance <= (units / divisor) * factor + (units % divisor) * factor / divisor
 }
 
 // Compare the truncated quotient with the apparent midpoint. Long division
@@ -280,6 +331,23 @@ mod tests {
             ZERO,
         )?;
         assert_eq!(qty, Decimal::new(1, 6));
+        Ok(())
+    }
+
+    #[test]
+    fn inexact_phantom_product_cannot_decide_a_leaf_midpoint() -> Result<(), PlanError> {
+        let inner = component_basis(
+            Decimal::new(1, 6).into(),
+            Decimal::new(499_999_999_999, 12),
+            Decimal::new(1_000_000_000_002, 12),
+            Decimal::new(4, 1),
+            ZERO,
+        )?;
+        assert_eq!(inner.rounded()?, Decimal::new(1, 6));
+        // Doubling the inner quantity puts the stored result at 0.0000025,
+        // but the exact result is smaller by 1e-29.
+        let leaf = component_basis(inner, Decimal::from(2), ONE, ONE, ZERO)?;
+        assert!(leaf.rounded().unwrap_err().is_arithmetic_overflow());
         Ok(())
     }
 

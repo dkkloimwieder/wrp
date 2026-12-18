@@ -6,14 +6,15 @@ use std::ops::Range;
 use rust_decimal::Decimal;
 
 use crate::{
-    BomComponentLine, DemandOccurrence, ExtKey, ItemPlanningPolicy, ItemSource, PlanError,
-    PlanningResult, PlanningSnapshot, ProposalId, ReqId, Requirement,
+    BomComponentLine, DemandRef, ExtKey, ItemPlanningPolicy, ItemSource, PlanError, PlanningResult,
+    PlanningSnapshot, ProposalId, ReqId, Requirement,
     graph::{self, SourcingGraph},
     schedule::CalendarIndex,
 };
 
 mod explode;
 mod hard;
+mod phantom;
 mod soft;
 mod state;
 
@@ -109,14 +110,28 @@ pub(crate) fn run(
         )?;
         for mut pool in pools.into_values() {
             let requirements = plan.prepare_pool(&mut pool, policy.phantom)?;
-            if !policy.phantom {
-                let new_orders = soft::run(&mut plan, &mut pool, requirements, route.as_ref())?;
-                explode::run(&mut plan, &pool, new_orders, &catalog, &graph.nodes[node])?;
+            if policy.phantom {
+                if !policy.requires_engineering_def {
+                    phantom::expand(&mut plan, &pool, requirements, &catalog)?;
+                }
+                continue;
             }
+            let new_orders = soft::run(&mut plan, &mut pool, requirements, route.as_ref())?;
+            explode::run(&mut plan, &pool, new_orders, &catalog, &graph.nodes[node])?;
         }
     }
     plan.resolve_parents(snapshot);
     Ok(plan.result)
+}
+
+// Until snapshot links are resolved at the end of the run, only phantom children
+// have a parent ID. Proposal references are never valid snapshot demand keys.
+fn is_snapshot_requirement(row: &Requirement) -> bool {
+    row.parent_requirement_id.is_none()
+        && !matches!(
+            row.demand,
+            DemandRef::PlannedWorkOrder(_) | DemandRef::PlannedTransferOrder(_)
+        )
 }
 
 impl<'a> PlanState<'a> {
@@ -146,10 +161,14 @@ impl<'a> PlanState<'a> {
         // All parents have now contributed their demands to this pool.
         pool.sort_demands();
         let first = self.result.requirements.len();
-        for demand in pool.demands.drain(..) {
-            let quantity = demand.quantity;
-            let priority = demand.priority;
-            let id = self.add_requirement(demand);
+        for pending in pool.demands.drain(..) {
+            let quantity = pending.occurrence.quantity;
+            let priority = pending.occurrence.priority;
+            let basis = pending.basis;
+            let id = self.add_requirement(pending);
+            if phantom {
+                pool.phantom_basis.insert(id, basis);
+            }
             pool.open_qty.insert(id, quantity);
             pool.requirement_priority.insert(id, priority);
         }
@@ -165,7 +184,8 @@ impl<'a> PlanState<'a> {
         Ok(requirements)
     }
 
-    fn add_requirement(&mut self, demand: DemandOccurrence) -> ReqId {
+    fn add_requirement(&mut self, pending: state::PendingDemand) -> ReqId {
+        let demand = pending.occurrence;
         let id = self.next_requirement;
         self.next_requirement.0 += 1;
         self.result.requirements.push(Requirement {
@@ -174,7 +194,7 @@ impl<'a> PlanState<'a> {
             demand: demand.demand,
             bom_operation_line_id: demand.bom_operation_line_id,
             enables_supply: demand.enables_supply,
-            parent_requirement_id: None,
+            parent_requirement_id: pending.phantom_parent,
             need_date: demand.need_date,
             required_qty: demand.quantity,
             // Only reconciliation sets coverage, even after netting assigns pegs.
@@ -201,10 +221,13 @@ impl<'a> PlanState<'a> {
             .result
             .requirements
             .iter()
+            .filter(|r| is_snapshot_requirement(r))
             .map(|r| (r.demand.clone(), r.id))
             .collect();
         for requirement in &mut self.result.requirements {
-            if let Some(parent) = parents.get(&requirement.demand) {
+            if is_snapshot_requirement(requirement)
+                && let Some(parent) = parents.get(&requirement.demand)
+            {
                 requirement.parent_requirement_id = ids.get(*parent).copied();
             }
         }
@@ -521,15 +544,31 @@ mod tests {
         let item = b.item("part");
         b.sale(&item, 1, 2);
         b.sale(&item, 2, 2);
-        let mut pool = state::PoolState {
-            demands: b.build().demands,
-            ..Default::default()
-        };
-        for (demand, line) in pool.demands.iter_mut().zip(["b", "a"]) {
+        let mut pool = state::PoolState::default();
+        for (mut demand, line) in b.build().demands.into_iter().zip(["b", "a"]) {
             demand.demand = DemandRef::PlannedWorkOrder(ProposalId(1));
             demand.bom_operation_line_id = Some(ExtKey(line.into()));
+            pool.demands.push(demand.into());
         }
         pool.sort_demands();
-        assert_eq!(pool.demands[0].quantity, Decimal::from(2));
+        assert_eq!(pool.demands[0].occurrence.quantity, Decimal::from(2));
+    }
+
+    #[test]
+    fn phantom_parent_breaks_ties_for_the_same_demand_and_line() {
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("part");
+        b.sale(&item, 1, 2);
+        let mut leaf = b.build().demands.remove(0);
+        leaf.bom_operation_line_id = Some(ExtKey("line".into()));
+        let mut pool = state::PoolState::default();
+        for id in [ReqId(2), ReqId(1)] {
+            pool.demands.push(state::PendingDemand {
+                phantom_parent: Some(id),
+                ..leaf.clone().into()
+            });
+        }
+        pool.sort_demands();
+        assert_eq!(pool.demands[0].phantom_parent, Some(ReqId(1)));
     }
 }

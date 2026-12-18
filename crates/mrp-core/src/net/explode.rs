@@ -3,13 +3,15 @@
 use std::collections::btree_map::Entry;
 use std::ops::Range;
 
+use chrono::NaiveDate;
+
 use super::{
     Catalog, PlanState,
-    state::{PendingNodes, PoolState},
+    state::{PendingDemand, PendingNodes, PoolState},
 };
 use crate::{
     DemandOccurrence, DemandRef, EnabledSupply, NodeKey, OrderType, PlanError, PlannedOrder,
-    PoolNodeKey, graph::Dependencies, qty,
+    PoolNodeKey, ReqId, graph::Dependencies, qty,
 };
 
 /// Expand only orders created by this pool, once per lot regardless of peg count.
@@ -26,9 +28,16 @@ pub(super) fn run(
             OrderType::Work => {
                 components(
                     &mut plan.pending,
-                    order,
-                    pool.proposal_priority[&order.id],
                     catalog,
+                    ComponentParent {
+                        node: &order.node,
+                        basis: order.quantity.into(),
+                        need_date: order.release_date,
+                        priority: pool.proposal_priority[&order.id],
+                        demand: DemandRef::PlannedWorkOrder(order.id),
+                        enables_supply: Some(EnabledSupply::PlannedOrder(order.id)),
+                        phantom_parent: None,
+                    },
                 )?;
             }
             OrderType::Transfer => {
@@ -44,30 +53,42 @@ pub(super) fn run(
     Ok(())
 }
 
-fn components(
+/// Quantity basis and lineage for one make lot or one phantom requirement.
+#[derive(Debug)]
+pub(super) struct ComponentParent<'a> {
+    pub(super) node: &'a PoolNodeKey,
+    pub(super) basis: qty::RequirementBasis,
+    pub(super) need_date: NaiveDate,
+    pub(super) priority: i32,
+    pub(super) demand: DemandRef,
+    pub(super) enables_supply: Option<EnabledSupply>,
+    pub(super) phantom_parent: Option<ReqId>,
+}
+
+/// Expand one BOM level using the selected revision, conversion rates and child pool policies.
+pub(super) fn components(
     pending: &mut PendingNodes<'_>,
-    order: &PlannedOrder,
-    priority: i32,
     catalog: &Catalog<'_>,
+    parent: ComponentParent<'_>,
 ) -> Result<(), PlanError> {
-    let site = &order.node.site_location_id;
-    let source = catalog.sources[&(&order.node.item_id, site)];
-    let (Some(revision), Some(stock_rate)) = (&order.bom_revision_id, source.parent_stock_rate)
+    let site = &parent.node.site_location_id;
+    let source = catalog.sources[&(&parent.node.item_id, site)];
+    let (Some(revision), Some(stock_rate)) = (&source.bom_revision_id, source.parent_stock_rate)
     else {
         unreachable!(
-            "work proposal {:?} requires a revision and parent stock rate",
-            order.id
+            "make source {:?} requires a revision and parent stock rate",
+            source.id
         );
     };
     for line in &catalog.components[revision] {
         let child = catalog.policies[&(&line.component_item_id, site)];
         let pool = if child.pool_isolated {
-            &order.node.demand_pool_id
+            &parent.node.demand_pool_id
         } else {
             catalog.common_pool_id
         };
-        let quantity = qty::component_requirement(
-            order.quantity,
+        let basis = qty::component_basis(
+            parent.basis,
             line.quantity_per_unit,
             line.comp_rate,
             stock_rate,
@@ -76,19 +97,21 @@ fn components(
         enqueue(
             pending,
             DemandOccurrence {
-                demand: DemandRef::PlannedWorkOrder(order.id),
+                demand: parent.demand.clone(),
                 node: PoolNodeKey {
                     item_id: line.component_item_id.clone(),
                     site_location_id: site.clone(),
                     demand_pool_id: pool.clone(),
                 },
-                need_date: order.release_date,
-                quantity,
-                priority,
-                enables_supply: Some(EnabledSupply::PlannedOrder(order.id)),
+                need_date: parent.need_date,
+                quantity: basis.rounded()?,
+                priority: parent.priority,
+                enables_supply: parent.enables_supply.clone(),
                 parent: None,
                 bom_operation_line_id: Some(line.bom_operation_line_id.clone()),
             },
+            parent.phantom_parent,
+            basis,
         );
     }
     Ok(())
@@ -113,10 +136,17 @@ fn dispatch(pending: &mut PendingNodes<'_>, order: &PlannedOrder, priority: i32)
             parent: None,
             bom_operation_line_id: None,
         },
+        None,
+        order.quantity.into(),
     );
 }
 
-fn enqueue(pending: &mut PendingNodes<'_>, demand: DemandOccurrence) {
+fn enqueue(
+    pending: &mut PendingNodes<'_>,
+    demand: DemandOccurrence,
+    phantom_parent: Option<ReqId>,
+    basis: qty::RequirementBasis,
+) {
     let node = pending.entry(NodeKey {
         item_id: demand.node.item_id.clone(),
         site_location_id: demand.node.site_location_id.clone(),
@@ -130,7 +160,11 @@ fn enqueue(pending: &mut PendingNodes<'_>, demand: DemandOccurrence) {
         .entry(demand.node.demand_pool_id.clone())
         .or_default()
         .demands
-        .push(demand);
+        .push(PendingDemand {
+            occurrence: demand,
+            phantom_parent,
+            basis,
+        });
 }
 
 #[cfg(test)]
