@@ -141,5 +141,5 @@ The rule ids refer to the Pragmatic Rust Guidelines.
 
 - Use sqlx with runtime queries. Do not use `sqlx::query!` or other macros that need a database at build time.
 - In the stand-in tables, keep the names, types, and lookup conventions of the base catalog.
-- Take row locks in one fixed order. Lock `mrp_planning_control` first.
+- Take row locks in one fixed order. An MRP coordination transaction (admission, publication, acceptance, conversion) locks `mrp_planning_control` first. The operational stand-in transactions in `ops.rs` do not take that lock.
 - Convert each quantity to the family base unit during extraction, before aggregation.

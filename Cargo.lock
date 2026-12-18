@@ -1681,6 +1681,7 @@ dependencies = [
  "mrp-core",
  "rust_decimal",
  "sqlx",
+ "thiserror",
  "tokio",
  "uuid",
 ]

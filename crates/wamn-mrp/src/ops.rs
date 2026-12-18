@@ -1,0 +1,767 @@
+//! Minimal READ COMMITTED postings for the MRP stand-in.
+//!
+//! Receipts lock the PO line, its optional release, eligible allocation lines,
+//! then any work order inputs referenced by the new reservations.
+//! Builds lock the work order, its operation lines and downstream input lines
+//! together, allocation lines, then source inventory.
+//! Each set is locked in ID order. Rollover locks allocation headers in ID order
+//! before assigning new line numbers. Demand priority uses UTC need dates,
+//! with undated demands last, then creation timestamp and ID.
+//!
+//! The catalog tracks release receipts through receipt lines until it adds a
+//! release received total. Builds post balances directly. There are no build
+//! tables or inv_trx ledger entries in this stand-in.
+//!
+//! # Limits of the stand-in
+//!
+//! - The allocation command checks reservations against remaining demand.
+//! - It also checks reservations against remaining inbound supply.
+//! - Generic sales line locks use the line date. Extraction resolves their release dates.
+//! - The allocation command checks that supply and demand belong to the allocation site.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+use sqlx::{FromRow, PgConnection, PgPool};
+use uuid::Uuid;
+
+use crate::{Error, error};
+
+/// One physical receipt against a purchase line.
+#[derive(Debug, Clone)]
+pub struct ReceivePoLine {
+    /// Open purchase order line.
+    pub line_id: Uuid,
+    /// Optional scheduled release owned by the line.
+    pub release_id: Option<Uuid>,
+    /// Actual quantity received.
+    pub quantity: Decimal,
+    /// Unit of the actual receipt.
+    pub uom_id: Uuid,
+    /// Stockable destination at the order site.
+    pub location_id: Uuid,
+    /// Keep the stock unavailable pending inspection.
+    pub inspection: bool,
+    /// Physical receipt time.
+    pub receipt_at: DateTime<Utc>,
+}
+
+/// A portion of one reservation moved to the new inventory identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rollover {
+    /// Original inbound allocation line.
+    pub inbound_id: Uuid,
+    /// New on-hand allocation line.
+    pub on_hand_id: Uuid,
+    /// Moved quantity in the allocation line's unit.
+    pub quantity: Decimal,
+    /// Unit shared by both allocation lines.
+    pub uom_id: Uuid,
+}
+
+/// Committed receipt identities and reservations in fulfillment order.
+#[derive(Debug)]
+pub struct ReceiptOutcome {
+    /// Posted document.
+    pub receipt_id: Uuid,
+    /// Origin of any new inventory locks.
+    pub receipt_line_id: Uuid,
+    /// New stock identity for the full receipt.
+    pub inventory_id: String,
+    /// Reservations moved to stock.
+    pub rolled: Vec<Rollover>,
+}
+
+/// Actual material taken from one inventory identity for a build.
+#[derive(Debug, Clone)]
+pub struct Consumption {
+    /// Material input of the work order.
+    pub input_line_id: Uuid,
+    /// Stock to consume.
+    pub inventory_id: String,
+    /// Actual consumed quantity.
+    pub quantity: Decimal,
+    /// Unit of the consumption.
+    pub uom_id: Uuid,
+}
+
+/// Good output and independently measured inputs of one build.
+#[derive(Debug, Clone)]
+pub struct PostBuild {
+    /// Open work order.
+    pub work_order_id: Uuid,
+    /// Accepted primary product quantity.
+    pub completed_quantity: Decimal,
+    /// Unit of the completed quantity.
+    pub uom_id: Uuid,
+    /// Stockable destination at the work order site.
+    pub location_id: Uuid,
+    /// Physical completion time.
+    pub completed_at: DateTime<Utc>,
+    /// Actual input quantities.
+    pub consumptions: Vec<Consumption>,
+}
+
+/// Committed output and reservations of a build.
+#[derive(Debug)]
+pub struct BuildOutcome {
+    /// New inventory identity for the accepted output.
+    pub inventory_id: String,
+    /// Reservations moved from the work order to stock.
+    pub rolled: Vec<Rollover>,
+}
+
+#[derive(FromRow)]
+struct Order {
+    id: Uuid,
+    site_location_id: Uuid,
+    item_id: Uuid,
+    demand_pool_id: Uuid,
+    uom_id: Uuid,
+    open: bool,
+}
+
+async fn rate(db: &mut PgConnection, item: Uuid, unit: Uuid) -> Result<Decimal, Error> {
+    let (compatible, rate): (bool, Decimal) = sqlx::query_as(
+        "SELECT i.uom_type_id = u.uom_type_id, u.conversion_rate
+         FROM item i CROSS JOIN unit_of_measure u WHERE i.id = $1 AND u.id = $2",
+    )
+    .bind(item)
+    .bind(unit)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| error::unknown("unit", unit))?;
+    if !compatible {
+        return Err(error::wrong_uom());
+    }
+    Ok(rate)
+}
+
+fn base(qty: Decimal, rate: Decimal) -> Result<Decimal, Error> {
+    qty.checked_mul(rate)
+        .filter(|v| *v > Decimal::ZERO)
+        .ok_or_else(error::quantity)
+}
+
+fn in_unit(qty: Decimal, rate: Decimal) -> Result<Decimal, Error> {
+    // Each numeric(18, 6) movement must preserve the full base quantity.
+    qty.checked_div(rate)
+        .filter(|n| *n > Decimal::ZERO && *n < Decimal::from(1_000_000_000_000_i64))
+        .filter(|n| n.normalize().scale() <= 6 && n.checked_mul(rate) == Some(qty))
+        .ok_or_else(error::quantity)
+}
+
+async fn posting_quantity(
+    db: &mut PgConnection,
+    item: Uuid,
+    qty: Decimal,
+    unit: Uuid,
+) -> Result<Decimal, Error> {
+    in_unit(qty, Decimal::ONE)?;
+    base(qty, rate(db, item, unit).await?)
+}
+
+async fn new_stock(
+    db: &mut PgConnection,
+    order: &Order,
+    location: Uuid,
+    qty: Decimal,
+    inspection: bool,
+) -> Result<String, Error> {
+    let eligible: bool = sqlx::query_scalar(
+        "SELECT t.stockable AND l.site_location_id = $2
+         FROM location l JOIN location_type t ON t.id = l.type_id WHERE l.id = $1",
+    )
+    .bind(location)
+    .bind(order.site_location_id)
+    .fetch_optional(&mut *db)
+    .await?
+    .ok_or_else(|| error::unknown("location", location))?;
+    if !eligible {
+        return Err(error::location());
+    }
+    let stock: Option<Uuid> = sqlx::query_scalar("SELECT stock_uom_id FROM item WHERE id = $1")
+        .bind(order.item_id)
+        .fetch_one(&mut *db)
+        .await?;
+    let stock = stock.ok_or_else(error::wrong_uom)?;
+    let amount = in_unit(qty, rate(db, order.item_id, stock).await?)?;
+    Ok(sqlx::query_scalar(
+        "INSERT INTO inventory
+             (item_id, demand_pool_id, location_id, quantity, uom_id, type_id, status_id)
+         VALUES ($1, $2, $3, $4, $5, (SELECT id FROM inventory_type WHERE code = 'stock'),
+                 (SELECT id FROM inventory_status WHERE code = $6)) RETURNING id",
+    )
+    .bind(order.item_id)
+    .bind(order.demand_pool_id)
+    .bind(location)
+    .bind(amount)
+    .bind(stock)
+    .bind(if inspection { "inspection" } else { "active" })
+    .fetch_one(db)
+    .await?)
+}
+
+/// Posts one purchase receipt, moving eligible reservations before leaving free stock.
+pub async fn receive_po_line(
+    pool: &PgPool,
+    request: ReceivePoLine,
+) -> Result<ReceiptOutcome, Error> {
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    let order: Order = sqlx::query_as(
+        "SELECT p.id, p.site_location_id, l.item_id, l.demand_pool_id, l.uom_id,
+                ps.open AND ls.open AS open
+         FROM purchase_order_line l JOIN purchase_order p ON p.id = l.purchase_order_id
+         JOIN purchase_order_status ps ON ps.id = p.status_id
+         JOIN purchase_order_line_status ls ON ls.id = l.status_id
+         WHERE l.id = $1 FOR UPDATE OF l",
+    )
+    .bind(request.line_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| error::unknown("purchase line", request.line_id))?;
+    if !order.open {
+        return Err(error::closed("purchase order or line"));
+    }
+    if let Some(release) = request.release_id {
+        let open: bool = sqlx::query_scalar(
+            "SELECT s.code = 'open' FROM purchase_order_line_release r
+             JOIN purchase_order_line_release_status s ON s.id = r.status_id
+             WHERE r.id = $1 AND r.purchase_order_line_id = $2 FOR UPDATE OF r",
+        )
+        .bind(release)
+        .bind(request.line_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| error::unknown("purchase release", release))?;
+        if !open {
+            return Err(error::closed("purchase release"));
+        }
+    }
+    let at = request.receipt_at;
+    let source = Source::Purchase(request.line_id, request.release_id);
+    let locks = lock_allocations(&mut tx, source, &[], at).await?;
+    let qty = posting_quantity(&mut tx, order.item_id, request.quantity, request.uom_id).await?;
+    let received = in_unit(qty, rate(&mut tx, order.item_id, order.uom_id).await?)?;
+    let inventory_id = new_stock(
+        &mut tx,
+        &order,
+        request.location_id,
+        qty,
+        request.inspection,
+    )
+    .await?;
+    let receipt_id = sqlx::query_scalar(
+        "INSERT INTO receipt
+             (number, purchase_order_id, site_location_id, receipt_at, type_id, status_id)
+         VALUES ('RC-' || uuidv7(), $1, $2, $3,
+                 (SELECT id FROM receipt_type WHERE code = 'purchase'),
+                 (SELECT id FROM receipt_status WHERE code = 'posted')) RETURNING id",
+    )
+    .bind(order.id)
+    .bind(order.site_location_id)
+    .bind(at)
+    .fetch_one(&mut *tx)
+    .await?;
+    let receipt_line_id = sqlx::query_scalar(
+        "INSERT INTO receipt_line
+             (receipt_id, line_number, number, purchase_order_line_id,
+              purchase_order_line_release_id, received_quantity, uom_id, location_id, status_id)
+         SELECT id, 10, number || '-10', $2, $3, $4, $5, $6,
+                (SELECT id FROM receipt_line_status WHERE code = 'posted')
+         FROM receipt WHERE id = $1 RETURNING id",
+    )
+    .bind(receipt_id)
+    .bind(request.line_id)
+    .bind(request.release_id)
+    .bind(request.quantity)
+    .bind(request.uom_id)
+    .bind(request.location_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE purchase_order_line SET received_quantity = received_quantity + $2 WHERE id = $1",
+    )
+    .bind(request.line_id)
+    .bind(received)
+    .execute(&mut *tx)
+    .await?;
+    let rolled = rollover(
+        &mut tx,
+        &locks,
+        &inventory_id,
+        Some(receipt_line_id),
+        qty,
+        at,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(ReceiptOutcome {
+        receipt_id,
+        receipt_line_id,
+        inventory_id,
+        rolled,
+    })
+}
+
+enum Source {
+    Purchase(Uuid, Option<Uuid>),
+    Work(Uuid),
+}
+
+// Lock both sides of a build in one ordered scan. Only inbound rows roll.
+async fn lock_allocations(
+    db: &mut PgConnection,
+    source: Source,
+    stock: &[String],
+    at: DateTime<Utc>,
+) -> Result<Vec<Uuid>, Error> {
+    let (po, release, wo) = match source {
+        Source::Purchase(line, release) => (Some(line), release, None),
+        Source::Work(id) => (None, None, Some(id)),
+    };
+    let rows: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT l.id, l.supply_inventory_id IS NULL
+         FROM allocation_line l JOIN allocation_line_status s ON s.id = l.status_id
+         JOIN allocation a ON a.id = l.allocation_id
+         JOIN allocation_status h ON h.id = a.status_id
+         WHERE s.active AND h.code = 'active' AND l.quantity > l.consumed_quantity
+           AND (a.expires_at IS NULL OR a.expires_at > $5)
+           AND ((l.supply_purchase_order_line_id = $1 AND
+                 (l.supply_purchase_order_line_release_id IS NULL
+                  OR l.supply_purchase_order_line_release_id = $2))
+                OR l.supply_work_order_id = $3 OR l.supply_inventory_id = ANY($4))
+         ORDER BY l.id FOR UPDATE OF l",
+    )
+    .bind(po)
+    .bind(release)
+    .bind(wo)
+    .bind(stock)
+    .bind(at)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, inbound)| inbound.then_some(id))
+        .collect())
+}
+
+#[derive(FromRow)]
+struct Reservation {
+    id: Uuid,
+    item_id: Uuid,
+    uom_id: Uuid,
+    remaining: Decimal,
+}
+
+impl Reservation {
+    // Return the movement in lock units and the unused balance in base units.
+    async fn take(
+        &self,
+        db: &mut PgConnection,
+        available: Decimal,
+    ) -> Result<(Decimal, Decimal), Error> {
+        let unit = rate(db, self.item_id, self.uom_id).await?;
+        let open = base(self.remaining, unit)?;
+        if open <= available {
+            Ok((
+                self.remaining,
+                available.checked_sub(open).ok_or_else(error::quantity)?,
+            ))
+        } else {
+            Ok((in_unit(available, unit)?, Decimal::ZERO))
+        }
+    }
+}
+
+async fn rollover(
+    db: &mut PgConnection,
+    locks: &[Uuid],
+    inventory: &str,
+    origin: Option<Uuid>,
+    mut available: Decimal,
+    at: DateTime<Utc>,
+) -> Result<Vec<Rollover>, Error> {
+    if locks.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Acquire the input FK locks before the header. Otherwise a receipt could
+    // hold the header while a build holds the input and needs the same header.
+    if origin.is_some() {
+        sqlx::query(
+            "SELECT id FROM work_order_operation_line WHERE id IN
+                 (SELECT demand_work_order_operation_line_id FROM allocation_line
+                  WHERE id = ANY($1))
+             ORDER BY id FOR KEY SHARE",
+        )
+        .bind(locks)
+        .execute(&mut *db)
+        .await?;
+    }
+    // Two supplies can share a header. Serialize their MAX(line_number) reads.
+    sqlx::query(
+        "SELECT id FROM allocation WHERE id IN
+             (SELECT allocation_id FROM allocation_line WHERE id = ANY($1))
+         ORDER BY id FOR NO KEY UPDATE",
+    )
+    .bind(locks)
+    .execute(&mut *db)
+    .await?;
+    let candidates: Vec<Reservation> = sqlx::query_as(
+        "SELECT l.id, l.item_id, l.uom_id, l.quantity - l.consumed_quantity AS remaining
+         FROM allocation_line l
+         LEFT JOIN sales_order_line_release r ON r.id = l.demand_sales_order_line_release_id
+         LEFT JOIN sales_order_line s ON s.id = l.demand_sales_order_line_id
+         LEFT JOIN work_order_operation_line i ON i.id = l.demand_work_order_operation_line_id
+         LEFT JOIN work_order_operation o ON o.id = i.work_order_operation_id
+         LEFT JOIN transfer_order_line t ON t.id = l.demand_transfer_order_line_id
+         LEFT JOIN transfer_order x ON x.id = t.transfer_order_id
+         WHERE l.id = ANY($1)
+         ORDER BY l.supply_purchase_order_line_release_id IS NULL,
+                  (COALESCE(r.scheduled_at, s.promised_at, s.requested_at,
+                            o.planned_start_at, x.dispatch_at) AT TIME ZONE 'UTC')::date NULLS LAST,
+                  l.created_at, l.id",
+    )
+    .bind(locks)
+    .fetch_all(&mut *db)
+    .await?;
+    let mut rolled = Vec::new();
+    for lock in candidates {
+        if available.is_zero() {
+            break;
+        }
+        let (quantity, left) = lock.take(db, available).await?;
+        available = left;
+        let on_hand_id = sqlx::query_scalar(
+            "INSERT INTO allocation_line
+                 (allocation_id, line_number, number, status_id, item_id, demand_pool_id, uom_id,
+                  quantity, supply_inventory_id, origin_receipt_line_id, created_at,
+                  demand_sales_order_line_id, demand_sales_order_line_release_id,
+                  demand_work_order_operation_line_id, demand_transfer_order_line_id)
+             SELECT a.id, n.next_line, a.number || '-' || n.next_line,
+                    (SELECT id FROM allocation_line_status WHERE code = 'active'),
+                    l.item_id, l.demand_pool_id, l.uom_id, $2, $3, $4, $5,
+                    l.demand_sales_order_line_id, l.demand_sales_order_line_release_id,
+                    l.demand_work_order_operation_line_id, l.demand_transfer_order_line_id
+             FROM allocation_line l JOIN allocation a ON a.id = l.allocation_id
+             CROSS JOIN LATERAL (SELECT max(line_number) + 1 AS next_line
+                                 FROM allocation_line WHERE allocation_id = a.id) n
+             WHERE l.id = $1 RETURNING id",
+        )
+        .bind(lock.id)
+        .bind(quantity)
+        .bind(inventory)
+        .bind(origin)
+        .bind(at)
+        .fetch_one(&mut *db)
+        .await?;
+        if quantity == lock.remaining {
+            sqlx::query(
+                "UPDATE allocation_line SET status_id =
+                     (SELECT id FROM allocation_line_status WHERE code = 'rolled_over')
+                 WHERE id = $1",
+            )
+            .bind(lock.id)
+            .execute(&mut *db)
+            .await?;
+        } else {
+            sqlx::query("UPDATE allocation_line SET quantity = quantity - $2 WHERE id = $1")
+                .bind(lock.id)
+                .bind(quantity)
+                .execute(&mut *db)
+                .await?;
+        }
+        rolled.push(Rollover {
+            inbound_id: lock.id,
+            on_hand_id,
+            quantity,
+            uom_id: lock.uom_id,
+        });
+    }
+    if !covers_reservations(db, inventory, at).await? {
+        return Err(error::quantity());
+    }
+    Ok(rolled)
+}
+
+/// Posts a build atomically, including input consumption and output reservations.
+pub async fn post_build(pool: &PgPool, request: PostBuild) -> Result<BuildOutcome, Error> {
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    let order: Order = sqlx::query_as(
+        "SELECT w.id, w.site_location_id, w.item_id, w.demand_pool_id, w.uom_id, s.open
+         FROM work_order w JOIN work_order_status s ON s.id = w.status_id
+         WHERE w.id = $1 FOR UPDATE OF w",
+    )
+    .bind(request.work_order_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| error::unknown("work order", request.work_order_id))?;
+    if !order.open {
+        return Err(error::closed("work order"));
+    }
+    // Include downstream demand keys in the same ordering, even for two
+    // work orders that supply each other's inputs.
+    sqlx::query(
+        "SELECT l.id FROM work_order_operation_line l
+         JOIN work_order_operation o ON o.id = l.work_order_operation_id
+         WHERE o.work_order_id = $1 OR l.id IN (
+             SELECT a.demand_work_order_operation_line_id FROM allocation_line a
+             JOIN allocation_line_status s ON s.id = a.status_id
+             WHERE a.supply_work_order_id = $1 AND s.active)
+         ORDER BY l.id FOR UPDATE OF l",
+    )
+    .bind(order.id)
+    .execute(&mut *tx)
+    .await?;
+    let groups = group_consumptions(&mut tx, order.id, request.consumptions).await?;
+    let stock: Vec<_> = groups.iter().map(|c| c.inventory_id.clone()).collect();
+    let at = request.completed_at;
+    let locks = lock_allocations(&mut tx, Source::Work(order.id), &stock, at).await?;
+    let locked: BTreeSet<String> =
+        sqlx::query_scalar("SELECT id FROM inventory WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+            .bind(&stock)
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+    // A missing source must never resolve to the output created below.
+    if let Some(missing) = stock.iter().find(|id| !locked.contains(*id)) {
+        return Err(error::unknown("individual inventory", missing));
+    }
+
+    let qty = posting_quantity(
+        &mut tx,
+        order.item_id,
+        request.completed_quantity,
+        request.uom_id,
+    )
+    .await?;
+    let built = in_unit(qty, rate(&mut tx, order.item_id, order.uom_id).await?)?;
+    let inventory_id = new_stock(&mut tx, &order, request.location_id, qty, false).await?;
+    sqlx::query("UPDATE work_order SET built_quantity = built_quantity + $2 WHERE id = $1")
+        .bind(order.id)
+        .bind(built)
+        .execute(&mut *tx)
+        .await?;
+    for consumption in &groups {
+        consume(&mut tx, &order, consumption, at).await?;
+    }
+    let rolled = rollover(&mut tx, &locks, &inventory_id, None, qty, at).await?;
+    tx.commit().await?;
+    Ok(BuildOutcome {
+        inventory_id,
+        rolled,
+    })
+}
+
+#[derive(FromRow)]
+struct Input {
+    item_id: Uuid,
+    demand_pool_id: Uuid,
+    uom_id: Uuid,
+    open: bool,
+}
+
+#[derive(FromRow)]
+struct Stock {
+    item_id: Uuid,
+    demand_pool_id: Uuid,
+    uom_id: Uuid,
+    quantity: Decimal,
+    site_location_id: Uuid,
+    available: bool,
+}
+
+struct ConsumptionGroup {
+    input_line_id: Uuid,
+    inventory_id: String,
+    input: Input,
+    base_qty: Decimal,
+}
+
+// Convert to posting units only after summing each pair in base units.
+async fn group_consumptions(
+    db: &mut PgConnection,
+    order_id: Uuid,
+    consumptions: Vec<Consumption>,
+) -> Result<Vec<ConsumptionGroup>, Error> {
+    let mut pairs = BTreeMap::new();
+    for c in consumptions {
+        pairs
+            .entry((c.input_line_id, c.inventory_id))
+            .or_insert_with(Vec::new)
+            .push((c.uom_id, c.quantity));
+    }
+    let mut groups = Vec::with_capacity(pairs.len());
+    for ((input_line_id, inventory_id), amounts) in pairs {
+        let input = load_input(db, order_id, input_line_id).await?;
+        let mut base_qty = Decimal::ZERO;
+        for (unit, quantity) in amounts {
+            let qty = posting_quantity(db, input.item_id, quantity, unit).await?;
+            base_qty = base_qty.checked_add(qty).ok_or_else(error::quantity)?;
+        }
+        groups.push(ConsumptionGroup {
+            input_line_id,
+            inventory_id,
+            input,
+            base_qty,
+        });
+    }
+    Ok(groups)
+}
+
+async fn load_input(
+    db: &mut PgConnection,
+    order_id: Uuid,
+    input_line_id: Uuid,
+) -> Result<Input, Error> {
+    let input: Input = sqlx::query_as(
+        "SELECT l.item_id, l.demand_pool_id, l.uom_id,
+                s.code = 'open' AND os.code = 'open' AS open
+         FROM work_order_operation_line l
+         JOIN work_order_operation o ON o.id = l.work_order_operation_id
+         JOIN work_order_operation_status os ON os.id = o.status_id
+         JOIN work_order_operation_line_status s ON s.id = l.status_id
+         JOIN work_order_operation_line_type t ON t.id = l.type_id
+         WHERE l.id = $1 AND o.work_order_id = $2 AND t.code = 'input'
+           AND l.item_id IS NOT NULL AND l.uom_id IS NOT NULL",
+    )
+    .bind(input_line_id)
+    .bind(order_id)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| error::unknown("work order input", input_line_id))?;
+    if !input.open {
+        return Err(error::closed("work order input"));
+    }
+    Ok(input)
+}
+
+async fn consume(
+    db: &mut PgConnection,
+    order: &Order,
+    c: &ConsumptionGroup,
+    at: DateTime<Utc>,
+) -> Result<(), Error> {
+    let input = &c.input;
+    let stock: Stock = sqlx::query_as(
+        "SELECT i.item_id, i.demand_pool_id, i.uom_id, i.quantity, l.site_location_id,
+                s.active AND t.nettable AND t.stockable AS available
+         FROM inventory i JOIN inventory_status s ON s.id = i.status_id
+         JOIN location l ON l.id = i.location_id JOIN location_type t ON t.id = l.type_id
+         WHERE i.id = $1 AND NOT i.composite",
+    )
+    .bind(&c.inventory_id)
+    .fetch_optional(&mut *db)
+    .await?
+    .ok_or_else(|| error::unknown("individual inventory", &c.inventory_id))?;
+    if input.item_id != stock.item_id {
+        return Err(error::item());
+    }
+    if input.demand_pool_id != stock.demand_pool_id {
+        return Err(error::pool());
+    }
+    if order.site_location_id != stock.site_location_id {
+        return Err(error::location());
+    }
+    let item = input.item_id;
+    let qty = c.base_qty;
+    let stock_rate = rate(db, item, stock.uom_id).await?;
+    let withdrawn = in_unit(qty, stock_rate)?;
+    let used = in_unit(qty, rate(db, item, input.uom_id).await?)?;
+    let balance = stock
+        .quantity
+        .checked_mul(stock_rate)
+        .ok_or_else(error::quantity)?;
+    if !stock.available || balance < qty {
+        return Err(error::stock(&c.inventory_id));
+    }
+    consume_reservations(db, c, at).await?;
+    sqlx::query("UPDATE inventory SET quantity = quantity - $2 WHERE id = $1")
+        .bind(&c.inventory_id)
+        .bind(withdrawn)
+        .execute(&mut *db)
+        .await?;
+    if !covers_reservations(db, &c.inventory_id, at).await? {
+        return Err(error::stock(&c.inventory_id));
+    }
+    sqlx::query(
+        "UPDATE work_order_operation_line SET consumed_quantity = consumed_quantity + $2
+         WHERE id = $1",
+    )
+    .bind(c.input_line_id)
+    .bind(used)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+// Read the aggregate in a separate statement after locking and applying changes.
+async fn covers_reservations(
+    db: &mut PgConnection,
+    inventory: &str,
+    at: DateTime<Utc>,
+) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT i.quantity * stock.conversion_rate >= (
+             SELECT COALESCE(sum((l.quantity - l.consumed_quantity) * u.conversion_rate), 0)
+             FROM allocation_line l JOIN unit_of_measure u ON u.id = l.uom_id
+             JOIN allocation_line_status s ON s.id = l.status_id
+             JOIN allocation a ON a.id = l.allocation_id
+             JOIN allocation_status h ON h.id = a.status_id
+             WHERE l.supply_inventory_id = i.id AND s.active AND h.code = 'active'
+               AND (a.expires_at IS NULL OR a.expires_at > $2))
+         FROM inventory i JOIN unit_of_measure stock ON stock.id = i.uom_id WHERE i.id = $1",
+    )
+    .bind(inventory)
+    .bind(at)
+    .fetch_one(db)
+    .await?)
+}
+
+async fn consume_reservations(
+    db: &mut PgConnection,
+    c: &ConsumptionGroup,
+    at: DateTime<Utc>,
+) -> Result<(), Error> {
+    let mut qty = c.base_qty;
+    let locks: Vec<Reservation> = sqlx::query_as(
+        "SELECT l.id, l.item_id, l.uom_id, l.quantity - l.consumed_quantity AS remaining
+         FROM allocation_line l JOIN allocation_line_status s ON s.id = l.status_id
+         JOIN allocation a ON a.id = l.allocation_id
+         JOIN allocation_status h ON h.id = a.status_id
+         WHERE l.supply_inventory_id = $1 AND l.demand_work_order_operation_line_id = $2
+           AND s.active AND h.code = 'active' AND l.quantity > l.consumed_quantity
+           AND (a.expires_at IS NULL OR a.expires_at > $3)
+         ORDER BY l.created_at, l.id",
+    )
+    .bind(&c.inventory_id)
+    .bind(c.input_line_id)
+    .bind(at)
+    .fetch_all(&mut *db)
+    .await?;
+    for lock in locks {
+        if qty.is_zero() {
+            break;
+        }
+        let (taken, left) = lock.take(db, qty).await?;
+        qty = left;
+        sqlx::query(
+            "UPDATE allocation_line SET consumed_quantity = consumed_quantity + $2,
+                 status_id = CASE WHEN consumed_quantity + $2 = quantity
+                             THEN (SELECT id FROM allocation_line_status WHERE code = 'closed')
+                             ELSE status_id END
+             WHERE id = $1",
+        )
+        .bind(lock.id)
+        .bind(taken)
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(())
+}
