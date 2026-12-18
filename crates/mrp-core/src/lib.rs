@@ -6,6 +6,7 @@ mod calendar;
 mod error;
 #[cfg(feature = "test-util")]
 pub mod fixture;
+pub mod graph;
 mod ids;
 pub mod lot_sizing;
 pub mod qty;

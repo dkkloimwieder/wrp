@@ -55,10 +55,6 @@ fn capture(kind: Kind) -> PlanError {
 }
 
 /// Report a cycle in the sourcing graph with its ordered path.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "awaiting sourcing graph validation")
-)]
 pub(crate) fn cycle(path: Vec<NodeKey>) -> PlanError {
     capture(Kind::Cycle(path))
 }
@@ -107,7 +103,6 @@ pub(crate) fn scheduling_conflict(
 }
 
 /// Report an auto-planned item and site with no effective route.
-#[cfg_attr(not(test), expect(dead_code, reason = "awaiting route validation"))]
 pub(crate) fn missing_route(node: NodeKey) -> PlanError {
     capture(Kind::MissingRoute(node))
 }
