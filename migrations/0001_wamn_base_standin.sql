@@ -28,6 +28,20 @@
 --   location.default_address_id
 --   vendor.payment_term_id, delivery_term_id, default_address_id, default_remit_to_address_id
 --   customer.payment_term_id, delivery_term_id, default_bill_to_address_id, default_ship_to_address_id
+-- Order omissions (no employees, terms, addresses, contacts or commercial snapshots):
+--   purchase_order.buyer_id and sales_order.salesperson_id
+--   both headers: payment_term_id, payment_term_value, payment_term_text,
+--     delivery_term_id, delivery_term_value, delivery_term_text, ship_to_address_id, bill_to_address_id
+--   purchase_order.vendor_address_id, vendor_contact_id, vendor_contact_type_id,
+--     vendor_contact_name, vendor_contact_email, vendor_contact_phone
+--   sales_order.customer_contact_id, customer_contact_type_id, customer_contact_name,
+--     customer_contact_email, customer_contact_phone
+--   transfer_order_line.item_revision_id (no item revisions)
+--   receipt_line.fulfillment_line_id (no fulfillment tables)
+--
+-- Order and release quantities are non-negative. Purchase receipts and sales
+-- fulfillment may exceed the order or schedule. Transfer dispatch may exceed
+-- the plan, but cumulative transfer receipts cannot exceed dispatch.
 
 -- INCLUDING ALL copies the keys and gives each lookup its own identity sequence.
 CREATE TABLE subsidiary_status (
@@ -353,4 +367,223 @@ CREATE TABLE customer (
     type_id    integer NOT NULL REFERENCES customer_type(id),
     status_id  integer NOT NULL REFERENCES customer_status(id),
     tax_id     text
+);
+
+-- Orders and schedules. Resolve the seeded pool at insert time in each database.
+CREATE FUNCTION default_demand_pool_id() RETURNS uuid
+    LANGUAGE sql STABLE
+    RETURN (SELECT id FROM demand_pool WHERE is_default);
+
+-- The repeated site ID selects a site and checks the owning subsidiary in one FK.
+CREATE TABLE purchase_order (
+    id               uuid PRIMARY KEY DEFAULT uuidv7(),
+    number           text NOT NULL UNIQUE,
+    subsidiary_id    uuid NOT NULL,
+    type_id          integer NOT NULL REFERENCES purchase_order_type(id),
+    status_id        integer NOT NULL REFERENCES purchase_order_status(id),
+    vendor_id        uuid NOT NULL REFERENCES vendor(id),
+    site_location_id uuid NOT NULL,
+    reference_number text,
+    issued_at        timestamptz,
+    closed_at        timestamptz,
+    CONSTRAINT purchase_order_site_fk
+        FOREIGN KEY (site_location_id, site_location_id, subsidiary_id)
+        REFERENCES location(id, site_location_id, subsidiary_id),
+    UNIQUE (id, site_location_id)
+);
+CREATE INDEX purchase_order_site_idx ON purchase_order (site_location_id, status_id);
+
+CREATE TABLE purchase_order_line (
+    id                 uuid PRIMARY KEY DEFAULT uuidv7(),
+    purchase_order_id  uuid NOT NULL REFERENCES purchase_order(id),
+    line_number        integer NOT NULL,
+    number             text NOT NULL UNIQUE,
+    status_id          integer NOT NULL REFERENCES purchase_order_line_status(id),
+    item_id            uuid NOT NULL REFERENCES item(id),
+    demand_pool_id     uuid NOT NULL DEFAULT default_demand_pool_id() REFERENCES demand_pool(id),
+    description        text,
+    vendor_item_number text,
+    ordered_quantity   numeric(18, 6),
+    received_quantity  numeric(18, 6) NOT NULL DEFAULT 0,
+    uom_id             uuid NOT NULL REFERENCES unit_of_measure(id),
+    unit_price         numeric,
+    requested_at       timestamptz,
+    promised_at        timestamptz,
+    closed_at          timestamptz,
+    CONSTRAINT purchase_order_line_number_per_order UNIQUE (purchase_order_id, line_number),
+    CONSTRAINT purchase_order_line_quantities CHECK (
+        received_quantity >= 0 AND received_quantity < 'Infinity'
+        AND (ordered_quantity IS NULL OR (ordered_quantity >= 0 AND ordered_quantity < 'Infinity'))
+    )
+);
+CREATE INDEX purchase_order_line_item_idx ON purchase_order_line (item_id, status_id, purchase_order_id);
+
+-- The local release number keys also index all releases for a line, including
+-- closed and cancelled releases. The ID pairs support ownership checks.
+CREATE TABLE purchase_order_line_release (
+    id                     uuid PRIMARY KEY DEFAULT uuidv7(),
+    purchase_order_line_id uuid NOT NULL REFERENCES purchase_order_line(id),
+    release_number         integer NOT NULL,
+    number                 text NOT NULL UNIQUE,
+    reference_number       text,
+    type_id                integer NOT NULL REFERENCES purchase_order_line_release_type(id),
+    status_id              integer NOT NULL REFERENCES purchase_order_line_release_status(id),
+    scheduled_at           timestamptz NOT NULL,
+    window_end_at          timestamptz,
+    quantity               numeric(18, 6) NOT NULL CHECK (quantity >= 0 AND quantity < 'Infinity'),
+    issued_at              timestamptz,
+    CONSTRAINT purchase_release_number_per_line UNIQUE (purchase_order_line_id, release_number),
+    UNIQUE (id, purchase_order_line_id)
+);
+
+CREATE TABLE sales_order (
+    id               uuid PRIMARY KEY DEFAULT uuidv7(),
+    number           text NOT NULL UNIQUE,
+    subsidiary_id    uuid NOT NULL,
+    type_id          integer NOT NULL REFERENCES sales_order_type(id),
+    status_id        integer NOT NULL REFERENCES sales_order_status(id),
+    customer_id      uuid NOT NULL REFERENCES customer(id),
+    site_location_id uuid NOT NULL,
+    reference_number text,
+    issued_at        timestamptz,
+    closed_at        timestamptz,
+    CONSTRAINT sales_order_site_fk
+        FOREIGN KEY (site_location_id, site_location_id, subsidiary_id)
+        REFERENCES location(id, site_location_id, subsidiary_id)
+);
+CREATE INDEX sales_order_site_idx ON sales_order (site_location_id, status_id);
+
+CREATE TABLE sales_order_line (
+    id                   uuid PRIMARY KEY DEFAULT uuidv7(),
+    sales_order_id       uuid NOT NULL REFERENCES sales_order(id),
+    line_number          integer NOT NULL,
+    number               text NOT NULL UNIQUE,
+    status_id            integer NOT NULL REFERENCES sales_order_line_status(id),
+    item_id              uuid NOT NULL REFERENCES item(id),
+    demand_pool_id       uuid NOT NULL DEFAULT default_demand_pool_id() REFERENCES demand_pool(id),
+    description          text,
+    customer_item_number text,
+    ordered_quantity     numeric(18, 6),
+    fulfilled_quantity   numeric(18, 6) NOT NULL DEFAULT 0,
+    uom_id               uuid NOT NULL REFERENCES unit_of_measure(id),
+    unit_price           numeric,
+    requested_at         timestamptz,
+    promised_at          timestamptz,
+    closed_at            timestamptz,
+    CONSTRAINT sales_order_line_number_per_order UNIQUE (sales_order_id, line_number),
+    CONSTRAINT sales_order_line_quantities CHECK (
+        fulfilled_quantity >= 0 AND fulfilled_quantity < 'Infinity'
+        AND (ordered_quantity IS NULL OR (ordered_quantity >= 0 AND ordered_quantity < 'Infinity'))
+    )
+);
+CREATE INDEX sales_order_line_item_idx ON sales_order_line (item_id, status_id, sales_order_id);
+
+CREATE TABLE sales_order_line_release (
+    id                  uuid PRIMARY KEY DEFAULT uuidv7(),
+    sales_order_line_id uuid NOT NULL REFERENCES sales_order_line(id),
+    release_number      integer NOT NULL,
+    number              text NOT NULL UNIQUE,
+    reference_number    text,
+    type_id             integer NOT NULL REFERENCES sales_order_line_release_type(id),
+    status_id           integer NOT NULL REFERENCES sales_order_line_release_status(id),
+    scheduled_at        timestamptz NOT NULL,
+    window_end_at       timestamptz,
+    quantity            numeric(18, 6) NOT NULL CHECK (quantity >= 0 AND quantity < 'Infinity'),
+    issued_at           timestamptz,
+    CONSTRAINT sales_release_number_per_line UNIQUE (sales_order_line_id, release_number),
+    UNIQUE (id, sales_order_line_id)
+);
+
+CREATE TABLE transfer_order (
+    id                   uuid PRIMARY KEY DEFAULT uuidv7(),
+    number               text NOT NULL UNIQUE,
+    src_site_location_id uuid NOT NULL,
+    dst_site_location_id uuid NOT NULL,
+    type_id              integer NOT NULL REFERENCES transfer_order_type(id),
+    status_id            integer NOT NULL REFERENCES transfer_order_status(id),
+    reference_number     text,
+    issued_at            timestamptz,
+    dispatch_at          timestamptz,
+    delivery_at          timestamptz,
+    CONSTRAINT transfer_order_distinct_sites CHECK (src_site_location_id <> dst_site_location_id),
+    CONSTRAINT transfer_order_src_site_fk
+        FOREIGN KEY (src_site_location_id, src_site_location_id) REFERENCES location(id, site_location_id),
+    CONSTRAINT transfer_order_dst_site_fk
+        FOREIGN KEY (dst_site_location_id, dst_site_location_id) REFERENCES location(id, site_location_id),
+    UNIQUE (id, dst_site_location_id)
+);
+CREATE INDEX transfer_order_src_idx ON transfer_order (src_site_location_id, status_id);
+CREATE INDEX transfer_order_dst_idx ON transfer_order (dst_site_location_id, status_id);
+
+-- Only inventory-tracked items have a stock unit.
+ALTER TABLE item ADD UNIQUE (id, has_stock_uom);
+
+CREATE TABLE transfer_order_line (
+    id                 uuid PRIMARY KEY DEFAULT uuidv7(),
+    transfer_order_id  uuid NOT NULL REFERENCES transfer_order(id),
+    line_number        integer NOT NULL,
+    number             text NOT NULL UNIQUE,
+    status_id          integer NOT NULL REFERENCES transfer_order_line_status(id),
+    item_id            uuid NOT NULL,
+    demand_pool_id     uuid NOT NULL DEFAULT default_demand_pool_id() REFERENCES demand_pool(id),
+    quantity           numeric(18, 6) NOT NULL,
+    fulfilled_quantity numeric(18, 6) NOT NULL DEFAULT 0,
+    received_quantity  numeric(18, 6) NOT NULL DEFAULT 0,
+    uom_id             uuid NOT NULL REFERENCES unit_of_measure(id),
+    requires_inventory boolean GENERATED ALWAYS AS (true) STORED NOT NULL,
+    CONSTRAINT transfer_order_line_number_per_order UNIQUE (transfer_order_id, line_number),
+    CONSTRAINT transfer_order_line_item_fk
+        FOREIGN KEY (item_id, requires_inventory) REFERENCES item(id, has_stock_uom),
+    CONSTRAINT transfer_order_line_quantities CHECK (
+        quantity >= 0 AND quantity < 'Infinity'
+        AND received_quantity >= 0 AND received_quantity <= fulfilled_quantity
+        AND fulfilled_quantity < 'Infinity'
+    )
+);
+CREATE INDEX transfer_order_line_item_idx ON transfer_order_line (item_id, status_id, transfer_order_id);
+
+-- The selected document determines the only valid receiving site.
+CREATE TABLE receipt (
+    id                uuid PRIMARY KEY DEFAULT uuidv7(),
+    number            text NOT NULL UNIQUE,
+    purchase_order_id uuid,
+    transfer_order_id uuid,
+    site_location_id  uuid NOT NULL,
+    type_id           integer NOT NULL REFERENCES receipt_type(id),
+    status_id         integer NOT NULL REFERENCES receipt_status(id),
+    reference_number  text,
+    receipt_at        timestamptz,
+    is_purchase       boolean GENERATED ALWAYS AS (purchase_order_id IS NOT NULL) STORED NOT NULL,
+    UNIQUE (id, is_purchase),
+    CONSTRAINT receipt_one_source CHECK (num_nonnulls(purchase_order_id, transfer_order_id) = 1),
+    CONSTRAINT receipt_purchase_site_fk
+        FOREIGN KEY (purchase_order_id, site_location_id) REFERENCES purchase_order(id, site_location_id),
+    CONSTRAINT receipt_transfer_site_fk
+        FOREIGN KEY (transfer_order_id, site_location_id) REFERENCES transfer_order(id, dst_site_location_id)
+);
+
+-- The source kind and release ownership are local keys. Posting must also check
+-- the actual order, item UOM family and stockable location within the receipt site.
+CREATE TABLE receipt_line (
+    id                             uuid PRIMARY KEY DEFAULT uuidv7(),
+    receipt_id                     uuid NOT NULL,
+    line_number                    integer NOT NULL,
+    number                         text NOT NULL UNIQUE,
+    status_id                      integer NOT NULL REFERENCES receipt_line_status(id),
+    purchase_order_line_id         uuid REFERENCES purchase_order_line(id),
+    transfer_order_line_id         uuid REFERENCES transfer_order_line(id),
+    purchase_order_line_release_id uuid,
+    received_quantity              numeric(18, 6) NOT NULL DEFAULT 0
+        CHECK (received_quantity >= 0 AND received_quantity < 'Infinity'),
+    uom_id                         uuid NOT NULL REFERENCES unit_of_measure(id),
+    location_id                    uuid NOT NULL REFERENCES location(id),
+    is_purchase boolean GENERATED ALWAYS AS (purchase_order_line_id IS NOT NULL) STORED NOT NULL,
+    UNIQUE (receipt_id, line_number),
+    CONSTRAINT receipt_line_one_source CHECK (num_nonnulls(purchase_order_line_id, transfer_order_line_id) = 1),
+    CONSTRAINT receipt_line_source_fk FOREIGN KEY (receipt_id, is_purchase) REFERENCES receipt(id, is_purchase),
+    CONSTRAINT receipt_line_release_requires_purchase
+        CHECK (purchase_order_line_release_id IS NULL OR purchase_order_line_id IS NOT NULL),
+    CONSTRAINT receipt_line_release_fk
+        FOREIGN KEY (purchase_order_line_release_id, purchase_order_line_id)
+        REFERENCES purchase_order_line_release(id, purchase_order_line_id)
 );
