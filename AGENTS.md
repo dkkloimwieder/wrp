@@ -126,3 +126,89 @@ bd prime                # Refresh Beads context
 
 **Architecture in one line:** issues live in a local Dolt DB; sync uses `refs/dolt/data` on your git remote; `.beads/issues.jsonl` is a passive export. See https://github.com/gastownhall/beads/blob/main/docs/core-concepts/sync-concepts.md for details and anti-patterns.
 <!-- END BEADS CODEX SETUP -->
+
+## Build & Test
+
+```bash
+docker compose up -d --wait   # start Postgres 19 on 127.0.0.1:55432
+scripts/gate.sh               # fmt, clippy -D warnings, and all tests
+cargo test -p mrp-core        # pure tests, no database
+cargo test -p wamn-mrp        # database tests, need DATABASE_URL
+```
+
+- `scripts/gate.sh` starts the container and sets a default `DATABASE_URL`. The default is in `.env.example`.
+- The build needs no database. Database tests use `#[sqlx::test]`, which creates one database for each test.
+- The toolchain is stable Rust (`rust-toolchain.toml`), edition 2024.
+- If you need Python, use `uv run python`.
+
+## Architecture Overview
+
+This repository is a proof of concept of an MRP engine. MRP (material requirements planning) computes what to buy, make, and move, and when.
+
+The specification is in `docs/plan/`:
+
+- `wamn_mrp_v2_3.md` is the MRP document. It defines the engine, the `wamn_mrp` tables, and the regression table.
+- `wamn_schema_v0_101.md` is the base catalog. It defines the operational tables that the engine reads.
+
+The engine has three stages with a strict boundary:
+
+1. Extract. `wamn-mrp` reads Postgres in one `REPEATABLE READ READ ONLY` transaction and builds a `PlanningSnapshot`.
+2. Plan. `mrp-core` computes `plan(&PlanningSnapshot) -> Result<PlanningResult, PlanError>`.
+3. Persist. `wamn-mrp` assigns UUIDs, writes the `mrp_*` rows, and controls publication, acceptance, and conversion.
+
+The layout is:
+
+- `crates/mrp-core/` is the pure planning library. It has no database, no network, no clock, and no async code.
+- `crates/wamn-mrp/` is the Postgres layer and the `wamn-mrp` command.
+- `migrations/0001_*` is a stand-in subset of the base catalog. The WAMN schema replaces it later.
+- `migrations/0002_*` holds the `wamn_mrp` tables from section 3 of the MRP document.
+
+## Conventions & Patterns
+
+### Specification
+
+- Do not edit the documents in `docs/plan/`.
+- If the code and the specification disagree, the code is wrong.
+- If the specification is ambiguous, use the conservative reading and record it in the beads issue.
+
+### Determinism in mrp-core
+
+- The same snapshot gives the same result for every order of the input rows.
+- Do not let `HashMap` or `HashSet` order reach the output. Use `BTreeMap`, `BTreeSet`, or a sort with a stable key.
+- Do not read the clock or random numbers. All dates come from the snapshot.
+- Create run-local ids from sequential counters in a deterministic order.
+- `mrp-core` depends only on `rust_decimal`, `chrono`, `serde`, and `thiserror`.
+
+### Quantities and dates
+
+- A quantity is a `rust_decimal::Decimal` in the base unit of the item UOM family. Do not use floats.
+- Use checked arithmetic. Multiply before you divide.
+- Round half-up to 6 decimal places one time, at the final requirement.
+- A date is a `chrono::NaiveDate`. An unknown date is `None`.
+
+### Rust
+
+The rule ids refer to the Pragmatic Rust Guidelines.
+
+- An error is a struct with a private kind enum, a `Backtrace`, and `is_*()` helper methods (M-ERRORS-CANONICAL-STRUCTS). `PlanError` follows this rule.
+- Bad input is an error. A detected programming bug is a panic with a helpful message (M-PANIC-ON-BUG, M-PANIC-MESSAGE).
+- Use `assert!` with a message for internal invariants. Do not use `unwrap` or `expect` on values that come from input.
+- If the code has no receiver, use a regular function (M-REGULAR-FN).
+- Do not define a prelude and do not use glob re-exports (M-NO-PRELUDE, M-NO-GLOB-REEXPORTS).
+- Override a lint with `#[expect(..., reason = "...")]`, not with `#[allow]` (M-LINT-OVERRIDE-EXPECT).
+- Each public type implements `Debug` (M-PUBLIC-DEBUG).
+- Each public item has rustdoc. The first sentence is one line (M-FIRST-DOC-SENTENCE).
+- Test helpers that other crates use are behind the `test-util` feature (M-TEST-UTIL).
+- Integration tests are in `tests/` (M-INTEGRATION-TESTS).
+- A test asserts behavior, not a copy of the implementation (M-TAUTOLOGICAL-TESTS).
+- Name each regression test after its row in the MRP document: `row_NN_*`.
+- Use `TryFrom` for a narrowing cast, not `as`.
+- Library code does not print (M-LOG-NOT-PRINT). The `wamn-mrp` command prints its results.
+- The `wamn-mrp` library has its own error struct. The command can use `anyhow` (M-APP-ERROR).
+
+### Database
+
+- Use sqlx with runtime queries. Do not use `sqlx::query!` or other macros that need a database at build time.
+- In the stand-in tables, keep the names, types, and lookup conventions of the base catalog.
+- Take row locks in one fixed order. Lock `mrp_planning_control` first.
+- Convert each quantity to the family base unit during extraction, before aggregation.
