@@ -37,6 +37,12 @@ enum Kind {
     },
     #[error("missing effective route for {0:?}")]
     MissingRoute(NodeKey),
+    #[error("ambiguous effective route for {0:?}")]
+    AmbiguousRoute(NodeKey),
+    #[error("missing planning policy for {0:?}")]
+    MissingPolicy(NodeKey),
+    #[error("invalid {field} for {key}")]
+    InvalidSnapshot { field: &'static str, key: String },
     #[error("decimal overflow during {0}")]
     ArithmeticOverflow(&'static str),
     #[error("division by zero in {0}")]
@@ -105,6 +111,21 @@ pub(crate) fn scheduling_conflict(
 /// Report an auto-planned item and site with no effective route.
 pub(crate) fn missing_route(node: NodeKey) -> PlanError {
     capture(Kind::MissingRoute(node))
+}
+
+pub(crate) fn ambiguous_route(node: NodeKey) -> PlanError {
+    capture(Kind::AmbiguousRoute(node))
+}
+
+pub(crate) fn missing_policy(node: NodeKey) -> PlanError {
+    capture(Kind::MissingPolicy(node))
+}
+
+pub(crate) fn invalid_snapshot(field: &'static str, key: impl fmt::Debug) -> PlanError {
+    capture(Kind::InvalidSnapshot {
+        field,
+        key: format!("{key:?}"),
+    })
 }
 
 pub(crate) fn arithmetic_overflow(operation: &'static str) -> PlanError {
@@ -225,10 +246,43 @@ impl PlanError {
         matches!(self.kind, Kind::MissingRoute(_))
     }
 
-    /// Item and site lacking an effective route, when applicable.
+    /// Whether more than one route covers the calculation interval.
+    pub fn is_ambiguous_route(&self) -> bool {
+        matches!(self.kind, Kind::AmbiguousRoute(_))
+    }
+
+    /// Whether a required item and site have no planning policy.
+    pub fn is_missing_policy(&self) -> bool {
+        matches!(self.kind, Kind::MissingPolicy(_))
+    }
+
+    /// Whether a snapshot field or relationship failed a consistency check.
+    pub fn is_invalid_snapshot(&self) -> bool {
+        matches!(self.kind, Kind::InvalidSnapshot { .. })
+    }
+
+    /// Failed consistency check and the diagnostic key of the offending row.
+    pub fn invalid_snapshot(&self) -> Option<(&'static str, &str)> {
+        match &self.kind {
+            Kind::InvalidSnapshot { field, key } => Some((field, key)),
+            _ => None,
+        }
+    }
+
+    /// Quantity field and value that violated a sign constraint.
+    pub fn invalid_quantity(&self) -> Option<(&'static str, Decimal)> {
+        match self.kind {
+            Kind::InvalidQuantity { field, value } => Some((field, value)),
+            _ => None,
+        }
+    }
+
+    /// Item and site with a missing policy or a route selection error.
     pub fn node(&self) -> Option<&NodeKey> {
         match &self.kind {
-            Kind::MissingRoute(node) => Some(node),
+            Kind::MissingRoute(node) | Kind::AmbiguousRoute(node) | Kind::MissingPolicy(node) => {
+                Some(node)
+            }
             _ => None,
         }
     }

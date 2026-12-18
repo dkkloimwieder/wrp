@@ -20,17 +20,11 @@ pub struct LotBounds {
 ///
 /// An [infeasible lot error](PlanError::is_infeasible_lot) identifies the source.
 pub fn validate(source: &ItemSource) -> Result<LotBounds, PlanError> {
+    validate_constraints(source)?;
     let min = source.min_order_qty;
     let max = source.max_order_qty;
     let multiple = source.order_multiple;
     let infeasible = || error::infeasible_lot(source.id.clone());
-
-    if min < Decimal::ZERO
-        || max.is_some_and(|cap| cap <= Decimal::ZERO || cap < min)
-        || multiple.is_some_and(|m| m <= Decimal::ZERO)
-    {
-        return Err(infeasible());
-    }
 
     let (lower, upper) = if let Some(m) = multiple {
         let upper = max.map(|cap| floor_to_multiple(cap, m)).transpose()?;
@@ -49,6 +43,19 @@ pub fn validate(source: &ItemSource) -> Result<LotBounds, PlanError> {
         upper,
         multiple,
     })
+}
+
+// Section 3.1 also constrains inactive sources, even when no lot will be split.
+pub(crate) fn validate_constraints(source: &ItemSource) -> Result<(), PlanError> {
+    if source.min_order_qty < Decimal::ZERO
+        || source
+            .max_order_qty
+            .is_some_and(|cap| cap <= Decimal::ZERO || cap < source.min_order_qty)
+        || source.order_multiple.is_some_and(|m| m <= Decimal::ZERO)
+    {
+        return Err(error::infeasible_lot(source.id.clone()));
+    }
+    Ok(())
 }
 
 impl LotBounds {

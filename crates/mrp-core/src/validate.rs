@@ -1,0 +1,480 @@
+//! Consistency checks for normalized snapshot rows and their relationships.
+
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+
+use rust_decimal::Decimal;
+
+use crate::{
+    BomRevisionDef, DemandRef, EnabledSupply, ExtKey, ItemPlanningPolicy, ItemSource,
+    LotSizingRule, NodeKey, OrderType, PlanError, PlanningMethod, PlanningSnapshot, PoolNodeKey,
+    SourceType, SupplyKind, SupplyRef, error, graph, lot_sizing, qty, schedule::CalendarIndex,
+};
+
+/// Validates a snapshot and checks its sourcing graph for cycles.
+///
+/// Checks run in a fixed order, with rows ordered by business key. Subsidiary
+/// scope limits required policies and routes. Supplied rows must still satisfy
+/// their own constraints and allocation references across the whole snapshot.
+pub fn validate(snapshot: &PlanningSnapshot) -> Result<(), PlanError> {
+    if !(snapshot.as_of_date..=snapshot.calc_horizon_date).contains(&snapshot.display_horizon_date)
+    {
+        return Err(error::invalid_snapshot(
+            "planning horizon",
+            (
+                snapshot.as_of_date,
+                snapshot.display_horizon_date,
+                snapshot.calc_horizon_date,
+            ),
+        ));
+    }
+    let calendars = CalendarIndex::new(snapshot)?;
+    calendars.validate()?;
+    validate_master_data(snapshot, &calendars)?;
+    validate_occurrences(snapshot, &calendars)?;
+    graph::build(snapshot)?;
+    Ok(())
+}
+
+// Defer reporting until every key has been seen so that multiple duplicates
+// cannot change which error is returned when extraction order changes.
+fn unique<K: Ord + Clone, V>(
+    rows: impl Iterator<Item = (K, V)>,
+    duplicate: impl FnOnce(&K) -> PlanError,
+) -> Result<BTreeMap<K, V>, PlanError> {
+    let mut index = BTreeMap::new();
+    let repeated = rows
+        .filter_map(|(key, row)| match index.entry(key) {
+            Entry::Occupied(entry) => Some(entry.key().clone()),
+            Entry::Vacant(entry) => {
+                entry.insert(row);
+                None
+            }
+        })
+        .min();
+    if let Some(key) = repeated {
+        return Err(duplicate(&key));
+    }
+    Ok(index)
+}
+
+fn node(item: &ExtKey, site: &ExtKey) -> NodeKey {
+    NodeKey {
+        item_id: item.clone(),
+        site_location_id: site.clone(),
+    }
+}
+
+fn validate_master_data(
+    snapshot: &PlanningSnapshot,
+    calendars: &CalendarIndex<'_>,
+) -> Result<(), PlanError> {
+    let policies = unique(
+        snapshot
+            .policies
+            .iter()
+            .map(|p| (node(&p.item_id, &p.site_location_id), p)),
+        |key| error::duplicate_key("policy", &ExtKey(format!("{key:?}"))),
+    )?;
+    let sources = unique(snapshot.sources.iter().map(|s| (&s.id, s)), |id| {
+        error::duplicate_key("source", id)
+    })?;
+    let revisions = unique(snapshot.boms.iter().map(|b| (&b.id, b)), |id| {
+        error::duplicate_key("BOM revision", id)
+    })?;
+    let foreign: BTreeSet<_> = snapshot
+        .sites
+        .iter()
+        .filter(|s| {
+            snapshot
+                .scope_subsidiary_id
+                .as_ref()
+                .is_some_and(|scope| scope != &s.subsidiary_id)
+        })
+        .map(|s| &s.site_location_id)
+        .collect();
+
+    for (key, policy) in &policies {
+        calendars.site(&key.site_location_id)?;
+        validate_policy(key, policy)?;
+    }
+
+    let mut routes = BTreeMap::<NodeKey, Vec<&ItemSource>>::new();
+    for source in sources.into_values() {
+        validate_source(source, calendars)?;
+        if source.active && graph::intersects_horizon(source, snapshot) {
+            let key = node(&source.item_id, &source.site_location_id);
+            routes.entry(key).or_default().push(source);
+        }
+    }
+
+    let mut required: BTreeSet<_> = snapshot
+        .demands
+        .iter()
+        .map(|row| &row.node)
+        .chain(snapshot.supplies.iter().map(|row| &row.node))
+        .chain(snapshot.opening_stock.iter().map(|row| &row.node))
+        .chain(snapshot.blocked_inventory.iter().map(|row| &row.node))
+        .map(|n| node(&n.item_id, &n.site_location_id))
+        .collect();
+    let mut checked_revisions = BTreeSet::new();
+    for (key, policy) in &policies {
+        if foreign.contains(&key.site_location_id) || !policy.requires_route() {
+            continue;
+        }
+        let candidates = routes.get(key).map(Vec::as_slice).unwrap_or_default();
+        let source = select_route(snapshot, key, policy.phantom, candidates)?;
+        if let Some(origin) = &source.src_site_location_id {
+            required.insert(node(&key.item_id, origin));
+        }
+        if source.source_type == SourceType::Make {
+            // A shared revision can serve parents with different stock rates.
+            let revision = validate_make(key, source, &revisions)?;
+            if checked_revisions.insert(&revision.id) {
+                validate_components(revision)?;
+                required.extend(
+                    revision
+                        .components
+                        .iter()
+                        .map(|line| node(&line.component_item_id, &revision.site_location_id)),
+                );
+            }
+        }
+    }
+    for key in required {
+        calendars.site(&key.site_location_id)?;
+        if !foreign.contains(&key.site_location_id) && !policies.contains_key(&key) {
+            return Err(error::missing_policy(key));
+        }
+    }
+    Ok(())
+}
+
+fn select_route<'a>(
+    snapshot: &PlanningSnapshot,
+    key: &NodeKey,
+    phantom: bool,
+    candidates: &[&'a ItemSource],
+) -> Result<&'a ItemSource, PlanError> {
+    // Even a single shared day with another route makes selection ambiguous.
+    let source = match candidates {
+        [] => return Err(error::missing_route(key.clone())),
+        [one] => *one,
+        _ => return Err(error::ambiguous_route(key.clone())),
+    };
+    if source
+        .effective_at
+        .is_some_and(|start| start > snapshot.as_of_date)
+        || source
+            .expiration_at
+            .is_some_and(|end| end < snapshot.calc_horizon_date)
+        || (phantom && source.source_type != SourceType::Make)
+    {
+        return Err(error::missing_route(key.clone()));
+    }
+    Ok(source)
+}
+
+fn validate_policy(key: &NodeKey, p: &ItemPlanningPolicy) -> Result<(), PlanError> {
+    use LotSizingRule::{Foq, MinMax, Poq};
+    let invalid = |field| error::invalid_snapshot(field, key);
+    if p.fixed_order_qty.is_some_and(|q| q <= Decimal::ZERO)
+        || (p.lot_sizing_rule == Foq && p.fixed_order_qty.is_none())
+    {
+        return Err(invalid("fixed_order_qty"));
+    }
+    if p.period_order_days == Some(0) || (p.lot_sizing_rule == Poq && p.period_order_days.is_none())
+    {
+        return Err(invalid("period_order_days"));
+    }
+    if p.safety_stock_qty < Decimal::ZERO {
+        return Err(invalid("safety_stock_qty"));
+    }
+    if p.reorder_point_qty.is_some_and(|q| q < Decimal::ZERO)
+        || (p.planning_method == PlanningMethod::Rop && p.reorder_point_qty.is_none())
+    {
+        return Err(invalid("reorder_point_qty"));
+    }
+    if (p.lot_sizing_rule == MinMax && p.max_stock_qty.is_none())
+        || p.max_stock_qty
+            .zip(p.reorder_point_qty)
+            .is_some_and(|(max, point)| max <= point)
+    {
+        return Err(invalid("max_stock_qty"));
+    }
+    if (p.planning_method == PlanningMethod::Mrp && p.lot_sizing_rule == MinMax)
+        || (p.planning_method == PlanningMethod::Rop && !matches!(p.lot_sizing_rule, Foq | MinMax))
+    {
+        return Err(invalid("lot_sizing_rule"));
+    }
+    if p.pool_isolated && p.planning_method == PlanningMethod::Rop {
+        return Err(invalid("pool_isolated"));
+    }
+    Ok(())
+}
+
+fn validate_source(s: &ItemSource, calendars: &CalendarIndex<'_>) -> Result<(), PlanError> {
+    if s.expiration_at
+        .zip(s.effective_at)
+        .is_some_and(|(end, start)| end < start)
+    {
+        return Err(error::invalid_snapshot("expiration_at", &s.id));
+    }
+    let no_bom = s.bom_id.is_none() && s.bom_revision_id.is_none();
+    let valid = match s.source_type {
+        SourceType::Buy => s.vendor_id.is_some() && s.src_site_location_id.is_none() && no_bom,
+        SourceType::Make => {
+            s.bom_id.is_some() && s.vendor_id.is_none() && s.src_site_location_id.is_none()
+        }
+        SourceType::Transfer => {
+            s.src_site_location_id
+                .as_ref()
+                .is_some_and(|origin| origin != &s.site_location_id)
+                && s.vendor_id.is_none()
+                && no_bom
+        }
+    };
+    if !valid {
+        return Err(error::invalid_snapshot("source fields", &s.id));
+    }
+    calendars.site(&s.site_location_id)?;
+    if let Some(origin) = &s.src_site_location_id {
+        calendars.site(origin)?;
+    }
+    if let Some(id) = &s.vendor_calendar_id {
+        calendars.calendar(id)?;
+    }
+    if s.active {
+        lot_sizing::validate(s)?;
+    } else {
+        lot_sizing::validate_constraints(s)?;
+    }
+    Ok(())
+}
+
+fn validate_make<'a>(
+    key: &NodeKey,
+    source: &ItemSource,
+    revisions: &BTreeMap<&ExtKey, &'a BomRevisionDef>,
+) -> Result<&'a BomRevisionDef, PlanError> {
+    let revision = source
+        .bom_revision_id
+        .as_ref()
+        .and_then(|id| revisions.get(id))
+        .ok_or_else(|| error::missing_route(key.clone()))?;
+    if Some(&revision.bom_id) != source.bom_id.as_ref()
+        || revision.site_location_id != key.site_location_id
+    {
+        return Err(error::invalid_snapshot("bom_revision_id", &source.id));
+    }
+    let rate = source
+        .parent_stock_rate
+        .ok_or_else(|| error::invalid_snapshot("parent_stock_rate", &source.id))?;
+    positive("parent_stock_rate", rate)?;
+    Ok(revision)
+}
+
+fn validate_components(revision: &BomRevisionDef) -> Result<(), PlanError> {
+    let mut lines: Vec<_> = revision.components.iter().collect();
+    lines.sort_unstable_by_key(|line| {
+        (
+            &line.bom_operation_line_id,
+            &line.component_item_id,
+            line.quantity_per_unit,
+            line.comp_rate,
+            line.scrap_allowance_rate,
+        )
+    });
+    for line in lines {
+        positive("quantity_per_unit", line.quantity_per_unit)?;
+        positive("comp_rate", line.comp_rate)?;
+        nonnegative("scrap_allowance_rate", line.scrap_allowance_rate)?;
+    }
+    Ok(())
+}
+
+fn positive(field: &'static str, value: Decimal) -> Result<(), PlanError> {
+    if value <= Decimal::ZERO {
+        return Err(error::invalid_quantity(field, value.normalize()));
+    }
+    Ok(())
+}
+
+fn nonnegative(field: &'static str, value: Decimal) -> Result<(), PlanError> {
+    if value < Decimal::ZERO {
+        return Err(error::invalid_quantity(field, value.normalize()));
+    }
+    Ok(())
+}
+
+type Balance<'a> = (&'a PoolNodeKey, Decimal);
+
+fn validate_enabled_supply(
+    demand: &DemandRef,
+    enabled: Option<&EnabledSupply>,
+    supplies: &BTreeMap<SupplyRef, Balance<'_>>,
+) -> Result<(), PlanError> {
+    let required = match demand {
+        DemandRef::WorkOrderOperationLine(_) => Some(SupplyKind::WorkOrder),
+        DemandRef::TransferOrderLine(_) => Some(SupplyKind::TransferAwaitingDispatch),
+        DemandRef::CommitmentLine(_) => Some(SupplyKind::Commitment),
+        DemandRef::PlannedWorkOrder(_) | DemandRef::PlannedTransferOrder(_) => {
+            return Err(error::invalid_snapshot("demand type", demand));
+        }
+        DemandRef::SalesOrderLine(_)
+        | DemandRef::SalesOrderLineRelease(_)
+        | DemandRef::Forecast(_) => None,
+    };
+    let invalid = || error::invalid_snapshot("enables_supply", demand);
+    let (kind, id) = match enabled {
+        Some(EnabledSupply::WorkOrder(id)) => (SupplyKind::WorkOrder, id),
+        Some(EnabledSupply::TransferAwaitingDispatch(id)) => {
+            (SupplyKind::TransferAwaitingDispatch, id)
+        }
+        Some(EnabledSupply::Commitment(id)) => (SupplyKind::Commitment, id),
+        None if required.is_none() => return Ok(()),
+        None | Some(EnabledSupply::PlannedOrder(_)) => return Err(invalid()),
+    };
+    if required.is_some_and(|expected| expected != kind)
+        || !supplies.contains_key(&SupplyRef::External {
+            kind,
+            id: id.clone(),
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn supply_balances<'a>(
+    snapshot: &'a PlanningSnapshot,
+    calendars: &CalendarIndex<'_>,
+) -> Result<BTreeMap<SupplyRef, Balance<'a>>, PlanError> {
+    let receipts = unique(
+        snapshot.supplies.iter().map(|s| ((s.kind, &s.id), s)),
+        |key| error::duplicate_key("supply", &ExtKey(format!("{key:?}"))),
+    )?;
+    // Both reserved stock classes use one permanent inventory ID namespace.
+    let inventory = snapshot
+        .opening_stock
+        .iter()
+        .flat_map(|stock| {
+            stock
+                .hard_inventory
+                .iter()
+                .map(|(id, qty)| (id, (&stock.node, *qty)))
+        })
+        .chain(
+            snapshot
+                .blocked_inventory
+                .iter()
+                .map(|row| (&row.inventory_id, (&row.node, row.quantity))),
+        );
+    let inventory = unique(inventory, |id| error::duplicate_key("inventory", id))?;
+
+    let mut free: Vec<_> = snapshot
+        .opening_stock
+        .iter()
+        .map(|s| (&s.node, s.free_qty))
+        .collect();
+    free.sort_unstable();
+    for (_, qty) in free {
+        nonnegative("free_qty", qty)?;
+    }
+
+    let mut balances = BTreeMap::new();
+    for (id, (node, qty)) in inventory {
+        nonnegative("inventory quantity", qty)?;
+        balances.insert(
+            SupplyRef::HardInventory {
+                inventory_id: id.clone(),
+            },
+            (node, qty),
+        );
+    }
+    for ((kind, id), receipt) in receipts {
+        if matches!(kind, SupplyKind::Inventory | SupplyKind::PlannedOrder) {
+            return Err(error::invalid_snapshot("supply kind", id));
+        }
+        let transfer = matches!(
+            kind,
+            SupplyKind::TransferInTransit | SupplyKind::TransferAwaitingDispatch
+        ) || (kind == SupplyKind::Commitment
+            && receipt.commitment_order_type == Some(OrderType::Transfer));
+        if let Some(origin) = &receipt.src_site_location_id {
+            calendars.site(origin)?;
+        } else if transfer {
+            return Err(error::missing_calendar("dispatch site", id));
+        }
+        nonnegative("remaining_qty", receipt.remaining_qty)?;
+        balances.insert(
+            SupplyRef::External {
+                kind,
+                id: id.clone(),
+            },
+            (&receipt.node, receipt.remaining_qty),
+        );
+    }
+    Ok(balances)
+}
+
+fn validate_occurrences(
+    snapshot: &PlanningSnapshot,
+    calendars: &CalendarIndex<'_>,
+) -> Result<(), PlanError> {
+    let mut supplies = supply_balances(snapshot, calendars)?;
+    let demands = unique(snapshot.demands.iter().map(|d| (&d.demand, d)), |key| {
+        error::duplicate_key("demand", &ExtKey(format!("{key:?}")))
+    })?;
+    let mut needs = BTreeMap::new();
+    for (&id, row) in &demands {
+        positive("demand quantity", row.quantity)?;
+        validate_enabled_supply(id, row.enables_supply.as_ref(), &supplies)?;
+        if let Some(parent) = &row.parent
+            && !demands.contains_key(parent)
+        {
+            return Err(error::invalid_snapshot("parent", id));
+        }
+        needs.insert(id, (&row.node, row.quantity));
+    }
+    validate_allocations(snapshot, &mut supplies, &mut needs)
+}
+
+fn validate_allocations(
+    snapshot: &PlanningSnapshot,
+    supplies: &mut BTreeMap<SupplyRef, Balance<'_>>,
+    demands: &mut BTreeMap<&DemandRef, Balance<'_>>,
+) -> Result<(), PlanError> {
+    // Portions of a split line share an ID. Include both endpoints and the
+    // quantity so the first failing portion is independent of input order.
+    let mut portions: Vec<_> = snapshot.hard_allocations.iter().collect();
+    portions.sort_unstable_by_key(|a| (&a.allocation_line_id, &a.supply, &a.demand, a.open_qty));
+    for a in portions {
+        positive("open_qty", a.open_qty)?;
+        let invalid = |field| error::invalid_snapshot(field, &a.allocation_line_id);
+        let (origin, supply) = supplies
+            .get_mut(&a.supply)
+            .ok_or_else(|| invalid("allocation supply"))?;
+        let (destination, demand) = demands
+            .get_mut(&a.demand)
+            .ok_or_else(|| invalid("allocation demand"))?;
+        if origin != destination {
+            return Err(invalid("allocation item, site or pool"));
+        }
+        // Subtract from both balances instead of summing beyond Decimal::MAX.
+        if a.open_qty > *supply {
+            return Err(error::invalid_snapshot(
+                "supply allocation total",
+                &a.supply,
+            ));
+        }
+        if a.open_qty > *demand {
+            return Err(error::invalid_snapshot(
+                "demand allocation total",
+                &a.demand,
+            ));
+        }
+        *supply = qty::checked_sub(*supply, a.open_qty)?;
+        *demand = qty::checked_sub(*demand, a.open_qty)?;
+    }
+    Ok(())
+}

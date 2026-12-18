@@ -148,6 +148,14 @@ pub struct ItemPlanningPolicy {
     pub forecast_consume_fwd_days: u32,
 }
 
+impl ItemPlanningPolicy {
+    /// Whether planning needs a route to replenish or expand this node.
+    pub(crate) fn requires_route(&self) -> bool {
+        !self.requires_engineering_def
+            && (self.phantom || self.planning_method != PlanningMethod::None)
+    }
+}
+
 /// Route used to replenish an item at a site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -68,7 +68,19 @@ impl<'a> CalendarIndex<'a> {
         })
     }
 
-    fn calendar(&self, id: &ExtKey) -> Result<Calendar<'a>, PlanError> {
+    pub(crate) fn validate(&self) -> Result<(), PlanError> {
+        for def in self.calendars.values() {
+            if !(1..=127).contains(&def.workday_mask) {
+                return Err(error::invalid_snapshot("workday_mask", &def.id));
+            }
+        }
+        for id in self.sites.values() {
+            self.calendar(id)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn calendar(&self, id: &ExtKey) -> Result<Calendar<'a>, PlanError> {
         self.calendars
             .get(id)
             .map(|def| Calendar::new(def))

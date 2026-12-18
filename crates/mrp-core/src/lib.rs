@@ -13,6 +13,7 @@ pub mod qty;
 mod result;
 pub mod schedule;
 mod snapshot;
+mod validate;
 
 #[doc(inline)]
 pub use calendar::Calendar;
@@ -34,3 +35,5 @@ pub use snapshot::{
     HardAllocation, ItemPlanningPolicy, ItemSource, LotSizingRule, OpeningStock, PlanningMethod,
     PlanningSnapshot, SafetyStockPolicy, SiteDef, SourceType, SupplyOccurrence,
 };
+#[doc(inline)]
+pub use validate::validate;

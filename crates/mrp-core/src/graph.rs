@@ -29,7 +29,7 @@ fn node(item: &ExtKey, site: &ExtKey) -> NodeKey {
     }
 }
 
-fn intersects_horizon(source: &ItemSource, snapshot: &PlanningSnapshot) -> bool {
+pub(crate) fn intersects_horizon(source: &ItemSource, snapshot: &PlanningSnapshot) -> bool {
     let start = snapshot.as_of_date;
     let end = snapshot.calc_horizon_date;
     start.max(source.effective_at.unwrap_or(start)) <= end.min(source.expiration_at.unwrap_or(end))
@@ -108,7 +108,7 @@ fn snapshot_nodes(
 /// Builds the sourcing graph for the inclusive calculation interval.
 ///
 /// Scoped runs omit nodes and sources at sites owned by other subsidiaries.
-/// Engineering holds keep incoming demand but skip generic make routes.
+/// Only automatically planned or phantom nodes off engineering hold expand BOMs.
 /// Repeated in-scope source IDs fail before any routes are resolved.
 ///
 /// A route that cannot resolve its components or dispatch scope returns a
@@ -151,10 +151,10 @@ pub fn build(snapshot: &PlanningSnapshot) -> Result<SourcingGraph, PlanError> {
             .filter(|b| in_scope(&b.site_location_id))
             .map(|bom| (&bom.id, bom)),
     );
-    let held: BTreeSet<_> = snapshot
+    let expand: BTreeSet<_> = snapshot
         .policies
         .iter()
-        .filter(|p| p.requires_engineering_def && in_scope(&p.site_location_id))
+        .filter(|p| p.requires_route() && in_scope(&p.site_location_id))
         .map(|p| node(&p.item_id, &p.site_location_id))
         .collect();
     for source in sources.into_values().flatten() {
@@ -166,7 +166,7 @@ pub fn build(snapshot: &PlanningSnapshot) -> Result<SourcingGraph, PlanError> {
         match source.source_type {
             SourceType::Buy => {}
             SourceType::Make => {
-                if held.contains(&parent) {
+                if !expand.contains(&parent) {
                     continue;
                 }
                 let Some(id) = &source.bom_revision_id else {
