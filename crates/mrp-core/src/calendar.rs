@@ -69,10 +69,30 @@ impl<'a> Calendar<'a> {
         destination: &Calendar<'_>,
         start: NaiveDate,
     ) -> Result<NaiveDate, PlanError> {
-        search(start, 0, NaiveDate::succ_opt, |date| {
+        self.find_common_day(destination, start, NaiveDate::succ_opt)
+            .ok_or_else(|| {
+                error::scheduling_conflict(self.def.id.clone(), destination.def.id.clone())
+            })
+    }
+
+    /// Finds the last shared working day in the backward window, if any.
+    pub(crate) fn prev_common_working_day(
+        &self,
+        destination: &Calendar<'_>,
+        deadline: NaiveDate,
+    ) -> Option<NaiveDate> {
+        self.find_common_day(destination, deadline, NaiveDate::pred_opt)
+    }
+
+    fn find_common_day(
+        &self,
+        destination: &Calendar<'_>,
+        start: NaiveDate,
+        step: fn(&NaiveDate) -> Option<NaiveDate>,
+    ) -> Option<NaiveDate> {
+        search(start, 0, step, |date| {
             self.is_working_day(date) && destination.is_working_day(date)
         })
-        .ok_or_else(|| error::scheduling_conflict(self.def.id.clone(), destination.def.id.clone()))
     }
 }
 

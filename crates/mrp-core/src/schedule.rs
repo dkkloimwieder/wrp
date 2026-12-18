@@ -1,0 +1,540 @@
+//! Section 4.1 order timing and forward steps for dependency propagation.
+
+use std::collections::BTreeMap;
+
+use chrono::{Days, NaiveDate};
+
+use crate::{
+    Calendar, CalendarDef, ExtKey, ItemSource, PlanError, PlanningSnapshot, SourceType, error,
+};
+
+/// Nominal order dates before input delays are propagated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Schedule {
+    /// Latest feasible release, or the estimate if no prior common day was found.
+    pub required_release_date: NaiveDate,
+    /// Attainable production start, procurement release or dispatch.
+    pub release_date: NaiveDate,
+    /// Physical receipt at the destination.
+    pub receipt_date: NaiveDate,
+    /// First usable date after goods processing.
+    pub available_date: NaiveDate,
+    /// Whether the required release precedes the snapshot date.
+    pub past_due: bool,
+}
+
+/// Calendar lookups shared by all orders in a snapshot.
+#[derive(Debug)]
+pub struct CalendarIndex<'a> {
+    as_of_date: NaiveDate,
+    sites: BTreeMap<&'a ExtKey, &'a ExtKey>,
+    calendars: BTreeMap<&'a ExtKey, &'a CalendarDef>,
+}
+
+fn unique_index<'a, V>(
+    entity: &'static str,
+    rows: impl Iterator<Item = (&'a ExtKey, &'a V)>,
+) -> Result<BTreeMap<&'a ExtKey, &'a V>, PlanError> {
+    let mut index = BTreeMap::new();
+    // Report the smallest duplicate even when several keys are repeated.
+    let duplicate = rows
+        .filter_map(|(id, value)| index.insert(id, value).map(|_| id))
+        .min();
+    if let Some(id) = duplicate {
+        return Err(error::duplicate_key(entity, id));
+    }
+    Ok(index)
+}
+
+impl<'a> CalendarIndex<'a> {
+    /// Indexes the snapshot without copying calendar exceptions.
+    ///
+    /// Returns a [duplicate key error](PlanError::is_duplicate_key) for repeated
+    /// site or calendar IDs.
+    pub fn new(snapshot: &'a PlanningSnapshot) -> Result<Self, PlanError> {
+        Ok(Self {
+            as_of_date: snapshot.as_of_date,
+            sites: unique_index(
+                "site",
+                snapshot
+                    .sites
+                    .iter()
+                    .map(|site| (&site.site_location_id, &site.calendar_id)),
+            )?,
+            calendars: unique_index(
+                "calendar",
+                snapshot.calendars.iter().map(|def| (&def.id, def)),
+            )?,
+        })
+    }
+
+    fn calendar(&self, id: &ExtKey) -> Result<Calendar<'a>, PlanError> {
+        self.calendars
+            .get(id)
+            .map(|def| Calendar::new(def))
+            .ok_or_else(|| error::missing_calendar("calendar", id))
+    }
+
+    /// Resolves the working calendar for a producing, dispatch or receiving site.
+    pub fn site(&self, site: &ExtKey) -> Result<Calendar<'a>, PlanError> {
+        let id = self
+            .sites
+            .get(site)
+            .ok_or_else(|| error::missing_calendar("site", site))?;
+        self.calendar(id)
+    }
+
+    /// Resolves the release and receipt calendars for a new order.
+    pub fn for_source(&self, source: &ItemSource) -> Result<Route<'a>, PlanError> {
+        let site = &source.site_location_id;
+        let destination = self.site(site)?;
+        let release = match source.source_type {
+            SourceType::Buy => match &source.vendor_calendar_id {
+                Some(id) => self.calendar(id)?,
+                None => self.site(site)?,
+            },
+            SourceType::Make => self.site(site)?,
+            SourceType::Transfer => {
+                let origin = source
+                    .src_site_location_id
+                    .as_ref()
+                    .ok_or_else(|| error::missing_calendar("dispatch site", &source.id))?;
+                self.site(origin)?
+            }
+        };
+        Ok(Route {
+            as_of_date: self.as_of_date,
+            kind: source.source_type,
+            lead: source.lead_time_days,
+            release,
+            destination,
+        })
+    }
+}
+
+/// Timing of one source using the snapshot's planning date.
+#[derive(Debug)]
+pub struct Route<'a> {
+    as_of_date: NaiveDate,
+    kind: SourceType,
+    lead: u32,
+    release: Calendar<'a>,
+    destination: Calendar<'a>,
+}
+
+impl Route<'_> {
+    /// Schedules as late as possible, recovering forward from day zero if needed.
+    pub fn schedule(&self, need_date: NaiveDate, gr_days: u32) -> Result<Schedule, PlanError> {
+        let required_release_date = self.backward(need_date, gr_days)?;
+        Ok(Schedule {
+            required_release_date,
+            past_due: required_release_date < self.as_of_date,
+            ..self.forward(required_release_date.max(self.as_of_date), gr_days)?
+        })
+    }
+
+    fn backward(&self, need_date: NaiveDate, gr_days: u32) -> Result<NaiveDate, PlanError> {
+        let deadline = self.destination.prev_working_day(need_date)?;
+        let receipt = self.destination.sub_working_days(deadline, gr_days)?;
+        let estimate = match self.kind {
+            // With zero transit the receipt deadline is the uncorrected
+            // estimate. Only the forward search can rule out dispatch.
+            SourceType::Transfer if self.lead == 0 => self
+                .release
+                .prev_common_working_day(&self.destination, receipt)
+                .unwrap_or(receipt),
+            SourceType::Transfer => {
+                let dispatch = receipt
+                    .checked_sub_days(Days::new(self.lead.into()))
+                    .ok_or_else(error::transit_out_of_range)?;
+                self.release.prev_working_day(dispatch)?
+            }
+            SourceType::Buy | SourceType::Make => {
+                self.release.sub_working_days(receipt, self.lead)?
+            }
+        };
+
+        // A positive offset from a closed vendor date counts the preceding
+        // working day as day one. The estimate can then be one release too late,
+        // even beyond the representable date range when scheduled forward.
+        if self.kind == SourceType::Buy
+            && self.lead > 0
+            && !self.release.is_working_day(receipt)
+            && !self
+                .forward(estimate, gr_days)
+                .is_ok_and(|o| o.available_date <= need_date)
+        {
+            return self.release.sub_working_days(estimate, 1);
+        }
+        Ok(estimate)
+    }
+
+    /// Returns the earliest availability of an order released from day zero.
+    pub fn attainable_day(&self, gr_days: u32) -> Result<NaiveDate, PlanError> {
+        Ok(self.forward(self.as_of_date, gr_days)?.available_date)
+    }
+
+    fn forward(&self, start: NaiveDate, gr_days: u32) -> Result<Schedule, PlanError> {
+        let (release_date, receipt_date) = run(
+            self.kind,
+            &self.release,
+            &self.destination,
+            start,
+            self.lead,
+        )?;
+        Ok(Schedule {
+            required_release_date: release_date,
+            release_date,
+            receipt_date,
+            available_date: add_gr_days(&self.destination, receipt_date, gr_days)?,
+            past_due: false,
+        })
+    }
+}
+
+/// Returns physical receipt from an earliest start and the remaining run duration.
+///
+/// Pass the original order's calendars and duration for existing supply.
+/// A closed start moves to the next feasible release before the run begins.
+pub fn add_run_days(
+    kind: SourceType,
+    release: &Calendar<'_>,
+    destination: &Calendar<'_>,
+    start: NaiveDate,
+    run_days: u32,
+) -> Result<NaiveDate, PlanError> {
+    Ok(run(kind, release, destination, start, run_days)?.1)
+}
+
+fn run(
+    kind: SourceType,
+    release: &Calendar<'_>,
+    destination: &Calendar<'_>,
+    start: NaiveDate,
+    run_days: u32,
+) -> Result<(NaiveDate, NaiveDate), PlanError> {
+    if kind == SourceType::Transfer && run_days == 0 {
+        let common = release.common_working_day(destination, start)?;
+        return Ok((common, common));
+    }
+    let release_date = release.next_working_day(start)?;
+    let arrival = match kind {
+        SourceType::Buy | SourceType::Make => release.add_working_days(release_date, run_days)?,
+        SourceType::Transfer => release_date
+            .checked_add_days(Days::new(run_days.into()))
+            .ok_or_else(error::transit_out_of_range)?,
+    };
+    Ok((release_date, destination.next_working_day(arrival)?))
+}
+
+/// Returns usable stock availability after destination working days of processing.
+pub fn add_gr_days(
+    destination: &Calendar<'_>,
+    receipt: NaiveDate,
+    gr_days: u32,
+) -> Result<NaiveDate, PlanError> {
+    destination.add_working_days(receipt, gr_days)
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::NaiveDate;
+    use proptest::prelude::*;
+
+    use super::{CalendarIndex, Route, Schedule, add_gr_days, add_run_days};
+    use crate::{
+        ExtKey, PlanError, PlanningSnapshot, SourceType,
+        fixture::{SnapshotBuilder, day},
+    };
+
+    const WEEKDAYS: u8 = 0b001_1111;
+    const DAILY: u8 = 0b111_1111;
+
+    fn snapshot(kind: SourceType, origin: u8, destination: u8, lead: u32) -> PlanningSnapshot {
+        let mut fixture = SnapshotBuilder::default();
+        let item = fixture.item("pump");
+        let calendar = fixture.calendar(origin);
+        match kind {
+            SourceType::Buy => {
+                fixture.buy(&item, lead);
+            }
+            SourceType::Make => {
+                let revision = fixture.bom(&item);
+                fixture.make(&item, &revision, lead);
+            }
+            SourceType::Transfer => {
+                let site = fixture.site(&calendar);
+                fixture.transfer(&item, &site, lead);
+            }
+        }
+        let mut snapshot = fixture.build();
+        snapshot.calendars[0].workday_mask = destination;
+        if kind == SourceType::Buy {
+            snapshot.sources[0].vendor_calendar_id = Some(calendar);
+        }
+        snapshot
+    }
+
+    fn route(snapshot: &PlanningSnapshot) -> Result<Route<'_>, PlanError> {
+        CalendarIndex::new(snapshot)?.for_source(&snapshot.sources[0])
+    }
+
+    #[test]
+    fn row_06_past_due_work_order_recovers_from_day_zero() -> Result<(), PlanError> {
+        let mut fixture = SnapshotBuilder::default();
+        let item = fixture.item("pump");
+        let revision = fixture.bom(&item);
+        fixture.make(&item, &revision, 5);
+        fixture.sale(&item, 1, 2);
+        let snapshot = fixture.build();
+        let route = route(&snapshot)?;
+        let gr = snapshot.policies[0].gr_processing_days;
+        let order = route.schedule(snapshot.demands[0].need_date, gr)?;
+        assert_eq!(
+            order,
+            Schedule {
+                required_release_date: day(-3),
+                release_date: day(0),
+                receipt_date: day(5),
+                available_date: day(5),
+                past_due: true,
+            }
+        );
+        assert_eq!(route.attainable_day(gr)?, day(5));
+        let site = &route.destination;
+        let delayed = add_run_days(SourceType::Make, site, site, day(3), 5)?;
+        assert_eq!(add_gr_days(site, delayed, gr)?, day(8));
+        Ok(())
+    }
+
+    #[test]
+    fn make_counts_site_days_for_production_and_processing() -> Result<(), PlanError> {
+        let mut data = snapshot(SourceType::Make, DAILY, WEEKDAYS, 3);
+        data.calendars[0].exceptions.insert(day(8), false);
+        let order = route(&data)?.schedule(day(13), 2)?;
+        // Production runs across the weekend and Tuesday's shutdown.
+        // Processing must finish by Friday for a Sunday need.
+        assert_eq!(order.release_date, day(3));
+        assert_eq!(order.receipt_date, day(9));
+        assert_eq!(order.available_date, day(11));
+        assert!(!order.past_due);
+        Ok(())
+    }
+
+    #[test]
+    fn buy_finishes_on_sunday_and_waits_for_monday_receipt() -> Result<(), PlanError> {
+        // The vendor works Fridays and Sundays. Releasing on Sunday would
+        // miss Tuesday's need even though Monday is open for receipt.
+        let snapshot = snapshot(SourceType::Buy, 0b101_0000, WEEKDAYS, 1);
+        let route = route(&snapshot)?;
+        let order = route.schedule(day(8), 1)?;
+        assert_eq!(order.required_release_date, day(4));
+        assert_eq!(order.receipt_date, day(7));
+        assert_eq!(order.available_date, day(8));
+        assert_eq!(route.attainable_day(1)?, day(8));
+        Ok(())
+    }
+
+    #[test]
+    fn closed_vendor_deadline_at_date_limit_still_allows_an_earlier_order() -> Result<(), PlanError>
+    {
+        let mut data = snapshot(SourceType::Buy, DAILY, DAILY, 1);
+        data.calendars[1].exceptions.insert(NaiveDate::MAX, false);
+        let order = route(&data)?.schedule(NaiveDate::MAX, 0)?;
+        assert_eq!(order.release_date, NaiveDate::MAX - chrono::Days::new(2));
+        assert_eq!(order.available_date, NaiveDate::MAX - chrono::Days::new(1));
+        Ok(())
+    }
+
+    #[test]
+    fn buy_without_vendor_calendar_uses_site_even_for_release() -> Result<(), PlanError> {
+        let mut snapshot = snapshot(SourceType::Buy, DAILY, WEEKDAYS, 1);
+        snapshot.sources[0].vendor_calendar_id = None;
+        snapshot.as_of_date = day(5);
+        let route = route(&snapshot)?;
+        let order = route.schedule(day(8), 1)?;
+        assert_eq!(order.required_release_date, day(4));
+        assert!(order.past_due);
+        assert_eq!(order.release_date, day(7));
+        assert_eq!(order.receipt_date, day(8));
+        assert_eq!(order.available_date, day(9));
+        Ok(())
+    }
+
+    #[test]
+    fn transfer_counts_weekend_transit_and_waits_for_open_receiving_site() -> Result<(), PlanError>
+    {
+        let mut snapshot = snapshot(SourceType::Transfer, 0b001_0000, WEEKDAYS, 2);
+        snapshot.calendars[0].exceptions.insert(day(7), false);
+        let route = route(&snapshot)?;
+        let order = route.schedule(day(12), 1)?;
+        assert_eq!(order.release_date, day(4));
+        assert_eq!(order.receipt_date, day(8));
+        assert_eq!(order.available_date, day(9));
+        assert_eq!(route.attainable_day(1)?, day(9));
+        Ok(())
+    }
+
+    #[test]
+    fn zero_day_dispatch_and_receipt_share_the_same_friday() -> Result<(), PlanError> {
+        let snapshot = snapshot(SourceType::Transfer, 0b001_0001, 0b001_0100, 0);
+        let route = route(&snapshot)?;
+        let order = route.schedule(day(2), 0)?;
+        assert_eq!(order.required_release_date, day(-3));
+        assert_eq!(order.release_date, day(4));
+        assert_eq!(order.receipt_date, day(4));
+        assert_eq!(route.attainable_day(0)?, day(4));
+        assert_eq!(route.schedule(day(9), 1)?.required_release_date, day(4));
+        Ok(())
+    }
+
+    #[test]
+    fn zero_day_transfer_recovers_on_day_zero_without_a_previous_common_day()
+    -> Result<(), PlanError> {
+        let mut data = snapshot(SourceType::Transfer, WEEKDAYS, 0b110_0000, 0);
+        data.calendars[0].exceptions.insert(day(0), true);
+        let order = route(&data)?.schedule(day(-1), 0)?;
+        assert_eq!(
+            order,
+            Schedule {
+                required_release_date: day(-1),
+                release_date: day(0),
+                receipt_date: day(0),
+                available_date: day(0),
+                past_due: true,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zero_day_transfer_keeps_the_estimate_when_the_first_common_day_is_later()
+    -> Result<(), PlanError> {
+        let mut data = snapshot(SourceType::Transfer, WEEKDAYS, 0b110_0000, 0);
+        data.calendars[0].exceptions.insert(day(7), true);
+        let order = route(&data)?.schedule(day(6), 0)?;
+        assert_eq!(order.required_release_date, day(6));
+        assert_eq!(order.release_date, day(7));
+        assert!(!order.past_due);
+        Ok(())
+    }
+
+    #[test]
+    fn disjoint_weeks_conflict_only_for_zero_day_transfers() -> Result<(), PlanError> {
+        let mut data = snapshot(SourceType::Transfer, WEEKDAYS, 0b110_0000, 0);
+        let zero = route(&data)?;
+        assert!(
+            zero.schedule(day(6), 0)
+                .is_err_and(|e| e.is_scheduling_conflict())
+        );
+        assert!(
+            zero.attainable_day(0)
+                .is_err_and(|e| e.is_scheduling_conflict())
+        );
+        data.sources[0].lead_time_days = 1;
+        assert_eq!(route(&data)?.schedule(day(5), 0)?.release_date, day(4));
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_site_keys_fail_in_both_row_orders() {
+        let mut data = snapshot(SourceType::Transfer, WEEKDAYS, DAILY, 1);
+        let id = data.sites[0].site_location_id.clone();
+        data.sites[1].site_location_id = id.clone();
+        for _ in 0..2 {
+            assert!(
+                CalendarIndex::new(&data).is_err_and(|error| error.is_duplicate_key()
+                    && error.duplicate_key() == Some(("site", &id)))
+            );
+            data.sites.reverse();
+        }
+    }
+
+    #[test]
+    fn duplicate_calendar_keys_fail_in_both_row_orders() {
+        let mut data = snapshot(SourceType::Buy, WEEKDAYS, DAILY, 1);
+        let id = data.calendars[0].id.clone();
+        data.calendars[1].id = id.clone();
+        for _ in 0..2 {
+            assert!(
+                CalendarIndex::new(&data).is_err_and(|error| error.is_duplicate_key()
+                    && error.duplicate_key() == Some(("calendar", &id)))
+            );
+            data.calendars.reverse();
+        }
+    }
+
+    #[test]
+    fn missing_calendar_references_fail_without_falling_back() {
+        let mut data = snapshot(SourceType::Buy, DAILY, DAILY, 1);
+        data.sources[0].vendor_calendar_id = Some(ExtKey("missing".into()));
+        assert!(route(&data).is_err_and(|e| e.is_missing_calendar()));
+        data.sources[0].vendor_calendar_id = None;
+        data.calendars.clear();
+        assert!(route(&data).is_err_and(|e| e.is_missing_calendar()));
+
+        let mut data = snapshot(SourceType::Transfer, DAILY, DAILY, 1);
+        data.sources[0].src_site_location_id = None;
+        assert!(route(&data).is_err_and(|e| e.is_missing_calendar()));
+        data.sources[0].src_site_location_id = Some(ExtKey("unknown".into()));
+        assert!(route(&data).is_err_and(|e| e.is_missing_calendar()));
+    }
+
+    #[test]
+    fn transit_outside_the_date_range_is_a_conflict() -> Result<(), PlanError> {
+        let mut data = snapshot(SourceType::Transfer, DAILY, DAILY, 1);
+        data.as_of_date = NaiveDate::MAX;
+        let route = route(&data)?;
+        assert!(
+            route
+                .schedule(NaiveDate::MIN, 0)
+                .is_err_and(|e| e.is_scheduling_conflict())
+        );
+        assert!(
+            route
+                .attainable_day(0)
+                .is_err_and(|e| e.is_scheduling_conflict())
+        );
+        Ok(())
+    }
+
+    proptest! {
+        #[test]
+        fn release_is_latest_feasible_or_recovers_at_first_opportunity(
+            kind in prop_oneof![Just(SourceType::Buy), Just(SourceType::Make), Just(SourceType::Transfer)],
+            origin in 1u8..=DAILY,
+            destination in 1u8..=DAILY,
+            lead in 0u32..=10,
+            gr in 0u32..=5,
+            need in -7i32..=60,
+        ) {
+            let data = snapshot(kind, origin, destination, lead);
+            let route = route(&data)?;
+            let need = day(need);
+            if kind == SourceType::Transfer && lead == 0 && origin & destination == 0 {
+                prop_assert!(route.schedule(need, gr).is_err_and(|e| e.is_scheduling_conflict()));
+                return Ok(());
+            }
+            let order = route.schedule(need, gr)?;
+            prop_assert!(order.release_date >= data.as_of_date);
+            prop_assert!(order.release_date <= order.receipt_date);
+            prop_assert!(order.receipt_date <= order.available_date);
+            prop_assert!(route.release.is_working_day(order.release_date));
+            prop_assert!(route.destination.is_working_day(order.receipt_date));
+            prop_assert!(route.destination.is_working_day(order.available_date));
+            let required = order.required_release_date;
+            prop_assert_eq!(order.past_due, required < data.as_of_date);
+            if order.past_due {
+                prop_assert_eq!(order.available_date, route.attainable_day(gr)?);
+            } else {
+                prop_assert_eq!(order.release_date, required);
+                prop_assert!(order.available_date <= need);
+            }
+            let ideal = route.forward(required, gr)?;
+            prop_assert_eq!(ideal.release_date, required);
+            prop_assert!(ideal.available_date <= need);
+            let later = route.forward(required + chrono::Days::new(1), gr)?;
+            prop_assert!(later.available_date > need);
+        }
+    }
+}

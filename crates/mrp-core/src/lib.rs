@@ -9,6 +9,7 @@ pub mod fixture;
 mod ids;
 pub mod qty;
 mod result;
+pub mod schedule;
 mod snapshot;
 
 #[doc(inline)]

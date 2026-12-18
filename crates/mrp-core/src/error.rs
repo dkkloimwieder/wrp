@@ -22,6 +22,12 @@ enum Kind {
     InfeasibleLot(ExtKey),
     #[error("insufficient working days in the scheduling window for calendar {0:?}")]
     CalendarExhausted(ExtKey),
+    #[error("missing {field} for scheduling {id:?}")]
+    MissingCalendar { field: &'static str, id: ExtKey },
+    #[error("duplicate {entity} key {id:?}")]
+    DuplicateKey { entity: &'static str, id: ExtKey },
+    #[error("transfer date outside the supported range")]
+    TransitOutOfRange,
     #[error("no common working day for calendars {source_calendar:?} and {destination_calendar:?}")]
     SchedulingConflict {
         source_calendar: ExtKey,
@@ -67,6 +73,24 @@ pub(crate) fn infeasible_lot(item_source_id: ExtKey) -> PlanError {
 /// Report a calendar with too few working days in the scheduling window.
 pub(crate) fn calendar_exhausted(calendar: ExtKey) -> PlanError {
     capture(Kind::CalendarExhausted(calendar))
+}
+
+pub(crate) fn missing_calendar(field: &'static str, id: &ExtKey) -> PlanError {
+    capture(Kind::MissingCalendar {
+        field,
+        id: id.clone(),
+    })
+}
+
+pub(crate) fn duplicate_key(entity: &'static str, id: &ExtKey) -> PlanError {
+    capture(Kind::DuplicateKey {
+        entity,
+        id: id.clone(),
+    })
+}
+
+pub(crate) fn transit_out_of_range() -> PlanError {
+    capture(Kind::TransitOutOfRange)
 }
 
 /// Report calendars with no common working day in the scheduling window.
@@ -149,11 +173,29 @@ impl PlanError {
         }
     }
 
-    /// Whether a working-day search exhausted its scheduling window.
+    /// Whether a calendar or the site needed to resolve it was missing.
+    pub fn is_missing_calendar(&self) -> bool {
+        matches!(self.kind, Kind::MissingCalendar { .. })
+    }
+
+    /// Whether a snapshot key appeared more than once in the same index.
+    pub fn is_duplicate_key(&self) -> bool {
+        matches!(self.kind, Kind::DuplicateKey { .. })
+    }
+
+    /// Entity name and key of the duplicate snapshot row, when applicable.
+    pub fn duplicate_key(&self) -> Option<(&'static str, &ExtKey)> {
+        match &self.kind {
+            Kind::DuplicateKey { entity, id } => Some((entity, id)),
+            _ => None,
+        }
+    }
+
+    /// Whether a schedule ran out of dates or common working days.
     pub fn is_scheduling_conflict(&self) -> bool {
         matches!(
             self.kind,
-            Kind::CalendarExhausted(_) | Kind::SchedulingConflict { .. }
+            Kind::CalendarExhausted(_) | Kind::SchedulingConflict { .. } | Kind::TransitOutOfRange
         )
     }
 
