@@ -18,6 +18,8 @@ enum Kind {
     Cycle(Vec<NodeKey>),
     #[error("no positive lot satisfies the constraints of source {0:?}")]
     InfeasibleLot(ExtKey),
+    #[error("insufficient working days in the scheduling window for calendar {0:?}")]
+    CalendarExhausted(ExtKey),
     #[error("no common working day for calendars {source_calendar:?} and {destination_calendar:?}")]
     SchedulingConflict {
         source_calendar: ExtKey,
@@ -52,8 +54,12 @@ pub(crate) fn infeasible_lot(item_source_id: ExtKey) -> PlanError {
     capture(Kind::InfeasibleLot(item_source_id))
 }
 
+/// Report a calendar with too few working days in the scheduling window.
+pub(crate) fn calendar_exhausted(calendar: ExtKey) -> PlanError {
+    capture(Kind::CalendarExhausted(calendar))
+}
+
 /// Report calendars with no common working day in the scheduling window.
-#[cfg_attr(not(test), expect(dead_code, reason = "awaiting transfer scheduling"))]
 pub(crate) fn scheduling_conflict(
     source_calendar: ExtKey,
     destination_calendar: ExtKey,
@@ -97,9 +103,20 @@ impl PlanError {
         }
     }
 
-    /// Whether working calendars conflict.
+    /// Whether a working-day search exhausted its scheduling window.
     pub fn is_scheduling_conflict(&self) -> bool {
-        matches!(self.kind, Kind::SchedulingConflict { .. })
+        matches!(
+            self.kind,
+            Kind::CalendarExhausted(_) | Kind::SchedulingConflict { .. }
+        )
+    }
+
+    /// Calendar key for a failed single-calendar search, when applicable.
+    pub fn exhausted_calendar(&self) -> Option<&ExtKey> {
+        match &self.kind {
+            Kind::CalendarExhausted(id) => Some(id),
+            _ => None,
+        }
     }
 
     /// Conflicting source and destination calendar keys, in that order.

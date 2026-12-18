@@ -2,6 +2,7 @@
 
 #![warn(missing_docs)]
 
+mod calendar;
 mod error;
 #[cfg(feature = "test-util")]
 pub mod fixture;
@@ -9,6 +10,8 @@ mod ids;
 mod result;
 mod snapshot;
 
+#[doc(inline)]
+pub use calendar::Calendar;
 #[doc(inline)]
 pub use error::PlanError;
 #[doc(inline)]
