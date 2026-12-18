@@ -36,7 +36,8 @@ pub(super) fn replenishment<'a>(
     calendars: &CalendarIndex<'a>,
     subsidiaries: &BTreeMap<&ExtKey, &ExtKey>,
 ) -> Result<Option<Replenishment<'a>>, PlanError> {
-    if policy.planning_method != PlanningMethod::Mrp || !policy.requires_route() {
+    // Engineering holds allow only existing supply, even with an active MRP source.
+    if policy.requires_engineering_def || policy.planning_method != PlanningMethod::Mrp {
         return Ok(None);
     }
     if policy.lot_sizing_rule != LotSizingRule::L4l {

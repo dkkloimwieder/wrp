@@ -14,6 +14,7 @@ use crate::{
 
 mod explode;
 mod hard;
+mod hold;
 mod phantom;
 mod soft;
 mod state;
@@ -110,10 +111,12 @@ pub(crate) fn run(
         )?;
         for mut pool in pools.into_values() {
             let requirements = plan.prepare_pool(&mut pool, policy.phantom)?;
+            if policy.requires_engineering_def {
+                hold::run(&mut plan, &mut pool, requirements, policy.phantom)?;
+                continue;
+            }
             if policy.phantom {
-                if !policy.requires_engineering_def {
-                    phantom::expand(&mut plan, &pool, requirements, &catalog)?;
-                }
+                phantom::expand(&mut plan, &pool, requirements, &catalog)?;
                 continue;
             }
             let new_orders = soft::run(&mut plan, &mut pool, requirements, route.as_ref())?;

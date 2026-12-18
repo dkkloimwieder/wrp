@@ -39,8 +39,8 @@ mod tests {
     use rust_decimal::Decimal;
 
     use crate::{
-        AllocationKind, DemandRef, EnabledSupply, ExtKey, PlanError, PlanningSnapshot, PoolNodeKey,
-        SupplyRef,
+        Action, ActionTarget, AllocationKind, DemandRef, EnabledSupply, ExtKey, PlanError,
+        PlanningSnapshot, PoolNodeKey, SupplyRef,
         fixture::{SnapshotBuilder, day},
         net::tests::net,
     };
@@ -391,12 +391,22 @@ mod tests {
     fn engineering_hold_leaves_the_phantom_unexpanded() -> Result<(), PlanError> {
         let mut f = kit();
         let sale = f.b.sale(&f.kit, 2, 5);
+        f.b.free_stock(&f.kit, 2);
         let mut snapshot = with_phantoms(f.b, &[&f.kit]);
         snapshot.policies[0].requires_engineering_def = true;
         // An available generic BOM must not be expanded on hold.
         let result = net(&snapshot)?;
         assert_eq!(result.requirements.len(), 1);
-        assert_eq!(result.requirements[0].demand, sale);
+        let kit = &result.requirements[0];
+        assert_eq!(kit.demand, sale);
+        assert!(kit.at_risk);
+        assert_eq!(kit.projected_coverage_date, None);
+        assert_eq!(result.actions.len(), 1);
+        let action = &result.actions[0];
+        assert_eq!(action.action, Action::EngineeringHold);
+        assert_eq!(action.target, ActionTarget::Requirement(kit.id));
+        assert_eq!(action.scheduled_qty, Some(Decimal::from(2)));
+        assert_eq!(action.scheduled_date, Some(day(5)));
         assert!(result.peggings.is_empty());
         assert!(result.planned_orders.is_empty());
         Ok(())
