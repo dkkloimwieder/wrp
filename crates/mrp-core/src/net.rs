@@ -1,6 +1,6 @@
 //! Parent-first netting of the pools in a validated sourcing graph.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rust_decimal::Decimal;
 
@@ -9,6 +9,7 @@ use crate::{
     graph::SourcingGraph, schedule::CalendarIndex,
 };
 
+mod hard;
 mod state;
 
 /// Run-local output and the pools still waiting for their parents to finish.
@@ -31,35 +32,70 @@ pub(crate) fn run(
     graph: &SourcingGraph,
     calendars: &CalendarIndex<'_>,
 ) -> Result<PlanningResult, PlanError> {
-    let mut plan = PlanState {
-        pending: state::group(snapshot, graph, calendars)?,
-        result: PlanningResult {
-            requirements: Vec::with_capacity(snapshot.demands.len()),
-            peggings: Vec::new(),
-            planned_orders: Vec::new(),
-            actions: Vec::new(),
-        },
-        next_requirement: ReqId(1),
-        next_proposal: ProposalId(1),
-    };
+    let mut plan = PlanState::new(snapshot, graph, calendars)?;
+    let phantoms: BTreeSet<_> = snapshot
+        .policies
+        .iter()
+        .filter(|policy| policy.phantom)
+        .map(|policy| (&policy.item_id, &policy.site_location_id))
+        .collect();
     for node in &graph.order {
         let Some(pools) = plan.pending.remove(node) else {
             unreachable!("each graph node must have exactly one turn in netting: {node:?}");
         };
+        let phantom = phantoms.contains(&(&node.item_id, &node.site_location_id));
         for mut pool in pools.into_values() {
-            // All parents have now contributed their demands to this pool.
-            pool.sort_demands();
-            for demand in pool.demands {
-                plan.add_requirement(demand);
-            }
+            plan.prepare_pool(&mut pool, phantom)?;
         }
     }
     plan.resolve_parents(snapshot);
     Ok(plan.result)
 }
 
-impl PlanState<'_> {
-    fn add_requirement(&mut self, demand: DemandOccurrence) {
+impl<'a> PlanState<'a> {
+    fn new(
+        snapshot: &'a PlanningSnapshot,
+        graph: &SourcingGraph,
+        calendars: &CalendarIndex<'_>,
+    ) -> Result<Self, PlanError> {
+        Ok(Self {
+            pending: state::group(snapshot, graph, calendars)?,
+            result: PlanningResult {
+                requirements: Vec::with_capacity(snapshot.demands.len()),
+                peggings: Vec::with_capacity(snapshot.hard_allocations.len()),
+                planned_orders: Vec::new(),
+                actions: Vec::new(),
+            },
+            next_requirement: ReqId(1),
+            next_proposal: ProposalId(1),
+        })
+    }
+
+    fn prepare_pool(
+        &mut self,
+        pool: &mut state::PoolState<'_>,
+        phantom: bool,
+    ) -> Result<(), PlanError> {
+        // All parents have now contributed their demands to this pool.
+        pool.sort_demands();
+        let first = self.result.requirements.len();
+        for demand in pool.demands.drain(..) {
+            let quantity = demand.quantity;
+            let id = self.add_requirement(demand);
+            pool.open_qty.insert(id, quantity);
+        }
+        if phantom {
+            return Ok(());
+        }
+        hard::pre_match(
+            pool,
+            &self.result.requirements[first..],
+            &mut self.result.peggings,
+            &mut self.result.actions,
+        )
+    }
+
+    fn add_requirement(&mut self, demand: DemandOccurrence) -> ReqId {
         let id = self.next_requirement;
         self.next_requirement.0 += 1;
         self.result.requirements.push(Requirement {
@@ -78,6 +114,7 @@ impl PlanState<'_> {
             projected_coverage_date: None,
             at_risk: false,
         });
+        id
     }
 
     // A snapshot parent can sort after its child or be outside the run's scope.
@@ -219,8 +256,35 @@ mod tests {
                 (ReqId(4), &part)
             ]
         );
-        assert!(result.peggings.is_empty());
+        let assignments: Vec<_> = result
+            .peggings
+            .iter()
+            .map(|p| (p.requirement_id, &p.supply))
+            .collect();
+        assert_eq!(
+            assignments,
+            [(ReqId(2), &hard), (ReqId(2), &blocked), (ReqId(3), &other)]
+        );
         assert!(result.planned_orders.is_empty());
+        assert_eq!(result.actions.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn phantom_requirement_skips_hard_matching() -> Result<(), PlanError> {
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("phantom");
+        let bom = b.bom(&item);
+        b.make(&item, &bom, 0);
+        let stock = b.blocked_inventory(&item, 1);
+        let sale = b.sale(&item, 1, 2);
+        b.hard_allocation(&stock, &sale, 1);
+        let mut snapshot = b.build();
+        snapshot.policies[0].phantom = true;
+
+        let result = net(&snapshot)?;
+        assert_eq!(result.requirements[0].demand, sale);
+        assert!(result.peggings.is_empty());
         assert!(result.actions.is_empty());
         Ok(())
     }

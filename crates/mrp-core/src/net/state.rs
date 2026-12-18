@@ -7,7 +7,7 @@ use rust_decimal::Decimal;
 
 use crate::{
     DemandOccurrence, DemandRef, ExtKey, HardAllocation, NodeKey, PlanError, PlanningSnapshot,
-    PoolNodeKey, SupplyOccurrence, SupplyRef,
+    PoolNodeKey, ReqId, SupplyOccurrence, SupplyRef,
     graph::SourcingGraph,
     qty,
     schedule::{CalendarIndex, add_gr_days},
@@ -20,6 +20,8 @@ pub(super) type PendingNodes<'a> = BTreeMap<NodeKey, BTreeMap<ExtKey, PoolState<
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct PoolState<'a> {
     pub(super) demands: Vec<DemandOccurrence>,
+    /// Unassigned quantities in requirement order, independent of dated coverage.
+    pub(super) open_qty: BTreeMap<ReqId, Decimal>,
     pub(super) allocations: Vec<&'a HardAllocation>,
     /// Includes individually reserved stock, which never enters the queue.
     pub(super) supplies: BTreeMap<SupplyRef, SupplyBalance>,
