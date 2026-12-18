@@ -1,0 +1,410 @@
+//! Checked base-unit arithmetic for component requirements and lot sizing.
+//!
+//! Intermediate products may round at Decimal's limit of 28 decimal places
+//! when their magnitude is at least 1e-10, preserving at least 18 significant
+//! digits. Smaller products must be exact or the calculation reports overflow.
+//! Only the final component requirement is rounded to six decimal places.
+
+use rust_decimal::{Decimal, RoundingStrategy};
+
+use crate::{PlanError, error};
+
+const REQUIREMENT_SCALE: u32 = 6;
+
+/// Computes a component's gross base-unit requirement under MRP section 4.1.
+///
+/// The parent quantity, line quantity and both conversion rates must be positive.
+/// Scrap is a nonnegative fractional allowance. The final requirement rounds
+/// half-up to six places. A positive requirement cannot vanish.
+pub fn component_requirement(
+    parent_qty: Decimal,
+    quantity_per_unit: Decimal,
+    comp_rate: Decimal,
+    parent_stock_rate: Decimal,
+    scrap_allowance_rate: Decimal,
+) -> Result<Decimal, PlanError> {
+    if parent_stock_rate.is_zero() {
+        return Err(error::division_by_zero("parent_stock_rate"));
+    }
+    for (field, value) in [
+        ("parent_qty", parent_qty),
+        ("quantity_per_unit", quantity_per_unit),
+        ("comp_rate", comp_rate),
+        ("parent_stock_rate", parent_stock_rate),
+    ] {
+        if value <= Decimal::ZERO {
+            return Err(error::invalid_quantity(field, value));
+        }
+    }
+    if scrap_allowance_rate < Decimal::ZERO {
+        return Err(error::invalid_quantity(
+            "scrap_allowance_rate",
+            scrap_allowance_rate,
+        ));
+    }
+
+    let allowance = checked_add(Decimal::ONE, scrap_allowance_rate)?;
+    let line_qty = checked_mul(parent_qty, quantity_per_unit)?;
+    let base_qty = checked_mul(line_qty, comp_rate)?;
+    let numerator = checked_mul(base_qty, allowance)?;
+    let required = round_requirement(numerator, parent_stock_rate)?;
+    if required.is_zero() {
+        return Err(error::requirement_rounds_to_zero());
+    }
+    Ok(required)
+}
+
+fn round_requirement(numerator: Decimal, parent_stock_rate: Decimal) -> Result<Decimal, PlanError> {
+    // Above this magnitude Decimal cannot retain the seventh decimal place.
+    const MAX_WITH_GUARD_DIGIT: Decimal =
+        Decimal::from_parts(u32::MAX, u32::MAX, u32::MAX, false, REQUIREMENT_SCALE + 1);
+
+    let gross = numerator
+        .checked_div(parent_stock_rate)
+        .ok_or_else(|| error::arithmetic_overflow("component conversion"))?
+        .normalize();
+    if gross > MAX_WITH_GUARD_DIGIT && checked_mul(gross, parent_stock_rate)? != numerator {
+        return Err(error::arithmetic_overflow("component conversion"));
+    }
+
+    // Division can round a value just below a midpoint onto the midpoint.
+    // Check the apparent tie against the original numerator before rounding.
+    let at_midpoint = gross.scale() == REQUIREMENT_SCALE + 1 && gross.mantissa() % 10 == 5;
+    let strategy = if at_midpoint && below_midpoint(numerator, parent_stock_rate, gross) {
+        RoundingStrategy::ToZero
+    } else {
+        RoundingStrategy::MidpointAwayFromZero
+    };
+    Ok(gross.round_dp_with_strategy(REQUIREMENT_SCALE, strategy))
+}
+
+// Compare the truncated quotient with the apparent midpoint. Long division
+// avoids rounding or overflowing a product of the midpoint and the rate.
+fn below_midpoint(numerator: Decimal, rate: Decimal, midpoint: Decimal) -> bool {
+    let Some(divisor) = std::num::NonZeroU128::new(rate.mantissa().unsigned_abs()) else {
+        return false;
+    };
+    let target = midpoint.mantissa().unsigned_abs();
+    let scale = rate.scale() + midpoint.scale();
+    let mut dividend = numerator.mantissa().unsigned_abs();
+    for _ in scale..numerator.scale() {
+        dividend /= 10;
+    }
+    let mut quotient = dividend / divisor;
+    for _ in numerator.scale()..scale {
+        if quotient >= target {
+            return false;
+        }
+        // The remainder and quotient are both bounded by 96-bit mantissas.
+        dividend = (dividend % divisor) * 10;
+        quotient = quotient * 10 + dividend / divisor;
+    }
+    quotient < target
+}
+
+fn checked_mul(lhs: Decimal, rhs: Decimal) -> Result<Decimal, PlanError> {
+    let overflow = || error::arithmetic_overflow("component multiplication");
+    let product = lhs.checked_mul(rhs).ok_or_else(overflow)?;
+    if product.scale() == Decimal::MAX_SCALE && product.abs() >= Decimal::new(1, 10) {
+        return Ok(product);
+    }
+
+    // Otherwise only trailing zeros may be discarded. Check for a factor
+    // of ten per lost place without forming the full integer product.
+    let mut left = lhs.mantissa();
+    let mut right = rhs.mantissa();
+    for _ in product.scale()..lhs.scale() + rhs.scale() {
+        for factor in [2, 5] {
+            if left % factor == 0 {
+                left /= factor;
+            } else if right % factor == 0 {
+                right /= factor;
+            } else {
+                return Err(overflow());
+            }
+        }
+    }
+    Ok(product)
+}
+
+/// Adds signed quantities without rounding the result.
+pub fn checked_add(lhs: Decimal, rhs: Decimal) -> Result<Decimal, PlanError> {
+    lhs.checked_add(rhs)
+        // A reduced scale can hide overflow, e.g. MAX + 0.1 returns MAX.
+        .filter(|sum| {
+            sum.scale() >= lhs.scale().max(rhs.scale())
+                || (sum.checked_sub(lhs) == Some(rhs) && sum.checked_sub(rhs) == Some(lhs))
+        })
+        .ok_or_else(|| error::arithmetic_overflow("addition"))
+}
+
+/// Subtracts signed quantities, allowing a negative balance.
+pub fn checked_sub(lhs: Decimal, rhs: Decimal) -> Result<Decimal, PlanError> {
+    lhs.checked_sub(rhs)
+        .filter(|diff| {
+            diff.scale() >= lhs.scale().max(rhs.scale())
+                || (diff.checked_add(rhs) == Some(lhs) && lhs.checked_sub(*diff) == Some(rhs))
+        })
+        .ok_or_else(|| error::arithmetic_overflow("subtraction"))
+}
+
+/// Rounds a nonnegative quantity up to a positive lot multiple.
+pub fn ceil_to_multiple(qty: Decimal, multiple: Decimal) -> Result<Decimal, PlanError> {
+    let remainder = lot_remainder(qty, multiple)?;
+    if remainder.is_zero() {
+        return Ok(qty);
+    }
+    if qty < multiple {
+        return Ok(multiple);
+    }
+    checked_add(qty, checked_sub(multiple, remainder)?)
+}
+
+/// Rounds a nonnegative quantity down to a positive lot multiple.
+pub fn floor_to_multiple(qty: Decimal, multiple: Decimal) -> Result<Decimal, PlanError> {
+    checked_sub(qty, lot_remainder(qty, multiple)?)
+}
+
+// Dividing first could round a near-integer quotient across a lot boundary.
+fn lot_remainder(qty: Decimal, multiple: Decimal) -> Result<Decimal, PlanError> {
+    if qty < Decimal::ZERO {
+        return Err(error::invalid_quantity("lot quantity", qty));
+    }
+    if multiple.is_zero() {
+        return Err(error::division_by_zero("order_multiple"));
+    }
+    if multiple < Decimal::ZERO {
+        return Err(error::invalid_quantity("order_multiple", multiple));
+    }
+    qty.checked_rem(multiple)
+        .ok_or_else(|| error::arithmetic_overflow("lot remainder"))
+}
+
+/// Returns the smaller quantity.
+pub fn min(lhs: Decimal, rhs: Decimal) -> Decimal {
+    lhs.min(rhs)
+}
+
+/// Returns the larger quantity.
+pub fn max(lhs: Decimal, rhs: Decimal) -> Decimal {
+    lhs.max(rhs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONE: Decimal = Decimal::ONE;
+    const ZERO: Decimal = Decimal::ZERO;
+
+    #[test]
+    fn component_rounds_half_up_at_six_places() -> Result<(), PlanError> {
+        for (input, expected) in [
+            (12_345_664, 1_234_566),
+            (12_345_665, 1_234_567),
+            (12_345_666, 1_234_567),
+            (5, 1),
+        ] {
+            let qty = component_requirement(ONE, Decimal::new(input, 7), ONE, ONE, ZERO)?;
+            assert_eq!(qty, Decimal::new(expected, 6));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn component_accepts_a_high_precision_product_with_scrap() -> Result<(), PlanError> {
+        let qty = component_requirement(
+            Decimal::new(1_234_567_891, 6),
+            Decimal::new(333_333, 6),
+            Decimal::new(22_046_226, 12),
+            ONE,
+            Decimal::new(12_345, 6),
+        )?;
+        assert_eq!(qty, Decimal::new(9_185, 6));
+        Ok(())
+    }
+
+    #[test]
+    fn division_preserves_the_side_of_an_apparent_midpoint() -> Result<(), PlanError> {
+        for (rate, expected) in [
+            ("1.0000000000000000000000000001", 1),
+            ("1", 2),
+            ("0.9999999999999999999999999999", 2),
+        ] {
+            let qty =
+                component_requirement(ONE, Decimal::new(15, 7), ONE, rate.parse().unwrap(), ZERO)?;
+            assert_eq!(qty, Decimal::new(expected, 6), "parent stock rate {rate}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn intermediate_rounding_requires_sufficient_significant_digits() -> Result<(), PlanError> {
+        let rate = Decimal::new(1, 10);
+        let per_unit = Decimal::new(11, 1);
+        // Both products have a nonzero 29th place, on opposite sides of 1e-10.
+        let above = "0.0000000001000000000000000001".parse().unwrap();
+        let below = "0.0000000000900000000000000001".parse().unwrap();
+        assert_eq!(
+            component_requirement(above, per_unit, ONE, rate, ZERO)?,
+            per_unit
+        );
+        let err = component_requirement(below, per_unit, ONE, rate, ZERO).unwrap_err();
+        assert!(err.is_arithmetic_overflow());
+        Ok(())
+    }
+
+    #[test]
+    fn component_applies_scrap_once_before_rounding() -> Result<(), PlanError> {
+        let gross = component_requirement(
+            12.into(),
+            Decimal::new(125, 2),
+            6.into(),
+            4.into(),
+            Decimal::new(5, 2),
+        )?;
+        assert_eq!(gross, Decimal::new(23_625, 3));
+
+        // The net 0.0000004 would vanish if rounded before the 25% allowance.
+        let tiny =
+            component_requirement(ONE, Decimal::new(4, 6), ONE, 10.into(), Decimal::new(25, 2))?;
+        assert_eq!(tiny, Decimal::new(1, 6));
+        Ok(())
+    }
+
+    #[test]
+    fn positive_requirement_cannot_round_to_zero() {
+        let err = component_requirement(ONE, Decimal::new(49, 8), ONE, ONE, ZERO).unwrap_err();
+        assert!(err.is_requirement_rounded_to_zero());
+
+        // Dividing by ten exhausts Decimal's scale just below the midpoint.
+        let below = "0.0000049999999999999999999999".parse().unwrap();
+        let err = component_requirement(ONE, below, ONE, Decimal::TEN, ZERO).unwrap_err();
+        assert!(err.is_requirement_rounded_to_zero());
+    }
+
+    #[test]
+    fn component_reports_overflow_even_if_dividing_first_would_fit() {
+        let err = component_requirement(Decimal::MAX, ONE, ONE, 2.into(), ONE).unwrap_err();
+        assert!(err.is_arithmetic_overflow());
+        let err =
+            component_requirement(Decimal::MAX, ONE, ONE, Decimal::new(1, 1), ZERO).unwrap_err();
+        assert!(err.is_arithmetic_overflow());
+
+        // The half unit in MAX / 2 cannot be represented at this magnitude.
+        let err = component_requirement(Decimal::MAX, ONE, ONE, 2.into(), ZERO).unwrap_err();
+        assert!(err.is_arithmetic_overflow());
+    }
+
+    #[test]
+    fn balances_and_tiny_products_must_be_exact() -> Result<(), PlanError> {
+        let tenth = Decimal::new(1, 1);
+        let max = Decimal::MAX;
+        assert!(
+            checked_add(max, tenth)
+                .unwrap_err()
+                .is_arithmetic_overflow()
+        );
+        assert!(
+            checked_sub(max, tenth)
+                .unwrap_err()
+                .is_arithmetic_overflow()
+        );
+
+        let smallest = Decimal::new(1, 28);
+        // Rounding the first product from 1.1e-28 to 1e-28 would yield 1 instead of 1.1.
+        let err =
+            component_requirement(smallest, Decimal::new(11, 1), ONE, smallest, ZERO).unwrap_err();
+        assert!(err.is_arithmetic_overflow());
+        let exact =
+            component_requirement(Decimal::new(2, 28), Decimal::new(5, 1), ONE, smallest, ZERO)?;
+        assert_eq!(exact, ONE);
+        Ok(())
+    }
+
+    #[test]
+    fn component_rejects_invalid_inputs() {
+        assert!(
+            component_requirement(ONE, ONE, ONE, ZERO, ZERO)
+                .unwrap_err()
+                .is_division_by_zero()
+        );
+        for args in [
+            [ZERO, ONE, ONE, ONE, ZERO],
+            [ONE, ZERO, ONE, ONE, ZERO],
+            [ONE, ONE, -ONE, ONE, ZERO],
+            [ONE, ONE, ONE, -ONE, ZERO],
+            [ONE, ONE, ONE, ONE, -ONE],
+        ] {
+            let [parent, per_unit, rate, stock, scrap] = args;
+            let err = component_requirement(parent, per_unit, rate, stock, scrap).unwrap_err();
+            assert!(err.is_invalid_quantity());
+        }
+    }
+
+    #[test]
+    fn balances_can_be_signed_and_retain_fractional_digits() -> Result<(), PlanError> {
+        let fraction = Decimal::new(1, 8);
+        assert_eq!(checked_add(ONE, fraction)?, Decimal::new(100_000_001, 8));
+        assert_eq!(checked_sub(ZERO, fraction)?, -fraction);
+        assert_eq!(min(fraction, -fraction), -fraction);
+        assert_eq!(max(-fraction, fraction), fraction);
+        Ok(())
+    }
+
+    #[test]
+    fn overflowing_balances_and_lots_are_errors() {
+        assert!(
+            checked_add(Decimal::MAX, ONE)
+                .unwrap_err()
+                .is_arithmetic_overflow()
+        );
+        assert!(
+            checked_sub(Decimal::MIN, ONE)
+                .unwrap_err()
+                .is_arithmetic_overflow()
+        );
+        assert!(
+            ceil_to_multiple(Decimal::MAX, 2.into())
+                .unwrap_err()
+                .is_arithmetic_overflow()
+        );
+    }
+
+    #[test]
+    fn tiny_positive_quantity_rounds_up_to_one_lot() -> Result<(), PlanError> {
+        assert_eq!(
+            ceil_to_multiple(Decimal::new(1, 28), Decimal::TEN)?,
+            Decimal::TEN
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lot_rounding_respects_fractional_and_exact_multiples() -> Result<(), PlanError> {
+        let step = Decimal::new(25, 2);
+        for exact in [ZERO, step, ONE] {
+            assert_eq!(ceil_to_multiple(exact, step)?, exact);
+            assert_eq!(floor_to_multiple(exact, step)?, exact);
+        }
+        assert_eq!(
+            ceil_to_multiple(Decimal::new(51, 2), step)?,
+            Decimal::new(75, 2)
+        );
+        assert_eq!(
+            floor_to_multiple(Decimal::new(51, 2), step)?,
+            Decimal::new(5, 1)
+        );
+        assert_eq!(floor_to_multiple(ONE, 2.into())?, ZERO);
+        Ok(())
+    }
+
+    #[test]
+    fn lot_rounding_rejects_negative_quantities_and_nonpositive_multiples() {
+        for round in [ceil_to_multiple, floor_to_multiple] {
+            assert!(round(ONE, ZERO).unwrap_err().is_division_by_zero());
+            assert!(round(ONE, -ONE).unwrap_err().is_invalid_quantity());
+            assert!(round(-ONE, ONE).unwrap_err().is_invalid_quantity());
+        }
+    }
+}

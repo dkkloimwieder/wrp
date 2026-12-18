@@ -3,6 +3,8 @@
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
 
+use rust_decimal::Decimal;
+
 use crate::{ExtKey, NodeKey};
 
 /// A planning failure with structured context and a capture-site backtrace.
@@ -27,6 +29,14 @@ enum Kind {
     },
     #[error("missing effective route for {0:?}")]
     MissingRoute(NodeKey),
+    #[error("decimal overflow during {0}")]
+    ArithmeticOverflow(&'static str),
+    #[error("division by zero in {0}")]
+    DivisionByZero(&'static str),
+    #[error("invalid {field} value {value}")]
+    InvalidQuantity { field: &'static str, value: Decimal },
+    #[error("positive component requirement rounds to zero at six decimal places")]
+    RequirementRoundsToZero,
 }
 
 fn capture(kind: Kind) -> PlanError {
@@ -76,7 +86,43 @@ pub(crate) fn missing_route(node: NodeKey) -> PlanError {
     capture(Kind::MissingRoute(node))
 }
 
+pub(crate) fn arithmetic_overflow(operation: &'static str) -> PlanError {
+    capture(Kind::ArithmeticOverflow(operation))
+}
+
+pub(crate) fn division_by_zero(field: &'static str) -> PlanError {
+    capture(Kind::DivisionByZero(field))
+}
+
+pub(crate) fn invalid_quantity(field: &'static str, value: Decimal) -> PlanError {
+    capture(Kind::InvalidQuantity { field, value })
+}
+
+pub(crate) fn requirement_rounds_to_zero() -> PlanError {
+    capture(Kind::RequirementRoundsToZero)
+}
+
 impl PlanError {
+    /// Whether a quantity calculation exceeded decimal capacity.
+    pub fn is_arithmetic_overflow(&self) -> bool {
+        matches!(self.kind, Kind::ArithmeticOverflow(_))
+    }
+
+    /// Whether a conversion rate or lot divisor was zero.
+    pub fn is_division_by_zero(&self) -> bool {
+        matches!(self.kind, Kind::DivisionByZero(_))
+    }
+
+    /// Whether a quantity or rate violated its sign constraint.
+    pub fn is_invalid_quantity(&self) -> bool {
+        matches!(self.kind, Kind::InvalidQuantity { .. })
+    }
+
+    /// Whether a positive requirement vanished at six decimal places.
+    pub fn is_requirement_rounded_to_zero(&self) -> bool {
+        matches!(self.kind, Kind::RequirementRoundsToZero)
+    }
+
     /// Whether the sourcing graph contains a cycle.
     pub fn is_cycle(&self) -> bool {
         matches!(self.kind, Kind::Cycle(_))
