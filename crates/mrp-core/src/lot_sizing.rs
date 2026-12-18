@@ -1,0 +1,305 @@
+//! Positive lot feasibility and deterministic order splitting under MRP section 4.1.
+
+use rust_decimal::Decimal;
+
+use crate::qty::{ceil_to_multiple, checked_add, checked_mul, checked_sub, floor_to_multiple};
+use crate::{ItemSource, PlanError, error};
+
+/// Bounds the memory used by the output of one split.
+const MAX_LOTS_PER_SPLIT: usize = 10_000;
+
+/// Validated order quantities for one source, in base units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LotBounds {
+    lower: Decimal,
+    upper: Option<Decimal>,
+    multiple: Option<Decimal>,
+}
+
+/// Validates one source before netting, even if it will have no shortage.
+///
+/// An [infeasible lot error](PlanError::is_infeasible_lot) identifies the source.
+pub fn validate(source: &ItemSource) -> Result<LotBounds, PlanError> {
+    let min = source.min_order_qty;
+    let max = source.max_order_qty;
+    let multiple = source.order_multiple;
+    let infeasible = || error::infeasible_lot(source.id.clone());
+
+    if min < Decimal::ZERO
+        || max.is_some_and(|cap| cap <= Decimal::ZERO || cap < min)
+        || multiple.is_some_and(|m| m <= Decimal::ZERO)
+    {
+        return Err(infeasible());
+    }
+
+    let (lower, upper) = if let Some(m) = multiple {
+        let upper = max.map(|cap| floor_to_multiple(cap, m)).transpose()?;
+        // U is a multiple, so U >= min and U > 0 imply U >= L+.
+        // Check first in case rounding an infeasible minimum up would overflow.
+        if upper.is_some_and(|u| u.is_zero() || u < min) {
+            return Err(infeasible());
+        }
+        (m.max(ceil_to_multiple(min, m)?), upper)
+    } else {
+        (min, max)
+    };
+
+    Ok(LotBounds {
+        lower,
+        upper,
+        multiple,
+    })
+}
+
+impl LotBounds {
+    /// Returns the effective minimum, possibly zero without an order multiple.
+    pub fn lower(&self) -> Decimal {
+        self.lower
+    }
+
+    /// Returns the largest allowed lot, or `None` for an uncapped source.
+    pub fn upper(&self) -> Option<Decimal> {
+        self.upper
+    }
+
+    /// Splits a positive shortage into the fewest feasible lots.
+    ///
+    /// Section 4.1 specifies only the total for a maximum without a multiple.
+    /// Both capped cases reserve the minimum for each lot, then fill earlier
+    /// lots first so the order is deterministic.
+    ///
+    /// # Errors
+    /// Returns a [lot limit error](PlanError::is_lot_limit_exceeded) before
+    /// allocating the output if the shortage requires more than 10,000 lots.
+    ///
+    /// # Panics
+    /// Panics if the caller supplies a zero or negative shortage.
+    pub fn split(&self, shortage: Decimal) -> Result<Vec<Decimal>, PlanError> {
+        assert!(
+            shortage > Decimal::ZERO,
+            "lot splitting requires a positive shortage"
+        );
+
+        let required = match self.multiple {
+            None => shortage,
+            Some(m) => ceil_to_multiple(shortage, m)?,
+        };
+        let Some(upper) = self.upper else {
+            return Ok(vec![required.max(self.lower)]);
+        };
+
+        // Divide only an exact multiple. Rounding S / U directly can lose
+        // the fraction that requires one more lot.
+        let full = floor_to_multiple(shortage, upper)?;
+        // A whole lot count too large for Decimal also exceeds the split limit.
+        let limit_exceeded = || error::lot_limit_exceeded(MAX_LOTS_PER_SPLIT);
+        let count = full.checked_div(upper).ok_or_else(limit_exceeded)?;
+        let count = if full < shortage {
+            checked_add(count, Decimal::ONE)?
+        } else {
+            count
+        };
+        let lot_count = usize::try_from(count).map_err(|_| limit_exceeded())?;
+        if lot_count > MAX_LOTS_PER_SPLIT {
+            return Err(limit_exceeded());
+        }
+        let minimum = checked_mul(count, self.lower)?;
+        let total = required.max(minimum);
+        let mut remaining = checked_sub(total, minimum)?;
+        let capacity = checked_sub(upper, self.lower)?;
+
+        let mut lots = Vec::new();
+        lots.try_reserve_exact(lot_count)
+            .map_err(|_| error::arithmetic_overflow("lot count"))?;
+        for _ in 0..lot_count {
+            let extra = remaining.min(capacity);
+            lots.push(checked_add(self.lower, extra)?);
+            remaining = checked_sub(remaining, extra)?;
+        }
+        assert!(
+            remaining.is_zero(),
+            "lot capacity must cover the order total"
+        );
+        Ok(lots)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::fixture::SnapshotBuilder;
+
+    fn source(min: i32, max: Option<i32>, multiple: Option<i32>) -> ItemSource {
+        let mut fixture = SnapshotBuilder::default();
+        let item = fixture.item("pump");
+        fixture.buy(&item, 0);
+        ItemSource {
+            min_order_qty: min.into(),
+            max_order_qty: max.map(Decimal::from),
+            order_multiple: multiple.map(Decimal::from),
+            ..fixture.build().sources.remove(0)
+        }
+    }
+
+    #[test]
+    fn row_05_split_and_reject_zero_capacity_before_netting() -> Result<(), PlanError> {
+        let bounds = validate(&source(6, Some(10), Some(2)))?;
+        assert_eq!(bounds.split(12.into())?, [6, 6].map(Decimal::from));
+
+        let impossible = source(0, Some(1), Some(2));
+        let err = validate(&impossible).unwrap_err();
+        assert!(err.is_infeasible_lot());
+        assert_eq!(err.item_source_id(), Some(&impossible.id));
+        Ok(())
+    }
+
+    #[test]
+    fn zero_minimum_still_requires_one_multiple_per_lot() -> Result<(), PlanError> {
+        let bounds = validate(&source(0, Some(10), Some(2)))?;
+        assert_eq!(bounds.lower(), Decimal::from(2));
+        assert_eq!(bounds.split(12.into())?, [10, 2].map(Decimal::from));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_limits_and_empty_multiple_interval() {
+        for invalid in [
+            source(-1, None, None),
+            source(0, Some(0), None),
+            source(4, Some(3), None),
+            source(0, None, Some(0)),
+            source(0, None, Some(-2)),
+            source(7, Some(9), Some(5)),
+        ] {
+            assert!(validate(&invalid).unwrap_err().is_infeasible_lot());
+        }
+    }
+
+    #[test]
+    fn uncapped_orders_cover_the_minimum_and_shortage_in_one_lot() -> Result<(), PlanError> {
+        let plain = validate(&source(5, None, None))?;
+        assert_eq!(plain.split(3.into())?, [Decimal::from(5)]);
+        assert_eq!(plain.split(8.into())?, [Decimal::from(8)]);
+        let stepped = validate(&source(5, None, Some(3)))?;
+        assert_eq!(stepped.split(3.into())?, [Decimal::from(6)]);
+        assert_eq!(stepped.split(8.into())?, [Decimal::from(9)]);
+        Ok(())
+    }
+
+    #[test]
+    fn capped_orders_fill_earlier_lots_first() -> Result<(), PlanError> {
+        let plain = validate(&source(3, Some(10), None))?;
+        assert_eq!(plain.split(21.into())?, [10, 8, 3].map(Decimal::from));
+        let stepped = validate(&source(3, Some(11), Some(2)))?;
+        assert_eq!(stepped.lower(), Decimal::from(4));
+        assert_eq!(stepped.upper(), Some(Decimal::TEN));
+        assert_eq!(stepped.split(21.into())?, [10, 8, 4].map(Decimal::from));
+        Ok(())
+    }
+
+    #[test]
+    fn tiny_remainder_needs_another_positive_lot() -> Result<(), PlanError> {
+        let bounds = validate(&source(0, Some(40), None))?;
+        let cap = Decimal::from(40);
+        let tiny = Decimal::new(1, 27);
+        // The shortage fits, but dividing it by 40 rounds the quotient to 1.
+        let shortage = checked_add(cap, tiny)?;
+        assert_eq!(bounds.split(shortage)?, [cap, tiny]);
+        Ok(())
+    }
+
+    #[test]
+    fn split_accepts_ten_thousand_lots_and_rejects_larger_counts() -> Result<(), PlanError> {
+        let mut input = source(0, None, None);
+        input.max_order_qty = Some(Decimal::new(1, 6));
+        let bounds = validate(&input)?;
+        assert_eq!(bounds.split(Decimal::new(10_000, 6))?.len(), 10_000);
+        for shortage in [Decimal::new(10_001, 6), Decimal::from(10_000), Decimal::MAX] {
+            assert!(bounds.split(shortage).unwrap_err().is_lot_limit_exceeded());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_total_returns_arithmetic_overflow() -> Result<(), PlanError> {
+        let mut fixed = source(0, None, None);
+        fixed.min_order_qty = Decimal::MAX - Decimal::ONE;
+        fixed.max_order_qty = Some(fixed.min_order_qty);
+        assert!(
+            validate(&fixed)?
+                .split(Decimal::MAX)
+                .unwrap_err()
+                .is_arithmetic_overflow()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[should_panic(expected = "lot splitting requires a positive shortage")]
+    fn zero_shortage_is_a_caller_bug() {
+        let _ = validate(&source(0, None, None))
+            .unwrap()
+            .split(Decimal::ZERO);
+    }
+
+    #[test]
+    #[should_panic(expected = "lot splitting requires a positive shortage")]
+    fn negative_shortage_is_a_caller_bug() {
+        let _ = validate(&source(0, None, None))
+            .unwrap()
+            .split(-Decimal::ONE);
+    }
+
+    proptest! {
+        #[test]
+        fn lots_cover_shortage_with_the_fewest_orders(
+            shortage in 1u32..=1000,
+            min in 0u32..=120,
+            max in prop::option::of(1u32..=250),
+            multiple in prop::option::of(1u32..=35),
+            scale in 0u32..=6,
+        ) {
+            let qty = |n: u32| Decimal::new(i64::from(n), scale);
+            let mut input = source(0, None, None);
+            input.min_order_qty = qty(min);
+            input.max_order_qty = max.map(qty);
+            input.order_multiple = multiple.map(qty);
+
+            // Enumerate allowed quantities in integer ticks independently of
+            // Decimal rounding to find the largest feasible lot.
+            let step = multiple.unwrap_or(1);
+            let count = if let Some(cap) = max {
+                let largest = (min.max(1)..=cap).rev().find(|n| n.is_multiple_of(step));
+                let Some(largest) = largest else {
+                    prop_assert!(validate(&input).unwrap_err().is_infeasible_lot());
+                    return Ok(());
+                };
+                shortage.div_ceil(largest)
+            } else {
+                1
+            };
+
+            let bounds = validate(&input)?;
+            let lots = bounds.split(qty(shortage))?;
+            prop_assert_eq!(lots.len(), usize::try_from(count).unwrap());
+            prop_assert_eq!(&lots, &validate(&input)?.split(qty(shortage))?);
+            let total: Decimal = lots.iter().sum();
+            prop_assert!(total >= qty(shortage));
+            // Removing one increment must violate coverage or a lot minimum.
+            if total - qty(step) >= qty(shortage) {
+                prop_assert!(lots.iter().all(|lot| *lot - qty(step) < qty(min.max(1))));
+            }
+            for lot in lots {
+                prop_assert!(lot > Decimal::ZERO);
+                prop_assert!(lot >= qty(min) && lot >= bounds.lower());
+                prop_assert!(input.max_order_qty.is_none_or(|max| lot <= max));
+                prop_assert!(bounds.upper().is_none_or(|upper| lot <= upper));
+                if let Some(m) = input.order_multiple {
+                    prop_assert_eq!(lot % m, Decimal::ZERO);
+                }
+            }
+        }
+    }
+}

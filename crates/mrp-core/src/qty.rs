@@ -102,8 +102,8 @@ fn below_midpoint(numerator: Decimal, rate: Decimal, midpoint: Decimal) -> bool 
     quotient < target
 }
 
-fn checked_mul(lhs: Decimal, rhs: Decimal) -> Result<Decimal, PlanError> {
-    let overflow = || error::arithmetic_overflow("component multiplication");
+pub(crate) fn checked_mul(lhs: Decimal, rhs: Decimal) -> Result<Decimal, PlanError> {
+    let overflow = || error::arithmetic_overflow("quantity multiplication");
     let product = lhs.checked_mul(rhs).ok_or_else(overflow)?;
     if product.scale() == Decimal::MAX_SCALE && product.abs() >= Decimal::new(1, 10) {
         return Ok(product);

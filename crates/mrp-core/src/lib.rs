@@ -7,6 +7,7 @@ mod error;
 #[cfg(feature = "test-util")]
 pub mod fixture;
 mod ids;
+pub mod lot_sizing;
 pub mod qty;
 mod result;
 pub mod schedule;

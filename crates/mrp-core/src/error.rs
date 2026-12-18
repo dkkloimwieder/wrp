@@ -20,6 +20,8 @@ enum Kind {
     Cycle(Vec<NodeKey>),
     #[error("no positive lot satisfies the constraints of source {0:?}")]
     InfeasibleLot(ExtKey),
+    #[error("a single split would exceed the limit of {limit} lots")]
+    LotLimitExceeded { limit: usize },
     #[error("insufficient working days in the scheduling window for calendar {0:?}")]
     CalendarExhausted(ExtKey),
     #[error("missing {field} for scheduling {id:?}")]
@@ -62,12 +64,12 @@ pub(crate) fn cycle(path: Vec<NodeKey>) -> PlanError {
 }
 
 /// Report a source whose constraints admit no positive order quantity.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "awaiting lot sizing validation")
-)]
 pub(crate) fn infeasible_lot(item_source_id: ExtKey) -> PlanError {
     capture(Kind::InfeasibleLot(item_source_id))
+}
+
+pub(crate) fn lot_limit_exceeded(limit: usize) -> PlanError {
+    capture(Kind::LotLimitExceeded { limit })
 }
 
 /// Report a calendar with too few working days in the scheduling window.
@@ -163,6 +165,11 @@ impl PlanError {
     /// Whether a source has no feasible positive lot.
     pub fn is_infeasible_lot(&self) -> bool {
         matches!(self.kind, Kind::InfeasibleLot(_))
+    }
+
+    /// Whether a single shortage requires more lots than the splitter allows.
+    pub fn is_lot_limit_exceeded(&self) -> bool {
+        matches!(self.kind, Kind::LotLimitExceeded { .. })
     }
 
     /// Source whose lot constraints failed, when applicable.
