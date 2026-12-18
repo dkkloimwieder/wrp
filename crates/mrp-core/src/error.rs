@@ -1,0 +1,183 @@
+//! Planning failures and the context needed to diagnose them.
+
+use std::backtrace::{Backtrace, BacktraceStatus};
+use std::fmt;
+
+use crate::{ExtKey, NodeKey};
+
+/// A planning failure with structured context and a capture-site backtrace.
+#[derive(Debug)]
+pub struct PlanError {
+    kind: Kind,
+    backtrace: Backtrace,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Kind {
+    #[error("sourcing cycle through {0:?}")]
+    Cycle(Vec<NodeKey>),
+    #[error("no positive lot satisfies the constraints of source {0:?}")]
+    InfeasibleLot(ExtKey),
+    #[error("no common working day for calendars {source_calendar:?} and {destination_calendar:?}")]
+    SchedulingConflict {
+        source_calendar: ExtKey,
+        destination_calendar: ExtKey,
+    },
+    #[error("missing effective route for {0:?}")]
+    MissingRoute(NodeKey),
+}
+
+fn capture(kind: Kind) -> PlanError {
+    PlanError {
+        kind,
+        backtrace: Backtrace::capture(),
+    }
+}
+
+/// Report a cycle in the sourcing graph with its ordered path.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "awaiting sourcing graph validation")
+)]
+pub(crate) fn cycle(path: Vec<NodeKey>) -> PlanError {
+    capture(Kind::Cycle(path))
+}
+
+/// Report a source whose constraints admit no positive order quantity.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "awaiting lot sizing validation")
+)]
+pub(crate) fn infeasible_lot(item_source_id: ExtKey) -> PlanError {
+    capture(Kind::InfeasibleLot(item_source_id))
+}
+
+/// Report calendars with no common working day in the scheduling window.
+#[cfg_attr(not(test), expect(dead_code, reason = "awaiting transfer scheduling"))]
+pub(crate) fn scheduling_conflict(
+    source_calendar: ExtKey,
+    destination_calendar: ExtKey,
+) -> PlanError {
+    capture(Kind::SchedulingConflict {
+        source_calendar,
+        destination_calendar,
+    })
+}
+
+/// Report an auto-planned item and site with no effective route.
+#[cfg_attr(not(test), expect(dead_code, reason = "awaiting route validation"))]
+pub(crate) fn missing_route(node: NodeKey) -> PlanError {
+    capture(Kind::MissingRoute(node))
+}
+
+impl PlanError {
+    /// Whether the sourcing graph contains a cycle.
+    pub fn is_cycle(&self) -> bool {
+        matches!(self.kind, Kind::Cycle(_))
+    }
+
+    /// Ordered nodes in the sourcing cycle, when present.
+    pub fn cycle_path(&self) -> Option<&[NodeKey]> {
+        match &self.kind {
+            Kind::Cycle(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Whether a source has no feasible positive lot.
+    pub fn is_infeasible_lot(&self) -> bool {
+        matches!(self.kind, Kind::InfeasibleLot(_))
+    }
+
+    /// Source whose lot constraints failed, when applicable.
+    pub fn item_source_id(&self) -> Option<&ExtKey> {
+        match &self.kind {
+            Kind::InfeasibleLot(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Whether working calendars conflict.
+    pub fn is_scheduling_conflict(&self) -> bool {
+        matches!(self.kind, Kind::SchedulingConflict { .. })
+    }
+
+    /// Conflicting source and destination calendar keys, in that order.
+    pub fn conflicting_calendars(&self) -> Option<(&ExtKey, &ExtKey)> {
+        match &self.kind {
+            Kind::SchedulingConflict {
+                source_calendar,
+                destination_calendar,
+            } => Some((source_calendar, destination_calendar)),
+            _ => None,
+        }
+    }
+
+    /// Whether an effective route is missing.
+    pub fn is_missing_route(&self) -> bool {
+        matches!(self.kind, Kind::MissingRoute(_))
+    }
+
+    /// Item and site lacking an effective route, when applicable.
+    pub fn node(&self) -> Option<&NodeKey> {
+        match &self.kind {
+            Kind::MissingRoute(node) => Some(node),
+            _ => None,
+        }
+    }
+
+    /// Backtrace captured when the error was created, if enabled.
+    pub fn backtrace(&self) -> &Backtrace {
+        &self.backtrace
+    }
+}
+
+impl fmt::Display for PlanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.kind.fmt(f)?;
+        if self.backtrace.status() == BacktraceStatus::Captured {
+            write!(f, "\n{}", self.backtrace)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for PlanError {}
+
+#[cfg(test)]
+mod tests {
+    use crate::{ExtKey, NodeKey};
+
+    #[test]
+    fn planning_failures_expose_typed_context() {
+        let node = NodeKey {
+            item_id: ExtKey("pump".into()),
+            site_location_id: ExtKey("mill".into()),
+        };
+        let path = vec![node.clone(), node.clone()];
+        let cycle = super::cycle(path.clone());
+        assert!(cycle.is_cycle());
+        assert_eq!(cycle.cycle_path(), Some(path.as_slice()));
+        assert!(!cycle.is_missing_route());
+
+        let missing = super::missing_route(node.clone());
+        assert!(missing.is_missing_route());
+        assert_eq!(missing.node(), Some(&node));
+        assert_eq!(missing.cycle_path(), None);
+        assert!(missing.to_string().contains("pump"));
+
+        let route = ExtKey("route".into());
+        let lot = super::infeasible_lot(route.clone());
+        assert!(lot.is_infeasible_lot());
+        assert_eq!(lot.item_source_id(), Some(&route));
+
+        let origin = ExtKey("weekdays".into());
+        let destination = ExtKey("weekend".into());
+        let conflict = super::scheduling_conflict(origin.clone(), destination.clone());
+        assert!(conflict.is_scheduling_conflict());
+        assert_eq!(
+            conflict.conflicting_calendars(),
+            Some((&origin, &destination))
+        );
+    }
+}

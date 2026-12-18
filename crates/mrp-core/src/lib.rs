@@ -1,3 +1,27 @@
 //! Pure, deterministic material requirements planning from an in-memory snapshot.
 
 #![warn(missing_docs)]
+
+mod error;
+mod ids;
+mod result;
+mod snapshot;
+
+#[doc(inline)]
+pub use error::PlanError;
+#[doc(inline)]
+pub use ids::{
+    DemandRef, EnabledSupply, ExtKey, NodeKey, PoolNodeKey, ProposalId, ReqId, SupplyKind,
+    SupplyRef,
+};
+#[doc(inline)]
+pub use result::{
+    Action, ActionMessage, ActionTarget, AllocationKind, OrderType, Pegging, PlannedOrder,
+    PlanningResult, Requirement, RunStatus, TriggerKind,
+};
+#[doc(inline)]
+pub use snapshot::{
+    BlockedInventory, BomComponentLine, BomRevisionDef, CalendarDef, DemandOccurrence,
+    HardAllocation, ItemPlanningPolicy, ItemSource, LotSizingRule, OpeningStock, PlanningMethod,
+    PlanningSnapshot, SafetyStockPolicy, SiteDef, SourceType, SupplyOccurrence,
+};
