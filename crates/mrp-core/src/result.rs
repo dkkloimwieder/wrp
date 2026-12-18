@@ -114,15 +114,31 @@ pub enum Action {
 }
 
 /// Complete business result of one planning run.
+///
+/// [Planning](crate::plan) visits parents before components and transfer origins,
+/// choosing the smallest ready [node](crate::NodeKey) at each step. Within each
+/// node it visits pools by ascending pool ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanningResult {
-    /// Proposed replenishment lots.
+    /// Proposed replenishment lots in ascending [ProposalId] order.
     pub planned_orders: Vec<PlannedOrder>,
-    /// Original and derived needs with settled coverage.
+    /// Original and derived needs in ascending [ReqId] order.
     pub requirements: Vec<Requirement>,
-    /// Assignments linking requirements to supplies.
+    /// Assignments in pool visit order, hard before soft within each pool.
+    ///
+    /// Hard pegs follow allocation line ID, [SupplyRef], [DemandRef] and
+    /// quantity. Soft pegs follow [ReqId], then consumption order. Free stock
+    /// comes first, then queued supply by netting date and [SupplyRef], then
+    /// new lots by [ProposalId]. Propagation preserves this order.
     pub peggings: Vec<Pegging>,
-    /// Exceptions and recommendations for the planner.
+    /// Netting messages in pool visit order followed by propagation messages.
+    ///
+    /// Each pool emits blocked reservations in hard peg order, holds or
+    /// shortages by [ReqId], past-due releases by [ProposalId], then excess
+    /// receipts and displaced receipt reviews, each by [SupplyRef]. Propagation
+    /// appends dependency cycles first and late components second, each by
+    /// [SupplyRef]. Cycles with the same target use the other end of the back
+    /// edge as the tie breaker.
     pub actions: Vec<ActionMessage>,
 }
 

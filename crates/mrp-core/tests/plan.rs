@@ -1,0 +1,304 @@
+//! End-to-end planning through the public snapshot and result types.
+
+use mrp_core::{
+    Action, ActionTarget, AllocationKind, DemandRef, EnabledSupply, LotSizingRule, NodeKey,
+    OrderType, PlanError, PlanningSnapshot, PoolNodeKey, ProposalId, ReqId, SupplyRef,
+    fixture::{SnapshotBuilder, day},
+    plan, validate,
+};
+use rust_decimal::Decimal;
+
+/// Both sites work every day. Three pumps need six motors and nine seals.
+/// Each motor uses four rotors shipped from the second site.
+fn pumps(need: i32) -> (PlanningSnapshot, [PoolNodeKey; 5]) {
+    let mut b = SnapshotBuilder::default();
+    let daily = b.calendar(127);
+    let origin = b.site(&daily);
+    let pump = b.item("pump");
+    let motor = b.item("motor");
+    let seal = b.item("seal");
+    let rotor = b.item("rotor");
+    let source = b.item_at("rotor", &origin);
+
+    let assembly = b.bom(&pump);
+    b.component(&assembly, &motor, 2);
+    b.component(&assembly, &seal, 3);
+    b.make(&pump, &assembly, 2);
+    b.buy(&seal, 1);
+    let winding = b.bom(&motor);
+    b.component(&winding, &rotor, 4);
+    b.make(&motor, &winding, 3);
+    b.transfer(&rotor, &origin, 2);
+    b.buy(&source, 4);
+    b.sale(&pump, 3, need);
+
+    // Each newly ready rotor node sorts before the seal.
+    (b.build(), [pump, motor, rotor, source, seal])
+}
+
+#[test]
+fn feasible_two_site_plan_covers_every_level_without_actions() -> Result<(), PlanError> {
+    let (snapshot, nodes) = pumps(15);
+    let result = plan(&snapshot)?;
+    assert!(result.actions.is_empty());
+    assert_eq!(result.planned_orders.len(), 5);
+    assert_eq!(result.requirements.len(), 5);
+    assert_eq!(result.peggings.len(), 5);
+
+    // Work back from Day 15 through assembly, motors, transit and procurement.
+    // The seals are needed at assembly start. Goods processing takes zero days.
+    let expected = [
+        (
+            1,
+            OrderType::Work,
+            3,
+            13,
+            15,
+            snapshot.demands[0].demand.clone(),
+        ),
+        (
+            2,
+            OrderType::Work,
+            6,
+            10,
+            13,
+            DemandRef::PlannedWorkOrder(ProposalId(1)),
+        ),
+        (
+            3,
+            OrderType::Transfer,
+            24,
+            8,
+            10,
+            DemandRef::PlannedWorkOrder(ProposalId(2)),
+        ),
+        (
+            4,
+            OrderType::Purchase,
+            24,
+            4,
+            8,
+            DemandRef::PlannedTransferOrder(ProposalId(3)),
+        ),
+        (
+            5,
+            OrderType::Purchase,
+            9,
+            12,
+            13,
+            DemandRef::PlannedWorkOrder(ProposalId(1)),
+        ),
+    ];
+    for (i, (id, kind, quantity, start, finish, demand)) in expected.into_iter().enumerate() {
+        let order = &result.planned_orders[i];
+        assert_eq!(order.id, ProposalId(id));
+        assert_eq!(order.node, nodes[i]);
+        assert_eq!(order.order_type, kind);
+        assert_eq!(order.quantity, Decimal::from(quantity));
+        assert_eq!(order.required_release_date, day(start));
+        assert_eq!(order.release_date, day(start));
+        assert_eq!(order.receipt_date, day(finish));
+        assert_eq!(order.available_date, day(finish));
+        assert_eq!(order.projected_available_date, Some(day(finish)));
+        assert!(!order.past_due);
+
+        let row = &result.requirements[i];
+        assert_eq!(row.id, ReqId(id));
+        assert_eq!(row.node, nodes[i]);
+        assert_eq!(row.demand, demand);
+        let parent = match demand {
+            DemandRef::PlannedWorkOrder(parent) | DemandRef::PlannedTransferOrder(parent) => {
+                Some(EnabledSupply::PlannedOrder(parent))
+            }
+            DemandRef::SalesOrderLine(_) => None,
+            _ => unreachable!("unexpected demand in pump fixture"),
+        };
+        assert_eq!(row.enables_supply, parent);
+        assert_eq!(row.need_date, day(finish));
+        assert_eq!(row.required_qty, Decimal::from(quantity));
+        assert_eq!(row.covered_on_time_qty, Decimal::from(quantity));
+        assert_eq!(row.covered_late_qty, Decimal::ZERO);
+        assert_eq!(row.uncovered_qty, Decimal::ZERO);
+        assert_eq!(row.projected_coverage_date, Some(day(finish)));
+        assert!(!row.at_risk);
+
+        let peg = &result.peggings[i];
+        assert_eq!(peg.requirement_id, row.id);
+        assert_eq!(peg.supply, SupplyRef::Planned(order.id));
+        assert_eq!(peg.allocation_kind, AllocationKind::Soft);
+        assert_eq!(peg.pegged_qty, Decimal::from(quantity));
+        assert_eq!(peg.effective_avail_date, Some(day(finish)));
+        assert!(!peg.supply_uncertain && !peg.is_late);
+    }
+    assert_eq!(
+        result.planned_orders[2].src_site_location_id.as_ref(),
+        Some(&nodes[3].site_location_id)
+    );
+    Ok(())
+}
+
+#[test]
+fn past_due_rotor_purchase_delays_the_customer_through_both_sites() -> Result<(), PlanError> {
+    let (mut snapshot, _) = pumps(8);
+    let result = plan(&snapshot)?;
+
+    // Dispatch on Day 1 would require buying on Day -3. Buying today gives
+    // rotors on Day 4, delivery on Day 6, motors on Day 9 and pumps on Day 11.
+    let purchase = &result.planned_orders[3];
+    assert!(purchase.past_due);
+    assert_eq!(purchase.required_release_date, day(-3));
+    assert_eq!(purchase.release_date, day(0));
+    assert_eq!(purchase.available_date, day(4));
+    let dates: Vec<_> = result
+        .planned_orders
+        .iter()
+        .map(|order| order.projected_available_date)
+        .collect();
+    assert_eq!(dates, [11, 9, 6, 4, 6].map(|d| Some(day(d))));
+
+    let sale = &result.requirements[0];
+    assert_eq!(sale.demand, snapshot.demands[0].demand);
+    assert_eq!(sale.need_date, day(8));
+    assert_eq!(sale.covered_on_time_qty, Decimal::ZERO);
+    assert_eq!(sale.covered_late_qty, 3.into());
+    assert_eq!(sale.uncovered_qty, Decimal::ZERO);
+    assert_eq!(sale.projected_coverage_date, Some(day(11)));
+    assert!(sale.at_risk);
+    assert!(result.peggings[0].is_late);
+    assert_eq!(result.peggings[0].effective_avail_date, Some(day(11)));
+
+    // Netting messages precede propagation messages in supply key order.
+    let actions: Vec<_> = result
+        .actions
+        .iter()
+        .map(|a| (a.action, &a.target, a.scheduled_date, a.suggested_date))
+        .collect();
+    let target = |id| ActionTarget::PlannedOrder(ProposalId(id));
+    assert_eq!(
+        actions,
+        [
+            (
+                Action::PastDueRelease,
+                &target(4),
+                Some(day(-3)),
+                Some(day(0))
+            ),
+            (
+                Action::LateComponent,
+                &target(1),
+                Some(day(8)),
+                Some(day(11))
+            ),
+            (
+                Action::LateComponent,
+                &target(2),
+                Some(day(6)),
+                Some(day(9))
+            ),
+            (
+                Action::LateComponent,
+                &target(3),
+                Some(day(3)),
+                Some(day(6))
+            ),
+        ]
+    );
+
+    snapshot.boms[0].components.reverse();
+    snapshot.boms.reverse();
+    snapshot.sources.reverse();
+    snapshot.policies.reverse();
+    snapshot.sites.reverse();
+    assert_eq!(plan(&snapshot)?, result);
+    Ok(())
+}
+
+#[test]
+fn hard_pegs_follow_allocation_order_before_soft_pegs_in_need_order() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("part");
+    b.buy(&item, 5);
+    let early = b.sale(&item, 4, 1);
+    let later = b.sale(&item, 2, 2);
+    let reserved = b.hard_inventory(&item, 1);
+    let blocked = b.blocked_inventory(&item, 1);
+    b.hard_allocation(&blocked, &later, 1);
+    b.hard_allocation(&reserved, &early, 1);
+    let free = b.free_stock(&item, 1);
+    let receipt = b.po(&item, 1, 1);
+    let mut snapshot = b.build();
+    snapshot.hard_allocations.reverse();
+    snapshot.demands.reverse();
+    let result = plan(&snapshot)?;
+
+    let pegs: Vec<_> = result
+        .peggings
+        .iter()
+        .map(|p| (p.requirement_id, p.allocation_kind, &p.supply))
+        .collect();
+    assert_eq!(
+        pegs,
+        [
+            (ReqId(2), AllocationKind::Hard, &blocked),
+            (ReqId(1), AllocationKind::Hard, &reserved),
+            (ReqId(1), AllocationKind::Soft, &free),
+            (ReqId(1), AllocationKind::Soft, &receipt),
+            (
+                ReqId(1),
+                AllocationKind::Soft,
+                &SupplyRef::Planned(ProposalId(1))
+            ),
+            (
+                ReqId(2),
+                AllocationKind::Soft,
+                &SupplyRef::Planned(ProposalId(2))
+            ),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn validation_error_precedes_an_unsupported_netting_rule() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("part");
+    b.buy(&item, 1);
+    b.sale(&item, 0, 2);
+    let mut snapshot = b.build();
+    snapshot.policies[0].lot_sizing_rule = LotSizingRule::Foq;
+    snapshot.policies[0].fixed_order_qty = Some(5.into());
+
+    let Err(error) = plan(&snapshot) else {
+        unreachable!("zero demand must fail validation");
+    };
+    assert_eq!(
+        error.invalid_quantity(),
+        Some(("demand quantity", Decimal::ZERO))
+    );
+    snapshot.demands[0].quantity = Decimal::ONE;
+    validate(&snapshot)?;
+    assert!(plan(&snapshot).is_err_and(|e| e.is_unsupported_lot_sizing()));
+    Ok(())
+}
+
+#[test]
+fn sourcing_cycle_returns_the_closed_path() {
+    let mut b = SnapshotBuilder::default();
+    let a = b.item("a");
+    let b_node = b.item("b");
+    let c = b.item("c");
+    for (parent, child) in [(&c, &b_node), (&b_node, &a), (&a, &c)] {
+        let bom = b.bom(parent);
+        b.component(&bom, child, 1);
+        b.make(parent, &bom, 1);
+    }
+    let Err(error) = plan(&b.build()) else {
+        unreachable!("cyclic BOMs must fail planning");
+    };
+    assert!(error.is_cycle());
+    let path = [&a, &c, &b_node, &a].map(|node| NodeKey {
+        item_id: node.item_id.clone(),
+        site_location_id: node.site_location_id.clone(),
+    });
+    assert_eq!(error.cycle_path(), Some(path.as_slice()));
+}

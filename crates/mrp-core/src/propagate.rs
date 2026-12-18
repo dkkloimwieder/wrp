@@ -185,10 +185,6 @@ fn index<'a>(
 /// Project each supply once, then settle the dates on its pegs and consumer requirements.
 ///
 /// Append cycle messages first, then input delays, each in supply key order after netting.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "E4.4 connects propagation to plan()")
-)]
 pub(crate) fn run(
     snapshot: &PlanningSnapshot,
     calendars: &CalendarIndex<'_>,

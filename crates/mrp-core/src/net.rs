@@ -82,10 +82,6 @@ impl<'a> Catalog<'a> {
 }
 
 /// Nets a validated snapshot in graph order, then pool order within each node.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "E4.4 connects netting to plan()")
-)]
 pub(crate) fn run(
     snapshot: &PlanningSnapshot,
     graph: &SourcingGraph,

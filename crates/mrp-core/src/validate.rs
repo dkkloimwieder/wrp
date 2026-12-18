@@ -16,6 +16,13 @@ use crate::{
 /// scope limits required policies and routes. Supplied rows must still satisfy
 /// their own constraints and allocation references across the whole snapshot.
 pub fn validate(snapshot: &PlanningSnapshot) -> Result<(), PlanError> {
+    prepare(snapshot).map(|_| ())
+}
+
+/// Run the full validation and retain the calendar index and graph for planning.
+pub(super) fn prepare(
+    snapshot: &PlanningSnapshot,
+) -> Result<(CalendarIndex<'_>, graph::SourcingGraph), PlanError> {
     if !(snapshot.as_of_date..=snapshot.calc_horizon_date).contains(&snapshot.display_horizon_date)
     {
         return Err(error::invalid_snapshot(
@@ -31,8 +38,8 @@ pub fn validate(snapshot: &PlanningSnapshot) -> Result<(), PlanError> {
     calendars.validate()?;
     validate_master_data(snapshot, &calendars)?;
     validate_occurrences(snapshot, &calendars)?;
-    graph::build(snapshot)?;
-    Ok(())
+    let graph = graph::build(snapshot)?;
+    Ok((calendars, graph))
 }
 
 // Defer reporting until every key has been seen so that multiple duplicates
