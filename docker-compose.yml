@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: postgres:19
+    environment:
+      POSTGRES_USER: wamn
+      POSTGRES_PASSWORD: wamn
+      POSTGRES_DB: wamn
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "wamn", "-d", "wamn"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  pgdata:
