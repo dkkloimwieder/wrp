@@ -139,9 +139,10 @@ async fn rate(db: &mut PgConnection, item: Uuid, unit: Uuid) -> Result<Decimal, 
 }
 
 fn base(qty: Decimal, rate: Decimal) -> Result<Decimal, Error> {
-    qty.checked_mul(rate)
-        .filter(|v| *v > Decimal::ZERO)
-        .ok_or_else(error::quantity)
+    if qty <= Decimal::ZERO {
+        return Err(error::quantity());
+    }
+    crate::base_quantity(qty, rate)
 }
 
 fn in_unit(qty: Decimal, rate: Decimal) -> Result<Decimal, Error> {

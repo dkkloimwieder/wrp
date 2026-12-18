@@ -28,6 +28,14 @@ enum Kind {
     Pool,
     #[error("quantity must be positive and representable in the posting units")]
     Quantity,
+    #[error("invalid planning timezone {0:?}")]
+    Timezone(String),
+    #[error("site {0} has no working calendar")]
+    MissingCalendar(uuid::Uuid),
+    #[error("planning horizon is out of range")]
+    Horizon,
+    #[error("cannot compute planning horizon: {0}")]
+    Scheduling(Box<mrp_core::PlanError>),
     #[error("database operation failed: {0}")]
     Database(sqlx::Error),
 }
@@ -71,6 +79,22 @@ pub(crate) fn quantity() -> Error {
     capture(Kind::Quantity)
 }
 
+pub(crate) fn timezone(name: &str) -> Error {
+    capture(Kind::Timezone(name.into()))
+}
+
+pub(crate) fn missing_calendar(site: uuid::Uuid) -> Error {
+    capture(Kind::MissingCalendar(site))
+}
+
+pub(crate) fn horizon() -> Error {
+    capture(Kind::Horizon)
+}
+
+pub(crate) fn scheduling(source: mrp_core::PlanError) -> Error {
+    capture(Kind::Scheduling(Box::new(source)))
+}
+
 impl Error {
     /// Returns whether a referenced row was missing or belonged to another document.
     pub fn is_unknown_id(&self) -> bool {
@@ -104,6 +128,18 @@ impl Error {
     pub fn is_invalid_quantity(&self) -> bool {
         matches!(self.kind, Kind::Quantity)
     }
+    /// Returns whether PostgreSQL rejected the planning timezone.
+    pub fn is_invalid_timezone(&self) -> bool {
+        matches!(self.kind, Kind::Timezone(_))
+    }
+    /// Returns whether a site lacks a calendar assignment.
+    pub fn is_missing_calendar(&self) -> bool {
+        matches!(self.kind, Kind::MissingCalendar(_))
+    }
+    /// Returns whether date arithmetic, a cycle or a calendar prevented horizon calculation.
+    pub fn is_invalid_horizon(&self) -> bool {
+        matches!(self.kind, Kind::Horizon | Kind::Scheduling(_))
+    }
     /// Returns whether the database driver reported a failure.
     pub fn is_database(&self) -> bool {
         matches!(self.kind, Kind::Database(_))
@@ -130,6 +166,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.kind {
             Kind::Database(source) => Some(source),
+            Kind::Scheduling(source) => Some(source.as_ref()),
             _ => None,
         }
     }

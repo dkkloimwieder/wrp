@@ -1,11 +1,39 @@
 //! Snapshot extraction and result persistence for WAMN material requirements planning.
 
 mod error;
+pub mod extract;
 pub mod ops;
 
 pub use error::Error;
+pub use extract::{ExtractOptions, Extracted, extract};
+
+use rust_decimal::Decimal;
+
+/// Convert a nonnegative quantity in a compatible unit before aggregation.
+fn base_quantity(quantity: Decimal, conversion_rate: Decimal) -> Result<Decimal, Error> {
+    if quantity < Decimal::ZERO || conversion_rate <= Decimal::ZERO {
+        return Err(error::quantity());
+    }
+    quantity
+        .checked_mul(conversion_rate)
+        .filter(|v| quantity.is_zero() || !v.is_zero())
+        .ok_or_else(error::quantity)
+}
 
 /// Apply pending migrations from the workspace's migrations directory.
 pub async fn migrate(pool: &sqlx::PgPool) -> Result<(), sqlx::migrate::MigrateError> {
     sqlx::migrate!("../../migrations").run(pool).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Decimal, Error, base_quantity};
+
+    #[test]
+    fn conversion_preserves_fractional_units_and_rejects_overflow() -> Result<(), Error> {
+        assert_eq!(base_quantity(Decimal::new(125, 2), 12.into())?, 15.into());
+        assert_eq!(base_quantity(Decimal::ZERO, 12.into())?, Decimal::ZERO);
+        assert!(base_quantity(Decimal::MAX, 12.into()).is_err_and(|e| e.is_invalid_quantity()));
+        Ok(())
+    }
 }
