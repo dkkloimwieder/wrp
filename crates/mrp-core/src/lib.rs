@@ -9,6 +9,7 @@ pub mod fixture;
 pub mod graph;
 mod ids;
 pub mod lot_sizing;
+mod net;
 pub mod qty;
 mod result;
 pub mod schedule;

@@ -1,0 +1,399 @@
+//! Parent-first netting of the pools in a validated sourcing graph.
+
+use std::collections::BTreeMap;
+
+use rust_decimal::Decimal;
+
+use crate::{
+    DemandOccurrence, PlanError, PlanningResult, PlanningSnapshot, ProposalId, ReqId, Requirement,
+    graph::SourcingGraph, schedule::CalendarIndex,
+};
+
+mod state;
+
+/// Run-local output and the pools still waiting for their parents to finish.
+#[derive(Debug)]
+struct PlanState<'a> {
+    pending: state::PendingNodes<'a>,
+    result: PlanningResult,
+    next_requirement: ReqId,
+    #[expect(dead_code, reason = "E3.3 assigns proposal IDs during soft netting")]
+    next_proposal: ProposalId,
+}
+
+/// Nets a validated snapshot in graph order, then pool order within each node.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "E4.4 connects netting to plan()")
+)]
+pub(crate) fn run(
+    snapshot: &PlanningSnapshot,
+    graph: &SourcingGraph,
+    calendars: &CalendarIndex<'_>,
+) -> Result<PlanningResult, PlanError> {
+    let mut plan = PlanState {
+        pending: state::group(snapshot, graph, calendars)?,
+        result: PlanningResult {
+            requirements: Vec::with_capacity(snapshot.demands.len()),
+            peggings: Vec::new(),
+            planned_orders: Vec::new(),
+            actions: Vec::new(),
+        },
+        next_requirement: ReqId(1),
+        next_proposal: ProposalId(1),
+    };
+    for node in &graph.order {
+        let Some(pools) = plan.pending.remove(node) else {
+            unreachable!("each graph node must have exactly one turn in netting: {node:?}");
+        };
+        for mut pool in pools.into_values() {
+            // All parents have now contributed their demands to this pool.
+            pool.sort_demands();
+            for demand in pool.demands {
+                plan.add_requirement(demand);
+            }
+        }
+    }
+    plan.resolve_parents(snapshot);
+    Ok(plan.result)
+}
+
+impl PlanState<'_> {
+    fn add_requirement(&mut self, demand: DemandOccurrence) {
+        let id = self.next_requirement;
+        self.next_requirement.0 += 1;
+        self.result.requirements.push(Requirement {
+            id,
+            node: demand.node,
+            demand: demand.demand,
+            bom_operation_line_id: demand.bom_operation_line_id,
+            enables_supply: demand.enables_supply,
+            parent_requirement_id: None,
+            need_date: demand.need_date,
+            required_qty: demand.quantity,
+            // Only reconciliation sets coverage, even after netting assigns pegs.
+            covered_on_time_qty: Decimal::ZERO,
+            covered_late_qty: Decimal::ZERO,
+            uncovered_qty: demand.quantity,
+            projected_coverage_date: None,
+            at_risk: false,
+        });
+    }
+
+    // A snapshot parent can sort after its child or be outside the run's scope.
+    fn resolve_parents(&mut self, snapshot: &PlanningSnapshot) {
+        let parents: BTreeMap<_, _> = snapshot
+            .demands
+            .iter()
+            .filter_map(|d| Some((&d.demand, d.parent.as_ref()?)))
+            .collect();
+        if parents.is_empty() {
+            return;
+        }
+        let ids: BTreeMap<_, _> = self
+            .result
+            .requirements
+            .iter()
+            .map(|r| (r.demand.clone(), r.id))
+            .collect();
+        for requirement in &mut self.result.requirements {
+            if let Some(parent) = parents.get(&requirement.demand) {
+                requirement.parent_requirement_id = ids.get(*parent).copied();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rust_decimal::Decimal;
+
+    use super::{run, state};
+    use crate::{
+        DemandRef, ExtKey, NodeKey, OpeningStock, PlanError, PlanningResult, PlanningSnapshot,
+        PoolNodeKey, ProposalId, ReqId,
+        fixture::{SnapshotBuilder, day},
+        graph, qty,
+        schedule::CalendarIndex,
+        validate,
+    };
+
+    fn net(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
+        validate(snapshot)?;
+        run(
+            snapshot,
+            &graph::build(snapshot)?,
+            &CalendarIndex::new(snapshot)?,
+        )
+    }
+
+    fn grouped(snapshot: &PlanningSnapshot) -> Result<state::PendingNodes<'_>, PlanError> {
+        validate(snapshot)?;
+        state::group(
+            snapshot,
+            &graph::build(snapshot)?,
+            &CalendarIndex::new(snapshot)?,
+        )
+    }
+
+    fn pool<'a, 's>(
+        nodes: &'a state::PendingNodes<'s>,
+        key: &PoolNodeKey,
+    ) -> &'a state::PoolState<'s> {
+        let node = NodeKey {
+            item_id: key.item_id.clone(),
+            site_location_id: key.site_location_id.clone(),
+        };
+        &nodes[&node][&key.demand_pool_id]
+    }
+
+    #[test]
+    fn shuffled_rows_preserve_pool_balances_and_graph_order_ids() -> Result<(), PlanError> {
+        let mut b = SnapshotBuilder::default();
+        let parent = b.item("z-assembly");
+        let child = b.item("a-part");
+        let bom = b.bom(&parent);
+        b.component(&bom, &child, 1);
+        b.make(&parent, &bom, 1);
+        b.buy(&child, 1);
+        let project = PoolNodeKey {
+            demand_pool_id: ExtKey("project".into()),
+            ..parent.clone()
+        };
+        let part = b.sale(&child, 1, 0);
+        let isolated = b.sale(&project, 1, 1);
+        let assembly = b.sale(&parent, 8, 2);
+        let earlier = b.sale(&parent, 1, 1);
+        let free = b.free_stock(&parent, 2);
+        let hard = b.hard_inventory(&parent, 2);
+        let blocked = b.blocked_inventory(&parent, 3);
+        let other = b.blocked_inventory(&project, 1);
+        let line = b.hard_allocation(&hard, &assembly, 2);
+        b.hard_allocation_portion(&line, &blocked, &assembly, 3);
+        b.hard_allocation(&other, &isolated, 1);
+        b.po(&parent, 2, 3);
+        b.po(&parent, 1, 1);
+        b.po(&project, 4, 2);
+        let mut snapshot = b.build();
+        snapshot.opening_stock.push(OpeningStock {
+            node: parent.clone(),
+            free_qty: Decimal::ONE,
+            hard_inventory: Default::default(),
+        });
+        let mut shuffled = snapshot.clone();
+        shuffled.policies.reverse();
+        shuffled.sources.reverse();
+        shuffled.demands.reverse();
+        shuffled.supplies.reverse();
+        shuffled.opening_stock.reverse();
+        shuffled.blocked_inventory.reverse();
+        shuffled.hard_allocations.reverse();
+
+        let nodes = grouped(&snapshot)?;
+        assert_eq!(nodes, grouped(&shuffled)?);
+        let common = pool(&nodes, &parent);
+        assert_eq!(common.allocations.len(), 2);
+        assert_eq!(pool(&nodes, &project).allocations.len(), 1);
+        assert_eq!(common.supplies[&free].remaining_qty, Decimal::from(3));
+        assert_eq!(common.supplies[&hard].remaining_qty, Decimal::from(2));
+        assert!(!common.supplies[&hard].uncertain);
+        assert!(common.supplies[&blocked].uncertain);
+        assert_eq!(common.supplies[&blocked].remaining_qty, Decimal::from(3));
+        assert!(!common.supplies.contains_key(&other));
+        assert!(!common.queue.contains(&hard));
+        assert!(!common.queue.contains(&blocked));
+
+        let result = net(&snapshot)?;
+        assert_eq!(result, net(&shuffled)?);
+        let ids: Vec<_> = result
+            .requirements
+            .iter()
+            .map(|r| (r.id, &r.demand))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                (ReqId(1), &earlier),
+                (ReqId(2), &assembly),
+                (ReqId(3), &isolated),
+                (ReqId(4), &part)
+            ]
+        );
+        assert!(result.peggings.is_empty());
+        assert!(result.planned_orders.is_empty());
+        assert!(result.actions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn free_stock_sums_exactly_in_both_row_orders() -> Result<(), PlanError> {
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("part");
+        b.buy(&item, 1);
+        // The fractions sum to one, but neither fits beside MAX - 1 on its own.
+        let free = b.free_stock(&item, qty::checked_sub(Decimal::MAX, Decimal::ONE)?);
+        let mut snapshot = b.build();
+        for free_qty in [Decimal::new(6, 1), Decimal::new(4, 1)] {
+            snapshot.opening_stock.push(OpeningStock {
+                node: item.clone(),
+                free_qty,
+                hard_inventory: Default::default(),
+            });
+        }
+        let mut reversed = snapshot.clone();
+        reversed.opening_stock.reverse();
+        for rows in [&reversed, &snapshot] {
+            let nodes = grouped(rows)?;
+            assert_eq!(
+                pool(&nodes, &item).supplies[&free].remaining_qty,
+                Decimal::MAX
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn queue_orders_free_stock_then_date_kind_and_key() -> Result<(), PlanError> {
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("part");
+        b.buy(&item, 1);
+        let last = b.po(&item, 2, 1);
+        let job = b.work_order(&item, 2, 0, 2, Some(2));
+        let first = b.po(&item, 2, 2);
+        let second = b.po(&item, 2, 2);
+        let today = b.po_release(&item, 2, 0);
+        let stock = b.free_stock(&item, 1);
+        let mut snapshot = b.build();
+        snapshot.supplies[0].available_date = Some(day(3));
+        snapshot.supplies.reverse();
+        let nodes = grouped(&snapshot)?;
+        assert_eq!(
+            pool(&nodes, &item).queue,
+            [stock, today, first, second, job, last]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_revised_eta_restores_an_overdue_po_to_the_queue() -> Result<(), PlanError> {
+        let mut b = SnapshotBuilder::default();
+        let weekdays = b.calendar(0b001_1111);
+        let site = b.site(&weekdays);
+        let item = b.item_at("part", &site);
+        b.buy(&item, 1);
+        let overdue = b.po(&item, 2, -1);
+        let revised = b.po(&item, 3, -2);
+        let undated = b.po(&item, 4, 1);
+        let mut snapshot = b.build();
+        snapshot.supplies[0].available_date = Some(day(1));
+        snapshot.supplies[1].revised_eta = Some(day(4)); // Friday
+        snapshot.supplies[1].gr_processing_days = 1;
+        snapshot.supplies[2].available_date = None;
+
+        let nodes = grouped(&snapshot)?;
+        let pool = pool(&nodes, &item);
+        assert!(pool.supplies[&overdue].uncertain);
+        assert!(pool.supplies[&undated].uncertain);
+        assert_eq!(pool.uncertain, [overdue, undated]);
+        assert_eq!(pool.supplies[&revised].netting_date, Some(day(7))); // Monday
+        assert!(!pool.supplies[&revised].uncertain);
+        assert_eq!(pool.queue, [revised]);
+        Ok(())
+    }
+
+    #[test]
+    fn only_receipts_past_the_inclusive_horizon_are_kept_for_review() -> Result<(), PlanError> {
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("part");
+        b.buy(&item, 1);
+        let at_end = b.po(&item, 2, 180);
+        let later = b.po(&item, 3, 181);
+        let snapshot = b.build();
+        let nodes = grouped(&snapshot)?;
+        let pool = pool(&nodes, &item);
+        assert_eq!(pool.queue, [at_end]);
+        assert_eq!(pool.beyond_horizon, [later]);
+        assert!(pool.uncertain.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn demands_sort_by_need_priority_and_key_with_unsettled_coverage() -> Result<(), PlanError> {
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("part");
+        b.buy(&item, 1);
+        let first_key = b.sale(&item, 1, 2);
+        let second_key = b.sale(&item, 2, 2);
+        let urgent = b.sale(&item, 3, 2);
+        let job = b.work_order(&item, 1, 0, 3, Some(3));
+        let earliest = b.work_order_input(&job, &item, 4, 1);
+        let mut snapshot = b.build();
+        snapshot.demands[2].priority = -1;
+        let input = &mut snapshot.demands[3];
+        input.priority = 1;
+        input.parent = Some(second_key.clone());
+        input.bom_operation_line_id = Some(ExtKey("line".into()));
+        snapshot.demands.reverse();
+
+        let result = net(&snapshot)?;
+        let demands: Vec<_> = result.requirements.iter().map(|r| &r.demand).collect();
+        assert_eq!(demands, [&earliest, &urgent, &first_key, &second_key]);
+        let row = &result.requirements[0];
+        assert_eq!(row.parent_requirement_id, Some(ReqId(4)));
+        assert_eq!(
+            row.bom_operation_line_id,
+            snapshot.demands[0].bom_operation_line_id
+        );
+        assert_eq!(row.enables_supply, snapshot.demands[0].enables_supply);
+        assert_eq!(row.required_qty, Decimal::from(4));
+        assert_eq!(row.need_date, day(1));
+        for row in result.requirements {
+            assert_eq!(row.uncovered_qty, row.required_qty);
+            assert_eq!(row.covered_on_time_qty, Decimal::ZERO);
+            assert_eq!(row.covered_late_qty, Decimal::ZERO);
+            assert_eq!(row.projected_coverage_date, None);
+            assert!(!row.at_risk);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn work_order_input_key_precedes_bom_line_on_the_same_day() -> Result<(), PlanError> {
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("part");
+        b.buy(&item, 1);
+        let job = b.work_order(&item, 1, 0, 3, Some(3));
+        b.work_order_input(&job, &item, 1, 2);
+        b.work_order_input(&job, &item, 1, 2);
+        let mut snapshot = b.build();
+        let first = DemandRef::WorkOrderOperationLine(ExtKey("input-1".into()));
+        let second = DemandRef::WorkOrderOperationLine(ExtKey("input-2".into()));
+        snapshot.demands[0].demand = second.clone();
+        snapshot.demands[0].bom_operation_line_id = Some(ExtKey("line-a".into()));
+        snapshot.demands[1].demand = first.clone();
+        snapshot.demands[1].bom_operation_line_id = Some(ExtKey("line-b".into()));
+
+        let result = net(&snapshot)?;
+        assert_eq!(result.requirements[0].demand, first);
+        assert_eq!(result.requirements[1].demand, second);
+        Ok(())
+    }
+
+    #[test]
+    fn bom_line_breaks_ties_for_the_same_planned_demand() {
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("part");
+        b.sale(&item, 1, 2);
+        b.sale(&item, 2, 2);
+        let mut pool = state::PoolState {
+            demands: b.build().demands,
+            ..Default::default()
+        };
+        for (demand, line) in pool.demands.iter_mut().zip(["b", "a"]) {
+            demand.demand = DemandRef::PlannedWorkOrder(ProposalId(1));
+            demand.bom_operation_line_id = Some(ExtKey(line.into()));
+        }
+        pool.sort_demands();
+        assert_eq!(pool.demands[0].quantity, Decimal::from(2));
+    }
+}

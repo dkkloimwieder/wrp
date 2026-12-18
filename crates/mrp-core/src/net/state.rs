@@ -1,0 +1,196 @@
+//! Pool balances and stable input order for the stages of netting.
+
+use std::collections::BTreeMap;
+
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
+
+use crate::{
+    DemandOccurrence, DemandRef, ExtKey, HardAllocation, NodeKey, PlanError, PlanningSnapshot,
+    PoolNodeKey, SupplyOccurrence, SupplyRef,
+    graph::SourcingGraph,
+    qty,
+    schedule::{CalendarIndex, add_gr_days},
+};
+
+/// Each graph node owns its pools in ascending demand pool ID order.
+pub(super) type PendingNodes<'a> = BTreeMap<NodeKey, BTreeMap<ExtKey, PoolState<'a>>>;
+
+/// One balance per supply, shared by hard matching and the soft supply queue.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct PoolState<'a> {
+    pub(super) demands: Vec<DemandOccurrence>,
+    pub(super) allocations: Vec<&'a HardAllocation>,
+    /// Includes individually reserved stock, which never enters the queue.
+    pub(super) supplies: BTreeMap<SupplyRef, SupplyBalance>,
+    /// Immediately usable free stock followed by eligible dated receipts.
+    pub(super) queue: Vec<SupplyRef>,
+    /// External receipts without reliable dates, still available to hard matches.
+    pub(super) uncertain: Vec<SupplyRef>,
+    /// Known receipts retained only for excess review.
+    pub(super) beyond_horizon: Vec<SupplyRef>,
+}
+
+/// Nominal timing and unassigned quantity before dependency propagation.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct SupplyBalance {
+    pub(super) remaining_qty: Decimal,
+    /// On-hand inventory has no date. An overdue receipt can retain a stale date.
+    pub(super) netting_date: Option<NaiveDate>,
+    /// True for blocked inventory and receipts whose date cannot be used.
+    pub(super) uncertain: bool,
+}
+
+fn demand_key(demand: &DemandOccurrence) -> (NaiveDate, i32, &DemandRef, &Option<ExtKey>) {
+    (
+        demand.need_date,
+        demand.priority,
+        &demand.demand,
+        &demand.bom_operation_line_id,
+    )
+}
+
+impl PoolState<'_> {
+    pub(super) fn sort_demands(&mut self) {
+        self.demands
+            .sort_unstable_by(|a, b| demand_key(a).cmp(&demand_key(b)));
+    }
+
+    fn index_supplies(&mut self, horizon: NaiveDate) {
+        for (key, balance) in &self.supplies {
+            if matches!(key, SupplyRef::HardInventory { .. }) {
+                continue;
+            }
+            if balance.uncertain {
+                self.uncertain.push(key.clone());
+            } else if balance.netting_date.is_some_and(|date| date > horizon) {
+                self.beyond_horizon.push(key.clone());
+            } else if balance.remaining_qty > Decimal::ZERO {
+                self.queue.push(key.clone());
+            }
+        }
+        // Stable sort preserves the map's SupplyRef order (kind, key) for ties.
+        // Only free stock has None in this queue, so it sorts first.
+        self.queue
+            .sort_by_cached_key(|key| self.supplies[key].netting_date);
+    }
+}
+
+fn receipt_balance(
+    receipt: &SupplyOccurrence,
+    as_of: NaiveDate,
+    calendars: &CalendarIndex<'_>,
+) -> Result<SupplyBalance, PlanError> {
+    let netting_date = match receipt.revised_eta {
+        Some(eta) => {
+            let site = calendars.site(&receipt.node.site_location_id)?;
+            Some(add_gr_days(&site, eta, receipt.gr_processing_days)?)
+        }
+        None => receipt.available_date,
+    };
+    let overdue = receipt.fixed_receipt_date.is_some_and(|date| date < as_of);
+    Ok(SupplyBalance {
+        remaining_qty: receipt.remaining_qty,
+        netting_date,
+        uncertain: netting_date.is_none() || (overdue && receipt.revised_eta.is_none()),
+    })
+}
+
+/// Returns the pool only when its site is in the graph's subsidiary scope.
+fn pool_mut<'a, 's>(
+    pending: &'a mut PendingNodes<'s>,
+    key: &PoolNodeKey,
+) -> Option<&'a mut PoolState<'s>> {
+    let pools = pending.get_mut(&NodeKey {
+        item_id: key.item_id.clone(),
+        site_location_id: key.site_location_id.clone(),
+    })?;
+    Some(pools.entry(key.demand_pool_id.clone()).or_default())
+}
+
+/// Groups validated inputs by item, site and pool before graph traversal.
+pub(super) fn group<'a>(
+    snapshot: &'a PlanningSnapshot,
+    graph: &SourcingGraph,
+    calendars: &CalendarIndex<'_>,
+) -> Result<PendingNodes<'a>, PlanError> {
+    let mut pending = graph
+        .order
+        .iter()
+        .cloned()
+        .map(|node| (node, BTreeMap::new()))
+        .collect();
+    // Combine small fractions before a large balance can exhaust decimal precision.
+    let mut opening: Vec<_> = snapshot.opening_stock.iter().collect();
+    opening.sort_unstable_by_key(|stock| (&stock.node, stock.free_qty));
+    for stock in opening {
+        let Some(pool) = pool_mut(&mut pending, &stock.node) else {
+            continue;
+        };
+        if stock.free_qty > Decimal::ZERO {
+            let key = SupplyRef::AggregatedInventory(stock.node.clone());
+            let free = pool.supplies.entry(key).or_default();
+            free.remaining_qty = qty::checked_add(free.remaining_qty, stock.free_qty)?;
+        }
+        for (id, &remaining_qty) in &stock.hard_inventory {
+            pool.supplies.insert(
+                SupplyRef::HardInventory {
+                    inventory_id: id.clone(),
+                },
+                SupplyBalance {
+                    remaining_qty,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    for blocked in &snapshot.blocked_inventory {
+        if let Some(pool) = pool_mut(&mut pending, &blocked.node) {
+            pool.supplies.insert(
+                SupplyRef::HardInventory {
+                    inventory_id: blocked.inventory_id.clone(),
+                },
+                SupplyBalance {
+                    remaining_qty: blocked.quantity,
+                    netting_date: None,
+                    uncertain: true,
+                },
+            );
+        }
+    }
+    // Evaluate ETA arithmetic in key order so calendar errors are stable too.
+    let mut receipts: Vec<_> = snapshot.supplies.iter().collect();
+    receipts.sort_unstable_by_key(|r| (r.kind, &r.id));
+    for receipt in receipts {
+        if let Some(pool) = pool_mut(&mut pending, &receipt.node) {
+            let key = SupplyRef::External {
+                kind: receipt.kind,
+                id: receipt.id.clone(),
+            };
+            pool.supplies.insert(
+                key,
+                receipt_balance(receipt, snapshot.as_of_date, calendars)?,
+            );
+        }
+    }
+
+    let demands: BTreeMap<_, _> = snapshot.demands.iter().map(|d| (&d.demand, d)).collect();
+    for demand in demands.values() {
+        if let Some(pool) = pool_mut(&mut pending, &demand.node) {
+            pool.demands.push((*demand).clone());
+        }
+    }
+    for allocation in &snapshot.hard_allocations {
+        // Validation guarantees both endpoints belong to the same pool.
+        let demand = demands[&allocation.demand];
+        if let Some(pool) = pool_mut(&mut pending, &demand.node) {
+            pool.allocations.push(allocation);
+        }
+    }
+    for pool in pending.values_mut().flat_map(|pools| pools.values_mut()) {
+        pool.allocations
+            .sort_unstable_by_key(|a| (&a.allocation_line_id, &a.supply, &a.demand, a.open_qty));
+        pool.index_supplies(snapshot.calc_horizon_date);
+    }
+    Ok(pending)
+}
