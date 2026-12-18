@@ -780,6 +780,7 @@ name = "mrp-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "mrp-core",
  "proptest",
  "rust_decimal",
  "serde",

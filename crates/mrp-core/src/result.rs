@@ -28,6 +28,7 @@ pub enum RunStatus {
 }
 
 /// Kind of order to create when converting a firmed proposal.
+#[cfg_attr(feature = "test-util", derive(PartialOrd, Ord))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OrderType {
@@ -40,6 +41,7 @@ pub enum OrderType {
 }
 
 /// Reason a new order was proposed.
+#[cfg_attr(feature = "test-util", derive(PartialOrd, Ord))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TriggerKind {
@@ -52,6 +54,7 @@ pub enum TriggerKind {
 }
 
 /// Origin of a match between a requirement and supply.
+#[cfg_attr(feature = "test-util", derive(PartialOrd, Ord))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AllocationKind {
@@ -84,6 +87,7 @@ pub enum ActionTarget {
 }
 
 /// Planner recommendation or exception.
+#[cfg_attr(feature = "test-util", derive(PartialOrd, Ord))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {

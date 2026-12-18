@@ -3,6 +3,9 @@ name = "mrp-core"
 version.workspace = true
 edition.workspace = true
 
+[features]
+test-util = []
+
 [dependencies]
 chrono.workspace = true
 rust_decimal.workspace = true
@@ -10,6 +13,7 @@ serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+mrp-core = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
 serde_json.workspace = true
 

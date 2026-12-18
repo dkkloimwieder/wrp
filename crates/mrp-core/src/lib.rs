@@ -3,6 +3,8 @@
 #![warn(missing_docs)]
 
 mod error;
+#[cfg(feature = "test-util")]
+pub mod fixture;
 mod ids;
 mod result;
 mod snapshot;
