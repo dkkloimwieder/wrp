@@ -1,0 +1,250 @@
+//! Section 5, row 16. Replay the same business inputs before persistence assigns IDs.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use mrp_core::{
+    Action, AllocationKind, ExtKey, OrderType, PlanError, PlanningResult, PlanningSnapshot,
+    PoolNodeKey, SupplyRef,
+    fixture::{SnapshotBuilder, day, normalize},
+    plan,
+};
+
+fn pump_snapshot() -> PlanningSnapshot {
+    let mut b = SnapshotBuilder::default();
+    let weekdays = b.calendar(0b001_1111);
+    let origin = b.site(&weekdays);
+    let mut pump = b.item("pump");
+    pump.demand_pool_id = ExtKey("project".into());
+    let motor = b.item("motor");
+    let project_motor = PoolNodeKey {
+        demand_pool_id: pump.demand_pool_id.clone(),
+        ..motor.clone()
+    };
+    let rotor = b.item("rotor");
+    let remote_rotor = b.item_at("rotor", &origin);
+    let bearing = b.item("bearing");
+    let kit = b.item("seal-kit");
+    let seal = b.item("seal");
+    let bolt = b.item("bolt");
+    let panel = b.item("custom-panel");
+
+    let assembly = b.bom(&pump);
+    b.component(&assembly, &motor, 1);
+    b.component(&assembly, &kit, 1);
+    let pump_route = b.make(&pump, &assembly, 2);
+
+    let drive = b.bom(&motor);
+    b.component(&drive, &rotor, 1);
+    b.component(&drive, &bearing, 2);
+    b.make(&motor, &drive, 2);
+    b.transfer(&rotor, &origin, 2);
+    b.buy(&remote_rotor, 4);
+    b.buy(&bearing, 3);
+
+    let seals = b.bom(&kit);
+    b.component(&seals, &seal, 1);
+    b.component(&seals, &bolt, 4);
+    b.make(&kit, &seals, 0);
+    let seal_route = b.buy(&seal, 4);
+    b.buy(&bolt, 1);
+
+    // Two customers tie on date and priority. Two POs tie on availability.
+    // After the POs and existing job, eight pumps remain to split at five.
+    b.sale(&pump, 2, 9);
+    b.sale(&pump, 11, 9);
+    b.po(&pump, 1, 3);
+    b.po(&pump, 2, 3);
+    let job = b.work_order(&pump, 2, 1, 4, Some(2));
+    b.work_order_input(&job, &project_motor, 2, 1);
+    b.work_order_input(&job, &kit, 2, 1);
+
+    // The project cannot draw on surplus common motors. The phantom kit
+    // uses common stock, including one new lot of ten seals across all jobs.
+    b.free_stock(&motor, 12);
+    b.sale(&motor, 2, 5);
+    b.free_stock(&project_motor, 1);
+    b.free_stock(&bolt, 8);
+    b.po(&seal, 10, -1);
+
+    // Two reserved panels are usable, two await inspection and two need engineering.
+    let custom = b.sale(&panel, 6, 7);
+    for _ in 0..2 {
+        let reserved = b.hard_inventory(&panel, 1);
+        let blocked = b.blocked_inventory(&panel, 1);
+        b.hard_allocation(&reserved, &custom, 1);
+        b.hard_allocation(&blocked, &custom, 1);
+    }
+
+    let mut snapshot = b.build();
+    snapshot.calendars[0].exceptions = [(day(2), false), (day(8), false)].into();
+    snapshot.calendars[1].exceptions = [(day(1), false), (day(5), true)].into();
+    for policy in &mut snapshot.policies {
+        policy.phantom = policy.item_id == kit.item_id;
+        policy.pool_isolated = policy.item_id == motor.item_id;
+        policy.requires_engineering_def = policy.item_id == panel.item_id;
+    }
+    for source in &mut snapshot.sources {
+        if source.id == pump_route {
+            source.max_order_qty = Some(5.into());
+        } else if source.id == seal_route {
+            source.min_order_qty = 10.into();
+        }
+    }
+    snapshot
+}
+
+struct Generator(u64);
+
+impl Generator {
+    // Fisher-Yates using the high bits of a seeded linear congruential sequence.
+    fn shuffle<T>(&mut self, rows: &mut [T]) {
+        for i in (1..rows.len()).rev() {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let [a, b, ..] = self.0.to_be_bytes();
+            let j = usize::from(u16::from_be_bytes([a, b])) % (i + 1);
+            rows.swap(i, j);
+        }
+    }
+
+    // Ordered maps expose only key order, so vary the order of insertion.
+    fn reinsert<K: Ord, V>(&mut self, map: &mut BTreeMap<K, V>) {
+        let mut entries: Vec<_> = std::mem::take(map).into_iter().collect();
+        self.shuffle(&mut entries);
+        map.extend(entries);
+    }
+
+    fn shuffle_snapshot(&mut self, snapshot: &mut PlanningSnapshot) {
+        self.shuffle(&mut snapshot.sites);
+        self.shuffle(&mut snapshot.calendars);
+        for calendar in &mut snapshot.calendars {
+            self.reinsert(&mut calendar.exceptions);
+        }
+        self.shuffle(&mut snapshot.policies);
+        self.shuffle(&mut snapshot.sources);
+        self.shuffle(&mut snapshot.boms);
+        for revision in &mut snapshot.boms {
+            self.shuffle(&mut revision.components);
+        }
+        self.shuffle(&mut snapshot.opening_stock);
+        for stock in &mut snapshot.opening_stock {
+            self.reinsert(&mut stock.hard_inventory);
+        }
+        self.shuffle(&mut snapshot.blocked_inventory);
+        self.shuffle(&mut snapshot.supplies);
+        self.shuffle(&mut snapshot.demands);
+        self.shuffle(&mut snapshot.hard_allocations);
+    }
+}
+
+fn assert_scenario(result: &PlanningResult) {
+    let orders = &result.planned_orders;
+    for kind in [OrderType::Work, OrderType::Purchase, OrderType::Transfer] {
+        assert!(
+            orders.iter().any(|o| o.order_type == kind),
+            "missing {kind:?}"
+        );
+    }
+    assert!(
+        orders
+            .iter()
+            .any(|o| o.node.item_id.0 == "pump" && o.split_index == 2)
+    );
+
+    let kits: Vec<_> = result
+        .requirements
+        .iter()
+        .filter(|r| r.node.item_id.0 == "seal-kit")
+        .collect();
+    assert_eq!(
+        kits.len(),
+        3,
+        "one kit requirement per existing or proposed job"
+    );
+    for kit in kits {
+        let leaves: BTreeSet<_> = result
+            .requirements
+            .iter()
+            .filter(|r| r.parent_requirement_id == Some(kit.id))
+            .map(|r| r.node.item_id.0.as_str())
+            .collect();
+        assert_eq!(leaves, BTreeSet::from(["bolt", "seal"]));
+    }
+
+    let seals: Vec<_> = orders
+        .iter()
+        .filter(|o| o.node.item_id.0 == "seal")
+        .collect();
+    assert_eq!(seals.len(), 1);
+    let lot = seals[0];
+    assert_eq!(lot.quantity, 10.into());
+    let consumers: BTreeSet<_> = result
+        .peggings
+        .iter()
+        .filter(|p| p.supply == SupplyRef::Planned(lot.id))
+        .map(|p| p.requirement_id)
+        .collect();
+    assert_eq!(
+        consumers.len(),
+        3,
+        "all three seal needs reuse the minimum lot"
+    );
+
+    for kind in [AllocationKind::Hard, AllocationKind::Soft] {
+        assert!(
+            result.peggings.iter().any(|p| p.allocation_kind == kind),
+            "missing {kind:?} peg"
+        );
+    }
+    for code in [
+        Action::BlockedReservation,
+        Action::EngineeringHold,
+        Action::PastDueRelease,
+        Action::ReviewDisplacedReceipt,
+        Action::LateComponent,
+    ] {
+        assert!(
+            result.actions_by_kind(code).next().is_some(),
+            "missing {code:?}"
+        );
+    }
+}
+
+/// Shuffled input rows with ties, a split lot, a phantom and two customers.
+#[test]
+fn row_16_shuffled_rows_give_identical_results() -> Result<(), PlanError> {
+    let original = pump_snapshot();
+    let expected = plan(&original)?;
+    assert_scenario(&expected);
+    let normalized = normalize(&expected);
+
+    let mut changed = 0;
+    for seed in 0..100 {
+        let mut shuffled = original.clone();
+        Generator(seed).shuffle_snapshot(&mut shuffled);
+        if shuffled != original {
+            changed += 1;
+        }
+        let actual = plan(&shuffled)?;
+        assert_eq!(actual, expected, "exact result for seed {seed}");
+        assert_eq!(
+            normalize(&actual),
+            normalized,
+            "business result for seed {seed}"
+        );
+    }
+    assert!(changed >= 90, "only {changed} shuffles changed the input");
+    Ok(())
+}
+
+#[test]
+fn snapshot_json_round_trip_preserves_the_plan() -> Result<(), Box<dyn std::error::Error>> {
+    let original = pump_snapshot();
+    let encoded = serde_json::to_vec(&original)?;
+    let replay: PlanningSnapshot = serde_json::from_slice(&encoded)?;
+    assert_eq!(replay, original);
+    assert_eq!(plan(&replay)?, plan(&original)?);
+    Ok(())
+}
