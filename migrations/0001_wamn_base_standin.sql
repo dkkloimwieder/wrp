@@ -45,6 +45,12 @@
 -- Order and release quantities are non-negative. Purchase receipts and sales
 -- fulfillment may exceed the order or schedule. Transfer dispatch may exceed
 -- the plan, but cumulative transfer receipts cannot exceed dispatch.
+--
+-- Allocation headers and lines retain created_at for rollover ordering.
+-- Operations must check that both supply and demand belong to the allocation
+-- site. They also prevent over-allocation and handle rollover, consumption and reversals.
+-- Partial indexes cover non-NULL supply and demand references. Predicates
+-- cannot read allocation_line_status.active, so queries filter active rows.
 
 -- INCLUDING ALL copies the keys and gives each lookup its own identity sequence.
 CREATE TABLE subsidiary_status (
@@ -814,3 +820,132 @@ CREATE TRIGGER inventory_id_immutable
     BEFORE UPDATE OF id ON inventory
     FOR EACH ROW WHEN (NEW.id IS DISTINCT FROM OLD.id)
     EXECUTE FUNCTION reject_inventory_renumbering();
+
+-- Hard allocations. Each selected source and destination must match both
+-- the reserved item and its demand pool.
+ALTER TABLE inventory ADD UNIQUE (id, item_id), ADD UNIQUE (id, demand_pool_id);
+ALTER TABLE purchase_order_line ADD UNIQUE (id, item_id), ADD UNIQUE (id, demand_pool_id);
+ALTER TABLE work_order ADD UNIQUE (id, item_id), ADD UNIQUE (id, demand_pool_id);
+ALTER TABLE transfer_order_line ADD UNIQUE (id, item_id), ADD UNIQUE (id, demand_pool_id);
+ALTER TABLE sales_order_line ADD UNIQUE (id, item_id), ADD UNIQUE (id, demand_pool_id);
+ALTER TABLE work_order_operation_line ADD UNIQUE (id, item_id), ADD UNIQUE (id, demand_pool_id);
+
+CREATE TABLE allocation (
+    id               uuid PRIMARY KEY DEFAULT uuidv7(),
+    number           text NOT NULL UNIQUE,
+    site_location_id uuid NOT NULL,
+    type_id          integer NOT NULL REFERENCES allocation_type(id),
+    status_id        integer NOT NULL REFERENCES allocation_status(id),
+    reference_number text,
+    expires_at       timestamptz,
+    created_at       timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT allocation_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
+);
+
+CREATE TABLE allocation_line (
+    id                                    uuid PRIMARY KEY DEFAULT uuidv7(),
+    allocation_id                         uuid NOT NULL REFERENCES allocation(id),
+    line_number                           integer NOT NULL,
+    number                                text NOT NULL UNIQUE,
+    status_id                             integer NOT NULL REFERENCES allocation_line_status(id),
+    item_id                               uuid NOT NULL,
+    demand_pool_id                        uuid NOT NULL REFERENCES demand_pool(id),
+    origin_receipt_line_id                uuid REFERENCES receipt_line(id),
+    supply_inventory_id                   text,
+    supply_purchase_order_line_id         uuid,
+    supply_purchase_order_line_release_id uuid,
+    supply_work_order_id                  uuid,
+    supply_transfer_order_line_id         uuid,
+    demand_sales_order_line_id            uuid,
+    demand_sales_order_line_release_id    uuid,
+    demand_work_order_operation_line_id    uuid,
+    demand_transfer_order_line_id         uuid,
+    quantity                              numeric(18, 6) NOT NULL CHECK (quantity > 0 AND quantity < 'Infinity'),
+    consumed_quantity                     numeric(18, 6) NOT NULL DEFAULT 0,
+    uom_id                                uuid NOT NULL REFERENCES unit_of_measure(id),
+    created_at                            timestamptz NOT NULL DEFAULT now(),
+    requires_inventory                    boolean GENERATED ALWAYS AS (true) STORED NOT NULL,
+    UNIQUE (allocation_id, line_number),
+    CONSTRAINT allocation_line_consumed_quantity_check CHECK (consumed_quantity BETWEEN 0 AND quantity),
+    CONSTRAINT allocation_line_item_fk
+        FOREIGN KEY (item_id, requires_inventory) REFERENCES item(id, has_stock_uom),
+
+    -- Releases narrow the selected order line and never count as primary legs.
+    CONSTRAINT allocation_line_one_supply CHECK (
+        num_nonnulls(supply_inventory_id, supply_purchase_order_line_id,
+                     supply_work_order_id, supply_transfer_order_line_id) = 1
+    ),
+    CONSTRAINT allocation_line_one_demand CHECK (
+        num_nonnulls(demand_sales_order_line_id, demand_work_order_operation_line_id,
+                     demand_transfer_order_line_id) = 1
+    ),
+    CONSTRAINT allocation_line_distinct_transfers CHECK (
+        supply_transfer_order_line_id <> demand_transfer_order_line_id
+    ),
+    CONSTRAINT allocation_line_origin_requires_inventory CHECK (
+        origin_receipt_line_id IS NULL OR supply_inventory_id IS NOT NULL
+    ),
+    CONSTRAINT allocation_line_supply_release_requires_line CHECK (
+        supply_purchase_order_line_release_id IS NULL OR supply_purchase_order_line_id IS NOT NULL
+    ),
+    CONSTRAINT allocation_line_demand_release_requires_line CHECK (
+        demand_sales_order_line_release_id IS NULL OR demand_sales_order_line_id IS NOT NULL
+    ),
+    CONSTRAINT allocation_line_supply_release_fk
+        FOREIGN KEY (supply_purchase_order_line_release_id, supply_purchase_order_line_id)
+        REFERENCES purchase_order_line_release(id, purchase_order_line_id),
+    CONSTRAINT allocation_line_demand_release_fk
+        FOREIGN KEY (demand_sales_order_line_release_id, demand_sales_order_line_id)
+        REFERENCES sales_order_line_release(id, sales_order_line_id),
+
+    CONSTRAINT allocation_line_inventory_item_fk
+        FOREIGN KEY (supply_inventory_id, item_id) REFERENCES inventory(id, item_id),
+    CONSTRAINT allocation_line_inventory_pool_fk
+        FOREIGN KEY (supply_inventory_id, demand_pool_id) REFERENCES inventory(id, demand_pool_id),
+    CONSTRAINT allocation_line_purchase_item_fk
+        FOREIGN KEY (supply_purchase_order_line_id, item_id) REFERENCES purchase_order_line(id, item_id),
+    CONSTRAINT allocation_line_purchase_pool_fk
+        FOREIGN KEY (supply_purchase_order_line_id, demand_pool_id) REFERENCES purchase_order_line(id, demand_pool_id),
+    CONSTRAINT allocation_line_work_supply_item_fk
+        FOREIGN KEY (supply_work_order_id, item_id) REFERENCES work_order(id, item_id),
+    CONSTRAINT allocation_line_work_supply_pool_fk
+        FOREIGN KEY (supply_work_order_id, demand_pool_id) REFERENCES work_order(id, demand_pool_id),
+    CONSTRAINT allocation_line_transfer_supply_item_fk
+        FOREIGN KEY (supply_transfer_order_line_id, item_id) REFERENCES transfer_order_line(id, item_id),
+    CONSTRAINT allocation_line_transfer_supply_pool_fk
+        FOREIGN KEY (supply_transfer_order_line_id, demand_pool_id) REFERENCES transfer_order_line(id, demand_pool_id),
+
+    CONSTRAINT allocation_line_sales_item_fk
+        FOREIGN KEY (demand_sales_order_line_id, item_id) REFERENCES sales_order_line(id, item_id),
+    CONSTRAINT allocation_line_sales_pool_fk
+        FOREIGN KEY (demand_sales_order_line_id, demand_pool_id) REFERENCES sales_order_line(id, demand_pool_id),
+    CONSTRAINT allocation_line_work_demand_item_fk
+        FOREIGN KEY (demand_work_order_operation_line_id, item_id) REFERENCES work_order_operation_line(id, item_id),
+    CONSTRAINT allocation_line_work_demand_pool_fk
+        FOREIGN KEY (demand_work_order_operation_line_id, demand_pool_id)
+        REFERENCES work_order_operation_line(id, demand_pool_id),
+    CONSTRAINT allocation_line_transfer_demand_item_fk
+        FOREIGN KEY (demand_transfer_order_line_id, item_id) REFERENCES transfer_order_line(id, item_id),
+    CONSTRAINT allocation_line_transfer_demand_pool_fk
+        FOREIGN KEY (demand_transfer_order_line_id, demand_pool_id) REFERENCES transfer_order_line(id, demand_pool_id)
+);
+
+CREATE INDEX allocation_line_inventory_idx ON allocation_line (supply_inventory_id)
+    WHERE supply_inventory_id IS NOT NULL;
+CREATE INDEX allocation_line_purchase_idx ON allocation_line (supply_purchase_order_line_id)
+    WHERE supply_purchase_order_line_id IS NOT NULL;
+CREATE INDEX allocation_line_purchase_release_idx ON allocation_line (supply_purchase_order_line_release_id)
+    WHERE supply_purchase_order_line_release_id IS NOT NULL;
+CREATE INDEX allocation_line_work_supply_idx ON allocation_line (supply_work_order_id)
+    WHERE supply_work_order_id IS NOT NULL;
+CREATE INDEX allocation_line_transfer_supply_idx ON allocation_line (supply_transfer_order_line_id)
+    WHERE supply_transfer_order_line_id IS NOT NULL;
+CREATE INDEX allocation_line_sales_idx ON allocation_line (demand_sales_order_line_id)
+    WHERE demand_sales_order_line_id IS NOT NULL;
+CREATE INDEX allocation_line_sales_release_idx ON allocation_line (demand_sales_order_line_release_id)
+    WHERE demand_sales_order_line_release_id IS NOT NULL;
+CREATE INDEX allocation_line_work_demand_idx ON allocation_line (demand_work_order_operation_line_id)
+    WHERE demand_work_order_operation_line_id IS NOT NULL;
+CREATE INDEX allocation_line_transfer_demand_idx ON allocation_line (demand_transfer_order_line_id)
+    WHERE demand_transfer_order_line_id IS NOT NULL;
