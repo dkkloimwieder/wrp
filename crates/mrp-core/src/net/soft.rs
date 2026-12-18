@@ -189,6 +189,8 @@ impl Replenishment<'_> {
         for (split_index, quantity) in (1..).zip(self.bounds.split(need.open)?) {
             let id = *next;
             next.0 += 1;
+            pool.proposal_priority
+                .insert(id, pool.requirement_priority[&need.requirement.id]);
             orders.push(PlannedOrder {
                 id,
                 node: need.requirement.node.clone(),

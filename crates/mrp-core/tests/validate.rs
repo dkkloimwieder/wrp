@@ -147,6 +147,36 @@ duplicate_test!(
 );
 
 #[test]
+fn duplicate_bom_line_ids_report_the_smallest_across_all_revisions() {
+    let mut s = assembly();
+    let mut other = s.boms[0].components[0].clone();
+    other.bom_operation_line_id = key("a");
+    s.boms[0].components.push(other);
+    let mut unused = s.boms[0].clone();
+    unused.id = key("unused");
+    s.boms.push(unused);
+    for _ in 0..2 {
+        assert_eq!(
+            failure(&s).duplicate_key(),
+            Some(("BOM operation line", &key("a")))
+        );
+        s.boms.reverse();
+        for revision in &mut s.boms {
+            revision.components.reverse();
+        }
+    }
+}
+
+#[test]
+fn distinct_bom_lines_can_consume_the_same_component() -> Result<(), PlanError> {
+    let mut s = assembly();
+    let mut other = s.boms[0].components[0].clone();
+    other.bom_operation_line_id = key("other");
+    s.boms[0].components.push(other);
+    validate(&s)
+}
+
+#[test]
 fn blocked_stock_cannot_share_a_hard_inventory_key() {
     let mut s = reservations();
     s.blocked_inventory[0].inventory_id = s.opening_stock[0]

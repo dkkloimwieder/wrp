@@ -7,7 +7,7 @@ use rust_decimal::Decimal;
 
 use crate::{
     DemandOccurrence, DemandRef, ExtKey, HardAllocation, NodeKey, PlanError, PlanningSnapshot,
-    PoolNodeKey, ReqId, SupplyOccurrence, SupplyRef,
+    PoolNodeKey, ProposalId, ReqId, SupplyOccurrence, SupplyRef,
     graph::SourcingGraph,
     qty,
     schedule::{CalendarIndex, add_gr_days},
@@ -22,6 +22,9 @@ pub(super) struct PoolState<'a> {
     pub(super) demands: Vec<DemandOccurrence>,
     /// Unassigned quantities in requirement order, independent of dated coverage.
     pub(super) open_qty: BTreeMap<ReqId, Decimal>,
+    /// Priority follows the triggering requirement, even when other needs use the lot.
+    pub(super) requirement_priority: BTreeMap<ReqId, i32>,
+    pub(super) proposal_priority: BTreeMap<ProposalId, i32>,
     pub(super) allocations: Vec<&'a HardAllocation>,
     /// Includes individually reserved stock, which never enters the queue.
     pub(super) supplies: BTreeMap<SupplyRef, SupplyBalance>,

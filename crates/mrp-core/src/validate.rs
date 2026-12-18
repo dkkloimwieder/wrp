@@ -81,6 +81,14 @@ fn validate_master_data(
     let revisions = unique(snapshot.boms.iter().map(|b| (&b.id, b)), |id| {
         error::duplicate_key("BOM revision", id)
     })?;
+    unique(
+        snapshot
+            .boms
+            .iter()
+            .flat_map(|revision| &revision.components)
+            .map(|line| (&line.bom_operation_line_id, ())),
+        |id| error::duplicate_key("BOM operation line", id),
+    )?;
     let foreign: BTreeSet<_> = snapshot
         .sites
         .iter()

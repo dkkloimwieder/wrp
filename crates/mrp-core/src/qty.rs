@@ -1,9 +1,9 @@
 //! Checked base-unit arithmetic for component requirements and lot sizing.
 //!
-//! Intermediate products may round at Decimal's limit of 28 decimal places
-//! when their magnitude is at least 1e-10, preserving at least 18 significant
-//! digits. Smaller products must be exact or the calculation reports overflow.
-//! Only the final component requirement is rounded to six decimal places.
+//! Component products must be exact unless they reach Decimal's 28-place limit
+//! with magnitude at least 1e-10. If a product loses nonzero digits, a quotient
+//! within the error bound of a six-place midpoint reports arithmetic overflow.
+//! The final requirement rounds half-up once. A positive result cannot vanish.
 
 use rust_decimal::{Decimal, RoundingStrategy};
 
@@ -44,17 +44,25 @@ pub fn component_requirement(
     }
 
     let allowance = checked_add(Decimal::ONE, scrap_allowance_rate)?;
-    let line_qty = checked_mul(parent_qty, quantity_per_unit)?;
-    let base_qty = checked_mul(line_qty, comp_rate)?;
-    let numerator = checked_mul(base_qty, allowance)?;
-    let required = round_requirement(numerator, parent_stock_rate)?;
+    let (line_qty, line_inexact) = product_with_loss(parent_qty, quantity_per_unit)?;
+    let (base_qty, base_inexact) = product_with_loss(line_qty, comp_rate)?;
+    let (numerator, scrap_inexact) = product_with_loss(base_qty, allowance)?;
+    let required = round_requirement(
+        numerator,
+        parent_stock_rate,
+        line_inexact || base_inexact || scrap_inexact,
+    )?;
     if required.is_zero() {
         return Err(error::requirement_rounds_to_zero());
     }
     Ok(required)
 }
 
-fn round_requirement(numerator: Decimal, parent_stock_rate: Decimal) -> Result<Decimal, PlanError> {
+fn round_requirement(
+    numerator: Decimal,
+    parent_stock_rate: Decimal,
+    inexact_product: bool,
+) -> Result<Decimal, PlanError> {
     // Above this magnitude Decimal cannot retain the seventh decimal place.
     const MAX_WITH_GUARD_DIGIT: Decimal =
         Decimal::from_parts(u32::MAX, u32::MAX, u32::MAX, false, REQUIREMENT_SCALE + 1);
@@ -63,6 +71,9 @@ fn round_requirement(numerator: Decimal, parent_stock_rate: Decimal) -> Result<D
         .checked_div(parent_stock_rate)
         .ok_or_else(|| error::arithmetic_overflow("component conversion"))?
         .normalize();
+    if inexact_product && near_midpoint(gross) {
+        return Err(error::arithmetic_overflow("component rounding"));
+    }
     if gross > MAX_WITH_GUARD_DIGIT && checked_mul(gross, parent_stock_rate)? != numerator {
         return Err(error::arithmetic_overflow("component conversion"));
     }
@@ -76,6 +87,23 @@ fn round_requirement(numerator: Decimal, parent_stock_rate: Decimal) -> Result<D
         RoundingStrategy::MidpointAwayFromZero
     };
     Ok(gross.round_dp_with_strategy(REQUIREMENT_SCALE, strategy))
+}
+
+fn near_midpoint(gross: Decimal) -> bool {
+    // Each accepted inexact product loses at most 1e-28 on a stored value
+    // >= 1e-10. The three relative errors compound to at most
+    // (1 + 1e-18)^3 - 1 < 4e-18. Division preserves that relative bound.
+    // Allow 5e-18 overall for division rounding too: near any midpoint the
+    // quotient is >= 1e-7, so one unit at scale 28 is at most 1e-21 relative.
+    // If the 96-bit mantissa fills first, it retains at least 28 digits.
+    //
+    // Compare in integer units to avoid rounding the bound. A 96-bit
+    // mantissa times at most 10^7 and then 5 fits in u128.
+    let scale = gross.scale().max(REQUIREMENT_SCALE + 1);
+    let units = gross.mantissa().unsigned_abs() * 10_u128.pow(scale - gross.scale());
+    let step = 10_u128.pow(scale - REQUIREMENT_SCALE);
+    let distance = (units % step).abs_diff(step / 2);
+    distance <= units * 5 / 10_u128.pow(18)
 }
 
 // Compare the truncated quotient with the apparent midpoint. Long division
@@ -103,14 +131,15 @@ fn below_midpoint(numerator: Decimal, rate: Decimal, midpoint: Decimal) -> bool 
 }
 
 pub(crate) fn checked_mul(lhs: Decimal, rhs: Decimal) -> Result<Decimal, PlanError> {
+    product_with_loss(lhs, rhs).map(|(product, _)| product)
+}
+
+// Return the product and whether reducing its scale discarded nonzero digits.
+fn product_with_loss(lhs: Decimal, rhs: Decimal) -> Result<(Decimal, bool), PlanError> {
     let overflow = || error::arithmetic_overflow("quantity multiplication");
     let product = lhs.checked_mul(rhs).ok_or_else(overflow)?;
-    if product.scale() == Decimal::MAX_SCALE && product.abs() >= Decimal::new(1, 10) {
-        return Ok(product);
-    }
 
-    // Otherwise only trailing zeros may be discarded. Check for a factor
-    // of ten per lost place without forming the full integer product.
+    // Check for a factor of ten per lost place without forming the full integer product.
     let mut left = lhs.mantissa();
     let mut right = rhs.mantissa();
     for _ in product.scale()..lhs.scale() + rhs.scale() {
@@ -119,12 +148,15 @@ pub(crate) fn checked_mul(lhs: Decimal, rhs: Decimal) -> Result<Decimal, PlanErr
                 left /= factor;
             } else if right % factor == 0 {
                 right /= factor;
+            } else if product.scale() == Decimal::MAX_SCALE && product.abs() >= Decimal::new(1, 10)
+            {
+                return Ok((product, true));
             } else {
                 return Err(overflow());
             }
         }
     }
-    Ok(product)
+    Ok((product, false))
 }
 
 /// Adds signed quantities without rounding the result.
@@ -221,6 +253,33 @@ mod tests {
             Decimal::new(12_345, 6),
         )?;
         assert_eq!(qty, Decimal::new(9_185, 6));
+        Ok(())
+    }
+
+    #[test]
+    fn inexact_product_cannot_decide_a_near_midpoint() {
+        let parent = Decimal::new(1, 6);
+        let per_unit = Decimal::new(499_999_999_999, 12);
+        let rate = Decimal::new(1_000_000_000_002, 12);
+        // The exact numerator is 0.0000005 - 2e-30, but Decimal stores 0.0000005.
+        // The second divisor puts the stored quotient just off the midpoint.
+        for stock in [ONE, Decimal::new(1_000_000_000_000_000_001, 18)] {
+            let err = component_requirement(parent, per_unit, rate, stock, ZERO).unwrap_err();
+            assert!(err.is_arithmetic_overflow());
+        }
+    }
+
+    #[test]
+    fn inexact_product_far_from_a_midpoint_still_rounds() -> Result<(), PlanError> {
+        // The same inexact numerator divided by 0.4 gives just under 0.00000125.
+        let qty = component_requirement(
+            Decimal::new(1, 6),
+            Decimal::new(499_999_999_999, 12),
+            Decimal::new(1_000_000_000_002, 12),
+            Decimal::new(4, 1),
+            ZERO,
+        )?;
+        assert_eq!(qty, Decimal::new(1, 6));
         Ok(())
     }
 

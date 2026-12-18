@@ -6,11 +6,13 @@ use std::ops::Range;
 use rust_decimal::Decimal;
 
 use crate::{
-    DemandOccurrence, PlanError, PlanningResult, PlanningSnapshot, ProposalId, ReqId, Requirement,
+    BomComponentLine, DemandOccurrence, ExtKey, ItemPlanningPolicy, ItemSource, PlanError,
+    PlanningResult, PlanningSnapshot, ProposalId, ReqId, Requirement,
     graph::{self, SourcingGraph},
     schedule::CalendarIndex,
 };
 
+mod explode;
 mod hard;
 mod soft;
 mod state;
@@ -24,6 +26,55 @@ struct PlanState<'a> {
     next_proposal: ProposalId,
 }
 
+/// Item and site lookups shared by netting and explosion.
+#[derive(Debug)]
+struct Catalog<'a> {
+    policies: BTreeMap<(&'a ExtKey, &'a ExtKey), &'a ItemPlanningPolicy>,
+    sources: BTreeMap<(&'a ExtKey, &'a ExtKey), &'a ItemSource>,
+    components: BTreeMap<&'a ExtKey, Vec<&'a BomComponentLine>>,
+    common_pool_id: &'a ExtKey,
+}
+
+impl<'a> Catalog<'a> {
+    fn new(snapshot: &'a PlanningSnapshot) -> Self {
+        let policies = snapshot
+            .policies
+            .iter()
+            .map(|p| ((&p.item_id, &p.site_location_id), p))
+            .collect();
+        // Validation guarantees one effective source per node requiring a route.
+        let sources = snapshot
+            .sources
+            .iter()
+            .filter(|s| s.active && graph::intersects_horizon(s, snapshot))
+            .map(|s| ((&s.item_id, &s.site_location_id), s))
+            .collect();
+        let components = snapshot
+            .boms
+            .iter()
+            .map(|revision| {
+                let mut lines: Vec<_> = revision.components.iter().collect();
+                lines.sort_unstable_by_key(|line| {
+                    (
+                        &line.bom_operation_line_id,
+                        &line.component_item_id,
+                        line.quantity_per_unit,
+                        line.comp_rate,
+                        line.scrap_allowance_rate,
+                    )
+                });
+                (&revision.id, lines)
+            })
+            .collect();
+        Self {
+            policies,
+            sources,
+            components,
+            common_pool_id: &snapshot.common_pool_id,
+        }
+    }
+}
+
 /// Nets a validated snapshot in graph order, then pool order within each node.
 #[cfg_attr(
     not(test),
@@ -35,18 +86,7 @@ pub(crate) fn run(
     calendars: &CalendarIndex<'_>,
 ) -> Result<PlanningResult, PlanError> {
     let mut plan = PlanState::new(snapshot, graph, calendars)?;
-    let policies: BTreeMap<_, _> = snapshot
-        .policies
-        .iter()
-        .map(|p| ((&p.item_id, &p.site_location_id), p))
-        .collect();
-    // Validation guarantees a single effective source for each node requiring a route.
-    let sources: BTreeMap<_, _> = snapshot
-        .sources
-        .iter()
-        .filter(|s| s.active && graph::intersects_horizon(s, snapshot))
-        .map(|s| ((&s.item_id, &s.site_location_id), s))
-        .collect();
+    let catalog = Catalog::new(snapshot);
     let subsidiaries: BTreeMap<_, _> = snapshot
         .sites
         .iter()
@@ -60,13 +100,18 @@ pub(crate) fn run(
             continue;
         }
         let key = (&node.item_id, &node.site_location_id);
-        let policy = policies[&key];
-        let route =
-            soft::replenishment(policy, sources.get(&key).copied(), calendars, &subsidiaries)?;
+        let policy = catalog.policies[&key];
+        let route = soft::replenishment(
+            policy,
+            catalog.sources.get(&key).copied(),
+            calendars,
+            &subsidiaries,
+        )?;
         for mut pool in pools.into_values() {
             let requirements = plan.prepare_pool(&mut pool, policy.phantom)?;
             if !policy.phantom {
-                let _new_orders = soft::run(&mut plan, &mut pool, requirements, route.as_ref())?;
+                let new_orders = soft::run(&mut plan, &mut pool, requirements, route.as_ref())?;
+                explode::run(&mut plan, &pool, new_orders, &catalog, &graph.nodes[node])?;
             }
         }
     }
@@ -103,8 +148,10 @@ impl<'a> PlanState<'a> {
         let first = self.result.requirements.len();
         for demand in pool.demands.drain(..) {
             let quantity = demand.quantity;
+            let priority = demand.priority;
             let id = self.add_requirement(demand);
             pool.open_qty.insert(id, quantity);
+            pool.requirement_priority.insert(id, priority);
         }
         let requirements = first..self.result.requirements.len();
         if !phantom {
