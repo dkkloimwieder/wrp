@@ -12,6 +12,7 @@ use crate::{
     schedule::CalendarIndex,
 };
 
+mod actions;
 mod explode;
 mod hard;
 mod hold;
@@ -111,16 +112,24 @@ pub(crate) fn run(
         )?;
         for mut pool in pools.into_values() {
             let requirements = plan.prepare_pool(&mut pool, policy.phantom)?;
+            let first_order = plan.result.planned_orders.len();
             if policy.requires_engineering_def {
-                hold::run(&mut plan, &mut pool, requirements, policy.phantom)?;
-                continue;
+                hold::run(&mut plan, &mut pool, requirements.clone(), policy.phantom)?;
+            } else if policy.phantom {
+                phantom::expand(&mut plan, &pool, requirements.clone(), &catalog)?;
+            } else {
+                let new_orders =
+                    soft::run(&mut plan, &mut pool, requirements.clone(), route.as_ref())?;
+                explode::run(&mut plan, &pool, new_orders, &catalog, &graph.nodes[node])?;
             }
-            if policy.phantom {
-                phantom::expand(&mut plan, &pool, requirements, &catalog)?;
-                continue;
-            }
-            let new_orders = soft::run(&mut plan, &mut pool, requirements, route.as_ref())?;
-            explode::run(&mut plan, &pool, new_orders, &catalog, &graph.nodes[node])?;
+            actions::run(
+                &pool,
+                policy,
+                &plan.result.requirements[requirements],
+                &plan.result.planned_orders[first_order..],
+                snapshot.calc_horizon_date,
+                &mut plan.result.actions,
+            );
         }
     }
     plan.resolve_parents(snapshot);
@@ -243,8 +252,8 @@ mod tests {
 
     use super::{run, state};
     use crate::{
-        DemandRef, ExtKey, NodeKey, OpeningStock, PlanError, PlanningResult, PlanningSnapshot,
-        PoolNodeKey, ProposalId, ReqId,
+        Action, DemandRef, ExtKey, NodeKey, OpeningStock, PlanError, PlanningResult,
+        PlanningSnapshot, PoolNodeKey, ProposalId, ReqId,
         fixture::{SnapshotBuilder, day},
         graph, qty,
         schedule::CalendarIndex,
@@ -364,7 +373,16 @@ mod tests {
         );
         assert_eq!(result.planned_orders.len(), 1);
         assert_eq!(result.planned_orders[0].node, child);
-        assert_eq!(result.actions.len(), 2);
+        assert_eq!(
+            result.actions.iter().map(|a| a.action).collect::<Vec<_>>(),
+            [
+                Action::BlockedReservation,
+                Action::ExcessWithinHorizon,
+                Action::BlockedReservation,
+                Action::ExcessWithinHorizon,
+                Action::PastDueRelease,
+            ]
+        );
         Ok(())
     }
 

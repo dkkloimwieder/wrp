@@ -48,7 +48,7 @@ pub(super) struct PoolState<'a> {
     pub(super) proposal_priority: BTreeMap<ProposalId, i32>,
     pub(super) allocations: Vec<&'a HardAllocation>,
     /// Includes individually reserved stock, which never enters the queue.
-    pub(super) supplies: BTreeMap<SupplyRef, SupplyBalance>,
+    pub(super) supplies: BTreeMap<SupplyRef, SupplyBalance<'a>>,
     /// Immediately usable free stock followed by eligible dated receipts.
     pub(super) queue: VecDeque<SupplyRef>,
     /// External receipts without reliable dates, still available to hard matches.
@@ -59,7 +59,9 @@ pub(super) struct PoolState<'a> {
 
 /// Nominal timing and unassigned quantity before dependency propagation.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct SupplyBalance {
+pub(super) struct SupplyBalance<'a> {
+    /// Original receipt for action targeting and the fixed date of uncertain supply.
+    pub(super) receipt: Option<&'a SupplyOccurrence>,
     pub(super) remaining_qty: Decimal,
     /// On-hand inventory has no date. An overdue receipt can retain a stale date.
     pub(super) netting_date: Option<NaiveDate>,
@@ -80,14 +82,14 @@ fn demand_key(
     )
 }
 
-impl SupplyBalance {
+impl SupplyBalance<'_> {
     // Only free stock has no date in the queue. SupplyRef breaks ties by kind and key.
     fn queue_key<'a>(&self, key: &'a SupplyRef) -> (Option<NaiveDate>, &'a SupplyRef) {
         (self.netting_date, key)
     }
 }
 
-impl PoolState<'_> {
+impl<'a> PoolState<'a> {
     pub(super) fn sort_demands(&mut self) {
         self.demands
             .sort_unstable_by(|a, b| demand_key(a).cmp(&demand_key(b)));
@@ -112,7 +114,7 @@ impl PoolState<'_> {
     }
 
     /// Retain the lot balance and make any surplus available in chronological order.
-    pub(super) fn add_lot(&mut self, key: SupplyRef, balance: SupplyBalance) {
+    pub(super) fn add_lot(&mut self, key: SupplyRef, balance: SupplyBalance<'a>) {
         // The calculation horizon limits existing receipts only.
         if balance.remaining_qty > Decimal::ZERO {
             let position = balance.queue_key(&key);
@@ -129,11 +131,11 @@ impl PoolState<'_> {
     }
 }
 
-fn receipt_balance(
-    receipt: &SupplyOccurrence,
+fn receipt_balance<'a>(
+    receipt: &'a SupplyOccurrence,
     as_of: NaiveDate,
     calendars: &CalendarIndex<'_>,
-) -> Result<SupplyBalance, PlanError> {
+) -> Result<SupplyBalance<'a>, PlanError> {
     let netting_date = match receipt.revised_eta {
         Some(eta) => {
             let site = calendars.site(&receipt.node.site_location_id)?;
@@ -143,6 +145,7 @@ fn receipt_balance(
     };
     let overdue = receipt.fixed_receipt_date.is_some_and(|date| date < as_of);
     Ok(SupplyBalance {
+        receipt: Some(receipt),
         remaining_qty: receipt.remaining_qty,
         netting_date,
         uncertain: netting_date.is_none() || (overdue && receipt.revised_eta.is_none()),
@@ -204,6 +207,7 @@ pub(super) fn group<'a>(
                     inventory_id: blocked.inventory_id.clone(),
                 },
                 SupplyBalance {
+                    receipt: None,
                     remaining_qty: blocked.quantity,
                     netting_date: None,
                     uncertain: true,

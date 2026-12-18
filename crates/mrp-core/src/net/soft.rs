@@ -148,7 +148,7 @@ impl Need<'_> {
         Ok(())
     }
 
-    fn take(&mut self, key: &SupplyRef, supply: &mut SupplyBalance) -> Result<(), PlanError> {
+    fn take(&mut self, key: &SupplyRef, supply: &mut SupplyBalance<'_>) -> Result<(), PlanError> {
         let quantity = self.open.min(supply.remaining_qty);
         assert!(
             quantity > Decimal::ZERO && !supply.uncertain,
@@ -214,6 +214,7 @@ impl Replenishment<'_> {
             });
             let key = SupplyRef::Planned(id);
             let mut balance = SupplyBalance {
+                receipt: None,
                 remaining_qty: quantity,
                 netting_date: Some(schedule.available_date),
                 uncertain: false,
@@ -663,6 +664,7 @@ mod tests {
             pool.add_lot(
                 key.clone(),
                 SupplyBalance {
+                    receipt: None,
                     remaining_qty: Decimal::ONE,
                     netting_date: Some(day(3)),
                     uncertain: false,
