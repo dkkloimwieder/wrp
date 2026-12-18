@@ -1,0 +1,10 @@
+[package]
+name = "wamn-mrp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mrp-core.workspace = true
+
+[lints]
+workspace = true
