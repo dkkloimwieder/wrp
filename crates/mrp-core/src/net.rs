@@ -1,15 +1,18 @@
 //! Parent-first netting of the pools in a validated sourcing graph.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::ops::Range;
 
 use rust_decimal::Decimal;
 
 use crate::{
     DemandOccurrence, PlanError, PlanningResult, PlanningSnapshot, ProposalId, ReqId, Requirement,
-    graph::SourcingGraph, schedule::CalendarIndex,
+    graph::{self, SourcingGraph},
+    schedule::CalendarIndex,
 };
 
 mod hard;
+mod soft;
 mod state;
 
 /// Run-local output and the pools still waiting for their parents to finish.
@@ -18,7 +21,6 @@ struct PlanState<'a> {
     pending: state::PendingNodes<'a>,
     result: PlanningResult,
     next_requirement: ReqId,
-    #[expect(dead_code, reason = "E3.3 assigns proposal IDs during soft netting")]
     next_proposal: ProposalId,
 }
 
@@ -33,19 +35,39 @@ pub(crate) fn run(
     calendars: &CalendarIndex<'_>,
 ) -> Result<PlanningResult, PlanError> {
     let mut plan = PlanState::new(snapshot, graph, calendars)?;
-    let phantoms: BTreeSet<_> = snapshot
+    let policies: BTreeMap<_, _> = snapshot
         .policies
         .iter()
-        .filter(|policy| policy.phantom)
-        .map(|policy| (&policy.item_id, &policy.site_location_id))
+        .map(|p| ((&p.item_id, &p.site_location_id), p))
+        .collect();
+    // Validation guarantees a single effective source for each node requiring a route.
+    let sources: BTreeMap<_, _> = snapshot
+        .sources
+        .iter()
+        .filter(|s| s.active && graph::intersects_horizon(s, snapshot))
+        .map(|s| ((&s.item_id, &s.site_location_id), s))
+        .collect();
+    let subsidiaries: BTreeMap<_, _> = snapshot
+        .sites
+        .iter()
+        .map(|site| (&site.site_location_id, &site.subsidiary_id))
         .collect();
     for node in &graph.order {
         let Some(pools) = plan.pending.remove(node) else {
             unreachable!("each graph node must have exactly one turn in netting: {node:?}");
         };
-        let phantom = phantoms.contains(&(&node.item_id, &node.site_location_id));
+        if pools.is_empty() {
+            continue;
+        }
+        let key = (&node.item_id, &node.site_location_id);
+        let policy = policies[&key];
+        let route =
+            soft::replenishment(policy, sources.get(&key).copied(), calendars, &subsidiaries)?;
         for mut pool in pools.into_values() {
-            plan.prepare_pool(&mut pool, phantom)?;
+            let requirements = plan.prepare_pool(&mut pool, policy.phantom)?;
+            if !policy.phantom {
+                let _new_orders = soft::run(&mut plan, &mut pool, requirements, route.as_ref())?;
+            }
         }
     }
     plan.resolve_parents(snapshot);
@@ -75,7 +97,7 @@ impl<'a> PlanState<'a> {
         &mut self,
         pool: &mut state::PoolState<'_>,
         phantom: bool,
-    ) -> Result<(), PlanError> {
+    ) -> Result<Range<usize>, PlanError> {
         // All parents have now contributed their demands to this pool.
         pool.sort_demands();
         let first = self.result.requirements.len();
@@ -84,15 +106,16 @@ impl<'a> PlanState<'a> {
             let id = self.add_requirement(demand);
             pool.open_qty.insert(id, quantity);
         }
-        if phantom {
-            return Ok(());
+        let requirements = first..self.result.requirements.len();
+        if !phantom {
+            hard::pre_match(
+                pool,
+                &self.result.requirements[requirements.clone()],
+                &mut self.result.peggings,
+                &mut self.result.actions,
+            )?;
         }
-        hard::pre_match(
-            pool,
-            &self.result.requirements[first..],
-            &mut self.result.peggings,
-            &mut self.result.actions,
-        )
+        Ok(requirements)
     }
 
     fn add_requirement(&mut self, demand: DemandOccurrence) -> ReqId {
@@ -155,7 +178,7 @@ mod tests {
         validate,
     };
 
-    fn net(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
+    pub(super) fn net(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
         validate(snapshot)?;
         run(
             snapshot,
@@ -259,13 +282,15 @@ mod tests {
         let assignments: Vec<_> = result
             .peggings
             .iter()
+            .filter(|p| p.allocation_kind == crate::AllocationKind::Hard)
             .map(|p| (p.requirement_id, &p.supply))
             .collect();
         assert_eq!(
             assignments,
             [(ReqId(2), &hard), (ReqId(2), &blocked), (ReqId(3), &other)]
         );
-        assert!(result.planned_orders.is_empty());
+        assert_eq!(result.planned_orders.len(), 1);
+        assert_eq!(result.planned_orders[0].node, child);
         assert_eq!(result.actions.len(), 2);
         Ok(())
     }

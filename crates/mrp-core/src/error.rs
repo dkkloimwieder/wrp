@@ -5,7 +5,7 @@ use std::fmt;
 
 use rust_decimal::Decimal;
 
-use crate::{ExtKey, NodeKey};
+use crate::{ExtKey, LotSizingRule, NodeKey};
 
 /// A planning failure with structured context and a capture-site backtrace.
 #[derive(Debug)]
@@ -20,6 +20,8 @@ enum Kind {
     Cycle(Vec<NodeKey>),
     #[error("no positive lot satisfies the constraints of source {0:?}")]
     InfeasibleLot(ExtKey),
+    #[error("Phase 1 does not support lot sizing rule {rule:?} for {node:?}")]
+    UnsupportedLotSizing { node: NodeKey, rule: LotSizingRule },
     #[error("a single split would exceed the limit of {limit} lots")]
     LotLimitExceeded { limit: usize },
     #[error("insufficient working days in the scheduling window for calendar {0:?}")]
@@ -68,6 +70,10 @@ pub(crate) fn cycle(path: Vec<NodeKey>) -> PlanError {
 /// Report a source whose constraints admit no positive order quantity.
 pub(crate) fn infeasible_lot(item_source_id: ExtKey) -> PlanError {
     capture(Kind::InfeasibleLot(item_source_id))
+}
+
+pub(crate) fn unsupported_lot_sizing(node: NodeKey, rule: LotSizingRule) -> PlanError {
+    capture(Kind::UnsupportedLotSizing { node, rule })
 }
 
 pub(crate) fn lot_limit_exceeded(limit: usize) -> PlanError {
@@ -183,6 +189,11 @@ impl PlanError {
         matches!(self.kind, Kind::InfeasibleLot(_))
     }
 
+    /// Whether an MRP node requests a lot sizing rule unsupported in Phase 1.
+    pub fn is_unsupported_lot_sizing(&self) -> bool {
+        matches!(self.kind, Kind::UnsupportedLotSizing { .. })
+    }
+
     /// Whether a single shortage requires more lots than the splitter allows.
     pub fn is_lot_limit_exceeded(&self) -> bool {
         matches!(self.kind, Kind::LotLimitExceeded { .. })
@@ -277,12 +288,13 @@ impl PlanError {
         }
     }
 
-    /// Item and site with a missing policy or a route selection error.
+    /// Item and site with a policy, route selection or lot sizing error.
     pub fn node(&self) -> Option<&NodeKey> {
         match &self.kind {
-            Kind::MissingRoute(node) | Kind::AmbiguousRoute(node) | Kind::MissingPolicy(node) => {
-                Some(node)
-            }
+            Kind::MissingRoute(node)
+            | Kind::AmbiguousRoute(node)
+            | Kind::MissingPolicy(node)
+            | Kind::UnsupportedLotSizing { node, .. } => Some(node),
             _ => None,
         }
     }

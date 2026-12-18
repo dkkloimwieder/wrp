@@ -1,6 +1,6 @@
 //! Pool balances and stable input order for the stages of netting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -26,7 +26,7 @@ pub(super) struct PoolState<'a> {
     /// Includes individually reserved stock, which never enters the queue.
     pub(super) supplies: BTreeMap<SupplyRef, SupplyBalance>,
     /// Immediately usable free stock followed by eligible dated receipts.
-    pub(super) queue: Vec<SupplyRef>,
+    pub(super) queue: VecDeque<SupplyRef>,
     /// External receipts without reliable dates, still available to hard matches.
     pub(super) uncertain: Vec<SupplyRef>,
     /// Known receipts retained only for excess review.
@@ -52,6 +52,13 @@ fn demand_key(demand: &DemandOccurrence) -> (NaiveDate, i32, &DemandRef, &Option
     )
 }
 
+impl SupplyBalance {
+    // Only free stock has no date in the queue. SupplyRef breaks ties by kind and key.
+    fn queue_key<'a>(&self, key: &'a SupplyRef) -> (Option<NaiveDate>, &'a SupplyRef) {
+        (self.netting_date, key)
+    }
+}
+
 impl PoolState<'_> {
     pub(super) fn sort_demands(&mut self) {
         self.demands
@@ -59,6 +66,7 @@ impl PoolState<'_> {
     }
 
     fn index_supplies(&mut self, horizon: NaiveDate) {
+        let mut eligible = Vec::new();
         for (key, balance) in &self.supplies {
             if matches!(key, SupplyRef::HardInventory { .. }) {
                 continue;
@@ -68,13 +76,28 @@ impl PoolState<'_> {
             } else if balance.netting_date.is_some_and(|date| date > horizon) {
                 self.beyond_horizon.push(key.clone());
             } else if balance.remaining_qty > Decimal::ZERO {
-                self.queue.push(key.clone());
+                eligible.push(balance.queue_key(key));
             }
         }
-        // Stable sort preserves the map's SupplyRef order (kind, key) for ties.
-        // Only free stock has None in this queue, so it sorts first.
-        self.queue
-            .sort_by_cached_key(|key| self.supplies[key].netting_date);
+        eligible.sort_unstable();
+        self.queue = eligible.into_iter().map(|(_, key)| key.clone()).collect();
+    }
+
+    /// Retain the lot balance and make any surplus available in chronological order.
+    pub(super) fn add_lot(&mut self, key: SupplyRef, balance: SupplyBalance) {
+        // The calculation horizon limits existing receipts only.
+        if balance.remaining_qty > Decimal::ZERO {
+            let position = balance.queue_key(&key);
+            let index = self
+                .queue
+                .partition_point(|other| self.supplies[other].queue_key(other) < position);
+            self.queue.insert(index, key.clone());
+        }
+        let previous = self.supplies.insert(key, balance);
+        assert!(
+            previous.is_none(),
+            "each proposal must have a unique supply key"
+        );
     }
 }
 

@@ -1,0 +1,766 @@
+//! Chronological assignment and lot-for-lot replenishment (section 4.3, item 4).
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
+
+use super::{
+    PlanState,
+    state::{PoolState, SupplyBalance},
+};
+use crate::{
+    AllocationKind, ExtKey, ItemPlanningPolicy, ItemSource, LotSizingRule, NodeKey, OrderType,
+    Pegging, PlanError, PlannedOrder, PlanningMethod, ProposalId, Requirement, SourceType,
+    SupplyRef, TriggerKind, error,
+    lot_sizing::{self, LotBounds},
+    qty,
+    schedule::{CalendarIndex, Route, Schedule},
+};
+
+/// The selected route and legal lot sizes shared by the pools of an MRP node.
+#[derive(Debug)]
+pub(super) struct Replenishment<'a> {
+    source: &'a ItemSource,
+    route: Route<'a>,
+    bounds: LotBounds,
+    gr_days: u32,
+    intercompany: bool,
+}
+
+/// Only an automatically replenished MRP node can set a finite limit on late supply.
+pub(super) fn replenishment<'a>(
+    policy: &ItemPlanningPolicy,
+    source: Option<&'a ItemSource>,
+    calendars: &CalendarIndex<'a>,
+    subsidiaries: &BTreeMap<&ExtKey, &ExtKey>,
+) -> Result<Option<Replenishment<'a>>, PlanError> {
+    if policy.planning_method != PlanningMethod::Mrp || !policy.requires_route() {
+        return Ok(None);
+    }
+    if policy.lot_sizing_rule != LotSizingRule::L4l {
+        return Err(error::unsupported_lot_sizing(
+            NodeKey {
+                item_id: policy.item_id.clone(),
+                site_location_id: policy.site_location_id.clone(),
+            },
+            policy.lot_sizing_rule,
+        ));
+    }
+    if policy.phantom {
+        return Ok(None);
+    }
+    let Some(source) = source else {
+        unreachable!("validated MRP node has no source: {:?}", policy.item_id);
+    };
+    let intercompany = source
+        .src_site_location_id
+        .as_ref()
+        .is_some_and(|origin| subsidiaries[origin] != subsidiaries[&source.site_location_id]);
+    Ok(Some(Replenishment {
+        source,
+        route: calendars.for_source(source)?,
+        bounds: lot_sizing::validate(source)?,
+        gr_days: policy.gr_processing_days,
+        intercompany,
+    }))
+}
+
+/// Return the range of new orders in the run ledger, in creation order for explosion.
+pub(super) fn run(
+    plan: &mut PlanState<'_>,
+    pool: &mut PoolState<'_>,
+    requirements: Range<usize>,
+    route: Option<&Replenishment<'_>>,
+) -> Result<Range<usize>, PlanError> {
+    let result = &mut plan.result;
+    let first = result.planned_orders.len();
+    for requirement in &result.requirements[requirements] {
+        let mut need = Need {
+            requirement,
+            open: pool.open_qty[&requirement.id],
+            pegs: &mut result.peggings,
+        };
+        if need.open.is_zero() {
+            continue;
+        }
+        need.consume_through(pool, Some(requirement.need_date))?;
+        if !need.open.is_zero() {
+            // The schedule is fixed for this need even as successive receipts reduce it.
+            let schedule = attainable_schedule(route, requirement.need_date)?;
+            let attainable_day = schedule.map(|s| s.available_date);
+            need.consume_through(pool, attainable_day)?;
+            if !need.open.is_zero()
+                && let (Some(route), Some(schedule)) = (route, schedule)
+            {
+                route.propose(
+                    schedule,
+                    &mut need,
+                    pool,
+                    &mut plan.next_proposal,
+                    &mut result.planned_orders,
+                )?;
+            }
+        }
+        pool.open_qty.insert(requirement.id, need.open);
+    }
+    Ok(first..result.planned_orders.len())
+}
+
+// None means that waiting for existing supply has no upper bound.
+fn attainable_schedule(
+    route: Option<&Replenishment<'_>>,
+    need_date: NaiveDate,
+) -> Result<Option<Schedule>, PlanError> {
+    route
+        .map(|r| r.route.schedule(need_date, r.gr_days))
+        .transpose()
+}
+
+/// The unassigned part of a single requirement, separate from its coverage fields.
+struct Need<'a> {
+    requirement: &'a Requirement,
+    open: Decimal,
+    pegs: &'a mut Vec<Pegging>,
+}
+
+impl Need<'_> {
+    fn consume_through(
+        &mut self,
+        pool: &mut PoolState<'_>,
+        limit: Option<NaiveDate>,
+    ) -> Result<(), PlanError> {
+        while self.open > Decimal::ZERO {
+            let Some(key) = pool.queue.front() else { break };
+            let Some(balance) = pool.supplies.get_mut(key) else {
+                unreachable!("queued supply {key:?} has no balance");
+            };
+            if limit.is_some_and(|day| balance.netting_date > Some(day)) {
+                break;
+            }
+            self.take(key, balance)?;
+            if balance.remaining_qty.is_zero() {
+                pool.queue.pop_front();
+            }
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, key: &SupplyRef, supply: &mut SupplyBalance) -> Result<(), PlanError> {
+        let quantity = self.open.min(supply.remaining_qty);
+        assert!(
+            quantity > Decimal::ZERO && !supply.uncertain,
+            "soft match requires positive demand and usable supply {key:?}"
+        );
+        self.open = qty::checked_sub(self.open, quantity)?;
+        supply.remaining_qty = qty::checked_sub(supply.remaining_qty, quantity)?;
+        self.pegs.push(Pegging {
+            requirement_id: self.requirement.id,
+            allocation_kind: AllocationKind::Soft,
+            allocation_line_id: None,
+            supply: key.clone(),
+            effective_avail_date: supply.netting_date,
+            supply_uncertain: false,
+            pegged_qty: quantity,
+            is_late: supply
+                .netting_date
+                .is_some_and(|date| date > self.requirement.need_date),
+        });
+        Ok(())
+    }
+}
+
+impl Replenishment<'_> {
+    fn propose(
+        &self,
+        schedule: Schedule,
+        need: &mut Need<'_>,
+        pool: &mut PoolState<'_>,
+        next: &mut ProposalId,
+        orders: &mut Vec<PlannedOrder>,
+    ) -> Result<(), PlanError> {
+        let source = self.source;
+        let order_type = match source.source_type {
+            SourceType::Buy => OrderType::Purchase,
+            SourceType::Make => OrderType::Work,
+            SourceType::Transfer => OrderType::Transfer,
+        };
+        for (split_index, quantity) in (1..).zip(self.bounds.split(need.open)?) {
+            let id = *next;
+            next.0 += 1;
+            orders.push(PlannedOrder {
+                id,
+                node: need.requirement.node.clone(),
+                item_source_id: source.id.clone(),
+                order_type,
+                intercompany: self.intercompany,
+                vendor_id: source.vendor_id.clone(),
+                src_site_location_id: source.src_site_location_id.clone(),
+                bom_id: source.bom_id.clone(),
+                bom_revision_id: source.bom_revision_id.clone(),
+                split_index,
+                quantity,
+                required_release_date: schedule.required_release_date,
+                release_date: schedule.release_date,
+                receipt_date: schedule.receipt_date,
+                available_date: schedule.available_date,
+                projected_available_date: None,
+                past_due: schedule.past_due,
+                trigger_kind: TriggerKind::MrpShortage,
+            });
+            let key = SupplyRef::Planned(id);
+            let mut balance = SupplyBalance {
+                remaining_qty: quantity,
+                netting_date: Some(schedule.available_date),
+                uncertain: false,
+            };
+            need.take(&key, &mut balance)?;
+            pool.add_lot(key, balance);
+        }
+        assert!(
+            need.open.is_zero(),
+            "lot split must cover the entire shortage"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use chrono::NaiveDate;
+    use rust_decimal::Decimal;
+
+    use super::{PlanState, PoolState, SupplyBalance, replenishment, run};
+    use crate::{
+        Action, ActionTarget, AllocationKind, ExtKey, LotSizingRule, OrderType, Pegging, PlanError,
+        PlanningMethod, PlanningResult, PlanningSnapshot, PoolNodeKey, ProposalId, ReqId,
+        SupplyRef, TriggerKind,
+        fixture::{SnapshotBuilder, day},
+        graph,
+        net::tests::net,
+        schedule::CalendarIndex,
+        validate,
+    };
+
+    fn buy(lead: u32) -> (SnapshotBuilder, PoolNodeKey) {
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("part");
+        b.buy(&item, lead);
+        (b, item)
+    }
+
+    // Keep the pool for assertions on unassigned supply and demand after netting.
+    fn single_pool(
+        snapshot: &PlanningSnapshot,
+    ) -> Result<(PoolState<'_>, PlanningResult), PlanError> {
+        validate(snapshot)?;
+        let calendars = CalendarIndex::new(snapshot)?;
+        let mut plan = PlanState::new(snapshot, &graph::build(snapshot)?, &calendars)?;
+        let Some((_, mut pool)) = plan.pending.values_mut().find_map(BTreeMap::pop_first) else {
+            unreachable!("fixture needs one pool");
+        };
+        let route = replenishment(
+            &snapshot.policies[0],
+            snapshot.sources.first(),
+            &calendars,
+            &BTreeMap::new(),
+        )?;
+        let requirements = plan.prepare_pool(&mut pool, false)?;
+        let orders = run(&mut plan, &mut pool, requirements, route.as_ref())?;
+        assert_eq!(orders, 0..plan.result.planned_orders.len());
+        Ok((pool, plan.result))
+    }
+
+    fn assert_soft(
+        peg: &Pegging,
+        id: ReqId,
+        supply: &SupplyRef,
+        quantity: i32,
+        date: Option<NaiveDate>,
+        late: bool,
+    ) {
+        assert_eq!(peg.requirement_id, id);
+        assert_eq!(peg.allocation_kind, AllocationKind::Soft);
+        assert_eq!(peg.allocation_line_id, None);
+        assert_eq!(&peg.supply, supply);
+        assert_eq!(peg.pegged_qty, Decimal::from(quantity));
+        assert_eq!(peg.effective_avail_date, date);
+        assert_eq!(peg.is_late, late);
+        assert!(!peg.supply_uncertain);
+    }
+
+    #[test]
+    fn mrp_buy_rejects_fixed_order_quantity_in_phase_one() {
+        let (mut b, item) = buy(5);
+        b.sale(&item, 4, 1);
+        let mut snapshot = b.build();
+        snapshot.policies[0].lot_sizing_rule = LotSizingRule::Foq;
+        snapshot.policies[0].fixed_order_qty = Some(Decimal::TEN);
+
+        let err = net(&snapshot).unwrap_err();
+        assert!(err.is_unsupported_lot_sizing());
+        assert_eq!(err.node().map(|n| &n.item_id), Some(&item.item_id));
+        assert_eq!(
+            err.node().map(|n| &n.site_location_id),
+            Some(&item.site_location_id)
+        );
+        assert!(err.to_string().contains("Foq"));
+    }
+
+    #[test]
+    fn two_requirements_share_one_late_receipt() -> Result<(), PlanError> {
+        let (mut b, item) = buy(5);
+        b.sale(&item, 4, 1);
+        b.sale(&item, 6, 2);
+        let po = b.po(&item, 10, 4);
+        let snapshot = b.build();
+        let (pool, result) = single_pool(&snapshot)?;
+
+        assert_eq!(result.peggings.len(), 2);
+        assert_soft(&result.peggings[0], ReqId(1), &po, 4, Some(day(4)), true);
+        assert_soft(&result.peggings[1], ReqId(2), &po, 6, Some(day(4)), true);
+        assert_eq!(pool.supplies[&po].remaining_qty, Decimal::ZERO);
+        assert!(result.planned_orders.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn row_01_late_po_beats_a_new_purchase() -> Result<(), PlanError> {
+        let (mut b, item) = buy(5);
+        b.sale(&item, 10, 2);
+        let po = b.po(&item, 10, 4);
+        let result = net(&b.build())?;
+        assert_eq!(result.peggings.len(), 1);
+        assert_soft(&result.peggings[0], ReqId(1), &po, 10, Some(day(4)), true);
+        assert!(result.planned_orders.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn row_02_buy_only_the_shortfall_after_the_earlier_po() -> Result<(), PlanError> {
+        let (mut b, item) = buy(5);
+        b.sale(&item, 10, 2);
+        let first = b.po(&item, 4, 4);
+        let later = b.po(&item, 6, 30);
+        let snapshot = b.build();
+        let (pool, result) = single_pool(&snapshot)?;
+        assert_eq!(result.planned_orders.len(), 1);
+        let order = &result.planned_orders[0];
+        assert_eq!(order.quantity, Decimal::from(6));
+        assert_eq!(order.available_date, day(5));
+        assert_eq!(result.peggings.len(), 2);
+        assert_soft(&result.peggings[0], ReqId(1), &first, 4, Some(day(4)), true);
+        assert_soft(
+            &result.peggings[1],
+            ReqId(1),
+            &SupplyRef::Planned(order.id),
+            6,
+            Some(day(5)),
+            true,
+        );
+        assert_eq!(pool.supplies[&later].remaining_qty, Decimal::from(6));
+        assert_eq!(pool.queue, [later]);
+        Ok(())
+    }
+
+    #[test]
+    fn row_03_minimum_lot_covers_both_needs_at_the_attainable_day() -> Result<(), PlanError> {
+        let (mut b, item) = buy(5);
+        b.sale(&item, 4, 1);
+        b.sale(&item, 6, 2);
+        let mut snapshot = b.build();
+        snapshot.sources[0].min_order_qty = Decimal::TEN;
+        let (pool, result) = single_pool(&snapshot)?;
+        assert_eq!(result.planned_orders.len(), 1);
+        let order = &result.planned_orders[0];
+        assert_eq!(order.quantity, Decimal::TEN);
+        assert_eq!(order.available_date, day(5));
+        let lot = SupplyRef::Planned(order.id);
+        assert_eq!(result.peggings.len(), 2);
+        assert_soft(&result.peggings[0], ReqId(1), &lot, 4, Some(day(5)), true);
+        assert_soft(&result.peggings[1], ReqId(2), &lot, 6, Some(day(5)), true);
+        assert_eq!(pool.supplies[&lot].remaining_qty, Decimal::ZERO);
+        assert!(pool.queue.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn row_04_on_time_proposal_leaves_distant_po_unassigned() -> Result<(), PlanError> {
+        let (mut b, item) = buy(2);
+        b.sale(&item, 10, 2);
+        let po = b.po(&item, 10, 30);
+        let snapshot = b.build();
+        let (pool, result) = single_pool(&snapshot)?;
+        assert_eq!(result.planned_orders.len(), 1);
+        let order = &result.planned_orders[0];
+        assert_eq!(order.quantity, Decimal::TEN);
+        assert_eq!(order.available_date, day(2));
+        assert_eq!(order.required_release_date, day(0));
+        assert!(!order.past_due);
+        assert_eq!(result.peggings.len(), 1);
+        assert_soft(
+            &result.peggings[0],
+            ReqId(1),
+            &SupplyRef::Planned(order.id),
+            10,
+            Some(day(2)),
+            false,
+        );
+        assert_eq!(pool.supplies[&po].remaining_qty, Decimal::TEN);
+        assert_eq!(pool.queue, [po]);
+        Ok(())
+    }
+
+    #[test]
+    fn row_08_free_stock_completes_a_blocked_reservation_without_buying() -> Result<(), PlanError> {
+        let (mut b, item) = buy(2);
+        let sale = b.sale(&item, 10, 2);
+        let free = b.free_stock(&item, 4);
+        let blocked = b.blocked_inventory(&item, 6);
+        b.hard_allocation(&blocked, &sale, 6);
+        let result = net(&b.build())?;
+        assert_eq!(result.peggings.len(), 2);
+        let hard = &result.peggings[0];
+        assert_eq!(hard.allocation_kind, AllocationKind::Hard);
+        assert_eq!(hard.supply, blocked);
+        assert!(hard.supply_uncertain);
+        assert_eq!(hard.pegged_qty, Decimal::from(6));
+        assert_soft(&result.peggings[1], ReqId(1), &free, 4, None, false);
+        assert!(result.planned_orders.is_empty());
+        assert_eq!(result.actions.len(), 1);
+        assert_eq!(result.actions[0].action, Action::BlockedReservation);
+        assert_eq!(
+            result.actions[0].target,
+            ActionTarget::Requirement(ReqId(1))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn row_08_unreserved_overdue_po_cannot_cover_the_shortfall() -> Result<(), PlanError> {
+        let (mut b, item) = buy(2);
+        b.sale(&item, 10, 2);
+        let free = b.free_stock(&item, 4);
+        let overdue = b.po(&item, 6, -1);
+        let snapshot = b.build();
+        let (pool, result) = single_pool(&snapshot)?;
+        assert_eq!(pool.uncertain, [overdue]);
+        assert!(pool.queue.is_empty());
+        assert_eq!(result.planned_orders.len(), 1);
+        let order = &result.planned_orders[0];
+        assert_eq!(order.quantity, Decimal::from(6));
+        assert_eq!(result.peggings.len(), 2);
+        assert_soft(&result.peggings[0], ReqId(1), &free, 4, None, false);
+        assert_soft(
+            &result.peggings[1],
+            ReqId(1),
+            &SupplyRef::Planned(order.id),
+            6,
+            Some(day(2)),
+            false,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn surplus_precedes_a_distant_po_and_reduces_the_next_purchase() -> Result<(), PlanError> {
+        let (mut b, item) = buy(2);
+        b.sale(&item, 4, 2);
+        b.sale(&item, 17, 6);
+        let later = b.po(&item, 17, 9);
+        let mut snapshot = b.build();
+        snapshot.sources[0].min_order_qty = Decimal::TEN;
+        let (pool, result) = single_pool(&snapshot)?;
+        assert_eq!(result.planned_orders.len(), 2);
+        let first = &result.planned_orders[0];
+        let next = &result.planned_orders[1];
+        assert_eq!(first.quantity, Decimal::TEN);
+        assert_eq!(next.quantity, Decimal::from(11));
+        assert_eq!(next.split_index, 1);
+        assert_eq!(next.release_date, day(4));
+        assert_eq!(result.peggings.len(), 3);
+        assert_soft(
+            &result.peggings[1],
+            ReqId(2),
+            &SupplyRef::Planned(first.id),
+            6,
+            Some(day(2)),
+            false,
+        );
+        assert_soft(
+            &result.peggings[2],
+            ReqId(2),
+            &SupplyRef::Planned(next.id),
+            11,
+            Some(day(6)),
+            false,
+        );
+        assert_eq!(pool.queue, [later]);
+        Ok(())
+    }
+
+    #[test]
+    fn split_lots_share_dates_and_leave_surplus_only_on_the_last_lot() -> Result<(), PlanError> {
+        let (mut b, item) = buy(3);
+        b.sale(&item, 21, 2);
+        let mut snapshot = b.build();
+        snapshot.policies[0].gr_processing_days = 1;
+        let source = &mut snapshot.sources[0];
+        source.min_order_qty = Decimal::from(3);
+        source.max_order_qty = Some(Decimal::TEN);
+        source.order_multiple = Some(Decimal::TWO);
+        let (pool, result) = single_pool(&snapshot)?;
+        assert_eq!(result.planned_orders.len(), 3);
+        assert_eq!(result.peggings.len(), 3);
+        // 22 ordered, with a minimum of 4 per lot. Day 2 minus 1 GR and 3 lead days is Day -2.
+        for (i, (id, ordered, used)) in [(1, 10, 10), (2, 8, 8), (3, 4, 3)].into_iter().enumerate()
+        {
+            let order = &result.planned_orders[i];
+            assert_eq!(order.id, ProposalId(id));
+            assert_eq!(u64::from(order.split_index), id);
+            assert_eq!(order.quantity, Decimal::from(ordered));
+            assert_eq!(order.node, item);
+            assert_eq!(order.order_type, OrderType::Purchase);
+            assert_eq!(order.item_source_id, snapshot.sources[0].id);
+            assert_eq!(order.vendor_id, snapshot.sources[0].vendor_id);
+            assert!(!order.intercompany);
+            assert_eq!(order.trigger_kind, TriggerKind::MrpShortage);
+            assert_eq!(order.required_release_date, day(-2));
+            assert!(order.past_due);
+            assert_eq!(order.release_date, day(0));
+            assert_eq!(order.receipt_date, day(3));
+            assert_eq!(order.available_date, day(4));
+            assert_eq!(order.projected_available_date, None);
+            assert_soft(
+                &result.peggings[i],
+                ReqId(1),
+                &SupplyRef::Planned(order.id),
+                used,
+                Some(day(4)),
+                true,
+            );
+        }
+        let last = SupplyRef::Planned(ProposalId(3));
+        assert_eq!(pool.supplies[&last].remaining_qty, Decimal::ONE);
+        assert_eq!(pool.queue, [last]);
+        Ok(())
+    }
+
+    #[test]
+    fn none_and_rop_wait_for_all_later_receipts_and_leave_the_rest_open() -> Result<(), PlanError> {
+        for method in [PlanningMethod::None, PlanningMethod::Rop] {
+            let (mut b, item) = buy(1);
+            b.sale(&item, 9, 2);
+            b.sale(&item, 3, 3);
+            let earlier = b.po(&item, 2, 30);
+            let later = b.po(&item, 4, 90);
+            let mut snapshot = b.build();
+            let policy = &mut snapshot.policies[0];
+            policy.planning_method = method;
+            if method == PlanningMethod::None {
+                snapshot.sources.clear();
+            } else {
+                policy.lot_sizing_rule = LotSizingRule::Foq;
+                policy.fixed_order_qty = Some(Decimal::TEN);
+                policy.reorder_point_qty = Some(Decimal::ONE);
+            }
+            let (pool, result) = single_pool(&snapshot)?;
+            assert_eq!(result.peggings.len(), 2);
+            assert_soft(
+                &result.peggings[0],
+                ReqId(1),
+                &earlier,
+                2,
+                Some(day(30)),
+                true,
+            );
+            assert_soft(
+                &result.peggings[1],
+                ReqId(1),
+                &later,
+                4,
+                Some(day(90)),
+                true,
+            );
+            assert_eq!(pool.open_qty[&ReqId(1)], Decimal::from(3));
+            assert_eq!(pool.open_qty[&ReqId(2)], Decimal::from(3));
+            assert!(result.planned_orders.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shuffled_ties_and_late_receipts_preserve_pegs_and_orders() -> Result<(), PlanError> {
+        let (mut b, item) = buy(5);
+        b.sale(&item, 8, 2);
+        b.sale(&item, 3, 2);
+        let first = b.po(&item, 1, 2);
+        let second = b.po(&item, 2, 2);
+        let late = b.po(&item, 1, 4);
+        let equal = b.po(&item, 2, 5);
+        b.po(&item, 10, 6);
+        let mut snapshot = b.build();
+        let result = net(&snapshot)?;
+        snapshot.demands.reverse();
+        snapshot.supplies.rotate_left(2);
+        snapshot.supplies.reverse();
+        assert_eq!(net(&snapshot)?, result);
+        assert_eq!(result.peggings.len(), 6);
+        assert_soft(
+            &result.peggings[0],
+            ReqId(1),
+            &first,
+            1,
+            Some(day(2)),
+            false,
+        );
+        assert_soft(
+            &result.peggings[1],
+            ReqId(1),
+            &second,
+            2,
+            Some(day(2)),
+            false,
+        );
+        assert_soft(&result.peggings[2], ReqId(1), &late, 1, Some(day(4)), true);
+        assert_soft(&result.peggings[3], ReqId(1), &equal, 2, Some(day(5)), true);
+        assert_eq!(result.planned_orders.len(), 2);
+        assert_soft(
+            &result.peggings[4],
+            ReqId(1),
+            &SupplyRef::Planned(ProposalId(1)),
+            2,
+            Some(day(5)),
+            true,
+        );
+        assert_soft(
+            &result.peggings[5],
+            ReqId(2),
+            &SupplyRef::Planned(ProposalId(2)),
+            3,
+            Some(day(5)),
+            true,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn equal_day_surplus_sorts_by_supply_key_even_when_inserted_in_reverse() -> Result<(), PlanError>
+    {
+        let (mut b, item) = buy(2);
+        let po = b.po(&item, 1, 3);
+        let snapshot = b.build();
+        let (mut pool, _) = single_pool(&snapshot)?;
+        let first = SupplyRef::Planned(ProposalId(1));
+        let second = SupplyRef::Planned(ProposalId(2));
+        for key in [&second, &first] {
+            pool.add_lot(
+                key.clone(),
+                SupplyBalance {
+                    remaining_qty: Decimal::ONE,
+                    netting_date: Some(day(3)),
+                    uncertain: false,
+                },
+            );
+        }
+        assert_eq!(pool.queue, [po, first, second]);
+        Ok(())
+    }
+
+    #[test]
+    fn pools_share_proposal_ids_but_only_unreserved_supply_can_be_reused() -> Result<(), PlanError>
+    {
+        let (mut b, item) = buy(2);
+        let project = PoolNodeKey {
+            demand_pool_id: ExtKey("project".into()),
+            ..item.clone()
+        };
+        b.sale(&project, 2, 1);
+        let reserved = b.sale(&item, 4, 5);
+        b.sale(&item, 3, 2);
+        let po = b.po(&item, 5, 2);
+        b.hard_allocation(&po, &reserved, 4);
+        let result = net(&b.build())?;
+        assert_eq!(result.planned_orders.len(), 2);
+        let common = &result.planned_orders[0];
+        let isolated = &result.planned_orders[1];
+        assert_eq!(common.node, item);
+        assert_eq!(common.id, ProposalId(1));
+        assert_eq!(common.quantity, Decimal::TWO);
+        assert_eq!(isolated.node, project);
+        assert_eq!(isolated.id, ProposalId(2));
+        assert_eq!(isolated.quantity, Decimal::TWO);
+        assert_eq!(result.peggings.len(), 4);
+        assert_eq!(result.peggings[0].allocation_kind, AllocationKind::Hard);
+        assert_eq!(result.peggings[0].requirement_id, ReqId(2));
+        assert_soft(&result.peggings[1], ReqId(1), &po, 1, Some(day(2)), false);
+        assert_soft(
+            &result.peggings[2],
+            ReqId(1),
+            &SupplyRef::Planned(common.id),
+            2,
+            Some(day(2)),
+            false,
+        );
+        assert_soft(
+            &result.peggings[3],
+            ReqId(3),
+            &SupplyRef::Planned(isolated.id),
+            2,
+            Some(day(2)),
+            true,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn make_proposal_uses_the_effective_source_and_selected_revision() -> Result<(), PlanError> {
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("assembly");
+        let revision = b.bom(&item);
+        let make = b.make(&item, &revision, 3);
+        b.buy(&item, 1);
+        b.buy(&item, 2);
+        b.sale(&item, 5, 8);
+        let mut snapshot = b.build();
+        snapshot.sources[1].active = false;
+        snapshot.sources[2].expiration_at = Some(day(-1));
+        let result = net(&snapshot)?;
+        assert_eq!(result.planned_orders.len(), 1);
+        let order = &result.planned_orders[0];
+        assert_eq!(order.item_source_id, make);
+        assert_eq!(order.order_type, OrderType::Work);
+        assert_eq!(order.bom_id, snapshot.sources[0].bom_id);
+        assert_eq!(order.bom_revision_id, Some(revision));
+        assert_eq!(order.release_date, day(5));
+        assert_eq!(order.available_date, day(8));
+        Ok(())
+    }
+
+    #[test]
+    fn consolidated_transfers_compare_site_ownership() -> Result<(), PlanError> {
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("part");
+        let origin = b.site(&ExtKey("daily".into()));
+        let upstream = b.item_at("part", &origin);
+        b.buy(&upstream, 1);
+        b.transfer(&item, &origin, 2);
+        b.sale(&item, 5, 8);
+        let mut snapshot = b.build();
+        snapshot.scope_subsidiary_id = None;
+        let local = net(&snapshot)?;
+        assert!(!local.planned_orders[0].intercompany);
+        snapshot.sites[1].subsidiary_id = ExtKey("other".into());
+        let cross = net(&snapshot)?;
+        let transfer = &cross.planned_orders[0];
+        assert_eq!(transfer.order_type, OrderType::Transfer);
+        assert_eq!(transfer.src_site_location_id.as_ref(), Some(&origin));
+        assert!(transfer.intercompany);
+        assert_eq!(transfer.release_date, day(6));
+        assert_eq!(transfer.receipt_date, day(8));
+        Ok(())
+    }
+}
