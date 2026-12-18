@@ -1,0 +1,349 @@
+CREATE TABLE calendar (
+    id                uuid PRIMARY KEY,
+    code              text NOT NULL UNIQUE,
+    name              text NOT NULL,
+    -- Bitmask of standard working days: bit 0 = Mon .. bit 6 = Sun; must have >= 1 working day.
+    workday_mask      smallint NOT NULL DEFAULT 31 CHECK (workday_mask BETWEEN 1 AND 127),
+    timezone          text NOT NULL DEFAULT 'UTC',
+    active            boolean NOT NULL DEFAULT true
+);
+
+CREATE TABLE calendar_exception (
+    calendar_id       uuid NOT NULL REFERENCES calendar(id),
+    exception_date    date NOT NULL,
+    working_day       boolean NOT NULL,
+    reason            text,
+    PRIMARY KEY (calendar_id, exception_date)
+);
+
+CREATE TABLE location_calendar (
+    site_location_id  uuid PRIMARY KEY REFERENCES location(id),
+    calendar_id       uuid NOT NULL REFERENCES calendar(id)
+);
+
+CREATE TABLE vendor_calendar (
+    vendor_id         uuid PRIMARY KEY REFERENCES vendor(id),
+    calendar_id       uuid NOT NULL REFERENCES calendar(id)
+);
+
+CREATE TABLE item_planning_policy (
+    item_id                      uuid NOT NULL REFERENCES item(id),
+    site_location_id             uuid NOT NULL REFERENCES location(id),
+    planning_method              text NOT NULL CHECK (planning_method IN ('none', 'mrp', 'rop')),
+    phantom                      boolean NOT NULL DEFAULT false,
+    pool_isolated                boolean NOT NULL DEFAULT false,
+    requires_engineering_def     boolean NOT NULL DEFAULT false,
+    gr_processing_days           integer NOT NULL DEFAULT 0 CHECK (gr_processing_days >= 0),
+
+    -- Lot sizing (quantities in item's UOM family base unit)
+    lot_sizing_rule              text NOT NULL DEFAULT 'l4l' CHECK (lot_sizing_rule IN ('l4l', 'foq', 'poq', 'min_max')),
+    fixed_order_qty              numeric(18, 6) CHECK (fixed_order_qty IS NULL OR fixed_order_qty > 0),
+    period_order_days            integer CHECK (period_order_days IS NULL OR period_order_days > 0),
+
+    -- Phase 2: Safety stock, ROP & stability
+    safety_stock_qty             numeric(18, 6) NOT NULL DEFAULT 0 CHECK (safety_stock_qty >= 0),
+    safety_stock_policy          text NOT NULL DEFAULT 'soft' CHECK (safety_stock_policy IN ('soft', 'hard')),
+    reorder_point_qty            numeric(18, 6) CHECK (reorder_point_qty IS NULL OR reorder_point_qty >= 0),
+    max_stock_qty                numeric(18, 6),
+    planning_time_fence_days     integer NOT NULL DEFAULT 0 CHECK (planning_time_fence_days >= 0),
+    reschedule_in_dampener_days  integer NOT NULL DEFAULT 0 CHECK (reschedule_in_dampener_days >= 0),
+    reschedule_out_dampener_days integer NOT NULL DEFAULT 0 CHECK (reschedule_out_dampener_days >= 0),
+    forecast_consume_back_days   integer NOT NULL DEFAULT 7 CHECK (forecast_consume_back_days >= 0),
+    forecast_consume_fwd_days    integer NOT NULL DEFAULT 7 CHECK (forecast_consume_fwd_days >= 0),
+
+    PRIMARY KEY (item_id, site_location_id),
+    CHECK (lot_sizing_rule <> 'foq' OR fixed_order_qty IS NOT NULL),
+    CHECK (lot_sizing_rule <> 'poq' OR period_order_days IS NOT NULL),
+    CHECK (lot_sizing_rule <> 'min_max' OR max_stock_qty IS NOT NULL),
+    CHECK (planning_method <> 'mrp' OR lot_sizing_rule IN ('l4l', 'foq', 'poq')),
+    CHECK (planning_method <> 'rop' OR (reorder_point_qty IS NOT NULL AND lot_sizing_rule IN ('foq', 'min_max'))),
+    CHECK (max_stock_qty IS NULL OR reorder_point_qty IS NULL OR max_stock_qty > reorder_point_qty),
+    CHECK (NOT pool_isolated OR planning_method IN ('none', 'mrp'))
+);
+
+CREATE TABLE item_source (
+    id                   uuid PRIMARY KEY,
+    item_id              uuid NOT NULL REFERENCES item(id),
+    site_location_id     uuid NOT NULL REFERENCES location(id),
+    source_type          text NOT NULL CHECK (source_type IN ('buy', 'make', 'transfer')),
+
+    vendor_id            uuid REFERENCES vendor(id),
+    bom_id               uuid REFERENCES bom(id),
+    bom_revision_id      uuid REFERENCES bom_revision(id),
+    src_site_location_id uuid REFERENCES location(id),
+
+    effective_at         timestamptz,
+    expiration_at        timestamptz,
+
+    lead_time_days       integer NOT NULL DEFAULT 0 CHECK (lead_time_days >= 0),
+    min_order_qty        numeric(18, 6) NOT NULL DEFAULT 0 CHECK (min_order_qty >= 0),
+    max_order_qty        numeric(18, 6) CHECK (max_order_qty IS NULL OR (max_order_qty > 0 AND max_order_qty >= min_order_qty)),
+    order_multiple       numeric(18, 6) CHECK (order_multiple IS NULL OR order_multiple > 0),
+    active               boolean NOT NULL DEFAULT true,
+
+    CHECK (expiration_at IS NULL OR effective_at IS NULL OR expiration_at >= effective_at),
+    CHECK (source_type <> 'buy'      OR (vendor_id IS NOT NULL AND src_site_location_id IS NULL AND bom_id IS NULL AND bom_revision_id IS NULL)),
+    CHECK (source_type <> 'transfer' OR (src_site_location_id IS NOT NULL AND src_site_location_id <> site_location_id AND vendor_id IS NULL AND bom_id IS NULL AND bom_revision_id IS NULL)),
+    CHECK (source_type <> 'make'     OR (bom_id IS NOT NULL AND vendor_id IS NULL AND src_site_location_id IS NULL))
+);
+CREATE INDEX item_source_lookup_idx ON item_source (item_id, site_location_id) WHERE active;
+
+CREATE TABLE demand_forecast (
+    id                uuid PRIMARY KEY,
+    item_id           uuid NOT NULL REFERENCES item(id),
+    site_location_id  uuid NOT NULL REFERENCES location(id),
+    demand_pool_id    uuid NOT NULL REFERENCES demand_pool(id),
+    bucket_date       date NOT NULL,
+    quantity          numeric(18, 6) NOT NULL CHECK (quantity >= 0),
+    uom_id            uuid NOT NULL REFERENCES unit_of_measure(id),
+    scenario          text NOT NULL DEFAULT 'baseline',
+    UNIQUE (item_id, site_location_id, demand_pool_id, bucket_date, scenario)
+);
+
+-- Singleton row (seeded on install) coordinating authoritative run admission, publication, and acceptance.
+CREATE TABLE mrp_planning_control (
+    singleton_key           boolean PRIMARY KEY DEFAULT true CHECK (singleton_key),
+    authoritative_run_id    uuid,
+    next_admission_seq      bigint NOT NULL DEFAULT 0,
+    published_admission_seq bigint NOT NULL DEFAULT 0,
+    last_acceptance_seq     bigint NOT NULL DEFAULT 0
+);
+
+-- Durable firmed planned order (sole acceptance path; survives run retention).
+CREATE TABLE mrp_commitment (
+    id                   uuid PRIMARY KEY,
+    origin_run_id        uuid NOT NULL,
+    origin_proposal_id   uuid NOT NULL UNIQUE, -- claims proposal once (idempotency guard)
+    item_id              uuid NOT NULL REFERENCES item(id),
+    site_location_id     uuid NOT NULL REFERENCES location(id),
+    demand_pool_id       uuid NOT NULL REFERENCES demand_pool(id),
+    item_source_id       uuid NOT NULL REFERENCES item_source(id),
+    order_type           text NOT NULL CHECK (order_type IN ('purchase', 'work', 'transfer')),
+    intercompany         boolean NOT NULL DEFAULT false,
+    vendor_id            uuid REFERENCES vendor(id),
+    src_site_location_id uuid REFERENCES location(id),
+    bom_id               uuid REFERENCES bom(id),
+    bom_revision_id      uuid REFERENCES bom_revision(id),
+    quantity             numeric(18, 6) NOT NULL CHECK (quantity > 0), -- UOM family base unit
+    release_date         date NOT NULL,
+    receipt_date         date NOT NULL,
+    available_date       date NOT NULL,
+    status               text NOT NULL DEFAULT 'firmed' CHECK (status IN ('firmed', 'converted', 'cancelled')),
+    converted_order_id   uuid,
+    CHECK (available_date >= receipt_date AND receipt_date >= release_date),
+    CHECK ((status = 'converted') = (converted_order_id IS NOT NULL))
+);
+CREATE INDEX mrp_commitment_active_idx ON mrp_commitment (item_id, site_location_id, demand_pool_id)
+    WHERE status = 'firmed';
+
+-- Frozen dependent requirements copied from the run's derived mrp_requirements when firming.
+CREATE TABLE mrp_commitment_line (
+    id                    uuid PRIMARY KEY,
+    commitment_id         uuid NOT NULL REFERENCES mrp_commitment(id) ON DELETE CASCADE,
+    line_number           integer NOT NULL,
+    line_kind             text NOT NULL CHECK (line_kind IN ('component', 'transfer_dispatch')),
+    item_id               uuid NOT NULL REFERENCES item(id),
+    site_location_id      uuid NOT NULL REFERENCES location(id),
+    demand_pool_id        uuid NOT NULL REFERENCES demand_pool(id),
+    bom_operation_line_id uuid,
+    quantity              numeric(18, 6) NOT NULL CHECK (quantity > 0), -- UOM family base unit
+    need_date             date NOT NULL,
+    UNIQUE (commitment_id, line_number)
+);
+CREATE INDEX mrp_commitment_line_node_idx ON mrp_commitment_line (item_id, site_location_id, demand_pool_id, need_date);
+
+CREATE TABLE mrp_run (
+    id                    uuid PRIMARY KEY,
+    subsidiary_id         uuid REFERENCES subsidiary(id), -- NULL = consolidated scope
+    admission_seq         bigint NOT NULL,                -- monotonically assigned at admission (0 for simulations)
+    base_acceptance_seq   bigint NOT NULL,                -- captured in snapshot tx
+    status                text NOT NULL CHECK (status IN ('running', 'published', 'stale', 'failed', 'superseded')),
+    engine_version        text NOT NULL,
+    snapshot_at           timestamptz NOT NULL,           -- single instant mapped to planning dates
+    snapshot_uri          text,                           -- optional retained PlanningSnapshot artifact URI
+    display_horizon_days  integer NOT NULL DEFAULT 180 CHECK (display_horizon_days > 0),
+    calc_horizon_date     date NOT NULL,
+    forecast_scenario     text NOT NULL DEFAULT 'baseline',
+    simulation            boolean NOT NULL DEFAULT false,
+    started_at            timestamptz NOT NULL DEFAULT now(),
+    completed_at          timestamptz,
+    error_message         text,
+    CHECK (subsidiary_id IS NULL OR simulation)
+);
+
+CREATE TABLE mrp_planned_order (
+    id                       uuid PRIMARY KEY,
+    mrp_run_id               uuid NOT NULL REFERENCES mrp_run(id),
+    item_id                  uuid NOT NULL REFERENCES item(id),
+    site_location_id         uuid NOT NULL REFERENCES location(id),
+    demand_pool_id           uuid NOT NULL REFERENCES demand_pool(id),
+    item_source_id           uuid NOT NULL REFERENCES item_source(id),
+    order_type               text NOT NULL CHECK (order_type IN ('purchase', 'work', 'transfer')),
+    intercompany             boolean NOT NULL DEFAULT false,
+    vendor_id                uuid REFERENCES vendor(id),
+    src_site_location_id     uuid REFERENCES location(id),
+    bom_id                   uuid REFERENCES bom(id),
+    bom_revision_id          uuid REFERENCES bom_revision(id),
+    split_index              integer NOT NULL DEFAULT 1 CHECK (split_index >= 1),
+    quantity                 numeric(18, 6) NOT NULL CHECK (quantity > 0),
+    required_release_date    date NOT NULL, -- backward-scheduled ideal release (may be < Day 0)
+    release_date             date NOT NULL, -- attainable forward-scheduled release (>= Day 0)
+    receipt_date             date NOT NULL,
+    available_date           date NOT NULL,
+    projected_available_date date,          -- settled by actual-dependency delay walk (NULL = Unknown)
+    past_due                 boolean NOT NULL DEFAULT false,
+    trigger_kind             text NOT NULL CHECK (trigger_kind IN ('mrp_shortage', 'safety_stock_refill', 'rop_trigger')),
+    UNIQUE (mrp_run_id, id),
+    CHECK (available_date >= receipt_date AND receipt_date >= release_date)
+);
+CREATE INDEX mrp_po_run_item_idx ON mrp_planned_order (mrp_run_id, item_id, site_location_id, demand_pool_id, available_date);
+
+CREATE TABLE mrp_requirement (
+    id                      uuid PRIMARY KEY,
+    mrp_run_id              uuid NOT NULL REFERENCES mrp_run(id),
+    item_id                 uuid NOT NULL REFERENCES item(id),
+    site_location_id        uuid NOT NULL REFERENCES location(id),
+    demand_pool_id          uuid NOT NULL REFERENCES demand_pool(id),
+    demand_type             text NOT NULL CHECK (demand_type IN (
+                                'sales_order_line', 'sales_order_line_release', 'forecast',
+                                'work_order_operation_line', 'transfer_order_line',
+                                'commitment_line', 'planned_work_order', 'planned_transfer_order'
+                            )),
+    demand_id               uuid NOT NULL,
+    bom_operation_line_id   uuid,
+    -- Supply occurrence enabled by this requirement (many-to-many actual-dependency propagation)
+    enables_supply_type     text CHECK (enables_supply_type IN (
+                                'work_order', 'transfer_awaiting_dispatch', 'commitment', 'planned_order'
+                            )),
+    enables_supply_id       uuid,
+    parent_requirement_id   uuid,
+    need_date               date NOT NULL,
+    required_qty            numeric(18, 6) NOT NULL CHECK (required_qty > 0),
+    covered_on_time_qty     numeric(18, 6) NOT NULL DEFAULT 0 CHECK (covered_on_time_qty >= 0),
+    covered_late_qty        numeric(18, 6) NOT NULL DEFAULT 0 CHECK (covered_late_qty >= 0),
+    uncovered_qty           numeric(18, 6) NOT NULL DEFAULT 0 CHECK (uncovered_qty >= 0),
+    projected_coverage_date date, -- NULL when uncovered_qty > 0
+    at_risk                 boolean NOT NULL DEFAULT false,
+    UNIQUE (mrp_run_id, id),
+    FOREIGN KEY (mrp_run_id, parent_requirement_id) REFERENCES mrp_requirement (mrp_run_id, id),
+    CHECK (covered_on_time_qty + covered_late_qty + uncovered_qty = required_qty),
+    CHECK ((enables_supply_type IS NULL) = (enables_supply_id IS NULL))
+);
+CREATE INDEX mrp_req_run_node_idx ON mrp_requirement (mrp_run_id, item_id, site_location_id, demand_pool_id, need_date);
+CREATE INDEX mrp_req_enables_idx ON mrp_requirement (mrp_run_id, enables_supply_type, enables_supply_id)
+    WHERE enables_supply_id IS NOT NULL;
+
+CREATE TABLE mrp_pegging (
+    id                    uuid PRIMARY KEY,
+    mrp_run_id            uuid NOT NULL REFERENCES mrp_run(id),
+    requirement_id        uuid NOT NULL,
+    allocation_kind       text NOT NULL CHECK (allocation_kind IN ('hard', 'soft')),
+    allocation_line_id    uuid REFERENCES allocation_line(id),
+    supply_type           text NOT NULL CHECK (supply_type IN (
+                              'inventory', 'purchase_order_line', 'purchase_order_line_release',
+                              'work_order', 'transfer_in_transit', 'transfer_awaiting_dispatch',
+                              'commitment', 'planned_order'
+                          )),
+    supply_id             uuid,            -- non-null for all non-inventory supply types
+    supply_inventory_id   text,            -- permanent text inventory.id for hard stock pegs; NULL for aggregated free stock
+    effective_avail_date  date,            -- settled effective availability date (NULL = immediately usable on-hand OR uncertain)
+    supply_uncertain      boolean NOT NULL DEFAULT false,
+    pegged_qty            numeric(18, 6) NOT NULL CHECK (pegged_qty > 0),
+    is_late               boolean NOT NULL DEFAULT false,
+    FOREIGN KEY (mrp_run_id, requirement_id) REFERENCES mrp_requirement (mrp_run_id, id),
+    CHECK ((allocation_kind = 'hard') = (allocation_line_id IS NOT NULL)),
+    CHECK ((supply_type = 'inventory') = (supply_id IS NULL)),
+    CHECK (supply_type = 'inventory' OR supply_inventory_id IS NULL),
+    CHECK (NOT (supply_type = 'inventory' AND allocation_kind = 'hard') OR supply_inventory_id IS NOT NULL)
+);
+CREATE INDEX mrp_pegging_req_idx ON mrp_pegging (mrp_run_id, requirement_id);
+CREATE INDEX mrp_pegging_supply_idx ON mrp_pegging (mrp_run_id, supply_type, supply_id);
+
+CREATE TABLE mrp_action_message (
+    id                uuid PRIMARY KEY,
+    mrp_run_id        uuid NOT NULL REFERENCES mrp_run(id),
+    item_id           uuid NOT NULL REFERENCES item(id),
+    site_location_id  uuid NOT NULL REFERENCES location(id),
+    demand_pool_id    uuid NOT NULL REFERENCES demand_pool(id),
+    target_type       text NOT NULL CHECK (target_type IN (
+                          'node', 'requirement', 'purchase_order_line', 'purchase_order_line_release',
+                          'work_order', 'transfer_order_line', 'commitment', 'planned_order'
+                      )),
+    target_id         uuid,
+    action            text NOT NULL CHECK (action IN (
+                          'shortage', 'late_component', 'past_due_release', 'engineering_hold',
+                          'blocked_reservation', 'dependency_cycle', 'expedite', 'defer',
+                          'excess_within_horizon', 'review_displaced_receipt'
+                      )),
+    scheduled_date    date,
+    suggested_date    date,
+    scheduled_qty     numeric(18, 6),
+    suggested_qty     numeric(18, 6),
+    reason            text NOT NULL,
+    CHECK ((target_type = 'node') = (target_id IS NULL))
+);
+CREATE INDEX mrp_action_run_idx ON mrp_action_message (mrp_run_id, action, item_id, site_location_id);
+
+INSERT INTO mrp_planning_control DEFAULT VALUES;
+
+-- Lock the run through the write so publication cannot race the status check.
+-- A change of mrp_run_id must be permitted by both runs. Lock them in ID order.
+CREATE FUNCTION guard_mrp_output() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    run_status text;
+    runs_to_lock integer := 1;
+BEGIN
+    IF TG_OP = 'UPDATE' AND OLD.mrp_run_id IS DISTINCT FROM NEW.mrp_run_id THEN
+        runs_to_lock := 2;
+    END IF;
+
+    FOR run_status IN
+        SELECT status FROM mrp_run
+        WHERE id IN (OLD.mrp_run_id, NEW.mrp_run_id)
+        ORDER BY id FOR SHARE
+    LOOP
+        IF run_status <> 'running' THEN
+            RAISE EXCEPTION 'Cannot % % for a % run', TG_OP, TG_TABLE_NAME, run_status
+                USING ERRCODE = 'MR001', CONSTRAINT = 'mrp_output_run_running';
+        END IF;
+        runs_to_lock := runs_to_lock - 1;
+    END LOOP;
+
+    -- A data-modifying CTE may already have deleted a referenced run.
+    IF runs_to_lock <> 0 THEN
+        RAISE EXCEPTION 'Cannot % % for a missing run', TG_OP, TG_TABLE_NAME
+            USING ERRCODE = 'MR001', CONSTRAINT = 'mrp_output_run_running';
+    END IF;
+
+    IF TG_OP = 'DELETE' THEN
+        RETURN OLD;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+-- Bind the guard to the installation schema before any caller's temporary tables.
+DO $$
+BEGIN
+    EXECUTE format(
+        'ALTER FUNCTION %1$I.guard_mrp_output() SET search_path = pg_catalog, %1$I, pg_temp',
+        current_schema()
+    );
+END;
+$$;
+
+CREATE TRIGGER mrp_planned_order_write_guard
+    BEFORE INSERT OR UPDATE OR DELETE ON mrp_planned_order
+    FOR EACH ROW EXECUTE FUNCTION guard_mrp_output();
+
+CREATE TRIGGER mrp_requirement_write_guard
+    BEFORE INSERT OR UPDATE OR DELETE ON mrp_requirement
+    FOR EACH ROW EXECUTE FUNCTION guard_mrp_output();
+
+CREATE TRIGGER mrp_pegging_write_guard
+    BEFORE INSERT OR UPDATE OR DELETE ON mrp_pegging
+    FOR EACH ROW EXECUTE FUNCTION guard_mrp_output();
+
+CREATE TRIGGER mrp_action_message_write_guard
+    BEFORE INSERT OR UPDATE OR DELETE ON mrp_action_message
+    FOR EACH ROW EXECUTE FUNCTION guard_mrp_output();

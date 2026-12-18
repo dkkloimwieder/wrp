@@ -1,0 +1,563 @@
+use sqlx::PgPool;
+
+const CHECK: &str = "23514";
+const UNIQUE: &str = "23505";
+const WRITE_GUARD: &str = "MR001";
+
+async fn rejects<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    state: &str,
+    constraint: &str,
+    sql: &'static str,
+) {
+    let result = sqlx::query(sql).execute(executor).await;
+    let error = result
+        .as_ref()
+        .err()
+        .and_then(sqlx::Error::as_database_error);
+    assert_eq!(
+        error.and_then(|e| e.code()).as_deref(),
+        Some(state),
+        "{sql} returned {result:?}"
+    );
+    assert_eq!(
+        error.and_then(|e| e.constraint()),
+        Some(constraint),
+        "{sql} returned {result:?}"
+    );
+}
+
+async fn site(pool: &PgPool, number: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO location (id, subsidiary_id, number, type_id, site, site_location_id, status_id)
+         SELECT site_id, (SELECT id FROM subsidiary), $1, (SELECT id FROM location_type WHERE code = 'site'),
+                true, site_id, (SELECT id FROM location_status WHERE code = 'active')
+         FROM (SELECT uuidv7() AS site_id) AS new_site",
+    )
+    .bind(number)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn planning_node(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(
+        "INSERT INTO subsidiary (number, name, status_id)
+         VALUES ('CO', 'Company', (SELECT id FROM subsidiary_status WHERE code = 'active'));
+         INSERT INTO unit_of_measure_type (code, name) VALUES ('quantity', 'Quantity');
+         INSERT INTO unit_of_measure (uom_type_id, code, name, base, conversion_rate)
+         VALUES ((SELECT id FROM unit_of_measure_type WHERE code = 'quantity'), 'EA', 'Each', true, 1);
+         INSERT INTO item (number, name, uom_type_id, stock_uom_id, type_id, status_id)
+         SELECT 'PART', 'Part', uom_type_id, id, (SELECT id FROM item_type WHERE code = 'inventory'),
+                (SELECT id FROM item_status WHERE code = 'active')
+         FROM unit_of_measure WHERE code = 'EA';",
+    )
+    .execute(pool)
+    .await?;
+    site(pool, "A").await
+}
+
+async fn buy_source(pool: &PgPool) -> Result<(), sqlx::Error> {
+    planning_node(pool).await?;
+    sqlx::raw_sql(
+        "INSERT INTO vendor (number, name, type_id, status_id)
+         VALUES ('V', 'Vendor', (SELECT id FROM vendor_type WHERE code = 'standard'),
+                 (SELECT id FROM vendor_status WHERE code = 'active'));
+         INSERT INTO item_source (id, item_id, site_location_id, source_type, vendor_id)
+         VALUES (uuidv7(), (SELECT id FROM item), (SELECT id FROM location WHERE number = 'A'),
+                 'buy', (SELECT id FROM vendor));",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn planning_control_starts_with_one_row(pool: PgPool) -> Result<(), sqlx::Error> {
+    let keys: Vec<bool> = sqlx::query_scalar("SELECT singleton_key FROM mrp_planning_control")
+        .fetch_all(&pool)
+        .await?;
+    assert_eq!(keys, [true]);
+    rejects(
+        &pool,
+        UNIQUE,
+        "mrp_planning_control_pkey",
+        "INSERT INTO mrp_planning_control DEFAULT VALUES",
+    )
+    .await;
+    rejects(
+        &pool,
+        CHECK,
+        "mrp_planning_control_singleton_key_check",
+        "INSERT INTO mrp_planning_control (singleton_key) VALUES (false)",
+    )
+    .await;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn calendar_requires_a_nonempty_seven_day_mask(pool: PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO calendar (id, code, name, workday_mask)
+         VALUES (uuidv7(), 'MON', 'Monday', 1), (uuidv7(), 'ALL', 'Every day', 127)",
+    )
+    .execute(&pool)
+    .await?;
+    for sql in [
+        "UPDATE calendar SET workday_mask = 0",
+        "UPDATE calendar SET workday_mask = 128",
+    ] {
+        rejects(&pool, CHECK, "calendar_workday_mask_check", sql).await;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn planning_methods_require_compatible_lot_sizing(pool: PgPool) -> Result<(), sqlx::Error> {
+    planning_node(&pool).await?;
+    site(&pool, "B").await?;
+    site(&pool, "C").await?;
+    let policies = sqlx::query(
+        "INSERT INTO item_planning_policy (item_id, site_location_id, planning_method,
+                                           lot_sizing_rule, fixed_order_qty, reorder_point_qty)
+         SELECT (SELECT id FROM item), l.id, p.method, p.rule, p.fixed, p.reorder
+         FROM (VALUES ('A', 'none', 'l4l', NULL, NULL),
+                      ('B', 'mrp', 'foq', 10, NULL),
+                      ('C', 'rop', 'foq', 20, 5)) AS p(site, method, rule, fixed, reorder)
+         JOIN location l ON l.number = p.site",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(policies.rows_affected(), 3);
+
+    for (constraint, sql) in [
+        (
+            "item_planning_policy_check",
+            "UPDATE item_planning_policy SET fixed_order_qty = NULL WHERE planning_method = 'mrp'",
+        ),
+        (
+            "item_planning_policy_check4",
+            "UPDATE item_planning_policy SET reorder_point_qty = NULL WHERE planning_method = 'rop'",
+        ),
+        (
+            "item_planning_policy_check4",
+            "UPDATE item_planning_policy SET lot_sizing_rule = 'l4l' WHERE planning_method = 'rop'",
+        ),
+        (
+            "item_planning_policy_check6",
+            "UPDATE item_planning_policy SET pool_isolated = true WHERE planning_method = 'rop'",
+        ),
+    ] {
+        rejects(&pool, CHECK, constraint, sql).await;
+    }
+    sqlx::query(
+        "UPDATE item_planning_policy SET lot_sizing_rule = 'min_max', fixed_order_qty = NULL,
+                max_stock_qty = 30 WHERE planning_method = 'rop'",
+    )
+    .execute(&pool)
+    .await?;
+    rejects(
+        &pool,
+        CHECK,
+        "item_planning_policy_check4",
+        "UPDATE item_planning_policy SET reorder_point_qty = NULL WHERE planning_method = 'rop'",
+    )
+    .await;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn sources_require_their_own_route_and_valid_dates(pool: PgPool) -> Result<(), sqlx::Error> {
+    buy_source(&pool).await?;
+    site(&pool, "B").await?;
+    sqlx::raw_sql(
+        "INSERT INTO bom (number, type_id, status_id)
+         VALUES ('BOM', (SELECT id FROM bom_type WHERE code = 'standard'),
+                 (SELECT id FROM bom_status WHERE code = 'active'));
+         INSERT INTO item_source (id, item_id, site_location_id, source_type, bom_id)
+         VALUES (uuidv7(), (SELECT id FROM item), (SELECT id FROM location WHERE number = 'A'),
+                 'make', (SELECT id FROM bom));
+         INSERT INTO item_source (id, item_id, site_location_id, source_type, src_site_location_id)
+         VALUES (uuidv7(), (SELECT id FROM item), (SELECT id FROM location WHERE number = 'A'),
+                 'transfer', (SELECT id FROM location WHERE number = 'B'));",
+    )
+    .execute(&pool)
+    .await?;
+    for (constraint, sql) in [
+        (
+            "item_source_check2",
+            "UPDATE item_source SET vendor_id = NULL WHERE source_type = 'buy'",
+        ),
+        (
+            "item_source_check4",
+            "UPDATE item_source SET bom_id = NULL WHERE source_type = 'make'",
+        ),
+        (
+            "item_source_check3",
+            "UPDATE item_source SET src_site_location_id = site_location_id WHERE source_type = 'transfer'",
+        ),
+        (
+            "item_source_check1",
+            "UPDATE item_source SET effective_at = '2026-12-20 00:00Z', expiration_at = '2026-12-19 00:00Z'",
+        ),
+    ] {
+        rejects(&pool, CHECK, constraint, sql).await;
+    }
+    Ok(())
+}
+
+const INSERT_RUN: &str =
+    "INSERT INTO mrp_run (id, admission_seq, base_acceptance_seq, status, engine_version, snapshot_at, calc_horizon_date)
+     VALUES (uuidv7(), 1, 0, 'running', 'test', '2026-12-18 00:00Z', '2027-06-30')";
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn subsidiary_scope_requires_simulation(pool: PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO subsidiary (number, name, status_id)
+         VALUES ('CO', 'Company', (SELECT id FROM subsidiary_status WHERE code = 'active'))",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(INSERT_RUN).execute(&pool).await?;
+    rejects(
+        &pool,
+        CHECK,
+        "mrp_run_check",
+        "UPDATE mrp_run SET subsidiary_id = (SELECT id FROM subsidiary)",
+    )
+    .await;
+    sqlx::query("UPDATE mrp_run SET simulation = true, admission_seq = 0, subsidiary_id = (SELECT id FROM subsidiary)")
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
+
+// Each insert generates a new ID so repeating it after publication would
+// otherwise be legal, even with the original output still present.
+const INSERT_PLAN: &str =
+    "INSERT INTO mrp_planned_order (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
+                                    item_source_id, order_type, vendor_id, quantity, required_release_date,
+                                    release_date, receipt_date, available_date, trigger_kind)
+     SELECT uuidv7(), (SELECT id FROM mrp_run), item_id, site_location_id, default_demand_pool_id(),
+            id, 'purchase', vendor_id, 5, '2026-12-18', '2026-12-18', '2026-12-20', '2026-12-20', 'mrp_shortage'
+     FROM item_source";
+
+const INSERT_REQUIREMENT: &str =
+    "INSERT INTO mrp_requirement (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
+                                  demand_type, demand_id, need_date, required_qty, covered_on_time_qty)
+     SELECT uuidv7(), mrp_run_id, item_id, site_location_id, demand_pool_id,
+            'forecast', uuidv7(), available_date, quantity, quantity FROM mrp_planned_order";
+
+const INSERT_PEG: &str =
+    "INSERT INTO mrp_pegging (id, mrp_run_id, requirement_id, allocation_kind, supply_type, supply_id, pegged_qty)
+     SELECT uuidv7(), mrp_run_id, id, 'soft', 'planned_order', (SELECT id FROM mrp_planned_order), required_qty
+     FROM mrp_requirement";
+
+const INSERT_MESSAGE: &str =
+    "INSERT INTO mrp_action_message (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
+                                     target_type, action, reason)
+     SELECT uuidv7(), mrp_run_id, item_id, site_location_id, demand_pool_id, 'node', 'shortage', 'Test shortage'
+     FROM mrp_requirement";
+
+async fn running_outputs(pool: &PgPool) -> Result<(), sqlx::Error> {
+    buy_source(pool).await?;
+    for sql in [
+        INSERT_RUN,
+        INSERT_PLAN,
+        INSERT_REQUIREMENT,
+        INSERT_PEG,
+        INSERT_MESSAGE,
+    ] {
+        let result = sqlx::query(sql).execute(pool).await?;
+        assert_eq!(result.rows_affected(), 1, "{sql}");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn requirements_balance_and_action_targets_match_their_kind(
+    pool: PgPool,
+) -> Result<(), sqlx::Error> {
+    running_outputs(&pool).await?;
+    for (constraint, sql) in [
+        (
+            "mrp_requirement_check",
+            "UPDATE mrp_requirement SET uncovered_qty = 1",
+        ),
+        (
+            "mrp_requirement_check1",
+            "UPDATE mrp_requirement SET enables_supply_id = uuidv7()",
+        ),
+        (
+            "mrp_requirement_check1",
+            "UPDATE mrp_requirement SET enables_supply_type = 'planned_order'",
+        ),
+        (
+            "mrp_action_message_check",
+            "UPDATE mrp_action_message SET target_id = uuidv7()",
+        ),
+        (
+            "mrp_action_message_check",
+            "UPDATE mrp_action_message SET target_type = 'requirement'",
+        ),
+    ] {
+        rejects(&pool, CHECK, constraint, sql).await;
+    }
+
+    sqlx::raw_sql(
+        "UPDATE mrp_requirement SET covered_on_time_qty = 2, covered_late_qty = 1, uncovered_qty = 2,
+                enables_supply_type = 'work_order', enables_supply_id = uuidv7();
+         UPDATE mrp_action_message SET target_type = 'requirement', target_id = (SELECT id FROM mrp_requirement);",
+    )
+    .execute(&pool)
+    .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn hard_inventory_pegs_require_a_lock_and_stock_identity(
+    pool: PgPool,
+) -> Result<(), sqlx::Error> {
+    running_outputs(&pool).await?;
+    sqlx::raw_sql(
+        "INSERT INTO inventory (id, item_id, quantity, uom_id, location_id, type_id, status_id)
+         SELECT 'STOCK', id, 5, stock_uom_id, (SELECT id FROM location),
+                (SELECT id FROM inventory_type WHERE code = 'stock'),
+                (SELECT id FROM inventory_status WHERE code = 'active') FROM item;
+         INSERT INTO customer (number, name, type_id, status_id)
+         VALUES ('C', 'Customer', (SELECT id FROM customer_type WHERE code = 'standard'),
+                 (SELECT id FROM customer_status WHERE code = 'active'));
+         INSERT INTO sales_order (number, subsidiary_id, type_id, status_id, customer_id, site_location_id)
+         SELECT 'SO', subsidiary_id, (SELECT id FROM sales_order_type WHERE code = 'standard'),
+                (SELECT id FROM sales_order_status WHERE code = 'open'), (SELECT id FROM customer), id FROM location;
+         INSERT INTO sales_order_line (sales_order_id, line_number, number, status_id, item_id, ordered_quantity, uom_id)
+         SELECT (SELECT id FROM sales_order), 10, 'SO-10', (SELECT id FROM sales_order_line_status WHERE code = 'open'),
+                id, 5, stock_uom_id FROM item;
+         INSERT INTO allocation (number, site_location_id, type_id, status_id)
+         VALUES ('AL', (SELECT id FROM location), (SELECT id FROM allocation_type WHERE code = 'order_commit'),
+                 (SELECT id FROM allocation_status WHERE code = 'active'));
+         INSERT INTO allocation_line (allocation_id, line_number, number, status_id, item_id, demand_pool_id,
+                                      supply_inventory_id, demand_sales_order_line_id, quantity, uom_id)
+         SELECT (SELECT id FROM allocation), 10, 'AL-10', (SELECT id FROM allocation_line_status WHERE code = 'active'),
+                item_id, demand_pool_id, 'STOCK', id, 5, uom_id FROM sales_order_line;
+         UPDATE mrp_requirement SET demand_type = 'sales_order_line', demand_id = (SELECT id FROM sales_order_line);",
+    )
+    .execute(&pool)
+    .await?;
+
+    for (constraint, sql) in [
+        (
+            "mrp_pegging_check",
+            "UPDATE mrp_pegging SET allocation_kind = 'hard'",
+        ),
+        (
+            "mrp_pegging_check",
+            "UPDATE mrp_pegging SET allocation_line_id = (SELECT id FROM allocation_line)",
+        ),
+        (
+            "mrp_pegging_check1",
+            "UPDATE mrp_pegging SET supply_id = NULL",
+        ),
+        (
+            "mrp_pegging_check1",
+            "UPDATE mrp_pegging SET supply_type = 'inventory'",
+        ),
+        (
+            "mrp_pegging_check2",
+            "UPDATE mrp_pegging SET supply_inventory_id = 'STOCK'",
+        ),
+    ] {
+        rejects(&pool, CHECK, constraint, sql).await;
+    }
+    sqlx::query("UPDATE mrp_pegging SET supply_type = 'inventory', supply_id = NULL")
+        .execute(&pool)
+        .await?;
+    rejects(
+        &pool, CHECK, "mrp_pegging_check3",
+        "UPDATE mrp_pegging SET allocation_kind = 'hard', allocation_line_id = (SELECT id FROM allocation_line)",
+    ).await;
+    sqlx::query(
+        "UPDATE mrp_pegging SET allocation_kind = 'hard',
+                allocation_line_id = (SELECT id FROM allocation_line), supply_inventory_id = 'STOCK'",
+    )
+    .execute(&pool)
+    .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn commitment_claims_a_proposal_once_and_records_conversion(
+    pool: PgPool,
+) -> Result<(), sqlx::Error> {
+    buy_source(&pool).await?;
+    sqlx::query(INSERT_RUN).execute(&pool).await?;
+    sqlx::query(INSERT_PLAN).execute(&pool).await?;
+    sqlx::query("UPDATE mrp_run SET status = 'published'")
+        .execute(&pool)
+        .await?;
+    let claim = "INSERT INTO mrp_commitment (id, origin_run_id, origin_proposal_id, item_id, site_location_id,
+                    demand_pool_id, item_source_id, order_type, vendor_id, quantity, release_date, receipt_date, available_date)
+                 SELECT uuidv7(), mrp_run_id, id, item_id, site_location_id, demand_pool_id, item_source_id, order_type,
+                        vendor_id, quantity, release_date, receipt_date, available_date FROM mrp_planned_order";
+    sqlx::query(claim).execute(&pool).await?;
+    rejects(
+        &pool,
+        UNIQUE,
+        "mrp_commitment_origin_proposal_id_key",
+        claim,
+    )
+    .await;
+    for sql in [
+        "UPDATE mrp_commitment SET status = 'converted'",
+        "UPDATE mrp_commitment SET converted_order_id = uuidv7()",
+    ] {
+        rejects(&pool, CHECK, "mrp_commitment_check1", sql).await;
+    }
+    sqlx::query("UPDATE mrp_commitment SET status = 'converted', converted_order_id = uuidv7()")
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn published_outputs_are_write_once_but_the_run_can_be_superseded(
+    pool: PgPool,
+) -> Result<(), sqlx::Error> {
+    running_outputs(&pool).await?;
+    sqlx::query("UPDATE mrp_run SET status = 'published'")
+        .execute(&pool)
+        .await?;
+
+    for sql in [
+        INSERT_PLAN,
+        "UPDATE mrp_planned_order SET quantity = 6",
+        "DELETE FROM mrp_planned_order",
+        INSERT_REQUIREMENT,
+        "UPDATE mrp_requirement SET at_risk = true",
+        "DELETE FROM mrp_requirement",
+        INSERT_PEG,
+        "UPDATE mrp_pegging SET is_late = true",
+        "DELETE FROM mrp_pegging",
+        INSERT_MESSAGE,
+        "UPDATE mrp_action_message SET reason = 'Changed'",
+        "DELETE FROM mrp_action_message",
+    ] {
+        rejects(&pool, WRITE_GUARD, "mrp_output_run_running", sql).await;
+    }
+
+    let status: String = sqlx::query_scalar(
+        "UPDATE mrp_run SET status = 'superseded' WHERE status = 'published' RETURNING status",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(status, "superseded");
+    rejects(&pool, WRITE_GUARD, "mrp_output_run_running", INSERT_PLAN).await;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn deleting_a_run_cannot_unlock_its_output(pool: PgPool) -> Result<(), sqlx::Error> {
+    buy_source(&pool).await?;
+    sqlx::query(INSERT_RUN).execute(&pool).await?;
+    sqlx::query(INSERT_PLAN).execute(&pool).await?;
+    sqlx::query("UPDATE mrp_run SET status = 'published'")
+        .execute(&pool)
+        .await?;
+    rejects(
+        &pool,
+        WRITE_GUARD,
+        "mrp_output_run_running",
+        "WITH removed AS (DELETE FROM mrp_run WHERE status = 'published' RETURNING id)
+         DELETE FROM mrp_planned_order USING removed WHERE mrp_run_id = removed.id",
+    )
+    .await;
+
+    // The destination exists, but the original run must also be locked.
+    sqlx::query(INSERT_RUN).execute(&pool).await?;
+    rejects(
+        &pool,
+        WRITE_GUARD,
+        "mrp_output_run_running",
+        "WITH removed AS (DELETE FROM mrp_run WHERE status = 'published' RETURNING id)
+         UPDATE mrp_planned_order SET mrp_run_id = (SELECT id FROM mrp_run WHERE status = 'running')
+         FROM removed WHERE mrp_run_id = removed.id",
+    )
+    .await;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn temporary_run_copy_cannot_unlock_published_output(
+    pool: PgPool,
+) -> Result<(), sqlx::Error> {
+    running_outputs(&pool).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::raw_sql(
+        "UPDATE mrp_run SET status = 'published';
+         CREATE TEMP TABLE mrp_run ON COMMIT DROP AS SELECT * FROM mrp_run;
+         UPDATE pg_temp.mrp_run SET status = 'running';",
+    )
+    .execute(&mut *tx)
+    .await?;
+    rejects(
+        &mut *tx,
+        WRITE_GUARD,
+        "mrp_output_run_running",
+        "UPDATE mrp_action_message SET reason = 'Changed'",
+    )
+    .await;
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn moving_output_checks_both_runs(pool: PgPool) -> Result<(), sqlx::Error> {
+    running_outputs(&pool).await?;
+    sqlx::raw_sql(
+        "UPDATE mrp_run SET status = 'published';
+         INSERT INTO mrp_run (id, admission_seq, base_acceptance_seq, status, engine_version,
+                              snapshot_at, calc_horizon_date, simulation)
+         SELECT uuidv7(), 0, 0, 'running', engine_version, snapshot_at, calc_horizon_date, true FROM mrp_run;
+         INSERT INTO mrp_action_message (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
+                                         target_type, action, reason)
+         SELECT uuidv7(), (SELECT id FROM mrp_run WHERE simulation), item_id, site_location_id,
+                demand_pool_id, target_type, action, reason FROM mrp_action_message;",
+    )
+    .execute(&pool)
+    .await?;
+
+    for sql in [
+        "UPDATE mrp_action_message SET mrp_run_id = (SELECT id FROM mrp_run WHERE simulation)
+         WHERE mrp_run_id = (SELECT id FROM mrp_run WHERE NOT simulation)",
+        "UPDATE mrp_action_message SET mrp_run_id = (SELECT id FROM mrp_run WHERE NOT simulation)
+         WHERE mrp_run_id = (SELECT id FROM mrp_run WHERE simulation)",
+    ] {
+        rejects(&pool, WRITE_GUARD, "mrp_output_run_running", sql).await;
+    }
+    let deleted = sqlx::query(
+        "DELETE FROM mrp_action_message WHERE mrp_run_id = (SELECT id FROM mrp_run WHERE simulation)",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        deleted.rows_affected(),
+        1,
+        "running output should be editable"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn failed_and_stale_runs_cannot_receive_output(pool: PgPool) -> Result<(), sqlx::Error> {
+    buy_source(&pool).await?;
+    for status in ["failed", "stale"] {
+        sqlx::query(INSERT_RUN).execute(&pool).await?;
+        sqlx::query("UPDATE mrp_run SET status = $1")
+            .bind(status)
+            .execute(&pool)
+            .await?;
+        rejects(&pool, WRITE_GUARD, "mrp_output_run_running", INSERT_PLAN).await;
+        sqlx::query("DELETE FROM mrp_run").execute(&pool).await?;
+    }
+    Ok(())
+}
