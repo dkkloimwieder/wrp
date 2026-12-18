@@ -6,8 +6,9 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use crate::{
-    EnabledSupply, ItemSource, OrderType, Pegging, PlanError, PlannedOrder, PlanningResult,
-    PlanningSnapshot, ReqId, SourceType, SupplyKind, SupplyOccurrence, SupplyRef, net, qty,
+    Action, ActionMessage, ActionTarget, EnabledSupply, ItemSource, OrderType, Pegging, PlanError,
+    PlannedOrder, PlanningResult, PlanningSnapshot, PoolNodeKey, ReqId, SourceType, SupplyKind,
+    SupplyOccurrence, SupplyRef, net, qty,
     schedule::{CalendarIndex, add_gr_days, add_run_days},
 };
 
@@ -181,6 +182,8 @@ fn index<'a>(
 }
 
 /// Project each supply once, then settle the dates on its pegs and consumer requirements.
+///
+/// Append cycle messages first, then input delays, each in supply key order after netting.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "E4.4 connects propagation to plan()")
@@ -191,13 +194,14 @@ pub(crate) fn run(
     result: &mut PlanningResult,
 ) -> Result<(), PlanError> {
     let dependencies = index(snapshot, result)?;
-    let dates = walk(
+    let (dates, actions) = walk(
         &dependencies,
         &result.peggings,
         snapshot.as_of_date,
         calendars,
     )?;
     let assignments = dependencies.assignments;
+    result.actions.extend(actions);
 
     for order in &mut result.planned_orders {
         order.projected_available_date = dates[&SupplyRef::Planned(order.id)].date();
@@ -226,7 +230,7 @@ fn walk(
     pegs: &[Pegging],
     as_of: NaiveDate,
     calendars: &CalendarIndex<'_>,
-) -> Result<Dates, PlanError> {
+) -> Result<(Dates, Vec<ActionMessage>), PlanError> {
     enum Step<'a> {
         Visit(&'a SupplyRef),
         Finish(&'a SupplyRef),
@@ -236,6 +240,8 @@ fn walk(
         assignments,
     } = dependencies;
     let mut dates = Dates::new();
+    let mut cycles = BTreeSet::new();
+    let mut delayed = BTreeSet::new();
     let mut visiting = BTreeSet::new();
     let mut stack = Vec::new();
     for root in supplies.keys() {
@@ -246,12 +252,7 @@ fn walk(
                     if dates.contains_key(key) {
                         continue;
                     }
-                    if !visiting.insert(key) {
-                        // E4.2 records dependency_cycle here. The pending finishes
-                        // propagate Unknown back through every member of the cycle.
-                        dates.insert(key.clone(), Projected::Unknown);
-                        continue;
-                    }
+                    visiting.insert(key);
                     stack.push(Step::Finish(key));
                     // Reverse both lists so the stack visits the first assignment first.
                     let inputs = supplies[key]
@@ -260,13 +261,25 @@ fn walk(
                         .flat_map(|id| &assignments[id].pegs);
                     for &i in inputs.rev() {
                         let child = &pegs[i].supply;
-                        if matches!(child, SupplyRef::External { .. } | SupplyRef::Planned(_)) {
+                        if visiting.contains(child) {
+                            // Parallel pegs on the same back edge close only one cycle.
+                            // The pending finishes carry Unknown back along the path.
+                            cycles.insert((child, key));
+                            dates.insert(child.clone(), Projected::Unknown);
+                        } else if matches!(
+                            child,
+                            SupplyRef::External { .. } | SupplyRef::Planned(_)
+                        ) {
                             stack.push(Step::Visit(child));
                         }
                     }
                 }
                 Step::Finish(key) => {
                     visiting.remove(key);
+                    if dates.contains_key(key) {
+                        // A back edge already settled this supply and owns its message.
+                        continue;
+                    }
                     let supply = &supplies[key];
                     let latest = supply
                         .inputs
@@ -274,16 +287,84 @@ fn walk(
                         .map(|id| assignments[id].coverage(pegs, &dates))
                         .max();
                     let projected = supply.timing.project(latest, as_of, calendars)?;
-                    // E4.2 compares the settled date with the floor for late_component.
+                    // Only dependent supplies can have a late component.
+                    if latest.is_some() && supply.timing.late_or_unknown(projected) {
+                        delayed.insert(key);
+                    }
                     dates.insert(key.clone(), projected);
                 }
             }
         }
     }
-    Ok(dates)
+    let mut actions = Vec::with_capacity(cycles.len() + delayed.len());
+    for (key, from) in cycles {
+        let via = &supplies[from].timing.node().item_id.0;
+        let timing = &supplies[key].timing;
+        let item = &timing.node().item_id.0;
+        actions.push(timing.message(
+            Action::DependencyCycle,
+            None,
+            format!("A dependency cycle through item {via} blocks item {item}."),
+        ));
+    }
+    for key in delayed {
+        let timing = &supplies[key].timing;
+        let item = &timing.node().item_id.0;
+        let date = dates[key].date();
+        let reason = match date {
+            Some(day) => format!("Item {item} is projected to be available late on {day}."),
+            None => format!("An input prevents a reliable availability date for item {item}."),
+        };
+        actions.push(timing.message(Action::LateComponent, date, reason));
+    }
+    Ok((dates, actions))
 }
 
 impl Timing<'_> {
+    fn node(&self) -> &PoolNodeKey {
+        match self {
+            Self::Existing(receipt) => &receipt.node,
+            Self::Planned { order, .. } => &order.node,
+        }
+    }
+
+    fn nominal_date(&self) -> Option<NaiveDate> {
+        match self {
+            Self::Existing(receipt) => receipt.available_date,
+            Self::Planned { order, .. } => Some(order.available_date),
+        }
+    }
+
+    fn late_or_unknown(&self, projected: Projected) -> bool {
+        match projected {
+            Projected::Unknown => true,
+            Projected::On(date) => self.nominal_date().is_some_and(|nominal| date > nominal),
+            Projected::Immediate => false,
+        }
+    }
+
+    fn message(
+        &self,
+        action: Action,
+        suggested_date: Option<NaiveDate>,
+        reason: String,
+    ) -> ActionMessage {
+        let (target, quantity) = match self {
+            Self::Existing(receipt) => (net::receipt_target(receipt), receipt.remaining_qty),
+            Self::Planned { order, .. } => (ActionTarget::PlannedOrder(order.id), order.quantity),
+        };
+        ActionMessage {
+            node: self.node().clone(),
+            target,
+            action,
+            scheduled_date: self.nominal_date(),
+            suggested_date,
+            scheduled_qty: Some(quantity),
+            suggested_qty: None,
+            reason,
+        }
+    }
+
     // None means no enabling requirements. Immediate means actual inputs, all in stock.
     fn project(
         &self,

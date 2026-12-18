@@ -112,7 +112,8 @@ fn receipts(
     actions.append(&mut reviews);
 }
 
-fn receipt_target(receipt: &SupplyOccurrence) -> ActionTarget {
+/// Identifies an existing receipt in both netting and propagation messages.
+pub(crate) fn receipt_target(receipt: &SupplyOccurrence) -> ActionTarget {
     let id = receipt.id.clone();
     match receipt.kind {
         SupplyKind::PurchaseOrderLine => ActionTarget::PurchaseOrderLine(id),

@@ -1,6 +1,6 @@
 use crate::{
-    DemandRef, OrderType, Pegging, PlanError, PlanningMethod, PlanningResult, PlanningSnapshot,
-    Requirement,
+    Action, ActionMessage, ActionTarget, DemandRef, OrderType, Pegging, PlanError, PlanningMethod,
+    PlanningResult, PlanningSnapshot, PoolNodeKey, Requirement, SupplyKind, SupplyRef,
     fixture::{SnapshotBuilder, day},
     graph, net,
     schedule::CalendarIndex,
@@ -51,6 +51,41 @@ fn assert_unknown(result: &PlanningResult, demand: &DemandRef) {
     assert_eq!(requirement(result, demand).projected_coverage_date, None);
 }
 
+fn work_target(job: &SupplyRef) -> ActionTarget {
+    let SupplyRef::External {
+        kind: SupplyKind::WorkOrder,
+        id,
+    } = job
+    else {
+        unreachable!("expected a work order, got {job:?}");
+    };
+    ActionTarget::WorkOrder(id.clone())
+}
+
+fn assert_late_component(
+    message: &ActionMessage,
+    target: ActionTarget,
+    node: &PoolNodeKey,
+    scheduled: i32,
+    suggested: Option<i32>,
+    quantity: i32,
+) {
+    assert_eq!(message.action, Action::LateComponent);
+    assert_eq!(message.target, target);
+    assert_eq!(&message.node, node);
+    assert_eq!(message.scheduled_date, Some(day(scheduled)));
+    assert_eq!(message.suggested_date, suggested.map(day));
+    assert_eq!(message.scheduled_qty, Some(quantity.into()));
+    assert_eq!(message.suggested_qty, None);
+}
+
+fn assert_cycle(message: &ActionMessage, target: ActionTarget, node: &PoolNodeKey) {
+    assert_eq!(message.action, Action::DependencyCycle);
+    assert_eq!(message.target, target);
+    assert_eq!(&message.node, node);
+    assert!(message.reason.contains(&node.item_id.0));
+}
+
 #[test]
 fn row_06_delayed_component_moves_completion_but_not_release() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
@@ -78,6 +113,20 @@ fn row_06_delayed_component_moves_completion_but_not_release() -> Result<(), Pla
         assert_eq!(job.available_date, day(5));
         assert_eq!(job.projected_available_date, Some(day(completion)));
         assert_dated(&result, &sale, completion, true);
+        assert_eq!(result.actions[0].action, Action::PastDueRelease);
+        if arrival == 3 {
+            assert_eq!(result.actions.len(), 2);
+            assert_late_component(
+                &result.actions[1],
+                ActionTarget::PlannedOrder(job.id),
+                &parent,
+                5,
+                Some(8),
+                1,
+            );
+        } else {
+            assert_eq!(result.actions.len(), 1);
+        }
     }
     Ok(())
 }
@@ -222,6 +271,16 @@ fn planned_transfer_uses_elapsed_transit_and_destination_processing() -> Result<
     assert_eq!(order.available_date, day(3));
     assert_eq!(order.projected_available_date, Some(day(8)));
     assert_dated(&result, &sale, 8, true);
+    assert_eq!(result.actions.len(), 2);
+    assert_eq!(result.actions[0].action, Action::PastDueRelease);
+    assert_late_component(
+        &result.actions[1],
+        ActionTarget::PlannedOrder(order.id),
+        &dest,
+        3,
+        Some(8),
+        1,
+    );
     Ok(())
 }
 
@@ -249,11 +308,76 @@ fn work_starts_no_earlier_than_day_zero_and_waits_for_every_input() -> Result<()
         Some(day(0))
     );
     assert_dated(&result, &sale, 4, true);
+    let messages: Vec<_> = result.actions_by_kind(Action::LateComponent).collect();
+    assert_eq!(messages.len(), 1);
+    assert_late_component(messages[0], work_target(&job), &product, 1, Some(4), 1);
 
     snapshot.opening_stock.retain(|stock| stock.node != case);
     assert_dated(&project(&snapshot)?, &sale, 9, true);
     snapshot.supplies[0].revised_eta = Some(day(12));
-    assert_dated(&project(&snapshot)?, &sale, 12, true);
+    let revised = project(&snapshot)?;
+    assert_dated(&revised, &sale, 12, true);
+    let messages: Vec<_> = revised.actions_by_kind(Action::LateComponent).collect();
+    assert_eq!(messages.len(), 1);
+    assert_late_component(messages[0], work_target(&job), &product, 1, Some(12), 1);
+    Ok(())
+}
+
+#[test]
+fn on_time_operation_input_can_still_delay_projected_completion() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let product = b.item("product");
+    let part = b.item("part");
+    b.buy(&product, 20);
+    b.buy(&part, 20);
+    let job = b.work_order(&product, 1, 0, 4, Some(4));
+    let input = b.work_order_input(&job, &part, 1, 2);
+    b.po(&part, 1, 2);
+    let sale = b.sale(&product, 1, 4);
+    let result = project(&b.build())?;
+    assert_dated(&result, &input, 2, false);
+    assert_dated(&result, &sale, 6, true);
+    assert_eq!(result.actions.len(), 1);
+    assert_late_component(
+        &result.actions[0],
+        work_target(&job),
+        &product,
+        4,
+        Some(6),
+        1,
+    );
+    Ok(())
+}
+
+#[test]
+fn later_on_time_input_does_not_hide_a_delayed_work_order() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let product = b.item("product");
+    let motor = b.item("motor");
+    let case = b.item("case");
+    for item in [&product, &motor, &case] {
+        b.buy(item, 20);
+    }
+    let job = b.work_order(&product, 1, 0, 4, Some(4));
+    let first = b.work_order_input(&job, &motor, 1, 0);
+    let second = b.work_order_input(&job, &case, 1, 3);
+    b.po(&motor, 1, 2);
+    b.po(&case, 1, 3);
+    let sale = b.sale(&product, 1, 4);
+
+    let result = project(&b.build())?;
+    assert_dated(&result, &first, 2, true);
+    assert_dated(&result, &second, 3, false);
+    assert_dated(&result, &sale, 7, true);
+    assert_eq!(result.actions.len(), 1);
+    assert_late_component(
+        &result.actions[0],
+        work_target(&job),
+        &product,
+        4,
+        Some(7),
+        1,
+    );
     Ok(())
 }
 
@@ -310,12 +434,31 @@ fn commitments_use_frozen_floors_and_original_durations() -> Result<(), PlanErro
         let result = project(&snapshot)?;
         assert_eq!(only_peg(&result, &sale).supply, firm);
         assert_dated(&result, &sale, 6, false);
+        assert_eq!(result.actions_by_kind(Action::LateComponent).count(), 0);
 
         if kind != OrderType::Purchase {
+            // A one-day input delay still leaves room before the frozen floor.
+            snapshot.supplies[1].available_date = Some(day(2));
+            let within_floor = project(&snapshot)?;
+            assert_dated(&within_floor, &sale, 6, false);
+            assert_eq!(
+                within_floor.actions_by_kind(Action::LateComponent).count(),
+                0
+            );
             snapshot.supplies[1].available_date = Some(day(5));
             // Work can start Saturday. Dispatch must wait until Monday.
             let completion = if kind == OrderType::Transfer { 10 } else { 8 };
-            assert_dated(&project(&snapshot)?, &sale, completion, true);
+            let delayed = project(&snapshot)?;
+            assert_dated(&delayed, &sale, completion, true);
+            assert_eq!(delayed.actions.len(), 1);
+            assert_late_component(
+                &delayed.actions[0],
+                ActionTarget::Commitment(snapshot.supplies[0].id.clone()),
+                &dest,
+                6,
+                Some(completion),
+                1,
+            );
         }
     }
     Ok(())
@@ -337,6 +480,7 @@ fn no_inputs_anchor_at_netting_date_including_revised_eta_and_gr() -> Result<(),
     let result = project(&snapshot)?;
     assert_dated(&result, &first, 1, false);
     assert_dated(&result, &second, 7, true);
+    assert_eq!(result.actions_by_kind(Action::LateComponent).count(), 0);
     Ok(())
 }
 
@@ -346,19 +490,33 @@ fn one_missing_unit_makes_planned_job_and_its_peg_unknown() -> Result<(), PlanEr
     let parent = b.item("assembly");
     let child = b.item("child");
     let bom = b.bom(&parent);
-    b.component(&bom, &child, 2);
+    b.component(&bom, &child, 10);
     b.make(&parent, &bom, 3);
-    b.po(&child, 1, 4);
+    b.po(&child, 9, 4);
     let sale = b.sale(&parent, 1, 1);
     let mut snapshot = b.build();
     snapshot.policies[1].planning_method = PlanningMethod::None;
     let result = project(&snapshot)?;
     let job = &result.planned_orders[0];
     let input = DemandRef::PlannedWorkOrder(job.id);
-    assert_eq!(only_peg(&result, &input).effective_avail_date, Some(day(4)));
+    assert_eq!(requirement(&result, &input).required_qty, 10.into());
+    let peg = only_peg(&result, &input);
+    assert_eq!(peg.pegged_qty, 9.into());
+    assert_eq!(peg.effective_avail_date, Some(day(4)));
+    assert!(!peg.supply_uncertain);
     assert_eq!(requirement(&result, &input).projected_coverage_date, None);
     assert_eq!(job.projected_available_date, None);
     assert_unknown(&result, &sale);
+    let messages: Vec<_> = result.actions_by_kind(Action::LateComponent).collect();
+    assert_eq!(messages.len(), 1);
+    assert_late_component(
+        messages[0],
+        ActionTarget::PlannedOrder(job.id),
+        &parent,
+        3,
+        None,
+        1,
+    );
     Ok(())
 }
 
@@ -390,6 +548,9 @@ fn one_uncertain_hard_unit_invalidates_otherwise_dated_coverage() -> Result<(), 
         assert_eq!(pegs[1].effective_avail_date, Some(day(3)));
         assert_eq!(row.projected_coverage_date, None);
         assert_unknown(&result, &sale);
+        let messages: Vec<_> = result.actions_by_kind(Action::LateComponent).collect();
+        assert_eq!(messages.len(), 1);
+        assert_late_component(messages[0], work_target(&job), &parent, 2, None, 1);
     }
     Ok(())
 }
@@ -461,32 +622,275 @@ fn row_10_existing_jobs_follow_assignments_even_when_all_routes_now_buy() -> Res
 }
 
 #[test]
+fn row_10_both_historical_jobs_and_customers_follow_c_in_all_node_orders() -> Result<(), PlanError>
+{
+    // All routes buy, so renaming the items selects each of the six graph orders.
+    for [a, b, c] in [
+        ["a", "b", "c"],
+        ["a", "c", "b"],
+        ["b", "a", "c"],
+        ["b", "c", "a"],
+        ["c", "a", "b"],
+        ["c", "b", "a"],
+    ] {
+        let mut builder = SnapshotBuilder::default();
+        let a = builder.item(a);
+        let b = builder.item(b);
+        let c = builder.item(c);
+        for node in [&a, &b, &c] {
+            builder.buy(node, 20);
+        }
+        let top = builder.work_order(&a, 3, 2, 5, Some(3));
+        let middle = builder.work_order(&b, 7, 0, 2, Some(2));
+        let need_b = builder.work_order_input(&top, &b, 3, 2);
+        let need_c = builder.work_order_input(&middle, &c, 7, 0);
+        builder.po(&c, 7, 4);
+        let sale_a = builder.sale(&a, 3, 5);
+        let sale_b = builder.sale(&b, 4, 2);
+        let mut snapshot = builder.build();
+
+        let result = project(&snapshot)?;
+        assert!(result.planned_orders.is_empty());
+        assert_eq!(only_peg(&result, &sale_a).supply, top);
+        assert_eq!(only_peg(&result, &sale_b).supply, middle);
+        assert_dated(&result, &need_c, 4, true);
+        assert_dated(&result, &need_b, 6, true);
+        assert_dated(&result, &sale_b, 6, true);
+        assert_dated(&result, &sale_a, 9, true);
+        // Supply key order is the reverse of the order in which the jobs finish DFS.
+        assert_eq!(result.actions.len(), 2);
+        assert_late_component(&result.actions[0], work_target(&top), &a, 5, Some(9), 3);
+        assert_late_component(&result.actions[1], work_target(&middle), &b, 2, Some(6), 7);
+
+        snapshot.supplies.reverse();
+        snapshot.demands.rotate_left(1);
+        snapshot.sources.reverse();
+        snapshot.policies.rotate_right(1);
+        assert_eq!(project(&snapshot)?, result);
+    }
+    Ok(())
+}
+
+#[test]
 fn row_10_actual_cycle_makes_every_member_and_consumer_unknown_in_any_order()
 -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
-    let a = b.item("a");
-    let part = b.item("b");
+    let a = b.item("assembly");
+    let part = b.item("part");
     b.buy(&a, 20);
     b.buy(&part, 20);
     let first = b.work_order(&a, 2, 0, 2, Some(2));
-    let second = b.work_order(&part, 1, 0, 1, Some(1));
+    let second = b.work_order(&part, 2, 0, 1, Some(1));
     let one = b.work_order_input(&first, &part, 1, 0);
     let two = b.work_order_input(&second, &a, 1, 0);
     let sale = b.sale(&a, 1, 2);
+    let other_sale = b.sale(&part, 1, 1);
     let mut snapshot = b.build();
     let expected = project(&snapshot)?;
-    for demand in [one, two, sale] {
+    for demand in [one, two, sale, other_sale] {
         assert_unknown(&expected, &demand);
     }
+    assert_eq!(expected.actions.len(), 2);
+    assert_cycle(&expected.actions[0], work_target(&first), &a);
+    assert_late_component(
+        &expected.actions[1],
+        work_target(&second),
+        &part,
+        1,
+        None,
+        2,
+    );
+    // Both supply orders and all 24 permutations of the four demands.
     for _ in 0..2 {
         snapshot.supplies.reverse();
-        for _ in 0..2 {
-            snapshot.demands.reverse();
+        for _ in 0..4 {
+            snapshot.demands.rotate_left(1);
             for _ in 0..3 {
-                snapshot.demands.rotate_left(1);
-                assert_eq!(project(&snapshot)?, expected);
+                snapshot.demands[..3].rotate_left(1);
+                for _ in 0..2 {
+                    snapshot.demands.swap(0, 1);
+                    assert_eq!(project(&snapshot)?, expected);
+                }
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn three_job_cycle_reached_through_a_downstream_job_reports_once() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let product = b.item("product");
+    let frame = b.item("frame");
+    let hinge = b.item("hinge");
+    let bracket = b.item("bracket");
+    for node in [&product, &frame, &hinge, &bracket] {
+        b.buy(node, 20);
+    }
+    // The downstream consumer sorts first and enters the cycle at the frame.
+    let consumer = b.work_order(&product, 1, 2, 4, Some(2));
+    let first = b.work_order(&frame, 3, 0, 2, Some(2));
+    let second = b.work_order(&hinge, 1, 0, 1, Some(1));
+    let third = b.work_order(&bracket, 1, 0, 1, Some(1));
+    let downstream = b.work_order_input(&consumer, &frame, 1, 2);
+    let one = b.work_order_input(&first, &hinge, 1, 0);
+    let two = b.work_order_input(&second, &bracket, 1, 0);
+    let three = b.work_order_input(&third, &frame, 2, 0);
+    // Two reservations traverse the same closing edge.
+    b.hard_allocation(&first, &three, 1);
+    b.hard_allocation(&first, &three, 1);
+    let sale = b.sale(&product, 1, 4);
+    let mut snapshot = b.build();
+    let result = project(&snapshot)?;
+    for demand in [sale, downstream, one, two] {
+        assert_unknown(&result, &demand);
+    }
+    let row = requirement(&result, &three);
+    assert_eq!(row.projected_coverage_date, None);
+    assert_eq!(result.pegs(row.id).count(), 2);
+    assert!(result.pegs(row.id).all(|p| p.supply_uncertain));
+    assert_eq!(result.actions.len(), 4);
+    assert_cycle(&result.actions[0], work_target(&first), &frame);
+    assert_late_component(
+        &result.actions[1],
+        work_target(&consumer),
+        &product,
+        4,
+        None,
+        1,
+    );
+    assert_late_component(&result.actions[2], work_target(&second), &hinge, 1, None, 1);
+    assert_late_component(
+        &result.actions[3],
+        work_target(&third),
+        &bracket,
+        1,
+        None,
+        1,
+    );
+
+    snapshot.supplies.rotate_left(1);
+    snapshot.demands.reverse();
+    snapshot.hard_allocations.reverse();
+    assert_eq!(project(&snapshot)?, result);
+    Ok(())
+}
+
+#[test]
+fn independent_transfer_and_commitment_cycles_report_in_supply_order() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let daily = b.calendar(127);
+    let site = b.site(&daily);
+    let here = b.item("gear");
+    let there = b.item_at("gear", &site);
+    let motor = b.item("motor");
+    let rotor = b.item("rotor");
+    for node in [&here, &there, &motor, &rotor] {
+        b.buy(node, 20);
+    }
+    let first = b.commitment(&motor, 1, 2, OrderType::Work);
+    let second = b.commitment(&rotor, 1, 3, OrderType::Work);
+    b.commitment_line(&first, &rotor, 1, 0);
+    b.commitment_line(&second, &motor, 1, 0);
+    b.transfer_awaiting_dispatch("in", &here, &site, 1, 0, 2);
+    b.transfer_awaiting_dispatch("out", &there, &here.site_location_id, 1, 0, 3);
+    let mut snapshot = b.build();
+    let result = project(&snapshot)?;
+    for demand in &snapshot.demands {
+        assert_unknown(&result, &demand.demand);
+    }
+    assert_eq!(result.actions.len(), 4);
+    assert_cycle(
+        &result.actions[0],
+        ActionTarget::TransferOrderLine(snapshot.supplies[2].id.clone()),
+        &here,
+    );
+    assert_cycle(
+        &result.actions[1],
+        ActionTarget::Commitment(snapshot.supplies[0].id.clone()),
+        &motor,
+    );
+    assert_late_component(
+        &result.actions[2],
+        ActionTarget::TransferOrderLine(snapshot.supplies[3].id.clone()),
+        &there,
+        3,
+        None,
+        1,
+    );
+    assert_late_component(
+        &result.actions[3],
+        ActionTarget::Commitment(snapshot.supplies[1].id.clone()),
+        &rotor,
+        3,
+        None,
+        1,
+    );
+
+    snapshot.supplies.reverse();
+    snapshot.demands.rotate_left(2);
+    snapshot.sites.reverse();
+    snapshot.policies.reverse();
+    assert_eq!(project(&snapshot)?, result);
+    Ok(())
+}
+
+#[test]
+fn planned_lot_in_a_cycle_makes_mixed_customer_coverage_unknown() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let product = b.item("product");
+    let assembly = b.item("assembly");
+    let part = b.item("part");
+    b.buy(&product, 20);
+    let bom = b.bom(&assembly);
+    b.component(&bom, &part, 1);
+    b.make(&assembly, &bom, 1);
+    b.buy(&part, 20);
+    // The first job reaches the planned lot before the second job does.
+    let consumer = b.work_order(&product, 1, 2, 3, Some(1));
+    let producer = b.work_order(&part, 2, 0, 1, Some(1));
+    b.work_order_input(&consumer, &assembly, 1, 2);
+    b.work_order_input(&producer, &assembly, 1, 2);
+    b.po(&product, 9, 1);
+    let sale = b.sale(&product, 10, 3);
+    let mut snapshot = b.build();
+    snapshot.sources[1].min_order_qty = 2.into();
+    let result = project(&snapshot)?;
+    let [lot] = result.planned_orders.as_slice() else {
+        unreachable!("expected one shared assembly lot");
+    };
+    assert_eq!(lot.projected_available_date, None);
+    assert_eq!(result.actions.len(), 3);
+    assert_cycle(
+        &result.actions[0],
+        ActionTarget::PlannedOrder(lot.id),
+        &assembly,
+    );
+    assert_late_component(
+        &result.actions[1],
+        work_target(&consumer),
+        &product,
+        3,
+        None,
+        1,
+    );
+    assert_late_component(
+        &result.actions[2],
+        work_target(&producer),
+        &part,
+        1,
+        None,
+        2,
+    );
+
+    let row = requirement(&result, &sale);
+    let pegs: Vec<_> = result.pegs(row.id).collect();
+    assert_eq!(pegs.len(), 2);
+    assert_eq!(pegs[0].pegged_qty, 9.into());
+    assert_eq!(pegs[0].effective_avail_date, Some(day(1)));
+    assert!(!pegs[0].supply_uncertain);
+    assert_eq!(pegs[1].pegged_qty, 1.into());
+    assert!(pegs[1].supply_uncertain);
+    assert_eq!(row.projected_coverage_date, None);
     Ok(())
 }

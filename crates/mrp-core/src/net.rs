@@ -20,6 +20,7 @@ mod phantom;
 mod soft;
 mod state;
 
+pub(crate) use actions::receipt_target;
 pub(crate) use state::receipt_timing;
 
 /// Run-local output and the pools still waiting for their parents to finish.
