@@ -38,6 +38,9 @@
 --     customer_contact_email, customer_contact_phone
 --   transfer_order_line.item_revision_id (no item revisions)
 --   receipt_line.fulfillment_line_id (no fulfillment tables)
+-- No item revisions: omit item_revision_id on bom_operation_line, work_order,
+-- work_order_operation_line and inventory.
+-- The platform inventory sequence replaces inventory_id_seq in the full catalog.
 --
 -- Order and release quantities are non-negative. Purchase receipts and sales
 -- fulfillment may exceed the order or schedule. Transfer dispatch may exceed
@@ -587,3 +590,227 @@ CREATE TABLE receipt_line (
         FOREIGN KEY (purchase_order_line_release_id, purchase_order_line_id)
         REFERENCES purchase_order_line_release(id, purchase_order_line_id)
 );
+
+-- Reusable manufacturing definitions
+CREATE TABLE bom (
+    id        uuid PRIMARY KEY DEFAULT uuidv7(),
+    number    text NOT NULL UNIQUE,
+    name      text,
+    type_id   integer NOT NULL REFERENCES bom_type(id),
+    status_id integer NOT NULL REFERENCES bom_status(id)
+);
+
+CREATE TABLE bom_item (
+    bom_id  uuid NOT NULL REFERENCES bom(id),
+    item_id uuid NOT NULL REFERENCES item(id),
+    PRIMARY KEY (bom_id, item_id)
+);
+
+CREATE TABLE bom_site (
+    bom_id           uuid NOT NULL REFERENCES bom(id),
+    site_location_id uuid NOT NULL,
+    active           boolean NOT NULL DEFAULT true,
+    PRIMARY KEY (bom_id, site_location_id),
+    CONSTRAINT bom_site_location_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
+);
+
+-- Generation checks active approval. Deactivation preserves existing references.
+CREATE TABLE bom_revision (
+    id               uuid PRIMARY KEY DEFAULT uuidv7(),
+    bom_id           uuid NOT NULL,
+    site_location_id uuid NOT NULL,
+    revision         text NOT NULL,
+    number           text NOT NULL UNIQUE,
+    status_id        integer NOT NULL REFERENCES bom_revision_status(id),
+    effective_at     timestamptz,
+    expiration_at    timestamptz,
+    CONSTRAINT bom_revision_site_fk
+        FOREIGN KEY (bom_id, site_location_id) REFERENCES bom_site(bom_id, site_location_id),
+    UNIQUE (bom_id, site_location_id, revision),
+    UNIQUE (id, bom_id, site_location_id)
+);
+
+CREATE TABLE bom_operation (
+    id              uuid PRIMARY KEY DEFAULT uuidv7(),
+    bom_revision_id uuid NOT NULL REFERENCES bom_revision(id),
+    line_number     integer NOT NULL,
+    number          text NOT NULL UNIQUE,
+    type_id         integer NOT NULL REFERENCES bom_operation_type(id),
+    status_id       integer NOT NULL REFERENCES bom_operation_status(id),
+    optional        boolean NOT NULL DEFAULT false,
+    work_center_id  uuid NOT NULL REFERENCES work_center(id),
+    location_id     uuid REFERENCES location(id),
+    setup_time      numeric,
+    run_rate        numeric,
+    UNIQUE (bom_revision_id, line_number)
+);
+
+-- A requirement may only classify an input. Resolve that role by code.
+ALTER TABLE bom_operation_line_type ADD UNIQUE (id, code);
+ALTER TABLE work_order_operation_line_type ADD UNIQUE (id, code);
+
+CREATE TABLE bom_operation_line (
+    id                   uuid PRIMARY KEY DEFAULT uuidv7(),
+    bom_operation_id     uuid NOT NULL REFERENCES bom_operation(id),
+    line_number          integer NOT NULL,
+    number               text NOT NULL UNIQUE,
+    type_id              integer NOT NULL REFERENCES bom_operation_line_type(id),
+    status_id            integer NOT NULL REFERENCES bom_operation_line_status(id),
+    requirement_id       uuid REFERENCES operation_requirement(id),
+    item_id              uuid REFERENCES item(id),
+    quantity_per_unit    numeric(18, 6) CHECK (quantity_per_unit >= 0 AND quantity_per_unit < 'Infinity'),
+    scrap_allowance_rate numeric(7, 6) NOT NULL DEFAULT 0
+        CHECK (scrap_allowance_rate >= 0 AND scrap_allowance_rate < 'Infinity'),
+    uom_id               uuid REFERENCES unit_of_measure(id),
+    inventory_type_id    integer REFERENCES inventory_type(id),
+    requirement_role     text GENERATED ALWAYS AS
+        (CASE WHEN requirement_id IS NOT NULL THEN 'input' END) STORED,
+    CONSTRAINT bom_operation_line_requirement_fk
+        FOREIGN KEY (type_id, requirement_role) REFERENCES bom_operation_line_type(id, code),
+    UNIQUE (bom_operation_id, line_number)
+);
+CREATE INDEX bom_operation_line_item_idx ON bom_operation_line (item_id);
+
+-- Work orders retain their own quantities and dates after generation.
+CREATE TABLE work_order (
+    id                     uuid PRIMARY KEY DEFAULT uuidv7(),
+    number                 text NOT NULL UNIQUE,
+    subsidiary_id          uuid NOT NULL,
+    type_id                integer NOT NULL REFERENCES work_order_type(id),
+    status_id              integer NOT NULL REFERENCES work_order_status(id),
+    site_location_id       uuid NOT NULL,
+    item_id                uuid NOT NULL REFERENCES item(id),
+    demand_pool_id         uuid NOT NULL DEFAULT default_demand_pool_id() REFERENCES demand_pool(id),
+    bom_id                 uuid,
+    bom_revision_id        uuid,
+    quantity               numeric(18, 6) NOT NULL CHECK (quantity >= 0 AND quantity < 'Infinity'),
+    built_quantity         numeric(18, 6) NOT NULL DEFAULT 0 CHECK (built_quantity >= 0 AND built_quantity < 'Infinity'),
+    uom_id                 uuid NOT NULL REFERENCES unit_of_measure(id),
+    reference_number       text,
+    required_completion_at timestamptz,
+    planned_start_at       timestamptz,
+    planned_end_at         timestamptz,
+    issued_at              timestamptz,
+    CONSTRAINT work_order_site_fk
+        FOREIGN KEY (site_location_id, site_location_id, subsidiary_id)
+        REFERENCES location(id, site_location_id, subsidiary_id),
+    CONSTRAINT work_order_bom_item_fk FOREIGN KEY (bom_id, item_id) REFERENCES bom_item(bom_id, item_id),
+    CONSTRAINT work_order_bom_site_fk
+        FOREIGN KEY (bom_id, site_location_id) REFERENCES bom_site(bom_id, site_location_id),
+    CONSTRAINT work_order_revision_requires_bom CHECK (bom_revision_id IS NULL OR bom_id IS NOT NULL),
+    CONSTRAINT work_order_revision_fk
+        FOREIGN KEY (bom_revision_id, bom_id, site_location_id)
+        REFERENCES bom_revision(id, bom_id, site_location_id)
+);
+CREATE INDEX work_order_item_site_idx ON work_order (item_id, site_location_id, status_id);
+
+-- planned_start_at supplies the need date for this operation's inputs.
+CREATE TABLE work_order_operation (
+    id               uuid PRIMARY KEY DEFAULT uuidv7(),
+    work_order_id    uuid NOT NULL REFERENCES work_order(id),
+    line_number      integer NOT NULL,
+    number           text NOT NULL UNIQUE,
+    type_id          integer NOT NULL REFERENCES work_order_operation_type(id),
+    status_id        integer NOT NULL REFERENCES work_order_operation_status(id),
+    optional         boolean NOT NULL DEFAULT false,
+    work_center_id   uuid NOT NULL REFERENCES work_center(id),
+    location_id      uuid REFERENCES location(id),
+    quantity         numeric(18, 6) CHECK (quantity >= 0 AND quantity < 'Infinity'),
+    uom_id           uuid REFERENCES unit_of_measure(id),
+    setup_time       numeric,
+    run_rate         numeric,
+    planned_start_at timestamptz,
+    planned_end_at   timestamptz,
+    bom_operation_id uuid REFERENCES bom_operation(id),
+    UNIQUE (work_order_id, line_number)
+);
+
+CREATE TABLE work_order_operation_line (
+    id                      uuid PRIMARY KEY DEFAULT uuidv7(),
+    work_order_operation_id uuid NOT NULL REFERENCES work_order_operation(id),
+    line_number             integer NOT NULL,
+    number                  text NOT NULL UNIQUE,
+    type_id                 integer NOT NULL REFERENCES work_order_operation_line_type(id),
+    status_id               integer NOT NULL REFERENCES work_order_operation_line_status(id),
+    requirement_id          uuid REFERENCES operation_requirement(id),
+    item_id                 uuid REFERENCES item(id),
+    demand_pool_id          uuid NOT NULL DEFAULT default_demand_pool_id() REFERENCES demand_pool(id),
+    expected_quantity       numeric(18, 6) CHECK (expected_quantity >= 0 AND expected_quantity < 'Infinity'),
+    consumed_quantity       numeric(18, 6) NOT NULL DEFAULT 0
+        CHECK (consumed_quantity >= 0 AND consumed_quantity < 'Infinity'),
+    quantity_per_unit       numeric(18, 6) CHECK (quantity_per_unit >= 0 AND quantity_per_unit < 'Infinity'),
+    scrap_allowance_rate    numeric(7, 6) NOT NULL DEFAULT 0
+        CHECK (scrap_allowance_rate >= 0 AND scrap_allowance_rate < 'Infinity'),
+    uom_id                  uuid REFERENCES unit_of_measure(id),
+    inventory_type_id       integer REFERENCES inventory_type(id),
+    bom_operation_line_id   uuid REFERENCES bom_operation_line(id),
+    requirement_role        text GENERATED ALWAYS AS
+        (CASE WHEN requirement_id IS NOT NULL THEN 'input' END) STORED,
+    CONSTRAINT work_order_operation_line_requirement_fk
+        FOREIGN KEY (type_id, requirement_role) REFERENCES work_order_operation_line_type(id, code),
+    CONSTRAINT work_order_operation_line_number_per_operation UNIQUE (work_order_operation_id, line_number)
+);
+CREATE INDEX work_order_operation_line_item_idx ON work_order_operation_line (item_id);
+
+-- Inventory identities are permanent, including when the balance reaches zero.
+CREATE SEQUENCE inventory_id_seq;
+
+CREATE TABLE inventory (
+    id                      text PRIMARY KEY DEFAULT ('INV' || nextval('inventory_id_seq')),
+    composite               boolean NOT NULL DEFAULT false,
+    parent_inventory_id     text,
+    item_id                 uuid,
+    demand_pool_id          uuid REFERENCES demand_pool(id),
+    bom_revision_id         uuid REFERENCES bom_revision(id),
+    work_order_operation_id uuid REFERENCES work_order_operation(id),
+    quantity                numeric(18, 6) CHECK (quantity >= 0 AND quantity < 'Infinity'),
+    uom_id                  uuid REFERENCES unit_of_measure(id),
+    location_id             uuid NOT NULL REFERENCES location(id),
+    type_id                 integer NOT NULL,
+    status_id               integer NOT NULL REFERENCES inventory_status(id),
+    CONSTRAINT inventory_id_format CHECK (id COLLATE "C" ~ '^[!-~]{1,64}$'),
+    CONSTRAINT inventory_type_fk FOREIGN KEY (type_id, composite) REFERENCES inventory_type(id, composite),
+    CONSTRAINT inventory_stock_fields CHECK (
+        CASE WHEN composite THEN
+            num_nonnulls(item_id, demand_pool_id, quantity, uom_id) = 0
+        ELSE
+            num_nonnulls(item_id, demand_pool_id, quantity, uom_id) = 4
+        END
+    ),
+    requires_inventory boolean GENERATED ALWAYS AS (NOT composite) STORED NOT NULL,
+    CONSTRAINT inventory_item_fk FOREIGN KEY (item_id, requires_inventory) REFERENCES item(id, has_stock_uom),
+    CONSTRAINT inventory_not_own_parent CHECK (parent_inventory_id <> id),
+    requires_composite_parent boolean GENERATED ALWAYS AS (true) STORED NOT NULL,
+    UNIQUE (id, composite, location_id),
+    CONSTRAINT inventory_parent_fk FOREIGN KEY (parent_inventory_id, requires_composite_parent, location_id)
+        REFERENCES inventory(id, composite, location_id)
+);
+ALTER SEQUENCE inventory_id_seq OWNED BY inventory.id;
+CREATE INDEX inventory_item_location_idx ON inventory (item_id, location_id);
+CREATE INDEX inventory_parent_idx ON inventory (parent_inventory_id);
+
+CREATE FUNCTION set_inventory_default_pool() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.demand_pool_id := default_demand_pool_id();
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER inventory_default_pool
+    BEFORE INSERT ON inventory
+    FOR EACH ROW WHEN (NOT NEW.composite AND NEW.demand_pool_id IS NULL)
+    EXECUTE FUNCTION set_inventory_default_pool();
+
+-- Immutability compares the old and new ID of a single row.
+CREATE FUNCTION reject_inventory_renumbering() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE check_violation USING
+        CONSTRAINT = 'inventory_id_immutable', MESSAGE = 'Inventory IDs are permanent';
+END;
+$$;
+
+CREATE TRIGGER inventory_id_immutable
+    BEFORE UPDATE OF id ON inventory
+    FOR EACH ROW WHEN (NEW.id IS DISTINCT FROM OLD.id)
+    EXECUTE FUNCTION reject_inventory_renumbering();
