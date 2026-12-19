@@ -276,7 +276,8 @@ fn receipt_dates(
         let order = route.schedule(need, processing).ok()?;
         (order.available_date <= need).then_some(order.receipt_date)?
     } else {
-        receipt_by(&site, need, processing).ok()?
+        let deadline = receipt_by(&site, need, processing).ok()?;
+        site.next_working_day(deadline.max(as_of)).ok()?
     };
     Some((scheduled, suggested))
 }

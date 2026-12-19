@@ -1235,6 +1235,36 @@ fn no_reschedule_for_in_transit_uncertain_frozen_or_unpegged_receipts() -> Resul
 }
 
 #[test]
+fn expedite_uses_the_first_receiving_day_before_testing_the_dampener() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 6);
+    let po = b.po(&item, 10, 4);
+    b.sale(&item, 10, 1);
+    let mut s = b.build();
+    s.policies[0].gr_processing_days = 2;
+    s.supplies[0].gr_processing_days = 2;
+    s.supplies[0].available_date = Some(day(6));
+
+    // A replacement is available on D8. The PO needs a D-1 receipt to meet D1.
+    let result = plan(&s)?;
+    assert!(result.planned_orders.is_empty());
+    assert_eq!(result.peggings[0].supply, po);
+    assert_eq!(result.peggings[0].effective_avail_date, Some(day(6)));
+    assert_eq!(result.actions.len(), 1);
+    let advice = &result.actions[0];
+    assert_eq!(advice.action, Action::Expedite);
+    assert_eq!(advice.scheduled_date, Some(day(4)));
+    assert_eq!(advice.suggested_date, Some(day(0)));
+
+    s.calendars[0].exceptions.insert(day(0), false);
+    assert_eq!(plan(&s)?.actions[0].suggested_date, Some(day(1)));
+    s.policies[0].reschedule_in_dampener_days = 3;
+    assert!(plan(&s)?.actions.is_empty());
+    Ok(())
+}
+
+#[test]
 fn revised_eta_and_physical_receipt_use_calendar_day_dampeners() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
