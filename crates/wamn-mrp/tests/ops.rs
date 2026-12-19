@@ -440,6 +440,21 @@ async fn rejected_receipt(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn missing_planning_control_rolls_back_reserved_receipt(pool: PgPool) -> TestResult {
+    let p = purchase(&pool).await?;
+    let lock = p.reserve(10, 5, 3, None).await?;
+    sqlx::query("DELETE FROM mrp_planning_control")
+        .execute(&pool)
+        .await?;
+    rejected_receipt(&pool, p.receipt(5), Error::is_database).await?;
+    assert_eq!(
+        lock_state(&pool, lock).await?,
+        ("active".into(), 5.into(), 0.into())
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn invalid_receipts_write_nothing(pool: PgPool) -> TestResult {
     let p = purchase(&pool).await?;
     let mut bad = p.receipt(2);

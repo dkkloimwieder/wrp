@@ -212,15 +212,36 @@ const INSERT_RUN: &str =
     "INSERT INTO mrp_run (id, admission_seq, base_acceptance_seq, status, engine_version, snapshot_at, calc_horizon_date)
      VALUES (uuidv7(), 1, 0, 'running', 'test', '2026-12-18 00:00Z', '2027-06-30')";
 
+const INSERT_SIMULATION: &str =
+    "INSERT INTO mrp_run (id, admission_seq, base_acceptance_seq, status, engine_version, snapshot_at, calc_horizon_date, simulation)
+     VALUES (uuidv7(), 0, 0, 'running', 'test', '2026-12-18 00:00Z', '2027-06-30', true)";
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn run_kind_cannot_change_during_planning_or_completion(
+    pool: PgPool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(INSERT_RUN).execute(&pool).await?;
+    sqlx::query(INSERT_SIMULATION).execute(&pool).await?;
+    for sql in [
+        "UPDATE mrp_run SET simulation = false, status = 'published' WHERE simulation",
+        "UPDATE mrp_run SET simulation = true, status = 'completed' WHERE NOT simulation",
+        "UPDATE mrp_run SET simulation = NOT simulation",
+    ] {
+        rejects(&pool, RUN_GUARD, "mrp_run_transition", sql).await;
+    }
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn simulation_and_authoritative_outcomes_are_distinct(
     pool: PgPool,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(INSERT_RUN).execute(&pool).await?;
+    sqlx::query(INSERT_SIMULATION).execute(&pool).await?;
     for sql in [
-        "UPDATE mrp_run SET status = 'completed'",
-        "UPDATE mrp_run SET simulation = true, status = 'stale'",
-        "UPDATE mrp_run SET simulation = true, status = 'published'",
+        "UPDATE mrp_run SET status = 'completed' WHERE NOT simulation",
+        "UPDATE mrp_run SET status = 'stale' WHERE simulation",
+        "UPDATE mrp_run SET status = 'published' WHERE simulation",
     ] {
         rejects(&pool, CHECK, "mrp_run_status_check", sql).await;
     }
@@ -243,7 +264,8 @@ async fn subsidiary_scope_requires_simulation(pool: PgPool) -> Result<(), sqlx::
         "UPDATE mrp_run SET subsidiary_id = (SELECT id FROM subsidiary)",
     )
     .await;
-    sqlx::query("UPDATE mrp_run SET simulation = true, admission_seq = 0, subsidiary_id = (SELECT id FROM subsidiary)")
+    sqlx::query(INSERT_SIMULATION).execute(&pool).await?;
+    sqlx::query("UPDATE mrp_run SET subsidiary_id = (SELECT id FROM subsidiary) WHERE simulation")
         .execute(&pool)
         .await?;
     Ok(())
@@ -608,9 +630,13 @@ async fn completed_failed_and_stale_runs_cannot_receive_output(
     pool: PgPool,
 ) -> Result<(), sqlx::Error> {
     buy_source(&pool).await?;
-    for status in ["failed", "stale", "completed"] {
-        sqlx::query(INSERT_RUN).execute(&pool).await?;
-        sqlx::query("UPDATE mrp_run SET status = $1, simulation = ($1 = 'completed')")
+    for (status, insert) in [
+        ("failed", INSERT_RUN),
+        ("stale", INSERT_RUN),
+        ("completed", INSERT_SIMULATION),
+    ] {
+        sqlx::query(insert).execute(&pool).await?;
+        sqlx::query("UPDATE mrp_run SET status = $1")
             .bind(status)
             .execute(&pool)
             .await?;

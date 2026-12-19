@@ -197,6 +197,17 @@ async fn row_09_partial_build_retains_only_open_receipts_and_inputs(pool: PgPool
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_13_unnamed_receipt_rolls_the_earliest_release_reservation(pool: PgPool) -> Result<()> {
+    check_unnamed_receipt(pool, false).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_13_unnamed_receipt_rolls_the_release_trimmed_by_the_line_cap(
+    pool: PgPool,
+) -> Result<()> {
+    check_unnamed_receipt(pool, true).await
+}
+
+async fn check_unnamed_receipt(pool: PgPool, with_closed_release: bool) -> Result<()> {
     let f = Fixture::new(pool.clone()).await?;
     let item = f.item("part").await?;
     f.buy(item, 5).await?;
@@ -205,6 +216,15 @@ async fn row_13_unnamed_receipt_rolls_the_earliest_release_reservation(pool: PgP
         .await?;
     let early = f.purchase_release(line, 1, 5, 2).await?;
     let late = f.purchase_release(line, 2, 5, 20).await?;
+    let (reserved, remaining) = if with_closed_release {
+        // The closed release absorbs the receipt. The parent cap then removes D20.
+        let mut closed = f.clone();
+        closed.order_status = "closed";
+        closed.purchase_release(line, 3, 5, 1).await?;
+        (late, early)
+    } else {
+        (early, late)
+    };
     let sale = f
         .sales_line(f.sales_order("sale").await?, 1, item, 5, 0, 2)
         .await?;
@@ -213,7 +233,7 @@ async fn row_13_unnamed_receipt_rolls_the_earliest_release_reservation(pool: PgP
             f.allocation("reserved").await?,
             1,
             item,
-            Supply::Purchase(line, Some(early)),
+            Supply::Purchase(line, Some(reserved)),
             Demand::Sales(sale, None),
             5,
         )
@@ -235,7 +255,7 @@ async fn row_13_unnamed_receipt_rolls_the_earliest_release_reservation(pool: PgP
     let after = published(&pool).await?;
     assert!(after.result.planned_orders.is_empty());
     assert_eq!(after.snapshot.supplies.len(), 1);
-    assert_eq!(after.snapshot.supplies[0].id, key(late));
+    assert_eq!(after.snapshot.supplies[0].id, key(remaining));
     assert_eq!(after.snapshot.supplies[0].remaining_qty, 5.into());
     assert_eq!(receipt.rolled.len(), 1);
     let moved = &receipt.rolled[0];

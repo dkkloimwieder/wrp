@@ -35,6 +35,30 @@ fn base_quantity(quantity: Decimal, conversion_rate: Decimal) -> Result<Decimal,
         .ok_or_else(error::quantity)
 }
 
+// Process closed releases first, then open releases in FIFO order. The parent
+// balance trims the latest releases first. Blanket lines have no cap.
+fn reconcile_release(
+    qty: Decimal,
+    closed: bool,
+    unassigned: &mut Decimal,
+    residual: &mut Option<Decimal>,
+) -> Result<(Decimal, Decimal), Error> {
+    let absorbed = (*unassigned).min(qty);
+    *unassigned = unassigned
+        .checked_sub(absorbed)
+        .ok_or_else(error::quantity)?;
+    let mut remaining = if closed {
+        Decimal::ZERO
+    } else {
+        qty.checked_sub(absorbed).ok_or_else(error::quantity)?
+    };
+    if let Some(balance) = residual {
+        remaining = remaining.min(*balance);
+        *balance = balance.checked_sub(remaining).ok_or_else(error::quantity)?;
+    }
+    Ok((remaining, absorbed))
+}
+
 /// Apply pending migrations from the workspace's migrations directory.
 pub async fn migrate(pool: &sqlx::PgPool) -> Result<(), sqlx::migrate::MigrateError> {
     sqlx::migrate!("../../migrations").run(pool).await

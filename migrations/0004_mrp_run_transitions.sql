@@ -5,7 +5,7 @@ LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
     superseded record;
 BEGIN
-    IF OLD.status = 'running' THEN
+    IF OLD.status = 'running' AND NEW.simulation = OLD.simulation THEN
         -- Extraction records snapshot metadata while the run is running.
         IF NEW.status = 'running' THEN
             RETURN NEW;

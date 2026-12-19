@@ -501,6 +501,7 @@ fn overdue_work_order_with_stocked_input_keeps_its_reservation_undated() -> Resu
     let mut snapshot = b.build();
     // Extraction retains the nominal availability even for an overdue job.
     snapshot.supplies[0].available_date = Some(day(-1));
+    snapshot.supplies[0].durable_key = "work:WO1".into();
 
     let result = project(&snapshot)?;
     assert_eq!(only_peg(&result, &input).supply, stock);
@@ -511,6 +512,10 @@ fn overdue_work_order_with_stocked_input_keeps_its_reservation_undated() -> Resu
     assert_unknown(&result, &sale);
     assert_eq!(result.actions.len(), 1);
     assert_late_component(&result.actions[0], work_target(&job), &product, -1, None, 1);
+    assert_eq!(
+        result.actions[0].reason,
+        "Receipt work:WO1 for item product is uncertain."
+    );
     Ok(())
 }
 

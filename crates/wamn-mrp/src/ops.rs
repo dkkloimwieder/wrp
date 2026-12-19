@@ -354,16 +354,23 @@ pub async fn receive_po_line(
     })
 }
 
-// Match extract::orders in base units. Named receipts already occupy their
-// releases, including cancelled ones. Lay out the remaining quantities closed
-// first, then FIFO. Only the overlap with this receipt belongs to each release.
+// A receipt can shrink a release through FIFO absorption or the parent cap.
+// Roll only the difference between its two reconciled balances.
 async fn unnamed_portions(
     db: &mut PgConnection,
     line: Uuid,
     rate: Decimal,
     qty: Decimal,
 ) -> Result<BTreeMap<Uuid, Decimal>, Error> {
-    let rows: Vec<(Uuid, Decimal)> = sqlx::query_as(
+    #[derive(FromRow)]
+    struct Release {
+        id: Uuid,
+        closed: bool,
+        balance: Decimal,
+        prior: Decimal,
+        line_open: Option<Decimal>,
+    }
+    let rows: Vec<Release> = sqlx::query_as(
         "WITH locked AS (
              SELECT * FROM purchase_order_line_release
              WHERE purchase_order_line_id = $1 ORDER BY id FOR UPDATE
@@ -380,31 +387,49 @@ async fn unnamed_portions(
              JOIN unit_of_measure u ON u.id = rl.uom_id AND u.uom_type_id = i.uom_type_id
              WHERE l.id = $1 AND rl.purchase_order_line_release_id IS NOT NULL
              GROUP BY rl.purchase_order_line_release_id
-         ), balances AS (
-             SELECT r.id, r.scheduled_at, r.release_number, s.open, s.closed,
-                    greatest(0, r.quantity * $2 - coalesce(n.qty, 0)) AS balance,
-                    l.received_quantity * $2 - coalesce(sum(n.qty) OVER (), 0) AS prior
-             FROM locked r
-             JOIN purchase_order_line l ON l.id = r.purchase_order_line_id
-             JOIN purchase_order_line_release_status s ON s.id = r.status_id
-             LEFT JOIN named n ON n.id = r.id
-         ), schedule AS (
-             SELECT id, open, balance, prior,
-                    coalesce(sum(balance) OVER (
-                        ORDER BY closed DESC, scheduled_at, release_number, id
-                        ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS start_qty
-             FROM balances WHERE open OR closed
          )
-         SELECT id, least(start_qty + balance, prior + $3) - greatest(start_qty, prior)
-         FROM schedule WHERE open AND balance > 0
-           AND start_qty < prior + $3 AND start_qty + balance > prior",
+         SELECT r.id, s.closed, greatest(0, r.quantity * $2 - coalesce(n.qty, 0)) AS balance,
+                l.received_quantity * $2 - coalesce((SELECT sum(qty) FROM named), 0) AS prior,
+                (l.ordered_quantity - l.received_quantity) * $2 AS line_open
+         FROM locked r
+         JOIN purchase_order_line l ON l.id = r.purchase_order_line_id
+         JOIN purchase_order_line_release_status s ON s.id = r.status_id
+         LEFT JOIN named n ON n.id = r.id
+         WHERE s.open OR s.closed
+         ORDER BY s.closed DESC, r.scheduled_at, r.release_number, r.id",
     )
     .bind(line)
     .bind(rate)
-    .bind(qty)
     .fetch_all(db)
     .await?;
-    Ok(rows.into_iter().collect())
+    let mut portions = BTreeMap::new();
+    let Some(line) = rows.first() else {
+        return Ok(portions);
+    };
+    let mut prior = line.prior.max(Decimal::ZERO);
+    let mut posted = line
+        .prior
+        .checked_add(qty)
+        .ok_or_else(error::quantity)?
+        .max(Decimal::ZERO);
+    let mut old_cap = line.line_open.map(|q| q.max(Decimal::ZERO));
+    let mut new_cap = old_cap
+        .map(|q| q.checked_sub(qty).ok_or_else(error::quantity))
+        .transpose()?
+        .map(|q| q.max(Decimal::ZERO));
+    for row in rows {
+        let (before, _) =
+            crate::reconcile_release(row.balance, row.closed, &mut prior, &mut old_cap)?;
+        let (after, _) =
+            crate::reconcile_release(row.balance, row.closed, &mut posted, &mut new_cap)?;
+        if before > after {
+            portions.insert(
+                row.id,
+                before.checked_sub(after).ok_or_else(error::quantity)?,
+            );
+        }
+    }
+    Ok(portions)
 }
 
 enum Source {
@@ -493,6 +518,11 @@ async fn rollover(
     mut portions: BTreeMap<Uuid, Decimal>,
     at: DateTime<Utc>,
 ) -> Result<Vec<Rollover>, Error> {
+    let timezone: String = sqlx::query_scalar(
+        "SELECT planning_timezone FROM mrp_planning_control WHERE singleton_key",
+    )
+    .fetch_one(&mut *db)
+    .await?;
     if locks.is_empty() {
         return Ok(Vec::new());
     }
@@ -522,7 +552,6 @@ async fn rollover(
         "SELECT l.id, l.item_id, l.uom_id, l.quantity - l.consumed_quantity AS remaining,
                 l.supply_purchase_order_line_release_id
          FROM allocation_line l
-         JOIN mrp_planning_control c ON c.singleton_key
          LEFT JOIN purchase_order_line_release p ON p.id = l.supply_purchase_order_line_release_id
          LEFT JOIN sales_order_line_release r ON r.id = l.demand_sales_order_line_release_id
          LEFT JOIN sales_order_line s ON s.id = l.demand_sales_order_line_id
@@ -536,11 +565,12 @@ async fn rollover(
                   (CASE WHEN i.id IS NOT NULL
                         THEN COALESCE(o.planned_start_at, w.planned_start_at, $2::timestamptz)
                         ELSE COALESCE(r.scheduled_at, s.promised_at, s.requested_at, x.dispatch_at)
-                   END AT TIME ZONE c.planning_timezone)::date NULLS LAST,
+                   END AT TIME ZONE $3::text)::date NULLS LAST,
                   l.created_at, l.id",
     )
     .bind(locks)
     .bind(at)
+    .bind(timezone)
     .fetch_all(&mut *db)
     .await?;
     let mut rolled = Vec::new();

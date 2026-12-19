@@ -637,6 +637,46 @@ fn poq_lot_only_needed_for_safety_stock_yields_components_to_customers() -> Resu
 }
 
 #[test]
+fn poq_keeps_a_parent_refill_behind_customer_demand_for_components() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("A");
+    let part = b.item("B");
+    let parent = b.item("P");
+    let bom = b.bom(&item);
+    b.component(&bom, &part, 1);
+    b.make(&item, &bom, 2);
+    b.free_stock(&item, 1);
+    b.free_stock(&part, 2);
+    let assembly_sale = b.sale(&item, 2, 2);
+    let part_sale = b.sale(&part, 1, 0);
+    // Selling P from stock triggers a same-day refill that needs one A on D2.
+    let parent_bom = b.bom(&parent);
+    b.component(&parent_bom, &item, 1);
+    b.make(&parent, &parent_bom, 0);
+    b.free_stock(&parent, 1);
+    b.sale(&parent, 1, 2);
+    let mut s = b.build();
+    s.demands[0].durable_key = "sale:A".into();
+    s.demands[1].durable_key = "sale:Z".into();
+    s.policies[0].safety_stock_qty = Decimal::ONE;
+    s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[0].period_order_days = Some(2);
+    s.sources[0].max_order_qty = Some(Decimal::ONE);
+    s.policies[1].planning_method = PlanningMethod::None;
+    s.policies[2].safety_stock_qty = Decimal::ONE;
+
+    let result = plan(&s)?;
+    assert_eq!(result.proposals(&item).count(), 3);
+    for (sale, qty) in [(part_sale, 1), (assembly_sale, 2)] {
+        let Some(customer) = result.requirement(&sale) else {
+            unreachable!("the sale must be present");
+        };
+        assert_eq!(customer.covered_on_time_qty, Decimal::from(qty));
+    }
+    Ok(())
+}
+
+#[test]
 fn safety_stock_rank_follows_dispatch_through_make_and_phantom_needs() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let origin = b.site(&ExtKey("daily".into()));

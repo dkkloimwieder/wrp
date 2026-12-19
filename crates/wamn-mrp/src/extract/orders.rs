@@ -218,21 +218,8 @@ fn reconcile(
             .checked_sub(row.named_base)
             .ok_or_else(error::quantity)?
             .max(Decimal::ZERO);
-        let absorbed = unassigned.min(qty);
-        unassigned = unassigned
-            .checked_sub(absorbed)
-            .ok_or_else(error::quantity)?;
-        let mut remaining = if row.closed {
-            Decimal::ZERO
-        } else {
-            qty.checked_sub(absorbed).ok_or_else(error::quantity)?
-        };
-        // Cap in FIFO order to trim the latest releases first. A blanket
-        // line has neither a cap nor a residual.
-        if let Some(balance) = &mut residual {
-            remaining = remaining.min(*balance);
-            *balance = balance.checked_sub(remaining).ok_or_else(error::quantity)?;
-        }
+        let (remaining, absorbed) =
+            crate::reconcile_release(qty, row.closed, &mut unassigned, &mut residual)?;
         let fulfilled = if row.release_eligible {
             absorbed
         } else {

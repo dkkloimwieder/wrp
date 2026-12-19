@@ -332,9 +332,19 @@ fn walk(
         let timing = &supplies[key].timing;
         let item = &timing.node().item_id.0;
         let date = dates[key].date();
-        let reason = match date {
-            Some(day) => format!("Item {item} is projected to be available late on {day}."),
-            None => format!("An input prevents a reliable availability date for item {item}."),
+        let reason = match (date, timing) {
+            (Some(day), _) => format!("Item {item} is projected to be available late on {day}."),
+            (None, Timing::Existing(receipt))
+                if net::receipt_timing(receipt, as_of, calendars)?.1 =>
+            {
+                let key = if receipt.durable_key.is_empty() {
+                    &receipt.id.0
+                } else {
+                    &receipt.durable_key
+                };
+                format!("Receipt {key} for item {item} is uncertain.")
+            }
+            (None, _) => format!("An input prevents a reliable availability date for item {item}."),
         };
         actions.push(timing.message(Action::LateComponent, date, reason));
     }

@@ -206,7 +206,7 @@ struct Trigger<'a> {
 
 struct Lots {
     quantities: Vec<Decimal>,
-    // Only a demand-driven POQ split can also include a separate floor refill.
+    // A POQ split can include both inherited refills and the local floor.
     customer_peak: Option<Decimal>,
 }
 
@@ -384,6 +384,8 @@ impl Replenishment<'_> {
                 // through the attainable date, including any pending refill.
                 let mut deficit = target;
                 let mut peak = deficit;
+                let mut regular_deficit = target;
+                let mut regular_peak = regular_deficit;
                 let mut receipts = pool
                     .queue
                     .iter()
@@ -400,13 +402,20 @@ impl Replenishment<'_> {
                         receipts.next_if(|s| s.netting_date <= Some(row.need_date))
                     {
                         deficit = qty::checked_sub(deficit, receipt.remaining_qty)?;
+                        regular_deficit = qty::checked_sub(regular_deficit, receipt.remaining_qty)?;
                     }
-                    deficit = qty::checked_add(deficit, pool.open_qty[&row.id])?;
+                    let open = pool.open_qty[&row.id];
+                    deficit = qty::checked_add(deficit, open)?;
                     peak = peak.max(deficit);
+                    // A parent's refill increases the lot target without promoting its inputs.
+                    if pool.requirement_priority[&row.id].1 == DemandRank::Regular {
+                        regular_deficit = qty::checked_add(regular_deficit, open)?;
+                        regular_peak = regular_peak.max(regular_deficit);
+                    }
                 }
                 // The constant floor shifts the whole window by the same amount.
-                if !floor.is_zero() {
-                    customer_peak = Some(peak);
+                if regular_peak < peak || !floor.is_zero() {
+                    customer_peak = Some(regular_peak);
                 }
                 self.bounds.split(qty::checked_add(peak, floor)?)
             }
