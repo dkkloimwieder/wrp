@@ -401,6 +401,124 @@ async fn f9_r3_retained_motor_uses_transfer_and_its_dispatch(pool: PgPool) -> Re
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn f9_r5_only_the_pool_with_retained_needs_loads_future_inputs(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let made = f.item("made").await?;
+    let part = f.item("part").await?;
+    let bom = f.bom("made", made).await?;
+    f.component(bom, 1, part, 1, 0).await?;
+    f.make(made, bom, 0).await?;
+    f.buy(part, 0).await?;
+    let moved = f.item("moved").await?;
+    let mut origin = f.clone();
+    origin.site = f.site("origin", f.site.subsidiary, 127).await?;
+    origin.policy(moved, Policy::default()).await?;
+    origin.buy(moved, 0).await?;
+    origin.stock("moved", moved, 1).await?;
+    f.transfer(moved, origin.site.id, 0).await?;
+
+    // Firm two D2 orders for the common pool while both sales are in scope.
+    let sales = f.sales_order("common").await?;
+    f.sales_line(sales, 1, made, 1, 0, 2).await?;
+    f.sales_line(sales, 2, moved, 1, 0, 2).await?;
+    let run_id = motor_run(&pool, 5).await?;
+    let work = accept_proposal(&pool, proposal(&pool, run_id, made).await?).await?;
+    let transfer = accept_proposal(&pool, proposal(&pool, run_id, moved).await?).await?;
+
+    // The same items and dates have retained needs only in the project pool.
+    let mut project = f.clone();
+    project.demand_pool = f.project_pool("project").await?;
+    let pump = project.item("pump").await?;
+    project.buy(pump, 0).await?;
+    let sale = project
+        .sales_line(project.sales_order("sale").await?, 1, pump, 1, 0, 1)
+        .await?;
+    let job = project.work_order("pump", pump, 1, 0, 2, 3).await?;
+    project.work_order_input(job, 1, made, 1, 0, 0).await?;
+    project.work_order_input(job, 2, moved, 1, 0, 0).await?;
+    project
+        .lock(
+            project.allocation("lock").await?,
+            1,
+            pump,
+            Supply::Work(job.id),
+            Demand::Sales(sale, None),
+            1,
+        )
+        .await?;
+
+    let project_job = EnabledSupply::WorkOrder(key(job.id));
+    check_unretained_orders(
+        &pool,
+        &project_job,
+        [
+            EnabledSupply::Commitment(key(work.id)),
+            EnabledSupply::Commitment(key(transfer.id)),
+        ],
+    )
+    .await?;
+
+    let job = convert_commitment(&pool, work.id).await?;
+    let order = convert_commitment(&pool, transfer.id).await?;
+    let line =
+        sqlx::query_scalar("SELECT id FROM transfer_order_line WHERE transfer_order_id = $1")
+            .bind(order.order_id)
+            .fetch_one(&pool)
+            .await?;
+    check_unretained_orders(
+        &pool,
+        &project_job,
+        [
+            EnabledSupply::WorkOrder(key(job.order_id)),
+            EnabledSupply::TransferAwaitingDispatch(key(line)),
+        ],
+    )
+    .await
+}
+
+async fn check_unretained_orders(
+    pool: &PgPool,
+    project_job: &EnabledSupply,
+    expected: [EnabledSupply; 2],
+) -> Result<()> {
+    let mut opts = options().extract;
+    opts.display_horizon_days = 1;
+    let short = wamn_mrp::extract(pool, &opts).await?.snapshot;
+    assert_eq!(short.calc_horizon_date, day(1));
+    assert!(short.retained_orders.contains(project_job));
+    assert_eq!(
+        short
+            .demands
+            .iter()
+            .filter(|d| d.enables_supply.as_ref() == Some(project_job) && d.need_date == day(2))
+            .count(),
+        2
+    );
+    opts.display_horizon_days = 5;
+    let long = wamn_mrp::extract(pool, &opts).await?.snapshot;
+    for order in expected {
+        let receipt = short
+            .supplies
+            .iter()
+            .find(|s| s.dependent_order().as_ref() == Some(&order))
+            .context("missing future receipt")?;
+        assert_eq!(receipt.available_date, Some(day(2)));
+        assert_eq!(receipt.node.demand_pool_id, short.common_pool_id);
+        assert!(!short.retained_orders.contains(&order), "{order:?}");
+        let inputs = |s: &PlanningSnapshot| {
+            s.demands
+                .iter()
+                .filter(|d| d.enables_supply.as_ref() == Some(&order))
+                .map(|d| d.need_date)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(inputs(&long), [day(2)], "{order:?}");
+        assert!(inputs(&short).is_empty(), "{order:?}");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn future_job_reserved_for_a_current_sale_exposes_its_missing_input(
     pool: PgPool,
 ) -> Result<()> {

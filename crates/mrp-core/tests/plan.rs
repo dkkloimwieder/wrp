@@ -448,6 +448,71 @@ fn f9_future_production_is_only_for_retained_inputs() -> Result<(), PlanError> {
 }
 
 #[test]
+fn f9_r5_future_orders_without_retained_needs_do_not_cover_sales_or_stock() -> Result<(), PlanError>
+{
+    let mut b = SnapshotBuilder::default();
+    let origin = b.site(&ExtKey("daily".into()));
+    let items = [
+        b.item("work commitment"),
+        b.item("transfer commitment"),
+        b.item("work order"),
+        b.item("awaiting dispatch"),
+    ];
+    // D2 beats the earliest new purchase on D3 if a future order leaks into netting.
+    for item in &items {
+        b.buy(item, 3);
+        b.sale(item, 1, 1);
+    }
+    b.commitment(&items[0], 1, 2, OrderType::Work);
+    b.commitment(&items[1], 1, 2, OrderType::Transfer);
+    b.work_order(&items[2], 1, 2, 2, Some(0));
+    b.transfer_awaiting_dispatch("line", &items[3], &origin, 1, 2, 2);
+    let mut s = b.build();
+    s.supplies[1].src_site_location_id = Some(origin);
+    s.display_horizon_date = day(1);
+    s.calc_horizon_date = day(1);
+    // Extraction omits the D2 dispatch along with the other future inputs.
+    s.demands.retain(|d| d.need_date <= s.calc_horizon_date);
+    assert!(s.retained_orders.is_empty());
+
+    let check = |snapshot: &PlanningSnapshot, trigger| -> Result<(), PlanError> {
+        let result = plan(snapshot)?;
+        for item in &items {
+            let lots: Vec<_> = result
+                .proposals(item)
+                .map(|lot| (lot.trigger_kind, lot.quantity, lot.available_date))
+                .collect();
+            assert_eq!(lots, [(trigger, Decimal::ONE, day(3))], "{item:?}");
+        }
+        assert_eq!(result.peggings.len(), snapshot.demands.len());
+        assert!(
+            result
+                .peggings
+                .iter()
+                .all(|p| matches!(p.supply, SupplyRef::Planned(_)))
+        );
+        Ok(())
+    };
+    check(&s, TriggerKind::MrpShortage)?;
+
+    // Evaluate each stock policy without sales.
+    s.demands.clear();
+    for policy in &mut s.policies {
+        policy.safety_stock_qty = Decimal::ONE;
+    }
+    check(&s, TriggerKind::SafetyStockRefill)?;
+
+    for policy in &mut s.policies {
+        policy.safety_stock_qty = Decimal::ZERO;
+        policy.planning_method = PlanningMethod::Rop;
+        policy.lot_sizing_rule = LotSizingRule::Foq;
+        policy.reorder_point_qty = Some(Decimal::ZERO);
+        policy.fixed_order_qty = Some(Decimal::ONE);
+    }
+    check(&s, TriggerKind::RopTrigger)
+}
+
+#[test]
 fn t1_reserved_transfer_dispatch_uses_the_origin_purchase() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let site = b.site(&ExtKey("daily".into()));
