@@ -128,6 +128,7 @@ A separate dependency graph follows actual assignments, including old jobs. It c
 - [0002](migrations/0002_wamn_mrp.sql) adds calendars, policies, sources, forecasts, planning control, commitments, runs and output tables. It protects output rows once a run finishes.
 - [0003](migrations/0003_simulation_and_planning_timezone.sql) adds `completed`, stores the planning timezone and names the release status constraints.
 - [0004](migrations/0004_mrp_run_transitions.sql) prevents changes to run kind and reopening of finished runs. A published run can only become `superseded`.
+- [0005](migrations/0005_planning_sites.sql) requires planning records to reference sites, including both ends of a transfer.
 
 ### Run control
 
