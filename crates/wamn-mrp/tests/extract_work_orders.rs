@@ -411,7 +411,7 @@ async fn plannable_operation_and_input_statuses_can_have_other_codes(pool: PgPoo
     .execute(&pool)
     .await?;
     f.operation_status = "in_progress";
-    let job = f.work_order("WO", assembly, 1, 0, 0, 2).await?;
+    let job = f.work_order("WO", assembly, 2, 0, 0, 2).await?;
     f.order_status = "in_progress";
     let line = f.work_order_input(job, 1, motor, 2, 0, 0).await?;
     let s = extract(&pool, &options()).await?.snapshot;
@@ -420,6 +420,29 @@ async fn plannable_operation_and_input_statuses_can_have_other_codes(pool: PgPoo
         s.demands[0].demand,
         DemandRef::WorkOrderOperationLine(key(line))
     );
+    assert_eq!(s.demands[0].quantity, 2.into());
+
+    post_build(
+        &pool,
+        PostBuild {
+            work_order_id: job.id,
+            completed_quantity: Decimal::ONE,
+            uom_id: f.uom,
+            location_id: f.site.bin,
+            completed_at: snapshot_at(),
+            consumptions: vec![Consumption {
+                input_line_id: line,
+                inventory_id: f.stock("motors", motor, 2).await?,
+                quantity: Decimal::ONE,
+                uom_id: f.uom,
+            }],
+        },
+    )
+    .await?;
+    let after = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(after.demands.len(), 1);
+    assert_eq!(after.demands[0].demand, s.demands[0].demand);
+    assert_eq!(after.demands[0].quantity, Decimal::ONE);
     Ok(())
 }
 

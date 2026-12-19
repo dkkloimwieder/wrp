@@ -715,7 +715,7 @@ async fn load_input(
 ) -> Result<Input, Error> {
     let input: Input = sqlx::query_as(
         "SELECT l.item_id, l.demand_pool_id, l.uom_id,
-                s.code = 'open' AND os.code = 'open' AS open
+                s.open AND os.open AS open
          FROM work_order_operation_line l
          JOIN work_order_operation o ON o.id = l.work_order_operation_id
          JOIN work_order_operation_status os ON os.id = o.status_id
