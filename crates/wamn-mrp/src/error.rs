@@ -14,6 +14,8 @@ pub struct Error {
 enum Kind {
     #[error("invalid planning result: {0}")]
     InvalidResult(String),
+    #[error("proposal {0} does not belong to the authoritative run")]
+    StaleProposal(uuid::Uuid),
     #[error("an authoritative run is already in progress")]
     RunInProgress,
     #[error("only a simulation can specify a subsidiary")]
@@ -75,6 +77,10 @@ fn capture(kind: Kind) -> Error {
 
 pub(crate) fn invalid_result(detail: impl Into<String>) -> Error {
     capture(Kind::InvalidResult(detail.into()))
+}
+
+pub(crate) fn stale_proposal(id: uuid::Uuid) -> Error {
+    capture(Kind::StaleProposal(id))
 }
 
 pub(crate) fn run_in_progress() -> Error {
@@ -181,6 +187,10 @@ impl Error {
     /// Returns whether a planning result could not be mapped to or from ledger rows.
     pub fn is_invalid_result(&self) -> bool {
         matches!(self.kind, Kind::InvalidResult(_))
+    }
+    /// Returns whether an unclaimed proposal belongs to a non-authoritative run.
+    pub fn is_stale_proposal(&self) -> bool {
+        matches!(self.kind, Kind::StaleProposal(_))
     }
     /// Returns whether another session owns the authoritative run lock.
     pub fn is_run_in_progress(&self) -> bool {

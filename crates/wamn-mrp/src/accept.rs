@@ -1,0 +1,153 @@
+//! Idempotent acceptance of planned orders under the publication lock.
+
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+use crate::{Error, error};
+
+/// The durable commitment and the outcome of this acceptance attempt.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct Commitment {
+    /// Durable commitment identifier.
+    pub id: Uuid,
+    /// Run that proposed this lot.
+    pub origin_run_id: Uuid,
+    /// Planned order claimed by this commitment.
+    pub origin_proposal_id: Uuid,
+    /// Item to receive.
+    pub item_id: Uuid,
+    /// Receiving site.
+    pub site_location_id: Uuid,
+    /// Demand pool that owns the receipt.
+    pub demand_pool_id: Uuid,
+    /// Source selected by the planning run.
+    pub item_source_id: Uuid,
+    /// Order type (`purchase`, `work` or `transfer`).
+    pub order_type: String,
+    /// Whether the transfer crosses subsidiaries.
+    pub intercompany: bool,
+    /// Supplier for a purchase.
+    pub vendor_id: Option<Uuid>,
+    /// Dispatch site for a transfer.
+    pub src_site_location_id: Option<Uuid>,
+    /// Bill of materials for a work order.
+    pub bom_id: Option<Uuid>,
+    /// BOM revision selected by the planning run.
+    pub bom_revision_id: Option<Uuid>,
+    /// Lot quantity in the item's family base unit.
+    pub quantity: Decimal,
+    /// Attainable release date.
+    pub release_date: NaiveDate,
+    /// Nominal receipt date.
+    pub receipt_date: NaiveDate,
+    /// Nominal availability after receipt processing.
+    pub available_date: NaiveDate,
+    /// Current commitment status (`firmed`, `converted` or `cancelled`).
+    pub status: String,
+    /// Operational order recorded on conversion.
+    pub converted_order_id: Option<Uuid>,
+    /// True only for the call that claimed the proposal.
+    pub created: bool,
+}
+
+/// Firms one proposal or returns its existing commitment in any status.
+///
+/// Retries are independent of the originating run's publication and retention.
+///
+/// # Errors
+///
+/// A first claim can fail with [an unknown ID](Error::is_unknown_id) or
+/// [a stale proposal](Error::is_stale_proposal). Database failures also propagate.
+pub async fn accept_proposal(pool: &PgPool, proposal_id: Uuid) -> Result<Commitment, Error> {
+    // A waiter must see the previous holder's claim in its next statement.
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    let authority: Option<Uuid> = sqlx::query_scalar(
+        "SELECT authoritative_run_id FROM mrp_planning_control WHERE singleton_key FOR UPDATE",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if let Some(existing) = sqlx::query_as(
+        "SELECT *, false AS created FROM mrp_commitment WHERE origin_proposal_id = $1",
+    )
+    .bind(proposal_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        tx.commit().await?;
+        return Ok(existing);
+    }
+
+    let run_id: Uuid = sqlx::query_scalar("SELECT mrp_run_id FROM mrp_planned_order WHERE id = $1")
+        .bind(proposal_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| error::unknown("proposal", proposal_id))?;
+    if authority != Some(run_id) {
+        return Err(error::stale_proposal(proposal_id));
+    }
+
+    let commitment = sqlx::query_as::<_, Commitment>(
+        "INSERT INTO mrp_commitment (
+             id, origin_run_id, origin_proposal_id, item_id, site_location_id, demand_pool_id,
+             item_source_id, order_type, intercompany, vendor_id, src_site_location_id,
+             bom_id, bom_revision_id, quantity, release_date, receipt_date, available_date)
+         SELECT uuidv7(), mrp_run_id, id, item_id, site_location_id, demand_pool_id,
+                item_source_id, order_type, intercompany, vendor_id, src_site_location_id,
+                bom_id, bom_revision_id, quantity, release_date, receipt_date, available_date
+         FROM mrp_planned_order WHERE id = $1 AND mrp_run_id = $2
+         RETURNING *, true AS created",
+    )
+    .bind(proposal_id)
+    .bind(run_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    freeze_lines(&mut tx, &commitment).await?;
+    sqlx::query(
+        "UPDATE mrp_planning_control SET last_acceptance_seq = last_acceptance_seq + 1
+         WHERE singleton_key RETURNING last_acceptance_seq",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(commitment)
+}
+
+async fn freeze_lines(db: &mut PgConnection, commitment: &Commitment) -> Result<(), Error> {
+    // Phantom expansion preserves the enabled lot at every depth. Exclude
+    // intermediaries using only that lot's lineage, even if the BOM has changed.
+    // An empty expansion has no children, no pegs and zero uncovered_qty.
+    // A real leaf has a peg in this run or a positive uncovered_qty.
+    sqlx::query(
+        "WITH inputs AS (
+             SELECT * FROM mrp_requirement
+             WHERE mrp_run_id = $1 AND enables_supply_type = 'planned_order'
+               AND enables_supply_id = $2
+         )
+         INSERT INTO mrp_commitment_line (
+             id, commitment_id, line_number, line_kind, item_id, site_location_id,
+             demand_pool_id, bom_operation_line_id, quantity, need_date)
+         SELECT uuidv7(), $3, row_number() OVER (ORDER BY r.id),
+                CASE r.demand_type
+                    WHEN 'planned_work_order' THEN 'component'
+                    WHEN 'planned_transfer_order' THEN 'transfer_dispatch'
+                END,
+                r.item_id, r.site_location_id, r.demand_pool_id, r.bom_operation_line_id,
+                r.required_qty, r.need_date
+         FROM inputs r
+         WHERE NOT EXISTS (SELECT 1 FROM inputs child WHERE child.parent_requirement_id = r.id)
+           AND (r.uncovered_qty > 0 OR EXISTS (
+               SELECT 1 FROM mrp_pegging p
+               WHERE p.mrp_run_id = r.mrp_run_id AND p.requirement_id = r.id
+           ))",
+    )
+    .bind(commitment.origin_run_id)
+    .bind(commitment.origin_proposal_id)
+    .bind(commitment.id)
+    .execute(db)
+    .await?;
+    Ok(())
+}

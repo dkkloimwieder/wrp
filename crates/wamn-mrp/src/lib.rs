@@ -1,5 +1,6 @@
 //! Snapshot extraction and result persistence for WAMN material requirements planning.
 
+pub mod accept;
 pub mod control;
 mod error;
 pub mod extract;
@@ -8,6 +9,7 @@ pub mod persist;
 pub mod run;
 pub mod snapshot_file;
 
+pub use accept::{Commitment, accept_proposal};
 pub use control::{
     PublishOutcome, RunHandle, RunKind, RunOptions, admit, complete_simulation, fail, publish,
     update_after_extract,
