@@ -85,6 +85,43 @@ async fn two_sites(pool: &PgPool) -> TestResult {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn residual_forecast_and_its_peg_round_trip(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("gear").await?;
+    f.buy(item, 0).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 3, 0, 2)
+        .await?;
+    let run = admit(
+        &pool,
+        &RunOptions {
+            extract: ExtractOptions::new(snapshot_at()),
+            kind: RunKind::Simulation,
+            snapshot_uri: None,
+        },
+    )
+    .await?;
+    let mut snapshot = extract_for_run(&pool, &run).await?.snapshot;
+    // Supply the bucket in memory while database extraction remains guarded.
+    let forecast = DemandRef::Forecast(ExtKey(Uuid::now_v7().to_string()));
+    snapshot.demands.push(mrp_core::DemandOccurrence {
+        durable_key: format!("forecast:baseline/{}", day(3)),
+        demand: forecast.clone(),
+        need_date: day(3),
+        quantity: 8.into(),
+        ..snapshot.demands[0].clone()
+    });
+    let result = plan(&snapshot)?;
+    persist(&pool, &run, &result).await?;
+    let loaded = load_run(&pool, run.run_id()).await?;
+    assert_eq!(loaded, result);
+    let row = loaded.requirement(&forecast).ok_or("missing forecast")?;
+    assert_eq!(row.required_qty, Decimal::from(5));
+    let peg = loaded.pegs(row.id).next().ok_or("missing forecast peg")?;
+    assert_eq!(peg.pegged_qty, Decimal::from(5));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn two_sites_preserve_coverage_proposals_and_every_link(pool: PgPool) -> TestResult {
     two_sites(&pool).await?;
     let (id, result) = round_trip(&pool).await?;

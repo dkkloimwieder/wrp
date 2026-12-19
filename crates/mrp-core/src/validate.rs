@@ -441,15 +441,38 @@ fn validate_occurrences(
         error::duplicate_key("demand", &ExtKey(format!("{key:?}")))
     })?;
     let mut needs = BTreeMap::new();
+    let mut buckets = BTreeSet::new();
     for (&id, row) in &demands {
-        positive("demand quantity", row.quantity)?;
+        nonnegative("fulfilled_qty", row.fulfilled_qty)?;
+        if !row.fulfilled_qty.is_zero()
+            && !matches!(
+                id,
+                DemandRef::SalesOrderLine(_) | DemandRef::SalesOrderLineRelease(_)
+            )
+        {
+            return Err(error::invalid_snapshot("fulfilled_qty", id));
+        }
+        let forecast = matches!(id, DemandRef::Forecast(_));
+        if forecast || !row.fulfilled_qty.is_zero() {
+            nonnegative("demand quantity", row.quantity)?;
+        } else {
+            positive("demand quantity", row.quantity)?;
+        }
         validate_enabled_supply(id, row.enables_supply.as_ref(), &supplies)?;
         if let Some(parent) = &row.parent
             && !demands.contains_key(parent)
         {
             return Err(error::invalid_snapshot("parent", id));
         }
-        needs.insert(id, (&row.node, row.quantity));
+        if forecast {
+            // One scenario per snapshot (section 3.1). Operational reservations
+            // cannot name a forecast as their demand endpoint.
+            if !buckets.insert((&row.node, row.need_date)) {
+                return Err(error::invalid_snapshot("duplicate forecast bucket", id));
+            }
+        } else {
+            needs.insert(id, (&row.node, row.quantity));
+        }
     }
     validate_allocations(snapshot, &mut supplies, &mut needs)
 }

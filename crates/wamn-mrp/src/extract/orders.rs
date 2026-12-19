@@ -258,6 +258,7 @@ fn emit(
             node,
             need_date: date.unwrap_or(out.snapshot.as_of_date),
             quantity,
+            fulfilled_qty: Decimal::ZERO,
             priority: 0,
             enables_supply: None,
             parent: None,

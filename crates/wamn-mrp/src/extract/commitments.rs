@@ -99,6 +99,7 @@ pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Re
             node: node(line.item_id, line.site_location_id, line.demand_pool_id),
             need_date: line.need_date,
             quantity: line.quantity,
+            fulfilled_qty: Decimal::ZERO,
             priority: 0,
             enables_supply: Some(EnabledSupply::Commitment(key(line.commitment_id))),
             parent: None,

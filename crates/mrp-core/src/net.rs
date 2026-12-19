@@ -14,6 +14,7 @@ use crate::{
 
 mod actions;
 mod explode;
+mod forecast;
 mod hard;
 mod hold;
 mod phantom;
@@ -112,7 +113,7 @@ pub(crate) fn run(
             &subsidiaries,
         )?;
         for mut pool in pools.into_values() {
-            let requirements = plan.prepare_pool(&mut pool, policy.phantom)?;
+            let requirements = plan.prepare_pool(&mut pool, policy)?;
             let first_order = plan.result.planned_orders.len();
             if policy.requires_engineering_def {
                 hold::run(&mut plan, &mut pool, requirements.clone(), policy.phantom)?;
@@ -170,24 +171,28 @@ impl<'a> PlanState<'a> {
     fn prepare_pool(
         &mut self,
         pool: &mut state::PoolState<'_>,
-        phantom: bool,
+        policy: &ItemPlanningPolicy,
     ) -> Result<Range<usize>, PlanError> {
         // All parents have now contributed their demands to this pool.
         pool.sort_demands();
+        forecast::consume(&mut pool.demands, policy)?;
         let first = self.result.requirements.len();
         for pending in pool.demands.drain(..) {
             let quantity = pending.occurrence.quantity;
+            if quantity.is_zero() {
+                continue;
+            }
             let priority = pending.occurrence.priority;
             let basis = pending.basis;
             let id = self.add_requirement(pending);
-            if phantom {
+            if policy.phantom {
                 pool.phantom_basis.insert(id, basis);
             }
             pool.open_qty.insert(id, quantity);
             pool.requirement_priority.insert(id, priority);
         }
         let requirements = first..self.result.requirements.len();
-        if !phantom {
+        if !policy.phantom {
             hard::pre_match(
                 pool,
                 &self.result.requirements[requirements.clone()],

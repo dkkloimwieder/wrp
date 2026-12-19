@@ -319,7 +319,7 @@ mod tests {
             &calendars,
             &BTreeMap::new(),
         )?;
-        let requirements = plan.prepare_pool(&mut pool, false)?;
+        let requirements = plan.prepare_pool(&mut pool, &snapshot.policies[0])?;
         let orders = run(&mut plan, &mut pool, requirements, route.as_ref())?;
         assert_eq!(orders, 0..plan.result.planned_orders.len());
         Ok((pool, plan.result))

@@ -839,3 +839,70 @@ fn row_19_poq_covers_the_peak_before_the_receipt() -> Result<(), PlanError> {
     );
     Ok(())
 }
+
+#[test]
+fn row_20_sale_consumes_forecast_backward_then_forward() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 0);
+    let early = b.forecast(&item, 5, 2);
+    let near = b.forecast(&item, 4, 4);
+    let later = b.forecast(&item, 6, 6);
+    let sale = b.sale(&item, 10, 5);
+    let mut snapshot = b.build();
+    snapshot.policies[0].forecast_consume_back_days = 3;
+    snapshot.policies[0].forecast_consume_fwd_days = 1;
+
+    let result = plan(&snapshot)?;
+    snapshot.demands.reverse();
+    assert_eq!(plan(&snapshot)?, result);
+    assert_eq!(result.requirements.len(), 2);
+    assert!(result.requirement(&early).is_none());
+    assert!(result.requirement(&near).is_none());
+    assert_eq!(result.planned_orders.len(), 2);
+    for (order, demand, date, qty) in [
+        (&result.planned_orders[0], &sale, 5, 10),
+        (&result.planned_orders[1], &later, 6, 5),
+    ] {
+        let lot = assert_order(order, &item, OrderType::Purchase, qty, [date; 4]);
+        let row = assert_coverage(&result, demand, date, qty, [qty, 0, 0], Some(date), false);
+        assert_pegs(&result, row, &[(&lot, qty, OnTime(date), None)]);
+    }
+    assert_lots_fully_used(&result);
+    Ok(())
+}
+
+#[test]
+fn row_21_fulfilled_sale_consumes_only_common_forecast() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let common = b.item("gear");
+    b.buy(&common, 0);
+    let project = PoolNodeKey {
+        demand_pool_id: ExtKey("project".into()),
+        ..common.clone()
+    };
+    let shipped = b.sale(&common, 0, -1);
+    let forecast = b.forecast(&common, 10, 1);
+    let sale = b.sale(&project, 3, 1);
+    let mut snapshot = b.build();
+    snapshot.demands[0].fulfilled_qty = 4.into();
+    snapshot.policies[0].forecast_consume_fwd_days = 2;
+
+    let result = plan(&snapshot)?;
+    snapshot.demands.reverse();
+    assert_eq!(plan(&snapshot)?, result);
+    assert_eq!(result.requirements.len(), 2);
+    assert!(result.requirement(&shipped).is_none());
+    assert_eq!(result.planned_orders.len(), 2);
+    for (node, demand, qty) in [(&common, &forecast, 6), (&project, &sale, 3)] {
+        let row = assert_coverage(&result, demand, 1, qty, [qty, 0, 0], Some(1), false);
+        assert_eq!(&row.node, node);
+        let Some(order) = result.proposals(node).next() else {
+            unreachable!("expected a purchase for {node:?}");
+        };
+        let lot = assert_order(order, node, OrderType::Purchase, qty, [1; 4]);
+        assert_pegs(&result, row, &[(&lot, qty, OnTime(1), None)]);
+    }
+    assert_lots_fully_used(&result);
+    Ok(())
+}

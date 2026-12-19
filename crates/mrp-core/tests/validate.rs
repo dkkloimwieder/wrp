@@ -880,6 +880,32 @@ fn demand_must_be_positive() {
 }
 
 #[test]
+fn only_sales_can_retain_nonnegative_fulfilled_quantities() {
+    let mut s = reservations();
+    s.demands[0].fulfilled_qty = Decimal::NEGATIVE_ONE;
+    invalid_qty(&s, "fulfilled_qty", Decimal::NEGATIVE_ONE);
+
+    let mut s = transfer();
+    s.demands[0].fulfilled_qty = Decimal::ONE;
+    invalid(&s, "fulfilled_qty");
+}
+
+#[test]
+fn forecast_buckets_are_unique_and_cannot_carry_reservations() {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 0);
+    let forecast = b.forecast(&item, 4, 1);
+    let stock = b.hard_inventory(&item, 1);
+    b.hard_allocation(&stock, &forecast, 1);
+    b.forecast(&item, 2, 1);
+    let mut s = b.build();
+    invalid(&s, "duplicate forecast bucket");
+    s.demands.pop();
+    invalid(&s, "allocation demand");
+}
+
+#[test]
 fn allocation_must_be_positive() {
     let mut s = reservations();
     s.hard_allocations[0].open_qty = Decimal::ZERO;

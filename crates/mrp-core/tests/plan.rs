@@ -1,7 +1,7 @@
 //! End-to-end planning through the public snapshot and result types.
 
 use mrp_core::{
-    Action, ActionTarget, AllocationKind, DemandRef, EnabledSupply, LotSizingRule, NodeKey,
+    Action, ActionTarget, AllocationKind, DemandRef, EnabledSupply, ExtKey, LotSizingRule, NodeKey,
     OrderType, PlanError, PlanningMethod, PlanningSnapshot, PoolNodeKey, ProposalId, ReqId,
     SafetyStockPolicy, SupplyRef,
     fixture::{SnapshotBuilder, day},
@@ -451,12 +451,134 @@ fn unsupported_time_fence_and_each_dampener_fail_independently() {
 }
 
 #[test]
-fn unsupported_forecast_fails_for_a_snapshot_bucket() {
+fn partial_release_consumes_same_day_then_nearest_prior_forecast() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
-    b.buy(&item, 1);
-    b.forecast(&item, 3, 2);
-    assert_unsupported(&b.build(), "forecast");
+    b.buy(&item, 0);
+    let release = b.sales_release(&item, 1, 4);
+    let stock = b.hard_inventory(&item, 1);
+    b.hard_allocation(&stock, &release, 1);
+    b.forecast(&item, 4, 2);
+    b.forecast(&item, 3, 3);
+    b.forecast(&item, 1, 4);
+    let mut snapshot = b.build();
+    snapshot.demands[0].fulfilled_qty = Decimal::TWO;
+
+    let result = plan(&snapshot)?;
+    let needs: Vec<_> = result
+        .requirements
+        .iter()
+        .map(|r| (r.need_date, r.required_qty))
+        .collect();
+    assert_eq!(
+        needs,
+        [(day(2), 4.into()), (day(3), 1.into()), (day(4), 1.into())]
+    );
+    assert_eq!(result.peggings[0].allocation_kind, AllocationKind::Hard);
+    assert_eq!(result.peggings[0].supply, stock);
+    Ok(())
+}
+
+#[test]
+fn sale_exceeding_the_window_leaves_both_outside_buckets_intact() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 0);
+    b.forecast(&item, 5, 1);
+    b.forecast(&item, 2, 2);
+    b.sale(&item, 8, 3);
+    b.forecast(&item, 1, 4);
+    b.forecast(&item, 6, 5);
+    let mut snapshot = b.build();
+    snapshot.policies[0].forecast_consume_back_days = 1;
+    snapshot.policies[0].forecast_consume_fwd_days = 1;
+    let result = plan(&snapshot)?;
+    let needs: Vec<_> = result
+        .requirements
+        .iter()
+        .map(|r| (r.need_date, r.required_qty))
+        .collect();
+    assert_eq!(
+        needs,
+        [(day(1), 5.into()), (day(3), 8.into()), (day(5), 6.into())]
+    );
+    Ok(())
+}
+
+#[test]
+fn earlier_sale_consumes_first_and_searches_forward_in_date_order() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 0);
+    b.sale(&item, 2, 4);
+    b.sale(&item, 3, 3);
+    let first = b.forecast(&item, 2, 1);
+    b.forecast(&item, 2, 3);
+    b.forecast(&item, 1, 5);
+    let last = b.forecast(&item, 4, 6);
+    let mut snapshot = b.build();
+    snapshot.policies[0].forecast_consume_back_days = 2;
+    snapshot.policies[0].forecast_consume_fwd_days = 2;
+    let result = plan(&snapshot)?;
+    snapshot.demands.reverse();
+    assert_eq!(plan(&snapshot)?, result);
+    // D3 takes 2 on D3 and 1 on D1. D4 takes 1 on D5 and 1 on D6.
+    let remaining: Vec<_> = result
+        .requirements
+        .iter()
+        .filter(|row| matches!(row.demand, DemandRef::Forecast(_)))
+        .map(|row| (&row.demand, row.required_qty))
+        .collect();
+    assert_eq!(remaining, [(&first, 1.into()), (&last, 3.into())]);
+    Ok(())
+}
+
+#[test]
+fn unconsumed_past_forecast_keeps_its_original_need_date() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let common = b.item("gear");
+    b.buy(&common, 0);
+    let past = b.forecast(&common, 5, -2);
+    b.forecast(&common, 0, 0);
+    let project = PoolNodeKey {
+        demand_pool_id: ExtKey("project".into()),
+        ..common
+    };
+    b.forecast(&project, 7, 1);
+    let result = plan(&b.build())?;
+    assert_eq!(result.requirements.len(), 1);
+    let row = &result.requirements[0];
+    assert_eq!(row.demand, past);
+    assert_eq!(row.need_date, day(-2));
+    assert_eq!(row.covered_late_qty, Decimal::from(5));
+    assert_eq!(row.projected_coverage_date, Some(day(0)));
+    Ok(())
+}
+
+#[test]
+fn phantom_components_keep_their_own_forecast_after_explosion() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let kit = b.item("kit");
+    let bolt = b.item("bolt");
+    let bom = b.bom(&kit);
+    b.component(&bom, &bolt, 2);
+    b.make(&kit, &bom, 0);
+    b.buy(&bolt, 0);
+    b.sale(&kit, 2, 1);
+    b.forecast(&kit, 5, 2);
+    b.forecast(&bolt, 8, 3);
+    let mut snapshot = b.build();
+    snapshot.policies[0].phantom = true;
+    let result = plan(&snapshot)?;
+    let lots: Vec<_> = result
+        .proposals(&bolt)
+        .map(|o| (o.available_date, o.quantity))
+        .collect();
+    assert_eq!(
+        lots,
+        [(day(1), 4.into()), (day(2), 6.into()), (day(3), 8.into())]
+    );
+    Ok(())
 }
 
 #[test]

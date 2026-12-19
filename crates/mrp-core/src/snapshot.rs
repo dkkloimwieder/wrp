@@ -41,7 +41,7 @@ pub struct PlanningSnapshot {
     pub blocked_inventory: Vec<BlockedInventory>,
     /// Existing receipts, including firm orders retained for excess review.
     pub supplies: Vec<SupplyOccurrence>,
-    /// Open needs, including frozen inputs of jobs and commitments.
+    /// Open needs, forecast buckets and sales retained for forecast consumption.
     pub demands: Vec<DemandOccurrence>,
     /// Active reservation portions assigned to specific occurrences.
     pub hard_allocations: Vec<HardAllocation>,
@@ -142,9 +142,9 @@ pub struct ItemPlanningPolicy {
     pub reschedule_in_dampener_days: u32,
     /// Tolerance for moving a receipt later.
     pub reschedule_out_dampener_days: u32,
-    /// Lookback window before a forecast bucket.
+    /// Days to search for forecast buckets before a sale's need date.
     pub forecast_consume_back_days: u32,
-    /// Lookahead window after a forecast bucket.
+    /// Days to search for forecast buckets after a sale's need date.
     pub forecast_consume_fwd_days: u32,
 }
 
@@ -306,7 +306,7 @@ pub struct SupplyOccurrence {
     pub src_site_location_id: Option<ExtKey>,
 }
 
-/// Open demand with its stable input identity and dependency links.
+/// Demand with its stable input identity and dependency links.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DemandOccurrence {
     /// Business key for ordering ties. Equal or empty keys fall back to the reference.
@@ -320,6 +320,11 @@ pub struct DemandOccurrence {
     pub need_date: NaiveDate,
     /// Outstanding quantity before hard matching, including any applied scrap.
     pub quantity: Decimal,
+    /// Fulfilled portion of a sales line or release retained for forecast consumption.
+    ///
+    /// This is additional to the open quantity, which is zero for a fully shipped sale.
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub fulfilled_qty: Decimal,
     /// Lower values sort first among needs on the same day.
     pub priority: i32,
     /// Receipt that depends on this input, if any.

@@ -447,6 +447,7 @@ impl SnapshotBuilder {
             node: node.clone(),
             need_date: day(need),
             quantity,
+            fulfilled_qty: Decimal::ZERO,
             priority: 0,
             enables_supply,
             parent: None,

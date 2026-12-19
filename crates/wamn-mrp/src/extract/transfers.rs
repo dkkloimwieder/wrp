@@ -120,6 +120,7 @@ pub(super) async fn load(
                 node: node(row.item_id, row.src_site_location_id, row.demand_pool_id),
                 need_date: row.dispatch.unwrap_or(today),
                 quantity,
+                fulfilled_qty: Decimal::ZERO,
                 priority: 0,
                 enables_supply: Some(EnabledSupply::TransferAwaitingDispatch(key(row.id))),
                 parent: None,

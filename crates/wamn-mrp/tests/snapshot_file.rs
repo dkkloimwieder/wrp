@@ -123,6 +123,32 @@ fn replay_preserves_the_missing_route_error() -> TestResult {
 }
 
 #[test]
+fn replay_preserves_fulfilled_sales_and_residual_forecast() -> TestResult {
+    let mut builder = SnapshotBuilder::default();
+    let part = builder.item("part");
+    builder.buy(&part, 0);
+    builder.sales_release(&part, 0, -1);
+    let forecast = builder.forecast(&part, 5, 1);
+    let mut snapshot = builder.build();
+    snapshot.demands[0].durable_key = "sale:SO1/1/1".into();
+    snapshot.demands[0].fulfilled_qty = Decimal::new(125, 2);
+    snapshot.demands[1].durable_key = "forecast:baseline/2026-01-06".into();
+    let input = Extracted {
+        snapshot,
+        base_acceptance_seq: 0,
+        warnings: Vec::new(),
+    };
+    let mut bytes = Vec::new();
+    snapshot_file::write(&mut bytes, &input)?;
+    let (restored, result) = snapshot_file::replay(bytes.as_slice())?;
+    assert_eq!(restored, input);
+    assert_eq!(result.requirements.len(), 1);
+    assert_eq!(result.requirements[0].demand, forecast);
+    assert_eq!(result.requirements[0].required_qty, Decimal::new(375, 2));
+    Ok(())
+}
+
+#[test]
 fn version_one_preserves_exact_quantities_and_dates_and_omits_warnings() -> TestResult {
     let mut builder = SnapshotBuilder::default();
     let part = builder.item("part");

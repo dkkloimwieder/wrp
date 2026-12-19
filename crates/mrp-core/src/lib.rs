@@ -81,19 +81,13 @@ fn check_supported_policies(
     snapshot: &PlanningSnapshot,
     graph: &graph::SourcingGraph,
 ) -> Result<(), PlanError> {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     let policies: BTreeMap<_, _> = snapshot
         .policies
         .iter()
         .filter(|p| p.planning_method != PlanningMethod::None)
         .map(|p| ((&p.item_id, &p.site_location_id), p))
-        .collect();
-    let forecasts: BTreeSet<_> = snapshot
-        .demands
-        .iter()
-        .filter(|d| matches!(d.demand, DemandRef::Forecast(_)))
-        .map(|d| (&d.node.item_id, &d.node.site_location_id))
         .collect();
     for node in graph.nodes.keys() {
         let key = (&node.item_id, &node.site_location_id);
@@ -107,10 +101,6 @@ fn check_supported_policies(
                 LotSizingRule::MinMax => "rop (min_max)",
                 _ => "rop (foq)",
             });
-        }
-        // E8.2 (wrp-46r.2) implements forecast consumption.
-        if forecasts.contains(&key) {
-            return unsupported("forecast");
         }
         // E8.4 (wrp-46r.4) implements both soft and hard safety stock.
         if p.safety_stock_qty > rust_decimal::Decimal::ZERO {

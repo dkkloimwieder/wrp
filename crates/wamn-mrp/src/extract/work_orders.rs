@@ -171,6 +171,7 @@ async fn load_inputs(
             node: node(row.item_id, row.site_location_id, row.demand_pool_id),
             need_date: row.need_date,
             quantity,
+            fulfilled_qty: Decimal::ZERO,
             priority: 0,
             enables_supply: Some(EnabledSupply::WorkOrder(key(row.work_order_id))),
             parent: None,

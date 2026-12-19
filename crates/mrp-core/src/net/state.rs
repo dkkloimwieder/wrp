@@ -260,6 +260,11 @@ pub(super) fn group<'a>(
 
     let demands: BTreeMap<_, _> = snapshot.demands.iter().map(|d| (&d.demand, d)).collect();
     for demand in demands.values() {
+        if matches!(demand.demand, DemandRef::Forecast(_))
+            && demand.node.demand_pool_id != snapshot.common_pool_id
+        {
+            continue;
+        }
         if let Some(pool) = pool_mut(&mut pending, &demand.node) {
             pool.demands.push((*demand).clone().into());
         }

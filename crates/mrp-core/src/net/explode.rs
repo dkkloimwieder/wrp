@@ -4,6 +4,7 @@ use std::collections::btree_map::Entry;
 use std::ops::Range;
 
 use chrono::NaiveDate;
+use rust_decimal::Decimal;
 
 use super::{
     Catalog, PlanState,
@@ -119,6 +120,7 @@ pub(super) fn components(
                 },
                 need_date: parent.need_date,
                 quantity: basis.rounded()?,
+                fulfilled_qty: Decimal::ZERO,
                 priority: parent.priority,
                 enables_supply: parent.enables_supply.clone(),
                 parent: None,
@@ -146,6 +148,7 @@ fn dispatch(pending: &mut PendingNodes<'_>, order: &PlannedOrder, key: &str, pri
             },
             need_date: order.release_date,
             quantity: order.quantity,
+            fulfilled_qty: Decimal::ZERO,
             priority,
             enables_supply: Some(EnabledSupply::PlannedOrder(order.id)),
             parent: None,

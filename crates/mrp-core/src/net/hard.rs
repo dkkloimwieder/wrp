@@ -106,7 +106,7 @@ mod tests {
         let Some((_, mut pool)) = plan.pending.values_mut().find_map(BTreeMap::pop_first) else {
             unreachable!("hard matching fixture must supply a pool");
         };
-        plan.prepare_pool(&mut pool, false)?;
+        plan.prepare_pool(&mut pool, &snapshot.policies[0])?;
         Ok((pool, plan.result))
     }
 
