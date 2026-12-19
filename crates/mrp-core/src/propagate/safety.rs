@@ -12,13 +12,14 @@ use crate::{
 };
 
 /// Recover only when dependable free stock reaches the floor after the day's needs.
+/// Return the margin above the floor at each balance change for defer advice.
 pub(super) fn report(
     floor: &HardFloor,
     as_of: NaiveDate,
     dates: &Dates,
     assignments: &BTreeMap<ReqId, Assignments>,
     result: &mut PlanningResult,
-) -> Result<(), PlanError> {
+) -> Result<BTreeMap<NaiveDate, Decimal>, PlanError> {
     let mut changes = BTreeMap::from([(as_of, Decimal::ZERO)]);
     let available = |key: &SupplyRef| match key {
         SupplyRef::AggregatedInventory(_) => Some(as_of),
@@ -50,14 +51,14 @@ pub(super) fn report(
     }
     let mut free = Decimal::ZERO;
     let mut pending = result.actions.len();
-    for (date, change) in changes {
-        free = qty::checked_add(free, change)?;
+    for (&date, change) in &mut changes {
+        free = qty::checked_add(free, *change)?;
         if free >= floor.quantity {
             for action in &mut result.actions[pending..] {
                 action.suggested_date = Some(date);
             }
             pending = result.actions.len();
-        } else if date == as_of || change < Decimal::ZERO {
+        } else if date == as_of || *change < Decimal::ZERO {
             let gap = qty::checked_sub(floor.quantity, free)?;
             result.actions.push(ActionMessage {
                 node: floor.node.clone(),
@@ -70,6 +71,7 @@ pub(super) fn report(
                 reason: format!("Free stock is {gap} units below the hard safety stock floor."),
             });
         }
+        *change = qty::checked_sub(free, floor.quantity)?;
     }
-    Ok(())
+    Ok(changes)
 }

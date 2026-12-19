@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
-use super::{Assignments, Dates, Projected, peg_date};
+use super::{Assignments, Dates, Projected, Timing, peg_date};
 use crate::{
-    Action, ActionMessage, PlanError, PlanningResult, PlanningSnapshot, PoolNodeKey, ReqId,
-    SupplyKind, SupplyOccurrence, SupplyRef, net, qty,
+    Action, ActionMessage, AllocationKind, PlanError, PlanningResult, PlanningSnapshot,
+    PoolNodeKey, ReqId, SupplyKind, SupplyOccurrence, SupplyRef, net, qty,
     schedule::{CalendarIndex, receipt_by},
 };
 
@@ -27,6 +27,7 @@ pub(super) fn run(
     assignments: &BTreeMap<ReqId, Assignments>,
     dates: &Dates,
     unassigned: &[net::UnassignedReceipt<'_>],
+    mut margins: BTreeMap<&PoolNodeKey, BTreeMap<NaiveDate, Decimal>>,
     result: &mut PlanningResult,
 ) -> Result<(), PlanError> {
     let mut pools = BTreeMap::<&PoolNodeKey, PoolDemand>::new();
@@ -43,7 +44,20 @@ pub(super) fn run(
             .projected_available_date
             .is_none_or(|d| d > order.available_date)
         {
-            delayed.insert(order.id);
+            delayed.insert(SupplyRef::Planned(order.id));
+        }
+    }
+    // Firming freezes the order, but its inputs can still delay the same peg.
+    for receipt in &snapshot.supplies {
+        if receipt.kind != SupplyKind::Commitment || !pools.contains_key(&receipt.node) {
+            continue;
+        }
+        let key = SupplyRef::External {
+            kind: receipt.kind,
+            id: receipt.id.clone(),
+        };
+        if Timing::Existing(receipt).late_or_unknown(dates[&key]) {
+            delayed.insert(key);
         }
     }
     let mut earliest = BTreeMap::new();
@@ -59,20 +73,26 @@ pub(super) fn run(
         for &i in &input.pegs {
             let peg = &result.peggings[i];
             match (&peg.supply, peg_date(peg, dates)) {
-                (SupplyRef::External { kind, id }, Projected::On(available)) => {
-                    let (need, _) = earliest
-                        .entry((*kind, id))
-                        .or_insert((row.need_date, available));
-                    *need = (*need).min(row.need_date);
-                }
-                (SupplyRef::Planned(id), projected)
-                    if (peg.is_late || projected == Projected::Unknown) && delayed.contains(id) =>
+                (supply, projected)
+                    if (peg.is_late || projected == Projected::Unknown)
+                        && delayed.contains(supply) =>
                 {
                     pools
                         .entry(&row.node)
                         .or_default()
                         .late_pegs
                         .push((projected, peg.pegged_qty));
+                }
+                (SupplyRef::External { kind, id }, Projected::On(available)) => {
+                    let (need, _, reserved) = earliest.entry((*kind, id)).or_insert((
+                        row.need_date,
+                        available,
+                        Decimal::ZERO,
+                    ));
+                    *need = (*need).min(row.need_date);
+                    if peg.allocation_kind == AllocationKind::Hard {
+                        *reserved = qty::checked_add(*reserved, peg.pegged_qty)?;
+                    }
                 }
                 _ => {}
             }
@@ -102,7 +122,7 @@ pub(super) fn run(
         ) {
             continue;
         }
-        let Some(&(need, available)) = earliest.get(&(receipt.kind, &receipt.id)) else {
+        let Some(&(need, available, reserved)) = earliest.get(&(receipt.kind, &receipt.id)) else {
             continue;
         };
         if available == need {
@@ -119,6 +139,19 @@ pub(super) fn run(
         let action = if available > need && shift < -i64::from(policy.reschedule_in_dampener_days) {
             Action::Expedite
         } else if available < need && shift > i64::from(policy.reschedule_out_dampener_days) {
+            // Only unreserved units support the floor. Each defer must leave
+            // enough stock even if the planner follows all earlier advice.
+            if let Some(margin) = margins.get_mut(node)
+                && receipt.remaining_qty > reserved
+            {
+                let free = qty::checked_sub(receipt.remaining_qty, reserved)?;
+                if margin.range(available..need).any(|(_, &qty)| qty < free) {
+                    continue;
+                }
+                for (_, qty) in margin.range_mut(available..need) {
+                    *qty = qty::checked_sub(*qty, free)?;
+                }
+            }
             Action::Defer
         } else {
             continue;

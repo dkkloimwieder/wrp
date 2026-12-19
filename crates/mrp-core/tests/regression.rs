@@ -1215,6 +1215,63 @@ fn row_26_expedite_only_beyond_the_in_dampener() -> Result<(), PlanError> {
 }
 
 #[test]
+fn defer_keeps_the_receipt_that_supports_the_hard_floor() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 1);
+    b.free_stock(&item, 1);
+    let po = b.po(&item, 1, 0);
+    b.sale(&item, 1, 1);
+    let sale = b.sale(&item, 1, 2);
+    let mut s = b.build();
+    s.policies[0].safety_stock_qty = Decimal::ONE;
+    s.policies[0].safety_stock_policy = SafetyStockPolicy::Hard;
+
+    // After D1 consumes opening stock, only the PO holds the floor until D2.
+    let result = plan_in_both_orders(&s)?;
+    let row = assert_coverage(&result, &sale, 2, 1, [1, 0, 0], Some(0), false);
+    assert_pegs(&result, row, &[(&po, 1, OnTime(0), None)]);
+    assert_eq!(result.actions_by_kind(Action::Shortage).count(), 0);
+    assert_eq!(result.actions_by_kind(Action::Defer).count(), 0);
+
+    // If both sales are due on D2, opening stock alone protects the floor.
+    s.demands[0].need_date = day(2);
+    let safe = plan_in_both_orders(&s)?;
+    assert_eq!(safe.actions_by_kind(Action::Defer).count(), 1);
+    Ok(())
+}
+
+#[test]
+fn defers_share_only_the_unreserved_stock_above_the_floor() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 1);
+    let first = b.po(&item, 2, 0);
+    b.po(&item, 1, 0);
+    let sale = b.sale(&item, 3, 2);
+    b.hard_allocation(&first, &sale, 1);
+    let mut s = b.build();
+    s.supplies[0].durable_key = "po:A".into();
+    s.supplies[1].durable_key = "po:B".into();
+    s.policies[0].safety_stock_qty = Decimal::ONE;
+    s.policies[0].safety_stock_policy = SafetyStockPolicy::Hard;
+
+    // Each PO contributes one free unit. Only one can move to D2.
+    let result = plan_in_both_orders(&s)?;
+    let advice: Vec<_> = result.actions_by_kind(Action::Defer).collect();
+    assert_eq!(advice.len(), 1);
+    assert_action(
+        advice[0],
+        Action::Defer,
+        ActionTarget::PurchaseOrderLine(external_id(&first)),
+        2,
+        Some(0),
+        Some(2),
+    );
+    Ok(())
+}
+
+#[test]
 fn row_27_defer_to_the_first_need_less_receiving_time() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
@@ -1419,6 +1476,37 @@ fn review_receipt_only_when_delayed_make_arrives_later() -> Result<(), PlanError
         assert_pegs(&result, row, &[(&make, 6, timing, None)]);
         assert_purchase_advice(&result, &po, action, quantity, 4);
         assert_purchase_advice(&result, &later, Action::ExcessWithinHorizon, 3, 11);
+    }
+    Ok(())
+}
+
+#[test]
+fn displaced_receipt_stays_under_review_after_firming_the_delayed_make() -> Result<(), PlanError> {
+    for firmed in [false, true] {
+        let mut b = SnapshotBuilder::default();
+        let pump = b.item("pump");
+        let part = b.item("gear");
+        let bom = b.bom(&pump);
+        b.component(&bom, &part, 1);
+        b.make(&pump, &bom, 1);
+        b.buy(&part, 2);
+        let sale = b.sale(&pump, 1, 1);
+        let po = b.po(&pump, 1, 2);
+        let firm = firmed.then(|| {
+            let job = b.commitment(&pump, 1, 1, OrderType::Work);
+            b.commitment_line(&job, &part, 1, 0);
+            job
+        });
+        let mut s = b.build();
+        if firmed {
+            s.supplies[1].start_date = Some(day(0));
+            s.supplies[1].remaining_run_days = Some(1);
+        }
+        let result = plan_in_both_orders(&s)?;
+        let supply = firm.unwrap_or_else(|| SupplyRef::Planned(result.planned_orders[0].id));
+        let row = assert_coverage(&result, &sale, 1, 1, [0, 1, 0], Some(3), true);
+        assert_pegs(&result, row, &[(&supply, 1, Late(3), None)]);
+        assert_purchase_advice(&result, &po, Action::ReviewDisplacedReceipt, 1, 2);
     }
     Ok(())
 }

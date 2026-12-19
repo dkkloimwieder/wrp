@@ -225,8 +225,10 @@ pub(crate) fn run(
         }
     }
     reconcile::run(snapshot, result, &assignments)?;
+    let mut margins = BTreeMap::new();
     for floor in &inputs.hard_floors {
-        safety::report(floor, snapshot.as_of_date, &dates, &assignments, result)?;
+        let margin = safety::report(floor, snapshot.as_of_date, &dates, &assignments, result)?;
+        margins.insert(&floor.node, margin);
     }
     recommend::run(
         snapshot,
@@ -234,6 +236,7 @@ pub(crate) fn run(
         &assignments,
         &dates,
         &inputs.receipts,
+        margins,
         result,
     )?;
     Ok(())
