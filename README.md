@@ -7,7 +7,7 @@ Material requirements planning (MRP) determines what to buy, make or move and on
 ## Status
 
 This proof of concept (POC) implements Phase 1 and Phase 2 of the [MRP document](docs/plan/wamn_mrp_v2_3.md). Phase 3 and WASM fall outside its scope. PostgreSQL tables stand in for the [WAMN base catalog](docs/plan/wamn_schema_v0_101.md).
-All 789 workspace tests pass. The [regression suite](#regression-suite) covers 29 numbered scenarios and the fixes from the first external review and its follow-up.
+The workspace contains 801 tests. The [regression suite](#regression-suite) covers 29 numbered scenarios and the fixes from the first external review and its follow-up.
 
 ## Quick start
 
@@ -171,7 +171,7 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Production. Each new order creates component demand at its attainable start on the plant calendar. Isolated components retain the parent pool. Other components use the common pool.
 - Existing jobs. The engine reads remaining good output and open operation inputs, including manual lines. It never rebuilds those inputs from the current BOM.
 - Future jobs. From demand inside the calculation horizon, extraction follows matched hard allocations through every work order and transfer awaiting dispatch. It keeps the outstanding inputs and their reservations at each level.
-- Future inputs. Beyond the cutoff, these inputs can use dependable purchase receipts, purchase commitments and goods in transit through their need date. These later receipts stay out of ordinary demand matching and reorder calculations.
+- Future inputs. Under default 9, retained needs can use dependable receipts after the cutoff through their need date. These later receipts stay out of ordinary demand matching and reorder calculations.
 - Transfers. The source calendar controls dispatch, transit uses elapsed days and the destination calendar controls receipt. A zero-day transfer needs a shared working day within the 366-day search limit.
 - Transfer demand. Only units awaiting dispatch need origin stock, in the same pool on the dispatch date. A transfer from outside a simulation scope needs no local origin supply.
 - Scheduling. The engine works backward from need through destination processing and lead time. A required order start before Day 0 triggers `past_due_release` and forward scheduling from Day 0.
@@ -213,7 +213,7 @@ Include matching sales and buckets through the calculation cutoff plus each poli
 
 ## Regression suite
 
-`cargo test --workspace` passes 430 tests in `mrp-core` and 359 in `wamn-mrp`. These counts include five documentation tests. The command reports zero failures and zero ignored tests.
+`cargo test -- --list` lists 433 tests in `mrp-core` and 368 in `wamn-mrp`. These counts include five documentation tests.
 These groups cover the first external review and the final corrections.
 
 - Planning. `plan` and `propagate` cover priority for each split lot, stock for overdue operations and production time without material inputs. `regression` covers deferrals across weekends, safety stock until deferred availability and displaced receipts through conversion.
@@ -369,7 +369,7 @@ The MRP document or an explicit user decision sets these rules.
 | 6b | Split size | If a split exceeds 10,000 lots, the planner returns an error. The limit includes all FOQ repetitions. | quantities |
 | 7 | Source interval | Both effective and expiration dates count as eligible days. Even a single shared day can make two routes ambiguous. | dates, coverage |
 | 8 | Phantom rows | Each phantom keeps an intermediate requirement without pegs. Its children inherit demand and supply links, its leaves determine coverage and risk, and acceptance freezes only the leaves. | coverage, commitments |
-| 9 | Proposal surplus | Proposal surplus stays available from its attainable date, even beyond the cutoff. Hard allocations from demand inside the horizon retain work order inputs and transfer dispatches. Planned orders pegged to these needs retain their inputs too. Each retained need takes eligible receipts after the cutoff before free stock or other ordinary supply. Only dependable free receipts available by the need date qualify. Eligible receipts include purchases, work orders, transfers in transit or awaiting dispatch, and purchase, work and transfer commitments. For work and transfers awaiting dispatch, first load all outstanding inputs or the origin dispatch. Apply the same rule to those needs at each level. These receipts stay out of ordinary matching, safety stock and ROP. | quantities, dates, coverage |
+| 9 | Proposal surplus | Proposal surplus stays available from its attainable date, even beyond the cutoff. Hard allocations from demand inside the horizon retain work order inputs and transfer dispatches. Planned orders pegged to these needs retain their inputs too. Each retained need takes eligible receipts after the cutoff before free stock or other ordinary supply. Only dependable free receipts available by the need date qualify. Eligible receipts include purchases, purchase commitments and goods in transit. Work commitments, transfer commitments, open work orders and transfers awaiting dispatch qualify only after extraction loads all their outstanding inputs. Work order input lines, commitment lines and dispatch requirements at the origin site become retained needs. Apply the same rule to those needs at each level. At a node with no retained need, the planner excludes these receipts after the cutoff. These receipts stay out of ordinary matching, safety stock and ROP. | quantities, dates, coverage |
 | 10 | Distant receipts | Extraction retains open receipts beyond the cutoff for review. The planner issues no excess advice for unused balances beyond the cutoff. | none |
 | 11 | Uncertain balances | If the pool generates proposals or leaves demand unassigned, unused uncertain supply gets `review_displaced_receipt`. Otherwise normal excess rules apply, including hard floor protection. | none |
 | 12 | Engineering and reservations | Blocked reservations remain uncovered and trigger `blocked_reservation`. Only unassigned demand enters `engineering_hold`, so uncertain hard assignments receive no duplicate hold. | coverage, allocation |
@@ -407,7 +407,7 @@ The MRP document or an explicit user decision sets these rules.
 | 42 | Reorder timing | ROP runs once after hard matching and before soft assignment. It adds dependable unreserved receipts through the cutoff to free stock and subtracts remaining demand due through Day 0. It excludes uncertain, undated and later receipts and creates no separate safety refill. | quantities, dates, coverage |
 | 43 | Reserve priority | Dependable free receipts count once through the attainable refill date. Before explosion, each split lot inherits the priority and rank of its first regular peg. At equal dates and priorities, pure reserve lots rank last. | quantities, dates, coverage, allocation |
 | 44a | Fence and advice | A fence of N calendar days keeps automatic releases on or after Day 0 + N and preserves required dates. Existing supply wins ties, and advice leaves orders, reservations and coverage unchanged. | dates, coverage, allocation, commitments |
-| 44b | Advice details | Without a working receipt date on or after Day 0, the planner omits advice. Expedite advice asks planners to shorten supply time, so lead time and remaining production duration do not limit it. Advice respects reservations and leaves netting dates unchanged. Each deferral must protect the hard floor together with earlier deferrals. Only free units count from original availability through the day before deferred availability. | dates, quantities, coverage |
+| 44b | Advice details | Without a working receipt date on or after Day 0, the planner omits advice. For purchases and work orders, expedite advice asks planners to shorten supply time. Lead time and remaining production duration do not limit these requests. For a transfer awaiting dispatch, the route calendars must allow dispatch, transit and receiving to finish by the need date. Otherwise the planner omits expedite advice. Advice respects reservations and leaves netting dates unchanged. Each deferral must protect the hard floor together with earlier deferrals. Only free units count from original availability through the day before deferred availability. | dates, quantities, coverage |
 | 45a | Fulfillment attribution | Extraction attributes cumulative fulfillment once, first to closed releases, then to open releases, then to the line remainder. Each release group uses schedule order. | quantities, dates |
 | 45b | Forecast cutoff | Matching uses the full forecast history. It includes sales and buckets through `calc_horizon_date + forecast_consume_back_days`. Only eligible positive residuals from `as_of_date - forecast_consume_back_days` through `calc_horizon_date` create forecast requirements. | quantities, dates |
 | 45c | Policy units | Section 3.1 defines policy quantities in the base unit of each item family. | quantities |
@@ -440,7 +440,7 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 
 - The plan assumes unlimited capacity, fixed lead times and one effective route. It reports delays without repeating the planning pass.
 - Retention. The engine cannot prune a terminal run with output rows. The guards protect immutable output without a blanket `DELETE` exception.
-- Future work orders. Beyond the cutoff, extraction keeps input demand only along matched hard allocations from current demand. Other future reservations still withhold supply. A cancelled allocation cannot hide a required input whose gross quantity rounds to zero.
+- Future work orders. Beyond the cutoff, extraction follows hard allocations from current demand and retains the inputs of eligible production and transfer receipts. Other future reservations still withhold supply. A cancelled allocation cannot hide a required input whose gross quantity rounds to zero.
 - Overdue operations. Opening stock counts as on time for input coverage, and its peg stays undated. For job completion, the planner counts working days from the input need date to Day 0 as delay.
 - Scrap exhaustion. An order calls for 10 outputs and 11 gross input units. After the plant builds 5 outputs and consumes all 11 input units, the remaining 5 outputs show zero input demand. If the job needs more material, record it on the work order.
 - The lot splitter rejects more than 10,000 lots per split.
