@@ -69,9 +69,9 @@ pub(super) struct PoolState<'a> {
     pub(super) queue: VecDeque<SupplyRef>,
     /// External receipts without reliable dates, still available to hard matches.
     pub(super) uncertain: Vec<SupplyRef>,
-    /// Inputs retained beyond the cutoff for hard-allocated jobs.
-    pub(super) future_inputs: BTreeSet<&'a DemandRef>,
-    /// Independent receipts for retained future inputs only. Never part of stock policy.
+    /// Needs beyond the cutoff on a retained dependency chain.
+    pub(super) future_inputs: BTreeSet<ReqId>,
+    /// Independent receipts through the last retained need. Excluded from ROP.
     pub(super) beyond_horizon: VecDeque<SupplyRef>,
 }
 
@@ -164,7 +164,7 @@ impl<'a> PoolState<'a> {
     pub(super) fn future_receipt_first(&self, need: &Requirement) -> bool {
         self.beyond_horizon.front().is_some_and(|next| {
             self.supplies[next].netting_date <= Some(need.need_date)
-                && self.future_inputs.contains(&need.demand)
+                && self.future_inputs.contains(&need.id)
                 && self.queue.front().is_none_or(|head| {
                     self.supplies[next].queue_key(next) < self.supplies[head].queue_key(head)
                 })
@@ -239,7 +239,7 @@ pub(super) fn group<'a>(
     snapshot: &'a PlanningSnapshot,
     graph: &SourcingGraph,
     calendars: &CalendarIndex<'_>,
-) -> Result<PendingNodes<'a>, PlanError> {
+) -> Result<(PendingNodes<'a>, BTreeSet<EnabledSupply>), PlanError> {
     let mut pending = graph
         .order
         .iter()
@@ -303,26 +303,27 @@ pub(super) fn group<'a>(
     }
 
     let demands: BTreeMap<_, _> = snapshot.demands.iter().map(|d| (&d.demand, d)).collect();
-    let mut reserved_jobs = BTreeSet::new();
+    let mut roots = Vec::new();
+    let mut upstream = BTreeMap::<_, Vec<_>>::new();
     for allocation in &snapshot.hard_allocations {
         // Validation guarantees both endpoints belong to the same pool.
         let demand = demands[&allocation.demand];
         if let Some(pool) = pool_mut(&mut pending, &demand.node) {
             pool.allocations.push(allocation);
-            // Extraction retains future inputs and dispatches along hard
-            // dependencies. A future sale alone does not extend coverage.
-            let retained = demand.need_date <= snapshot.calc_horizon_date
-                || matches!(
-                    demand.demand,
-                    DemandRef::WorkOrderOperationLine(_) | DemandRef::TransferOrderLine(_)
-                );
-            if retained
-                && let SupplyRef::External {
-                    kind: SupplyKind::WorkOrder,
-                    id,
-                } = &allocation.supply
-            {
-                reserved_jobs.insert(id);
+            let SupplyRef::External { kind, id } = &allocation.supply else {
+                continue;
+            };
+            let supplier = match kind {
+                SupplyKind::WorkOrder => EnabledSupply::WorkOrder(id.clone()),
+                SupplyKind::TransferAwaitingDispatch => {
+                    EnabledSupply::TransferAwaitingDispatch(id.clone())
+                }
+                _ => continue,
+            };
+            if demand.need_date <= snapshot.calc_horizon_date {
+                roots.push(supplier);
+            } else if let Some(parent) = &demand.enables_supply {
+                upstream.entry(parent).or_default().push(supplier);
             }
         }
     }
@@ -333,13 +334,6 @@ pub(super) fn group<'a>(
             continue;
         }
         if let Some(pool) = pool_mut(&mut pending, &demand.node) {
-            if demand.need_date > snapshot.calc_horizon_date
-                && matches!(demand.demand, DemandRef::WorkOrderOperationLine(_))
-                && let Some(EnabledSupply::WorkOrder(id)) = &demand.enables_supply
-                && reserved_jobs.contains(id)
-            {
-                pool.future_inputs.insert(&demand.demand);
-            }
             pool.demands.push((*demand).clone().into());
         }
     }
@@ -358,5 +352,14 @@ pub(super) fn group<'a>(
         });
         pool.index_supplies(snapshot.calc_horizon_date);
     }
-    Ok(pending)
+    // A future allocation continues a chain but cannot start one. Visit
+    // each order once, even for shared inputs and dependency cycles.
+    let mut retained = BTreeSet::new();
+    while let Some(order) = roots.pop() {
+        if let Some(suppliers) = upstream.remove(&order) {
+            roots.extend(suppliers);
+        }
+        retained.insert(order);
+    }
+    Ok((pending, retained))
 }

@@ -1,6 +1,6 @@
 //! Chronological assignment and replenishment (section 4.3, item 4).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 
 use chrono::NaiveDate;
@@ -11,9 +11,9 @@ use super::{
     state::{DemandRank, PoolState, SupplyBalance},
 };
 use crate::{
-    AllocationKind, ExtKey, ItemPlanningPolicy, ItemSource, LotSizingRule, OrderType, Pegging,
-    PlanError, PlannedOrder, PoolNodeKey, ProposalId, Requirement, SourceType, SupplyRef,
-    TriggerKind,
+    AllocationKind, EnabledSupply, ExtKey, ItemPlanningPolicy, ItemSource, LotSizingRule,
+    OrderType, Pegging, PlanError, PlannedOrder, PoolNodeKey, ProposalId, Requirement, SourceType,
+    SupplyRef, TriggerKind,
     lot_sizing::{self, LotBounds},
     qty,
     schedule::{CalendarIndex, Route, Schedule},
@@ -87,6 +87,7 @@ pub(super) fn run(
             requirement,
             open: pool.open_qty[&requirement.id],
             pegs: &mut result.peggings,
+            retained_orders: &mut plan.retained_orders,
         };
         if need.open.is_zero() {
             continue;
@@ -108,7 +109,7 @@ pub(super) fn run(
                         date,
                         &result.requirements[i + 1..requirements.end],
                         pool,
-                        0,
+                        (0, 0),
                     )?,
                     Trigger {
                         node: &requirement.node,
@@ -148,6 +149,7 @@ struct Need<'a> {
     requirement: &'a Requirement,
     open: Decimal,
     pegs: &'a mut Vec<Pegging>,
+    retained_orders: &'a mut BTreeSet<EnabledSupply>,
 }
 
 impl Need<'_> {
@@ -173,6 +175,10 @@ impl Need<'_> {
             // Explosion uses the whole lot. The first regular peg in need order
             // sets its priority, even when part of the refill stays in reserve.
             if let SupplyRef::Planned(id) = key {
+                if pool.future_inputs.contains(&self.requirement.id) {
+                    self.retained_orders
+                        .insert(EnabledSupply::PlannedOrder(*id));
+                }
                 let priority = pool.requirement_priority[&self.requirement.id];
                 let lot = pool.proposal_priority.entry(*id).or_insert(priority);
                 if lot.1 == DemandRank::SafetyStockRefill && priority.1 == DemandRank::Regular {
@@ -308,22 +314,27 @@ impl Replenishment<'_> {
         // Count free receipts through the refill due date, leaving them
         // available to subsequent needs and out of the POQ lookahead.
         let mut gap = policy.safety_stock_qty;
+        let mut net_through =
+            |limit, queue: &VecDeque<SupplyRef>, counted: &mut usize| -> Result<bool, PlanError> {
+                while let Some(key) = queue.get(*counted) {
+                    let balance = &pool.supplies[key];
+                    if balance.netting_date > Some(limit) {
+                        break;
+                    }
+                    *counted += 1;
+                    if balance.remaining_qty >= gap {
+                        return Ok(true);
+                    }
+                    gap = qty::checked_sub(gap, balance.remaining_qty)?;
+                }
+                Ok(false)
+            };
+        // Later independent receipts are eligible only through the need date.
         let mut counted = 0;
-        let mut net_through = |limit| -> Result<bool, PlanError> {
-            while let Some(key) = pool.queue.get(counted) {
-                let balance = &pool.supplies[key];
-                if balance.netting_date > Some(limit) {
-                    break;
-                }
-                counted += 1;
-                if balance.remaining_qty >= gap {
-                    return Ok(true);
-                }
-                gap = qty::checked_sub(gap, balance.remaining_qty)?;
-            }
-            Ok(false)
-        };
-        if net_through(day)? {
+        let mut counted_future = 0;
+        if net_through(day, &pool.queue, &mut counted)?
+            || net_through(day, &pool.beyond_horizon, &mut counted_future)?
+        {
             return Ok(());
         }
         let earliest = self
@@ -334,7 +345,7 @@ impl Replenishment<'_> {
         } else {
             self.schedule(day)?
         };
-        if net_through(schedule.available_date)? {
+        if net_through(schedule.available_date, &pool.queue, &mut counted)? {
             return Ok(());
         }
         self.propose(
@@ -345,7 +356,7 @@ impl Replenishment<'_> {
                 day,
                 &plan.result.requirements[following],
                 pool,
-                counted,
+                (counted, counted_future),
             )?,
             Trigger {
                 node,
@@ -365,7 +376,7 @@ impl Replenishment<'_> {
         day: NaiveDate,
         following: &[Requirement],
         pool: &PoolState<'_>,
-        counted: usize,
+        (counted, counted_future): (usize, usize),
     ) -> Result<Vec<Decimal>, PlanError> {
         let policy = self.policy;
         match policy.lot_sizing_rule {
@@ -393,6 +404,7 @@ impl Replenishment<'_> {
                 let mut future = pool
                     .beyond_horizon
                     .iter()
+                    .skip(counted_future)
                     .map(|key| {
                         let balance = &pool.supplies[key];
                         (balance.netting_date, balance.remaining_qty)
@@ -412,7 +424,7 @@ impl Replenishment<'_> {
                     // Only the portion covering a retained input can reduce the
                     // lot. Keep any balance for the next such input in the window.
                     let mut open = pool.open_qty[&row.id];
-                    if pool.future_inputs.contains(&row.demand) {
+                    if pool.future_inputs.contains(&row.id) {
                         while open > Decimal::ZERO
                             && let Some((date, left)) = future.peek_mut()
                             && *date <= Some(row.need_date)

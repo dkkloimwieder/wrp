@@ -1,14 +1,14 @@
 //! Parent-first netting of the pools in a validated sourcing graph.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use chrono::{Days, NaiveDate};
 use rust_decimal::Decimal;
 
 use crate::{
-    BomComponentLine, DemandRef, ExtKey, ItemPlanningPolicy, ItemSource, PlanError, PlanningMethod,
-    PlanningResult, PlanningSnapshot, PoolNodeKey, ProposalId, ReqId, Requirement,
+    BomComponentLine, DemandRef, EnabledSupply, ExtKey, ItemPlanningPolicy, ItemSource, PlanError,
+    PlanningMethod, PlanningResult, PlanningSnapshot, PoolNodeKey, ProposalId, ReqId, Requirement,
     SafetyStockPolicy, SupplyOccurrence, SupplyRef,
     graph::{self, SourcingGraph},
     schedule::CalendarIndex,
@@ -32,6 +32,7 @@ struct PlanState<'a> {
     as_of_date: NaiveDate,
     calc_horizon_date: NaiveDate,
     pending: state::PendingNodes<'a>,
+    retained_orders: BTreeSet<EnabledSupply>,
     result: PlanningResult,
     requirement_keys: BTreeMap<ReqId, String>,
     next_requirement: ReqId,
@@ -205,6 +206,7 @@ pub(crate) fn run<'a>(
                     unassigned: pool
                         .queue
                         .iter()
+                        .chain(&pool.beyond_horizon)
                         .map(|key| (key.clone(), pool.supplies[key].remaining_qty))
                         .collect(),
                 });
@@ -247,10 +249,12 @@ impl<'a> PlanState<'a> {
         graph: &SourcingGraph,
         calendars: &CalendarIndex<'_>,
     ) -> Result<Self, PlanError> {
+        let (pending, retained_orders) = state::group(snapshot, graph, calendars)?;
         Ok(Self {
             as_of_date: snapshot.as_of_date,
             calc_horizon_date: snapshot.calc_horizon_date,
-            pending: state::group(snapshot, graph, calendars)?,
+            pending,
+            retained_orders,
             requirement_keys: BTreeMap::new(),
             result: PlanningResult {
                 requirements: Vec::with_capacity(snapshot.demands.len()),
@@ -277,6 +281,7 @@ impl<'a> PlanState<'a> {
             .unwrap_or(NaiveDate::MIN);
         let forecast_window = first_bucket..=self.calc_horizon_date;
         let first = self.result.requirements.len();
+        let mut last_retained = None;
         for pending in pool.demands.drain(..) {
             // Buckets outside the window participate only in matching. Later
             // sales still need a requirement if the caller supplied a lock.
@@ -299,7 +304,17 @@ impl<'a> PlanState<'a> {
             }
             let priority = (pending.occurrence.priority, pending.rank);
             let basis = pending.basis;
+            let retained = date > self.calc_horizon_date
+                && pending
+                    .occurrence
+                    .enables_supply
+                    .as_ref()
+                    .is_some_and(|order| self.retained_orders.contains(order));
             let id = self.add_requirement(pending);
+            if retained {
+                pool.future_inputs.insert(id);
+                last_retained = Some(date);
+            }
             if policy.phantom {
                 pool.phantom_basis.insert(id, basis);
             }
@@ -307,6 +322,10 @@ impl<'a> PlanState<'a> {
             pool.requirement_priority.insert(id, priority);
         }
         let requirements = first..self.result.requirements.len();
+        // The floor can use the same receipts as the retained needs in this
+        // pool. Ordinary needs still draw only from the regular queue.
+        pool.beyond_horizon
+            .retain(|key| pool.supplies[key].netting_date <= last_retained);
         if !policy.phantom {
             hard::pre_match(
                 pool,
@@ -400,6 +419,7 @@ mod tests {
             &graph::build(snapshot)?,
             &CalendarIndex::new(snapshot)?,
         )
+        .map(|(pending, _)| pending)
     }
 
     fn pool<'a, 's>(
