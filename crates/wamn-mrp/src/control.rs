@@ -3,9 +3,8 @@
 //! A session lock spans the authoritative run. The shorter admission transaction
 //! locks the control row first, leaving acceptance free to proceed during planning.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use sqlx::{Connection, PgConnection, PgPool};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::{Error, ExtractOptions, Extracted, error};
@@ -43,8 +42,18 @@ pub struct RunHandle {
     run_id: Uuid,
     admission_seq: i64,
     options: RunOptions,
-    snapshot_recorded: AtomicBool,
+    pub(crate) stage: Mutex<RunStage>,
     session: Option<PgConnection>,
+}
+
+// Lock after the database row and hold through COMMIT. Another caller can
+// acquire the row lock before the committing task receives the acknowledgement.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RunStage {
+    Admitted,
+    SnapshotCommitPending,
+    SnapshotRecorded,
+    Persisted,
 }
 
 impl RunHandle {
@@ -140,7 +149,7 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
         run_id,
         admission_seq,
         options: options.clone(),
-        snapshot_recorded: AtomicBool::new(false),
+        stage: Mutex::new(RunStage::Admitted),
         // Allow even a single-connection pool to service subsequent stages.
         session: (!simulation).then(|| conn.detach()),
     })
@@ -170,7 +179,7 @@ async fn admit_authoritative(db: &mut PgConnection) -> Result<(i64, i64), Error>
     Ok((seq, base))
 }
 
-async fn lock_running(db: &mut PgConnection, id: Uuid) -> Result<(), Error> {
+pub(crate) async fn lock_running(db: &mut PgConnection, id: Uuid) -> Result<(), Error> {
     let status: String = sqlx::query_scalar("SELECT status FROM mrp_run WHERE id = $1 FOR UPDATE")
         .bind(id)
         .fetch_optional(db)
@@ -209,7 +218,8 @@ pub(crate) async fn record_snapshot(
     lock_running(&mut tx, run.run_id).await?;
     // The run has one handle. Its provisional values can equal the final ones,
     // so checking the columns cannot distinguish the first update from a retry.
-    if run.snapshot_recorded.load(Ordering::SeqCst) {
+    let mut stage = run.stage.lock().await;
+    if *stage != RunStage::Admitted {
         return Err(error::snapshot_already_recorded(run.run_id));
     }
     write()?;
@@ -223,10 +233,10 @@ pub(crate) async fn record_snapshot(
     .bind(&run.options.snapshot_uri)
     .execute(&mut *tx)
     .await?;
-    // Seal the handle before COMMIT releases the row lock to another caller.
-    // An uncertain commit outcome must not allow a different snapshot on retry.
-    run.snapshot_recorded.store(true, Ordering::SeqCst);
+    // An uncertain commit must allow neither a different snapshot nor persistence.
+    *stage = RunStage::SnapshotCommitPending;
     tx.commit().await?;
+    *stage = RunStage::SnapshotRecorded;
     Ok(())
 }
 

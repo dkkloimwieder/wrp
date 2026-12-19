@@ -4,12 +4,14 @@ pub mod control;
 mod error;
 pub mod extract;
 pub mod ops;
+pub mod persist;
 pub mod run;
 pub mod snapshot_file;
 
 pub use control::{RunHandle, RunKind, RunOptions, admit, fail, update_after_extract};
 pub use error::Error;
 pub use extract::{ExtractOptions, Extracted, extract};
+pub use persist::{PersistSummary, persist};
 
 use rust_decimal::Decimal;
 

@@ -61,11 +61,11 @@ pub struct Extracted {
     pub warnings: Vec<String>,
 }
 
-fn key(id: Uuid) -> ExtKey {
+pub(crate) fn key(id: Uuid) -> ExtKey {
     ExtKey(id.to_string())
 }
 
-fn node(item: Uuid, site: Uuid, pool: Uuid) -> PoolNodeKey {
+pub(crate) fn node(item: Uuid, site: Uuid, pool: Uuid) -> PoolNodeKey {
     PoolNodeKey {
         item_id: key(item),
         site_location_id: key(site),
