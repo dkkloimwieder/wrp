@@ -343,7 +343,6 @@ The affects column lists planning effects. Advice alone changes no assignments o
 
 ### Defaults for explicit review
 
-- Default 2. If a line, release or operation lacks a date, decide which timestamp takes precedence.
 - Default 5. Decide which WAMN commands must post balances, move reservations and record inventory history together.
 - Default 6a. Decide whether earlier lots take the surplus first.
 - Default 6b. Decide whether 10,000 lots suffice for one split.
@@ -382,6 +381,7 @@ The MRP document or an explicit user decision sets these rules.
 | No. | Default | Behavior | Affects |
 | ---: | --- | --- | --- |
 | 1 | Demand priority | Extraction assigns external demand priority zero. After hard reservations, the planner sorts by need date, ascending priority and stable identity. | allocation |
+| 2 | Date sources | Releases use `scheduled_at`, lines prefer `promised_at` over `requested_at`, and jobs prefer `planned_end_at` over `required_completion_at`. Transfers use `dispatch_at` and `delivery_at`. Work inputs use the operation start, then the job start. For undated demand, extraction uses Day 0 and reservation rollover uses the local posting date. | dates, coverage, allocation |
 | 3 | Overdue supply | An open physical receipt before Day 0 without a credible revised arrival date counts as uncertain. Reservations remain, but free uncertain units neither prevent replacement nor increase inventory position. | dates, coverage, allocation, quantities |
 | 4 | Base units | Extraction converts quantities to the family base unit before aggregation. Allocations require compatible units and exact conversion, including both the transferred quantity and the remainder of a split reservation. | quantities, allocation |
 | 16 | Conservation | Internal assertions panic on a violation of supply or demand totals. Invalid inputs and arithmetic failures return errors. | none |
@@ -407,7 +407,6 @@ These rules fill gaps in the documents or select how to implement a broader rule
 
 | No. | Default | Behavior | Affects |
 | ---: | --- | --- | --- |
-| 2 | Date sources | Releases use `scheduled_at`, lines prefer `promised_at` over `requested_at`, and jobs prefer `planned_end_at` over `required_completion_at`. Transfers use `dispatch_at` and `delivery_at`, and inputs use operation start, job start or Day 0 in order. | dates, coverage |
 | 6a | Lot order | When a source sets a maximum, each lot starts at its legal minimum. The planner fills earlier lots first, with or without an order multiple. | quantities |
 | 7 | Source interval | Both effective and expiration dates count as eligible days. Even a single shared day can make two routes ambiguous. | dates, coverage |
 | 8 | Phantom rows | Each phantom retains one requirement without pegs, and its children preserve the demand and supply links. The children determine coverage, and acceptance freezes only leaves. | coverage, commitments |

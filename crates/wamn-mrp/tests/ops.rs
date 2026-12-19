@@ -1267,6 +1267,65 @@ async fn a_case_reservation_splits_only_at_representable_quantities(pool: PgPool
     Ok(())
 }
 
+async fn check_undated_rollover(p: &Purchase, demand: Demand) -> TestResult {
+    let pool = &p.f.pool;
+    sqlx::query("UPDATE purchase_order_line SET ordered_quantity = 2 WHERE id = $1")
+        .bind(p.line)
+        .execute(pool)
+        .await?;
+    let dated = p.reserve(10, 1, 5, None).await?;
+    let undated =
+        p.f.lock(
+            p.allocation,
+            20,
+            p.item,
+            Supply::Purchase(p.line, None),
+            demand,
+            1,
+        )
+        .await?;
+
+    let mut receipt = p.receipt(1);
+    receipt.receipt_at = at(0);
+    let result = receive_po_line(pool, receipt).await?;
+    assert_eq!(result.rolled.len(), 1);
+    assert_eq!(
+        lock_state(pool, undated).await?.0,
+        "rolled_over",
+        "undated demand must receive the D0 stock before the D5 sale"
+    );
+    assert_eq!(result.rolled[0].inbound_id, undated);
+    assert_eq!(lock_state(pool, dated).await?.0, "active");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn rollover_uses_posting_date_for_an_undated_sale(pool: PgPool) -> TestResult {
+    let p = purchase(&pool).await?;
+    let sale = p.f.sales_line(p.sales, 20, p.item, 1, 0, 0).await?;
+    sqlx::query(
+        "UPDATE sales_order_line SET promised_at = NULL, requested_at = NULL WHERE id = $1",
+    )
+    .bind(sale)
+    .execute(&pool)
+    .await?;
+    check_undated_rollover(&p, Demand::Sales(sale, None)).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn rollover_uses_posting_date_for_an_undated_transfer_dispatch(pool: PgPool) -> TestResult {
+    let p = purchase(&pool).await?;
+    let mut dest = p.f.clone();
+    dest.site = p.f.site("remote", p.f.site.subsidiary, 127).await?;
+    let transfer = dest.transfer_order("TO", p.f.site.id, 0, 8).await?;
+    sqlx::query("UPDATE transfer_order SET dispatch_at = NULL WHERE id = $1")
+        .bind(transfer)
+        .execute(&pool)
+        .await?;
+    let line = dest.transfer_line(transfer, 10, p.item, 1, 0, 0).await?;
+    check_undated_rollover(&p, Demand::Transfer(line)).await
+}
+
 async fn reserve_input_without_operation_start(p: &Purchase) -> sqlx::Result<(Uuid, Uuid)> {
     let assembly = p.f.item("assembly").await?;
     let wo = p.f.work_order("WO", assembly, 5, 0, 1, 6).await?;

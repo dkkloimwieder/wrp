@@ -6,8 +6,8 @@
 //! together, allocation lines, then source inventory.
 //! Each set is locked in ID order. Rollover locks allocation headers in ID order
 //! before assigning new line numbers. Demand priority uses need dates in the
-//! planning timezone, with undated demands last, then creation timestamp and ID.
-//! Work inputs use the operation start, then the work order start, then the posting date.
+//! planning timezone, then creation timestamp and ID. Work inputs use the
+//! operation start, then the work order start. Undated demand uses the local posting date.
 //!
 //! The catalog tracks release receipts through receipt lines until it adds a
 //! release received total. Builds post balances directly. There are no build
@@ -623,10 +623,9 @@ async fn rollover(
          LEFT JOIN transfer_order x ON x.id = t.transfer_order_id
          WHERE l.id = ANY($2)
          ORDER BY p.scheduled_at, p.release_number, p.id,
-                  (CASE WHEN i.id IS NOT NULL
-                        THEN COALESCE(o.planned_start_at, w.planned_start_at, $1::timestamptz)
-                        ELSE COALESCE(r.scheduled_at, s.promised_at, s.requested_at, x.dispatch_at)
-                   END AT TIME ZONE $3::text)::date NULLS LAST,
+                  (COALESCE(r.scheduled_at, s.promised_at, s.requested_at, x.dispatch_at,
+                            o.planned_start_at, w.planned_start_at, $1::timestamptz)
+                   AT TIME ZONE $3::text)::date,
                   l.created_at, l.id"
     ))
     .bind(at)
