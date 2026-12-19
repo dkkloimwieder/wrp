@@ -294,6 +294,76 @@ async fn future_jobs_propagate_a_component_shortage_through_each_hard_allocation
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn scoped_simulation_stops_at_the_inbound_transfer(pool: PgPool) -> Result<()> {
+    let a = Fixture::new(pool.clone()).await?;
+    let mut b = a.clone();
+    b.site = a.site("B", a.subsidiary("B").await?, 127).await?;
+    let item = a.item("part").await?;
+    a.buy(item, 0).await?;
+    let sale = a
+        .sales_line(a.sales_order("sale").await?, 1, item, 1, 0, 1)
+        .await?;
+    let inbound = a.transfer_order("BA", b.site.id, 5, 6).await?;
+    let ba = a.transfer_line(inbound, 1, item, 1, 0, 0).await?;
+    let outbound = b.transfer_order("AB", a.site.id, 3, 4).await?;
+    let ab = b.transfer_line(outbound, 1, item, 1, 0, 0).await?;
+    let lock = a
+        .lock(
+            a.allocation("sale-lock").await?,
+            1,
+            item,
+            Supply::Transfer(ba),
+            Demand::Sales(sale, None),
+            1,
+        )
+        .await?;
+    b.lock(
+        b.allocation("dispatch-lock").await?,
+        1,
+        item,
+        Supply::Transfer(ab),
+        Demand::Transfer(ba),
+        1,
+    )
+    .await?;
+
+    let mut opts = options();
+    opts.kind = RunKind::Simulation;
+    opts.extract.scope_subsidiary_id = Some(a.site.subsidiary);
+    opts.extract.display_horizon_days = 1;
+    let outcome = run(&pool, &opts).await?;
+    assert_eq!(outcome.status, RunStatus::Completed);
+    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    let cutoff: NaiveDate =
+        sqlx::query_scalar("SELECT calc_horizon_date FROM mrp_run WHERE id = $1")
+            .bind(outcome.run_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(cutoff, day(1));
+    let result = load_run(&pool, outcome.run_id).await?;
+    check_sale(
+        &result,
+        sale,
+        &[(
+            external(SupplyKind::TransferAwaitingDispatch, ba),
+            1,
+            Some(lock),
+        )],
+    )?;
+    assert_eq!(
+        result.planned_orders.len(),
+        0,
+        "the D3 dispatch must not trigger a purchase in A"
+    );
+    assert!(
+        result
+            .requirement(&DemandRef::TransferOrderLine(key(ab)))
+            .is_none()
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn converting_an_unstarted_job_keeps_the_full_production_duration(
     pool: PgPool,
 ) -> Result<()> {

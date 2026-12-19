@@ -10,8 +10,9 @@
 //! any unused protection becomes available at the original FIFO position,
 //! subject to the remaining explicit requests for that release.
 //!
-//! Follow matched reservations from current demand through every work order
-//! and transfer awaiting dispatch. Keep their inputs even after the cutoff.
+//! Follow matched reservations from current demand through work orders and
+//! transfers awaiting dispatch within scope. Keep their inputs even after
+//! the cutoff. A transfer from another subsidiary ends a scoped walk.
 //! Other demand beyond the calculation horizon still reserves supply. Its
 //! inventory stays hard or blocked, and its inbound quantities are deducted
 //! from the matched receipts. Future sales may still consume forecasts, but
@@ -22,8 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use mrp_core::{
-    DemandOccurrence, DemandRef, EnabledSupply, ExtKey, HardAllocation, PoolNodeKey, SupplyKind,
-    SupplyRef, qty,
+    DemandOccurrence, DemandRef, EnabledSupply, ExtKey, HardAllocation, PlanningSnapshot,
+    PoolNodeKey, SupplyKind, SupplyRef, qty,
 };
 use rust_decimal::Decimal;
 use sqlx::PgConnection;
@@ -215,23 +216,51 @@ struct Reservations<'a> {
     future_locks: Vec<HardAllocation>,
 }
 
-fn supplying_order(lock: &HardAllocation) -> Option<EnabledSupply> {
-    match &lock.supply {
-        SupplyRef::External {
-            kind: SupplyKind::WorkOrder,
-            id,
-        } => Some(EnabledSupply::WorkOrder(id.clone())),
-        SupplyRef::External {
-            kind: SupplyKind::TransferAwaitingDispatch,
-            id,
-        } => Some(EnabledSupply::TransferAwaitingDispatch(id.clone())),
-        // An in-transit leg no longer depends on origin stock.
-        _ => None,
-    }
-}
-
 impl Reservations<'_> {
-    fn required_orders(&self, current: &[HardAllocation]) -> BTreeSet<EnabledSupply> {
+    fn required_orders(&self, snapshot: &PlanningSnapshot) -> BTreeSet<EnabledSupply> {
+        // Matched demand shares the receiving site. Section 4.3 also requires
+        // the dispatch site to be local before we follow a transfer upstream.
+        let local_orders = snapshot.scope_subsidiary_id.as_ref().map(|scope| {
+            let sites: BTreeSet<_> = snapshot
+                .sites
+                .iter()
+                .filter(|site| &site.subsidiary_id == scope)
+                .map(|site| &site.site_location_id)
+                .collect();
+            snapshot
+                .supplies
+                .iter()
+                .filter(|row| sites.contains(&row.node.site_location_id))
+                .filter(|row| match row.kind {
+                    SupplyKind::WorkOrder => true,
+                    SupplyKind::TransferAwaitingDispatch => row
+                        .src_site_location_id
+                        .as_ref()
+                        .is_some_and(|src| sites.contains(src)),
+                    _ => false,
+                })
+                .map(|row| (row.kind, &row.id))
+                .collect::<BTreeSet<_>>()
+        });
+        let supplying_order = |lock: &HardAllocation| {
+            let SupplyRef::External { kind, id } = &lock.supply else {
+                return None;
+            };
+            if local_orders
+                .as_ref()
+                .is_some_and(|orders| !orders.contains(&(*kind, id)))
+            {
+                return None;
+            }
+            match kind {
+                SupplyKind::WorkOrder => Some(EnabledSupply::WorkOrder(id.clone())),
+                SupplyKind::TransferAwaitingDispatch => {
+                    Some(EnabledSupply::TransferAwaitingDispatch(id.clone()))
+                }
+                // An in-transit leg no longer depends on origin stock.
+                _ => None,
+            }
+        };
         // Pairing order need not follow the dependencies. Index only matched
         // quantities, from the order that needs an input to the order supplying it.
         let mut upstream = BTreeMap::<_, Vec<_>>::new();
@@ -242,7 +271,11 @@ impl Reservations<'_> {
                 upstream.entry(order).or_default().push(supplier);
             }
         }
-        let mut pending: Vec<_> = current.iter().filter_map(supplying_order).collect();
+        let mut pending: Vec<_> = snapshot
+            .hard_allocations
+            .iter()
+            .filter_map(supplying_order)
+            .collect();
         let mut required = BTreeSet::new();
         while let Some(order) = pending.pop() {
             // Consume each list once, even for shared inputs and cycles.
@@ -377,7 +410,7 @@ pub(super) async fn load(
     for claim in claims {
         pair(claim, &mut supplies, &mut demands, &mut reservations, data)?;
     }
-    let required = reservations.required_orders(&data.snapshot.hard_allocations);
+    let required = reservations.required_orders(&data.snapshot);
     for input in pending_inputs {
         if required.contains(&EnabledSupply::WorkOrder(key(input.work_order_id))) {
             data.snapshot.demands.push(input.into_demand()?);
