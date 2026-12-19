@@ -1,11 +1,70 @@
-//! Planning stages that combine database access with optional snapshot retention.
+//! End-to-end planning and optional snapshot retention.
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter};
 
+use mrp_core::{RunStatus, plan};
 use sqlx::PgPool;
+use uuid::Uuid;
 
-use crate::{Error, Extracted, RunHandle, control, error, extract, snapshot_file};
+use crate::{
+    Error, Extracted, PersistSummary, PublishOutcome, RunHandle, RunKind, RunOptions, control,
+    error, extract, persist, snapshot_file,
+};
+
+/// Committed outcome of a complete planning run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOutcome {
+    /// Ledger entry for the run.
+    pub run_id: Uuid,
+    /// Status at completion, including stale for a finished simulation.
+    pub status: RunStatus,
+    /// Authoritative admission number, or zero for a simulation.
+    pub admission_seq: i64,
+    /// Recoverable discrepancies reported during extraction.
+    pub warnings: Vec<String>,
+    /// Rows written to each output table.
+    pub counts: PersistSummary,
+}
+
+/// Admits, extracts, plans, persists and completes one run.
+///
+/// # Errors
+///
+/// Returns the original stage error. After admission, attempts to record the
+/// failure on the run even if the database connection was lost.
+pub async fn run(pool: &PgPool, options: &RunOptions) -> Result<RunOutcome, Error> {
+    let mut handle = control::admit(pool, options).await?;
+    let outcome = run_admitted(pool, &mut handle).await;
+    if let Err(error) = &outcome {
+        // A database failure may also prevent recording the original error.
+        let _ = control::fail(pool, &mut handle, &error.to_string()).await;
+    }
+    outcome
+}
+
+async fn run_admitted(pool: &PgPool, handle: &mut RunHandle) -> Result<RunOutcome, Error> {
+    let extracted = extract_for_run(pool, handle).await?;
+    let result = plan(&extracted.snapshot)?;
+    let counts = persist(pool, handle, &result).await?;
+    let status = match handle.options().kind {
+        RunKind::Authoritative => match control::publish(pool, handle).await? {
+            PublishOutcome::Published => RunStatus::Published,
+            PublishOutcome::Stale => RunStatus::Stale,
+        },
+        RunKind::Simulation => {
+            control::complete_simulation(pool, handle).await?;
+            RunStatus::Stale
+        }
+    };
+    Ok(RunOutcome {
+        run_id: handle.run_id(),
+        status,
+        admission_seq: handle.admission_seq(),
+        warnings: extracted.warnings,
+        counts,
+    })
+}
 
 /// Extracts inputs, optionally writes a local snapshot, and records its metadata.
 ///

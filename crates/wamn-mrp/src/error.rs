@@ -22,6 +22,10 @@ enum Kind {
     UnknownRun(uuid::Uuid),
     #[error("run {0} is {1}, expected running")]
     WrongRunStatus(uuid::Uuid, String),
+    #[error("run {0} must be {1}")]
+    RunKindMismatch(uuid::Uuid, &'static str),
+    #[error("run {0} requires final snapshot metadata and a persisted result")]
+    RunNotPersisted(uuid::Uuid),
     #[error("snapshot metadata for run {0} has already been recorded")]
     SnapshotAlreadyRecorded(uuid::Uuid),
     #[error("unknown or unrelated {0} {1}")]
@@ -87,6 +91,18 @@ pub(crate) fn unknown_run(id: uuid::Uuid) -> Error {
 
 pub(crate) fn wrong_run_status(id: uuid::Uuid, status: String) -> Error {
     capture(Kind::WrongRunStatus(id, status))
+}
+
+pub(crate) fn wrong_run_kind(id: uuid::Uuid, expected: crate::RunKind) -> Error {
+    let expected = match expected {
+        crate::RunKind::Authoritative => "authoritative",
+        crate::RunKind::Simulation => "a simulation",
+    };
+    capture(Kind::RunKindMismatch(id, expected))
+}
+
+pub(crate) fn run_not_persisted(id: uuid::Uuid) -> Error {
+    capture(Kind::RunNotPersisted(id))
 }
 
 pub(crate) fn snapshot_already_recorded(id: uuid::Uuid) -> Error {
@@ -181,6 +197,14 @@ impl Error {
     /// Returns whether the run has already left the running state.
     pub fn is_wrong_run_status(&self) -> bool {
         matches!(self.kind, Kind::WrongRunStatus(..))
+    }
+    /// Returns whether the operation requires the other kind of run.
+    pub fn is_wrong_run_kind(&self) -> bool {
+        matches!(self.kind, Kind::RunKindMismatch(..))
+    }
+    /// Returns whether completion was attempted before persistence committed.
+    pub fn is_run_not_persisted(&self) -> bool {
+        matches!(self.kind, Kind::RunNotPersisted(_))
     }
     /// Returns whether the run already recorded its snapshot metadata.
     pub fn is_snapshot_already_recorded(&self) -> bool {

@@ -8,10 +8,15 @@ pub mod persist;
 pub mod run;
 pub mod snapshot_file;
 
-pub use control::{RunHandle, RunKind, RunOptions, admit, fail, update_after_extract};
+pub use control::{
+    PublishOutcome, RunHandle, RunKind, RunOptions, admit, complete_simulation, fail, publish,
+    update_after_extract,
+};
 pub use error::Error;
 pub use extract::{ExtractOptions, Extracted, extract};
+pub use mrp_core::RunStatus;
 pub use persist::{PersistSummary, persist};
+pub use run::{RunOutcome, run};
 
 use rust_decimal::Decimal;
 

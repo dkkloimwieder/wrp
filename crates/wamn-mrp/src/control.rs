@@ -21,6 +21,15 @@ pub enum RunKind {
     Simulation,
 }
 
+/// Publication decision made under the planning control lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishOutcome {
+    /// The run is now the authoritative plan.
+    Published,
+    /// A newer publication or a different acceptance counter prevented publication.
+    Stale,
+}
+
 /// Caller-supplied inputs for one planning run.
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -179,16 +188,27 @@ async fn admit_authoritative(db: &mut PgConnection) -> Result<(i64, i64), Error>
     Ok((seq, base))
 }
 
-pub(crate) async fn lock_running(db: &mut PgConnection, id: Uuid) -> Result<(), Error> {
-    let status: String = sqlx::query_scalar("SELECT status FROM mrp_run WHERE id = $1 FOR UPDATE")
-        .bind(id)
-        .fetch_optional(db)
-        .await?
-        .ok_or_else(|| error::unknown_run(id))?;
-    if status != "running" {
-        return Err(error::wrong_run_status(id, status));
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct LockedRun {
+    status: String,
+    simulation: bool,
+    admission_seq: i64,
+    base_acceptance_seq: i64,
+}
+
+pub(crate) async fn lock_running(db: &mut PgConnection, id: Uuid) -> Result<LockedRun, Error> {
+    let row: LockedRun = sqlx::query_as(
+        "SELECT status, simulation, admission_seq, base_acceptance_seq
+         FROM mrp_run WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| error::unknown_run(id))?;
+    if row.status != "running" {
+        return Err(error::wrong_run_status(id, row.status));
     }
-    Ok(())
+    Ok(row)
 }
 
 /// Records the snapshot transaction's counter, calculation horizon and retained URI.
@@ -257,14 +277,109 @@ pub async fn fail(pool: &PgPool, run: &mut RunHandle, message: &str) -> Result<(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    release_lock(run).await;
+    Ok(())
+}
 
+async fn release_lock(run: &mut RunHandle) {
     if let Some(mut session) = run.session.take() {
-        // The failure is committed. Even if the backend disappeared, cleanup
-        // cannot undo that transition. Dropping this detached session closes it.
+        // The terminal state is committed. A lost session cannot undo it.
+        // Dropping this detached connection also closes it on unlock failure.
         let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
             .bind(AUTHORITATIVE_LOCK)
             .execute(&mut session)
             .await;
     }
+}
+
+async fn lock_for_completion(
+    db: &mut PgConnection,
+    run: &mut RunHandle,
+) -> Result<LockedRun, Error> {
+    let row = lock_running(db, run.run_id).await?;
+    if row.simulation != (run.options.kind == RunKind::Simulation) {
+        return Err(error::wrong_run_kind(run.run_id, run.options.kind));
+    }
+    // Persisted includes a committed metadata update, even for an empty plan.
+    if *run.stage.get_mut() != RunStage::Persisted {
+        return Err(error::run_not_persisted(run.run_id));
+    }
+    Ok(row)
+}
+
+async fn finish(db: &mut PgConnection, id: Uuid, status: &str) -> Result<(), Error> {
+    sqlx::query("UPDATE mrp_run SET status = $2, completed_at = now() WHERE id = $1 RETURNING id")
+        .bind(id)
+        .bind(status)
+        .fetch_one(db)
+        .await?;
+    Ok(())
+}
+
+/// Publishes a persisted authoritative run or marks it stale under section 4.5.
+///
+/// Locks the control row before any run row. Both outcomes release the
+/// authoritative session lock after commit.
+///
+/// # Errors
+///
+/// Rejects simulations, missing or finished runs, incomplete runs and database failures.
+pub async fn publish(pool: &PgPool, run: &mut RunHandle) -> Result<PublishOutcome, Error> {
+    if run.options.kind != RunKind::Authoritative {
+        return Err(error::wrong_run_kind(run.run_id, RunKind::Authoritative));
+    }
+    let mut tx = pool.begin().await?;
+    let (prior, published, accepted): (Option<Uuid>, i64, i64) = sqlx::query_as(
+        "SELECT authoritative_run_id, published_admission_seq, last_acceptance_seq
+         FROM mrp_planning_control WHERE singleton_key FOR UPDATE",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let row = lock_for_completion(&mut tx, run).await?;
+    let outcome = if row.admission_seq > published && row.base_acceptance_seq == accepted {
+        sqlx::query(
+            "UPDATE mrp_planning_control SET authoritative_run_id = $1, published_admission_seq = $2
+             WHERE singleton_key RETURNING singleton_key",
+        )
+        .bind(run.run_id)
+        .bind(row.admission_seq)
+        .fetch_one(&mut *tx)
+        .await?;
+        finish(&mut tx, run.run_id, "published").await?;
+        if let Some(id) = prior {
+            sqlx::query(
+                "UPDATE mrp_run SET status = 'superseded'
+                 WHERE id = $1 AND status = 'published' RETURNING id",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        }
+        PublishOutcome::Published
+    } else {
+        finish(&mut tx, run.run_id, "stale").await?;
+        PublishOutcome::Stale
+    };
+    tx.commit().await?;
+    release_lock(run).await;
+    Ok(outcome)
+}
+
+/// Finishes a persisted simulation without locking or changing planning control.
+///
+/// Section 3.3 has no completed simulation status. A successful simulation
+/// uses `stale` with a completion timestamp and no error.
+///
+/// # Errors
+///
+/// Rejects authoritative runs, missing or finished runs, incomplete runs and database failures.
+pub async fn complete_simulation(pool: &PgPool, run: &mut RunHandle) -> Result<(), Error> {
+    if run.options.kind != RunKind::Simulation {
+        return Err(error::wrong_run_kind(run.run_id, RunKind::Simulation));
+    }
+    let mut tx = pool.begin().await?;
+    lock_for_completion(&mut tx, run).await?;
+    finish(&mut tx, run.run_id, "stale").await?;
+    tx.commit().await?;
     Ok(())
 }
