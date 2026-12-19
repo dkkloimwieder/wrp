@@ -3,6 +3,7 @@
 mod horizon;
 mod master;
 mod stock;
+mod work_orders;
 
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use mrp_core::{ExtKey, PlanningSnapshot};
@@ -54,9 +55,8 @@ fn key(id: Uuid) -> ExtKey {
     ExtKey(id.to_string())
 }
 
-/// Extracts master data and opening balances in one read-only, repeatable-read transaction.
+/// Extracts master data, stock and open work orders in one read-only, repeatable-read transaction.
 ///
-/// Supply and demand occurrences and allocation pairs are currently empty.
 /// Unresolved make routes are left for [mrp_core::validate] to report.
 ///
 /// # Errors
@@ -111,6 +111,7 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
         warnings: Vec::new(),
     };
     stock::load(&mut tx, options.snapshot_at, &mut data).await?;
+    work_orders::load(&mut tx, &options.timezone, &mut data.snapshot).await?;
     tx.commit().await?;
     Ok(data)
 }

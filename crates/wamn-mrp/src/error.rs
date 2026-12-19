@@ -36,6 +36,8 @@ enum Kind {
     Horizon,
     #[error("cannot compute planning horizon: {0}")]
     Scheduling(Box<mrp_core::PlanError>),
+    #[error("cannot schedule receipt: {0}")]
+    ReceiptSchedule(Box<mrp_core::PlanError>),
     #[error("database operation failed: {0}")]
     Database(sqlx::Error),
 }
@@ -95,6 +97,10 @@ pub(crate) fn scheduling(source: mrp_core::PlanError) -> Error {
     capture(Kind::Scheduling(Box::new(source)))
 }
 
+pub(crate) fn receipt_schedule(source: mrp_core::PlanError) -> Error {
+    capture(Kind::ReceiptSchedule(Box::new(source)))
+}
+
 impl Error {
     /// Returns whether a referenced row was missing or belonged to another document.
     pub fn is_unknown_id(&self) -> bool {
@@ -140,6 +146,10 @@ impl Error {
     pub fn is_invalid_horizon(&self) -> bool {
         matches!(self.kind, Kind::Horizon | Kind::Scheduling(_))
     }
+    /// Returns whether the site calendar prevented scheduling a receipt.
+    pub fn is_receipt_schedule_error(&self) -> bool {
+        matches!(self.kind, Kind::ReceiptSchedule(_))
+    }
     /// Returns whether the database driver reported a failure.
     pub fn is_database(&self) -> bool {
         matches!(self.kind, Kind::Database(_))
@@ -166,7 +176,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.kind {
             Kind::Database(source) => Some(source),
-            Kind::Scheduling(source) => Some(source.as_ref()),
+            Kind::Scheduling(source) | Kind::ReceiptSchedule(source) => Some(source.as_ref()),
             _ => None,
         }
     }

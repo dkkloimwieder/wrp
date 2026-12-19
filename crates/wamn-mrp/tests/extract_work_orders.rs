@@ -1,0 +1,560 @@
+mod common;
+
+use common::planning::Policy;
+use common::{Fixture, at, snapshot_at};
+use mrp_core::fixture::day;
+use mrp_core::{
+    Action, DemandOccurrence, DemandRef, EnabledSupply, ExtKey, PoolNodeKey, SupplyKind,
+    SupplyOccurrence, SupplyRef, plan,
+};
+use rust_decimal::Decimal;
+use sqlx::PgPool;
+use uuid::Uuid;
+use wamn_mrp::ops::{Consumption, PostBuild, post_build};
+use wamn_mrp::{ExtractOptions, extract};
+
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+fn options() -> ExtractOptions {
+    ExtractOptions::new(snapshot_at())
+}
+
+fn key(id: Uuid) -> ExtKey {
+    ExtKey(id.to_string())
+}
+
+fn node(f: &Fixture, item: Uuid) -> PoolNodeKey {
+    PoolNodeKey {
+        item_id: key(item),
+        site_location_id: key(f.site.id),
+        demand_pool_id: key(f.demand_pool),
+    }
+}
+
+async fn setup(pool: &PgPool) -> sqlx::Result<(Fixture, Uuid, Uuid)> {
+    let f = Fixture::new(pool.clone()).await?;
+    let assembly = f.item("assembly").await?;
+    let motor = f.item("motor").await?;
+    // Current sourcing can differ from the existing job.
+    f.buy(assembly, 10).await?;
+    f.buy(motor, 2).await?;
+    Ok((f, assembly, motor))
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn partial_job_uses_site_workdays_and_input_line_pool(pool: PgPool) -> TestResult {
+    let (f, assembly, motor) = setup(&pool).await?;
+    sqlx::query("UPDATE calendar SET workday_mask = 31 WHERE id = $1")
+        .bind(f.site.calendar)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO calendar_exception (calendar_id, exception_date, working_day)
+                 VALUES ($1, $2, false)",
+    )
+    .bind(f.site.calendar)
+    .bind(day(2))
+    .execute(&pool)
+    .await?;
+    f.policy(
+        assembly,
+        Policy {
+            gr_processing_days: 2,
+            ..Policy::default()
+        },
+    )
+    .await?;
+    let mut project = f.clone();
+    project.demand_pool = f.project_pool("project").await?;
+    let job = project.work_order("WO", assembly, 10, 3, -4, 4).await?;
+    sqlx::query("UPDATE work_order SET required_completion_at = $2 WHERE id = $1")
+        .bind(job.id)
+        .bind(at(12))
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE work_order_operation SET planned_start_at = $2 WHERE id = $1")
+        .bind(job.operation)
+        .bind(at(1))
+        .execute(&pool)
+        .await?;
+    let manual = f.work_order_input(job, 1, motor, 20, 6, 0).await?;
+    f.work_order_input(job, 2, motor, 3, 4, 0).await?;
+    f.work_order_input(job, 3, motor, 5, 5, 0).await?;
+
+    let s = extract(&pool, &options()).await?.snapshot;
+    // From Monday Day 0 only Tue, Thu and Fri count. Wednesday is closed.
+    // Two processing days after Friday put availability on Tuesday Day 8.
+    assert_eq!(
+        s.supplies,
+        [SupplyOccurrence {
+            kind: SupplyKind::WorkOrder,
+            id: key(job.id),
+            node: node(&project, assembly),
+            remaining_qty: 7.into(),
+            fixed_receipt_date: Some(day(4)),
+            revised_eta: None,
+            available_date: Some(day(8)),
+            start_date: Some(day(-4)),
+            remaining_run_days: Some(3),
+            gr_processing_days: 2,
+            commitment_order_type: None,
+            src_site_location_id: None,
+        }]
+    );
+    assert_eq!(
+        s.demands,
+        [DemandOccurrence {
+            demand: DemandRef::WorkOrderOperationLine(key(manual)),
+            node: node(&f, motor),
+            need_date: day(1),
+            quantity: 14.into(),
+            priority: 0,
+            enables_supply: Some(EnabledSupply::WorkOrder(key(job.id))),
+            parent: None,
+            bom_operation_line_id: None,
+        }]
+    );
+    plan(&s)?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn saturday_start_projects_tuesday_without_a_component_delay(pool: PgPool) -> TestResult {
+    let (f, assembly, motor) = setup(&pool).await?;
+    sqlx::query("UPDATE calendar SET workday_mask = 31 WHERE id = $1")
+        .bind(f.site.calendar)
+        .execute(&pool)
+        .await?;
+    let job = f.work_order("WO", assembly, 1, 0, 5, 8).await?;
+    f.work_order_input(job, 1, motor, 2, 0, 0).await?;
+    f.stock("motors", motor, 2).await?;
+
+    let mut s = extract(&pool, &options()).await?.snapshot;
+    let sale = DemandRef::SalesOrderLine(ExtKey("sale".into()));
+    s.demands.push(DemandOccurrence {
+        demand: sale.clone(),
+        node: node(&f, assembly),
+        quantity: 1.into(),
+        need_date: day(8),
+        priority: 0,
+        enables_supply: None,
+        parent: None,
+        bom_operation_line_id: None,
+    });
+    let result = plan(&s)?;
+    let customer = result.requirement(&sale).ok_or("missing sale")?;
+    assert_eq!(customer.projected_coverage_date, Some(day(8)));
+    assert!(result.pegs(customer.id).any(|peg| peg.supply
+        == SupplyRef::External {
+            kind: SupplyKind::WorkOrder,
+            id: key(job.id),
+        }));
+    assert!(
+        !result
+            .actions
+            .iter()
+            .any(|a| a.action == Action::LateComponent)
+    );
+    assert_eq!(s.supplies[0].start_date, Some(day(5)));
+    assert_eq!(s.supplies[0].remaining_run_days, Some(1));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn loaded_make_route_does_not_replace_edited_job_inputs(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let assembly = f.item("assembly").await?;
+    let motor = f.item("motor").await?;
+    f.buy(motor, 2).await?;
+    let bom = f.bom("current", assembly).await?;
+    let original = f.component(bom, 1, motor, 99, 0).await?;
+    f.make(assembly, bom, 3).await?;
+    let job = f.work_order("WO", assembly, 1, 0, 2, 5).await?;
+    sqlx::query("UPDATE work_order SET bom_id = $2, bom_revision_id = $3 WHERE id = $1")
+        .bind(job.id)
+        .bind(bom.id)
+        .bind(bom.revision)
+        .execute(&pool)
+        .await?;
+    let line = f.work_order_input(job, 1, motor, 2, 0, 0).await?;
+    sqlx::query("UPDATE work_order_operation_line SET bom_operation_line_id = $2 WHERE id = $1")
+        .bind(line)
+        .bind(original)
+        .execute(&pool)
+        .await?;
+    f.stock("motors", motor, 2).await?;
+
+    let s = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(s.boms[0].components[0].quantity_per_unit, 99.into());
+    assert_eq!(s.demands.len(), 1);
+    assert_eq!(
+        s.demands[0].demand,
+        DemandRef::WorkOrderOperationLine(key(line))
+    );
+    assert_eq!(s.demands[0].quantity, 2.into());
+    let result = plan(&s)?;
+    assert_eq!(result.requirements.len(), 1);
+    assert_eq!(result.requirements[0].demand, s.demands[0].demand);
+    assert_eq!(result.requirements[0].required_qty, 2.into());
+    assert!(result.planned_orders.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn frozen_input_uses_its_own_units_and_scrap_once(pool: PgPool) -> TestResult {
+    let (f, assembly, motor) = setup(&pool).await?;
+    let bom = f.bom("template", assembly).await?;
+    let original = f.component(bom, 1, motor, 99, Decimal::new(5, 1)).await?;
+    let job = f.work_order("WO", assembly, 5, 1, 2, 6).await?;
+    sqlx::query("UPDATE work_order SET bom_id = $2, bom_revision_id = $3 WHERE id = $1")
+        .bind(job.id)
+        .bind(bom.id)
+        .bind(bom.revision)
+        .execute(&pool)
+        .await?;
+    let mut cases = f.clone();
+    cases.uom = f.case;
+    let line = cases
+        .work_order_input(job, 1, motor, 3, 1, Decimal::new(1, 1))
+        .await?;
+    sqlx::query("UPDATE work_order_operation_line SET bom_operation_line_id = $2 WHERE id = $1")
+        .bind(line)
+        .bind(original)
+        .execute(&pool)
+        .await?;
+    let s = extract(&pool, &options()).await?.snapshot;
+    assert!(s.boms.is_empty());
+    assert_eq!(s.demands.len(), 1);
+    assert_eq!(s.demands[0].bom_operation_line_id, Some(key(original)));
+    // Two remaining cases of twelve plus ten percent give 26.4 motors.
+    assert_eq!(s.demands[0].quantity, Decimal::new(264, 1));
+    assert_eq!(s.supplies[0].remaining_run_days, Some(4));
+    plan(&s)?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn missing_dates_use_local_job_start_then_day_zero(pool: PgPool) -> TestResult {
+    let (f, assembly, motor) = setup(&pool).await?;
+    let job = f.work_order("WO", assembly, 4, 0, 3, 7).await?;
+    f.work_order_input(job, 1, motor, 8, 0, 0).await?;
+    sqlx::query("UPDATE work_order_operation SET planned_start_at = NULL WHERE id = $1")
+        .bind(job.operation)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE work_order SET planned_end_at = NULL WHERE id = $1")
+        .bind(job.id)
+        .execute(&pool)
+        .await?;
+    let opts = ExtractOptions {
+        timezone: "America/Chicago".into(),
+        ..options()
+    };
+    let s = extract(&pool, &opts).await?.snapshot;
+    let supply = &s.supplies[0];
+    assert_eq!(supply.start_date, Some(day(2)));
+    assert_eq!(supply.fixed_receipt_date, Some(day(6)));
+    assert_eq!(supply.available_date, Some(day(6)));
+    assert_eq!(supply.remaining_run_days, None);
+    assert_eq!(s.demands[0].need_date, day(2));
+
+    sqlx::query(
+        "UPDATE work_order SET planned_start_at = NULL, required_completion_at = NULL
+                 WHERE id = $1",
+    )
+    .bind(job.id)
+    .execute(&pool)
+    .await?;
+    let undated = extract(&pool, &opts).await?.snapshot;
+    let supply = &undated.supplies[0];
+    assert_eq!(supply.fixed_receipt_date, None);
+    assert_eq!(supply.available_date, None);
+    assert_eq!(supply.start_date, None);
+    assert_eq!(supply.remaining_run_days, None);
+    assert_eq!(undated.demands[0].need_date, day(-1));
+    plan(&undated)?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn plannable_operation_and_input_statuses_can_have_other_codes(pool: PgPool) -> TestResult {
+    let (mut f, assembly, motor) = setup(&pool).await?;
+    sqlx::raw_sql(
+        "INSERT INTO work_order_operation_status (code, name, open)
+         VALUES ('in_progress', 'In progress', true);
+         INSERT INTO work_order_operation_line_status (code, name, open)
+         VALUES ('in_progress', 'In progress', true);",
+    )
+    .execute(&pool)
+    .await?;
+    f.operation_status = "in_progress";
+    let job = f.work_order("WO", assembly, 1, 0, 0, 2).await?;
+    f.order_status = "in_progress";
+    let line = f.work_order_input(job, 1, motor, 2, 0, 0).await?;
+    let s = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(s.demands.len(), 1);
+    assert_eq!(
+        s.demands[0].demand,
+        DemandRef::WorkOrderOperationLine(key(line))
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_open_jobs_operations_and_input_lines_count(pool: PgPool) -> TestResult {
+    let (f, assembly, motor) = setup(&pool).await?;
+    for status in ["closed", "draft"] {
+        let mut inactive = f.clone();
+        inactive.order_status = status;
+        let job = inactive.work_order(status, assembly, 5, 0, 1, 3).await?;
+        f.work_order_input(job, 1, motor, 10, 0, 0).await?;
+    }
+    assert!(
+        extract(&pool, &options())
+            .await?
+            .snapshot
+            .supplies
+            .is_empty()
+    );
+
+    let mut bypassed = f.clone();
+    bypassed.operation_status = "bypassed";
+    let skip = bypassed.work_order("skip", assembly, 5, 0, 1, 3).await?;
+    f.work_order_input(skip, 1, motor, 10, 0, 0).await?;
+    let job = f.work_order("open", assembly, 5, 0, 1, 3).await?;
+    let mut cancelled = f.clone();
+    cancelled.order_status = "cancelled";
+    cancelled.work_order_input(job, 1, motor, 10, 0, 0).await?;
+    let output = f.work_order_input(job, 2, motor, 8, 0, 0).await?;
+    sqlx::query(
+        "UPDATE work_order_operation_line SET requirement_id = NULL,
+                 type_id = (SELECT id FROM work_order_operation_line_type WHERE code = 'output')
+                 WHERE id = $1",
+    )
+    .bind(output)
+    .execute(&pool)
+    .await?;
+    let s = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(s.supplies.len(), 2);
+    assert!(s.demands.is_empty());
+    plan(&s)?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn zero_output_is_retained_only_for_an_open_input(pool: PgPool) -> TestResult {
+    let (f, assembly, motor) = setup(&pool).await?;
+    f.work_order("over", assembly, 10, 11, 0, 2).await?;
+    let complete = f.work_order("built", assembly, 10, 10, 0, 2).await?;
+    let empty = extract(&pool, &options()).await?.snapshot;
+    assert!(empty.supplies.is_empty());
+    f.work_order_input(complete, 1, motor, 20, 19, 0).await?;
+    let s = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(s.supplies.len(), 1);
+    assert_eq!(s.supplies[0].id, key(complete.id));
+    assert_eq!(s.supplies[0].remaining_qty, Decimal::ZERO);
+    assert_eq!(s.demands.len(), 1);
+    assert_eq!(
+        s.demands[0].enables_supply,
+        Some(EnabledSupply::WorkOrder(key(complete.id)))
+    );
+    plan(&s)?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_09_posted_build_leaves_seven_assemblies_and_fourteen_motors(
+    pool: PgPool,
+) -> TestResult {
+    let (f, assembly, motor) = setup(&pool).await?;
+    let job = f.work_order("WO", assembly, 10, 0, 0, 4).await?;
+    let input = f.work_order_input(job, 1, motor, 20, 0, 0).await?;
+    let inventory_id = f.stock("motors", motor, 20).await?;
+    post_build(
+        &pool,
+        PostBuild {
+            work_order_id: job.id,
+            completed_quantity: 3.into(),
+            uom_id: f.uom,
+            location_id: f.site.bin,
+            completed_at: snapshot_at(),
+            consumptions: vec![Consumption {
+                input_line_id: input,
+                inventory_id,
+                quantity: 6.into(),
+                uom_id: f.uom,
+            }],
+        },
+    )
+    .await?;
+
+    let mut s = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(s, extract(&pool, &options()).await?.snapshot);
+    assert_eq!(s.supplies.len(), 1);
+    assert_eq!(s.supplies[0].remaining_qty, 7.into());
+    assert_eq!(s.demands.len(), 1);
+    assert_eq!(s.demands[0].quantity, 14.into());
+    assert_eq!(
+        s.demands[0].demand,
+        DemandRef::WorkOrderOperationLine(key(input))
+    );
+
+    // Exercise the downstream peg independently of sales extraction.
+    let sale = DemandRef::SalesOrderLine(ExtKey("sale".into()));
+    s.demands.push(DemandOccurrence {
+        demand: sale.clone(),
+        node: node(&f, assembly),
+        quantity: 10.into(),
+        need_date: day(4),
+        priority: 0,
+        enables_supply: None,
+        parent: None,
+        bom_operation_line_id: None,
+    });
+    let result = plan(&s)?;
+    assert!(result.planned_orders.is_empty());
+    assert_eq!(result.requirements.len(), 2);
+    let motors = result
+        .requirements
+        .iter()
+        .find(|r| r.demand == DemandRef::WorkOrderOperationLine(key(input)))
+        .ok_or("missing motor requirement")?;
+    let customer = result
+        .requirements
+        .iter()
+        .find(|r| r.demand == sale)
+        .ok_or("missing customer requirement")?;
+    assert_eq!(customer.covered_on_time_qty, 10.into());
+    assert!(result.peggings.iter().any(|p| p.requirement_id == motors.id
+        && p.supply == SupplyRef::AggregatedInventory(node(&f, motor))
+        && p.pegged_qty == 14.into()));
+    let supply = SupplyRef::External {
+        kind: SupplyKind::WorkOrder,
+        id: key(job.id),
+    };
+    assert!(
+        result
+            .peggings
+            .iter()
+            .any(|p| p.requirement_id == customer.id
+                && p.supply == supply
+                && p.pegged_qty == 7.into())
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn horizon_limits_inputs_but_retains_later_receipts(pool: PgPool) -> TestResult {
+    let (f, assembly, motor) = setup(&pool).await?;
+    let mut cases = f.clone();
+    cases.uom = f.case;
+    let opts = ExtractOptions {
+        display_horizon_days: 5,
+        ..options()
+    };
+    // Day 5 plus the longest route (10 days) ends on Day 15.
+    let at_end = cases.work_order("at-end", assembly, 3, 1, 15, 19).await?;
+    let later = f.work_order("after", assembly, 4, 0, 16, 20).await?;
+    let on_time = f.work_order_input(at_end, 1, motor, 7, 0, 0).await?;
+    f.work_order_input(later, 1, motor, 8, 0, 0).await?;
+    let s = extract(&pool, &opts).await?.snapshot;
+    assert_eq!(s.calc_horizon_date, day(15));
+    assert_eq!(s.demands.len(), 1);
+    assert_eq!(
+        s.demands[0].demand,
+        DemandRef::WorkOrderOperationLine(key(on_time))
+    );
+    assert_eq!(s.supplies.len(), 2);
+    assert!(s.supplies.iter().any(|r| r.id == key(at_end.id)
+        && r.remaining_qty == 24.into()
+        && r.fixed_receipt_date == Some(day(19))));
+    assert!(s.supplies.iter().any(|r| r.id == key(later.id)));
+    plan(&s)?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn reordered_jobs_and_lines_give_the_same_snapshot(pool: PgPool) -> TestResult {
+    let (f, assembly, motor) = setup(&pool).await?;
+    for (label, count) in [("first", 3), ("second", 5)] {
+        let job = f.work_order(label, assembly, count, 1, 0, 2).await?;
+        f.work_order_input(job, 2, motor, 9, 1, 0).await?;
+        f.work_order_input(job, 1, motor, 4, 2, 0).await?;
+    }
+    let before = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(before.supplies.len(), 2);
+    assert_eq!(before.demands.len(), 4);
+    // Reinsert the same durable keys in descending order. The generated
+    // requirement_role column is derived again by PostgreSQL.
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE jobs ON COMMIT DROP AS SELECT * FROM work_order;
+         CREATE TEMP TABLE operations ON COMMIT DROP AS SELECT * FROM work_order_operation;
+         CREATE TEMP TABLE lines ON COMMIT DROP AS SELECT * FROM work_order_operation_line;
+         DELETE FROM work_order_operation_line;
+         DELETE FROM work_order_operation;
+         DELETE FROM work_order;
+         INSERT INTO work_order SELECT * FROM jobs ORDER BY id DESC;
+         INSERT INTO work_order_operation SELECT * FROM operations ORDER BY id DESC;
+         INSERT INTO work_order_operation_line
+             (id, work_order_operation_id, line_number, number, type_id, status_id, requirement_id,
+              item_id, demand_pool_id, expected_quantity, consumed_quantity, scrap_allowance_rate, uom_id)
+         SELECT id, work_order_operation_id, line_number, number, type_id, status_id, requirement_id,
+                item_id, demand_pool_id, expected_quantity, consumed_quantity, scrap_allowance_rate, uom_id
+         FROM lines ORDER BY id DESC",
+    ).execute(&pool).await?;
+    assert_eq!(before, extract(&pool, &options()).await?.snapshot);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn input_rounds_half_up_once_and_rejects_a_vanishing_requirement(pool: PgPool) -> TestResult {
+    let (f, assembly, motor) = setup(&pool).await?;
+    let job = f.work_order("WO", assembly, 1, 0, 0, 2).await?;
+    let mut fractional = f.clone();
+    fractional.uom = sqlx::query_scalar(
+        "INSERT INTO unit_of_measure (uom_type_id, code, name, conversion_rate)
+         SELECT uom_type_id, 'quarter', 'Quarter', 0.25 FROM item WHERE id = $1 RETURNING id",
+    )
+    .bind(motor)
+    .fetch_one(&pool)
+    .await?;
+    // 0.000001 quarter units with 100% allowance give exactly half a
+    // millionth of a base unit. Rounding before scrap would lose the line.
+    let line = fractional
+        .work_order_input(job, 1, motor, Decimal::new(1, 6), 0, 1)
+        .await?;
+    let s = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(s.demands[0].quantity, Decimal::new(1, 6));
+    sqlx::query("UPDATE work_order_operation_line SET scrap_allowance_rate = 0 WHERE id = $1")
+        .bind(line)
+        .execute(&pool)
+        .await?;
+    assert!(
+        extract(&pool, &options())
+            .await
+            .is_err_and(|e| e.is_invalid_quantity())
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn receipt_during_long_shutdown_reports_a_calendar_error(pool: PgPool) -> TestResult {
+    let (f, assembly, _) = setup(&pool).await?;
+    f.work_order("WO", assembly, 1, 0, 0, 2).await?;
+    sqlx::query(
+        "INSERT INTO calendar_exception (calendar_id, exception_date, working_day)
+         SELECT $1, $2::date + n, false FROM generate_series(0, 365) AS n",
+    )
+    .bind(f.site.calendar)
+    .bind(day(2))
+    .execute(&pool)
+    .await?;
+    // The display horizon is inside the shutdown, but fewer than 366 closed
+    // days remain there. The receipt itself hits the full search limit.
+    assert!(
+        extract(&pool, &options())
+            .await
+            .is_err_and(|e| e.is_receipt_schedule_error())
+    );
+    Ok(())
+}

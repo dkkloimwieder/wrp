@@ -41,6 +41,9 @@
 -- No item revisions: omit item_revision_id on bom_operation_line, work_order,
 -- work_order_operation_line and inventory.
 -- The platform inventory sequence replaces inventory_id_seq in the full catalog.
+-- Unlike v0.101, the stand-in adds an open flag to work_order_operation_status
+-- and work_order_operation_line_status so MRP can recognize plannable statuses.
+-- A bypassed operation is always closed to planning.
 --
 -- Order and release quantities are non-negative. Purchase receipts and sales
 -- fulfillment may exceed the order or schedule. Transfer dispatch may exceed
@@ -179,18 +182,21 @@ INSERT INTO work_order_status (code, name, open) SELECT code, name, open FROM pu
 
 CREATE TABLE purchase_order_line_release_status (LIKE subsidiary_status INCLUDING ALL);
 CREATE TABLE sales_order_line_release_status (LIKE subsidiary_status INCLUDING ALL);
-CREATE TABLE work_order_operation_status (LIKE subsidiary_status INCLUDING ALL);
-CREATE TABLE work_order_operation_line_status (LIKE subsidiary_status INCLUDING ALL);
+CREATE TABLE work_order_operation_status (
+    LIKE work_order_status INCLUDING ALL,
+    CHECK (code <> 'bypassed' OR NOT open)
+);
+CREATE TABLE work_order_operation_line_status (LIKE work_order_status INCLUDING ALL);
 
 INSERT INTO purchase_order_line_release_status (code, name) VALUES
     ('open', 'Open'), ('closed', 'Closed'), ('cancelled', 'Cancelled');
 INSERT INTO sales_order_line_release_status (code, name)
     SELECT code, name FROM purchase_order_line_release_status;
-INSERT INTO work_order_operation_line_status (code, name)
-    SELECT code, name FROM purchase_order_line_release_status;
-INSERT INTO work_order_operation_status (code, name)
-    SELECT code, name FROM work_order_operation_line_status;
-INSERT INTO work_order_operation_status (code, name) VALUES ('bypassed', 'Bypassed');
+INSERT INTO work_order_operation_line_status (code, name, open)
+    SELECT code, name, open FROM work_order_status WHERE code IN ('open', 'closed', 'cancelled');
+INSERT INTO work_order_operation_status (code, name, open)
+    SELECT code, name, open FROM work_order_operation_line_status;
+INSERT INTO work_order_operation_status (code, name, open) VALUES ('bypassed', 'Bypassed', false);
 
 CREATE TABLE receipt_type (LIKE subsidiary_status INCLUDING ALL);
 CREATE TABLE receipt_status (LIKE subsidiary_status INCLUDING ALL);
