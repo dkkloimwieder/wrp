@@ -988,6 +988,27 @@ fn hard_safety_stock_recovery_follows_actual_component_availability() -> Result<
 }
 
 #[test]
+fn future_sale_with_an_explicit_lock_keeps_its_peg_while_consuming_forecast()
+-> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 0);
+    b.forecast(&item, 1, 1);
+    let sale = b.sales_release(&item, 1, 2);
+    let stock = b.hard_inventory(&item, 1);
+    b.hard_allocation(&stock, &sale, 1);
+    let mut s = b.build();
+    s.display_horizon_date = day(1);
+    s.calc_horizon_date = day(1);
+    let result = plan(&s)?;
+    assert_eq!(result.requirements.len(), 1);
+    assert_eq!(result.requirements[0].demand, sale);
+    assert_eq!(result.peggings[0].supply, stock);
+    assert!(result.planned_orders.is_empty());
+    Ok(())
+}
+
+#[test]
 fn partial_release_consumes_same_day_then_nearest_prior_forecast() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");

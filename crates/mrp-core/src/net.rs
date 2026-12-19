@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use chrono::NaiveDate;
+use chrono::{Days, NaiveDate};
 use rust_decimal::Decimal;
 
 use crate::{
@@ -30,6 +30,7 @@ pub(crate) use state::receipt_timing;
 #[derive(Debug)]
 struct PlanState<'a> {
     as_of_date: NaiveDate,
+    calc_horizon_date: NaiveDate,
     pending: state::PendingNodes<'a>,
     result: PlanningResult,
     requirement_keys: BTreeMap<ReqId, String>,
@@ -248,6 +249,7 @@ impl<'a> PlanState<'a> {
     ) -> Result<Self, PlanError> {
         Ok(Self {
             as_of_date: snapshot.as_of_date,
+            calc_horizon_date: snapshot.calc_horizon_date,
             pending: state::group(snapshot, graph, calendars)?,
             requirement_keys: BTreeMap::new(),
             result: PlanningResult {
@@ -269,8 +271,28 @@ impl<'a> PlanState<'a> {
         // All parents have now contributed their demands to this pool.
         pool.sort_demands();
         forecast::consume(&mut pool.demands, policy)?;
+        let first_bucket = self
+            .as_of_date
+            .checked_sub_days(Days::new(policy.forecast_consume_back_days.into()))
+            .unwrap_or(NaiveDate::MIN);
+        let forecast_window = first_bucket..=self.calc_horizon_date;
         let first = self.result.requirements.len();
         for pending in pool.demands.drain(..) {
+            // Buckets outside the window participate only in matching. Later
+            // sales still need a requirement if the caller supplied a lock.
+            let date = pending.occurrence.need_date;
+            if pending.phantom_parent.is_none()
+                && match &pending.occurrence.demand {
+                    DemandRef::Forecast(_) => !forecast_window.contains(&date),
+                    sale @ (DemandRef::SalesOrderLine(_) | DemandRef::SalesOrderLineRelease(_)) => {
+                        date > self.calc_horizon_date
+                            && !pool.allocations.iter().any(|a| &a.demand == sale)
+                    }
+                    _ => false,
+                }
+            {
+                continue;
+            }
             let quantity = pending.occurrence.quantity;
             if quantity.is_zero() {
                 continue;

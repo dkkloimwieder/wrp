@@ -13,8 +13,8 @@
 //! Keep inputs of jobs matched to current demand, even after the cutoff.
 //! Other demand beyond the calculation horizon still reserves supply. Its
 //! inventory stays hard or blocked, and its inbound quantities are deducted
-//! from the matched receipts. Neither that demand nor a hard allocation for
-//! it enters the snapshot. Missing or invalid endpoints instead drop the lock
+//! from the matched receipts. Future sales may still consume forecasts, but
+//! their locks stay out of the plan. Missing or invalid endpoints drop the lock
 //! with a warning.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -221,7 +221,7 @@ pub(super) async fn load(
     snapshot_at: DateTime<Utc>,
     inventory: &[Identity],
     mut releases: Releases,
-    future_demands: Vec<DemandOccurrence>,
+    future_demands: &[DemandOccurrence],
     pending_inputs: Vec<super::work_orders::Input>,
     data: &mut Extracted,
 ) -> Result<BTreeMap<ExtKey, Decimal>, Error> {
@@ -261,7 +261,7 @@ pub(super) async fn load(
     for row in &data.snapshot.demands {
         demands.insert(row.demand.clone(), &row.node, row.quantity);
     }
-    for row in &future_demands {
+    for row in future_demands {
         demands.insert(row.demand.clone(), &row.node, row.quantity);
         reservations.future_demands.insert(row.demand.clone());
     }
@@ -360,7 +360,7 @@ pub(super) async fn load(
             && jobs.contains(id)
         {
             reservations.future_demands.remove(&row.demand);
-            data.snapshot.demands.push(row);
+            data.snapshot.demands.push(row.clone());
         }
     }
     let mut future_receipts = BTreeMap::new();

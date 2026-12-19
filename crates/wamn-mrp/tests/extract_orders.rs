@@ -670,26 +670,115 @@ async fn forecast_window(pool: &PgPool) -> sqlx::Result<(Fixture, Uuid, ExtractO
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn shipped_sale_after_horizon_cannot_consume_the_last_forecast(pool: PgPool) -> TestResult {
+async fn unconsumed_forecast_before_the_lookback_creates_no_demand(pool: PgPool) -> TestResult {
+    let (f, item, opts) = forecast_window(&pool).await?;
+    let old = f.forecast(item, "baseline", 100, -4).await?;
+    let first = f.forecast(item, "baseline", 1, -3).await?;
+
+    let snapshot = extract(&pool, &opts).await?.snapshot;
+    assert_eq!(snapshot.demands.len(), 2);
+    let result = plan(&snapshot)?;
+    let expired = result.requirement(&DemandRef::Forecast(key(old)));
+    assert_eq!(expired.map(|r| r.required_qty), None);
+    let residual = result
+        .requirement(&DemandRef::Forecast(key(first)))
+        .ok_or("missing forecast at the lookback boundary")?;
+    assert_eq!(residual.need_date, day(-3));
+    assert_eq!(residual.required_qty, Decimal::ONE);
+    assert_eq!(result.planned_orders.len(), 1);
+    assert_eq!(result.planned_orders[0].quantity, Decimal::ONE);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn fulfilled_sale_keeps_its_original_bucket_across_regeneration(pool: PgPool) -> TestResult {
+    let (f, item, mut opts) = forecast_window(&pool).await?;
+    let first = f.forecast(item, "baseline", 1, 0).await?;
+    let later = f.forecast(item, "baseline", 1, 1).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 1, 1, 0)
+        .await?;
+
+    for today in [3, 4] {
+        opts.snapshot_at = at(today);
+        let result = plan(&extract(&pool, &opts).await?.snapshot)?;
+        assert!(
+            result
+                .requirement(&DemandRef::Forecast(key(first)))
+                .is_none()
+        );
+        let residual = result.requirement(&DemandRef::Forecast(key(later)));
+        assert_eq!(
+            residual.map(|r| r.required_qty),
+            Some(Decimal::ONE),
+            "Day {today}"
+        );
+        assert_eq!(result.requirements[0].need_date, day(1));
+    }
+
+    // Competition can extend further back than a single sale's window.
+    // D0 takes D0, D1 takes D1 and D2 must therefore consume D4.
+    f.forecast(item, "baseline", 1, 4).await?;
+    let sales = f.sales_order("competing").await?;
+    f.sales_line(sales, 1, item, 1, 1, 1).await?;
+    f.sales_line(sales, 2, item, 1, 1, 2).await?;
+    for today in [0, 7] {
+        opts.snapshot_at = at(today);
+        let result = plan(&extract(&pool, &opts).await?.snapshot)?;
+        assert!(result.requirements.is_empty(), "Day {today}");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn fulfilled_sale_after_cutoff_consumes_the_same_bucket_as_a_long_run(
+    pool: PgPool,
+) -> TestResult {
+    let (f, item, mut opts) = forecast_window(&pool).await?;
+    let last = f.forecast(item, "baseline", 1, 6).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 1, 1, 7)
+        .await?;
+
+    for horizon in [10, 5] {
+        opts.display_horizon_days = horizon;
+        let s = extract(&pool, &opts).await?.snapshot;
+        let result = plan(&s)?;
+        let residual = result.requirement(&DemandRef::Forecast(key(last)));
+        assert_eq!(
+            residual.map(|r| r.required_qty),
+            None,
+            "cutoff {}",
+            s.calc_horizon_date
+        );
+        assert!(result.requirements.is_empty());
+        assert!(result.planned_orders.is_empty());
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn shipped_sale_after_horizon_prefers_its_same_day_forecast(pool: PgPool) -> TestResult {
     let (f, item, opts) = forecast_window(&pool).await?;
     let last = f.forecast(item, "baseline", 5, 6).await?;
-    f.forecast(item, "baseline", 5, 7).await?;
+    f.forecast(item, "baseline", 6, 7).await?;
     f.sales_line(f.sales_order("sale").await?, 1, item, 5, 5, 7)
         .await?;
 
     let s = extract(&pool, &opts).await?.snapshot;
     assert_eq!(s.calc_horizon_date, day(6));
-    assert_eq!(s.demands.len(), 1);
-    assert_eq!(s.demands[0].demand, DemandRef::Forecast(key(last)));
+    assert_eq!(s.demands.len(), 3);
     let result = plan(&s)?;
     assert_eq!(result.requirements.len(), 1);
+    assert_eq!(
+        result.requirements[0].demand,
+        DemandRef::Forecast(key(last))
+    );
     assert_eq!(result.requirements[0].need_date, day(6));
     assert_eq!(result.requirements[0].required_qty, 5.into());
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn future_partial_sale_reserves_stock_without_consuming_forecast(pool: PgPool) -> TestResult {
+async fn future_partial_sale_reserves_stock_and_consumes_forecast_once(pool: PgPool) -> TestResult {
     use common::allocation::{Demand, Supply};
 
     let (f, item, opts) = forecast_window(&pool).await?;
@@ -712,15 +801,19 @@ async fn future_partial_sale_reserves_stock_without_consuming_forecast(pool: PgP
     assert!(data.warnings.is_empty());
     let s = data.snapshot;
     assert_eq!(s.calc_horizon_date, day(6));
-    assert_eq!(s.demands.len(), 1);
-    assert_eq!(s.demands[0].demand, DemandRef::Forecast(key(last)));
+    assert_eq!(s.demands.len(), 2);
+    assert!(s.hard_allocations.is_empty());
     assert!(s.opening_stock[0].free_qty.is_zero());
     assert_eq!(s.opening_stock[0].hard_inventory[&ExtKey(stock)], 3.into());
     let result = plan(&s)?;
     assert_eq!(result.requirements.len(), 1);
-    assert_eq!(result.requirements[0].required_qty, 8.into());
+    assert_eq!(
+        result.requirements[0].demand,
+        DemandRef::Forecast(key(last))
+    );
+    assert_eq!(result.requirements[0].required_qty, 3.into());
     assert_eq!(result.planned_orders.len(), 1);
-    assert_eq!(result.planned_orders[0].quantity, 8.into());
+    assert_eq!(result.planned_orders[0].quantity, 3.into());
     Ok(())
 }
 
@@ -748,15 +841,20 @@ async fn forecast_scenario_scope_pool_and_inclusive_consumption_bounds(pool: PgP
     let first = f.forecast(item, "growth", 7, -3).await?;
     let last = f.forecast(item, "growth", 8, 6).await?;
     let so = f.sales_order("sale").await?;
-    f.sales_line(so, 1, item, 4, 4, -6).await?;
+    let early = f.sales_line(so, 1, item, 4, 4, -6).await?;
     let past = f.sales_line(so, 2, item, 3, 3, -5).await?;
     let at_horizon = f.sales_line(so, 3, item, 2, 2, 6).await?;
-    f.sales_line(so, 4, item, 1, 1, 7).await?;
+    let future = f.sales_line(so, 4, item, 1, 1, 7).await?;
 
     let s = extract(&pool, &opts).await?.snapshot;
     assert_eq!(s.calc_horizon_date, day(6));
-    assert_eq!(s.demands.len(), 4);
-    for (id, due, qty) in [(past, -5, 3), (at_horizon, 6, 2)] {
+    assert_eq!(s.demands.len(), 8);
+    for (id, due, qty) in [
+        (early, -6, 4),
+        (past, -5, 3),
+        (at_horizon, 6, 2),
+        (future, 7, 1),
+    ] {
         let sale = s
             .demands
             .iter()

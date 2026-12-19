@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{Occurrences, key, node};
+use super::{ExtractOptions, Occurrences, key, node};
 use crate::{Error, base_quantity, error};
 
 #[derive(sqlx::FromRow)]
@@ -49,14 +49,13 @@ pub(super) struct Releases {
 pub(super) async fn load(
     db: &mut PgConnection,
     timezone: &str,
-    scope: Option<Uuid>,
+    options: &ExtractOptions,
     out: &mut Occurrences<'_>,
     warnings: &mut Vec<String>,
 ) -> Result<Releases, Error> {
     // Keep the full timestamp for FIFO ordering, even within one planning day.
-    // Eligible sales are due from Day 0 - back - forward through the
-    // calculation horizon. Mark eligible dates separately so the full
-    // schedule still absorbs cumulative fulfillment before any rows drop.
+    // Include dated fulfillment as far back as the first reachable bucket.
+    // Mark dates separately so the full schedule absorbs fulfillment first.
     let rows = sqlx::query_as::<_, ScheduleRow>(
         "WITH actuals AS (
              SELECT l.id AS line_id, d.release_id
@@ -71,9 +70,14 @@ pub(super) async fn load(
              ) d
              WHERE l.fulfilled_quantity > 0 AND l.demand_pool_id = default_demand_pool_id()
                AND ($4::uuid IS NULL OR h.subsidiary_id = $4)
-               AND $2::date - (d.due_at AT TIME ZONE $1::text)::date
-                   <= p.forecast_consume_back_days::bigint + p.forecast_consume_fwd_days
-               AND (d.due_at AT TIME ZONE $1::text)::date <= $3::date
+               AND (d.due_at AT TIME ZONE $1::text)::date - $3::date <= p.forecast_consume_back_days
+               AND EXISTS (
+                   SELECT 1 FROM demand_forecast f
+                   WHERE f.item_id = l.item_id AND f.site_location_id = h.site_location_id
+                     AND f.demand_pool_id = l.demand_pool_id AND f.scenario = $2 AND f.quantity > 0
+                     AND f.bucket_date - (d.due_at AT TIME ZONE $1::text)::date
+                         BETWEEN -p.forecast_consume_back_days AND p.forecast_consume_fwd_days
+               )
          ), lines AS (
              SELECT true AS purchase, l.purchase_order_id, h.number AS order_number,
                     l.line_number, l.id AS line_id, l.item_id, h.site_location_id,
@@ -152,9 +156,9 @@ pub(super) async fn load(
          ORDER BY l.purchase, l.line_id, r.scheduled_at, r.release_number, r.id",
     )
     .bind(timezone)
-    .bind(out.snapshot.as_of_date)
+    .bind(&options.forecast_scenario)
     .bind(out.snapshot.calc_horizon_date)
-    .bind(scope)
+    .bind(options.scope_subsidiary_id)
     .fetch_all(db)
     .await?;
 

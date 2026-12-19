@@ -228,14 +228,7 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
     let inventory = stock::load(&mut tx, options.snapshot_at).await?;
     let mut rows = Occurrences::new(&data.snapshot)?;
     let pending_inputs = work_orders::load(&mut tx, &timezone, &mut rows).await?;
-    let releases = orders::load(
-        &mut tx,
-        &timezone,
-        options.scope_subsidiary_id,
-        &mut rows,
-        &mut data.warnings,
-    )
-    .await?;
+    let releases = orders::load(&mut tx, &timezone, options, &mut rows, &mut data.warnings).await?;
     transfers::load(&mut tx, &timezone, &mut rows, &mut data.warnings).await?;
     commitments::load(&mut tx, &mut rows).await?;
     let Occurrences {
@@ -251,13 +244,20 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
         options.snapshot_at,
         &inventory,
         releases,
-        future_demands,
+        &future_demands,
         pending_inputs,
         &mut data,
     )
     .await?;
     stock::aggregate(inventory, &reserved, &mut data.snapshot)?;
-    forecasts::load(&mut tx, options, common_pool, &mut data.snapshot).await?;
+    forecasts::load(
+        &mut tx,
+        options,
+        common_pool,
+        future_demands,
+        &mut data.snapshot,
+    )
+    .await?;
     tx.commit().await?;
     Ok(data)
 }

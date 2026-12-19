@@ -290,8 +290,7 @@ The affects column lists planning effects. Advice alone changes no assignments o
 - Default 42. Decide which due demand and dependable receipts enter the single reorder calculation.
 - Default 43. Decide when pending receipts prevent a refill and how to rank refill demand.
 - Default 44b. Decide how reservations influence advice and whether to omit advice when no feasible receipt date exists.
-- Default 45a. Decide how far back to load forecast and sales history and how to attribute cumulative fulfillment.
-- Default 45b. Decide whether later sales must consume forecast near the calculation horizon.
+- Default 45a. Decide how to attribute cumulative fulfillment to releases.
 - Default 46a. Decide how equal and unknown projected dates affect receipt advice.
 - Default 46b. Decide whether a delayed reserve refill needs review when an earlier receipt remains free.
 - Default 47. Decide who enforces site and reservation rules, which balances advice shows and whether unplanned items need floor reports.
@@ -354,7 +353,8 @@ These rules fill gaps in the documents or select how to implement a broader rule
 | 42 | Reorder timing | ROP counts demand due through Day 0 and excludes uncertain receipts, undated receipts and arrivals beyond the calculation horizon. It schedules the earliest feasible release from Day 0 subject to calendars and the fence, without a separate refill. | quantities, dates, coverage |
 | 43 | Reserve priority | Demand takes precedence, and dependable receipts through the attainable refill date count once, even when a later firm refill exists. Refill components rank last at equal date and priority, and hard floor reports include items on engineering hold. | quantities, dates, coverage, allocation |
 | 44b | Advice details | The calculation horizon includes releases that the fence delays, and hard reservations can guide the suggested date. Advice shows eligible outstanding supply in `scheduled_qty`, leaves `suggested_qty` empty and requires a feasible date. | dates, quantities, coverage |
-| 45a | Forecast history | Extraction loads buckets from `as_of_date - back` and dated fulfilled sales from `as_of_date - back - fwd` through `calc_horizon_date`. Cumulative fulfillment goes to closed releases first, then open releases in schedule order, then the line remainder. | quantities, dates |
+| 45a | Forecast history | Buckets before `as_of_date - forecast_consume_back_days` or after `calc_horizon_date` take part in matching only. Competing sales can link several consumption windows. Cumulative fulfillment goes to closed releases first, then open releases in schedule order, then the line remainder. | quantities, dates |
+| 45b | Forecast cutoff | Sales through `calc_horizon_date + forecast_consume_back_days` can consume forecast inside the horizon. Matching includes buckets through that same date so later sales prefer nearer buckets. Sales and forecast beyond the cutoff create no requirements. | quantities |
 | 46a | Displaced receipts | After delay propagation, a dependable receipt triggers `review_displaced_receipt` if it beats a delayed proposal with a late or uncertain peg. Unknown proposal dates sort last, and equal dates keep `excess_within_horizon`. | none |
 | 47 | Review outcomes | Method `none` skips floor reports, advice uses eligible outstanding quantity, and expedite dates never precede Day 0. Builds reject excess remaining reservations, while conversion relies on WAMN for work center site integrity. | quantities, dates, coverage, allocation, commitments |
 
@@ -368,7 +368,6 @@ These entries describe current limits or record when a temporary restriction end
 | 6b | Split size | One split allows at most 10,000 lots, including FOQ repetitions. | quantities |
 | 30 | Converted availability | Operational orders lack frozen availability. After conversion, extraction applies the current receiving policy to the physical receipt date. | dates, coverage, commitments |
 | 38b | Phase 2 rollout | Extraction and planning used temporary restrictions during development. Phase 2 now supports all those policies, so the restrictions no longer apply. | none |
-| 45b | Forecast cutoff | Sales after the calculation horizon consume no forecast. Forecast demand can therefore run high in the final `forecast_consume_back_days` days. | quantities |
 | 46b | Delayed refill | A delayed safety stock refill has no customer peg. The earlier free receipt keeps `excess_within_horizon` without a review message. | none |
 
 ### stand-in schema deviation
@@ -392,7 +391,7 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 - The plan assumes unlimited capacity, fixed lead times and one effective route. It reports delays without repeating the planning pass.
 - The lot splitter rejects more than 10,000 lots per split.
 - PostgreSQL rounds excess fractional digits when writing to `numeric(18, 6)`. Before writing, the persistence layer of `wamn-mrp` rejects any planning result with a quantity that the type cannot store exactly.
-- Sales after the calculation horizon cannot reduce the final `forecast_consume_back_days` days of forecast. Demand near that boundary can run high.
+- Extraction reads the full forecast history for each planned node. Until WAMN archives old buckets, that history grows without limit.
 - The stand-in stores cumulative fulfillment on the sales line. Extraction attributes it to closed releases first, then open releases in schedule order, then the line remainder.
 - A firm refill later than the attainable refill date cannot prevent a new refill. A delayed refill without a customer peg leaves the alternative receipt as `excess_within_horizon`.
 - Expedite and defer show eligible outstanding supply in `scheduled_qty`. This excludes quantities reserved beyond the horizon and can differ from the full open receipt. Advice leaves `suggested_qty` empty.
