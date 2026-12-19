@@ -134,6 +134,7 @@ docker compose up -d --wait   # start Postgres 19 on 127.0.0.1:55432
 scripts/gate.sh               # fmt, clippy -D warnings, and all tests
 cargo test -p mrp-core        # pure tests, no database
 cargo test -p wamn-mrp        # database tests, need DATABASE_URL
+cargo bench -p mrp-core --bench plan --features test-util
 ```
 
 - `scripts/gate.sh` starts the container and sets a default `DATABASE_URL`. The default is in `.env.example`.
@@ -143,25 +144,31 @@ cargo test -p wamn-mrp        # database tests, need DATABASE_URL
 
 ## Architecture Overview
 
-This repository is a proof of concept of an MRP engine. MRP (material requirements planning) computes what to buy, make, and move, and when.
+Material requirements planning (MRP) computes what to buy, make, and move, and when.
+This proof of concept implements Phase 1 and Phase 2 of the MRP document.
+Phase 2 adds forecast consumption, safety stock, reorder points, fixed and period order quantities, time fences, and rescheduling advice.
+See [README.md](README.md) for the demo, regression suite, benchmark, and planning defaults.
+See the [WAMN adaptation notes](docs/wamn-adaptation.md) for catalog differences and open questions.
 
-The specification is in `docs/plan/`:
+The specification lives in `docs/plan/`.
 
-- `wamn_mrp_v2_3.md` is the MRP document. It defines the engine, the `wamn_mrp` tables, and the regression table.
-- `wamn_schema_v0_101.md` is the base catalog. It defines the operational tables that the engine reads.
+`wamn_mrp_v2_3.md` defines the engine, the `wamn_mrp` tables, and the regression table.
+`wamn_schema_v0_101.md` defines the base catalog and the operational tables that the engine reads.
 
-The engine has three stages with a strict boundary:
+The engine has three stages with a strict boundary.
 
 1. Extract. `wamn-mrp` reads Postgres in one `REPEATABLE READ READ ONLY` transaction and builds a `PlanningSnapshot`.
 2. Plan. `mrp-core` computes `plan(&PlanningSnapshot) -> Result<PlanningResult, PlanError>`.
 3. Persist. `wamn-mrp` assigns UUIDs, writes the `mrp_*` rows, and controls publication, acceptance, and conversion.
 
-The layout is:
+The repository separates planning, database access, and migrations.
 
 - `crates/mrp-core/` is the pure planning library. It has no database, no network, no clock, and no async code.
 - `crates/wamn-mrp/` is the Postgres layer and the `wamn-mrp` command.
 - `migrations/0001_*` is a stand-in subset of the base catalog. The WAMN schema replaces it later.
 - `migrations/0002_*` holds the `wamn_mrp` tables from section 3 of the MRP document.
+- `migrations/0003_*` adds `completed` for simulations, stores the planning timezone, and names the release status constraints.
+- `migrations/0004_*` protects run transitions. A published run can only become `superseded`.
 
 ## Conventions & Patterns
 
