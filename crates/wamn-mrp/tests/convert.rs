@@ -3,7 +3,7 @@ mod common;
 use std::time::Duration;
 
 use common::planning::Policy;
-use common::{Fixture, snapshot_at};
+use common::{Fixture, at, snapshot_at};
 use mrp_core::{
     DemandRef, EnabledSupply, ExtKey, OrderType, PlanningSnapshot, SupplyKind, SupplyRef, plan,
 };
@@ -469,6 +469,67 @@ async fn add_cutting(f: &Fixture, revision: Uuid) -> sqlx::Result<(Uuid, Uuid)> 
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn conversion_keeps_the_frozen_revision_when_a_new_one_takes_effect(
+    pool: PgPool,
+) -> TestResult {
+    let (f, c, motor, line) = assembly(&pool).await?;
+    let original = c.bom_revision_id.ok_or("missing frozen revision")?;
+    // After acceptance on Day 0, switch the same source to a different
+    // operation and nine motors per pump, before the committed release.
+    let revision = sqlx::query_scalar(
+        "WITH prior AS (
+             UPDATE bom_revision SET expiration_at = $2 WHERE id = $1
+             RETURNING bom_id, site_location_id, status_id
+         )
+         INSERT INTO bom_revision (bom_id, site_location_id, revision, number, status_id, effective_at)
+         SELECT bom_id, site_location_id, 'B', 'pump-B', status_id, $3 FROM prior RETURNING id",
+    )
+    .bind(original)
+    .bind(at(0))
+    .bind(at(1))
+    .fetch_one(&pool)
+    .await?;
+    let (operation, _) = add_cutting(&f, revision).await?;
+    let newer = common::manufacturing::Bom {
+        id: c.bom_id.ok_or("missing frozen BOM")?,
+        revision,
+        operation,
+    };
+    f.component(newer, 1, motor, 9, 0).await?;
+    sqlx::query("UPDATE item_source SET bom_revision_id = $2 WHERE id = $1")
+        .bind(c.item_source_id)
+        .bind(revision)
+        .execute(&pool)
+        .await?;
+    let current = extract(&pool, &ExtractOptions::new(at(1))).await?.snapshot;
+    assert_eq!(current.boms.len(), 1);
+    assert_eq!(current.boms[0].id, ExtKey(revision.to_string()));
+    assert_eq!(current.boms[0].components[0].quantity_per_unit, 9.into());
+
+    let job = convert_commitment(&pool, c.id).await?;
+    // Count operations independently so an extra operation without inputs is visible.
+    let operations: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM work_order_operation WHERE work_order_id = $1")
+            .bind(job.order_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(operations, 1, "revision A has exactly one operation");
+    let rows: Vec<(Uuid, Uuid, Uuid, Uuid, Decimal)> = sqlx::query_as(
+        "SELECT w.bom_revision_id, b.bom_revision_id, l.bom_operation_line_id,
+                l.item_id, l.expected_quantity
+         FROM work_order w JOIN work_order_operation o ON o.work_order_id = w.id
+         JOIN bom_operation b ON b.id = o.bom_operation_id
+         JOIN work_order_operation_line l ON l.work_order_operation_id = o.id
+         WHERE w.id = $1",
+    )
+    .bind(job.order_id)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(rows, [(original, original, line, motor, 20.into())]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn cutting_and_assembly_keep_their_centers_and_frozen_inputs(pool: PgPool) -> TestResult {
     let f = Fixture::new(pool.clone()).await?;
     let pump = f.item("pump").await?;
@@ -678,8 +739,20 @@ async fn wait_for_conversion(blocker: &mut sqlx::PgConnection) -> TestResult {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn conversion_locks_bom_site_and_observes_deactivation(pool: PgPool) -> TestResult {
+async fn conversion_locks_bom_site_and_retries_after_approval_returns(pool: PgPool) -> TestResult {
     let (_, c, _, _) = assembly(&pool).await?;
+    // Compare the complete stored rows, including the identities of frozen inputs.
+    let commitment = || {
+        sqlx::query_as::<_, (String, Vec<String>)>(
+            "SELECT c::text, ARRAY(SELECT l::text FROM mrp_commitment_line l
+                                   WHERE l.commitment_id = c.id ORDER BY l.line_number)
+             FROM mrp_commitment c WHERE c.id = $1",
+        )
+        .bind(c.id)
+        .fetch_one(&pool)
+    };
+    let frozen = commitment().await?;
+    assert_eq!(frozen.1.len(), 1);
     let mut approval = pool.begin().await?;
     sqlx::query(
         "UPDATE bom_site SET active = false WHERE bom_id = $1 AND site_location_id = $2
@@ -695,7 +768,24 @@ async fn conversion_locks_bom_site_and_observes_deactivation(pool: PgPool) -> Te
     approval.commit().await?;
     let result = timeout(Duration::from_secs(10), task).await??;
     assert!(result.is_err_and(|e| e.is_inactive_bom_site()));
-    assert_still_firmed(&pool, c.id).await
+    assert_still_firmed(&pool, c.id).await?;
+    assert_eq!(commitment().await?, frozen);
+
+    sqlx::query("UPDATE bom_site SET active = true WHERE bom_id = $1 AND site_location_id = $2")
+        .bind(c.bom_id)
+        .bind(c.site_location_id)
+        .execute(&pool)
+        .await?;
+    // The round trip converts this same commitment twice and checks the order ID and counter.
+    round_trip(&pool, &c, &options(), OrderType::Work).await?;
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM work_order_operation),
+                (SELECT count(*) FROM work_order_operation_line)",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(counts, (1, 1));
+    Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
