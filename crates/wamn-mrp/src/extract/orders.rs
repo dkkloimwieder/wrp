@@ -1,0 +1,163 @@
+//! Purchase receipts and sales needs share one release reconciliation rule.
+
+use chrono::NaiveDate;
+use mrp_core::{DemandOccurrence, DemandRef, SupplyKind};
+use rust_decimal::Decimal;
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use super::{Occurrences, key, node};
+use crate::{Error, base_quantity, error};
+
+#[derive(sqlx::FromRow)]
+struct ScheduleRow {
+    purchase: bool,
+    line_id: Uuid,
+    item_id: Uuid,
+    site_location_id: Uuid,
+    demand_pool_id: Uuid,
+    conversion_rate: Option<Decimal>,
+    line_open: Option<Decimal>,
+    cumulative: Decimal,
+    line_date: Option<NaiveDate>,
+    release_id: Option<Uuid>,
+    release_date: Option<NaiveDate>,
+    release_qty: Decimal,
+    closed: bool,
+}
+
+pub(super) async fn load(
+    db: &mut PgConnection,
+    timezone: &str,
+    out: &mut Occurrences<'_>,
+) -> Result<(), Error> {
+    // Keep the full timestamp for FIFO ordering, even within one planning day.
+    let rows = sqlx::query_as::<_, ScheduleRow>(
+        "WITH lines AS (
+             SELECT true AS purchase, l.id AS line_id, l.item_id, h.site_location_id,
+                    l.demand_pool_id, l.uom_id, l.ordered_quantity, l.received_quantity AS cumulative,
+                    coalesce(l.promised_at, l.requested_at) AS due_at
+             FROM purchase_order_line l
+             JOIN purchase_order h ON h.id = l.purchase_order_id
+             JOIN purchase_order_status hs ON hs.id = h.status_id
+             JOIN purchase_order_line_status ls ON ls.id = l.status_id
+             WHERE hs.open AND ls.open
+             UNION ALL
+             SELECT false, l.id, l.item_id, h.site_location_id, l.demand_pool_id, l.uom_id,
+                    l.ordered_quantity, l.fulfilled_quantity, coalesce(l.promised_at, l.requested_at)
+             FROM sales_order_line l
+             JOIN sales_order h ON h.id = l.sales_order_id
+             JOIN sales_order_status hs ON hs.id = h.status_id
+             JOIN sales_order_line_status ls ON ls.id = l.status_id
+             WHERE hs.open AND ls.open
+         ), releases AS (
+             SELECT true AS purchase, r.purchase_order_line_id AS line_id, r.id, r.release_number,
+                    r.scheduled_at, r.quantity, s.closed
+             FROM purchase_order_line_release r
+             JOIN purchase_order_line_release_status s ON s.id = r.status_id
+             WHERE s.open OR s.closed
+             UNION ALL
+             SELECT false, r.sales_order_line_id, r.id, r.release_number,
+                    r.scheduled_at, r.quantity, s.closed
+             FROM sales_order_line_release r
+             JOIN sales_order_line_release_status s ON s.id = r.status_id
+             WHERE s.open OR s.closed
+         )
+         SELECT l.purchase, l.line_id, l.item_id, l.site_location_id, l.demand_pool_id,
+                u.conversion_rate, l.cumulative,
+                CASE WHEN l.ordered_quantity IS NOT NULL
+                     THEN greatest(0, l.ordered_quantity - l.cumulative) END AS line_open,
+                (l.due_at AT TIME ZONE $1::text)::date AS line_date,
+                r.id AS release_id, (r.scheduled_at AT TIME ZONE $1::text)::date AS release_date,
+                coalesce(r.quantity, 0) AS release_qty, coalesce(r.closed, false) AS closed
+         FROM lines l
+         JOIN item i ON i.id = l.item_id
+         LEFT JOIN unit_of_measure u ON u.id = l.uom_id AND u.uom_type_id = i.uom_type_id
+         LEFT JOIN releases r ON r.purchase = l.purchase AND r.line_id = l.line_id
+         ORDER BY l.purchase, l.line_id, r.scheduled_at, r.release_number, r.id",
+    )
+    .bind(timezone)
+    .fetch_all(db)
+    .await?;
+
+    for schedule in rows.chunk_by(|a, b| a.purchase == b.purchase && a.line_id == b.line_id) {
+        reconcile(schedule, out)?;
+    }
+    Ok(())
+}
+
+fn reconcile(rows: &[ScheduleRow], out: &mut Occurrences<'_>) -> Result<(), Error> {
+    let line = &rows[0];
+    let rate = line.conversion_rate.ok_or_else(error::wrong_uom)?;
+    let mut residual = line.line_open.map(|q| base_quantity(q, rate)).transpose()?;
+    let mut cumulative = base_quantity(line.cumulative, rate)?;
+
+    // Closed releases take precedence even if later in the schedule.
+    for row in rows.iter().filter(|r| r.closed) {
+        cumulative = cumulative
+            .checked_sub(base_quantity(row.release_qty, rate)?)
+            .ok_or_else(error::quantity)?
+            .max(Decimal::ZERO);
+    }
+    for row in rows.iter().filter(|r| !r.closed) {
+        let Some(id) = row.release_id else { continue };
+        let qty = base_quantity(row.release_qty, rate)?;
+        let absorbed = cumulative.min(qty);
+        cumulative = cumulative
+            .checked_sub(absorbed)
+            .ok_or_else(error::quantity)?;
+        let mut remaining = qty.checked_sub(absorbed).ok_or_else(error::quantity)?;
+        // Cap in FIFO order to trim the latest releases first. A blanket
+        // line has neither a cap nor a residual.
+        if let Some(balance) = &mut residual {
+            remaining = remaining.min(*balance);
+            *balance = balance.checked_sub(remaining).ok_or_else(error::quantity)?;
+        }
+        if remaining > Decimal::ZERO {
+            emit(out, line, Some(id), row.release_date, remaining)?;
+        }
+    }
+    if let Some(qty) = residual.filter(|q| *q > Decimal::ZERO) {
+        emit(out, line, None, line.line_date, qty)?;
+    }
+    Ok(())
+}
+
+fn emit(
+    out: &mut Occurrences<'_>,
+    line: &ScheduleRow,
+    release: Option<Uuid>,
+    date: Option<NaiveDate>,
+    quantity: Decimal,
+) -> Result<(), Error> {
+    let node = node(line.item_id, line.site_location_id, line.demand_pool_id);
+    if line.purchase {
+        let kind = if release.is_some() {
+            SupplyKind::PurchaseOrderLineRelease
+        } else {
+            SupplyKind::PurchaseOrderLine
+        };
+        out.supplies.push(out.receipt(
+            kind,
+            release.unwrap_or(line.line_id),
+            node,
+            quantity,
+            date,
+        )?);
+    } else {
+        out.push_demand(DemandOccurrence {
+            demand: match release {
+                Some(id) => DemandRef::SalesOrderLineRelease(key(id)),
+                None => DemandRef::SalesOrderLine(key(line.line_id)),
+            },
+            node,
+            need_date: date.unwrap_or(out.snapshot.as_of_date),
+            quantity,
+            priority: 0,
+            enables_supply: None,
+            parent: None,
+            bom_operation_line_id: None,
+        });
+    }
+    Ok(())
+}

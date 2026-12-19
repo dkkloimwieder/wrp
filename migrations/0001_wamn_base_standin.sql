@@ -44,6 +44,9 @@
 -- Unlike v0.101, the stand-in adds an open flag to work_order_operation_status
 -- and work_order_operation_line_status so MRP can recognize plannable statuses.
 -- A bypassed operation is always closed to planning.
+-- Purchase and sales release statuses also lack protected codes or flags in
+-- v0.101. Only open releases are plannable. Closed releases absorb cumulative
+-- receipts or fulfillment. Cancelled releases have neither flag.
 --
 -- Order and release quantities are non-negative. Purchase receipts and sales
 -- fulfillment may exceed the order or schedule. Transfer dispatch may exceed
@@ -180,18 +183,23 @@ INSERT INTO transfer_order_status (code, name, open) SELECT code, name, open FRO
 INSERT INTO transfer_order_line_status (code, name, open) SELECT code, name, open FROM purchase_order_status;
 INSERT INTO work_order_status (code, name, open) SELECT code, name, open FROM purchase_order_status;
 
-CREATE TABLE purchase_order_line_release_status (LIKE subsidiary_status INCLUDING ALL);
-CREATE TABLE sales_order_line_release_status (LIKE subsidiary_status INCLUDING ALL);
+CREATE TABLE purchase_order_line_release_status (
+    LIKE purchase_order_status INCLUDING ALL,
+    closed boolean NOT NULL DEFAULT false,
+    CHECK (NOT (open AND closed))
+);
+CREATE TABLE sales_order_line_release_status (LIKE purchase_order_line_release_status INCLUDING ALL);
 CREATE TABLE work_order_operation_status (
     LIKE work_order_status INCLUDING ALL,
     CHECK (code <> 'bypassed' OR NOT open)
 );
 CREATE TABLE work_order_operation_line_status (LIKE work_order_status INCLUDING ALL);
 
-INSERT INTO purchase_order_line_release_status (code, name) VALUES
-    ('open', 'Open'), ('closed', 'Closed'), ('cancelled', 'Cancelled');
-INSERT INTO sales_order_line_release_status (code, name)
-    SELECT code, name FROM purchase_order_line_release_status;
+INSERT INTO purchase_order_line_release_status (code, name, open, closed) VALUES
+    ('open', 'Open', true, false), ('closed', 'Closed', false, true),
+    ('cancelled', 'Cancelled', false, false);
+INSERT INTO sales_order_line_release_status (code, name, open, closed)
+    SELECT code, name, open, closed FROM purchase_order_line_release_status;
 INSERT INTO work_order_operation_line_status (code, name, open)
     SELECT code, name, open FROM work_order_status WHERE code IN ('open', 'closed', 'cancelled');
 INSERT INTO work_order_operation_status (code, name, open)

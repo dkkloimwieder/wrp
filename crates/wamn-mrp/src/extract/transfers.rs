@@ -1,0 +1,125 @@
+//! One destination receipt per outstanding leg. Only undispatched stock needs an origin demand.
+
+use std::collections::BTreeMap;
+
+use chrono::NaiveDate;
+use mrp_core::{DemandOccurrence, DemandRef, EnabledSupply, SourceType, SupplyKind};
+use rust_decimal::Decimal;
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use super::{Occurrences, elapsed_days, key, node};
+use crate::{Error, base_quantity, error};
+
+#[derive(sqlx::FromRow)]
+struct Transfer {
+    id: Uuid,
+    item_id: Uuid,
+    src_site_location_id: Uuid,
+    dst_site_location_id: Uuid,
+    demand_pool_id: Uuid,
+    in_transit: Decimal,
+    awaiting: Decimal,
+    conversion_rate: Option<Decimal>,
+    dispatch: Option<NaiveDate>,
+    delivery: Option<NaiveDate>,
+}
+
+pub(super) async fn load(
+    db: &mut PgConnection,
+    timezone: &str,
+    out: &mut Occurrences<'_>,
+    warnings: &mut Vec<String>,
+) -> Result<(), Error> {
+    let rows = sqlx::query_as::<_, Transfer>(
+        "SELECT l.id, l.item_id, h.src_site_location_id, h.dst_site_location_id, l.demand_pool_id,
+                l.fulfilled_quantity - l.received_quantity AS in_transit,
+                greatest(0, l.quantity - l.fulfilled_quantity) AS awaiting, u.conversion_rate,
+                (h.dispatch_at AT TIME ZONE $1::text)::date AS dispatch,
+                (h.delivery_at AT TIME ZONE $1::text)::date AS delivery
+         FROM transfer_order_line l
+         JOIN transfer_order h ON h.id = l.transfer_order_id
+         JOIN transfer_order_status hs ON hs.id = h.status_id
+         JOIN transfer_order_line_status ls ON ls.id = l.status_id
+         JOIN item i ON i.id = l.item_id
+         LEFT JOIN unit_of_measure u ON u.id = l.uom_id AND u.uom_type_id = i.uom_type_id
+         WHERE hs.open AND ls.open
+           AND (l.fulfilled_quantity > l.received_quantity OR l.quantity > l.fulfilled_quantity)
+         ORDER BY l.id",
+    )
+    .bind(timezone)
+    .fetch_all(db)
+    .await?;
+
+    // A fallback duration requires one current route matching both ends.
+    let today = out.snapshot.as_of_date;
+    let mut lead_times = BTreeMap::new();
+    for source in &out.snapshot.sources {
+        if source.source_type == SourceType::Transfer
+            && source.effective_at.is_none_or(|d| d <= today)
+            && source.expiration_at.is_none_or(|d| d >= today)
+            && let Some(origin) = &source.src_site_location_id
+        {
+            lead_times
+                .entry((&source.item_id, &source.site_location_id, origin))
+                .and_modify(|days| *days = None)
+                .or_insert(Some(source.lead_time_days));
+        }
+    }
+
+    for row in rows {
+        let rate = row.conversion_rate.ok_or_else(error::wrong_uom)?;
+        let destination = node(row.item_id, row.dst_site_location_id, row.demand_pool_id);
+        let origin = key(row.src_site_location_id);
+        if row.in_transit > Decimal::ZERO {
+            let mut leg = out.receipt(
+                SupplyKind::TransferInTransit,
+                row.id,
+                destination.clone(),
+                base_quantity(row.in_transit, rate)?,
+                row.delivery,
+            )?;
+            leg.src_site_location_id = Some(origin.clone());
+            out.supplies.push(leg);
+        }
+        if row.awaiting > Decimal::ZERO {
+            let quantity = base_quantity(row.awaiting, rate)?;
+            let days = match (row.dispatch, row.delivery) {
+                (Some(start), Some(end)) if end < start => {
+                    warnings.push(format!(
+                        "Transfer line {} has unknown duration because delivery {end} precedes dispatch {start}",
+                        row.id
+                    ));
+                    None
+                }
+                (Some(start), Some(end)) => elapsed_days(start, end),
+                _ => lead_times
+                    .get(&(&destination.item_id, &destination.site_location_id, &origin))
+                    .copied()
+                    .flatten(),
+            };
+            let mut leg = out.receipt(
+                SupplyKind::TransferAwaitingDispatch,
+                row.id,
+                destination,
+                quantity,
+                row.delivery,
+            )?;
+            leg.src_site_location_id = Some(origin);
+            leg.start_date = row.dispatch;
+            leg.remaining_run_days = days;
+            out.supplies.push(leg);
+            out.push_demand(DemandOccurrence {
+                demand: DemandRef::TransferOrderLine(key(row.id)),
+                node: node(row.item_id, row.src_site_location_id, row.demand_pool_id),
+                need_date: row.dispatch.unwrap_or(today),
+                quantity,
+                priority: 0,
+                enables_supply: Some(EnabledSupply::TransferAwaitingDispatch(key(row.id))),
+                parent: None,
+                bom_operation_line_id: None,
+            });
+        }
+    }
+    Ok(())
+}

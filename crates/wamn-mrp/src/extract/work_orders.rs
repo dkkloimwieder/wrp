@@ -3,18 +3,15 @@
 //! Use the job's own lines, including manual edits. An input is needed at
 //! operation start, falling back to job start and finally the planning date.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use chrono::NaiveDate;
-use mrp_core::{
-    Calendar, DemandOccurrence, DemandRef, EnabledSupply, PlanningSnapshot, PoolNodeKey,
-    SupplyKind, SupplyOccurrence, schedule,
-};
+use mrp_core::{DemandOccurrence, DemandRef, EnabledSupply, SupplyKind};
 use rust_decimal::Decimal;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::key;
+use super::{Occurrences, key, node, working_days};
 use crate::{Error, base_quantity, error};
 
 #[derive(sqlx::FromRow)]
@@ -45,9 +42,9 @@ struct Output {
 pub(super) async fn load(
     db: &mut PgConnection,
     timezone: &str,
-    snapshot: &mut PlanningSnapshot,
+    out: &mut Occurrences<'_>,
 ) -> Result<(), Error> {
-    let jobs_with_inputs = load_inputs(db, timezone, snapshot).await?;
+    let jobs_with_inputs = load_inputs(db, timezone, out).await?;
     let rows = sqlx::query_as::<_, Output>(
         "SELECT w.id, w.item_id, w.site_location_id, w.demand_pool_id,
                 greatest(0, w.quantity - w.built_quantity) AS remaining, u.conversion_rate,
@@ -64,83 +61,43 @@ pub(super) async fn load(
     .fetch_all(db)
     .await?;
 
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let calendars = schedule::CalendarIndex::new(snapshot).map_err(error::receipt_schedule)?;
-    let processing: BTreeMap<_, _> = snapshot
-        .policies
-        .iter()
-        .map(|p| ((&p.item_id, &p.site_location_id), p.gr_processing_days))
-        .collect();
-    let mut supplies = Vec::new();
     for row in rows {
         // Core requires each input to name an existing supply. A job with
         // no output left can still have material to consume.
         if row.remaining.is_zero() && !jobs_with_inputs.contains(&row.id) {
             continue;
         }
-        let node = PoolNodeKey {
-            item_id: key(row.item_id),
-            site_location_id: key(row.site_location_id),
-            demand_pool_id: key(row.demand_pool_id),
-        };
-        let calendar = calendars
-            .site(&node.site_location_id)
-            .map_err(error::receipt_schedule)?;
-        let gr_processing_days = processing
-            .get(&(&node.item_id, &node.site_location_id))
-            .copied()
-            .unwrap_or(0);
-        let fixed_receipt_date = row.planned_end.or(row.required_completion);
-        let available_date = fixed_receipt_date
-            .map(|date| schedule::add_gr_days(&calendar, date, gr_processing_days))
-            .transpose()
-            .map_err(error::receipt_schedule)?;
-        let remaining_run_days = row
-            .planned_start
-            .zip(row.planned_end)
-            .map(|(start, end)| working_days(&calendar, start.max(snapshot.as_of_date), end))
-            .transpose()?;
-        supplies.push(SupplyOccurrence {
-            kind: SupplyKind::WorkOrder,
-            id: key(row.id),
-            node,
-            remaining_qty: base_quantity(
+        let mut supply = out.receipt(
+            SupplyKind::WorkOrder,
+            row.id,
+            node(row.item_id, row.site_location_id, row.demand_pool_id),
+            base_quantity(
                 row.remaining,
                 row.conversion_rate.ok_or_else(error::wrong_uom)?,
             )?,
-            fixed_receipt_date,
-            revised_eta: None,
-            available_date,
-            start_date: row.planned_start,
-            remaining_run_days,
-            gr_processing_days,
-            commitment_order_type: None,
-            src_site_location_id: None,
-        });
+            row.planned_end.or(row.required_completion),
+        )?;
+        supply.start_date = row.planned_start;
+        if let Some((start, end)) = row.planned_start.zip(row.planned_end) {
+            let calendar = out
+                .calendars
+                .site(&supply.node.site_location_id)
+                .map_err(error::receipt_schedule)?;
+            supply.remaining_run_days = Some(working_days(
+                &calendar,
+                start.max(out.snapshot.as_of_date),
+                end,
+            )?);
+        }
+        out.supplies.push(supply);
     }
-    snapshot.supplies.extend(supplies);
     Ok(())
-}
-
-// Propagation starts on the first working day and adds the run duration
-// strictly after that day. Count from the same starting point here.
-fn working_days(calendar: &Calendar<'_>, start: NaiveDate, end: NaiveDate) -> Result<u32, Error> {
-    let start = calendar
-        .next_working_day(start)
-        .map_err(error::receipt_schedule)?;
-    let days = std::iter::successors(start.succ_opt(), NaiveDate::succ_opt)
-        .take_while(|date| *date <= end)
-        .filter(|date| calendar.is_working_day(*date))
-        .count();
-    u32::try_from(days).map_err(|_| error::horizon())
 }
 
 async fn load_inputs(
     db: &mut PgConnection,
     timezone: &str,
-    snapshot: &mut PlanningSnapshot,
+    out: &mut Occurrences<'_>,
 ) -> Result<BTreeSet<Uuid>, Error> {
     // The catalog stores expected_quantity as an absolute amount and
     // scrap as a separate markup. Treat the unconsumed balance as net,
@@ -168,8 +125,8 @@ async fn load_inputs(
          SELECT * FROM inputs WHERE need_date <= $3 ORDER BY id",
     )
     .bind(timezone)
-    .bind(snapshot.as_of_date)
-    .bind(snapshot.calc_horizon_date)
+    .bind(out.snapshot.as_of_date)
+    .bind(out.snapshot.calc_horizon_date)
     .fetch_all(db)
     .await?;
 
@@ -180,13 +137,9 @@ async fn load_inputs(
             return Err(error::quantity());
         }
         jobs_with_inputs.insert(row.work_order_id);
-        snapshot.demands.push(DemandOccurrence {
+        out.demands.push(DemandOccurrence {
             demand: DemandRef::WorkOrderOperationLine(key(row.id)),
-            node: PoolNodeKey {
-                item_id: key(row.item_id),
-                site_location_id: key(row.site_location_id),
-                demand_pool_id: key(row.demand_pool_id),
-            },
+            node: node(row.item_id, row.site_location_id, row.demand_pool_id),
             need_date: row.need_date,
             quantity,
             priority: 0,

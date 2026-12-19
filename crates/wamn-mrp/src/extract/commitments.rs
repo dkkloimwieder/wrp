@@ -1,0 +1,107 @@
+//! Firmed receipts and their frozen requirements, independent of the current sourcing route.
+
+use chrono::NaiveDate;
+use mrp_core::{
+    DemandOccurrence, DemandRef, EnabledSupply, OrderType, SupplyKind, SupplyOccurrence,
+};
+use rust_decimal::Decimal;
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use super::{Occurrences, elapsed_days, key, node, working_days};
+use crate::{Error, error};
+
+#[derive(sqlx::FromRow)]
+struct Commitment {
+    id: Uuid,
+    item_id: Uuid,
+    site_location_id: Uuid,
+    demand_pool_id: Uuid,
+    order_type: String,
+    src_site_location_id: Option<Uuid>,
+    quantity: Decimal,
+    release_date: NaiveDate,
+    receipt_date: NaiveDate,
+    available_date: NaiveDate,
+}
+
+#[derive(sqlx::FromRow)]
+struct Line {
+    id: Uuid,
+    commitment_id: Uuid,
+    item_id: Uuid,
+    site_location_id: Uuid,
+    demand_pool_id: Uuid,
+    quantity: Decimal,
+    need_date: NaiveDate,
+    bom_operation_line_id: Option<Uuid>,
+}
+
+pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Result<(), Error> {
+    let rows = sqlx::query_as::<_, Commitment>(
+        "SELECT id, item_id, site_location_id, demand_pool_id, order_type, src_site_location_id,
+                quantity, release_date, receipt_date, available_date
+         FROM mrp_commitment WHERE status = 'firmed' ORDER BY id",
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    for row in rows {
+        let node = node(row.item_id, row.site_location_id, row.demand_pool_id);
+        let calendar = out
+            .calendars
+            .site(&node.site_location_id)
+            .map_err(error::receipt_schedule)?;
+        let (kind, remaining_run_days) = match row.order_type.as_str() {
+            "purchase" => (OrderType::Purchase, None),
+            "work" => (
+                OrderType::Work,
+                Some(working_days(&calendar, row.release_date, row.receipt_date)?),
+            ),
+            "transfer" => (
+                OrderType::Transfer,
+                elapsed_days(row.release_date, row.receipt_date),
+            ),
+            other => return Err(error::unknown("commitment order type", other)),
+        };
+        // The frozen dates also retain the original processing interval if
+        // the site's item policy has changed since the order was firmed.
+        let gr_processing_days = working_days(&calendar, row.receipt_date, row.available_date)?;
+        out.supplies.push(SupplyOccurrence {
+            kind: SupplyKind::Commitment,
+            id: key(row.id),
+            node,
+            remaining_qty: row.quantity,
+            fixed_receipt_date: Some(row.receipt_date),
+            revised_eta: None,
+            available_date: Some(row.available_date),
+            start_date: Some(row.release_date),
+            remaining_run_days,
+            gr_processing_days,
+            commitment_order_type: Some(kind),
+            src_site_location_id: row.src_site_location_id.map(key),
+        });
+    }
+
+    let lines = sqlx::query_as::<_, Line>(
+        "SELECT l.id, l.commitment_id, l.item_id, l.site_location_id, l.demand_pool_id,
+                l.quantity, l.need_date, l.bom_operation_line_id
+         FROM mrp_commitment_line l JOIN mrp_commitment c ON c.id = l.commitment_id
+         WHERE c.status = 'firmed' AND l.need_date <= $1 ORDER BY l.commitment_id, l.line_number, l.id",
+    )
+    .bind(out.snapshot.calc_horizon_date)
+    .fetch_all(db)
+    .await?;
+    for line in lines {
+        out.demands.push(DemandOccurrence {
+            demand: DemandRef::CommitmentLine(key(line.id)),
+            node: node(line.item_id, line.site_location_id, line.demand_pool_id),
+            need_date: line.need_date,
+            quantity: line.quantity,
+            priority: 0,
+            enables_supply: Some(EnabledSupply::Commitment(key(line.commitment_id))),
+            parent: None,
+            bom_operation_line_id: line.bom_operation_line_id.map(key),
+        });
+    }
+    Ok(())
+}

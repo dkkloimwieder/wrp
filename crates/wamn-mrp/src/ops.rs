@@ -229,7 +229,7 @@ pub async fn receive_po_line(
     }
     if let Some(release) = request.release_id {
         let open: bool = sqlx::query_scalar(
-            "SELECT s.code = 'open' FROM purchase_order_line_release r
+            "SELECT s.open FROM purchase_order_line_release r
              JOIN purchase_order_line_release_status s ON s.id = r.status_id
              WHERE r.id = $1 AND r.purchase_order_line_id = $2 FOR UPDATE OF r",
         )
