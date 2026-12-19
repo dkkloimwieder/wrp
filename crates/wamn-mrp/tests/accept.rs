@@ -7,7 +7,7 @@ use common::manufacturing::Bom;
 use common::planning::Policy;
 use common::{Fixture, snapshot_at};
 use mrp_core::fixture::day;
-use mrp_core::{DemandRef, EnabledSupply, ExtKey, SupplyKind, SupplyRef, plan};
+use mrp_core::{DemandRef, EnabledSupply, ExtKey, SupplyKind, SupplyRef, TriggerKind, plan};
 use rust_decimal::Decimal;
 use sqlx::PgPool;
 use tokio::time::{sleep, timeout};
@@ -98,6 +98,42 @@ async fn lines(pool: &PgPool, id: Uuid) -> sqlx::Result<Vec<Line>> {
     .bind(id)
     .fetch_all(pool)
     .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn firmed_rop_order_beyond_display_horizon_prevents_duplicate_replenishment(
+    pool: PgPool,
+) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("gear").await?;
+    f.buy(item, 3).await?;
+    sqlx::query(
+        "UPDATE item_planning_policy SET planning_method = 'rop', lot_sizing_rule = 'foq',
+         reorder_point_qty = 0, fixed_order_qty = 6 WHERE item_id = $1",
+    )
+    .bind(item)
+    .execute(&pool)
+    .await?;
+    let mut opts = options(RunKind::Authoritative);
+    opts.extract.display_horizon_days = 1;
+    let first = run(&pool, &opts).await?.run_id;
+    let loaded = load_run(&pool, first).await?;
+    assert_eq!(loaded.planned_orders.len(), 1);
+    let order = &loaded.planned_orders[0];
+    assert_eq!(order.trigger_kind, TriggerKind::RopTrigger);
+    assert_eq!(order.quantity, Decimal::from(6));
+    assert_eq!(order.available_date, day(3));
+    let id = proposal(&pool, first, item).await?;
+    let trigger: String =
+        sqlx::query_scalar("SELECT trigger_kind FROM mrp_planned_order WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(trigger, "rop_trigger");
+    accept_proposal(&pool, id).await?;
+    let next = run(&pool, &opts).await?.run_id;
+    assert!(load_run(&pool, next).await?.planned_orders.is_empty());
+    Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]

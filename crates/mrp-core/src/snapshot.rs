@@ -108,6 +108,9 @@ pub enum SafetyStockPolicy {
 /// Item and site planning policy, including Phase 2 replenishment settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemPlanningPolicy {
+    /// Item and site numbers separated by NUL for ordering policy-triggered needs.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub durable_key: String,
     /// Item governed by this policy.
     pub item_id: ExtKey,
     /// Site governed by this policy.
@@ -154,6 +157,11 @@ impl ItemPlanningPolicy {
     /// Phantoms still expand directly without a replenishment order.
     pub fn mrp_enabled(&self) -> bool {
         self.planning_method == PlanningMethod::Mrp && !self.requires_engineering_def
+    }
+
+    /// Whether MRP or reorder-point planning can propose stock at this node.
+    pub fn replenishes_stock(&self) -> bool {
+        !self.phantom && self.requires_route()
     }
 
     /// Whether planning needs a route to replenish or expand this node.

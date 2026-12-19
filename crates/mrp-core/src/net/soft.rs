@@ -1,4 +1,4 @@
-//! Chronological assignment and MRP replenishment (section 4.3, item 4).
+//! Chronological assignment and replenishment (section 4.3, item 4).
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -11,15 +11,15 @@ use super::{
     state::{PoolState, SupplyBalance},
 };
 use crate::{
-    AllocationKind, ExtKey, ItemPlanningPolicy, ItemSource, LotSizingRule, NodeKey, OrderType,
-    Pegging, PlanError, PlannedOrder, ProposalId, Requirement, SourceType, SupplyRef, TriggerKind,
-    error,
+    AllocationKind, ExtKey, ItemPlanningPolicy, ItemSource, LotSizingRule, OrderType, Pegging,
+    PlanError, PlannedOrder, PlanningSnapshot, PoolNodeKey, ProposalId, Requirement, SourceType,
+    SupplyRef, TriggerKind,
     lot_sizing::{self, LotBounds},
     qty,
     schedule::{CalendarIndex, Route, Schedule},
 };
 
-/// The selected route and legal lot sizes shared by the pools of an MRP node.
+/// The selected route and legal lot sizes shared by the pools of a node.
 #[derive(Debug)]
 pub(super) struct Replenishment<'a> {
     source: &'a ItemSource,
@@ -29,7 +29,7 @@ pub(super) struct Replenishment<'a> {
     intercompany: bool,
 }
 
-/// Only an automatically replenished MRP node can set a finite limit on late supply.
+/// Resolve the route for either demand-driven or reorder-point replenishment.
 pub(super) fn replenishment<'a>(
     policy: &'a ItemPlanningPolicy,
     source: Option<&'a ItemSource>,
@@ -37,11 +37,14 @@ pub(super) fn replenishment<'a>(
     subsidiaries: &BTreeMap<&ExtKey, &ExtKey>,
 ) -> Result<Option<Replenishment<'a>>, PlanError> {
     // Engineering holds allow only existing supply, even with an active MRP source.
-    if !policy.mrp_enabled() || policy.phantom {
+    if !policy.replenishes_stock() {
         return Ok(None);
     }
     let Some(source) = source else {
-        unreachable!("validated MRP node has no source: {:?}", policy.item_id);
+        unreachable!(
+            "validated replenishment node has no source: {:?}",
+            policy.item_id
+        );
     };
     let intercompany = source
         .src_site_location_id
@@ -56,15 +59,15 @@ pub(super) fn replenishment<'a>(
     }))
 }
 
-/// Return the range of new orders in the run ledger, in creation order for explosion.
+/// Assign free supply in need order, replenishing individual shortages only for MRP.
 pub(super) fn run(
     plan: &mut PlanState<'_>,
     pool: &mut PoolState<'_>,
     requirements: Range<usize>,
     route: Option<&Replenishment<'_>>,
-) -> Result<Range<usize>, PlanError> {
+) -> Result<(), PlanError> {
+    let route = route.filter(|r| r.policy.mrp_enabled());
     let result = &mut plan.result;
-    let first = result.planned_orders.len();
     let mut requirements = result.requirements[requirements].iter();
     while let Some(requirement) = requirements.next() {
         let mut need = Need {
@@ -87,17 +90,28 @@ pub(super) fn run(
             {
                 route.propose(
                     schedule,
-                    &mut need,
+                    route.lots(&need, pool)?,
+                    Trigger {
+                        node: &requirement.node,
+                        kind: TriggerKind::MrpShortage,
+                        key: &plan.requirement_keys[&requirement.id],
+                        priority: pool.requirement_priority[&requirement.id],
+                    },
                     pool,
-                    &plan.requirement_keys[&requirement.id],
                     &mut plan.next_proposal,
                     &mut result.planned_orders,
-                )?;
+                );
+                // All older supply through this day was exhausted above.
+                need.consume_through(pool, attainable_day)?;
+                assert!(
+                    need.open.is_zero(),
+                    "lot split must cover the entire shortage"
+                );
             }
         }
         pool.open_qty.insert(requirement.id, need.open);
     }
-    Ok(first..result.planned_orders.len())
+    Ok(())
 }
 
 // None means that waiting for existing supply has no upper bound.
@@ -185,7 +199,80 @@ impl Need<'_> {
     }
 }
 
+struct Trigger<'a> {
+    node: &'a PoolNodeKey,
+    kind: TriggerKind,
+    key: &'a str,
+    priority: i32,
+}
+
 impl Replenishment<'_> {
+    /// Evaluate the common pool once, after hard matching and before soft assignment.
+    pub(super) fn reorder(
+        &self,
+        plan: &mut PlanState<'_>,
+        pool: &mut PoolState<'_>,
+        requirements: Range<usize>,
+        snapshot: &PlanningSnapshot,
+    ) -> Result<(), PlanError> {
+        let policy = self.policy;
+        let Some(point) = policy.reorder_point_qty else {
+            unreachable!("validated ROP policy must have a reorder point");
+        };
+        // After hard matches the queue contains only free stock and dependable
+        // receipts within the calculation horizon. Future needs have no claim yet.
+        let mut position = Decimal::ZERO;
+        for key in &pool.queue {
+            position = qty::checked_add(position, pool.supplies[key].remaining_qty)?;
+        }
+        for row in &plan.result.requirements[requirements] {
+            if row.need_date > snapshot.as_of_date {
+                break;
+            }
+            position = qty::checked_sub(position, pool.open_qty[&row.id])?;
+        }
+        if position > point {
+            return Ok(());
+        }
+        let target = match policy.lot_sizing_rule {
+            LotSizingRule::Foq => {
+                let Some(fixed) = policy.fixed_order_qty else {
+                    unreachable!("validated FOQ policy must have a fixed quantity");
+                };
+                fixed
+            }
+            LotSizingRule::MinMax => {
+                let Some(max) = policy.max_stock_qty else {
+                    unreachable!("validated min/max policy must have a stock maximum");
+                };
+                qty::checked_sub(max, position)?
+            }
+            _ => unreachable!("validated ROP policy must use FOQ or min/max"),
+        };
+        let node = PoolNodeKey {
+            item_id: policy.item_id.clone(),
+            site_location_id: policy.site_location_id.clone(),
+            demand_pool_id: snapshot.common_pool_id.clone(),
+        };
+        let schedule = self
+            .route
+            .forward(snapshot.as_of_date, policy.gr_processing_days)?;
+        self.propose(
+            schedule,
+            self.bounds.split(target)?,
+            Trigger {
+                node: &node,
+                kind: TriggerKind::RopTrigger,
+                key: &format!("rop:{}", policy.durable_key),
+                priority: 0,
+            },
+            pool,
+            &mut plan.next_proposal,
+            &mut plan.result.planned_orders,
+        );
+        Ok(())
+    }
+
     fn lots(&self, need: &Need<'_>, pool: &PoolState<'_>) -> Result<Vec<Decimal>, PlanError> {
         let policy = self.policy;
         match policy.lot_sizing_rule {
@@ -202,39 +289,32 @@ impl Replenishment<'_> {
                 };
                 self.bounds.split(need.peak_deficit(pool, days)?)
             }
-            LotSizingRule::MinMax => Err(error::unsupported_lot_sizing(
-                NodeKey {
-                    item_id: policy.item_id.clone(),
-                    site_location_id: policy.site_location_id.clone(),
-                },
-                policy.lot_sizing_rule,
-            )),
+            LotSizingRule::MinMax => unreachable!("min/max requires reorder-point planning"),
         }
     }
 
     fn propose(
         &self,
         schedule: Schedule,
-        need: &mut Need<'_>,
+        lots: Vec<Decimal>,
+        trigger: Trigger<'_>,
         pool: &mut PoolState<'_>,
-        trigger: &str,
         next: &mut ProposalId,
         orders: &mut Vec<PlannedOrder>,
-    ) -> Result<(), PlanError> {
+    ) {
         let source = self.source;
         let order_type = match source.source_type {
             SourceType::Buy => OrderType::Purchase,
             SourceType::Make => OrderType::Work,
             SourceType::Transfer => OrderType::Transfer,
         };
-        for (split_index, quantity) in (1..).zip(self.lots(need, pool)?) {
+        for (split_index, quantity) in (1..).zip(lots) {
             let id = *next;
             next.0 += 1;
-            pool.proposal_priority
-                .insert(id, pool.requirement_priority[&need.requirement.id]);
+            pool.proposal_priority.insert(id, trigger.priority);
             orders.push(PlannedOrder {
                 id,
-                node: need.requirement.node.clone(),
+                node: trigger.node.clone(),
                 item_source_id: source.id.clone(),
                 order_type,
                 intercompany: self.intercompany,
@@ -250,30 +330,22 @@ impl Replenishment<'_> {
                 available_date: schedule.available_date,
                 projected_available_date: None,
                 past_due: schedule.past_due,
-                trigger_kind: TriggerKind::MrpShortage,
+                trigger_kind: trigger.kind,
             });
             let key = SupplyRef::Planned(id);
-            let mut balance = SupplyBalance {
-                durable_key: if trigger.is_empty() {
+            let balance = SupplyBalance {
+                durable_key: if trigger.key.is_empty() {
                     Default::default()
                 } else {
-                    format!("{trigger}\0lot:{split_index:010}").into()
+                    format!("{}\0lot:{split_index:010}", trigger.key).into()
                 },
                 receipt: None,
                 remaining_qty: quantity,
                 netting_date: Some(schedule.available_date),
                 uncertain: false,
             };
-            if !need.open.is_zero() {
-                need.take(&key, &mut balance)?;
-            }
             pool.add_lot(key, balance);
         }
-        assert!(
-            need.open.is_zero(),
-            "lot split must cover the entire shortage"
-        );
-        Ok(())
     }
 }
 
@@ -320,8 +392,7 @@ mod tests {
             &BTreeMap::new(),
         )?;
         let requirements = plan.prepare_pool(&mut pool, &snapshot.policies[0])?;
-        let orders = run(&mut plan, &mut pool, requirements, route.as_ref())?;
-        assert_eq!(orders, 0..plan.result.planned_orders.len());
+        run(&mut plan, &mut pool, requirements, route.as_ref())?;
         Ok((pool, plan.result))
     }
 

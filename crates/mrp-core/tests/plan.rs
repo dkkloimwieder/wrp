@@ -3,7 +3,7 @@
 use mrp_core::{
     Action, ActionTarget, AllocationKind, DemandRef, EnabledSupply, ExtKey, LotSizingRule, NodeKey,
     OrderType, PlanError, PlanningMethod, PlanningSnapshot, PoolNodeKey, ProposalId, ReqId,
-    SafetyStockPolicy, SupplyRef,
+    SafetyStockPolicy, SupplyRef, TriggerKind,
     fixture::{SnapshotBuilder, day},
     plan, validate,
 };
@@ -415,17 +415,177 @@ fn poq_counts_only_free_balances_once_and_excludes_the_end_date() -> Result<(), 
 }
 
 #[test]
-fn unsupported_reorder_point_and_min_max_fail_even_at_zero_threshold() {
+fn rop_excludes_overdue_undated_and_beyond_horizon_supply() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 2);
+    b.po(&item, 10, -1);
+    b.po(&item, 10, 0);
+    b.po(&item, 10, 181);
+    let mut snapshot = b.build();
+    snapshot.supplies[1].fixed_receipt_date = None;
+    snapshot.supplies[1].available_date = None;
+    let policy = &mut snapshot.policies[0];
+    policy.planning_method = PlanningMethod::Rop;
+    policy.reorder_point_qty = Some(Decimal::ZERO);
+    policy.lot_sizing_rule = LotSizingRule::Foq;
+    policy.fixed_order_qty = Some(5.into());
+
+    let result = plan(&snapshot)?;
+    assert_eq!(result.planned_orders.len(), 1);
+    assert_eq!(result.planned_orders[0].quantity, Decimal::from(5));
+    assert!(result.requirements.is_empty());
+    assert!(result.peggings.is_empty());
+    snapshot.supplies[0].revised_eta = Some(day(5));
+    assert!(plan(&snapshot)?.planned_orders.is_empty());
+    Ok(())
+}
+
+#[test]
+fn rop_min_max_splits_the_deficit_after_hard_matches() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 3);
+    let due = b.sale(&item, 6, -1);
+    let future = b.sale(&item, 8, 7);
+    let stock = b.hard_inventory(&item, 2);
+    let po = b.po(&item, 10, 5);
+    b.hard_allocation(&stock, &due, 2);
+    b.hard_allocation(&po, &future, 8);
+    let mut snapshot = b.build();
+    let policy = &mut snapshot.policies[0];
+    policy.planning_method = PlanningMethod::Rop;
+    policy.reorder_point_qty = Some(Decimal::ZERO);
+    policy.lot_sizing_rule = LotSizingRule::MinMax;
+    policy.max_stock_qty = Some(12.into());
+    let source = &mut snapshot.sources[0];
+    source.min_order_qty = 5.into();
+    source.max_order_qty = Some(9.into());
+    source.order_multiple = Some(Decimal::TWO);
+
+    // Two free PO units minus four overdue units gives IP -2 and a target of 14.
+    let result = plan(&snapshot)?;
+    let lots: Vec<_> = result
+        .planned_orders
+        .iter()
+        .map(|o| (o.split_index, o.quantity))
+        .collect();
+    assert_eq!(lots, [(1, 8.into()), (2, 6.into())]);
+    assert!(
+        result
+            .planned_orders
+            .iter()
+            .all(|o| o.trigger_kind == TriggerKind::RopTrigger)
+    );
+    assert_eq!(
+        result.peggings[2].supply,
+        SupplyRef::Planned(result.planned_orders[0].id)
+    );
+    assert_eq!(result.peggings[2].pegged_qty, Decimal::from(4));
+    Ok(())
+}
+
+#[test]
+fn empty_common_pool_reorders_on_the_next_open_day_and_explodes_each_lot() -> Result<(), PlanError>
+{
+    let mut b = SnapshotBuilder::default();
+    let kit = b.item("kit");
+    let part = b.item("part");
+    let bom = b.bom(&kit);
+    b.component(&bom, &part, 2);
+    b.make(&kit, &bom, 2);
+    b.buy(&part, 0);
+    let project = PoolNodeKey {
+        demand_pool_id: ExtKey("project".into()),
+        ..kit.clone()
+    };
+    b.sale(&project, 3, 0);
+    let mut snapshot = b.build();
+    snapshot.calendars[0].exceptions.insert(day(0), false);
+    let policy = &mut snapshot.policies[0];
+    policy.planning_method = PlanningMethod::Rop;
+    policy.reorder_point_qty = Some(Decimal::ZERO);
+    policy.lot_sizing_rule = LotSizingRule::Foq;
+    policy.fixed_order_qty = Some(5.into());
+    policy.gr_processing_days = 1;
+    snapshot.sources[0].max_order_qty = Some(3.into());
+    let result = plan(&snapshot)?;
+    let lots: Vec<_> = result.proposals(&kit).collect();
+    assert_eq!(lots.len(), 2);
+    for (order, qty) in lots.into_iter().zip([3, 2]) {
+        assert_eq!(order.trigger_kind, TriggerKind::RopTrigger);
+        assert_eq!(order.quantity, Decimal::from(qty));
+        assert_eq!(order.release_date, day(1));
+        assert_eq!(order.available_date, day(4));
+        assert!(!order.past_due);
+        let Some(input) = result.requirement(&DemandRef::PlannedWorkOrder(order.id)) else {
+            unreachable!("each make lot needs a component requirement");
+        };
+        assert_eq!(input.node, part);
+        assert_eq!(input.need_date, day(1));
+        assert_eq!(input.required_qty, Decimal::from(qty * 2));
+    }
+    assert_eq!(result.proposals(&project).count(), 0);
+    let shortages: Vec<_> = result.actions_by_kind(Action::Shortage).collect();
+    assert_eq!(shortages.len(), 1);
+    assert_eq!(shortages[0].node, project);
+    assert_eq!(shortages[0].scheduled_qty, Some(3.into()));
+    Ok(())
+}
+
+#[test]
+fn rop_orders_one_fixed_lot_and_leaves_the_remaining_component_shortage_visible()
+-> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let kit = b.item("kit");
+    let part = b.item("part");
+    let bom = b.bom(&kit);
+    b.component(&bom, &part, 12);
+    b.make(&kit, &bom, 0);
+    b.buy(&part, 2);
+    b.sale(&kit, 1, 0);
+    let receipt = b.po(&part, 3, 4);
+    let mut snapshot = b.build();
+    let policy = &mut snapshot.policies[1];
+    policy.planning_method = PlanningMethod::Rop;
+    policy.reorder_point_qty = Some(Decimal::TEN);
+    policy.lot_sizing_rule = LotSizingRule::Foq;
+    policy.fixed_order_qty = Some(5.into());
+
+    let result = plan(&snapshot)?;
+    assert_eq!(result.planned_orders.len(), 2);
+    let refill = &result.planned_orders[1];
+    assert_eq!(refill.trigger_kind, TriggerKind::RopTrigger);
+    assert_eq!(refill.quantity, Decimal::from(5));
+    let input = &result.requirements[1];
+    assert_eq!(input.node, part);
+    assert_eq!(input.covered_late_qty, Decimal::from(8));
+    assert_eq!(input.uncovered_qty, Decimal::from(4));
+    let pegs: Vec<_> = result.pegs(input.id).map(|p| &p.supply).collect();
+    assert_eq!(pegs, [&SupplyRef::Planned(refill.id), &receipt]);
+    assert!(
+        result
+            .actions_by_kind(Action::Shortage)
+            .any(|a| a.target == ActionTarget::Requirement(input.id)
+                && a.scheduled_qty == Some(4.into()))
+    );
+    assert_eq!(result.planned_orders[0].projected_available_date, None);
+    Ok(())
+}
+
+#[test]
+fn rop_rejects_positive_hard_safety_stock() -> Result<(), PlanError> {
     let mut s = purchase_policy();
-    let p = &mut s.policies[0];
-    p.planning_method = PlanningMethod::Rop;
-    p.reorder_point_qty = Some(Decimal::ZERO);
-    p.lot_sizing_rule = LotSizingRule::Foq;
-    p.fixed_order_qty = Some(5.into());
-    assert_unsupported(&s, "rop");
-    s.policies[0].lot_sizing_rule = LotSizingRule::MinMax;
-    s.policies[0].max_stock_qty = Some(10.into());
-    assert_unsupported(&s, "min_max");
+    let policy = &mut s.policies[0];
+    policy.planning_method = PlanningMethod::Rop;
+    policy.lot_sizing_rule = LotSizingRule::MinMax;
+    policy.reorder_point_qty = Some(10.into());
+    policy.max_stock_qty = Some(25.into());
+    policy.safety_stock_policy = SafetyStockPolicy::Hard;
+    plan(&s)?;
+    s.policies[0].safety_stock_qty = 9.into();
+    assert_unsupported(&s, "safety_stock_qty (hard)");
+    Ok(())
 }
 
 #[test]

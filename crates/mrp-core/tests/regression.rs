@@ -5,7 +5,7 @@
 use mrp_core::{
     Action, ActionMessage, ActionTarget, AllocationKind, DemandRef, ExtKey, LotSizingRule,
     OrderType, PlanError, PlannedOrder, PlanningMethod, PlanningResult, PoolNodeKey, Requirement,
-    SupplyRef,
+    SupplyRef, TriggerKind,
     fixture::{SnapshotBuilder, day},
     plan,
 };
@@ -903,6 +903,88 @@ fn row_21_fulfilled_sale_consumes_only_common_forecast() -> Result<(), PlanError
         let lot = assert_order(order, node, OrderType::Purchase, qty, [1; 4]);
         assert_pegs(&result, row, &[(&lot, qty, OnTime(1), None)]);
     }
+    assert_lots_fully_used(&result);
+    Ok(())
+}
+
+#[test]
+fn row_22_rop_at_the_point_orders_one_fixed_lot_once() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 2);
+    let stock = b.free_stock(&item, 8);
+    b.po(&item, 1, 1);
+    b.po(&item, 3, 3);
+    let due = b.sale(&item, 2, 0);
+    let mut snapshot = b.build();
+    let policy = &mut snapshot.policies[0];
+    policy.planning_method = PlanningMethod::Rop;
+    policy.reorder_point_qty = Some(Decimal::TEN);
+    policy.lot_sizing_rule = LotSizingRule::Foq;
+    policy.fixed_order_qty = Some(6.into());
+
+    let result = plan(&snapshot)?;
+    snapshot.supplies.reverse();
+    assert_eq!(plan(&snapshot)?, result);
+    assert_eq!(result.planned_orders.len(), 1);
+    let order = &result.planned_orders[0];
+    assert_eq!(order.trigger_kind, TriggerKind::RopTrigger);
+    assert_order(order, &item, OrderType::Purchase, 6, [0, 0, 2, 2]);
+    assert_eq!(result.requirements.len(), 1);
+    let row = assert_coverage(&result, &due, 0, 2, [2, 0, 0], Some(0), false);
+    assert_pegs(&result, row, &[(&stock, 2, OnHand, None)]);
+    let assigned: Decimal = result.peggings.iter().map(|p| p.pegged_qty).sum();
+    assert_eq!(assigned, row.required_qty);
+    let excess: Decimal = result
+        .actions_by_kind(Action::ExcessWithinHorizon)
+        .filter_map(|a| a.scheduled_qty)
+        .sum();
+    assert_eq!(excess, Decimal::from(4));
+
+    // IP 11 is above the point. Back at IP 10, firming adds six open units.
+    snapshot.opening_stock[0].free_qty = 9.into();
+    assert!(plan(&snapshot)?.planned_orders.is_empty());
+    snapshot.opening_stock[0].free_qty = 8.into();
+    let mut firm = SnapshotBuilder::default();
+    firm.commitment(&item, order.quantity, 2, OrderType::Purchase);
+    snapshot.supplies.extend(firm.build().supplies);
+    assert!(plan(&snapshot)?.planned_orders.is_empty());
+    Ok(())
+}
+
+#[test]
+fn row_23_rop_min_max_preserves_late_coverage_without_a_second_refill() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 4);
+    let po = b.po(&item, 10, 3);
+    let due = b.sale(&item, 3, 0);
+    let future = b.sale(&item, 25, 1);
+    let mut snapshot = b.build();
+    let policy = &mut snapshot.policies[0];
+    policy.planning_method = PlanningMethod::Rop;
+    policy.reorder_point_qty = Some(Decimal::TEN);
+    policy.lot_sizing_rule = LotSizingRule::MinMax;
+    policy.max_stock_qty = Some(25.into());
+    policy.safety_stock_qty = 9.into();
+
+    // IP is 10 - 3 = 7 before assigning the future need.
+    let result = plan(&snapshot)?;
+    snapshot.demands.reverse();
+    assert_eq!(plan(&snapshot)?, result);
+    assert_eq!(result.planned_orders.len(), 1);
+    let order = &result.planned_orders[0];
+    assert_eq!(order.trigger_kind, TriggerKind::RopTrigger);
+    let refill = assert_order(order, &item, OrderType::Purchase, 18, [0, 0, 4, 4]);
+    assert_eq!(result.requirements.len(), 2);
+    let row = assert_coverage(&result, &due, 0, 3, [0, 3, 0], Some(3), true);
+    assert_pegs(&result, row, &[(&po, 3, Late(3), None)]);
+    let row = assert_coverage(&result, &future, 1, 25, [0, 25, 0], Some(4), true);
+    assert_pegs(
+        &result,
+        row,
+        &[(&po, 7, Late(3), None), (&refill, 18, Late(4), None)],
+    );
     assert_lots_fully_used(&result);
     Ok(())
 }

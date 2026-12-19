@@ -68,12 +68,16 @@ fn days(field: &'static str, value: i32) -> Result<u32, Error> {
 
 pub(super) async fn policies(db: &mut PgConnection) -> Result<Vec<ItemPlanningPolicy>, Error> {
     let rows = sqlx::query(
-        "SELECT item_id, site_location_id, planning_method, phantom, pool_isolated,
+        "SELECT p.item_id, p.site_location_id, i.number AS item_number, l.number AS site_number,
+                planning_method, phantom, pool_isolated,
                 requires_engineering_def, gr_processing_days, lot_sizing_rule, fixed_order_qty,
                 period_order_days, safety_stock_qty, safety_stock_policy, reorder_point_qty,
                 max_stock_qty, planning_time_fence_days, reschedule_in_dampener_days,
                 reschedule_out_dampener_days, forecast_consume_back_days, forecast_consume_fwd_days
-         FROM item_planning_policy ORDER BY item_id, site_location_id",
+         FROM item_planning_policy p
+         JOIN item i ON i.id = p.item_id
+         JOIN location l ON l.id = p.site_location_id
+         ORDER BY p.item_id, p.site_location_id",
     )
     .fetch_all(db)
     .await?;
@@ -83,6 +87,11 @@ pub(super) async fn policies(db: &mut PgConnection) -> Result<Vec<ItemPlanningPo
 fn policy(row: &PgRow) -> Result<ItemPlanningPolicy, Error> {
     let count = |field| days(field, row.try_get(field)?);
     Ok(ItemPlanningPolicy {
+        durable_key: format!(
+            "{}\0{}",
+            row.try_get::<&str, _>("item_number")?,
+            row.try_get::<&str, _>("site_number")?
+        ),
         item_id: key(row.try_get("item_id")?),
         site_location_id: key(row.try_get("site_location_id")?),
         planning_method: match row.try_get("planning_method")? {

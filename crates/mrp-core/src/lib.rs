@@ -95,15 +95,12 @@ fn check_supported_policies(
             continue;
         };
         let unsupported = |policy| Err(error::unsupported_policy(node, policy));
-        // E8.3 (wrp-46r.3) implements reorder point planning and min_max.
-        if p.planning_method == PlanningMethod::Rop {
-            return unsupported(match p.lot_sizing_rule {
-                LotSizingRule::MinMax => "rop (min_max)",
-                _ => "rop (foq)",
-            });
-        }
         // E8.4 (wrp-46r.4) implements both soft and hard safety stock.
-        if p.safety_stock_qty > rust_decimal::Decimal::ZERO {
+        // ROP replaces soft refills, but a hard floor still needs a dated shortage.
+        if p.safety_stock_qty > rust_decimal::Decimal::ZERO
+            && (p.planning_method == PlanningMethod::Mrp
+                || p.safety_stock_policy == SafetyStockPolicy::Hard)
+        {
             return unsupported(match p.safety_stock_policy {
                 SafetyStockPolicy::Soft => "safety_stock_qty (soft)",
                 SafetyStockPolicy::Hard => "safety_stock_qty (hard)",

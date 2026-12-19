@@ -34,7 +34,7 @@ pub(super) fn calculate(snapshot: &PlanningSnapshot) -> Result<NaiveDate, Error>
     let gr: BTreeMap<_, _> = snapshot
         .policies
         .iter()
-        .filter(|p| p.mrp_enabled() && !p.phantom)
+        .filter(|p| p.replenishes_stock())
         .map(|p| ((&p.item_id, &p.site_location_id), p.gr_processing_days))
         .collect();
     let mut sources = BTreeMap::new();

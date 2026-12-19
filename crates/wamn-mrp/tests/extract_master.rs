@@ -424,6 +424,7 @@ async fn policy_quantities_are_already_in_base_units(pool: PgPool) -> TestResult
     let s = extract(&pool, &options()).await?.snapshot;
     validate(&s)?;
     let p = &s.policies[0];
+    assert_eq!(p.durable_key, "test-part\0test-site");
     assert_eq!(p.planning_method, PlanningMethod::Rop);
     assert_eq!(p.lot_sizing_rule, LotSizingRule::MinMax);
     assert_eq!(p.fixed_order_qty, Some(12.into()));

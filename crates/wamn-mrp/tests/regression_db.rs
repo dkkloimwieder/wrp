@@ -886,6 +886,49 @@ async fn row_16_shuffled_inserts_and_fresh_uuids_preserve_business_results(
     Ok(())
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_16_rop_transfers_compete_for_origin_stock_by_site_number(pool: PgPool) -> Result<()> {
+    let replay = second_catalog(&pool).await?;
+    for (db, sites) in [(&pool, ["A", "B"]), (&replay, ["B", "A"])] {
+        let origin = Fixture::new(db.clone()).await?;
+        let item = origin.item("part").await?;
+        origin.stock("only-unit", item, 1).await?;
+        sqlx::query("UPDATE item_planning_policy SET planning_method = 'none' WHERE item_id = $1")
+            .bind(item)
+            .execute(db)
+            .await?;
+        for label in sites {
+            let site = origin.site(label, origin.site.subsidiary, 127).await?;
+            sqlx::query(
+                "INSERT INTO item_planning_policy (item_id, site_location_id, planning_method,
+                 lot_sizing_rule, reorder_point_qty, fixed_order_qty)
+                 VALUES ($1, $2, 'rop', 'foq', 0, 1)",
+            )
+            .bind(item)
+            .bind(site.id)
+            .execute(db)
+            .await?;
+            let mut dest = origin.clone();
+            dest.site = site;
+            dest.transfer(item, origin.site.id, 0).await?;
+        }
+        let run = published(db).await?;
+        assert_eq!(run.result.planned_orders.len(), 2);
+        assert_eq!(run.result.peggings.len(), 1);
+        let winner: String = sqlx::query_scalar(
+            "SELECT l.number FROM mrp_pegging p
+             JOIN mrp_requirement r ON r.id = p.requirement_id
+             JOIN mrp_planned_order o ON o.id = r.demand_id
+             JOIN location l ON l.id = o.site_location_id WHERE p.mrp_run_id = $1",
+        )
+        .bind(run.id)
+        .fetch_one(db)
+        .await?;
+        assert_eq!(winner, "test-A");
+    }
+    Ok(())
+}
+
 async fn simultaneous_accepts(pool: &PgPool, proposal: Uuid) -> Result<Uuid> {
     let mut lock = pool.begin().await?;
     sqlx::query("SELECT * FROM mrp_planning_control FOR UPDATE")

@@ -6,8 +6,8 @@ use std::ops::Range;
 use rust_decimal::Decimal;
 
 use crate::{
-    BomComponentLine, DemandRef, ExtKey, ItemPlanningPolicy, ItemSource, PlanError, PlanningResult,
-    PlanningSnapshot, ProposalId, ReqId, Requirement,
+    BomComponentLine, DemandRef, ExtKey, ItemPlanningPolicy, ItemSource, PlanError, PlanningMethod,
+    PlanningResult, PlanningSnapshot, ProposalId, ReqId, Requirement,
     graph::{self, SourcingGraph},
     schedule::CalendarIndex,
 };
@@ -98,21 +98,31 @@ pub(crate) fn run(
         .map(|site| (&site.site_location_id, &site.subsidiary_id))
         .collect();
     for node in &graph.order {
-        let Some(pools) = plan.pending.remove(node) else {
+        let Some(mut pools) = plan.pending.remove(node) else {
             unreachable!("each graph node must have exactly one turn in netting: {node:?}");
         };
+        let key = (&node.item_id, &node.site_location_id);
+        let Some(&policy) = catalog.policies.get(&key) else {
+            assert!(
+                pools.is_empty(),
+                "validated pool must have a policy for {node:?}"
+            );
+            continue;
+        };
+        // Zero inventory can trigger a reorder even without a single input row.
+        if policy.planning_method == PlanningMethod::Rop && policy.replenishes_stock() {
+            pools.entry(snapshot.common_pool_id.clone()).or_default();
+        }
         if pools.is_empty() {
             continue;
         }
-        let key = (&node.item_id, &node.site_location_id);
-        let policy = catalog.policies[&key];
         let route = soft::replenishment(
             policy,
             catalog.sources.get(&key).copied(),
             calendars,
             &subsidiaries,
         )?;
-        for mut pool in pools.into_values() {
+        for (pool_id, mut pool) in pools {
             let requirements = plan.prepare_pool(&mut pool, policy)?;
             let first_order = plan.result.planned_orders.len();
             if policy.requires_engineering_def {
@@ -120,8 +130,14 @@ pub(crate) fn run(
             } else if policy.phantom {
                 phantom::expand(&mut plan, &pool, requirements.clone(), &catalog)?;
             } else {
-                let new_orders =
-                    soft::run(&mut plan, &mut pool, requirements.clone(), route.as_ref())?;
+                if policy.planning_method == PlanningMethod::Rop
+                    && pool_id == snapshot.common_pool_id
+                    && let Some(route) = &route
+                {
+                    route.reorder(&mut plan, &mut pool, requirements.clone(), snapshot)?;
+                }
+                soft::run(&mut plan, &mut pool, requirements.clone(), route.as_ref())?;
+                let new_orders = first_order..plan.result.planned_orders.len();
                 explode::run(&mut plan, &pool, new_orders, &catalog, &graph.nodes[node])?;
             }
             actions::run(

@@ -135,6 +135,7 @@ impl SnapshotBuilder {
     pub fn item_at(&mut self, name: &str, site: &ExtKey) -> PoolNodeKey {
         let item_id = key(name);
         self.snapshot.policies.push(ItemPlanningPolicy {
+            durable_key: format!("{name}\0{}", site.0),
             item_id: item_id.clone(),
             site_location_id: site.clone(),
             planning_method: PlanningMethod::Mrp,

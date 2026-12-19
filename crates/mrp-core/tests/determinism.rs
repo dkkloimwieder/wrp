@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mrp_core::{
-    Action, AllocationKind, DemandRef, ExtKey, OrderType, PlanError, PlanningResult,
-    PlanningSnapshot, PoolNodeKey, SupplyRef,
+    Action, AllocationKind, DemandRef, ExtKey, LotSizingRule, OrderType, PlanError, PlanningMethod,
+    PlanningResult, PlanningSnapshot, PoolNodeKey, SupplyRef,
     fixture::{SnapshotBuilder, day, normalize},
     plan,
 };
@@ -292,6 +292,50 @@ fn row_16_business_keys_break_ties_between_sales_and_early_receipts() -> Result<
         Ok(normalize(&result))
     };
     assert_eq!(business_view(&original)?, business_view(&reversed)?);
+    Ok(())
+}
+
+#[test]
+fn row_16_rop_assemblies_compete_for_stock_by_item_number() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let part = b.item("C");
+    let stock = b.free_stock(&part, 1);
+    for name in ["A", "B"] {
+        let assembly = b.item(name);
+        let bom = b.bom(&assembly);
+        b.component(&bom, &part, 1);
+        b.make(&assembly, &bom, 0);
+    }
+    let mut snapshot = b.build();
+    snapshot.policies[0].planning_method = PlanningMethod::None;
+    for policy in &mut snapshot.policies[1..] {
+        policy.planning_method = PlanningMethod::Rop;
+        policy.lot_sizing_rule = LotSizingRule::Foq;
+        policy.fixed_order_qty = Some(1.into());
+        policy.reorder_point_qty = Some(0.into());
+    }
+    // Keep the business numbers and BOMs fixed while reversing the reference IDs.
+    for ids in [["id-1", "id-2"], ["id-2", "id-1"]] {
+        for (i, id) in ids.into_iter().enumerate() {
+            snapshot.policies[i + 1].item_id = ExtKey(id.into());
+            snapshot.sources[i].item_id = ExtKey(id.into());
+        }
+        let result = plan(&snapshot)?;
+        assert_eq!(result.planned_orders.len(), 2);
+        assert_eq!(result.peggings.len(), 1);
+        let peg = &result.peggings[0];
+        assert_eq!(peg.supply, stock);
+        let Some(a) = result
+            .proposals_for_item(&snapshot.policies[1].item_id)
+            .next()
+        else {
+            unreachable!("assembly A must reorder");
+        };
+        let Some(input) = result.requirement(&DemandRef::PlannedWorkOrder(a.id)) else {
+            unreachable!("assembly A needs one C");
+        };
+        assert_eq!(peg.requirement_id, input.id);
+    }
     Ok(())
 }
 
