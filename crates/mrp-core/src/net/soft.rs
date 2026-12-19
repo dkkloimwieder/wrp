@@ -158,7 +158,12 @@ impl Need<'_> {
         limit: Option<NaiveDate>,
     ) -> Result<(), PlanError> {
         while self.open > Decimal::ZERO {
-            let Some(key) = pool.queue.front() else { break };
+            let queue = if pool.future_receipt_first(self.requirement) {
+                &mut pool.beyond_horizon
+            } else {
+                &mut pool.queue
+            };
+            let Some(key) = queue.front() else { break };
             let Some(balance) = pool.supplies.get_mut(key) else {
                 unreachable!("queued supply {key:?} has no balance");
             };
@@ -177,7 +182,7 @@ impl Need<'_> {
                 }
             }
             if balance.remaining_qty.is_zero() {
-                pool.queue.pop_front();
+                queue.pop_front();
             }
         }
         Ok(())
@@ -402,6 +407,14 @@ impl Replenishment<'_> {
                     .skip(counted)
                     .map(|key| &pool.supplies[key])
                     .peekable();
+                let mut future = pool
+                    .beyond_horizon
+                    .iter()
+                    .map(|key| {
+                        let balance = &pool.supplies[key];
+                        (balance.netting_date, balance.remaining_qty)
+                    })
+                    .peekable();
                 for row in following {
                     if (row.need_date - day).num_days() >= i64::from(days) {
                         break;
@@ -414,7 +427,22 @@ impl Replenishment<'_> {
                         deficit = qty::checked_sub(deficit, receipt.remaining_qty)?;
                         regular_deficit = qty::checked_sub(regular_deficit, receipt.remaining_qty)?;
                     }
-                    let open = pool.open_qty[&row.id];
+                    // Only the portion covering a retained input can reduce the
+                    // lot. Keep any balance for the next such input in the window.
+                    let mut open = pool.open_qty[&row.id];
+                    if pool.future_inputs.contains(&row.demand) {
+                        while open > Decimal::ZERO
+                            && let Some((date, left)) = future.peek_mut()
+                            && *date <= Some(row.need_date)
+                        {
+                            let take = open.min(*left);
+                            open = qty::checked_sub(open, take)?;
+                            *left = qty::checked_sub(*left, take)?;
+                            if left.is_zero() {
+                                future.next();
+                            }
+                        }
+                    }
                     deficit = qty::checked_add(deficit, open)?;
                     peak = peak.max(deficit);
                     // A parent's refill increases the lot target without promoting its inputs.

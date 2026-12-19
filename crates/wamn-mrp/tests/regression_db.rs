@@ -168,6 +168,53 @@ async fn future_job_reserved_for_a_current_sale_exposes_its_missing_input(
     assert_eq!(customer.uncovered_qty, Decimal::ONE);
     assert!(customer.at_risk);
 
+    // With automatic buying enabled, firm the D2 motor purchase and regenerate.
+    sqlx::query("UPDATE item_planning_policy SET planning_method = 'mrp' WHERE item_id = $1")
+        .bind(motor)
+        .execute(&pool)
+        .await?;
+    f.buy(motor, 0).await?;
+    let first = run(&pool, &opts).await?;
+    let lot = proposal(&pool, first.run_id, motor).await?;
+    let firm = accept_proposal(&pool, lot).await?;
+    assert_eq!(firm.quantity, Decimal::ONE);
+    assert_eq!(firm.receipt_date, day(2));
+    let accepted = load_run(&pool, run(&pool, &opts).await?.run_id).await?;
+
+    // The same D2 receipt on an open PO must also cover the job at either cutoff.
+    let po = convert_commitment(&pool, firm.id).await?;
+    let line =
+        sqlx::query_scalar("SELECT id FROM purchase_order_line WHERE purchase_order_id = $1")
+            .bind(po.order_id)
+            .fetch_one(&pool)
+            .await?;
+    let existing = load_run(&pool, run(&pool, &opts).await?.run_id).await?;
+    let mut longer = options();
+    longer.extract.display_horizon_days = 3;
+    let control = load_run(&pool, run(&pool, &longer).await?.run_id).await?;
+    assert_eq!(
+        [&accepted, &existing, &control].map(|plan| plan.planned_orders.len()),
+        [0, 0, 0],
+        "additional purchases at cutoff D1 (commitment), D1 (open PO) and D3 (control)"
+    );
+    let purchase = external(SupplyKind::PurchaseOrderLine, line);
+    for (plan, supply) in [
+        (accepted, external(SupplyKind::Commitment, firm.id)),
+        (existing, purchase.clone()),
+        (control, purchase),
+    ] {
+        let component = plan
+            .requirement(&DemandRef::WorkOrderOperationLine(key(input)))
+            .context("missing D2 motor requirement")?;
+        check_pegs(&plan, component.id, &[(supply, 1, None)]);
+        assert_eq!(component.projected_coverage_date, Some(day(2)));
+        check_sale(
+            &plan,
+            sale,
+            &[(external(SupplyKind::WorkOrder, job.id), 1, Some(lock))],
+        )?;
+    }
+
     // A lock on the future input itself must also reach the plan.
     let stock = f.stock("motor", motor, 1).await?;
     let motor_lock = f

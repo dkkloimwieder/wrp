@@ -1,14 +1,15 @@
 //! Pool balances and stable input order for the stages of netting.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use crate::{
-    DemandOccurrence, DemandRef, ExtKey, HardAllocation, NodeKey, PlanError, PlanningSnapshot,
-    PoolNodeKey, ProposalId, ReqId, SupplyOccurrence, SupplyRef,
+    DemandOccurrence, DemandRef, EnabledSupply, ExtKey, HardAllocation, NodeKey, OrderType,
+    PlanError, PlanningSnapshot, PoolNodeKey, ProposalId, ReqId, Requirement, SupplyKind,
+    SupplyOccurrence, SupplyRef,
     graph::SourcingGraph,
     qty,
     schedule::{CalendarIndex, add_gr_days},
@@ -68,8 +69,10 @@ pub(super) struct PoolState<'a> {
     pub(super) queue: VecDeque<SupplyRef>,
     /// External receipts without reliable dates, still available to hard matches.
     pub(super) uncertain: Vec<SupplyRef>,
-    /// Known receipts retained only for excess review.
-    pub(super) beyond_horizon: Vec<SupplyRef>,
+    /// Inputs retained beyond the cutoff for hard-allocated jobs.
+    pub(super) future_inputs: BTreeSet<&'a DemandRef>,
+    /// Independent receipts for retained future inputs only. Never part of stock policy.
+    pub(super) beyond_horizon: VecDeque<SupplyRef>,
 }
 
 /// Nominal timing and unassigned quantity before dependency propagation.
@@ -136,17 +139,36 @@ impl<'a> PoolState<'a> {
             }
             if balance.uncertain {
                 self.uncertain.push(key.clone());
-            } else if balance.netting_date.is_some_and(|date| date > horizon) {
-                self.beyond_horizon.push(key.clone());
             } else if balance.remaining_qty > Decimal::ZERO {
                 eligible.push(balance.queue_key(key));
             }
         }
         eligible.sort_unstable();
-        self.queue = eligible
-            .into_iter()
-            .map(|(_, _, _, key)| key.clone())
-            .collect();
+        for (date, _, _, key) in eligible {
+            if date <= Some(horizon) {
+                self.queue.push_back(key.clone());
+            } else if self.supplies[key].receipt.is_some_and(|r| match r.kind {
+                // Future production and dispatch inputs can be absent from the snapshot.
+                SupplyKind::PurchaseOrderLine
+                | SupplyKind::PurchaseOrderLineRelease
+                | SupplyKind::TransferInTransit => true,
+                SupplyKind::Commitment => r.commitment_order_type == Some(OrderType::Purchase),
+                _ => false,
+            }) {
+                self.beyond_horizon.push_back(key.clone());
+            }
+        }
+    }
+
+    // Existing receipts precede proposal surplus on the same day.
+    pub(super) fn future_receipt_first(&self, need: &Requirement) -> bool {
+        self.beyond_horizon.front().is_some_and(|next| {
+            self.supplies[next].netting_date <= Some(need.need_date)
+                && self.future_inputs.contains(&need.demand)
+                && self.queue.front().is_none_or(|head| {
+                    self.supplies[next].queue_key(next) < self.supplies[head].queue_key(head)
+                })
+        })
     }
 
     /// Retain the lot balance and make any surplus available in chronological order.
@@ -281,6 +303,29 @@ pub(super) fn group<'a>(
     }
 
     let demands: BTreeMap<_, _> = snapshot.demands.iter().map(|d| (&d.demand, d)).collect();
+    let mut reserved_jobs = BTreeSet::new();
+    for allocation in &snapshot.hard_allocations {
+        // Validation guarantees both endpoints belong to the same pool.
+        let demand = demands[&allocation.demand];
+        if let Some(pool) = pool_mut(&mut pending, &demand.node) {
+            pool.allocations.push(allocation);
+            // Extraction retains future inputs and dispatches along hard
+            // dependencies. A future sale alone does not extend coverage.
+            let retained = demand.need_date <= snapshot.calc_horizon_date
+                || matches!(
+                    demand.demand,
+                    DemandRef::WorkOrderOperationLine(_) | DemandRef::TransferOrderLine(_)
+                );
+            if retained
+                && let SupplyRef::External {
+                    kind: SupplyKind::WorkOrder,
+                    id,
+                } = &allocation.supply
+            {
+                reserved_jobs.insert(id);
+            }
+        }
+    }
     for demand in demands.values() {
         if matches!(demand.demand, DemandRef::Forecast(_))
             && demand.node.demand_pool_id != snapshot.common_pool_id
@@ -288,14 +333,14 @@ pub(super) fn group<'a>(
             continue;
         }
         if let Some(pool) = pool_mut(&mut pending, &demand.node) {
+            if demand.need_date > snapshot.calc_horizon_date
+                && matches!(demand.demand, DemandRef::WorkOrderOperationLine(_))
+                && let Some(EnabledSupply::WorkOrder(id)) = &demand.enables_supply
+                && reserved_jobs.contains(id)
+            {
+                pool.future_inputs.insert(&demand.demand);
+            }
             pool.demands.push((*demand).clone().into());
-        }
-    }
-    for allocation in &snapshot.hard_allocations {
-        // Validation guarantees both endpoints belong to the same pool.
-        let demand = demands[&allocation.demand];
-        if let Some(pool) = pool_mut(&mut pending, &demand.node) {
-            pool.allocations.push(allocation);
         }
     }
     for pool in pending.values_mut().flat_map(|pools| pools.values_mut()) {

@@ -392,6 +392,97 @@ fn poq_counts_only_free_balances_once_and_excludes_the_end_date() -> Result<(), 
 }
 
 #[test]
+fn future_job_does_not_extend_receipt_eligibility_for_an_ordinary_sale() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let pump = b.item("pump");
+    let motor = b.item("motor");
+    b.buy(&pump, 0);
+    let sale = b.sale(&pump, 1, 1);
+    let job = b.work_order(&pump, 1, 2, 3, Some(1));
+    b.hard_allocation(&job, &sale, 1);
+    b.work_order_input(&job, &motor, 1, 2);
+    let ordinary = b.sale(&motor, 1, 1);
+    let other = b.work_order(&pump, 1, 2, 3, Some(1));
+    let unrelated = b.work_order_input(&other, &motor, 1, 2);
+    // Direct snapshots can also include locks for sales beyond the cutoff.
+    let future_sale = b.sale(&pump, 1, 3);
+    b.hard_allocation(&other, &future_sale, 1);
+    b.po(&motor, 2, 2);
+    let mut s = b.build();
+    s.policies[1].planning_method = PlanningMethod::None;
+    s.display_horizon_date = day(1);
+    s.calc_horizon_date = day(1);
+    let result = plan(&s)?;
+    for demand in [ordinary, unrelated] {
+        let row = result.requirement(&demand).expect("expected motor demand");
+        assert_eq!(row.uncovered_qty, Decimal::ONE);
+        assert_eq!(result.pegs(row.id).count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn period_lot_excludes_a_future_input_with_its_own_on_time_receipt() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let pump = b.item("pump");
+    let motor = b.item("motor");
+    b.buy(&pump, 0);
+    b.buy(&motor, 0);
+    let sale = b.sale(&pump, 1, 1);
+    let job = b.work_order(&pump, 1, 2, 4, Some(2));
+    b.hard_allocation(&job, &sale, 1);
+    b.work_order_input(&job, &motor, 1, 2);
+    b.work_order_input(&job, &motor, 1, 3);
+    b.po_release(&motor, 1, 3);
+    let mut s = b.build();
+    s.policies[1].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[1].period_order_days = Some(2);
+    s.display_horizon_date = day(0);
+    s.calc_horizon_date = day(1);
+    let result = plan(&s)?;
+    assert_eq!(result.planned_orders.len(), 1);
+    assert_eq!(result.planned_orders[0].quantity, Decimal::ONE);
+    // A fixed lot on D2 can use its surplus for D3 even after the cutoff.
+    s.policies[1].lot_sizing_rule = LotSizingRule::Foq;
+    s.policies[1].period_order_days = None;
+    s.policies[1].fixed_order_qty = Some(Decimal::TWO);
+    let fixed = plan(&s)?;
+    assert_eq!(fixed.planned_orders.len(), 1);
+    let lot = &fixed.planned_orders[0];
+    assert_eq!(lot.available_date, day(2));
+    assert_eq!(
+        fixed
+            .peggings
+            .iter()
+            .filter(|peg| peg.supply == SupplyRef::Planned(lot.id))
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn future_input_cannot_rely_on_a_job_with_unverified_inputs() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let pump = b.item("pump");
+    let motor = b.item("motor");
+    b.buy(&pump, 0);
+    b.buy(&motor, 0);
+    let sale = b.sale(&pump, 1, 1);
+    let job = b.work_order(&pump, 1, 2, 3, Some(1));
+    b.hard_allocation(&job, &sale, 1);
+    b.work_order_input(&job, &motor, 1, 2);
+    b.work_order(&motor, 1, 2, 2, Some(0));
+    let mut s = b.build();
+    s.display_horizon_date = day(1);
+    s.calc_horizon_date = day(1);
+    let result = plan(&s)?;
+    assert_eq!(result.planned_orders.len(), 1);
+    assert_eq!(result.planned_orders[0].node, motor);
+    Ok(())
+}
+
+#[test]
 fn rop_excludes_overdue_undated_and_beyond_horizon_supply() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");

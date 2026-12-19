@@ -169,6 +169,7 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Production. Each new order creates component demand at its attainable start on the plant calendar. Isolated components retain the parent pool. Other components use the common pool.
 - Existing jobs. The engine reads remaining good output and open operation inputs, including manual lines. It never rebuilds those inputs from the current BOM.
 - Future jobs. From demand inside the calculation horizon, extraction follows matched hard allocations through every work order and transfer awaiting dispatch. It keeps the outstanding inputs and their reservations at each level.
+- Future inputs. For these work orders, inputs beyond the cutoff can use dependable purchases and goods in transit through the input need date. These later receipts stay out of ordinary demand matching and reorder calculations.
 - Transfers. The source calendar controls dispatch, transit uses elapsed days and the destination calendar controls receipt. A zero-day transfer needs a shared working day within the 366-day search limit.
 - Transfer demand. Only units awaiting dispatch need origin stock, in the same pool on the dispatch date. A transfer from outside a simulation scope needs no local origin supply.
 - Scheduling. The engine works backward from need through destination processing and lead time. A required order start before Day 0 triggers `past_due_release` and forward scheduling from Day 0.
@@ -348,7 +349,6 @@ The affects column lists planning effects. Advice alone changes no assignments o
 - Default 6b. Decide whether 10,000 lots suffice for one split.
 - Default 7. Decide whether a source remains eligible throughout its expiration day.
 - Default 8. Decide whether planners need an intermediate phantom row with coverage from its components.
-- Default 9. Decide whether later needs can use all surplus from new lots beyond the calculation horizon.
 - Default 10. Decide whether planners need excess advice for receipts beyond the calculation horizon.
 - Default 11. Decide which unused uncertain receipts warrant review instead of an excess message.
 - Default 12. Decide whether a blocked reservation also needs an engineering hold message.
@@ -413,7 +413,7 @@ These rules fill gaps in the documents or select how to implement a broader rule
 | 6a | Lot order | When a source sets a maximum, each lot starts at its legal minimum. The planner fills earlier lots first, with or without an order multiple. | quantities |
 | 7 | Source interval | Both effective and expiration dates count as eligible days. Even a single shared day can make two routes ambiguous. | dates, coverage |
 | 8 | Phantom rows | Each phantom retains one requirement without pegs, and its children preserve the demand and supply links. The children determine coverage, and acceptance freezes only leaves. | coverage, commitments |
-| 9 | Proposal surplus | The calculation cutoff limits existing receipts. New lots always return surplus to the queue on their availability date. | quantities, dates, coverage |
+| 9 | Proposal surplus | Later needs can use proposal surplus from its availability date, even beyond the cutoff. Only retained future work order inputs can use later independent receipts for soft matching. | quantities, dates, coverage |
 | 10 | Distant receipts | Extraction retains open receipts beyond the cutoff for review. The planner issues no excess advice for unused balances beyond the cutoff. | none |
 | 11 | Uncertain balances | If the pool generates a proposal or leaves demand unassigned, unused uncertain supply gets `review_displaced_receipt`. Otherwise it gets `excess_within_horizon`. | none |
 | 12 | Engineering and reservations | The planner excludes uncertain hard assignments from `engineering_hold`. Those units still count as uncovered. | coverage, allocation |

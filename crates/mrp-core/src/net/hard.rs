@@ -77,6 +77,8 @@ pub(super) fn pre_match(
     }
     pool.queue
         .retain(|key| pool.supplies[key].remaining_qty > Decimal::ZERO);
+    pool.beyond_horizon
+        .retain(|key| pool.supplies[key].remaining_qty > Decimal::ZERO);
     Ok(())
 }
 
