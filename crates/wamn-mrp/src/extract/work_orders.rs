@@ -128,9 +128,8 @@ async fn load_inputs(
                     l.demand_pool_id, l.bom_operation_line_id, l.uom_id,
                     coalesce((coalesce(o.planned_start_at, w.planned_start_at)
                               AT TIME ZONE $1::text)::date, $2::date) AS need_date,
-                    greatest(0, l.expected_quantity * (1 + l.scrap_allowance_rate)
-                                - l.consumed_quantity) AS remaining,
-                    u.conversion_rate, EXISTS (
+                    l.expected_quantity * (1 + l.scrap_allowance_rate) AS gross,
+                    l.consumed_quantity, u.conversion_rate, EXISTS (
                         SELECT 1 FROM allocation_line a WHERE a.demand_work_order_operation_line_id = l.id
                     ) AS referenced
              FROM work_order w
@@ -143,13 +142,19 @@ async fn load_inputs(
              JOIN item i ON i.id = l.item_id
              LEFT JOIN unit_of_measure u ON u.id = l.uom_id AND u.uom_type_id = i.uom_type_id
              WHERE ws.open AND os.open AND ls.open AND t.code = 'input'
+         ), balances AS (
+             SELECT i.*, round((i.gross - i.consumed_quantity) * i.conversion_rate, 6) AS quantity
+             FROM inputs i
+             WHERE i.gross > i.consumed_quantity
+               AND (i.need_date <= $3 OR i.referenced OR EXISTS (
+                   SELECT 1 FROM allocation_line l WHERE l.supply_work_order_id = i.work_order_id
+               ))
          )
-         SELECT i.*, round(i.remaining * i.conversion_rate, 6) AS quantity FROM inputs i
-         WHERE i.remaining > 0
-           AND (i.need_date <= $3 OR i.referenced OR EXISTS (
-               SELECT 1 FROM allocation_line l WHERE l.supply_work_order_id = i.work_order_id
-           ))
-         ORDER BY i.id",
+         -- Skip a rounded zero only when the original gross was representable.
+         -- Keep missing conversions and initially vanishing inputs for validation.
+         SELECT * FROM balances
+         WHERE quantity IS DISTINCT FROM 0 OR round(gross * conversion_rate, 6) = 0
+         ORDER BY id",
     )
     .bind(timezone)
     .bind(out.snapshot.as_of_date)

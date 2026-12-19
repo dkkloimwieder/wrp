@@ -752,6 +752,19 @@ async fn input_rounds_half_up_once_and_rejects_a_vanishing_requirement(pool: PgP
             .await
             .is_err_and(|e| e.is_invalid_quantity())
     );
+    // An issue cannot hide a gross requirement that was already too small.
+    sqlx::query(
+        "UPDATE work_order_operation_line
+         SET scrap_allowance_rate = 0.10, consumed_quantity = 0.000001 WHERE id = $1",
+    )
+    .bind(line)
+    .execute(&pool)
+    .await?;
+    assert!(
+        extract(&pool, &options())
+            .await
+            .is_err_and(|e| e.is_invalid_quantity())
+    );
     Ok(())
 }
 

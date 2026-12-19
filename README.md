@@ -215,7 +215,7 @@ Include matching sales and buckets through the calculation cutoff plus each poli
 The first review added 48 tests. The seven follow-up fixes added 10 more across the same groups.
 
 - Planning. `plan` and `propagate` cover refill priority, stock for overdue operations and production time without material inputs. `regression` covers deferrals across weekends, safety stock until deferred availability and displaced receipts after acceptance.
-- Extraction. `extract_horizon` and `extract_orders` cover nested POQ windows and forecast history. `extract_work_orders` covers rejection of future inputs that round to zero, including inputs with cancelled reservations.
+- Extraction. `extract_horizon` and `extract_orders` cover nested POQ windows and forecast history. `extract_work_orders` covers rejection of future inputs whose gross quantity rounds to zero, including inputs with cancelled reservations.
 - Posting and allocation. `ops` covers reservations across releases, exact reservation splits and totals independent of allocation ID order. `extract_allocations` covers unit conversion and the difference between transfers awaiting dispatch and goods in transit.
 - Production. `extract_work_orders` covers manual jobs before and after progress. `regression_db` covers unstarted converted jobs, changes in receiving time and shortages across multiple future jobs.
 - Run control. `publish` covers timezone changes and lock loss. Four documentation tests in `run.rs` make sure that production callers cannot compile code that bypasses `run()`.
@@ -355,7 +355,6 @@ The affects column lists planning effects. Advice alone changes no assignments o
 - Default 13. If the remaining duration is unknown, decide whether an input delay must make completion unknown.
 - Default 14. Decide whether an earlier revised arrival can advance a dependent receipt. Decide whether stock for an overdue operation counts as late from the input need date to Day 0.
 - Default 15. Decide whether an unknown projection warrants the same warning as a known delay.
-- Default 17. Decide whether to reject ambiguous rounding or require higher precision for such cases.
 - Default 18a. Decide whether to allow receipts and fulfillment above the ordered quantity.
 - Default 18b. If postings exceed the order, decide whether to set the remaining quantity to zero or report an error.
 - Default 19. Decide how closed releases absorb receipts that name no release.
@@ -365,7 +364,6 @@ The affects column lists planning effects. Advice alone changes no assignments o
 - Default 29. Decide whether intercompany transfers need one transfer order or a paired purchase order and sales order.
 - Default 32b. Decide which business number can replace a commitment UUID in ties.
 - Default 33. Decide whether the cutoff must include needs between two feasible deliveries.
-- Default 34. Decide whether to add the scrap allowance before subtracting actual consumption.
 - Default 35. Decide whether an incompatible unit on any input that extraction loads must stop the run.
 - Default 39b. Decide whether actual split quantities count toward FOQ coverage.
 - Default 42. Decide which due demand and dependable receipts enter the single reorder calculation.
@@ -420,7 +418,7 @@ These rules fill gaps in the documents or select how to implement a broader rule
 | 13 | Unknown duration | Unknown input coverage makes completion unknown. Without a known duration, an input delay makes completion unknown, but on-time inputs or no inputs preserve the scheduled date. | dates, coverage |
 | 14 | Earliest projection | For operation delays, opening stock counts as available on Day 0, like a receipt usable that day. Work orders use the later of attainable completion and scheduled completion plus the largest delay in working days. | dates, coverage |
 | 15 | Component warning | A late or unknown projection for dependent supply triggers `late_component`. The engine reports a cycle with `dependency_cycle` and can omit a separate component warning there. | none |
-| 17 | Rounding uncertainty | If intermediate precision loss makes the final rounding direction uncertain near a midpoint, component arithmetic returns an error. A positive requirement cannot round to zero. | quantities |
+| 17 | Rounding uncertainty | If intermediate precision loss makes the final rounding direction uncertain near a midpoint, component arithmetic returns an error. The planner rejects a positive initial requirement that rounds to zero in base units. | quantities |
 | 18b | Remaining quantity | If purchase receipts or sales fulfillment exceed the ordered quantity, extraction sets the remaining line quantity to zero. | quantities, coverage |
 | 19 | Release totals | Named receipts count against their releases first, then unnamed quantities consume closed releases before open ones in schedule order. If another release loses supply for a hard reservation, posting names that release and rolls back the entire receipt. | quantities, dates, allocation |
 | 21 | Nonstock parent | A parent without a stock unit uses its family base unit as the production unit. Its conversion rate is one. | quantities |
@@ -429,7 +427,7 @@ These rules fill gaps in the documents or select how to implement a broader rule
 | 29 | Intercompany transfers | For transfers between subsidiaries, conversion creates one transfer order. The commitment retains the intercompany flag, and both the catalog and the stand-in omit it from `transfer_order`. | commitments |
 | 32b | Commitment ties | A commitment lacks a business number, so extraction uses its UUID as the key. | allocation, commitments |
 | 33 | Boundary dates | Extraction schedules from the display boundary and the next day, carrying both bounds and each POQ extension through parent routes. The cutoff includes the first bound and all dates before the second bound. | dates, quantities |
-| 34 | Partial consumption | Remaining input equals `max(0, expected_quantity × (1 + scrap_allowance_rate) - consumed_quantity)`. If a positive input rounds to zero in base units, extraction rejects it for every retained job, including future jobs. | quantities |
+| 34 | Partial consumption | Remaining input equals `max(0, expected_quantity × (1 + scrap_allowance_rate) - consumed_quantity)`. Convert the balance to base units before rounding. If the gross quantity rounds to a positive value and the balance rounds to zero, the input is exhausted. | quantities |
 | 35 | Incompatible units | Extraction rejects incompatible units on outstanding inputs through the cutoff and names the line. Beyond the cutoff, this covers inputs with allocation references and inputs at every level of a hard allocation chain serving current demand. | quantities, coverage, allocation |
 | 39b | Fixed lots | FOQ counts actual split quantities. If a target of ten yields two legal lots of six, one repetition covers eleven. | quantities |
 | 42 | Reorder timing | ROP counts demand due through Day 0 and excludes uncertain receipts, undated receipts and arrivals beyond the calculation horizon. It schedules the earliest feasible release from Day 0 subject to calendars and the fence, without a separate refill. | quantities, dates, coverage |
@@ -472,9 +470,9 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 
 - The plan assumes unlimited capacity, fixed lead times and one effective route. It reports delays without repeating the planning pass.
 - Retention. The engine cannot prune a terminal run with output rows. The guards protect immutable output without a blanket `DELETE` exception.
-- Future work orders. Beyond the cutoff, extraction keeps input demand only along matched hard allocations from current demand. Other future reservations still withhold supply. A cancelled allocation cannot hide a required input that rounds to zero.
+- Future work orders. Beyond the cutoff, extraction keeps input demand only along matched hard allocations from current demand. Other future reservations still withhold supply. A cancelled allocation cannot hide a required input whose gross quantity rounds to zero.
 - Overdue operations. Opening stock counts as on time for input coverage, and its peg stays undated. For job completion, the planner counts working days from the input need date to Day 0 as delay.
-- Scrap exhaustion. An order calls for 10 outputs and 11 gross input units. After the plant builds 5 outputs and consumes all 11 input units, the remaining 5 outputs show zero input demand. Section 4.2 item 3 uses line totals. Whether to require more input for those outputs remains open.
+- Scrap exhaustion. An order calls for 10 outputs and 11 gross input units. After the plant builds 5 outputs and consumes all 11 input units, the remaining 5 outputs show zero input demand. If the job needs more material, record it on the work order.
 - The lot splitter rejects more than 10,000 lots per split.
 - Extreme conversion rates. A whole reservation can convert exactly even though one part cannot. If either part needs rounding, the posting names the allocation line and rolls back. For example, a rate of `1.0000000000000000000000000001` prevents a withdrawal of `0.1` base units from one reserved unit.
 - Decimal limits in the stand-in postings. The postings and extraction use decimals with 28 significant digits. A conversion rate with about 28 decimal places exceeds that limit. In that case, a posting can round the last digit. A later run can also reject the stored quantities. WAMN replaces the stand-in postings.

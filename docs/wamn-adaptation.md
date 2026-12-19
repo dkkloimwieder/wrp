@@ -80,6 +80,10 @@ Conservation means assignments cannot exceed supply or demand. Keep the internal
 The engine needs no additional error hierarchy for invariant failures.
 
 Preserve intermediate precision. Round each final component requirement half-up once to six decimal places.
+For work orders, apply the scrap allowance once and subtract actual consumption before conversion to base units.
+If the gross input rounds to a positive quantity and the balance rounds to zero, the job has no remaining demand for that input.
+If unfinished output needs more material, record the extra requirement on the work order.
+
 A peg assigns a quantity of supply to demand. PostgreSQL rounds excess fractional digits on assignment to `numeric(18, 6)`.
 If a peg quantity cannot fit exactly, persistence rejects the result before writing. It never rounds peg quantities silently.
 
@@ -132,4 +136,3 @@ The [current retry test](../crates/wamn-mrp/tests/accept.rs) starts with a commi
 - Schedules. How will WAMN attribute receipts and fulfillment to releases? Will it accept quantities above the order total and treat the remaining balance as zero?
 - Intercompany transfers. Will WAMN use one transfer order with a transfer price or a paired purchase order and sales order?
 - Manufacturing. Which operation receives components without a matching source line?
-- Scrap exhaustion. If consumption exhausts the gross input before production ends, does WAMN need to record more input demand?

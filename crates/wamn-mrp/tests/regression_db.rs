@@ -1312,6 +1312,62 @@ async fn row_09_external_and_converted_inputs_agree_through_partial_build(
     Ok(())
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn issuing_the_rounded_gross_input_exhausts_demand_with_output_still_open(
+    pool: PgPool,
+) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let pump = f.item("pump").await?;
+    let motor = f.item("motor").await?;
+    f.buy(pump, 0).await?;
+    f.buy(motor, 0).await?;
+    let job = f.work_order("job", pump, 2, 0, 0, 2).await?;
+    let input = f
+        .work_order_input(
+            job,
+            1,
+            motor,
+            Decimal::new(1_000_001, 6),
+            0,
+            Decimal::new(1, 1),
+        )
+        .await?;
+    let gross = Decimal::new(1_100_001, 6);
+    let stock = f.stock("motors", motor, gross).await?;
+    let demand = DemandRef::WorkOrderOperationLine(key(input));
+    let first = published(&pool).await?;
+    let need = first.result.requirement(&demand).context("missing input")?;
+    assert_eq!(need.required_qty, gross);
+
+    post_build(
+        &pool,
+        PostBuild {
+            work_order_id: job.id,
+            completed_quantity: Decimal::ONE,
+            uom_id: f.uom,
+            location_id: f.site.bin,
+            completed_at: at(0),
+            consumptions: vec![Consumption {
+                input_line_id: input,
+                inventory_id: stock,
+                quantity: gross,
+                uom_id: f.uom,
+            }],
+        },
+    )
+    .await?;
+
+    // The raw balance of 0.0000001 rounds to zero in the base unit.
+    let after = published(&pool)
+        .await
+        .context("regenerate after issuing 1.100001")?;
+    assert!(after.snapshot.demands.is_empty());
+    assert!(after.result.requirement(&demand).is_none());
+    assert_eq!(after.snapshot.supplies[0].id, key(job.id));
+    assert_eq!(after.snapshot.supplies[0].remaining_qty, Decimal::ONE);
+    Ok(())
+}
+
 async fn release_plan(pool: &PgPool, explicit_first: bool) -> Result<NormalizedResult> {
     let f = Fixture::new(pool.clone()).await?;
     let part = f.item("part").await?;
