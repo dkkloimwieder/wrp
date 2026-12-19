@@ -179,8 +179,8 @@ pub(crate) fn receipt_timing(
         }
         None => receipt.available_date,
     };
-    let overdue = receipt.fixed_receipt_date.is_some_and(|date| date < as_of);
-    let uncertain = netting_date.is_none() || (overdue && receipt.revised_eta.is_none());
+    let physical = receipt.revised_eta.or(receipt.fixed_receipt_date);
+    let uncertain = netting_date.is_none() || physical.is_some_and(|date| date < as_of);
     Ok((netting_date, uncertain))
 }
 

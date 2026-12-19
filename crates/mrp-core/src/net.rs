@@ -558,6 +558,33 @@ mod tests {
     }
 
     #[test]
+    fn past_revised_eta_keeps_a_po_out_of_the_reorder_position() -> Result<(), PlanError> {
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("gear");
+        b.buy(&item, 1);
+        let po = b.po(&item, 10, -3);
+        let mut snapshot = b.build();
+        let policy = &mut snapshot.policies[0];
+        policy.planning_method = crate::PlanningMethod::Rop;
+        policy.reorder_point_qty = Some(5.into());
+        policy.lot_sizing_rule = crate::LotSizingRule::MinMax;
+        policy.max_stock_qty = Some(12.into());
+        snapshot.supplies[0].revised_eta = Some(day(-1));
+
+        let result = crate::plan(&snapshot)?;
+        assert_eq!(result.planned_orders.len(), 1);
+        assert_eq!(result.planned_orders[0].quantity, Decimal::from(12));
+        assert!(pool(&grouped(&snapshot)?, &item).supplies[&po].uncertain);
+
+        for eta in [0, 1] {
+            snapshot.supplies[0].revised_eta = Some(day(eta));
+            assert!(!pool(&grouped(&snapshot)?, &item).supplies[&po].uncertain);
+            assert!(crate::plan(&snapshot)?.planned_orders.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_a_revised_eta_restores_an_overdue_po_to_the_queue() -> Result<(), PlanError> {
         let mut b = SnapshotBuilder::default();
         let weekdays = b.calendar(0b001_1111);
