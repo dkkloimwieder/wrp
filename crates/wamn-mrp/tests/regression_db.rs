@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use common::allocation::{Demand, Supply};
-use common::planning::Policy;
+use common::planning::{LotLimits, Policy};
 use common::{Fixture, at, snapshot_at};
 use mrp_core::fixture::{NormalizedResult, normalize};
 use mrp_core::{
-    AllocationKind, DemandRef, ExtKey, PlanningResult, PlanningSnapshot, SupplyKind, SupplyRef,
+    AllocationKind, DemandRef, EnabledSupply, ExtKey, PlanningResult, PlanningSnapshot,
+    PoolNodeKey, ReqId, SupplyKind, SupplyRef, qty,
 };
 use rust_decimal::Decimal;
 use sqlx::PgPool;
@@ -77,16 +78,19 @@ fn external(kind: SupplyKind, id: Uuid) -> SupplyRef {
     SupplyRef::External { kind, id: key(id) }
 }
 
-fn check_sale(
-    result: &PlanningResult,
-    sale: Uuid,
-    expected: &[(SupplyRef, i32, Option<Uuid>)],
-) -> Result<()> {
+type ExpectedPeg = (SupplyRef, i32, Option<Uuid>);
+
+fn check_sale(result: &PlanningResult, sale: Uuid, expected: &[ExpectedPeg]) -> Result<()> {
     let req = result
         .requirement(&DemandRef::SalesOrderLine(key(sale)))
         .context("expected one sales requirement")?;
-    let pegs: Vec<_> = result.pegs(req.id).collect();
-    assert_eq!(pegs.len(), expected.len());
+    check_pegs(result, req.id, expected);
+    Ok(())
+}
+
+fn check_pegs(result: &PlanningResult, requirement: ReqId, expected: &[ExpectedPeg]) {
+    let pegs: Vec<_> = result.pegs(requirement).collect();
+    assert_eq!(pegs.len(), expected.len(), "peg count for {requirement:?}");
     for (supply, qty, lock) in expected {
         let kind = if lock.is_some() {
             AllocationKind::Hard
@@ -101,7 +105,6 @@ fn check_sale(
             "expected {supply:?} x {qty} with lock {lock:?}, got {pegs:?}"
         );
     }
-    Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -289,6 +292,323 @@ async fn row_13_receipt_rolls_reserved_pieces_before_free_stock(pool: PgPool) ->
         check_sale(&result, other, &expected)?;
         assert!(result.planned_orders.is_empty());
     }
+    Ok(())
+}
+
+// Compare free stock, reserved stock, open orders, firm commitments and proposals.
+// The hard peg designates part of this supply and adds nothing to the total.
+fn check_supply(run: &Published, item: Uuid, expected: [i32; 5], total: i32) -> Result<()> {
+    let item = key(item);
+    let mut free = Decimal::ZERO;
+    let mut reserved = Decimal::ZERO;
+    for stock in run
+        .snapshot
+        .opening_stock
+        .iter()
+        .filter(|s| s.node.item_id == item)
+    {
+        free = qty::checked_add(free, stock.free_qty)?;
+        for &locked in stock.hard_inventory.values() {
+            reserved = qty::checked_add(reserved, locked)?;
+        }
+    }
+    let mut open = Decimal::ZERO;
+    let mut firm = Decimal::ZERO;
+    for receipt in run
+        .snapshot
+        .supplies
+        .iter()
+        .filter(|s| s.node.item_id == item)
+    {
+        match receipt.kind {
+            SupplyKind::Commitment => firm = qty::checked_add(firm, receipt.remaining_qty)?,
+            SupplyKind::PurchaseOrderLine
+            | SupplyKind::PurchaseOrderLineRelease
+            | SupplyKind::WorkOrder => {
+                open = qty::checked_add(open, receipt.remaining_qty)?;
+            }
+            other => anyhow::bail!("unexpected supply {other:?} for {item:?}"),
+        }
+    }
+    let proposed = run
+        .result
+        .proposals_for_item(&item)
+        .map(|p| p.quantity)
+        .try_fold(Decimal::ZERO, qty::checked_add)?;
+    let balances = [free, reserved, open, firm, proposed];
+    assert_eq!(balances, expected.map(Decimal::from), "{item:?}");
+    assert_eq!(
+        balances
+            .into_iter()
+            .try_fold(Decimal::ZERO, qty::checked_add)?,
+        Decimal::from(total)
+    );
+    Ok(())
+}
+
+/// Rows 9 and 13 share one purchase of 24 motors for 10 pumps and 4 spare motors.
+///
+/// Both sales lines stay open. The four reserved motors are part of motor supply.
+///
+/// | Published after | Pump supply | Motor supply | Motors for pumps | Spare motor lock |
+/// | --- | --- | --- | --- | --- |
+/// | Initial demand | 10 proposed | 24 proposed | 20 | 0 |
+/// | Acceptance | 10 firm | 24 firm | 20 | 0 |
+/// | Conversion | 10 WO | 24 PO line | 20 | 0 |
+/// | Release and reservation | 10 WO | 24 PO release | 20 | 4 on release |
+/// | Receive 12 motors | 10 WO | 8 free + 4 reserved + 12 PO | 20 | 4 on hand |
+/// | Build 3 pumps with 6 motors | 3 free + 7 WO | 2 free + 4 reserved + 12 PO | 14 | 4 on hand |
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_09_and_13_regenerate_through_receipt_reservation_and_build(
+    pool: PgPool,
+) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let pump = f.item("pump").await?;
+    let motor = f.item("motor").await?;
+    // A single minimum lot covers both the assembly inputs and the spare parts.
+    f.buy_with_limits(
+        motor,
+        1,
+        LotLimits {
+            min: 24.into(),
+            ..LotLimits::default()
+        },
+    )
+    .await?;
+    let bom = f.bom("pump-bom", pump).await?;
+    let component = f.component(bom, 1, motor, 2, 0).await?;
+    f.make(pump, bom, 3).await?;
+    let sale = f.sales_order("sale").await?;
+    let pumps = f.sales_line(sale, 1, pump, 10, 0, 4).await?;
+    let spares = f.sales_line(sale, 2, motor, 4, 0, 1).await?;
+
+    let check_needs = |run: &Published,
+                       input: DemandRef,
+                       parent: EnabledSupply,
+                       motors: i32,
+                       pump_pegs: &[ExpectedPeg],
+                       spare_peg: ExpectedPeg,
+                       input_pegs: &[ExpectedPeg]|
+     -> Result<()> {
+        let result = &run.result;
+        assert_eq!(result.requirements.len(), 3);
+        assert_eq!(run.snapshot.supplies.len() + result.planned_orders.len(), 2);
+        if let Some(id) = spare_peg.2 {
+            assert_eq!(run.snapshot.hard_allocations.len(), 1);
+            let lock = &run.snapshot.hard_allocations[0];
+            assert_eq!(lock.allocation_line_id, key(id));
+            assert_eq!(lock.supply, spare_peg.0);
+            assert_eq!(lock.demand, DemandRef::SalesOrderLine(key(spares)));
+            assert_eq!(lock.open_qty, Decimal::from(4));
+        } else {
+            assert!(run.snapshot.hard_allocations.is_empty());
+        }
+        for (demand, item, amount, pegs) in [
+            (DemandRef::SalesOrderLine(key(pumps)), pump, 10, pump_pegs),
+            (
+                DemandRef::SalesOrderLine(key(spares)),
+                motor,
+                4,
+                std::slice::from_ref(&spare_peg),
+            ),
+            (input.clone(), motor, motors, input_pegs),
+        ] {
+            let need = result
+                .requirement(&demand)
+                .with_context(|| format!("missing or duplicate {demand:?}"))?;
+            assert_eq!(need.node.item_id, key(item));
+            assert_eq!(need.required_qty, Decimal::from(amount));
+            assert_eq!(need.covered_on_time_qty, need.required_qty);
+            check_pegs(result, need.id, pegs);
+            if demand == input {
+                assert_eq!(need.bom_operation_line_id, Some(key(component)));
+                assert_eq!(need.enables_supply.as_ref(), Some(&parent));
+            }
+        }
+        Ok(())
+    };
+
+    let initial = published(&pool).await?;
+    assert_eq!(initial.result.planned_orders.len(), 2);
+    check_supply(&initial, pump, [0, 0, 0, 0, 10], 10)?;
+    check_supply(&initial, motor, [0, 0, 0, 0, 24], 24)?;
+    let make = initial
+        .result
+        .proposals_for_item(&key(pump))
+        .next()
+        .context("pump proposal")?
+        .id;
+    let buy = initial
+        .result
+        .proposals_for_item(&key(motor))
+        .next()
+        .context("motor proposal")?
+        .id;
+    check_needs(
+        &initial,
+        DemandRef::PlannedWorkOrder(make),
+        EnabledSupply::PlannedOrder(make),
+        20,
+        &[(SupplyRef::Planned(make), 10, None)],
+        (SupplyRef::Planned(buy), 4, None),
+        &[(SupplyRef::Planned(buy), 20, None)],
+    )?;
+
+    let buy = accept_proposal(&pool, proposal(&pool, initial.id, motor).await?).await?;
+    let make = accept_proposal(&pool, proposal(&pool, initial.id, pump).await?).await?;
+    assert!(buy.created && make.created);
+    let frozen: Uuid =
+        sqlx::query_scalar("SELECT id FROM mrp_commitment_line WHERE commitment_id = $1")
+            .bind(make.id)
+            .fetch_one(&pool)
+            .await?;
+    let firmed = published(&pool).await?;
+    assert!(firmed.result.planned_orders.is_empty());
+    check_supply(&firmed, pump, [0, 0, 0, 10, 0], 10)?;
+    check_supply(&firmed, motor, [0, 0, 0, 24, 0], 24)?;
+    check_needs(
+        &firmed,
+        DemandRef::CommitmentLine(key(frozen)),
+        EnabledSupply::Commitment(key(make.id)),
+        20,
+        &[(external(SupplyKind::Commitment, make.id), 10, None)],
+        (external(SupplyKind::Commitment, buy.id), 4, None),
+        &[(external(SupplyKind::Commitment, buy.id), 20, None)],
+    )?;
+
+    let po = convert_commitment(&pool, buy.id).await?;
+    let job = convert_commitment(&pool, make.id).await?;
+    assert!(po.created && job.created);
+    let line: Uuid =
+        sqlx::query_scalar("SELECT id FROM purchase_order_line WHERE purchase_order_id = $1")
+            .bind(po.order_id)
+            .fetch_one(&pool)
+            .await?;
+    let input: Uuid = sqlx::query_scalar(
+        "SELECT l.id FROM work_order_operation_line l
+         JOIN work_order_operation o ON o.id = l.work_order_operation_id
+         WHERE o.work_order_id = $1",
+    )
+    .bind(job.order_id)
+    .fetch_one(&pool)
+    .await?;
+    let check_job = |run: &Published,
+                     motors,
+                     pump_pegs: &[ExpectedPeg],
+                     spare_peg,
+                     input_pegs: &[ExpectedPeg]| {
+        assert!(run.result.planned_orders.is_empty());
+        check_needs(
+            run,
+            DemandRef::WorkOrderOperationLine(key(input)),
+            EnabledSupply::WorkOrder(key(job.order_id)),
+            motors,
+            pump_pegs,
+            spare_peg,
+            input_pegs,
+        )
+    };
+    let work = external(SupplyKind::WorkOrder, job.order_id);
+    let purchase = external(SupplyKind::PurchaseOrderLine, line);
+    let converted = published(&pool).await?;
+    check_supply(&converted, pump, [0, 0, 10, 0, 0], 10)?;
+    check_supply(&converted, motor, [0, 0, 24, 0, 0], 24)?;
+    check_job(
+        &converted,
+        20,
+        &[(work.clone(), 10, None)],
+        (purchase.clone(), 4, None),
+        &[(purchase, 20, None)],
+    )?;
+
+    let release = f.purchase_release(line, 1, 24, 1).await?;
+    let inbound = f
+        .lock(
+            f.allocation("spares").await?,
+            1,
+            motor,
+            Supply::Purchase(line, Some(release)),
+            Demand::Sales(spares, None),
+            4,
+        )
+        .await?;
+    let scheduled = external(SupplyKind::PurchaseOrderLineRelease, release);
+    let reserved = published(&pool).await?;
+    check_supply(&reserved, pump, [0, 0, 10, 0, 0], 10)?;
+    check_supply(&reserved, motor, [0, 0, 24, 0, 0], 24)?;
+    check_job(
+        &reserved,
+        20,
+        &[(work.clone(), 10, None)],
+        (scheduled.clone(), 4, Some(inbound)),
+        &[(scheduled.clone(), 20, None)],
+    )?;
+
+    let receipt = receive_po_line(
+        &pool,
+        ReceivePoLine {
+            line_id: line,
+            release_id: Some(release),
+            quantity: 12.into(),
+            uom_id: f.uom,
+            location_id: f.site.bin,
+            inspection: false,
+            receipt_at: at(0),
+        },
+    )
+    .await?;
+    assert_eq!(receipt.rolled.len(), 1);
+    let moved = &receipt.rolled[0];
+    assert_eq!(moved.inbound_id, inbound);
+    assert_eq!(moved.quantity, Decimal::from(4));
+    let stock = SupplyRef::HardInventory {
+        inventory_id: ExtKey(receipt.inventory_id.clone()),
+    };
+    let received = published(&pool).await?;
+    check_supply(&received, pump, [0, 0, 10, 0, 0], 10)?;
+    check_supply(&received, motor, [8, 4, 12, 0, 0], 24)?;
+    let free = |item| {
+        SupplyRef::AggregatedInventory(PoolNodeKey {
+            item_id: key(item),
+            site_location_id: key(f.site.id),
+            demand_pool_id: key(f.demand_pool),
+        })
+    };
+    check_job(
+        &received,
+        20,
+        &[(work.clone(), 10, None)],
+        (stock.clone(), 4, Some(moved.on_hand_id)),
+        &[(free(motor), 8, None), (scheduled.clone(), 12, None)],
+    )?;
+
+    post_build(
+        &pool,
+        PostBuild {
+            work_order_id: job.order_id,
+            completed_quantity: 3.into(),
+            uom_id: f.uom,
+            location_id: f.site.bin,
+            completed_at: at(0),
+            consumptions: vec![Consumption {
+                input_line_id: input,
+                inventory_id: receipt.inventory_id,
+                quantity: 6.into(),
+                uom_id: f.uom,
+            }],
+        },
+    )
+    .await?;
+    let built = published(&pool).await?;
+    check_supply(&built, pump, [3, 0, 7, 0, 0], 10)?;
+    check_supply(&built, motor, [2, 4, 12, 0, 0], 18)?;
+    check_job(
+        &built,
+        14,
+        &[(free(pump), 3, None), (work, 7, None)],
+        (stock, 4, Some(moved.on_hand_id)),
+        &[(free(motor), 2, None), (scheduled, 12, None)],
+    )?;
     Ok(())
 }
 
