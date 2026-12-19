@@ -1,6 +1,10 @@
 //! Idempotent acceptance of planned orders under the publication lock.
+//!
+//! A published plan represents one consistent snapshot. A planner explicitly
+//! firms a proposal from that snapshot without rechecking live demand.
+//! Regeneration in the next run reflects operational changes after publication.
 
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -14,6 +18,8 @@ pub struct Commitment {
     pub id: Uuid,
     /// Run that proposed this lot.
     pub origin_run_id: Uuid,
+    /// Snapshot instant of the originating run, absent if the run was removed.
+    pub origin_snapshot_at: Option<DateTime<Utc>>,
     /// Planned order claimed by this commitment.
     pub origin_proposal_id: Uuid,
     /// Item to receive.
@@ -54,7 +60,13 @@ pub struct Commitment {
 
 /// Firms one proposal or returns its existing commitment in any status.
 ///
-/// Retries are independent of the originating run's publication and retention.
+/// The planner chooses a proposal from the authoritative plan's consistent
+/// snapshot. Acceptance freezes its quantities without reading live demand
+/// or requiring a parent proposal to be firmed first. The next run regenerates
+/// the plan to reflect operational changes since publication.
+///
+/// Retries return the original commitment even after the run is superseded
+/// or removed. Only the snapshot timestamp depends on retaining that run.
 ///
 /// # Errors
 ///
@@ -71,7 +83,9 @@ pub async fn accept_proposal(pool: &PgPool, proposal_id: Uuid) -> Result<Commitm
     .fetch_one(&mut *tx)
     .await?;
     if let Some(existing) = sqlx::query_as(
-        "SELECT *, false AS created FROM mrp_commitment WHERE origin_proposal_id = $1",
+        "SELECT c.*, r.snapshot_at AS origin_snapshot_at, false AS created
+         FROM mrp_commitment c LEFT JOIN mrp_run r ON r.id = c.origin_run_id
+         WHERE c.origin_proposal_id = $1",
     )
     .bind(proposal_id)
     .fetch_optional(&mut *tx)
@@ -99,7 +113,8 @@ pub async fn accept_proposal(pool: &PgPool, proposal_id: Uuid) -> Result<Commitm
                 item_source_id, order_type, intercompany, vendor_id, src_site_location_id,
                 bom_id, bom_revision_id, quantity, release_date, receipt_date, available_date
          FROM mrp_planned_order WHERE id = $1 AND mrp_run_id = $2
-         RETURNING *, true AS created",
+         RETURNING *, (SELECT snapshot_at FROM mrp_run WHERE id = $2) AS origin_snapshot_at,
+                   true AS created",
     )
     .bind(proposal_id)
     .bind(run_id)

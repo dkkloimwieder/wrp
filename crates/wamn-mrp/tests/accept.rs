@@ -141,6 +141,7 @@ async fn first_accept_freezes_the_make_lot_and_retry_changes_nothing(pool: PgPoo
         Commitment {
             id: first.id,
             origin_run_id: run_id,
+            origin_snapshot_at: Some(snapshot_at()),
             origin_proposal_id: id,
             item_id: a.product,
             site_location_id: a.f.site.id,
@@ -383,9 +384,16 @@ async fn supersession_preserves_claims_but_prevents_new_ones(pool: PgPool) -> Te
     let work = proposal(&pool, prior, a.product).await?;
     let buy = proposal(&pool, prior, a.motor).await?;
     let first = accept_proposal(&pool, work).await?;
-    published(&pool).await?;
+    let mut next = options(RunKind::Authoritative);
+    next.extract.snapshot_at = common::at(1);
+    assert_eq!(
+        run(&pool, &next).await?.status,
+        wamn_mrp::RunStatus::Published
+    );
     let retry = accept_proposal(&pool, work).await?;
     assert_eq!(retry.id, first.id);
+    assert_eq!(retry.origin_run_id, prior);
+    assert_eq!(retry.origin_snapshot_at, Some(snapshot_at()));
     assert!(!retry.created);
     assert!(
         accept_proposal(&pool, buy)
@@ -439,6 +447,7 @@ async fn retry_after_run_retention_preserves_the_commitment_and_lines(pool: PgPo
     assert!(!retry.created);
     assert_eq!(retry.id, id);
     assert_eq!(retry.origin_run_id, run_id);
+    assert_eq!(retry.origin_snapshot_at, None);
     assert_eq!(retry.origin_proposal_id, proposal_id);
     assert_eq!(lines(&pool, id).await?, frozen);
     assert_eq!(totals(&pool).await?, (1, 1, 1));

@@ -45,6 +45,51 @@ fn id(text: &str) -> Result<Uuid> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn accept_and_show_keep_the_original_snapshot_after_republication(
+    pool: PgPool,
+) -> Result<()> {
+    success(&pool, SEED)?;
+    let instant = "2026-02-02T07:15:30.123456Z";
+    let origin = id(&success(&pool, &["run", "--snapshot-at", instant])?)?;
+    let shown = success(&pool, &["show"])?;
+    let header = shown.lines().next().context("missing run header")?;
+    assert_eq!(id(header)?, origin);
+    assert!(header.contains(instant), "missing snapshot in {header}");
+    let proposal: Uuid = sqlx::query_scalar(
+        "SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1 AND order_type = 'work'",
+    )
+    .bind(origin)
+    .fetch_one(&pool)
+    .await?;
+    let proposal = proposal.to_string();
+    let accepted = success(&pool, &["accept", &proposal])?;
+    let commitment = id(&accepted)?.to_string();
+    let check_origin = |output: &str| {
+        assert!(
+            output.contains(&commitment),
+            "missing commitment in {output}"
+        );
+        assert!(
+            output.contains(&origin.to_string()),
+            "missing origin run in {output}"
+        );
+        assert!(
+            output.contains(instant),
+            "missing original snapshot in {output}"
+        );
+    };
+    check_origin(&accepted);
+    check_origin(&success(&pool, &["show", "--commitment", &commitment])?);
+
+    let later = success(&pool, &["run", "--snapshot-at", "2026-02-03T12:00:00Z"])?;
+    assert!(later.contains("published"));
+    assert_ne!(id(&later)?, origin);
+    check_origin(&success(&pool, &["accept", &proposal])?);
+    check_origin(&success(&pool, &["show", "--commitment", &commitment])?);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn demo_converted_work_replaces_the_pump_proposal(pool: PgPool) -> Result<()> {
     success(&pool, &["migrate"])?;
     success(&pool, SEED)?;

@@ -1,15 +1,46 @@
 //! Read the ledger directly so proposal IDs can be passed to `accept`.
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::{PgPool, Row, postgres::PgRow};
 use uuid::Uuid;
+
+fn format_snapshot(instant: DateTime<Utc>) -> String {
+    instant.to_rfc3339_opts(SecondsFormat::AutoSi, true)
+}
+
+pub(super) fn origin(run: Uuid, snapshot_at: Option<DateTime<Utc>>) {
+    let instant = snapshot_at.map_or_else(|| "unavailable".to_owned(), format_snapshot);
+    println!("Origin run {run}  snapshot at {instant}");
+}
+
+pub(super) async fn commitment(pool: &PgPool, id: Uuid) -> Result<()> {
+    let (status, run, snapshot_at): (String, Uuid, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT c.status, c.origin_run_id, r.snapshot_at
+         FROM mrp_commitment c LEFT JOIN mrp_run r ON r.id = c.origin_run_id
+         WHERE c.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .with_context(|| format!("Unknown commitment {id}"))?;
+    println!("Commitment {id}  status {status}");
+    origin(run, snapshot_at);
+    Ok(())
+}
 
 pub(super) async fn display(pool: &PgPool, requested: Option<Uuid>) -> Result<()> {
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
-    let (run, status, simulation, timezone): (Uuid, String, bool, String) = sqlx::query_as(
-        "SELECT r.id, r.status, r.simulation, c.planning_timezone
+    let (run, snapshot_at, status, simulation, timezone): (
+        Uuid,
+        DateTime<Utc>,
+        String,
+        bool,
+        String,
+    ) = sqlx::query_as(
+        "SELECT r.id, r.snapshot_at, r.status, r.simulation, c.planning_timezone
          FROM mrp_run r CROSS JOIN mrp_planning_control c
          WHERE c.singleton_key AND r.id = coalesce($1, c.authoritative_run_id)",
     )
@@ -66,7 +97,8 @@ pub(super) async fn display(pool: &PgPool, requested: Option<Uuid>) -> Result<()
     tx.commit().await?;
 
     let scope = if simulation { "  simulation" } else { "" };
-    println!("Run {run}  status {status}{scope}");
+    let instant = format_snapshot(snapshot_at);
+    println!("Run {run}  snapshot at {instant}  status {status}{scope}");
     println!("Current planning timezone  {timezone}");
     table(
         "Proposals",

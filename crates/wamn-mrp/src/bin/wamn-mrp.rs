@@ -44,13 +44,19 @@ enum Command {
         #[arg(long)]
         subsidiary: Option<Uuid>,
     },
-    /// Show proposals, requirement coverage and actions.
+    /// Show a run's proposals, coverage and actions, or inspect one commitment.
     Show {
         /// Run UUID (defaults to the authoritative run).
         #[arg(long)]
         run: Option<Uuid>,
+        /// Show a commitment and its originating snapshot by commitment UUID.
+        #[arg(long, conflicts_with = "run")]
+        commitment: Option<Uuid>,
     },
-    /// Firm a proposal from the authoritative run.
+    /// Firm a proposal from the authoritative snapshot without rechecking live demand.
+    ///
+    /// Run planning again to see changes since publication. Retrying a firmed
+    /// proposal returns its existing commitment even after a newer publication.
     Accept { proposal_id: Uuid },
     /// Create or retrieve the operational order for a commitment.
     Convert { commitment_id: Uuid },
@@ -136,10 +142,18 @@ async fn main() -> Result<()> {
         } => {
             plan(&pool, args, RunKind::Simulation, subsidiary).await?;
         }
-        Command::Show { run } => show::display(&pool, run).await?,
+        Command::Show {
+            commitment: Some(id),
+            ..
+        } => show::commitment(&pool, id).await?,
+        Command::Show {
+            run,
+            commitment: None,
+        } => show::display(&pool, run).await?,
         Command::Accept { proposal_id } => {
             let c = wamn_mrp::accept_proposal(&pool, proposal_id).await?;
             println!("Commitment {}  created {}", c.id, c.created);
+            show::origin(c.origin_run_id, c.origin_snapshot_at);
         }
         Command::Convert { commitment_id } => {
             let order = wamn_mrp::convert_commitment(&pool, commitment_id).await?;
