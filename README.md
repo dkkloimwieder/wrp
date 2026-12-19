@@ -347,6 +347,8 @@ Shared across runs: mrp_planning_control=1 mrp_commitment=0 mrp_commitment_line=
 3. Material issues. A plant can issue all gross input before it finishes production. The remaining input then equals zero. Record any extra requirement explicitly. The planner never rebuilds existing work order inputs from the BOM or infers consumption from remaining output.
 4. Acceptance. Default 37 allows first acceptance from the current published snapshot without live demand revalidation. A retry returns the same commitment, even after a newer publication.
 
+One independent review examined the correction diff. Three narrow checks examined the fixes that followed. Findings T1 to T5, U1, U2, and V1 to V4 are fixed, and each one has a regression that failed first. Finding W1 is rejected. It needs a hand-built snapshot with an input line on a purchase commitment, and acceptance cannot create that input.
+
 ### Reading the defaults
 
 The numbers follow Beads issue `wrp-cqf.3`. Letters distinguish rules under one number. The user settled all 37 flagged rules in `wrp-z97.13`. Each rule appears in one class.
