@@ -44,7 +44,7 @@ pub struct RunOptions {
 /// An admitted run and, for an authoritative run, its dedicated lock session.
 ///
 /// Keep the handle alive through completion. Dropping it closes the session.
-/// The next authoritative admission recovers an abandoned running row.
+/// The next authoritative admission or timezone change recovers an abandoned running row.
 #[derive(Debug)]
 #[must_use = "keep the run handle alive until the run finishes"]
 pub struct RunHandle {
@@ -84,21 +84,35 @@ impl RunHandle {
 
 /// Sets the database planning timezone for admission, extraction and conversion.
 ///
+/// Like authoritative admission, a successful change marks abandoned runs failed.
+///
 /// # Errors
 ///
+/// Returns a [run in progress error](Error::is_run_in_progress) while an authoritative run holds the lock.
 /// Returns [an invalid timezone error](Error::is_invalid_timezone) for names
 /// absent from PostgreSQL's timezone catalog. Database failures propagate.
 pub async fn set_planning_timezone(pool: &PgPool, name: &str) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    // Exclude authoritative runs through commit. Concurrent setters serialize on the control row.
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared($1)")
+        .bind(AUTHORITATIVE_LOCK)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !acquired {
+        return Err(error::run_in_progress());
+    }
     let updated = sqlx::query(
         "UPDATE mrp_planning_control SET planning_timezone = $1
          WHERE singleton_key AND EXISTS (SELECT FROM pg_catalog.pg_timezone_names WHERE name = $1)",
     )
     .bind(name)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     if updated.rows_affected() == 0 {
         return Err(error::timezone(name));
     }
+    fail_abandoned_runs(&mut tx).await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -106,8 +120,8 @@ pub async fn set_planning_timezone(pool: &PgPool, name: &str) -> Result<(), Erro
 ///
 /// # Errors
 ///
-/// Rejects scoped authoritative runs, concurrent authoritative admissions,
-/// invalid horizons or timezones, and database failures.
+/// Rejects scoped authoritative runs, invalid horizons or timezones, and database failures.
+/// Authoritative admission also fails while another run or timezone change holds the lock.
 pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Error> {
     let simulation = options.kind == RunKind::Simulation;
     let extract = &options.extract;
@@ -192,7 +206,13 @@ async fn admit_authoritative(db: &mut PgConnection) -> Result<(i64, i64, String)
     .fetch_one(&mut *db)
     .await?;
 
-    // Owning the session lock proves no prior authoritative run is alive.
+    fail_abandoned_runs(db).await?;
+    Ok(admission)
+}
+
+// With admission excluded and the control row locked, a remaining candidate
+// lost its session. Prevent its handle from publishing after the change.
+async fn fail_abandoned_runs(db: &mut PgConnection) -> Result<(), Error> {
     sqlx::query(
         "UPDATE mrp_run SET status = 'failed', completed_at = now(),
                 error_message = 'Authoritative run lost its database session'
@@ -200,7 +220,7 @@ async fn admit_authoritative(db: &mut PgConnection) -> Result<(i64, i64, String)
     )
     .execute(db)
     .await?;
-    Ok(admission)
+    Ok(())
 }
 
 #[derive(Debug, sqlx::FromRow)]

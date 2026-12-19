@@ -22,7 +22,7 @@ enum Kind {
     InactiveBomSite(uuid::Uuid),
     #[error("commitment {0} has no active operation in its BOM revision")]
     MissingBomOperation(uuid::Uuid),
-    #[error("an authoritative run is already in progress")]
+    #[error("an authoritative run or planning timezone change is already in progress")]
     RunInProgress,
     #[error("only a simulation can specify a subsidiary")]
     InvalidRunScope,

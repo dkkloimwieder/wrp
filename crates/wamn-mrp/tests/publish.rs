@@ -6,6 +6,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use common::planning::Policy;
 use common::{Fixture, snapshot_at};
+use mrp_core::fixture::day;
 use mrp_core::plan;
 use sqlx::PgPool;
 use tokio::time::timeout;
@@ -15,7 +16,8 @@ use wamn_mrp::test_util::{
     PublishOutcome, RunHandle, admit, complete_simulation, extract_for_run, fail, persist, publish,
 };
 use wamn_mrp::{
-    Error, ExtractOptions, PersistSummary, RunKind, RunOptions, RunStatus, run, snapshot_file,
+    Error, ExtractOptions, PersistSummary, RunKind, RunOptions, RunStatus, accept_proposal,
+    convert_commitment, extract, run, set_planning_timezone, snapshot_file,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -81,6 +83,61 @@ fn assert_completed(row: &State, expected: &str) {
     assert_eq!(row.status, expected);
     assert!(row.completed_at.is_some());
     assert_eq!(row.error_message, None);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn timezone_change_after_admission_cannot_move_the_snapshot_day(pool: PgPool) -> TestResult {
+    let mut candidate = admit(&pool, &options(RunKind::Authoritative)).await?;
+    let change = set_planning_timezone(&pool, "America/New_York").await;
+    let data = extract_for_run(&pool, &candidate).await?;
+    assert_eq!(data.snapshot.as_of_date, day(0));
+    assert!(change.is_err_and(|e| e.is_run_in_progress()));
+    fail(&pool, &mut candidate, "cancelled").await?;
+
+    let simulation = admit(&pool, &options(RunKind::Simulation)).await?;
+    set_planning_timezone(&pool, "America/New_York").await?;
+    let data = extract_for_run(&pool, &simulation).await?;
+    assert_eq!(data.snapshot.as_of_date, day(-1));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn timezone_change_after_extraction_cannot_split_sale_and_receipt_dates(
+    pool: PgPool,
+) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("motor").await?;
+    f.buy(item, 1).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 1, 0, 1)
+        .await?;
+    let opts = options(RunKind::Authoritative);
+    let mut candidate = admit(&pool, &opts).await?;
+    let data = extract_for_run(&pool, &candidate).await?;
+    let change = set_planning_timezone(&pool, "America/New_York").await;
+    persist(&pool, &candidate, &plan(&data.snapshot)?).await?;
+    assert_eq!(
+        publish(&pool, &mut candidate).await?,
+        PublishOutcome::Published
+    );
+
+    let proposal = sqlx::query_scalar("SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1")
+        .bind(candidate.run_id())
+        .fetch_one(&pool)
+        .await?;
+    let commitment = accept_proposal(&pool, proposal).await?;
+    assert_eq!(commitment.receipt_date, day(1));
+    convert_commitment(&pool, commitment.id).await?;
+    let next = extract(&pool, &opts.extract).await?.snapshot;
+    assert_eq!(
+        (
+            next.demands[0].need_date,
+            next.supplies[0].fixed_receipt_date
+        ),
+        (day(1), Some(day(1)))
+    );
+    assert!(change.is_err_and(|e| e.is_run_in_progress()));
+    set_planning_timezone(&pool, "America/New_York").await?;
+    Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -399,9 +456,7 @@ async fn failed_supersession_rolls_back_the_entire_publication(pool: PgPool) -> 
     Ok(())
 }
 
-#[sqlx::test(migrations = "../../migrations")]
-async fn lost_lock_session_does_not_mask_committed_publication(pool: PgPool) -> TestResult {
-    let mut candidate = ready(&pool, RunKind::Authoritative).await?;
+async fn terminate_lock_session(pool: &PgPool) -> TestResult {
     // Terminate only this test database's session holding the WAMN-MRP lock.
     let terminated: bool = sqlx::query_scalar(
         "SELECT pg_terminate_backend(pid, 5000) FROM pg_locks
@@ -410,9 +465,32 @@ async fn lost_lock_session_does_not_mask_committed_publication(pool: PgPool) -> 
            AND ((classid::bigint << 32) | objid::bigint) = $1",
     )
     .bind(i64::from_be_bytes(*b"WAMN-MRP"))
-    .fetch_one(&pool)
+    .fetch_one(pool)
     .await?;
     assert!(terminated);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn timezone_change_after_session_loss_prevents_obsolete_publication(
+    pool: PgPool,
+) -> TestResult {
+    let mut candidate = ready(&pool, RunKind::Authoritative).await?;
+    terminate_lock_session(&pool).await?;
+    set_planning_timezone(&pool, "America/New_York").await?;
+    let outcome = publish(&pool, &mut candidate).await;
+    assert!(
+        matches!(&outcome, Err(e) if e.is_wrong_run_status()),
+        "{outcome:?}"
+    );
+    assert_eq!(state(&pool, candidate.run_id()).await?.status, "failed");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn lost_lock_session_does_not_mask_committed_publication(pool: PgPool) -> TestResult {
+    let mut candidate = ready(&pool, RunKind::Authoritative).await?;
+    terminate_lock_session(&pool).await?;
     assert_eq!(
         publish(&pool, &mut candidate).await?,
         PublishOutcome::Published

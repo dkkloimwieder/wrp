@@ -54,7 +54,7 @@ wamn-mrp simulate --snapshot-at 2026-01-05T11:00:00Z
 The command reads `DATABASE_URL` or accepts `--database-url`. A snapshot captures the planning inputs at one instant. The authoritative run supplies the current published plan.
 
 - `migrate` applies pending database migrations (schema changes).
-- `set-timezone NAME` stores one PostgreSQL timezone name for the database.
+- `set-timezone NAME` stores one PostgreSQL timezone name for the database. The command fails while an authoritative run holds the advisory lock.
 - `seed-demo` loads two sites and their orders. Use `--as-of` to choose the first planning day.
 - `run` plans all sites and attempts to publish the result.
 - `simulate` saves a plan without publishing it. Use `--subsidiary` with a subsidiary identifier to limit the scope.
@@ -308,7 +308,7 @@ The MRP document or an explicit user decision sets these rules.
 | 23 | Phase 2 decisions | The user approved the time fence and advice rules in `wrp-46r.5` and scenarios 18 through 29 in `wrp-46r.7`. Defaults 39 through 47 give the details. | quantities, dates, coverage, allocation, commitments |
 | 24 | Storage precision | Intermediate calculations retain extra precision. If a quantity cannot fit `numeric(18, 6)` exactly, `wamn-mrp` rejects the result and names the column and value. | quantities |
 | 25 | Simulation status | Successful simulations finish as `completed`. Only authoritative candidates that fail the publication conditions get `stale`. | none |
-| 26 | Run admission | A dedicated connection holds the session advisory lock for one authoritative run. The next authoritative admission marks abandoned authoritative runs `failed`. | none |
+| 26 | Run admission | A dedicated connection holds the session advisory lock for one authoritative run. The next authoritative admission or timezone change marks abandoned authoritative runs `failed`. | none |
 | 27 | Site approval | Work conversion requires active site approval for the frozen BOM revision and retains the frozen inputs. If approval lapses, the commitment stays `firmed` for retry. | commitments, quantities |
 | 31 | Planning timezone | One database value governs all commands, with UTC as the default. Conversion uses the current stored timezone for frozen dates. | dates, commitments |
 | 32a | Stable ties | The planner uses durable business keys to break ties before database identifiers. Order, line and release numbers distinguish order records. | allocation |
