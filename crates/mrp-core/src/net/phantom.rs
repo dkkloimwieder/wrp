@@ -21,6 +21,7 @@ pub(super) fn expand(
             &mut plan.pending,
             catalog,
             ComponentParent {
+                durable_key: &plan.requirement_keys[&row.id],
                 node: &row.node,
                 basis: pool.phantom_basis[&row.id],
                 need_date: row.need_date,

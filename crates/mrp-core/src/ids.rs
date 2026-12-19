@@ -90,7 +90,7 @@ pub enum SupplyRef {
     Planned(ProposalId),
 }
 
-/// Demand type and key, used together as the durable tie breaker for input rows.
+/// Demand type and row identifier, also used to break ties between equal business keys.
 ///
 /// Only the last two variants are generated during planning. Their keys are
 /// resolved to planned order UUIDs when writing the requirement ledger.

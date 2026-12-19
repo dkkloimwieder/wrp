@@ -302,7 +302,7 @@ async fn load_components(
     // line UOM's conversion_rate supplies comp_rate (base units per line
     // unit). Core multiplies before dividing and applies scrap exactly once.
     let rows = sqlx::query(
-        "SELECT o.bom_revision_id, l.id, l.item_id, l.quantity_per_unit,
+        "SELECT o.bom_revision_id, l.id, l.number, l.item_id, l.quantity_per_unit,
                 l.scrap_allowance_rate, u.conversion_rate
          FROM bom_operation o
          JOIN bom_operation_status os ON os.id = o.status_id
@@ -324,6 +324,7 @@ async fn load_components(
             .get_mut(&id)
             .ok_or_else(|| error::unknown("revision", id))?;
         revision.components.push(BomComponentLine {
+            durable_key: row.try_get("number")?,
             bom_operation_line_id: key(row.try_get("id")?),
             component_item_id: key(row.try_get("item_id")?),
             quantity_per_unit: row.try_get("quantity_per_unit")?,

@@ -12,8 +12,8 @@ mod reconcile;
 fn project(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
     validate(snapshot)?;
     let calendars = CalendarIndex::new(snapshot)?;
-    let mut result = net::run(snapshot, &graph::build(snapshot)?, &calendars)?;
-    super::run(snapshot, &calendars, &mut result)?;
+    let (mut result, requirement_keys) = net::run(snapshot, &graph::build(snapshot)?, &calendars)?;
+    super::run(snapshot, &calendars, &requirement_keys, &mut result)?;
     Ok(result)
 }
 
@@ -731,6 +731,11 @@ fn row_10_actual_cycle_makes_every_member_and_consumer_unknown_in_any_order()
             }
         }
     }
+    // Reverse the order of the job numbers relative to the external IDs.
+    // The business key determines which member receives the cycle message.
+    snapshot.supplies[0].durable_key = "job-b".into();
+    snapshot.supplies[1].durable_key = "job-a".into();
+    assert_cycle(&project(&snapshot)?.actions[0], work_target(&second), &part);
     Ok(())
 }
 

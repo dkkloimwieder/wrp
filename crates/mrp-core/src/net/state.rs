@@ -1,5 +1,6 @@
 //! Pool balances and stable input order for the stages of netting.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 
 use chrono::NaiveDate;
@@ -60,6 +61,8 @@ pub(super) struct PoolState<'a> {
 /// Nominal timing and unassigned quantity before dependency propagation.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct SupplyBalance<'a> {
+    /// Existing receipts borrow their key. Surplus inherits the triggering need and split.
+    pub(super) durable_key: Cow<'a, str>,
     /// Original receipt for action targeting and the fixed date of uncertain supply.
     pub(super) receipt: Option<&'a SupplyOccurrence>,
     pub(super) remaining_qty: Decimal,
@@ -71,11 +74,19 @@ pub(super) struct SupplyBalance<'a> {
 
 fn demand_key(
     pending: &PendingDemand,
-) -> (NaiveDate, i32, &DemandRef, &Option<ExtKey>, Option<ReqId>) {
+) -> (
+    NaiveDate,
+    i32,
+    &str,
+    &DemandRef,
+    &Option<ExtKey>,
+    Option<ReqId>,
+) {
     let demand = &pending.occurrence;
     (
         demand.need_date,
         demand.priority,
+        &demand.durable_key,
         &demand.demand,
         &demand.bom_operation_line_id,
         pending.phantom_parent,
@@ -83,9 +94,9 @@ fn demand_key(
 }
 
 impl SupplyBalance<'_> {
-    // Only free stock has no date in the queue. SupplyRef breaks ties by kind and key.
-    fn queue_key<'a>(&self, key: &'a SupplyRef) -> (Option<NaiveDate>, &'a SupplyRef) {
-        (self.netting_date, key)
+    // Only free stock has no date in the queue. Use the same key for initial receipts and later surplus.
+    fn queue_key<'a>(&'a self, key: &'a SupplyRef) -> (Option<NaiveDate>, &'a str, &'a SupplyRef) {
+        (self.netting_date, &self.durable_key, key)
     }
 }
 
@@ -110,7 +121,10 @@ impl<'a> PoolState<'a> {
             }
         }
         eligible.sort_unstable();
-        self.queue = eligible.into_iter().map(|(_, key)| key.clone()).collect();
+        self.queue = eligible
+            .into_iter()
+            .map(|(_, _, key)| key.clone())
+            .collect();
     }
 
     /// Retain the lot balance and make any surplus available in chronological order.
@@ -156,6 +170,7 @@ fn receipt_balance<'a>(
 ) -> Result<SupplyBalance<'a>, PlanError> {
     let (netting_date, uncertain) = receipt_timing(receipt, as_of, calendars)?;
     Ok(SupplyBalance {
+        durable_key: Cow::Borrowed(&receipt.durable_key),
         receipt: Some(receipt),
         remaining_qty: receipt.remaining_qty,
         netting_date,
@@ -218,6 +233,7 @@ pub(super) fn group<'a>(
                     inventory_id: blocked.inventory_id.clone(),
                 },
                 SupplyBalance {
+                    durable_key: Cow::default(),
                     receipt: None,
                     remaining_qty: blocked.quantity,
                     netting_date: None,
@@ -228,7 +244,7 @@ pub(super) fn group<'a>(
     }
     // Evaluate ETA arithmetic in key order so calendar errors are stable too.
     let mut receipts: Vec<_> = snapshot.supplies.iter().collect();
-    receipts.sort_unstable_by_key(|r| (r.kind, &r.id));
+    receipts.sort_unstable_by_key(|r| (&r.durable_key, r.kind, &r.id));
     for receipt in receipts {
         if let Some(pool) = pool_mut(&mut pending, &receipt.node) {
             let key = SupplyRef::External {
@@ -256,8 +272,18 @@ pub(super) fn group<'a>(
         }
     }
     for pool in pending.values_mut().flat_map(|pools| pools.values_mut()) {
-        pool.allocations
-            .sort_unstable_by_key(|a| (&a.allocation_line_id, &a.supply, &a.demand, a.open_qty));
+        // A split hard claim can connect several receipts to one job. Its peg
+        // order also determines which dependency propagation visits first.
+        pool.allocations.sort_unstable_by_key(|a| {
+            (
+                &demands[&a.demand].durable_key,
+                &pool.supplies[&a.supply].durable_key,
+                &a.allocation_line_id,
+                &a.supply,
+                &a.demand,
+                a.open_qty,
+            )
+        });
         pool.index_supplies(snapshot.calc_horizon_date);
     }
     Ok(pending)

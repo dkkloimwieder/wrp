@@ -99,6 +99,7 @@ pub(super) fn run(
                     schedule,
                     &mut need,
                     pool,
+                    &plan.requirement_keys[&requirement.id],
                     &mut plan.next_proposal,
                     &mut result.planned_orders,
                 )?;
@@ -178,6 +179,7 @@ impl Replenishment<'_> {
         schedule: Schedule,
         need: &mut Need<'_>,
         pool: &mut PoolState<'_>,
+        trigger: &str,
         next: &mut ProposalId,
         orders: &mut Vec<PlannedOrder>,
     ) -> Result<(), PlanError> {
@@ -214,6 +216,11 @@ impl Replenishment<'_> {
             });
             let key = SupplyRef::Planned(id);
             let mut balance = SupplyBalance {
+                durable_key: if trigger.is_empty() {
+                    Default::default()
+                } else {
+                    format!("{trigger}\0lot:{split_index:010}").into()
+                },
                 receipt: None,
                 remaining_qty: quantity,
                 netting_date: Some(schedule.available_date),
@@ -664,6 +671,7 @@ mod tests {
             pool.add_lot(
                 key.clone(),
                 SupplyBalance {
+                    durable_key: Default::default(),
                     receipt: None,
                     remaining_qty: Decimal::ONE,
                     netting_date: Some(day(3)),

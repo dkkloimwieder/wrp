@@ -232,22 +232,7 @@ async fn publication_waits_for_acceptance_to_commit(pool: PgPool) -> TestResult 
 async fn earlier_admission_cannot_supersede_a_later_publication(pool: PgPool) -> TestResult {
     let mut earlier = ready(&pool, RunKind::Authoritative).await?;
     assert_eq!(earlier.admission_seq(), 1);
-    // Phase 1 serializes authoritative admissions, so seed the later publication.
-    let later: Uuid = sqlx::query_scalar(
-        "WITH later AS (
-             INSERT INTO mrp_run (id, admission_seq, base_acceptance_seq, status, engine_version,
-                                  snapshot_at, calc_horizon_date, completed_at)
-             SELECT uuidv7(), 2, base_acceptance_seq, 'published', engine_version,
-                    snapshot_at, calc_horizon_date, now() FROM mrp_run WHERE id = $1
-             RETURNING id, admission_seq
-         )
-         UPDATE mrp_planning_control SET authoritative_run_id = later.id,
-                published_admission_seq = later.admission_seq, next_admission_seq = later.admission_seq
-         FROM later WHERE singleton_key RETURNING later.id",
-    )
-    .bind(earlier.run_id())
-    .fetch_one(&pool)
-    .await?;
+    let later = common::seed_later_publication(&pool, earlier.run_id()).await?;
     let before = control(&pool).await?;
     assert_eq!(before.authoritative_run_id, Some(later));
     assert_eq!(before.published_admission_seq, 2);

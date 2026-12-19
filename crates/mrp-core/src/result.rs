@@ -126,10 +126,11 @@ pub struct PlanningResult {
     pub requirements: Vec<Requirement>,
     /// Assignments in pool visit order, hard before soft within each pool.
     ///
-    /// Hard pegs follow allocation line ID, [SupplyRef], [DemandRef] and
-    /// quantity. Soft pegs follow [ReqId], then consumption order. Free stock
-    /// comes first, then queued supply by netting date and [SupplyRef], then
-    /// new lots by [ProposalId]. Propagation preserves this order.
+    /// Hard pegs follow demand and supply business keys, then allocation line ID,
+    /// [SupplyRef], [DemandRef] and quantity. Soft pegs follow [ReqId], then
+    /// consumption order. Free stock comes first, then queued supply by netting
+    /// date, business key and [SupplyRef], then new lots by [ProposalId].
+    /// Propagation preserves this order.
     pub peggings: Vec<Pegging>,
     /// Netting messages in pool visit order followed by propagation messages.
     ///

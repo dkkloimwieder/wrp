@@ -87,6 +87,7 @@ async fn partial_job_uses_site_workdays_and_input_line_pool(pool: PgPool) -> Tes
     assert_eq!(
         s.supplies,
         [SupplyOccurrence {
+            durable_key: "work:test-WO".into(),
             kind: SupplyKind::WorkOrder,
             id: key(job.id),
             node: node(&project, assembly),
@@ -104,6 +105,7 @@ async fn partial_job_uses_site_workdays_and_input_line_pool(pool: PgPool) -> Tes
     assert_eq!(
         s.demands,
         [DemandOccurrence {
+            durable_key: "work:test-WO/0000000010/0000000001".into(),
             demand: DemandRef::WorkOrderOperationLine(key(manual)),
             node: node(&f, motor),
             need_date: day(1),
@@ -132,6 +134,7 @@ async fn saturday_start_projects_tuesday_without_a_component_delay(pool: PgPool)
     let mut s = extract(&pool, &options()).await?.snapshot;
     let sale = DemandRef::SalesOrderLine(ExtKey("sale".into()));
     s.demands.push(DemandOccurrence {
+        durable_key: String::new(),
         demand: sale.clone(),
         node: node(&f, assembly),
         quantity: 1.into(),
@@ -402,6 +405,7 @@ async fn row_09_posted_build_leaves_seven_assemblies_and_fourteen_motors(
     // Exercise the downstream peg independently of sales extraction.
     let sale = DemandRef::SalesOrderLine(ExtKey("sale".into()));
     s.demands.push(DemandOccurrence {
+        durable_key: String::new(),
         demand: sale.clone(),
         node: node(&f, assembly),
         quantity: 10.into(),

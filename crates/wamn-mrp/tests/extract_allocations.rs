@@ -480,6 +480,18 @@ async fn clamp_both_sides_in_creation_order_and_reuse_unmatched_stock(pool: PgPo
     assert!(s.opening_stock[0].free_qty.is_zero());
     validate(s)?;
     assert_eq!(data, extract(&pool, &options()).await?);
+
+    // With creation times tied, the earlier business number should still
+    // reserve the three pieces even though its UUID was generated last.
+    sqlx::query("UPDATE allocation_line SET created_at = $1, number = 'A' WHERE id = $2")
+        .bind(snapshot_at())
+        .bind(first)
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        s.hard_allocations,
+        extract(&pool, &options()).await?.snapshot.hard_allocations
+    );
     Ok(())
 }
 

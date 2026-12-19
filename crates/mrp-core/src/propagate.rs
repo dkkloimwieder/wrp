@@ -97,6 +97,7 @@ struct Dependencies<'a> {
 fn index<'a>(
     snapshot: &'a PlanningSnapshot,
     result: &'a PlanningResult,
+    requirement_keys: &BTreeMap<ReqId, String>,
 ) -> Result<Dependencies<'a>, PlanError> {
     let sites: BTreeSet<_> = snapshot
         .sites
@@ -169,6 +170,11 @@ fn index<'a>(
             supply.inputs.push(row.id);
         }
     }
+    // A job's inputs can belong to different graph nodes. Visit them by
+    // their business lineage so node visitation cannot choose a cycle target.
+    for supply in supplies.values_mut() {
+        supply.inputs.sort_by_key(|id| &requirement_keys[id]);
+    }
     for (i, peg) in result.peggings.iter().enumerate() {
         let Some(row) = assignments.get_mut(&peg.requirement_id) else {
             unreachable!("peg must belong to a stock requirement: {peg:?}");
@@ -188,9 +194,10 @@ fn index<'a>(
 pub(crate) fn run(
     snapshot: &PlanningSnapshot,
     calendars: &CalendarIndex<'_>,
+    requirement_keys: &BTreeMap<ReqId, String>,
     result: &mut PlanningResult,
 ) -> Result<(), PlanError> {
-    let dependencies = index(snapshot, result)?;
+    let dependencies = index(snapshot, result, requirement_keys)?;
     let (dates, actions) = walk(
         &dependencies,
         &result.peggings,
@@ -237,7 +244,14 @@ fn walk(
     let mut delayed = BTreeSet::new();
     let mut visiting = BTreeSet::new();
     let mut stack = Vec::new();
-    for root in supplies.keys() {
+    // Every cycle includes an existing receipt because planned routes form
+    // a DAG. Visit those roots first, in business order, before any remaining lots.
+    let mut roots: Vec<_> = supplies.keys().collect();
+    roots.sort_unstable_by_key(|key| match supplies[*key].timing {
+        Timing::Existing(receipt) => (false, receipt.durable_key.as_str(), *key),
+        Timing::Planned { .. } => (true, "", *key),
+    });
+    for root in roots {
         stack.push(Step::Visit(root));
         while let Some(step) = stack.pop() {
             match step {

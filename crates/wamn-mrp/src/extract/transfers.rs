@@ -13,6 +13,8 @@ use crate::{Error, base_quantity, error};
 
 #[derive(sqlx::FromRow)]
 struct Transfer {
+    order_number: String,
+    line_number: i32,
     id: Uuid,
     item_id: Uuid,
     src_site_location_id: Uuid,
@@ -32,7 +34,7 @@ pub(super) async fn load(
     warnings: &mut Vec<String>,
 ) -> Result<(), Error> {
     let rows = sqlx::query_as::<_, Transfer>(
-        "SELECT l.id, l.item_id, h.src_site_location_id, h.dst_site_location_id, l.demand_pool_id,
+        "SELECT h.number AS order_number, l.line_number, l.id, l.item_id, h.src_site_location_id, h.dst_site_location_id, l.demand_pool_id,
                 l.fulfilled_quantity - l.received_quantity AS in_transit,
                 greatest(0, l.quantity - l.fulfilled_quantity) AS awaiting, u.conversion_rate,
                 (h.dispatch_at AT TIME ZONE $1::text)::date AS dispatch,
@@ -71,10 +73,12 @@ pub(super) async fn load(
         let rate = row.conversion_rate.ok_or_else(error::wrong_uom)?;
         let destination = node(row.item_id, row.dst_site_location_id, row.demand_pool_id);
         let origin = key(row.src_site_location_id);
+        let durable_key = format!("transfer:{}/{:010}", row.order_number, row.line_number);
         if row.in_transit > Decimal::ZERO {
             let mut leg = out.receipt(
                 SupplyKind::TransferInTransit,
                 row.id,
+                durable_key.clone(),
                 destination.clone(),
                 base_quantity(row.in_transit, rate)?,
                 row.delivery,
@@ -101,6 +105,7 @@ pub(super) async fn load(
             let mut leg = out.receipt(
                 SupplyKind::TransferAwaitingDispatch,
                 row.id,
+                durable_key.clone(),
                 destination,
                 quantity,
                 row.delivery,
@@ -110,6 +115,7 @@ pub(super) async fn load(
             leg.remaining_run_days = days;
             out.supplies.push(leg);
             out.push_demand(DemandOccurrence {
+                durable_key,
                 demand: DemandRef::TransferOrderLine(key(row.id)),
                 node: node(row.item_id, row.src_site_location_id, row.demand_pool_id),
                 need_date: row.dispatch.unwrap_or(today),

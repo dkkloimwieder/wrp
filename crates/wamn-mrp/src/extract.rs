@@ -110,6 +110,7 @@ impl<'a> Occurrences<'a> {
         &self,
         kind: SupplyKind,
         id: Uuid,
+        durable_key: String,
         node: PoolNodeKey,
         remaining_qty: Decimal,
         fixed_receipt_date: Option<NaiveDate>,
@@ -124,6 +125,7 @@ impl<'a> Occurrences<'a> {
             .transpose()
             .map_err(error::receipt_schedule)?;
         Ok(SupplyOccurrence {
+            durable_key,
             kind,
             id: key(id),
             node,

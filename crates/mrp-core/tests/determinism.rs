@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mrp_core::{
-    Action, AllocationKind, ExtKey, OrderType, PlanError, PlanningResult, PlanningSnapshot,
-    PoolNodeKey, SupplyRef,
+    Action, AllocationKind, DemandRef, ExtKey, OrderType, PlanError, PlanningResult,
+    PlanningSnapshot, PoolNodeKey, SupplyRef,
     fixture::{SnapshotBuilder, day, normalize},
     plan,
 };
@@ -246,5 +246,89 @@ fn snapshot_json_round_trip_preserves_the_plan() -> Result<(), Box<dyn std::erro
     let replay: PlanningSnapshot = serde_json::from_slice(&encoded)?;
     assert_eq!(replay, original);
     assert_eq!(plan(&replay)?, plan(&original)?);
+    Ok(())
+}
+
+#[test]
+fn row_16_business_keys_break_ties_between_sales_and_early_receipts() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let pump = b.item("pump");
+    let bom = b.bom(&pump);
+    b.make(&pump, &bom, 4);
+    b.sale(&pump, 2, 2);
+    b.sale(&pump, 11, 2);
+    b.po(&pump, 1, 1);
+    b.po(&pump, 2, 1);
+    let mut original = b.build();
+    original.sources[0].max_order_qty = Some(5.into());
+    original.demands[0].durable_key = "sale-a".into();
+    original.demands[1].durable_key = "sale-b".into();
+    original.supplies[0].durable_key = "po-a".into();
+    original.supplies[1].durable_key = "po-b".into();
+
+    let mut reversed = original.clone();
+    for (i, id) in ["z", "a"].into_iter().enumerate() {
+        reversed.demands[i].demand = DemandRef::SalesOrderLine(ExtKey(format!("sale-{id}")));
+        reversed.supplies[i].id = ExtKey(format!("po-{id}"));
+    }
+
+    // Retain which customer got which receipt when removing database identities.
+    let business_view = |snapshot: &PlanningSnapshot| -> Result<_, PlanError> {
+        let mut result = plan(snapshot)?;
+        for need in &mut result.requirements {
+            let Some(sale) = snapshot.demands.iter().find(|d| d.demand == need.demand) else {
+                unreachable!("only sales generate requirements in this fixture");
+            };
+            need.demand = DemandRef::SalesOrderLine(ExtKey(sale.durable_key.clone()));
+        }
+        for peg in &mut result.peggings {
+            if let SupplyRef::External { id, .. } = &mut peg.supply {
+                let Some(po) = snapshot.supplies.iter().find(|s| s.id == *id) else {
+                    unreachable!("external receipt must identify a purchase line");
+                };
+                *id = ExtKey(po.durable_key.clone());
+            }
+        }
+        Ok(normalize(&result))
+    };
+    assert_eq!(business_view(&original)?, business_view(&reversed)?);
+    Ok(())
+}
+
+#[test]
+fn row_16_shared_phantom_leaves_follow_the_sale_across_parent_nodes() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let kit = b.item("kit");
+    let bolt = b.item("bolt");
+    let kit_bom = b.bom(&kit);
+    b.component(&kit_bom, &bolt, 1);
+    b.make(&kit, &kit_bom, 1);
+    b.buy(&bolt, 2);
+    let stock = b.free_stock(&bolt, 1);
+    for name in ["assembly-a", "assembly-b"] {
+        let assembly = b.item(name);
+        let bom = b.bom(&assembly);
+        b.component(&bom, &kit, 1);
+        b.make(&assembly, &bom, 1);
+        b.sale(&assembly, 1, 1);
+    }
+    let mut snapshot = b.build();
+    snapshot.policies[0].phantom = true;
+    snapshot.demands[0].durable_key = "sale-b".into();
+    snapshot.demands[1].durable_key = "sale-a".into();
+
+    // The second node's sale wins the only bolt despite the first node
+    // receiving the smaller run-local proposal ID.
+    let result = plan(&snapshot)?;
+    let winner = result
+        .planned_orders
+        .iter()
+        .find(|p| p.node.item_id.0 == "assembly-b");
+    assert!(
+        winner.is_some_and(|order| result.requirements.iter().any(|r| r.node == bolt
+            && r.parent_requirement_id.is_some()
+            && r.demand == DemandRef::PlannedWorkOrder(order.id)
+            && result.pegs(r.id).any(|peg| peg.supply == stock)))
+    );
     Ok(())
 }

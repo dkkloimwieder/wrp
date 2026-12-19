@@ -165,7 +165,7 @@ pub(super) async fn load(
     let rows = sqlx::query_as::<_, Line>(concat!(
         include_str!("active_allocation_lines.sql"),
         " ORDER BY (l.supply_purchase_order_line_release_id IS NULL
-                    AND l.demand_sales_order_line_release_id IS NULL), l.created_at, l.id"
+                    AND l.demand_sales_order_line_release_id IS NULL), l.created_at, l.number COLLATE \"C\""
     ))
     .bind(snapshot_at)
     .fetch_all(db)

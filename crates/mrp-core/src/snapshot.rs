@@ -226,6 +226,9 @@ pub struct BomRevisionDef {
 /// Material input ratio before base-unit conversion and scrap allowance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BomComponentLine {
+    /// Business key for ordering ties. Equal or empty keys fall back to the reference.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub durable_key: String,
     /// Source line retained for requirement lineage.
     pub bom_operation_line_id: ExtKey,
     /// Component consumed.
@@ -267,6 +270,9 @@ pub struct BlockedInventory {
 /// depend on inputs through [DemandOccurrence::enables_supply].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupplyOccurrence {
+    /// Business key for ordering ties. Equal or empty keys fall back to the reference.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub durable_key: String,
     /// External occurrence kind, excluding inventory and planned orders.
     pub kind: SupplyKind,
     /// Order line, release, work order, transfer line or commitment key.
@@ -296,7 +302,10 @@ pub struct SupplyOccurrence {
 /// Open demand with its stable input identity and dependency links.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DemandOccurrence {
-    /// External demand type and durable row key used to break scheduling ties.
+    /// Business key for ordering ties. Equal or empty keys fall back to the reference.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub durable_key: String,
+    /// External demand type and row identifier.
     pub demand: DemandRef,
     /// Item, site and pool at which the need arises.
     pub node: PoolNodeKey,

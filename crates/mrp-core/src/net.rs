@@ -28,6 +28,7 @@ pub(crate) use state::receipt_timing;
 struct PlanState<'a> {
     pending: state::PendingNodes<'a>,
     result: PlanningResult,
+    requirement_keys: BTreeMap<ReqId, String>,
     next_requirement: ReqId,
     next_proposal: ProposalId,
 }
@@ -62,6 +63,7 @@ impl<'a> Catalog<'a> {
                 let mut lines: Vec<_> = revision.components.iter().collect();
                 lines.sort_unstable_by_key(|line| {
                     (
+                        &line.durable_key,
                         &line.bom_operation_line_id,
                         &line.component_item_id,
                         line.quantity_per_unit,
@@ -86,7 +88,7 @@ pub(crate) fn run(
     snapshot: &PlanningSnapshot,
     graph: &SourcingGraph,
     calendars: &CalendarIndex<'_>,
-) -> Result<PlanningResult, PlanError> {
+) -> Result<(PlanningResult, BTreeMap<ReqId, String>), PlanError> {
     let mut plan = PlanState::new(snapshot, graph, calendars)?;
     let catalog = Catalog::new(snapshot);
     let subsidiaries: BTreeMap<_, _> = snapshot
@@ -132,7 +134,7 @@ pub(crate) fn run(
         }
     }
     plan.resolve_parents(snapshot);
-    Ok(plan.result)
+    Ok((plan.result, plan.requirement_keys))
 }
 
 // Until snapshot links are resolved at the end of the run, only phantom children
@@ -153,6 +155,7 @@ impl<'a> PlanState<'a> {
     ) -> Result<Self, PlanError> {
         Ok(Self {
             pending: state::group(snapshot, graph, calendars)?,
+            requirement_keys: BTreeMap::new(),
             result: PlanningResult {
                 requirements: Vec::with_capacity(snapshot.demands.len()),
                 peggings: Vec::with_capacity(snapshot.hard_allocations.len()),
@@ -199,6 +202,7 @@ impl<'a> PlanState<'a> {
         let demand = pending.occurrence;
         let id = self.next_requirement;
         self.next_requirement.0 += 1;
+        self.requirement_keys.insert(id, demand.durable_key);
         self.result.requirements.push(Requirement {
             id,
             node: demand.node,
@@ -266,6 +270,7 @@ mod tests {
             &graph::build(snapshot)?,
             &CalendarIndex::new(snapshot)?,
         )
+        .map(|(result, _)| result)
     }
 
     fn grouped(snapshot: &PlanningSnapshot) -> Result<state::PendingNodes<'_>, PlanError> {

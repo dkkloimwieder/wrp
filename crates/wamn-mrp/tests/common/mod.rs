@@ -270,3 +270,23 @@ async fn insert_customer(pool: &PgPool, number: &str) -> Result<Uuid> {
     .fetch_one(pool)
     .await
 }
+
+/// Publishes a later admission with the same acceptance counter as the candidate.
+pub async fn seed_later_publication(pool: &PgPool, candidate: Uuid) -> Result<Uuid> {
+    // Phase 1 serializes authoritative admissions, so seed the later publication.
+    sqlx::query_scalar(
+        "WITH later AS (
+             INSERT INTO mrp_run (id, admission_seq, base_acceptance_seq, status, engine_version,
+                                  snapshot_at, calc_horizon_date, completed_at)
+             SELECT uuidv7(), admission_seq + 1, base_acceptance_seq, 'published', engine_version,
+                    snapshot_at, calc_horizon_date, now() FROM mrp_run WHERE id = $1
+             RETURNING id, admission_seq
+         )
+         UPDATE mrp_planning_control SET authoritative_run_id = later.id,
+                published_admission_seq = later.admission_seq, next_admission_seq = later.admission_seq
+         FROM later WHERE singleton_key RETURNING later.id",
+    )
+    .bind(candidate)
+    .fetch_one(pool)
+    .await
+}

@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     DemandOccurrence, DemandRef, EnabledSupply, NodeKey, OrderType, PlanError, PlannedOrder,
-    PoolNodeKey, ReqId, graph::Dependencies, qty,
+    PoolNodeKey, ReqId, SupplyRef, graph::Dependencies, qty,
 };
 
 /// Expand only orders created by this pool, once per lot regardless of peg count.
@@ -23,6 +23,7 @@ pub(super) fn run(
     dependencies: &Dependencies,
 ) -> Result<(), PlanError> {
     for order in &plan.result.planned_orders[new_orders] {
+        let key = &pool.supplies[&SupplyRef::Planned(order.id)].durable_key;
         match order.order_type {
             OrderType::Purchase => {}
             OrderType::Work => {
@@ -30,6 +31,7 @@ pub(super) fn run(
                     &mut plan.pending,
                     catalog,
                     ComponentParent {
+                        durable_key: key,
                         node: &order.node,
                         basis: order.quantity.into(),
                         need_date: order.release_date,
@@ -45,7 +47,12 @@ pub(super) fn run(
                     .external_sources
                     .contains(&order.item_source_id)
                 {
-                    dispatch(&mut plan.pending, order, pool.proposal_priority[&order.id]);
+                    dispatch(
+                        &mut plan.pending,
+                        order,
+                        key,
+                        pool.proposal_priority[&order.id],
+                    );
                 }
             }
         }
@@ -56,6 +63,7 @@ pub(super) fn run(
 /// Quantity basis and lineage for one make lot or one phantom requirement.
 #[derive(Debug)]
 pub(super) struct ComponentParent<'a> {
+    pub(super) durable_key: &'a str,
     pub(super) node: &'a PoolNodeKey,
     pub(super) basis: qty::RequirementBasis,
     pub(super) need_date: NaiveDate,
@@ -97,6 +105,12 @@ pub(super) fn components(
         enqueue(
             pending,
             DemandOccurrence {
+                // Include every phantom level so separate paths to a shared leaf stay distinct.
+                durable_key: if line.durable_key.is_empty() {
+                    parent.durable_key.to_owned()
+                } else {
+                    format!("{}\0component:{}", parent.durable_key, line.durable_key)
+                },
                 demand: parent.demand.clone(),
                 node: PoolNodeKey {
                     item_id: line.component_item_id.clone(),
@@ -117,13 +131,14 @@ pub(super) fn components(
     Ok(())
 }
 
-fn dispatch(pending: &mut PendingNodes<'_>, order: &PlannedOrder, priority: i32) {
+fn dispatch(pending: &mut PendingNodes<'_>, order: &PlannedOrder, key: &str, priority: i32) {
     let Some(origin) = &order.src_site_location_id else {
         unreachable!("transfer proposal {:?} requires an origin site", order.id);
     };
     enqueue(
         pending,
         DemandOccurrence {
+            durable_key: key.to_owned(),
             demand: DemandRef::PlannedTransferOrder(order.id),
             node: PoolNodeKey {
                 site_location_id: origin.clone(),

@@ -16,6 +16,9 @@ use crate::{Error, base_quantity, error};
 
 #[derive(sqlx::FromRow)]
 struct Input {
+    order_number: String,
+    operation_number: i32,
+    line_number: i32,
     id: Uuid,
     work_order_id: Uuid,
     item_id: Uuid,
@@ -28,6 +31,7 @@ struct Input {
 
 #[derive(sqlx::FromRow)]
 struct Output {
+    number: String,
     id: Uuid,
     item_id: Uuid,
     site_location_id: Uuid,
@@ -46,7 +50,7 @@ pub(super) async fn load(
 ) -> Result<(), Error> {
     let jobs_with_inputs = load_inputs(db, timezone, out).await?;
     let rows = sqlx::query_as::<_, Output>(
-        "SELECT w.id, w.item_id, w.site_location_id, w.demand_pool_id,
+        "SELECT w.id, w.number, w.item_id, w.site_location_id, w.demand_pool_id,
                 greatest(0, w.quantity - w.built_quantity) AS remaining, u.conversion_rate,
                 (w.planned_start_at AT TIME ZONE $1::text)::date AS planned_start,
                 (w.planned_end_at AT TIME ZONE $1::text)::date AS planned_end,
@@ -70,6 +74,7 @@ pub(super) async fn load(
         let mut supply = out.receipt(
             SupplyKind::WorkOrder,
             row.id,
+            format!("work:{}", row.number),
             node(row.item_id, row.site_location_id, row.demand_pool_id),
             base_quantity(
                 row.remaining,
@@ -104,7 +109,8 @@ async fn load_inputs(
     // apply the allowance once and round only the final base-unit demand.
     let rows = sqlx::query_as::<_, Input>(
         "WITH inputs AS (
-             SELECT l.id, o.work_order_id, l.item_id, w.site_location_id,
+             SELECT w.number AS order_number, o.line_number AS operation_number, l.line_number,
+                    l.id, o.work_order_id, l.item_id, w.site_location_id,
                     l.demand_pool_id, l.bom_operation_line_id,
                     coalesce((coalesce(o.planned_start_at, w.planned_start_at)
                               AT TIME ZONE $1::text)::date, $2::date) AS need_date,
@@ -149,6 +155,10 @@ async fn load_inputs(
             jobs_with_inputs.insert(row.work_order_id);
         }
         out.push_demand(DemandOccurrence {
+            durable_key: format!(
+                "work:{}/{:010}/{:010}",
+                row.order_number, row.operation_number, row.line_number
+            ),
             demand: DemandRef::WorkOrderOperationLine(key(row.id)),
             node: node(row.item_id, row.site_location_id, row.demand_pool_id),
             need_date: row.need_date,

@@ -233,6 +233,7 @@ impl SnapshotBuilder {
     ) -> ExtKey {
         let id = self.id("component");
         self.revision(revision).components.push(BomComponentLine {
+            durable_key: String::new(),
             bom_operation_line_id: id.clone(),
             component_item_id: child.item_id.clone(),
             quantity_per_unit: per_unit.into(),
@@ -303,6 +304,7 @@ impl SnapshotBuilder {
         receipt: i32,
     ) -> &mut SupplyOccurrence {
         self.snapshot.supplies.push_mut(SupplyOccurrence {
+            durable_key: String::new(),
             kind,
             id,
             node: node.clone(),
@@ -440,6 +442,7 @@ impl SnapshotBuilder {
         enables_supply: Option<EnabledSupply>,
     ) -> DemandRef {
         self.snapshot.demands.push(DemandOccurrence {
+            durable_key: String::new(),
             demand: demand.clone(),
             node: node.clone(),
             need_date: day(need),
