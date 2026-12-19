@@ -17,11 +17,21 @@
 //!   Inputs without a source in that route go under the first operation
 //!   with no source reference. Operations without inputs start at release.
 
-use mrp_core::OrderType;
+use chrono::NaiveDate;
+use mrp_core::{Calendar, CalendarDef, OrderType, schedule};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::{Error, error};
+use crate::{Error, error, extract::key};
+
+/// A change in nominal availability at the receiving site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AvailabilityChange {
+    /// Availability frozen when the planner accepted the proposal.
+    pub frozen: NaiveDate,
+    /// Availability of the same physical receipt under the current policy and calendar.
+    pub operational: NaiveDate,
+}
 
 /// A frozen input assigned to the first active operation without a matching BOM line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,19 +53,21 @@ pub struct ConvertedOrder {
     pub order_id: Uuid,
     /// True only for the call that created the order.
     pub created: bool,
+    /// Change in availability at creation. Absent for unchanged dates and retries.
+    pub availability_change: Option<AvailabilityChange>,
     /// Unmatched inputs assigned by this call, in frozen line order. Empty on retries.
     pub fallback_assignments: Vec<FallbackAssignment>,
 }
 
 /// Converts a firmed commitment once, returning the same order on retries.
 ///
-/// Only the creating call reports fallback assignments. Retries return the
-/// stored order ID without reading potentially edited work order inputs.
+/// Only the creating call reports availability changes and fallback assignments.
+/// Retries return the stored order ID without reading current policies or inputs.
 ///
 /// # Errors
 ///
 /// Rejects unknown or cancelled commitments. A new conversion also requires
-/// a valid timezone, base units and the operational catalog references.
+/// a valid timezone, receiving calendar, base units and operational catalog references.
 pub async fn convert_commitment(
     pool: &PgPool,
     commitment_id: Uuid,
@@ -88,6 +100,7 @@ pub async fn convert_commitment(
             order_type,
             order_id,
             created: false,
+            availability_change: None,
             fallback_assignments: Vec::new(),
         });
     }
@@ -106,15 +119,7 @@ pub async fn convert_commitment(
                 _ => Error::from(e),
             },
         )?;
-    let uom: Uuid = sqlx::query_scalar(
-        "SELECT u.id FROM mrp_commitment c JOIN item i ON i.id = c.item_id
-         JOIN unit_of_measure u ON u.uom_type_id = i.uom_type_id AND u.base AND u.active
-         WHERE c.id = $1",
-    )
-    .bind(commitment_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(error::wrong_uom)?;
+    let (uom, availability_change) = receipt_details(&mut tx, commitment_id).await?;
     let (order_id, fallback_assignments) = match order_type {
         OrderType::Purchase => (purchase(&mut tx, commitment_id, uom).await?, Vec::new()),
         OrderType::Work => work(&mut tx, commitment_id, uom).await?,
@@ -139,8 +144,63 @@ pub async fn convert_commitment(
         order_type,
         order_id,
         created: true,
+        availability_change,
         fallback_assignments,
     })
+}
+
+// All three order types carry the physical receipt date. Use the same
+// destination processing rule as extraction, including zero days without a policy.
+async fn receipt_details(
+    db: &mut PgConnection,
+    id: Uuid,
+) -> Result<(Uuid, Option<AvailabilityChange>), Error> {
+    #[derive(sqlx::FromRow)]
+    struct Receipt {
+        uom_id: Uuid,
+        site_location_id: Uuid,
+        receipt_date: NaiveDate,
+        available_date: NaiveDate,
+        gr_processing_days: i32,
+        calendar_id: Option<Uuid>,
+        workday_mask: Option<i16>,
+        exceptions: Vec<(NaiveDate, bool)>,
+    }
+    let row: Receipt = sqlx::query_as(
+        "SELECT u.id AS uom_id, c.site_location_id, c.receipt_date, c.available_date,
+                coalesce(p.gr_processing_days, 0) AS gr_processing_days,
+                cal.id AS calendar_id, cal.workday_mask,
+                ARRAY(SELECT (e.exception_date, e.working_day) FROM calendar_exception e
+                      WHERE e.calendar_id = cal.id) AS exceptions
+         FROM mrp_commitment c JOIN item i ON i.id = c.item_id
+         JOIN unit_of_measure u ON u.uom_type_id = i.uom_type_id AND u.base AND u.active
+         LEFT JOIN item_planning_policy p ON p.item_id = c.item_id AND p.site_location_id = c.site_location_id
+         LEFT JOIN location_calendar lc ON lc.site_location_id = c.site_location_id
+         LEFT JOIN calendar cal ON cal.id = lc.calendar_id AND cal.active
+         WHERE c.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(error::wrong_uom)?;
+    let Some((calendar_id, mask)) = row.calendar_id.zip(row.workday_mask) else {
+        return Err(error::missing_calendar(row.site_location_id));
+    };
+    let calendar = CalendarDef {
+        id: key(calendar_id),
+        workday_mask: u8::try_from(mask).map_err(|_| error::unknown("workday mask", mask))?,
+        exceptions: row.exceptions.into_iter().collect(),
+    };
+    let days = u32::try_from(row.gr_processing_days)
+        .map_err(|_| error::unknown("gr_processing_days", row.gr_processing_days))?;
+    let operational = schedule::add_gr_days(&Calendar::new(&calendar), row.receipt_date, days)
+        .map_err(error::receipt_schedule)?;
+    let frozen = row.available_date;
+    let change = (operational != frozen).then_some(AvailabilityChange {
+        frozen,
+        operational,
+    });
+    Ok((row.uom_id, change))
 }
 
 async fn purchase(db: &mut PgConnection, id: Uuid, uom: Uuid) -> sqlx::Result<Uuid> {

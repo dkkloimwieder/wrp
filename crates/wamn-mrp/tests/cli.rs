@@ -90,6 +90,50 @@ async fn accept_and_show_keep_the_original_snapshot_after_republication(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn convert_reports_changed_purchase_availability(pool: PgPool) -> Result<()> {
+    use common::planning::Policy;
+    use mrp_core::fixture::day;
+
+    let f = common::Fixture::new(pool.clone()).await?;
+    let item = f.item("motor").await?;
+    f.buy(item, 1).await?;
+    let policy = |gr_processing_days| Policy {
+        gr_processing_days,
+        ..Policy::default()
+    };
+    f.policy(item, policy(1)).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 1, 0, 2)
+        .await?;
+    let instant = common::snapshot_at().to_rfc3339();
+    success(&pool, &["run", "--snapshot-at", &instant])?;
+    let proposal =
+        sqlx::query_scalar("SELECT id FROM mrp_planned_order WHERE order_type = 'purchase'")
+            .fetch_one(&pool)
+            .await?;
+    let firm = wamn_mrp::accept_proposal(&pool, proposal).await?;
+    assert_eq!(firm.quantity, Decimal::ONE);
+    assert_eq!(firm.receipt_date, day(1));
+    assert_eq!(firm.available_date, day(2));
+
+    f.policy(item, policy(2)).await?;
+    let args = ["convert", &firm.id.to_string()];
+    let output = success(&pool, &args)?;
+    let change = format!(
+        "Availability changed  frozen {}  operational {}",
+        day(2),
+        day(3)
+    );
+    assert!(
+        output.lines().any(|line| line == change),
+        "missing {change} in {output}"
+    );
+    let retry = success(&pool, &args)?;
+    assert_eq!(id(&retry)?, id(&output)?);
+    assert!(!retry.contains("Availability changed"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn convert_reports_the_frozen_phantom_leaf_and_fallback_operation(
     pool: PgPool,
 ) -> Result<()> {
@@ -214,6 +258,7 @@ async fn demo_converted_work_replaces_the_pump_proposal(pool: PgPool) -> Result<
     let commitment = id(&accepted)?;
     let converted = success(&pool, &["convert", &commitment.to_string()])?;
     assert!(converted.contains("work"));
+    assert!(!converted.contains("Availability changed"));
     let job = id(&converted)?;
 
     let dir = tempfile::tempdir()?;

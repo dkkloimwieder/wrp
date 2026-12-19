@@ -92,6 +92,7 @@ async fn round_trip(
     assert_eq!(totals(pool).await?, (1, 0));
     let first = convert_commitment(pool, c.id).await?;
     assert!(first.created);
+    assert_eq!(first.availability_change, None);
     assert!(first.fallback_assignments.is_empty());
     assert_eq!(first.order_type, kind);
     let state: (String, Uuid) =
@@ -231,6 +232,48 @@ async fn work_round_trips_frozen_inputs_after_bom_edit(pool: PgPool) -> TestResu
     assert_eq!(job.item_id, motor);
     assert_eq!(job.expected_quantity, 20.into());
     assert_eq!(job.bom_operation_line_id, line);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn transfer_availability_change_uses_the_destination_calendar(pool: PgPool) -> TestResult {
+    use mrp_core::fixture::day;
+
+    let src = Fixture::new(pool.clone()).await?;
+    let item = src.item("motor").await?;
+    src.buy(item, 1).await?;
+    let mut dest = src.clone();
+    dest.site = src.site("destination", src.site.subsidiary, 127).await?;
+    dest.transfer(item, src.site.id, 2).await?;
+    let c = firm(&dest, item, &options()).await?;
+    assert_eq!((c.receipt_date, c.available_date), (day(10), day(12)));
+
+    dest.policy(
+        item,
+        Policy {
+            gr_processing_days: 3,
+            ..Policy::default()
+        },
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO calendar_exception (calendar_id, exception_date, working_day)
+         VALUES ($1, $2, false)",
+    )
+    .bind(dest.site.calendar)
+    .bind(day(11))
+    .execute(&pool)
+    .await?;
+    let order = convert_commitment(&pool, c.id).await?;
+    let change = order
+        .availability_change
+        .ok_or("missing availability change")?;
+    assert_eq!((change.frozen, change.operational), (day(12), day(14)));
+    let after = extract(&pool, &options().extract).await?.snapshot;
+    assert_eq!(after.supplies[0].available_date, Some(change.operational));
+    let retry = convert_commitment(&pool, c.id).await?;
+    assert_eq!(retry.order_id, order.order_id);
+    assert_eq!(retry.availability_change, None);
     Ok(())
 }
 

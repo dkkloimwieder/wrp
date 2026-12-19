@@ -612,6 +612,10 @@ async fn conversion_shows_changed_receiving_time_in_customer_coverage(pool: PgPo
     f.policy(pump, policy(2)).await?;
     let before = published(&pool).await?;
     let job = convert_commitment(&pool, commitment.id).await?;
+    let change = job
+        .availability_change
+        .context("missing availability change")?;
+    assert_eq!((change.frozen, change.operational), (day(2), day(3)));
     let after = published(&pool).await?;
     for (plan, supply, days, available) in [
         (

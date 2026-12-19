@@ -105,6 +105,8 @@ Retries return the order without repeating the notices.
 
 If both built quantity and material consumption are zero, manual and converted jobs keep their full known production interval.
 Firm commitments keep their frozen receiving time. Operational orders store the physical receipt date.
+At order creation, apply the current receiving time on the destination calendar to that receipt date.
+If availability changes, report the frozen date and the new date. Retries return the order without recalculating availability.
 After conversion, the next run uses current receiving time and shows the effect on projected coverage.
 
 For transfers between subsidiaries, conversion creates one transfer order. The commitment retains the intercompany flag.

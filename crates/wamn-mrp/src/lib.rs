@@ -12,7 +12,7 @@ pub mod snapshot_file;
 
 pub use accept::{Commitment, accept_proposal};
 pub use control::{RunKind, RunOptions, set_planning_timezone};
-pub use convert::{ConvertedOrder, FallbackAssignment, convert_commitment};
+pub use convert::{AvailabilityChange, ConvertedOrder, FallbackAssignment, convert_commitment};
 pub use error::Error;
 pub use extract::{ExtractOptions, Extracted, extract};
 pub use mrp_core::RunStatus;

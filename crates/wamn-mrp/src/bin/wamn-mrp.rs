@@ -162,6 +162,12 @@ async fn main() -> Result<()> {
                 "Order {}  type {kind}  created {}",
                 order.order_id, order.created
             );
+            if let Some(change) = order.availability_change {
+                println!(
+                    "Availability changed  frozen {}  operational {}",
+                    change.frozen, change.operational
+                );
+            }
             for assignment in order.fallback_assignments {
                 println!(
                     "Fallback  commitment line {}  line {}  operation {}",

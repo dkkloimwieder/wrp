@@ -61,7 +61,7 @@ The command reads `DATABASE_URL` or accepts `--database-url`. A snapshot capture
 - `simulate` saves a plan without publishing it. Use `--subsidiary` with a subsidiary identifier to limit the scope.
 - `show` displays the current plan. Use `--run` for a specific run or `--commitment` for one commitment and its origin.
 - `accept PROPOSAL_ID` freezes a proposal from the current plan or returns its existing commitment.
-- `convert COMMITMENT_ID` creates or retrieves the purchase, work or transfer order for that commitment. When it creates a work order, it prints one line for each fallback assignment. Retries return the order without repeating these notices.
+- `convert COMMITMENT_ID` creates or retrieves the purchase, work or transfer order for that commitment. If the new order changes availability, the command prints the frozen date and the new date. For a new work order, it also prints one line for each fallback assignment. Retries return the order without repeating these notices.
 
 Both planning commands accept `--snapshot-at` for the planning instant and `--horizon-days` for the display period (default 180 days).
 The instant sets the planning date and reservation expiry boundary. Extraction reads current database rows and selects the `baseline` forecast scenario by default.
@@ -445,7 +445,7 @@ These entries cover current limits and the former Phase 2 restriction.
 | ---: | --- | --- | --- |
 | 5 | Posting scope | `ops.rs` posts purchase receipts and builds directly to balances without an `inv_trx` ledger or build documents. After exact conversion of each reservation, postings use PostgreSQL `numeric` sums so allocation ID order cannot change the total. | quantities, allocation |
 | 6b | Split size | One split allows at most 10,000 lots, including FOQ repetitions. | quantities |
-| 30 | Work order availability | If both built quantity and material consumption are zero, manual and converted work orders keep their full known production interval. Firm commitments keep their frozen receiving time. After conversion, the next run applies current receiving time and shows the effect on projected coverage. | dates, coverage, commitments |
+| 30 | Order availability | If both built quantity and material consumption are zero, manual and converted work orders keep their full known production interval. Firm commitments keep their frozen receiving time. Conversion compares frozen availability with availability under the current receiving policy and calendar. If the dates differ, it reports both. The next run shows the effect on projected coverage. | dates, coverage, commitments |
 | 38b | Phase 2 rollout | Extraction and planning used temporary restrictions during development. Phase 2 now supports all those policies, so the restrictions no longer apply. | none |
 
 ### stand-in schema deviation
