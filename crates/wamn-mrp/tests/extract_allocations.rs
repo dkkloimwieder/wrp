@@ -5,6 +5,7 @@ use common::planning::Policy;
 use common::{Fixture, at, snapshot_at};
 use mrp_core::fixture::day;
 use mrp_core::{Action, DemandRef, ExtKey, HardAllocation, SupplyKind, SupplyRef, plan, validate};
+use rust_decimal::Decimal;
 use sqlx::PgPool;
 use uuid::Uuid;
 use wamn_mrp::ops::{ReceivePoLine, receive_po_line};
@@ -357,6 +358,104 @@ async fn purchase_feeds_work_and_work_feeds_transfer_dispatch(pool: PgPool) -> T
         5
     )));
     plan(&s)?;
+    Ok(())
+}
+
+async fn inventory_lock(
+    f: &Fixture,
+    item: Uuid,
+    unit: Uuid,
+    quantity: Decimal,
+) -> sqlx::Result<Uuid> {
+    let stock = f.stock("bin", item, quantity).await?;
+    let sale = f
+        .sales_line(f.sales_order("so").await?, 1, item, quantity, 0, 1)
+        .await?;
+    let mut locks = f.clone();
+    locks.uom = unit;
+    locks
+        .lock(
+            f.allocation("lock").await?,
+            1,
+            item,
+            Supply::Inventory(&stock),
+            Demand::Sales(sale, None),
+            quantity,
+        )
+        .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn allocation_with_incompatible_unit_names_the_line(pool: PgPool) -> TestResult {
+    let (f, item) = setup(&pool).await?;
+    let unit = f.units("weight").await?.0;
+    let id = inventory_lock(&f, item, unit, 1.into()).await?;
+    let err = extract(&pool, &options())
+        .await
+        .err()
+        .ok_or("incompatible unit accepted")?;
+    assert!(
+        err.is_wrong_uom()
+            && err.to_string().contains("test-lock-1")
+            && err.to_string().contains(&id.to_string()),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn allocation_with_overflowing_product_names_the_line(pool: PgPool) -> TestResult {
+    let (f, item) = setup(&pool).await?;
+    let id = inventory_lock(&f, item, f.case, 8.into()).await?;
+    // Both operands fit Decimal, but 8e28 exceeds Decimal::MAX.
+    sqlx::query("UPDATE unit_of_measure SET conversion_rate = 1e28 WHERE id = $1")
+        .bind(f.case)
+        .execute(&pool)
+        .await?;
+    let err = extract(&pool, &options())
+        .await
+        .err()
+        .ok_or("overflow accepted")?;
+    assert!(
+        err.is_invalid_quantity()
+            && err.to_string().contains("test-lock-1")
+            && err.to_string().contains(&id.to_string()),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn allocation_with_fractional_rate_keeps_exact_pegs_or_fails(pool: PgPool) -> TestResult {
+    let (f, item) = setup(&pool).await?;
+    let id = inventory_lock(&f, item, f.case, Decimal::new(15, 1)).await?;
+    // Keep a seventh decimal place through planning. Persistence checks its own scale.
+    sqlx::query("UPDATE unit_of_measure SET conversion_rate = 0.000001 WHERE id = $1")
+        .bind(f.case)
+        .execute(&pool)
+        .await?;
+    let snapshot = extract(&pool, &options()).await?.snapshot;
+    let result = plan(&snapshot)?;
+    let peg = result
+        .peggings
+        .iter()
+        .find(|p| p.allocation_line_id == Some(key(id)))
+        .ok_or("missing hard peg")?;
+    assert_eq!(peg.pegged_qty, Decimal::new(15, 7));
+
+    // The same quantity at this rate needs a 29th decimal place.
+    sqlx::query("UPDATE unit_of_measure SET conversion_rate = 1e-28 WHERE id = $1")
+        .bind(f.case)
+        .execute(&pool)
+        .await?;
+    let err = extract(&pool, &options())
+        .await
+        .err()
+        .ok_or("inexact product accepted")?;
+    assert!(
+        err.is_invalid_quantity() && err.to_string().contains(&id.to_string()),
+        "{err}"
+    );
     Ok(())
 }
 

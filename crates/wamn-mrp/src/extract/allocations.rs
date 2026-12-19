@@ -29,19 +29,17 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::{Extracted, key, node, orders::Releases, stock::Identity};
-use crate::{Error, error};
+use crate::{Error, Reservation, error};
 
 #[derive(sqlx::FromRow)]
 struct Line {
-    id: Uuid,
+    #[sqlx(flatten)]
+    lock: Reservation,
     item_id: Uuid,
     site_location_id: Uuid,
     demand_pool_id: Uuid,
-    open_qty: Decimal,
-    compatible_uom: bool,
     supply_inventory_id: Option<String>,
     supply_purchase_order_line_id: Option<Uuid>,
-    supply_purchase_order_line_release_id: Option<Uuid>,
     supply_work_order_id: Option<Uuid>,
     supply_transfer_order_line_id: Option<Uuid>,
     demand_sales_order_line_id: Option<Uuid>,
@@ -60,7 +58,7 @@ impl Line {
             Ok(SupplyRef::HardInventory {
                 inventory_id: ExtKey(id.clone()),
             })
-        } else if let Some(id) = self.supply_purchase_order_line_release_id {
+        } else if let Some(id) = self.lock.supply_purchase_order_line_release_id {
             Ok(external(SupplyKind::PurchaseOrderLineRelease, id))
         } else if let Some(id) = self.supply_purchase_order_line_id {
             Ok(external(SupplyKind::PurchaseOrderLine, id))
@@ -69,7 +67,7 @@ impl Line {
         } else if let Some(id) = self.supply_transfer_order_line_id {
             Ok(external(SupplyKind::TransferInTransit, id))
         } else {
-            Err(error::unknown("allocation supply", self.id))
+            Err(error::unknown("allocation supply", self.lock.id))
         }
     }
 
@@ -83,7 +81,7 @@ impl Line {
         } else if let Some(id) = self.demand_transfer_order_line_id {
             Ok(DemandRef::TransferOrderLine(key(id)))
         } else {
-            Err(error::unknown("allocation demand", self.id))
+            Err(error::unknown("allocation demand", self.lock.id))
         }
     }
 }
@@ -267,7 +265,7 @@ pub(super) async fn load(
     }
     // Only generic claims need a queue. A named claim can use its release directly.
     for row in &rows {
-        if row.supply_purchase_order_line_release_id.is_none()
+        if row.lock.supply_purchase_order_line_release_id.is_none()
             && let Some(id) = row.supply_purchase_order_line_id
             && let Some(parts) = releases.purchases.remove(&id)
         {
@@ -303,9 +301,7 @@ pub(super) async fn load(
     // Reject missing or mismatched endpoints before they can take any capacity.
     let mut claims = Vec::new();
     for row in rows {
-        if !row.compatible_uom {
-            return Err(error::wrong_uom());
-        }
+        let (requested, _) = row.lock.converted()?;
         let supply = row.supply()?;
         let demand = row.demand()?;
         let expected = node(row.item_id, row.site_location_id, row.demand_pool_id);
@@ -318,17 +314,19 @@ pub(super) async fn load(
             _ => None,
         };
         if let Some(reason) = reason {
-            data.warnings
-                .push(format!("Allocation {} dropped due to {reason}", row.id));
+            data.warnings.push(format!(
+                "Allocation {} dropped due to {reason}",
+                row.lock.id
+            ));
             continue;
         }
-        supplies.protect(&supply, row.open_qty)?;
-        demands.protect(&demand, row.open_qty)?;
+        supplies.protect(&supply, requested)?;
+        demands.protect(&demand, requested)?;
         claims.push(Claim {
-            id: row.id,
+            id: row.lock.id,
             supply,
             demand,
-            requested: row.open_qty,
+            requested,
         });
     }
 

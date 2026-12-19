@@ -41,6 +41,7 @@ pub mod test_util {
 }
 
 use rust_decimal::Decimal;
+use uuid::Uuid;
 
 /// Convert a nonnegative quantity in a compatible unit before aggregation.
 fn base_quantity(quantity: Decimal, conversion_rate: Decimal) -> Result<Decimal, Error> {
@@ -51,6 +52,61 @@ fn base_quantity(quantity: Decimal, conversion_rate: Decimal) -> Result<Decimal,
         .checked_mul(conversion_rate)
         .filter(|v| quantity.is_zero() || !v.is_zero())
         .ok_or_else(error::quantity)
+}
+
+// Fields shared by allocation matching, rollover and reservation checks.
+#[derive(sqlx::FromRow)]
+struct Reservation {
+    id: Uuid,
+    number: String,
+    uom_id: Uuid,
+    remaining: Decimal,
+    conversion_rate: Option<String>,
+    supply_purchase_order_line_release_id: Option<Uuid>,
+}
+
+impl Reservation {
+    fn invalid_quantity(&self) -> Error {
+        error::posting_quantity(format_args!(
+            "allocation line {} ({}), quantity {}, uom_id {}, rate {}",
+            self.number,
+            self.id,
+            self.remaining,
+            self.uom_id,
+            self.conversion_rate.as_deref().unwrap_or("NULL")
+        ))
+    }
+
+    // Return the open quantity in base units and the rate for partial withdrawals.
+    fn converted(&self) -> Result<(Decimal, Decimal), Error> {
+        let rate = self
+            .conversion_rate
+            .as_deref()
+            .ok_or_else(|| error::wrong_allocation_uom(&self.number, self.id, self.uom_id))?;
+        let rate = Decimal::from_str_exact(rate).map_err(|_| self.invalid_quantity())?;
+        let open = base_quantity(self.remaining, rate).map_err(|_| self.invalid_quantity())?;
+        // checked_mul can reduce scale. A peg may lose only trailing zeros.
+        let mut left = self.remaining.mantissa();
+        let mut right = rate.mantissa();
+        for _ in open.scale()..self.remaining.scale() + rate.scale() {
+            for factor in [2, 5] {
+                if left % factor == 0 {
+                    left /= factor;
+                } else if right % factor == 0 {
+                    right /= factor;
+                } else {
+                    return Err(self.invalid_quantity());
+                }
+            }
+        }
+        Ok((open, rate))
+    }
+
+    fn add_to(&self, total: &mut Decimal) -> Result<(), Error> {
+        let (open, _) = self.converted()?;
+        *total = mrp_core::qty::checked_add(*total, open).map_err(|_| self.invalid_quantity())?;
+        Ok(())
+    }
 }
 
 // Process closed releases first, then open releases in FIFO order. The parent

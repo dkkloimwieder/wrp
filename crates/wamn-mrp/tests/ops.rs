@@ -319,6 +319,28 @@ async fn two_releases(pool: &PgPool, late_qty: i32) -> sqlx::Result<(Purchase, U
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn receipt_checks_allocation_units_on_other_releases_and_rollover(
+    pool: PgPool,
+) -> TestResult {
+    let (p, early, late) = two_releases(&pool, 1).await?;
+    let lock = p.reserve(1, 1, 2, Some(late)).await?;
+    sqlx::query("UPDATE allocation_line SET uom_id = $2 WHERE id = $1")
+        .bind(lock)
+        .bind(p.f.units("weight").await?.0)
+        .execute(&pool)
+        .await?;
+    for release in [early, late] {
+        let mut request = p.receipt(1);
+        request.release_id = Some(release);
+        rejected_receipt(&pool, request, |e| {
+            e.is_wrong_uom() && e.to_string().contains(&lock.to_string())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn named_receipt_cannot_displace_an_unnamed_receipt_onto_reserved_supply(
     pool: PgPool,
 ) -> TestResult {
@@ -1203,6 +1225,61 @@ async fn rollover_prioritizes_dispatch_operation_and_sales_release_dates(
     .fetch_one(&pool)
     .await?;
     assert_eq!(targets, (dispatch, input, release));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn build_checks_allocation_units_on_remaining_input_and_inventory(
+    pool: PgPool,
+) -> TestResult {
+    let a = assembly(&pool).await?;
+    let input = &a.request.consumptions[0];
+    let po =
+        a.f.purchase_line(a.f.purchase_order("po").await?, 1, a.motor, 1, 0, 1)
+            .await?;
+    let sale =
+        a.f.sales_line(a.f.sales_order("so").await?, 1, a.motor, 1, 0, 1)
+            .await?;
+    let mut wrong = a.f.clone();
+    wrong.uom = a.f.units("weight").await?.0;
+    let header = a.f.allocation("lock").await?;
+    for (number, supply, demand) in [
+        (
+            1,
+            Supply::Purchase(po, None),
+            Demand::WorkInput(input.input_line_id),
+        ),
+        (
+            2,
+            Supply::Inventory(&input.inventory_id),
+            Demand::Sales(sale, None),
+        ),
+        (
+            3,
+            Supply::Inventory(&input.inventory_id),
+            Demand::WorkInput(input.input_line_id),
+        ),
+    ] {
+        let lock = wrong
+            .lock(header, number, a.motor, supply, demand, 1)
+            .await?;
+        let err = post_build(&pool, a.request.clone())
+            .await
+            .err()
+            .ok_or("invalid allocation accepted")?;
+        assert!(
+            err.is_wrong_uom() && err.to_string().contains(&lock.to_string()),
+            "{err}"
+        );
+        sqlx::query("DELETE FROM allocation_line WHERE id = $1")
+            .bind(lock)
+            .execute(&pool)
+            .await?;
+    }
+    assert_eq!(
+        build_totals(&pool).await?,
+        (0.into(), 0.into(), 20.into(), 1)
+    );
     Ok(())
 }
 

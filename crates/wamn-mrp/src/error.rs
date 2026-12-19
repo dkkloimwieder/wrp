@@ -149,6 +149,12 @@ pub(crate) fn wrong_uom() -> Error {
     capture(Kind::WrongUom(String::new()))
 }
 
+pub(crate) fn wrong_allocation_uom(number: &str, id: uuid::Uuid, unit: uuid::Uuid) -> Error {
+    capture(Kind::WrongUom(format!(
+        " (allocation line {number} ({id}), uom_id {unit})"
+    )))
+}
+
 pub(crate) fn wrong_work_order_uom(
     order: &str,
     input: Option<(i32, i32)>,

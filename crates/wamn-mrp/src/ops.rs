@@ -23,11 +23,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
+use mrp_core::qty;
 use rust_decimal::Decimal;
 use sqlx::{FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::{Error, error};
+use crate::{Error, Reservation, error};
 
 /// One physical receipt against a purchase line.
 #[derive(Debug, Clone)]
@@ -399,13 +400,10 @@ async fn receipt_portions(
         }
         portions.insert(id, qty);
         // Read active balances after locking the line and all its releases.
-        let locks: Vec<(Uuid, Decimal)> = sqlx::query_as(concat!(
-            "WITH active_lines AS (",
+        let locks: Vec<Reservation> = sqlx::query_as(concat!(
             include_str!("extract/active_allocation_lines.sql"),
-            ")
-             SELECT supply_purchase_order_line_release_id, sum(open_qty) FROM active_lines
-             WHERE supply_purchase_order_line_id = $2 AND supply_purchase_order_line_release_id <> $3
-             GROUP BY supply_purchase_order_line_release_id"
+            " AND l.supply_purchase_order_line_id = $2 AND l.supply_purchase_order_line_release_id <> $3
+              ORDER BY l.id"
         ))
         .bind(request.receipt_at)
         .bind(request.line_id)
@@ -415,7 +413,11 @@ async fn receipt_portions(
         if locks.is_empty() {
             return Ok(portions);
         }
-        reserved.extend(locks);
+        for lock in locks {
+            if let Some(release) = lock.supply_purchase_order_line_release_id {
+                lock.add_to(reserved.entry(release).or_default())?;
+            }
+        }
     }
     let Some(line) = rows.first() else {
         return Ok(portions);
@@ -506,35 +508,21 @@ async fn lock_allocations(
         .collect())
 }
 
-#[derive(FromRow)]
-struct Reservation {
-    id: Uuid,
-    supply_purchase_order_line_release_id: Option<Uuid>,
-    item_id: Uuid,
-    uom_id: Uuid,
-    remaining: Decimal,
-}
-
 impl Reservation {
     // Return the movement in lock units and the unused balance in base units.
-    async fn take(
-        &self,
-        db: &mut PgConnection,
-        available: Decimal,
-    ) -> Result<(Decimal, Decimal), Error> {
-        let unit = rate(db, self.item_id, self.uom_id).await?;
-        let open = base(self.remaining, unit)?;
+    fn take(&self, available: Decimal) -> Result<(Decimal, Decimal), Error> {
+        let (open, unit) = self.converted()?;
         if open <= available {
             Ok((
                 self.remaining,
-                available.checked_sub(open).ok_or_else(error::quantity)?,
+                qty::checked_sub(available, open).map_err(|_| self.invalid_quantity())?,
             ))
         } else {
             let taken = in_unit(
                 available,
                 unit,
                 self.uom_id,
-                format_args!("allocation line {}", self.id),
+                format_args!("allocation line {} ({})", self.number, self.id),
             )?;
             Ok((taken, Decimal::ZERO))
         }
@@ -580,10 +568,11 @@ async fn rollover(
     .bind(locks)
     .execute(&mut *db)
     .await?;
-    let candidates: Vec<Reservation> = sqlx::query_as(
-        "SELECT l.id, l.item_id, l.uom_id, l.quantity - l.consumed_quantity AS remaining,
-                l.supply_purchase_order_line_release_id
-         FROM allocation_line l
+    let candidates: Vec<Reservation> = sqlx::query_as(concat!(
+        "WITH active_lines AS (",
+        include_str!("extract/active_allocation_lines.sql"),
+        ")
+         SELECT l.* FROM active_lines l
          LEFT JOIN purchase_order_line_release p ON p.id = l.supply_purchase_order_line_release_id
          LEFT JOIN sales_order_line_release r ON r.id = l.demand_sales_order_line_release_id
          LEFT JOIN sales_order_line s ON s.id = l.demand_sales_order_line_id
@@ -592,16 +581,16 @@ async fn rollover(
          LEFT JOIN work_order w ON w.id = o.work_order_id
          LEFT JOIN transfer_order_line t ON t.id = l.demand_transfer_order_line_id
          LEFT JOIN transfer_order x ON x.id = t.transfer_order_id
-         WHERE l.id = ANY($1)
+         WHERE l.id = ANY($2)
          ORDER BY p.scheduled_at, p.release_number, p.id,
                   (CASE WHEN i.id IS NOT NULL
-                        THEN COALESCE(o.planned_start_at, w.planned_start_at, $2::timestamptz)
+                        THEN COALESCE(o.planned_start_at, w.planned_start_at, $1::timestamptz)
                         ELSE COALESCE(r.scheduled_at, s.promised_at, s.requested_at, x.dispatch_at)
                    END AT TIME ZONE $3::text)::date NULLS LAST,
-                  l.created_at, l.id",
-    )
-    .bind(locks)
+                  l.created_at, l.id"
+    ))
     .bind(at)
+    .bind(locks)
     .bind(timezone)
     .fetch_all(&mut *db)
     .await?;
@@ -619,13 +608,13 @@ async fn rollover(
             if portion.is_zero() {
                 continue;
             }
-            let (quantity, left) = lock.take(db, *portion).await?;
-            let taken = portion.checked_sub(left).ok_or_else(error::quantity)?;
+            let (quantity, left) = lock.take(*portion)?;
+            let taken = qty::checked_sub(*portion, left).map_err(|_| lock.invalid_quantity())?;
             *portion = left;
-            available = available.checked_sub(taken).ok_or_else(error::quantity)?;
+            available = qty::checked_sub(available, taken).map_err(|_| lock.invalid_quantity())?;
             quantity
         } else {
-            let (quantity, left) = lock.take(db, available).await?;
+            let (quantity, left) = lock.take(available)?;
             available = left;
             quantity
         };
@@ -955,49 +944,74 @@ async fn check_input_reservations(
         return Ok(());
     }
     let inputs: Vec<_> = groups.iter().map(|c| c.input_line_id).collect();
-    let excess: Option<(String, Uuid)> = sqlx::query_as(concat!(
+    #[derive(FromRow)]
+    struct InputLock {
+        #[sqlx(flatten)]
+        lock: Reservation,
+        input_id: Uuid,
+        input_number: String,
+        requirement: Decimal,
+    }
+    let locks: Vec<InputLock> = sqlx::query_as(concat!(
         "WITH active_lines AS (",
         include_str!("extract/active_allocation_lines.sql"),
         ")
-         SELECT i.number, i.id FROM work_order_operation_line i
+         SELECT l.*, i.id AS input_id, i.number AS input_number,
+                round(greatest(0, i.expected_quantity * (1 + i.scrap_allowance_rate)
+                         - i.consumed_quantity) * u.conversion_rate, 6) AS requirement
+         FROM work_order_operation_line i
          JOIN unit_of_measure u ON u.id = i.uom_id
          JOIN active_lines l ON l.demand_work_order_operation_line_id = i.id
          WHERE i.id = ANY($2)
-         GROUP BY i.id, u.conversion_rate
-         HAVING sum(l.open_qty) > round(
-             greatest(0, i.expected_quantity * (1 + i.scrap_allowance_rate)
-                         - i.consumed_quantity) * u.conversion_rate, 6)
-         ORDER BY i.id LIMIT 1"
+         ORDER BY i.id, l.id"
     ))
     .bind(at)
     .bind(inputs)
-    .fetch_optional(db)
+    .fetch_all(db)
     .await?;
-    if let Some((number, id)) = excess {
-        return Err(error::overallocated_input(number, id));
+    for lines in locks.chunk_by(|a, b| a.input_id == b.input_id) {
+        let input = &lines[0];
+        let mut reserved = Decimal::ZERO;
+        for row in lines {
+            row.lock.add_to(&mut reserved)?;
+        }
+        if reserved > input.requirement {
+            return Err(error::overallocated_input(
+                input.input_number.clone(),
+                input.input_id,
+            ));
+        }
     }
     Ok(())
 }
 
-// Read the aggregate in a separate statement after locking and applying changes.
+// Read after locking and applying changes.
 async fn covers_reservations(
     db: &mut PgConnection,
     inventory: &str,
     at: DateTime<Utc>,
 ) -> Result<bool, Error> {
+    let locks: Vec<Reservation> = sqlx::query_as(concat!(
+        include_str!("extract/active_allocation_lines.sql"),
+        " AND l.supply_inventory_id = $2 ORDER BY l.id"
+    ))
+    .bind(at)
+    .bind(inventory)
+    .fetch_all(&mut *db)
+    .await?;
+    if locks.is_empty() {
+        return Ok(true);
+    }
+    let mut reserved = Decimal::ZERO;
+    for lock in locks {
+        lock.add_to(&mut reserved)?;
+    }
     Ok(sqlx::query_scalar(
-        "SELECT i.quantity * stock.conversion_rate >= (
-             SELECT COALESCE(sum((l.quantity - l.consumed_quantity) * u.conversion_rate), 0)
-             FROM allocation_line l JOIN unit_of_measure u ON u.id = l.uom_id
-             JOIN allocation_line_status s ON s.id = l.status_id
-             JOIN allocation a ON a.id = l.allocation_id
-             JOIN allocation_status h ON h.id = a.status_id
-             WHERE l.supply_inventory_id = i.id AND s.active AND h.code = 'active'
-               AND (a.expires_at IS NULL OR a.expires_at > $2))
+        "SELECT i.quantity * stock.conversion_rate >= $2
          FROM inventory i JOIN unit_of_measure stock ON stock.id = i.uom_id WHERE i.id = $1",
     )
     .bind(inventory)
-    .bind(at)
+    .bind(reserved)
     .fetch_one(db)
     .await?)
 }
@@ -1008,27 +1022,21 @@ async fn consume_reservations(
     at: DateTime<Utc>,
 ) -> Result<(), Error> {
     let mut qty = c.base_qty;
-    let locks: Vec<Reservation> = sqlx::query_as(
-        "SELECT l.id, l.item_id, l.uom_id, l.quantity - l.consumed_quantity AS remaining,
-                l.supply_purchase_order_line_release_id
-         FROM allocation_line l JOIN allocation_line_status s ON s.id = l.status_id
-         JOIN allocation a ON a.id = l.allocation_id
-         JOIN allocation_status h ON h.id = a.status_id
-         WHERE l.supply_inventory_id = $1 AND l.demand_work_order_operation_line_id = $2
-           AND s.active AND h.code = 'active' AND l.quantity > l.consumed_quantity
-           AND (a.expires_at IS NULL OR a.expires_at > $3)
-         ORDER BY l.created_at, l.id",
-    )
+    let locks: Vec<Reservation> = sqlx::query_as(concat!(
+        include_str!("extract/active_allocation_lines.sql"),
+        " AND l.supply_inventory_id = $2 AND l.demand_work_order_operation_line_id = $3
+          ORDER BY l.created_at, l.id"
+    ))
+    .bind(at)
     .bind(&c.inventory_id)
     .bind(c.input_line_id)
-    .bind(at)
     .fetch_all(&mut *db)
     .await?;
     for lock in locks {
         if qty.is_zero() {
             break;
         }
-        let (taken, left) = lock.take(db, qty).await?;
+        let (taken, left) = lock.take(qty)?;
         qty = left;
         sqlx::query(
             "UPDATE allocation_line SET consumed_quantity = consumed_quantity + $2,
