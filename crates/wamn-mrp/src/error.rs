@@ -12,6 +12,16 @@ pub struct Error {
 
 #[derive(Debug, thiserror::Error)]
 enum Kind {
+    #[error("an authoritative run is already in progress")]
+    RunInProgress,
+    #[error("only a simulation can specify a subsidiary")]
+    InvalidRunScope,
+    #[error("unknown run {0}")]
+    UnknownRun(uuid::Uuid),
+    #[error("run {0} is {1}, expected running")]
+    WrongRunStatus(uuid::Uuid, String),
+    #[error("snapshot metadata for run {0} has already been recorded")]
+    SnapshotAlreadyRecorded(uuid::Uuid),
     #[error("unknown or unrelated {0} {1}")]
     Unknown(&'static str, String),
     #[error("{0} is not open")]
@@ -55,6 +65,26 @@ fn capture(kind: Kind) -> Error {
         kind,
         backtrace: Backtrace::capture(),
     }
+}
+
+pub(crate) fn run_in_progress() -> Error {
+    capture(Kind::RunInProgress)
+}
+
+pub(crate) fn invalid_run_scope() -> Error {
+    capture(Kind::InvalidRunScope)
+}
+
+pub(crate) fn unknown_run(id: uuid::Uuid) -> Error {
+    capture(Kind::UnknownRun(id))
+}
+
+pub(crate) fn wrong_run_status(id: uuid::Uuid, status: String) -> Error {
+    capture(Kind::WrongRunStatus(id, status))
+}
+
+pub(crate) fn snapshot_already_recorded(id: uuid::Uuid) -> Error {
+    capture(Kind::SnapshotAlreadyRecorded(id))
 }
 
 pub(crate) fn unknown(entity: &'static str, id: impl fmt::Display) -> Error {
@@ -126,6 +156,26 @@ pub(crate) fn snapshot_json(source: serde_json::Error) -> Error {
 }
 
 impl Error {
+    /// Returns whether another session owns the authoritative run lock.
+    pub fn is_run_in_progress(&self) -> bool {
+        matches!(self.kind, Kind::RunInProgress)
+    }
+    /// Returns whether an authoritative run requested a subsidiary scope.
+    pub fn is_invalid_run_scope(&self) -> bool {
+        matches!(self.kind, Kind::InvalidRunScope)
+    }
+    /// Returns whether the run does not exist.
+    pub fn is_unknown_run(&self) -> bool {
+        matches!(self.kind, Kind::UnknownRun(_))
+    }
+    /// Returns whether the run has already left the running state.
+    pub fn is_wrong_run_status(&self) -> bool {
+        matches!(self.kind, Kind::WrongRunStatus(..))
+    }
+    /// Returns whether the run already recorded its snapshot metadata.
+    pub fn is_snapshot_already_recorded(&self) -> bool {
+        matches!(self.kind, Kind::SnapshotAlreadyRecorded(_))
+    }
     /// Returns whether a referenced row was missing or belonged to another document.
     pub fn is_unknown_id(&self) -> bool {
         matches!(self.kind, Kind::Unknown(..))
