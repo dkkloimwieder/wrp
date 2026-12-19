@@ -216,7 +216,7 @@ The first review added 48 tests. The seven follow-up fixes added 10 more across 
 - Planning. `plan` and `propagate` cover refill priority, stock for overdue operations and production time without material inputs. `regression` covers deferrals across weekends, safety stock until deferred availability and displaced receipts after acceptance.
 - Extraction. `extract_horizon` and `extract_orders` cover nested POQ windows and forecast history. `extract_work_orders` covers rejection of future inputs that round to zero, including inputs with cancelled reservations.
 - Posting and allocation. `ops` covers reservations across releases, exact reservation splits and totals independent of allocation ID order. `extract_allocations` covers unit conversion and the difference between transfers awaiting dispatch and goods in transit.
-- Production. `regression_db` covers unstarted converted orders with and without inputs. It also follows shortages through multiple future jobs that supply a current sale.
+- Production. `extract_work_orders` covers manual jobs before and after progress. `regression_db` covers unstarted converted jobs, changes in receiving time and shortages across multiple future jobs.
 - Run control. `publish` covers timezone changes and lock loss. Four documentation tests in `run.rs` make sure that production callers cannot compile code that bypasses `run()`.
 - Schema. `schema_sites`, `schema_order_types` and `schema_mrp` cover site references, frozen order fields and output insert guards.
 
@@ -363,7 +363,6 @@ The affects column lists planning effects. Advice alone changes no assignments o
 - Default 22. Decide whether the extraction cutoff must cover the longest route across different working calendars.
 - Default 28. Decide where to place inputs without a matching operation in the frozen revision.
 - Default 29. Decide whether intercompany transfers need one transfer order or a paired purchase order and sales order.
-- Default 30. Decide whether converted orders must retain the original receiving time and how manual orders earn production time.
 - Default 32b. Decide which business number can replace a commitment UUID in ties.
 - Default 33. Decide whether the cutoff must include needs between two feasible deliveries.
 - Default 34. Decide whether to add the scrap allowance before subtracting actual consumption.
@@ -449,7 +448,7 @@ These entries cover current limits and the former Phase 2 restriction.
 | ---: | --- | --- | --- |
 | 5 | Posting scope | `ops.rs` posts purchase receipts and builds directly to balances without an `inv_trx` ledger or build documents. After exact conversion of each reservation, postings use PostgreSQL `numeric` sums so allocation ID order cannot change the total. | quantities, allocation |
 | 6b | Split size | One split allows at most 10,000 lots, including FOQ repetitions. | quantities |
-| 30 | Converted availability | With no units built or inputs consumed, a converted work order keeps its full production interval even without material inputs. Operational orders lack frozen availability, so extraction applies current receiving time to the physical receipt date. | dates, coverage, commitments |
+| 30 | Work order availability | If both built quantity and material consumption are zero, manual and converted work orders keep their full known production interval. Firm commitments keep their frozen receiving time. After conversion, the next run applies current receiving time and shows the effect on projected coverage. | dates, coverage, commitments |
 | 38b | Phase 2 rollout | Extraction and planning used temporary restrictions during development. Phase 2 now supports all those policies, so the restrictions no longer apply. | none |
 | 46b | Delayed refill | A delayed refill solely for safety stock has no customer peg, so an earlier free receipt stays excess. A refill with a late or uncertain customer peg follows rule 46a. | none |
 
@@ -475,7 +474,6 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 - Retention. The engine cannot prune a terminal run with output rows. The guards protect immutable output without a blanket `DELETE` exception.
 - Future work orders. Beyond the cutoff, extraction keeps input demand only along matched hard allocations from current demand. Other future reservations still withhold supply. A cancelled allocation cannot hide a required input that rounds to zero.
 - Overdue operations. Opening stock counts as on time for input coverage, and its peg stays undated. For job completion, the planner counts working days from the input need date to Day 0 as delay.
-- Manual work orders. Without recorded progress, a manual order still gets credit for working days since its planned start. Only a converted order with no progress keeps the full production interval. The rule for manual orders remains open.
 - Scrap exhaustion. An order calls for 10 outputs and 11 gross input units. After the plant builds 5 outputs and consumes all 11 input units, the remaining 5 outputs show zero input demand. Section 4.2 item 3 uses line totals. Whether to require more input for those outputs remains open.
 - The lot splitter rejects more than 10,000 lots per split.
 - Extreme conversion rates. A whole reservation can convert exactly even though one part cannot. If either part needs rounding, the posting names the allocation line and rolls back. For example, a rate of `1.0000000000000000000000000001` prevents a withdrawal of `0.1` base units from one reserved unit.

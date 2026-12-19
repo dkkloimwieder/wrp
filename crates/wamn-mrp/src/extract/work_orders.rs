@@ -41,7 +41,7 @@ struct Output {
     remaining: Decimal,
     uom_id: Uuid,
     conversion_rate: Option<Decimal>,
-    unstarted_conversion: bool,
+    unstarted: bool,
     planned_start: Option<NaiveDate>,
     planned_end: Option<NaiveDate>,
     required_completion: Option<NaiveDate>,
@@ -57,15 +57,12 @@ pub(super) async fn load(
     let rows = sqlx::query_as::<_, Output>(
         "SELECT w.id, w.number, w.item_id, w.site_location_id, w.demand_pool_id, w.uom_id,
                 greatest(0, w.quantity - w.built_quantity) AS remaining, u.conversion_rate,
-                w.built_quantity = 0 AND EXISTS (
-                    SELECT 1 FROM mrp_commitment c
-                    WHERE c.converted_order_id = w.id AND c.order_type = 'work'
-                ) AND NOT EXISTS (
+                w.built_quantity = 0 AND NOT EXISTS (
                     SELECT 1 FROM work_order_operation o
                     JOIN work_order_operation_line l ON l.work_order_operation_id = o.id
                     JOIN work_order_operation_line_type t ON t.id = l.type_id
                     WHERE o.work_order_id = w.id AND t.code = 'input' AND l.consumed_quantity > 0
-                ) AS unstarted_conversion,
+                ) AS unstarted,
                 (w.planned_start_at AT TIME ZONE $1::text)::date AS planned_start,
                 (w.planned_end_at AT TIME ZONE $1::text)::date AS planned_end,
                 (w.required_completion_at AT TIME ZONE $1::text)::date AS required_completion
@@ -102,9 +99,9 @@ pub(super) async fn load(
                 .calendars
                 .site(&supply.node.site_location_id)
                 .map_err(error::receipt_schedule)?;
-            // Conversion alone earns no production time. Propagation already
-            // moves the earliest attainable start to the snapshot day.
-            let run_start = if row.unstarted_conversion {
+            // Only recorded progress shortens the planned interval.
+            // Propagation moves the attainable start to the snapshot day.
+            let run_start = if row.unstarted {
                 start
             } else {
                 start.max(out.snapshot.as_of_date)

@@ -43,6 +43,48 @@ async fn setup(pool: &PgPool) -> sqlx::Result<(Fixture, Uuid, Uuid)> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn unstarted_manual_job_keeps_its_full_production_day(pool: PgPool) -> TestResult {
+    let (f, assembly, _) = setup(&pool).await?;
+    f.work_order("WO", assembly, 1, 0, -1, 0).await?;
+    let sale = f
+        .sales_line(f.sales_order("sale").await?, 1, assembly, 1, 0, 0)
+        .await?;
+
+    let snapshot = extract(&pool, &options()).await?.snapshot;
+    let result = plan(&snapshot)?;
+    let customer = result
+        .requirement(&DemandRef::SalesOrderLine(key(sale)))
+        .ok_or("missing sale")?;
+    assert_eq!(
+        (
+            snapshot.supplies[0].remaining_run_days,
+            customer.projected_coverage_date
+        ),
+        (Some(1), Some(day(1)))
+    );
+    assert_eq!(customer.covered_late_qty, Decimal::ONE);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn either_built_output_or_consumed_input_counts_as_progress(pool: PgPool) -> TestResult {
+    let (f, assembly, motor) = setup(&pool).await?;
+    let built = f.work_order("built", assembly, 2, 1, -1, 1).await?;
+    let issued = f.work_order("issued", assembly, 2, 0, -1, 1).await?;
+    f.work_order_input(issued, 1, motor, 1, 1, 0).await?;
+    let snapshot = extract(&pool, &options()).await?.snapshot;
+    for job in [built, issued] {
+        let output = snapshot
+            .supplies
+            .iter()
+            .find(|s| s.id == key(job.id))
+            .ok_or("missing job")?;
+        assert_eq!(output.remaining_run_days, Some(1));
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn partial_job_uses_site_workdays_and_input_line_pool(pool: PgPool) -> TestResult {
     let (f, assembly, motor) = setup(&pool).await?;
     sqlx::query("UPDATE calendar SET workday_mask = 31 WHERE id = $1")

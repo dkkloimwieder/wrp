@@ -94,6 +94,10 @@ During an authoritative run, `set-timezone` fails because it requests the same a
 Simulations can run concurrently. After publication, conversion uses the current timezone to map frozen dates to local midnight.
 
 Preserve the frozen manufacturing revision and input quantities. Require active site approval and enforce work center site membership.
+If both built quantity and material consumption are zero, manual and converted jobs keep their full known production interval.
+Firm commitments keep their frozen receiving time. Operational orders store the physical receipt date.
+After conversion, the next run uses current receiving time and shows the effect on projected coverage.
+
 For transfers between subsidiaries, conversion creates one transfer order. The commitment retains the intercompany flag.
 Both the stand-in and the catalog identify the two sites on `transfer_order` without a separate intercompany flag.
 
@@ -127,6 +131,5 @@ The [current retry test](../crates/wamn-mrp/tests/accept.rs) starts with a commi
 - Quantities. Which unit stores inventory balances? What precision preserves exact base quantities after conversion?
 - Schedules. How will WAMN attribute receipts and fulfillment to releases? Will it accept quantities above the order total and treat the remaining balance as zero?
 - Intercompany transfers. Will WAMN use one transfer order with a transfer price or a paired purchase order and sales order?
-- Manufacturing. Which operation receives components without a matching source line? If receiving policy changes, will converted orders retain the original availability date?
-- Production progress. With no recorded progress, will manual work orders keep the full production interval like converted orders?
+- Manufacturing. Which operation receives components without a matching source line?
 - Scrap exhaustion. If consumption exhausts the gross input before production ends, does WAMN need to record more input demand?

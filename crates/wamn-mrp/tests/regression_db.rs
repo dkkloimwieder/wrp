@@ -458,6 +458,57 @@ async fn converted_job_without_material_inputs_keeps_its_production_day(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn conversion_shows_changed_receiving_time_in_customer_coverage(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let pump = f.item("pump").await?;
+    let bom = f.bom("pump-bom", pump).await?;
+    f.make(pump, bom, 1).await?;
+    let policy = |gr_processing_days| Policy {
+        gr_processing_days,
+        ..Policy::default()
+    };
+    f.policy(pump, policy(1)).await?;
+    let sale = f
+        .sales_line(f.sales_order("sale").await?, 1, pump, 1, 0, 2)
+        .await?;
+    let first = published(&pool).await?;
+    let lot = proposal(&pool, first.id, pump).await?;
+    let commitment = accept_proposal(&pool, lot).await?;
+    assert_eq!(commitment.receipt_date, day(1));
+    assert_eq!(commitment.available_date, day(2));
+
+    f.policy(pump, policy(2)).await?;
+    let before = published(&pool).await?;
+    let job = convert_commitment(&pool, commitment.id).await?;
+    let after = published(&pool).await?;
+    for (plan, supply, days, available) in [
+        (
+            before,
+            external(SupplyKind::Commitment, commitment.id),
+            1,
+            day(2),
+        ),
+        (
+            after,
+            external(SupplyKind::WorkOrder, job.order_id),
+            2,
+            day(3),
+        ),
+    ] {
+        let receipt = &plan.snapshot.supplies[0];
+        assert_eq!(receipt.fixed_receipt_date, Some(day(1)));
+        assert_eq!(receipt.gr_processing_days, days);
+        check_sale(&plan.result, sale, &[(supply, 1, None)])?;
+        let customer = plan
+            .result
+            .requirement(&DemandRef::SalesOrderLine(key(sale)))
+            .context("missing pump sale")?;
+        assert_eq!(customer.projected_coverage_date, Some(available));
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn row_09_partial_build_retains_only_open_receipts_and_inputs(pool: PgPool) -> Result<()> {
     let f = Fixture::new(pool.clone()).await?;
     let pump = f.item("pump").await?;
