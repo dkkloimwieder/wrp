@@ -596,6 +596,47 @@ fn customer_make_order_gets_scarce_components_before_safety_stock() -> Result<()
 }
 
 #[test]
+fn poq_lot_only_needed_for_safety_stock_yields_components_to_customers() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("A");
+    let part = b.item("B");
+    let bom = b.bom(&item);
+    b.component(&bom, &part, 1);
+    b.make(&item, &bom, 2);
+    b.free_stock(&item, 1);
+    b.free_stock(&part, 2);
+    let assembly_sale = b.sale(&item, 2, 2);
+    let part_sale = b.sale(&part, 1, 0);
+    let mut s = b.build();
+    s.demands[0].durable_key = "sale:A".into();
+    s.demands[1].durable_key = "sale:Z".into();
+    s.policies[0].safety_stock_qty = Decimal::ONE;
+    s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[0].period_order_days = Some(2);
+    s.sources[0].max_order_qty = Some(Decimal::ONE);
+    s.policies[1].planning_method = PlanningMethod::None;
+
+    let result = plan(&s)?;
+    for (sale, qty) in [(part_sale, 1), (assembly_sale, 2)] {
+        let Some(customer) = result.requirement(&sale) else {
+            unreachable!("the sale must be present");
+        };
+        assert_eq!(customer.covered_on_time_qty, Decimal::from(qty));
+        assert!(!customer.at_risk);
+    }
+    assert_eq!(result.planned_orders.len(), 2);
+    let work = &result.planned_orders[0];
+    let refill = &result.planned_orders[1];
+    assert_eq!(work.projected_available_date, Some(day(2)));
+    assert_eq!(refill.projected_available_date, None);
+    let Some(input) = result.requirement(&DemandRef::PlannedWorkOrder(refill.id)) else {
+        unreachable!("the refill must need a component");
+    };
+    assert_eq!(input.uncovered_qty, Decimal::ONE);
+    Ok(())
+}
+
+#[test]
 fn safety_stock_rank_follows_dispatch_through_make_and_phantom_needs() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let origin = b.site(&ExtKey("daily".into()));
