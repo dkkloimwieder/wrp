@@ -2,6 +2,7 @@ use sqlx::PgPool;
 
 const CHECK: &str = "23514";
 const UNIQUE: &str = "23505";
+const FOREIGN_KEY: &str = "23503";
 const WRITE_GUARD: &str = "MR001";
 const RUN_GUARD: &str = "MR002";
 
@@ -560,9 +561,7 @@ async fn one_closed_run_rejects_the_whole_output_insert(pool: PgPool) -> Result<
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn missing_run_reports_the_output_guard_before_foreign_keys(
-    pool: PgPool,
-) -> Result<(), sqlx::Error> {
+async fn missing_run_fails_the_foreign_key_at_insert(pool: PgPool) -> Result<(), sqlx::Error> {
     running_outputs(&pool).await?;
     for sql in [
         "INSERT INTO mrp_planned_order (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
@@ -583,8 +582,65 @@ async fn missing_run_reports_the_output_guard_before_foreign_keys(
          SELECT uuidv7(), uuidv7(), item_id, site_location_id, demand_pool_id,
                 target_type, action, reason FROM mrp_action_message",
     ] {
-        rejects(&pool, WRITE_GUARD, "mrp_output_run_running", sql).await;
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET CONSTRAINTS ALL DEFERRED").execute(&mut *tx).await?;
+        // A missing run can also break the composite requirement reference.
+        let result = sqlx::query(sql).execute(&mut *tx).await;
+        assert_eq!(
+            result.as_ref().err().and_then(sqlx::Error::as_database_error)
+                .and_then(|e| e.code()).as_deref(),
+            Some(FOREIGN_KEY),
+            "{sql} returned {result:?}"
+        );
+        tx.rollback().await?;
     }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn dangling_requirement_links_fail_before_commit(pool: PgPool) -> Result<(), sqlx::Error> {
+    running_outputs(&pool).await?;
+    for (constraint, sql) in [
+        (
+            "mrp_requirement_mrp_run_id_parent_requirement_id_fkey",
+            "UPDATE mrp_requirement SET parent_requirement_id = uuidv7()",
+        ),
+        (
+            "mrp_pegging_mrp_run_id_requirement_id_fkey",
+            "UPDATE mrp_pegging SET requirement_id = uuidv7()",
+        ),
+    ] {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET CONSTRAINTS ALL DEFERRED")
+            .execute(&mut *tx)
+            .await?;
+        rejects(&mut *tx, FOREIGN_KEY, constraint, sql).await;
+        tx.rollback().await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn bulk_insert_accepts_a_requirement_before_its_parent(
+    pool: PgPool,
+) -> Result<(), sqlx::Error> {
+    buy_source(&pool).await?;
+    sqlx::query(INSERT_RUN).execute(&pool).await?;
+    sqlx::query(INSERT_PLAN).execute(&pool).await?;
+    let rows = sqlx::query(
+        "WITH parent AS (SELECT uuidv7() AS id)
+         INSERT INTO mrp_requirement (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
+                                      demand_type, demand_id, parent_requirement_id, need_date,
+                                      required_qty, covered_on_time_qty)
+         SELECT CASE WHEN child THEN uuidv7() ELSE parent.id END,
+                mrp_run_id, item_id, site_location_id, demand_pool_id, 'forecast', uuidv7(),
+                CASE WHEN child THEN parent.id END, available_date, quantity, quantity
+         FROM mrp_planned_order CROSS JOIN parent CROSS JOIN (VALUES (true), (false)) AS rows(child)
+         ORDER BY child DESC",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(rows.rows_affected(), 2);
     Ok(())
 }
 

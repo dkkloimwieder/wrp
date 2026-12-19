@@ -104,6 +104,9 @@ Simulations do not hold the authoritative lock. WAMN must identify and clean up 
 
 A terminal run has finished execution. The proof of concept cannot prune a terminal run with output rows.
 Migration 0007 locks each distinct run once per output insert statement. Row guards still protect updates and deletes.
+[Migration 0008](../migrations/0008_immediate_output_foreign_keys.sql) restores immediate checks for all six output foreign keys that include the run ID.
+If an insert names a missing run, PostgreSQL reports `23503`.
+If the run exists and its status differs from `running`, the insert guard reports `MR001`.
 Keep output immutable without a blanket `DELETE` exception.
 
 A future retention feature must meet four conditions.
@@ -119,7 +122,6 @@ The [current retry test](../crates/wamn-mrp/tests/accept.rs) starts with a commi
 
 - Timezone. Which timezone belongs in `mrp_planning_control.planning_timezone`? A change affects later reads and conversions. Does historical replay require a copy on each run?
 - Locks. Which WAMN commands share the advisory lock key or lock the same operational rows? Which lock order prevents conflicts?
-- Missing runs. [Migration 0007](../migrations/0007_output_insert_guards.sql) defers six foreign keys until commit so the insert guard reports `MR001` for a missing run. With immediate foreign keys, PostgreSQL reports `23503` for a missing run before the guard runs. Which error does WAMN expect?
 - Arrival estimates. A revised ETA is an updated physical arrival estimate. The stand-in lacks this column. Which WAMN source can supply a credible `revised_eta` before the planner adds receiving time?
 - Business keys. A durable key preserves business identity across database copies. If database identifiers change, which commitment number stays stable? Which item, site, order, line and release numbers stay stable?
 - Quantities. Which unit stores inventory balances? What precision preserves exact base quantities after conversion?

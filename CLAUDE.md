@@ -109,6 +109,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0005_*` requires planning records to reference sites, including both ends of a transfer.
 - `migrations/0006_*` requires the frozen fields on proposals and commitments to match the order type.
 - `migrations/0007_*` locks each distinct run once per output insert statement in ascending ID order. Updates and deletes keep their row guards.
+- `migrations/0008_*` restores immediate checks for the six output foreign keys that include the run ID.
 
 ## Conventions & Patterns
 

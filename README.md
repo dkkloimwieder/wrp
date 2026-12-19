@@ -135,9 +135,11 @@ A separate dependency graph follows actual assignments, including old jobs. It c
 - [0005](migrations/0005_planning_sites.sql) requires planning records to reference sites, including both ends of a transfer.
 - [0006](migrations/0006_frozen_order_types.sql) requires the frozen fields of proposals and commitments to match the order type. Purchases need a vendor, work orders need a manufacturing revision and transfers need a distinct origin site.
 - [0007](migrations/0007_output_insert_guards.sql) locks each distinct run once per output insert statement in ascending ID order. Updates and deletes keep their row guards.
+- [0008](migrations/0008_immediate_output_foreign_keys.sql) restores immediate checks for the six output foreign keys that include the run ID.
 
-Migration 0007 defers six foreign keys that include the run ID until commit.
-The insert guard reports `MR001` for missing runs and runs outside the `running` state. PostgreSQL still rejects deletion of a referenced run immediately.
+If an insert names a missing run, PostgreSQL reports `23503` at the end of the statement.
+If the run exists and its status differs from `running`, the insert guard reports `MR001`.
+PostgreSQL rejects deletion of a referenced run immediately.
 
 ### Run control
 
