@@ -949,6 +949,69 @@ async fn rollover_prioritizes_dispatch_operation_and_sales_release_dates(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn build_rejects_reservations_above_remaining_input(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let product = f.item("assembly").await?;
+    let motor = f.item("motor").await?;
+    let order = f.work_order("WO", product, 10, 0, 0, 4).await?;
+    let input = f.work_order_input(order, 10, motor, 10, 0, 0).await?;
+    let reserved = f.stock("A", motor, 10).await?;
+    let free = f.stock("B", motor, 6).await?;
+    let lock = f
+        .lock(
+            f.allocation("motors").await?,
+            10,
+            motor,
+            Supply::Inventory(&reserved),
+            Demand::WorkInput(input),
+            10,
+        )
+        .await?;
+    let mut request = PostBuild {
+        work_order_id: order.id,
+        completed_quantity: 6.into(),
+        uom_id: f.uom,
+        location_id: f.site.bin,
+        completed_at: at(2),
+        consumptions: vec![Consumption {
+            input_line_id: input,
+            inventory_id: free.clone(),
+            quantity: 6.into(),
+            uom_id: f.uom,
+        }],
+    };
+    let Err(error) = post_build(&pool, request.clone()).await else {
+        return Err("build left 10 motors reserved for 4 remaining inputs".into());
+    };
+    assert!(error.is_overallocated_input(), "{error}");
+    assert!(error.to_string().contains("test-WO-10-10"), "{error}");
+    assert!(error.to_string().contains(&input.to_string()), "{error}");
+    let totals: (Decimal, Decimal, i64) = sqlx::query_as(
+        "SELECT built_quantity, consumed_quantity, (SELECT count(*) FROM inventory)
+         FROM work_order CROSS JOIN work_order_operation_line",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(totals, (0.into(), 0.into(), 2));
+    assert_eq!(balances(&pool, &reserved).await?, (10.into(), 0.into()));
+    assert_eq!(balances(&pool, &free).await?, (6.into(), 6.into()));
+    assert_eq!(
+        lock_state(&pool, lock).await?,
+        ("active".into(), 10.into(), 0.into())
+    );
+
+    request.consumptions[0].inventory_id = reserved.clone();
+    post_build(&pool, request).await?;
+    assert_eq!(balances(&pool, &reserved).await?, (4.into(), 0.into()));
+    assert_eq!(balances(&pool, &free).await?, (6.into(), 6.into()));
+    assert_eq!(
+        lock_state(&pool, lock).await?,
+        ("active".into(), 10.into(), 6.into())
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn build_preserves_stock_reserved_for_another_demand(pool: PgPool) -> TestResult {
     let a = assembly(&pool).await?;
     let f = &a.f;

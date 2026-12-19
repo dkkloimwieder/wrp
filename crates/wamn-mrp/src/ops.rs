@@ -572,6 +572,9 @@ async fn rollover(
 }
 
 /// Posts a build atomically, including input consumption and output reservations.
+///
+/// Returns an [overallocated input](Error::is_overallocated_input) error if
+/// consumption would leave more reserved than an input still needs.
 pub async fn post_build(pool: &PgPool, request: PostBuild) -> Result<BuildOutcome, Error> {
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
@@ -635,6 +638,7 @@ pub async fn post_build(pool: &PgPool, request: PostBuild) -> Result<BuildOutcom
     for consumption in &groups {
         consume(&mut tx, &order, consumption, at).await?;
     }
+    check_input_reservations(&mut tx, &groups, at).await?;
     let rolled = rollover(
         &mut tx,
         &locks,
@@ -791,6 +795,40 @@ async fn consume(
     .bind(used)
     .execute(db)
     .await?;
+    Ok(())
+}
+
+// Check each consumed input across all supplies after applying every withdrawal.
+async fn check_input_reservations(
+    db: &mut PgConnection,
+    groups: &[ConsumptionGroup],
+    at: DateTime<Utc>,
+) -> Result<(), Error> {
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let inputs: Vec<_> = groups.iter().map(|c| c.input_line_id).collect();
+    let excess: Option<(String, Uuid)> = sqlx::query_as(concat!(
+        "WITH active_lines AS (",
+        include_str!("extract/active_allocation_lines.sql"),
+        ")
+         SELECT i.number, i.id FROM work_order_operation_line i
+         JOIN unit_of_measure u ON u.id = i.uom_id
+         JOIN active_lines l ON l.demand_work_order_operation_line_id = i.id
+         WHERE i.id = ANY($2)
+         GROUP BY i.id, u.conversion_rate
+         HAVING sum(l.open_qty) > round(
+             greatest(0, i.expected_quantity * (1 + i.scrap_allowance_rate)
+                         - i.consumed_quantity) * u.conversion_rate, 6)
+         ORDER BY i.id LIMIT 1"
+    ))
+    .bind(at)
+    .bind(inputs)
+    .fetch_optional(db)
+    .await?;
+    if let Some((number, id)) = excess {
+        return Err(error::overallocated_input(number, id));
+    }
     Ok(())
 }
 
