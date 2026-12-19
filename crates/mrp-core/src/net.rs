@@ -9,7 +9,7 @@ use rust_decimal::Decimal;
 use crate::{
     BomComponentLine, DemandRef, ExtKey, ItemPlanningPolicy, ItemSource, PlanError, PlanningMethod,
     PlanningResult, PlanningSnapshot, PoolNodeKey, ProposalId, ReqId, Requirement,
-    SafetyStockPolicy, SupplyRef,
+    SafetyStockPolicy, SupplyOccurrence, SupplyRef,
     graph::{self, SourcingGraph},
     schedule::CalendarIndex,
 };
@@ -89,9 +89,21 @@ impl<'a> Catalog<'a> {
 
 /// Business ordering and residual balances needed to project actual availability.
 #[derive(Debug)]
-pub(crate) struct ProjectionInputs {
+pub(crate) struct ProjectionInputs<'a> {
+    pub(crate) receipts: Vec<UnassignedReceipt<'a>>,
     pub(crate) requirement_keys: BTreeMap<ReqId, String>,
     pub(crate) hard_floors: Vec<HardFloor>,
+}
+
+/// Free receipt balance at the end of netting, before its dependencies settle.
+#[derive(Debug)]
+pub(crate) struct UnassignedReceipt<'a> {
+    pub(crate) receipt: &'a SupplyOccurrence,
+    pub(crate) quantity: Decimal,
+    pub(crate) scheduled_date: Option<NaiveDate>,
+    pub(crate) uncertain: bool,
+    /// Position after this pool's other messages in the action ledger.
+    pub(crate) after_actions: usize,
 }
 
 /// Unassigned supply stays free. Soft assignments stay free until their need date.
@@ -104,14 +116,15 @@ pub(crate) struct HardFloor {
 }
 
 /// Nets a validated snapshot in graph order, then pool order within each node.
-pub(crate) fn run(
-    snapshot: &PlanningSnapshot,
+pub(crate) fn run<'a>(
+    snapshot: &'a PlanningSnapshot,
     graph: &SourcingGraph,
     calendars: &CalendarIndex<'_>,
-) -> Result<(PlanningResult, ProjectionInputs), PlanError> {
+) -> Result<(PlanningResult, ProjectionInputs<'a>), PlanError> {
     let mut plan = PlanState::new(snapshot, graph, calendars)?;
     let catalog = Catalog::new(snapshot);
     let mut hard_floors = Vec::new();
+    let mut receipts = Vec::new();
     let subsidiaries: BTreeMap<_, _> = snapshot
         .sites
         .iter()
@@ -202,6 +215,7 @@ pub(crate) fn run(
                 &plan.result.planned_orders[first_order..],
                 snapshot.calc_horizon_date,
                 &mut plan.result.actions,
+                &mut receipts,
             );
         }
     }
@@ -211,6 +225,7 @@ pub(crate) fn run(
         ProjectionInputs {
             requirement_keys: plan.requirement_keys,
             hard_floors,
+            receipts,
         },
     ))
 }
@@ -432,8 +447,8 @@ mod tests {
         assert!(!common.queue.contains(&hard));
         assert!(!common.queue.contains(&blocked));
 
-        let result = net(&snapshot)?;
-        assert_eq!(result, net(&shuffled)?);
+        let result = crate::plan(&snapshot)?;
+        assert_eq!(result, crate::plan(&shuffled)?);
         let ids: Vec<_> = result
             .requirements
             .iter()
@@ -468,6 +483,7 @@ mod tests {
                 Action::BlockedReservation,
                 Action::ExcessWithinHorizon,
                 Action::PastDueRelease,
+                Action::Defer,
             ]
         );
         Ok(())

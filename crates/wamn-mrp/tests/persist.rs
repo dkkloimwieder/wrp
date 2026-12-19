@@ -691,3 +691,39 @@ async fn rescheduling_advice_round_trips_physical_dates_for_lines_and_releases(
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn displaced_purchase_persists_only_the_quantity_affected_by_the_delay(
+    pool: PgPool,
+) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let pump = f.item("pump").await?;
+    let gear = f.item("gear").await?;
+    let bom = f.bom("pump-bom", pump).await?;
+    f.component(bom, 1, gear, 1, 0).await?;
+    f.make(pump, bom, 2).await?;
+    f.buy(gear, 8).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, pump, 6, 0, 2)
+        .await?;
+    let po = f
+        .purchase_line(f.purchase_order("po").await?, 1, pump, 10, 0, 4)
+        .await?;
+
+    let (run, result) = round_trip(&pool).await?;
+    let make = &result.planned_orders[0];
+    assert_eq!(make.available_date, day(2));
+    assert_eq!(make.projected_available_date, Some(day(10)));
+    let messages: Vec<(String, chrono::NaiveDate, Decimal)> = sqlx::query_as(
+        "SELECT action, scheduled_date, scheduled_qty FROM mrp_action_message
+         WHERE mrp_run_id = $1 AND target_type = 'purchase_order_line' AND target_id = $2",
+    )
+    .bind(run)
+    .bind(po)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        messages,
+        [("review_displaced_receipt".into(), day(4), 6.into())]
+    );
+    Ok(())
+}

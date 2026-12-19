@@ -1358,3 +1358,155 @@ fn row_29_existing_supply_through_fenced_availability_prevents_explosion() -> Re
     }
     Ok(())
 }
+
+#[track_caller]
+fn assert_purchase_advice(
+    result: &PlanningResult,
+    receipt: &SupplyRef,
+    action: Action,
+    qty: i32,
+    date: i32,
+) {
+    let target = ActionTarget::PurchaseOrderLine(external_id(receipt));
+    let mut messages = result.actions.iter().filter(|a| a.target == target);
+    let Some(message) = messages.next() else {
+        unreachable!("missing recommendation for {target:?}");
+    };
+    assert!(messages.next().is_none(), "duplicate advice for {target:?}");
+    assert_action(message, action, target, qty, Some(date), None);
+}
+
+#[test]
+fn review_receipt_only_when_delayed_make_arrives_later() -> Result<(), PlanError> {
+    for (lead, projected, action, quantity) in [
+        (8, 10, Action::ReviewDisplacedReceipt, 6),
+        (0, 2, Action::ExcessWithinHorizon, 10),
+        (1, 3, Action::ExcessWithinHorizon, 10),
+        (2, 4, Action::ExcessWithinHorizon, 10),
+    ] {
+        let mut b = SnapshotBuilder::default();
+        let pump = b.item("pump");
+        let part = b.item("gear");
+        let bom = b.bom(&pump);
+        b.component(&bom, &part, 1);
+        b.make(&pump, &bom, 2);
+        b.buy(&part, lead);
+        let sale = b.sale(&pump, 6, 2);
+        let po = b.po(&pump, 10, 4);
+        let later = b.po(&pump, 3, 11);
+        let result = plan_in_both_orders(&b.build())?;
+        let make = assert_order(
+            &result.planned_orders[0],
+            &pump,
+            OrderType::Work,
+            6,
+            [0, 0, 2, projected],
+        );
+        let (coverage, timing) = if projected > 2 {
+            ([0, 6, 0], Late(projected))
+        } else {
+            ([6, 0, 0], OnTime(2))
+        };
+        let row = assert_coverage(
+            &result,
+            &sale,
+            2,
+            6,
+            coverage,
+            Some(projected),
+            projected > 2,
+        );
+        assert_pegs(&result, row, &[(&make, 6, timing, None)]);
+        assert_purchase_advice(&result, &po, action, quantity, 4);
+        assert_purchase_advice(&result, &later, Action::ExcessWithinHorizon, 3, 11);
+    }
+    Ok(())
+}
+
+#[test]
+fn review_dated_receipt_when_the_pegged_make_becomes_uncertain() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let pump = b.item("pump");
+    let gear = b.item("gear");
+    let bom = b.bom(&pump);
+    b.component(&bom, &gear, 1);
+    b.make(&pump, &bom, 2);
+    let sale = b.sale(&pump, 6, 2);
+    let alternative = b.po(&pump, 6, 4);
+    let components = b.po(&gear, 5, 8);
+    let mut snapshot = b.build();
+    snapshot.policies[1].planning_method = PlanningMethod::None;
+
+    let result = plan(&snapshot)?;
+    snapshot.supplies.reverse();
+    snapshot.policies.reverse();
+    assert_eq!(plan(&snapshot)?, result);
+    assert_eq!(result.planned_orders.len(), 1);
+    let make = &result.planned_orders[0];
+    assert_eq!(make.available_date, day(2));
+    assert_eq!(make.projected_available_date, None);
+    let input = assert_coverage(
+        &result,
+        &DemandRef::PlannedWorkOrder(make.id),
+        0,
+        6,
+        [0, 5, 1],
+        None,
+        true,
+    );
+    assert_pegs(&result, input, &[(&components, 5, Late(8), None)]);
+    let customer = assert_coverage(&result, &sale, 2, 6, [0, 0, 6], None, true);
+    assert_pegs(
+        &result,
+        customer,
+        &[(&SupplyRef::Planned(make.id), 6, Unknown, None)],
+    );
+    assert_purchase_advice(&result, &alternative, Action::ReviewDisplacedReceipt, 6, 4);
+    Ok(())
+}
+
+#[test]
+fn displaced_quantity_counts_only_free_units_and_each_late_peg_once() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let pump = b.item("pump");
+    let gear = b.item("gear");
+    let bom = b.bom(&pump);
+    b.component(&bom, &gear, 1);
+    b.make(&pump, &bom, 2);
+    b.buy(&gear, 8);
+    b.sale(&pump, 6, 2);
+    let reserved = b.sale(&pump, 2, 4);
+    let second = b.po(&pump, 8, 4);
+    let first = b.po(&pump, 4, 4);
+    b.hard_allocation(&first, &reserved, 2);
+    let spare = b.po(&pump, 3, 5);
+    let project = PoolNodeKey {
+        demand_pool_id: ExtKey("project".into()),
+        ..pump.clone()
+    };
+    let isolated = b.po(&project, 6, 3);
+    // The job looks earlier than both POs, but its own input pushes it to D11.
+    let job = b.work_order(&pump, 6, 0, 3, Some(3));
+    b.work_order_input(&job, &gear, 6, 0);
+    let mut snapshot = b.build();
+    snapshot.supplies[0].durable_key = "purchase:B".into();
+    snapshot.supplies[1].durable_key = "purchase:A".into();
+    let result = plan_in_both_orders(&snapshot)?;
+
+    // Two free units on A and four on B account for the entire delayed six.
+    assert_eq!(
+        result
+            .actions_by_kind(Action::ReviewDisplacedReceipt)
+            .count(),
+        2
+    );
+    for (receipt, action, qty, date) in [
+        (first, Action::ReviewDisplacedReceipt, 2, 4),
+        (second, Action::ReviewDisplacedReceipt, 4, 4),
+        (spare, Action::ExcessWithinHorizon, 3, 5),
+        (isolated, Action::ExcessWithinHorizon, 6, 3),
+    ] {
+        assert_purchase_advice(&result, &receipt, action, qty, date);
+    }
+    Ok(())
+}

@@ -196,7 +196,7 @@ fn index<'a>(
 pub(crate) fn run(
     snapshot: &PlanningSnapshot,
     calendars: &CalendarIndex<'_>,
-    inputs: &net::ProjectionInputs,
+    inputs: &net::ProjectionInputs<'_>,
     result: &mut PlanningResult,
 ) -> Result<(), PlanError> {
     let dependencies = index(snapshot, result, &inputs.requirement_keys)?;
@@ -228,7 +228,14 @@ pub(crate) fn run(
     for floor in &inputs.hard_floors {
         safety::report(floor, snapshot.as_of_date, &dates, &assignments, result)?;
     }
-    recommend::run(snapshot, calendars, &assignments, result);
+    recommend::run(
+        snapshot,
+        calendars,
+        &assignments,
+        &dates,
+        &inputs.receipts,
+        result,
+    )?;
     Ok(())
 }
 

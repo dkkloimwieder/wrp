@@ -1,35 +1,30 @@
-//! Phase 1 messages from the final balances of one pool (sections 2 and 3.3).
+//! Messages and unassigned receipts from the final balances of one pool.
 
 use chrono::NaiveDate;
 
-use super::state::PoolState;
+use super::{UnassignedReceipt, state::PoolState};
 use crate::{
     Action, ActionMessage, ActionTarget, ItemPlanningPolicy, PlannedOrder, Requirement, SupplyKind,
     SupplyOccurrence,
 };
 
-/// Emit shortages, overdue releases, excess receipts and displaced receipts in that order.
-pub(super) fn run(
-    pool: &PoolState<'_>,
+/// Emit shortages and overdue releases. Leave receipt advice to propagation.
+pub(super) fn run<'a>(
+    pool: &PoolState<'a>,
     policy: &ItemPlanningPolicy,
     requirements: &[Requirement],
     orders: &[PlannedOrder],
     horizon: NaiveDate,
     actions: &mut Vec<ActionMessage>,
+    receipts: &mut Vec<UnassignedReceipt<'a>>,
 ) {
     if policy.phantom {
         return;
     }
     let item = &policy.item_id.0;
-    let mut review_uncertain = !orders.is_empty();
     for row in requirements {
         let open = pool.open_qty[&row.id];
-        if open.is_zero() {
-            continue;
-        }
-        // Held demand still warrants receipt review, but already has a hold message.
-        review_uncertain = true;
-        if policy.requires_engineering_def {
+        if open.is_zero() || policy.requires_engineering_def {
             continue;
         }
         actions.push(ActionMessage {
@@ -57,17 +52,6 @@ pub(super) fn run(
             ),
         });
     }
-    receipts(pool, horizon, review_uncertain, actions);
-}
-
-fn receipts(
-    pool: &PoolState<'_>,
-    horizon: NaiveDate,
-    review_uncertain: bool,
-    actions: &mut Vec<ActionMessage>,
-) {
-    // The balance map is in supply key order. Defer reviews until all excess is reported.
-    let mut reviews = Vec::new();
     for balance in pool.supplies.values() {
         let Some(receipt) = balance.receipt else {
             continue;
@@ -84,32 +68,14 @@ fn receipts(
         if scheduled_date.is_some_and(|date| date > horizon) {
             continue;
         }
-        let item = &receipt.node.item_id.0;
-        let (output, action, reason) = if balance.uncertain && review_uncertain {
-            (
-                &mut reviews,
-                Action::ReviewDisplacedReceipt,
-                format!("The uncertain receipt for item {item} could not cover demand."),
-            )
-        } else {
-            (
-                &mut *actions,
-                Action::ExcessWithinHorizon,
-                format!("The receipt for item {item} has {remaining} unassigned units."),
-            )
-        };
-        output.push(ActionMessage {
-            node: receipt.node.clone(),
-            target: receipt_target(receipt),
-            action,
+        receipts.push(UnassignedReceipt {
+            receipt,
+            quantity: remaining,
             scheduled_date,
-            suggested_date: None,
-            scheduled_qty: Some(remaining),
-            suggested_qty: None,
-            reason,
+            uncertain: balance.uncertain,
+            after_actions: actions.len(),
         });
     }
-    actions.append(&mut reviews);
 }
 
 /// Identifies an existing receipt in both netting and propagation messages.
@@ -137,7 +103,7 @@ mod tests {
         Action, ActionMessage, ActionTarget, ExtKey, LotSizingRule, OrderType, PlanError,
         PlanningMethod, PoolNodeKey, SupplyRef,
         fixture::{SnapshotBuilder, day},
-        net::tests::net,
+        plan,
     };
 
     fn buy(lead: u32) -> (SnapshotBuilder, PoolNodeKey) {
@@ -178,7 +144,7 @@ mod tests {
         let (mut b, item) = buy(2);
         b.sale(&item, 10, 2);
         let po = b.po(&item, 10, 30);
-        let result = net(&b.build())?;
+        let result = plan(&b.build())?;
         assert_eq!(result.planned_orders.len(), 1);
         assert_eq!(result.planned_orders[0].quantity, Decimal::TEN);
         assert_eq!(result.planned_orders[0].available_date, day(2));
@@ -204,7 +170,7 @@ mod tests {
         let mut snapshot = b.build();
         // A stale availability date must not replace the original receipt date.
         snapshot.supplies[0].available_date = Some(day(1));
-        let result = net(&snapshot)?;
+        let result = plan(&snapshot)?;
         assert_eq!(result.planned_orders.len(), 1);
         assert_eq!(result.planned_orders[0].quantity, Decimal::from(6));
         assert_eq!(result.actions.len(), 1);
@@ -224,7 +190,7 @@ mod tests {
     fn overdue_receipt_without_demand_is_excess() -> Result<(), PlanError> {
         let (mut b, item) = buy(2);
         let po = b.po(&item, 6, -2);
-        let result = net(&b.build())?;
+        let result = plan(&b.build())?;
         assert_eq!(result.actions.len(), 1);
         assert_message(
             &result.actions[0],
@@ -246,8 +212,10 @@ mod tests {
         let mut snapshot = b.build();
         snapshot.supplies[0].revised_eta = Some(day(3));
         snapshot.supplies[0].gr_processing_days = 2;
-        let result = net(&snapshot)?;
-        assert_eq!(result.actions.len(), 1);
+        let result = plan(&snapshot)?;
+        assert_eq!(result.actions.len(), 2);
+        assert_eq!(result.actions[1].action, Action::Defer);
+        assert_eq!(result.actions[1].target, result.actions[0].target);
         assert_message(
             &result.actions[0],
             &item,
@@ -273,7 +241,7 @@ mod tests {
         b.hard_inventory(&spare, 2);
         let mut snapshot = b.build();
         snapshot.sources[0].min_order_qty = Decimal::TEN;
-        let result = net(&snapshot)?;
+        let result = plan(&snapshot)?;
         assert_eq!(result.planned_orders.len(), 1);
         assert_eq!(result.planned_orders[0].quantity, Decimal::TEN);
         assert_eq!(result.actions.len(), 1);
@@ -305,7 +273,7 @@ mod tests {
                 policy.fixed_order_qty = Some(Decimal::TEN);
                 policy.reorder_point_qty = Some(Decimal::ONE);
             }
-            let result = net(&snapshot)?;
+            let result = plan(&snapshot)?;
             assert!(result.planned_orders.is_empty());
             assert_eq!(result.actions.len(), 3);
             for (index, qty, date) in [(0, 6, 3), (1, 2, 7)] {
@@ -342,7 +310,7 @@ mod tests {
         let second_excess = b.po(&item, 4, 30);
         let mut snapshot = b.build();
         snapshot.sources[0].max_order_qty = Some(Decimal::from(6));
-        let result = net(&snapshot)?;
+        let result = plan(&snapshot)?;
         assert_eq!(result.planned_orders.len(), 2);
         assert_eq!(result.actions.len(), 6);
         // Day 2 minus five lead days is Day -3. Both lots can start on Day 0.
@@ -374,7 +342,7 @@ mod tests {
             );
         }
         snapshot.supplies.reverse();
-        assert_eq!(net(&snapshot)?, result);
+        assert_eq!(plan(&snapshot)?, result);
         Ok(())
     }
 
@@ -392,7 +360,7 @@ mod tests {
         let release = b.po_release(&item, 2, 8);
         let po = b.po(&item, 1, 9);
 
-        let result = net(&b.build())?;
+        let result = plan(&b.build())?;
         let targets = [
             ActionTarget::PurchaseOrderLine(id(po)),
             ActionTarget::PurchaseOrderLineRelease(id(release)),
@@ -424,7 +392,7 @@ mod tests {
         let partial = b.po(&item, 9, -2);
         b.hard_allocation(&full, &sale, 2);
         b.hard_allocation(&partial, &sale, 4);
-        let result = net(&b.build())?;
+        let result = plan(&b.build())?;
         assert_eq!(result.planned_orders[0].quantity, Decimal::from(4));
         assert_eq!(result.actions.len(), 1);
         assert_message(
@@ -453,7 +421,7 @@ mod tests {
         let spare = b.po(&project, 9, 4);
         let mut snapshot = b.build();
         snapshot.policies[0].requires_engineering_def = true;
-        let result = net(&snapshot)?;
+        let result = plan(&snapshot)?;
         assert_eq!(result.actions.len(), 4);
         assert_message(
             &result.actions[0],
@@ -498,7 +466,7 @@ mod tests {
         b.po(&kit, 9, -2);
         let mut snapshot = b.build();
         snapshot.policies[0].phantom = true;
-        let result = net(&snapshot)?;
+        let result = plan(&snapshot)?;
         assert_eq!(result.requirements.len(), 1);
         assert!(result.actions.is_empty());
         Ok(())
