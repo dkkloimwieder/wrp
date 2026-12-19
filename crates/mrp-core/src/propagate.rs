@@ -413,10 +413,11 @@ impl Timing<'_> {
             }
             Self::Existing(receipt) => {
                 let (date, uncertain) = net::receipt_timing(receipt, as_of, calendars)?;
+                if uncertain {
+                    return Ok(Projected::Unknown);
+                }
                 if latest.is_none() {
-                    return Ok(date
-                        .filter(|_| !uncertain)
-                        .map_or(Projected::Unknown, Projected::On));
+                    return Ok(date.map_or(Projected::Unknown, Projected::On));
                 }
                 // Keep the original floor and honor a later revised ETA so propagation
                 // never promises availability earlier than netting did.

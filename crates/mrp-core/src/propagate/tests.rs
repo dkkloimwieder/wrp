@@ -487,6 +487,34 @@ fn commitments_use_frozen_floors_and_original_durations() -> Result<(), PlanErro
 }
 
 #[test]
+fn overdue_work_order_with_stocked_input_keeps_its_reservation_undated() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let product = b.item("product");
+    let part = b.item("part");
+    b.buy(&product, 1);
+    b.buy(&part, 1);
+    let job = b.work_order(&product, 1, -2, -1, Some(0));
+    let input = b.work_order_input(&job, &part, 1, -2);
+    let stock = b.free_stock(&part, 1);
+    let sale = b.sale(&product, 1, 0);
+    let lock = b.hard_allocation(&job, &sale, 1);
+    let mut snapshot = b.build();
+    // Extraction retains the nominal availability even for an overdue job.
+    snapshot.supplies[0].available_date = Some(day(-1));
+
+    let result = project(&snapshot)?;
+    assert_eq!(only_peg(&result, &input).supply, stock);
+    let peg = only_peg(&result, &sale);
+    assert_eq!(peg.supply, job);
+    assert_eq!(peg.allocation_line_id, Some(lock));
+    assert_eq!(peg.pegged_qty, 1.into());
+    assert_unknown(&result, &sale);
+    assert_eq!(result.actions.len(), 1);
+    assert_late_component(&result.actions[0], work_target(&job), &product, -1, None, 1);
+    Ok(())
+}
+
+#[test]
 fn no_inputs_anchor_at_netting_date_including_revised_eta_and_gr() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("part");
