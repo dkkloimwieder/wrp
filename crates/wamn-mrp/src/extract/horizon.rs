@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use chrono::NaiveDate;
-use mrp_core::{NodeKey, PlanningSnapshot, graph, schedule::CalendarIndex};
+use chrono::{Days, NaiveDate};
+use mrp_core::{LotSizingRule, NodeKey, PlanningSnapshot, graph, schedule::CalendarIndex};
 
 use crate::{Error, error};
 
@@ -85,6 +85,20 @@ pub(super) fn calculate(snapshot: &PlanningSnapshot) -> Result<NaiveDate, Error>
                         route.demand_limit(date.max(order.release_date), processing)
                     }),
                 });
+            }
+            // A POQ lot starting at t sees demand through t + W - 1, in calendar days.
+            // Carry both bounds forward so parent releases can fill that window.
+            if policy.lot_sizing_rule == LotSizingRule::Poq
+                && let Some(days) = policy.period_order_days
+            {
+                let extra = Days::new(days.saturating_sub(1).into());
+                end.at_boundary = end
+                    .at_boundary
+                    .checked_add_days(extra)
+                    .ok_or_else(error::horizon)?;
+                end.after_boundary = end
+                    .after_boundary
+                    .and_then(|date| date.checked_add_days(extra));
             }
         }
         latest = latest.latest(end);

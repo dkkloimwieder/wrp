@@ -49,6 +49,75 @@ async fn compare_plans(pool: &PgPool, last_need: i32) -> TestResult<PlanningResu
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn poq_includes_next_day_demand_across_the_display_boundary(pool: PgPool) -> TestResult {
+    let f = receiving(&pool, 127).await?;
+    let item = f.item("gear").await?;
+    f.buy(item, 0).await?;
+    sqlx::query(
+        "UPDATE item_planning_policy SET lot_sizing_rule = 'poq', period_order_days = 2
+         WHERE item_id = $1",
+    )
+    .bind(item)
+    .execute(&pool)
+    .await?;
+    let so = f.sales_order("so").await?;
+    f.sales_line(so, 1, item, 8, 0, 1).await?;
+    f.sales_line(so, 2, item, 6, 0, 2).await?;
+
+    let mut options = ExtractOptions::new(snapshot_at());
+    options.display_horizon_days = 1;
+    let short = extract(&pool, &options).await?.snapshot;
+    options.display_horizon_days = 2;
+    let long = extract(&pool, &options).await?.snapshot;
+    let expected = plan(&long)?;
+    assert_eq!(expected.planned_orders.len(), 1);
+    assert_eq!(expected.planned_orders[0].release_date, day(1));
+    assert_eq!(expected.planned_orders[0].quantity, 14.into());
+    let result = plan(&short)?;
+    assert_eq!(
+        result.planned_orders[0].quantity,
+        expected.planned_orders[0].quantity
+    );
+    assert_eq!(result, expected);
+    assert_eq!(short.calc_horizon_date, day(2));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn component_poq_window_includes_the_parent_poq_lot(pool: PgPool) -> TestResult {
+    let f = receiving(&pool, 127).await?;
+    let parent = f.item("assembly").await?;
+    let part = f.item("part").await?;
+    let bom = f.bom("assembly", parent).await?;
+    f.component(bom, 1, part, 1, 0).await?;
+    f.make(parent, bom, 1).await?;
+    f.buy(part, 1).await?;
+    sqlx::query("UPDATE item_planning_policy SET lot_sizing_rule = 'poq', period_order_days = 2")
+        .execute(&pool)
+        .await?;
+    let so = f.sales_order("so").await?;
+    f.sales_line(so, 1, part, 8, 0, 2).await?;
+    f.sales_line(so, 2, parent, 6, 0, 4).await?;
+    f.sales_line(so, 3, parent, 1, 0, 5).await?;
+
+    // The D1 purchase covers D2 and D3. The D3 make consumes seven parts
+    // because its own POQ window covers customer demand on D4 and D5.
+    let mut options = ExtractOptions::new(snapshot_at());
+    options.display_horizon_days = 1;
+    let snapshot = extract(&pool, &options).await?.snapshot;
+    let result = plan(&snapshot)?;
+    let purchase = result
+        .planned_orders
+        .iter()
+        .find(|o| o.order_type == OrderType::Purchase)
+        .ok_or("missing component purchase")?;
+    assert_eq!(purchase.release_date, day(1));
+    assert_eq!(purchase.quantity, 15.into());
+    assert_eq!(snapshot.calc_horizon_date, day(5));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn vendor_finishes_friday_and_receiving_waits_until_monday(pool: PgPool) -> TestResult {
     let mut f = receiving(&pool, MON_TUE).await?;
     let vendor = f.calendar("vendor", MON_FRI).await?;
