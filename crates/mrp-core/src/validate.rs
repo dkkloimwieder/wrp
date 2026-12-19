@@ -361,7 +361,7 @@ fn validate_enabled_supply(
         None if required.is_none() => return Ok(()),
         None | Some(EnabledSupply::PlannedOrder(_)) => return Err(invalid()),
     };
-    if required.is_some_and(|expected| expected != kind)
+    if required != Some(kind)
         || !supplies.contains_key(&SupplyRef::External {
             kind,
             id: id.clone(),

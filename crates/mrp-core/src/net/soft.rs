@@ -1,6 +1,6 @@
 //! Chronological assignment and replenishment (section 4.3, item 4).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use chrono::NaiveDate;
@@ -109,7 +109,7 @@ pub(super) fn run(
                         date,
                         &result.requirements[i + 1..requirements.end],
                         pool,
-                        (0, 0),
+                        (0, Decimal::ZERO),
                     )?,
                     Trigger {
                         node: &requirement.node,
@@ -159,7 +159,8 @@ impl Need<'_> {
         limit: Option<NaiveDate>,
     ) -> Result<(), PlanError> {
         while self.open > Decimal::ZERO {
-            let queue = if pool.future_receipt_first(self.requirement) {
+            let future = pool.future_receipt_first(self.requirement);
+            let queue = if future {
                 &mut pool.beyond_horizon
             } else {
                 &mut pool.queue
@@ -171,11 +172,15 @@ impl Need<'_> {
             if limit.is_some_and(|day| balance.netting_date > Some(day)) {
                 break;
             }
-            self.take(key, balance)?;
+            let quantity = self.take(key, balance)?;
+            let retained = pool.future_inputs.contains(&self.requirement.id);
+            if retained && !future && balance.netting_date <= Some(self.requirement.need_date) {
+                pool.retained_depletion = qty::checked_add(pool.retained_depletion, quantity)?;
+            }
             // Explosion uses the whole lot. The first regular peg in need order
             // sets its priority, even when part of the refill stays in reserve.
             if let SupplyRef::Planned(id) = key {
-                if pool.future_inputs.contains(&self.requirement.id) {
+                if retained {
                     self.retained_orders
                         .insert(EnabledSupply::PlannedOrder(*id));
                 }
@@ -192,7 +197,11 @@ impl Need<'_> {
         Ok(())
     }
 
-    fn take(&mut self, key: &SupplyRef, supply: &mut SupplyBalance<'_>) -> Result<(), PlanError> {
+    fn take(
+        &mut self,
+        key: &SupplyRef,
+        supply: &mut SupplyBalance<'_>,
+    ) -> Result<Decimal, PlanError> {
         let quantity = self.open.min(supply.remaining_qty);
         assert!(
             quantity > Decimal::ZERO && !supply.uncertain,
@@ -212,7 +221,7 @@ impl Need<'_> {
                 .netting_date
                 .is_some_and(|date| date > self.requirement.need_date),
         });
-        Ok(())
+        Ok(quantity)
     }
 }
 
@@ -314,27 +323,34 @@ impl Replenishment<'_> {
         // Count free receipts through the refill due date, leaving them
         // available to subsequent needs and out of the POQ lookahead.
         let mut gap = policy.safety_stock_qty;
-        let mut net_through =
-            |limit, queue: &VecDeque<SupplyRef>, counted: &mut usize| -> Result<bool, PlanError> {
-                while let Some(key) = queue.get(*counted) {
-                    let balance = &pool.supplies[key];
-                    if balance.netting_date > Some(limit) {
-                        break;
-                    }
-                    *counted += 1;
-                    if balance.remaining_qty >= gap {
-                        return Ok(true);
-                    }
-                    gap = qty::checked_sub(gap, balance.remaining_qty)?;
-                }
-                Ok(false)
-            };
-        // Later independent receipts are eligible only through the need date.
+        let mut credited = Decimal::ZERO;
+        for receipt in pool.future_floor_receipts() {
+            let (key, amount) = receipt?;
+            if pool.supplies[key].netting_date > Some(day) {
+                break;
+            }
+            if amount >= gap {
+                return Ok(());
+            }
+            gap = qty::checked_sub(gap, amount)?;
+            credited = qty::checked_add(credited, amount)?;
+        }
         let mut counted = 0;
-        let mut counted_future = 0;
-        if net_through(day, &pool.queue, &mut counted)?
-            || net_through(day, &pool.beyond_horizon, &mut counted_future)?
-        {
+        let mut net_through = |limit| -> Result<bool, PlanError> {
+            while let Some(key) = pool.queue.get(counted) {
+                let balance = &pool.supplies[key];
+                if balance.netting_date > Some(limit) {
+                    break;
+                }
+                counted += 1;
+                if balance.remaining_qty >= gap {
+                    return Ok(true);
+                }
+                gap = qty::checked_sub(gap, balance.remaining_qty)?;
+            }
+            Ok(false)
+        };
+        if net_through(day)? {
             return Ok(());
         }
         let earliest = self
@@ -345,7 +361,7 @@ impl Replenishment<'_> {
         } else {
             self.schedule(day)?
         };
-        if net_through(schedule.available_date, &pool.queue, &mut counted)? {
+        if net_through(schedule.available_date)? {
             return Ok(());
         }
         self.propose(
@@ -356,7 +372,7 @@ impl Replenishment<'_> {
                 day,
                 &plan.result.requirements[following],
                 pool,
-                (counted, counted_future),
+                (counted, credited),
             )?,
             Trigger {
                 node,
@@ -376,7 +392,7 @@ impl Replenishment<'_> {
         day: NaiveDate,
         following: &[Requirement],
         pool: &PoolState<'_>,
-        (counted, counted_future): (usize, usize),
+        (counted, mut credited): (usize, Decimal),
     ) -> Result<Vec<Decimal>, PlanError> {
         let policy = self.policy;
         match policy.lot_sizing_rule {
@@ -404,7 +420,6 @@ impl Replenishment<'_> {
                 let mut future = pool
                     .beyond_horizon
                     .iter()
-                    .skip(counted_future)
                     .map(|key| {
                         let balance = &pool.supplies[key];
                         (balance.netting_date, balance.remaining_qty)
@@ -429,6 +444,10 @@ impl Replenishment<'_> {
                             && let Some((date, left)) = future.peek_mut()
                             && *date <= Some(row.need_date)
                         {
+                            // A refill can credit only part of a receipt.
+                            let used = credited.min(*left);
+                            credited = qty::checked_sub(credited, used)?;
+                            *left = qty::checked_sub(*left, used)?;
                             let take = open.min(*left);
                             open = qty::checked_sub(open, take)?;
                             *left = qty::checked_sub(*left, take)?;

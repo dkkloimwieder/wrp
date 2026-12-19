@@ -199,16 +199,20 @@ pub(crate) fn run<'a>(
                 explode::run(&mut plan, &pool, new_orders, &catalog, &graph.nodes[node])?;
             }
             if report_floor && let Some(node) = common {
+                let mut unassigned: Vec<_> = pool
+                    .queue
+                    .iter()
+                    .map(|key| (key.clone(), pool.supplies[key].remaining_qty))
+                    .collect();
+                for receipt in pool.future_floor_receipts() {
+                    let (key, amount) = receipt?;
+                    unassigned.push((key.clone(), amount));
+                }
                 hard_floors.push(HardFloor {
                     node,
                     quantity: policy.safety_stock_qty,
                     requirements: requirements.clone(),
-                    unassigned: pool
-                        .queue
-                        .iter()
-                        .chain(&pool.beyond_horizon)
-                        .map(|key| (key.clone(), pool.supplies[key].remaining_qty))
-                        .collect(),
+                    unassigned,
                 });
             }
             actions::run(
@@ -395,7 +399,7 @@ mod tests {
     use super::{run, state};
     use crate::{
         Action, DemandRef, ExtKey, NodeKey, OpeningStock, PlanError, PlanningResult,
-        PlanningSnapshot, PoolNodeKey, ProposalId, ReqId,
+        PlanningSnapshot, PoolNodeKey, ProposalId, ReqId, SafetyStockPolicy, TriggerKind,
         fixture::{SnapshotBuilder, day},
         graph, qty,
         schedule::CalendarIndex,
@@ -431,6 +435,73 @@ mod tests {
             site_location_id: key.site_location_id.clone(),
         };
         &nodes[&node][&key.demand_pool_id]
+    }
+
+    #[test]
+    fn u1_unrelated_job_still_needs_one_motor_refill() -> Result<(), PlanError> {
+        check_motor_floor(2)
+    }
+
+    #[test]
+    fn u1_ordinary_sale_keeps_its_motor_refill_on_the_cutoff_date() -> Result<(), PlanError> {
+        check_motor_floor(1)
+    }
+
+    fn check_motor_floor(ordinary_day: i32) -> Result<(), PlanError> {
+        let mut b = SnapshotBuilder::default();
+        let pump = b.item("pump");
+        let motor = b.item("motor");
+        b.buy(&pump, 0);
+        b.buy(&motor, 0);
+        let stock = b.free_stock(&motor, 2);
+        let po = b.po(&motor, 2, 2);
+        let sale = b.sale(&pump, 1, 1);
+        let job = b.work_order(&pump, 1, 2, 3, Some(1));
+        b.hard_allocation(&job, &sale, 1);
+        b.work_order_input(&job, &motor, 1, 2);
+        if ordinary_day == 1 {
+            b.sale(&motor, 1, 1);
+        } else {
+            let later = b.sale(&pump, 1, 4);
+            let other = b.work_order(&pump, 1, 2, 3, Some(1));
+            b.hard_allocation(&other, &later, 1);
+            b.work_order_input(&other, &motor, 1, 2);
+        }
+        let mut s = b.build();
+        s.display_horizon_date = day(1);
+        s.calc_horizon_date = day(1);
+        s.policies[1].safety_stock_qty = Decimal::TWO;
+        s.policies[1].safety_stock_policy = SafetyStockPolicy::Hard;
+
+        validate(&s)?;
+        let (result, inputs) = run(&s, &graph::build(&s)?, &CalendarIndex::new(&s)?)?;
+        assert_eq!(
+            result.peggings.iter().filter(|p| p.supply == stock).count(),
+            2
+        );
+        let refills: Vec<_> = result
+            .proposals(&motor)
+            .map(|lot| (lot.trigger_kind, lot.available_date, lot.quantity))
+            .collect();
+        // The D1 refill alone cannot show how much of the D2 PO the hard floor counts.
+        let credit: Decimal = inputs.hard_floors[0]
+            .unassigned
+            .iter()
+            .filter(|(key, _)| key == &po)
+            .map(|(_, qty)| *qty)
+            .sum();
+        assert_eq!(
+            (refills, credit),
+            (
+                vec![(
+                    TriggerKind::SafetyStockRefill,
+                    day(ordinary_day),
+                    Decimal::ONE
+                )],
+                Decimal::ONE
+            )
+        );
+        Ok(())
     }
 
     #[test]

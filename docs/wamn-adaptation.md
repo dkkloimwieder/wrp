@@ -86,7 +86,7 @@ The planner cannot recover rows that the caller omits.
 - Demand. Default 41 keeps positive residual forecasts on their original dates from `as_of_date - forecast_consume_back_days` through `calc_horizon_date`. Older and later buckets only affect matching. Zero buckets, project forecasts and fulfilled sales add no demand.
 - Reservations. Database extraction withholds stock for sales beyond the cutoff. If a direct caller supplies an explicit hard allocation for a later sale, the planner retains that requirement and its assignment.
 - Future orders. From current demand, follow matched hard allocations through work orders and transfers awaiting dispatch. Include outstanding inputs and reservations at every level. Goods in transit need no further origin stock.
-- Future supply. Follow hard allocations from demand inside the horizon through work order inputs and transfer dispatches. Include the inputs of planned orders pegged to these needs. Through each retained need date, count dependable purchases, purchase commitments and goods in transit for that need and the pool's safety stock. Keep receipts beyond the cutoff out of ordinary matching and reorder calculations.
+- Future supply. Follow hard allocations from demand inside the horizon through work order inputs and transfer dispatches. Include the inputs of planned orders pegged to these needs. Through each retained need date, count dependable purchases, purchase commitments and goods in transit for that need and the pool's safety stock. For safety stock, cap this credit at the free stock consumed by retained needs. Keep receipts beyond the cutoff out of ordinary matching and reorder calculations.
 
 ## Preserve output and quantities
 

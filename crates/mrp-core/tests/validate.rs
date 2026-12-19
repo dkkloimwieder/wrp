@@ -913,6 +913,44 @@ fn allocation_must_be_positive() {
 }
 
 #[test]
+fn u2_future_sale_cannot_enable_a_reserved_job() {
+    let mut b = SnapshotBuilder::default();
+    let a = b.item("A");
+    let motor = b.item("motor");
+    b.buy(&a, 0);
+    let sale = b.sale(&a, 1, 1);
+    let job = b.work_order(&a, 1, 2, 3, Some(1));
+    b.hard_allocation(&job, &sale, 1);
+    let ordinary = b.sale(&motor, 2, 2);
+    let stock = b.hard_inventory(&motor, 1);
+    b.hard_allocation(&stock, &ordinary, 1);
+    b.po(&motor, 1, 2);
+    let mut s = b.build();
+    s.display_horizon_date = day(1);
+    s.calc_horizon_date = day(1);
+    s.policies[1].planning_method = PlanningMethod::None;
+    s.demands[1].enables_supply = Some(EnabledSupply::WorkOrder(s.supplies[0].id.clone()));
+
+    invalid(&s, "enables_supply");
+}
+
+#[test]
+fn u2_sales_releases_and_forecasts_cannot_enable_a_job() {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("motor");
+    b.buy(&item, 0);
+    b.work_order(&item, 1, 2, 3, Some(1));
+    b.sales_release(&item, 1, 2);
+    b.forecast(&item, 1, 2);
+    let mut s = b.build();
+    for i in 0..2 {
+        s.demands[i].enables_supply = Some(EnabledSupply::WorkOrder(s.supplies[0].id.clone()));
+        invalid(&s, "enables_supply");
+        s.demands[i].enables_supply = None;
+    }
+}
+
+#[test]
 fn enabled_supply_requires_matching_kind_and_id() {
     let mut s = transfer();
     s.demands[0].enables_supply = Some(EnabledSupply::TransferAwaitingDispatch(key("missing")));
