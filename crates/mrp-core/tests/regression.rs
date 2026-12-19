@@ -3,9 +3,10 @@
 //! Unless stated otherwise, all days are working days and goods processing takes zero days.
 
 use mrp_core::{
-    Action, ActionMessage, ActionTarget, AllocationKind, DemandRef, ExtKey, LotSizingRule,
-    OrderType, PlanError, PlannedOrder, PlanningMethod, PlanningResult, PlanningSnapshot,
-    PoolNodeKey, Requirement, SafetyStockPolicy, SupplyKind, SupplyRef, TriggerKind,
+    Action, ActionMessage, ActionTarget, AllocationKind, DemandRef, EnabledSupply, ExtKey,
+    LotSizingRule, OrderType, PlanError, PlannedOrder, PlanningMethod, PlanningResult,
+    PlanningSnapshot, PoolNodeKey, Requirement, SafetyStockPolicy, SupplyKind, SupplyRef,
+    TriggerKind,
     fixture::{SnapshotBuilder, day, normalize},
     plan,
 };
@@ -1282,6 +1283,75 @@ fn defer_checks_the_hard_floor_until_suggested_availability() -> Result<(), Plan
     s.supplies[1].available_date = Some(day(2));
     let unsafe_move = plan_in_both_orders(&s)?;
     assert_eq!(unsafe_move.actions_by_kind(Action::Defer).count(), 0);
+    Ok(())
+}
+
+#[test]
+fn x3_defer_of_a_retained_job_preserves_excess_above_the_hard_floor() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let motor = b.item("motor");
+    let pump = b.item("pump");
+    let gear = b.item("gear");
+    b.buy(&motor, 1);
+    b.buy(&pump, 1);
+    b.buy(&gear, 1);
+    b.free_stock(&motor, 1);
+    let retained = b.work_order(&motor, 1, 2, 2, Some(0));
+    let sale = b.sale(&pump, 1, 1);
+    let pump_job = b.work_order(&pump, 1, 5, 6, Some(1));
+    b.hard_allocation(&pump_job, &sale, 1);
+    let need = b.work_order_input(&pump_job, &motor, 1, 5);
+    let unused = b.work_order(&motor, 1, 1, 1, Some(0));
+    let input = b.work_order_input(&unused, &gear, 1, 1);
+    let purchase = b.po(&gear, 1, 3);
+    let lock = b.hard_allocation(&purchase, &input, 1);
+    let mut s = b.build();
+    s.display_horizon_date = day(1);
+    s.calc_horizon_date = day(1);
+    s.retained_orders
+        .insert(EnabledSupply::WorkOrder(external_id(&retained)));
+    s.policies[0].safety_stock_qty = Decimal::ONE;
+    s.policies[0].safety_stock_policy = SafetyStockPolicy::Hard;
+
+    let result = plan_in_both_orders(&s)?;
+    let row = assert_coverage(&result, &need, 5, 1, [1, 0, 0], Some(2), false);
+    assert_pegs(&result, row, &[(&retained, 1, OnTime(2), None)]);
+    let row = assert_coverage(&result, &input, 1, 1, [0, 1, 0], Some(3), true);
+    assert_pegs(&result, row, &[(&purchase, 1, Late(3), Some(&lock))]);
+    let unused_job = ActionTarget::WorkOrder(external_id(&unused));
+    let Some(delay) = result
+        .actions_by_kind(Action::LateComponent)
+        .find(|action| action.target == unused_job)
+    else {
+        unreachable!("the D1 motor job must report the input delay");
+    };
+    assert_eq!(delay.suggested_date, Some(day(3)));
+    let defers: Vec<_> = result.actions_by_kind(Action::Defer).collect();
+    assert_eq!(defers.len(), 1);
+    assert_action(
+        defers[0],
+        Action::Defer,
+        ActionTarget::WorkOrder(external_id(&retained)),
+        1,
+        Some(2),
+        Some(5),
+    );
+    let excess: Vec<_> = result
+        .actions_by_kind(Action::ExcessWithinHorizon)
+        .collect();
+    assert_eq!(
+        excess.len(),
+        1,
+        "the unused motor job has one excess unit on D3"
+    );
+    assert_action(
+        excess[0],
+        Action::ExcessWithinHorizon,
+        unused_job,
+        1,
+        Some(1),
+        None,
+    );
     Ok(())
 }
 

@@ -161,7 +161,7 @@ fn reschedule(
         if available == need {
             continue;
         }
-        let Some((scheduled, suggested)) =
+        let Some((scheduled, suggested, netting_date)) =
             receipt_dates(receipt, snapshot.as_of_date, calendars, available, need)
         else {
             continue;
@@ -182,9 +182,10 @@ fn reschedule(
             {
                 continue;
             }
-            // Only unreserved units support the floor. Each defer must leave
-            // enough stock even if the planner follows all earlier advice.
+            // Only unreserved units in the ordinary queue support the floor.
+            // A later projection does not change which receipts entered it.
             if let Some(margin) = margins.get_mut(node)
+                && netting_date <= snapshot.calc_horizon_date
                 && receipt.remaining_qty > reserved
             {
                 // The deferred units can support the floor as soon as processing ends.
@@ -396,7 +397,7 @@ fn receipt_dates(
     calendars: &CalendarIndex<'_>,
     available: NaiveDate,
     need: NaiveDate,
-) -> Option<(NaiveDate, NaiveDate)> {
+) -> Option<(NaiveDate, NaiveDate, NaiveDate)> {
     let physical = receipt.revised_eta.or(receipt.fixed_receipt_date)?;
     let site = calendars.site(&receipt.node.site_location_id).ok()?;
     let processing = receipt.gr_processing_days;
@@ -418,5 +419,5 @@ fn receipt_dates(
         let deadline = receipt_by(&site, need, processing).ok()?;
         site.next_working_day(deadline.max(as_of)).ok()?
     };
-    Some((scheduled, suggested))
+    Some((scheduled, suggested, nominal?))
 }

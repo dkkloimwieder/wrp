@@ -275,6 +275,55 @@ fn firmed_transfer_needs_a_known_dispatch_site() -> Result<(), PlanError> {
 }
 
 #[test]
+fn x4_retained_transfer_commitment_needs_origin_demand() -> Result<(), PlanError> {
+    check_retained_dispatch(SupplyKind::Commitment)
+}
+
+#[test]
+fn x4_retained_transfer_awaiting_dispatch_needs_origin_demand() -> Result<(), PlanError> {
+    check_retained_dispatch(SupplyKind::TransferAwaitingDispatch)
+}
+
+fn check_retained_dispatch(kind: SupplyKind) -> Result<(), PlanError> {
+    let mut f = SnapshotBuilder::default();
+    let pump = f.item("pump");
+    let motor = f.item("motor");
+    let calendar = f.calendar(127);
+    let site = f.site(&calendar);
+    let origin = f.item_at("motor", &site);
+    f.buy(&pump, 1);
+    f.buy(&origin, 1);
+    f.transfer(&motor, &site, 1);
+    let sale = f.sale(&pump, 1, 1);
+    let job = f.work_order(&pump, 1, 2, 3, Some(1));
+    f.hard_allocation(&job, &sale, 1);
+    f.work_order_input(&job, &motor, 1, 2);
+    if kind == SupplyKind::Commitment {
+        let transfer = f.commitment(&motor, 1, 2, OrderType::Transfer);
+        f.commitment_line(&transfer, &origin, 1, 1);
+    } else {
+        f.transfer_awaiting_dispatch("line", &motor, &site, 1, 1, 2);
+    }
+    let mut s = f.build();
+    s.display_horizon_date = day(1);
+    s.calc_horizon_date = day(1);
+    s.supplies[1].src_site_location_id = Some(site);
+    let Some(order) = s.supplies[1].dependent_order() else {
+        unreachable!("the transfer must depend on dispatch");
+    };
+    s.retained_orders.insert(order);
+    validate(&s)?;
+    let Some(mut dispatch) = s.demands.pop() else {
+        unreachable!("the fixture must include an origin requirement");
+    };
+    invalid(&s, "retained transfer dispatch");
+    dispatch.node = motor;
+    s.demands.push(dispatch);
+    invalid(&s, "retained transfer dispatch");
+    Ok(())
+}
+
+#[test]
 fn fixed_lot_must_be_positive_if_present() {
     let mut s = purchase();
     s.policies[0].fixed_order_qty = Some(Decimal::ZERO);

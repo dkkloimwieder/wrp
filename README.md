@@ -7,7 +7,7 @@ Material requirements planning (MRP) determines what to buy, make or move and on
 ## Status
 
 This proof of concept (POC) implements Phase 1 and Phase 2 of the [MRP document](docs/plan/wamn_mrp_v2_3.md). Phase 3 and WASM fall outside its scope. PostgreSQL tables stand in for the [WAMN base catalog](docs/plan/wamn_schema_v0_101.md).
-The workspace contains 801 tests. The [regression suite](#regression-suite) covers 29 numbered scenarios and the fixes from the first external review and its follow-up.
+The workspace contains 806 tests. The [regression suite](#regression-suite) covers 29 numbered scenarios and the fixes from the first external review and its follow-up.
 
 ## Quick start
 
@@ -213,7 +213,7 @@ Include matching sales and buckets through the calculation cutoff plus each poli
 
 ## Regression suite
 
-`cargo test -- --list` lists 433 tests in `mrp-core` and 368 in `wamn-mrp`. These counts include five documentation tests.
+`cargo test -- --list` lists 436 tests in `mrp-core` and 370 in `wamn-mrp`. These counts include five documentation tests.
 These groups cover the first external review and the final corrections.
 
 - Planning. `plan` and `propagate` cover priority for each split lot, stock for overdue operations and production time without material inputs. `regression` covers deferrals across weekends, safety stock until deferred availability and displaced receipts through conversion.
@@ -441,6 +441,8 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 - The plan assumes unlimited capacity, fixed lead times and one effective route. It reports delays without repeating the planning pass.
 - Retention. The engine cannot prune a terminal run with output rows. The guards protect immutable output without a blanket `DELETE` exception.
 - Future work orders. Beyond the cutoff, extraction follows hard allocations from current demand and retains the inputs of eligible production and transfer receipts. Other future reservations still withhold supply. A cancelled allocation cannot hide a required input whose gross quantity rounds to zero.
+- Needs created during planning. A reserved pump needs a motor on D2. Extraction cannot predict the gear demand from a proposed motor job. With a D1 cutoff, the planner proposes a gear because the snapshot lacks the existing gear job's steel input. With a D5 cutoff, it uses the existing job and the steel in stock.
+- Inputs of unused jobs. A D2 purchase covers a retained D3 motor need. A D3 motor job still needs a gear. The planner proposes that gear with either a D1 or a D3 cutoff. Extraction keeps the job's demand to avoid repeating the planner's supply matching.
 - Overdue operations. Opening stock counts as on time for input coverage, and its peg stays undated. For job completion, the planner counts working days from the input need date to Day 0 as delay.
 - Scrap exhaustion. An order calls for 10 outputs and 11 gross input units. After the plant builds 5 outputs and consumes all 11 input units, the remaining 5 outputs show zero input demand. If the job needs more material, record it on the work order.
 - The lot splitter rejects more than 10,000 lots per split.

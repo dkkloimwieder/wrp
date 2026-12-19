@@ -418,6 +418,12 @@ fn supply_balances<'a>(
             (node, qty),
         );
     }
+    let dispatches: BTreeSet<_> = snapshot
+        .demands
+        .iter()
+        .filter_map(|d| Some((d.enables_supply.as_ref()?, &d.node.site_location_id)))
+        .filter(|(order, _)| snapshot.retained_orders.contains(*order))
+        .collect();
     for ((kind, id), receipt) in receipts {
         if matches!(kind, SupplyKind::Inventory | SupplyKind::PlannedOrder) {
             return Err(error::invalid_snapshot("supply kind", id));
@@ -429,6 +435,14 @@ fn supply_balances<'a>(
             && receipt.commitment_order_type == Some(OrderType::Transfer));
         if let Some(origin) = &receipt.src_site_location_id {
             calendars.site(origin)?;
+            // A retained job can have no inputs. A transfer still needs dispatch.
+            if transfer
+                && let Some(order) = receipt.dependent_order()
+                && snapshot.retained_orders.contains(&order)
+                && !dispatches.contains(&(&order, origin))
+            {
+                return Err(error::invalid_snapshot("retained transfer dispatch", id));
+            }
         } else if transfer {
             return Err(error::missing_calendar("dispatch site", id));
         }

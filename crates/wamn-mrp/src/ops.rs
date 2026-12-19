@@ -841,7 +841,11 @@ async fn group_consumptions(
         let mut base_qty = Decimal::ZERO;
         for (unit, quantity) in amounts {
             let qty = posting_quantity(db, input_line_id, input.item_id, quantity, unit).await?;
-            base_qty = base_qty.checked_add(qty).ok_or_else(error::quantity)?;
+            base_qty = qty::checked_add(base_qty, qty).map_err(|_| {
+                error::posting_quantity(format_args!(
+                    "work order input {input_line_id}, inventory {inventory_id}, {base_qty} + {qty} base units"
+                ))
+            })?;
         }
         groups.push(ConsumptionGroup {
             input_line_id,
@@ -889,7 +893,12 @@ async fn consume_input(
     let mut total = Decimal::ZERO;
     for c in line {
         withdraw(db, order, c, at).await?;
-        total = total.checked_add(c.base_qty).ok_or_else(error::quantity)?;
+        total = qty::checked_add(total, c.base_qty).map_err(|_| {
+            error::posting_quantity(format_args!(
+                "work order input {}, {total} + {} base units",
+                c.input_line_id, c.base_qty
+            ))
+        })?;
     }
     // Only the line total must be representable in the input unit.
     let first = &line[0];

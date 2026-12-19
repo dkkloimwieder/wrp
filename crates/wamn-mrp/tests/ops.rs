@@ -916,6 +916,59 @@ async fn build_rejects_inexact_output_and_input_movements(pool: PgPool) -> TestR
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn build_rejects_inexact_consumption_total_on_one_inventory_row(pool: PgPool) -> TestResult {
+    check_inexact_consumption_total(&pool, false).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn build_rejects_inexact_consumption_total_across_inventory_rows(pool: PgPool) -> TestResult {
+    check_inexact_consumption_total(&pool, true).await
+}
+
+async fn check_inexact_consumption_total(pool: &PgPool, separate_stock: bool) -> TestResult {
+    let mut a = assembly(pool).await?;
+    sqlx::query("UPDATE inventory SET quantity = 11 WHERE id = $1")
+        .bind(&a.request.consumptions[0].inventory_id)
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE unit_of_measure SET conversion_rate = 1e-28 WHERE id = $1")
+        .bind(a.f.case)
+        .execute(pool)
+        .await?;
+
+    // Both movements are exact. Their sum of 10 + 1e-28 cannot fit Decimal.
+    a.request.consumptions[0].quantity = Decimal::TEN;
+    let mut tiny = a.request.consumptions[0].clone();
+    tiny.quantity = Decimal::ONE;
+    tiny.uom_id = a.f.case;
+    let mut expected = vec![Decimal::from(11)];
+    if separate_stock {
+        // Each withdrawal now fits its stock unit. Only the input total fails.
+        a.f.uom = a.f.case;
+        tiny.inventory_id = a.f.stock("tiny", a.motor, 1).await?;
+        expected.push(Decimal::ONE);
+    }
+    a.request.consumptions.push(tiny);
+    let result = post_build(pool, a.request).await;
+    let stored: (Decimal, Decimal, Vec<Decimal>) = sqlx::query_as(
+        "SELECT built_quantity, consumed_quantity, ARRAY(SELECT quantity FROM inventory ORDER BY id)
+         FROM work_order CROSS JOIN work_order_operation_line",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        stored,
+        (Decimal::ZERO, Decimal::ZERO, expected),
+        "{result:?}"
+    );
+    assert!(
+        result.as_ref().is_err_and(Error::is_invalid_quantity),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn build_combines_one_and_eleven_pieces_from_separate_stock_into_one_case(
     pool: PgPool,
 ) -> TestResult {
