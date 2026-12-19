@@ -237,6 +237,75 @@ async fn case_line_accepts_only_exact_receipts_and_preserves_totals(pool: PgPool
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn receipt_rejects_an_inexact_product_with_an_eleven_place_rate(pool: PgPool) -> TestResult {
+    let p = purchase(&pool).await?;
+    sqlx::query("UPDATE unit_of_measure SET conversion_rate = 0.99999999999 WHERE id = $1")
+        .bind(p.f.case)
+        .execute(&pool)
+        .await?;
+    let quantity = Decimal::from_str_exact("999999999999.999999")?;
+    sqlx::query("UPDATE purchase_order_line SET ordered_quantity = $1 WHERE id = $2")
+        .bind(quantity)
+        .bind(p.line)
+        .execute(&pool)
+        .await?;
+    let lock = p.reserve(10, 2, 3, None).await?;
+    let mut receipt = p.receipt(1);
+    receipt.uom_id = p.f.case;
+    receipt.quantity = quantity;
+
+    // The exact movement is 999999999989.99999900000000001 base units.
+    let result = receive_po_line(&pool, receipt).await;
+    let stored: (Decimal, Option<Decimal>) = sqlx::query_as(
+        "SELECT received_quantity, (SELECT quantity FROM inventory)
+         FROM purchase_order_line WHERE id = $1",
+    )
+    .bind(p.line)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        stored,
+        (Decimal::ZERO, None),
+        "inexact receipt changed the PO and stock"
+    );
+    assert!(
+        result.as_ref().is_err_and(Error::is_invalid_quantity),
+        "{result:?}"
+    );
+    assert_eq!(lock_state(&pool, lock).await?.0, "active");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn receipt_cannot_round_up_to_a_whole_reserved_unit(pool: PgPool) -> TestResult {
+    let mut p = purchase(&pool).await?;
+    p.f.uom = p.f.case;
+    sqlx::query("UPDATE unit_of_measure SET conversion_rate = 1e-28 WHERE id = $1")
+        .bind(p.f.uom)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE purchase_order_line SET uom_id = $1 WHERE id = $2")
+        .bind(p.f.uom)
+        .bind(p.line)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE item SET stock_uom_id = $1 WHERE id = $2")
+        .bind(p.f.uom)
+        .bind(p.item)
+        .execute(&pool)
+        .await?;
+    let lock = p.reserve(10, 2, 3, None).await?;
+    let mut receipt = p.receipt(1);
+    receipt.quantity = Decimal::new(6, 1);
+    rejected_receipt(&pool, receipt, Error::is_invalid_quantity).await?;
+    assert_eq!(
+        lock_state(&pool, lock).await?,
+        ("active".into(), 2.into(), 0.into())
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn receipt_rejects_inexact_stock_quantity(pool: PgPool) -> TestResult {
     let p = purchase(&pool).await?;
     sqlx::query("UPDATE item SET stock_uom_id = $1 WHERE id = $2")

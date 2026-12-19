@@ -54,6 +54,25 @@ fn base_quantity(quantity: Decimal, conversion_rate: Decimal) -> Result<Decimal,
         .ok_or_else(error::quantity)
 }
 
+// checked_mul can reduce scale. Postings and reservations can lose only trailing zeros.
+fn exact_base_quantity(quantity: Decimal, rate: Decimal) -> Result<Decimal, Error> {
+    let product = base_quantity(quantity, rate)?;
+    let mut left = quantity.mantissa();
+    let mut right = rate.mantissa();
+    for _ in product.scale()..quantity.scale() + rate.scale() {
+        for factor in [2, 5] {
+            if left % factor == 0 {
+                left /= factor;
+            } else if right % factor == 0 {
+                right /= factor;
+            } else {
+                return Err(error::quantity());
+            }
+        }
+    }
+    Ok(product)
+}
+
 // Fields shared by allocation matching, rollover and reservation checks.
 #[derive(sqlx::FromRow)]
 struct Reservation {
@@ -92,23 +111,7 @@ impl Reservation {
     }
 
     fn exact_base_quantity(&self, quantity: Decimal, rate: Decimal) -> Result<Decimal, Error> {
-        let product =
-            base_quantity(quantity, rate).map_err(|_| self.invalid_quantity_for(quantity))?;
-        // checked_mul can reduce scale. A peg may lose only trailing zeros.
-        let mut left = quantity.mantissa();
-        let mut right = rate.mantissa();
-        for _ in product.scale()..quantity.scale() + rate.scale() {
-            for factor in [2, 5] {
-                if left % factor == 0 {
-                    left /= factor;
-                } else if right % factor == 0 {
-                    right /= factor;
-                } else {
-                    return Err(self.invalid_quantity_for(quantity));
-                }
-            }
-        }
-        Ok(product)
+        exact_base_quantity(quantity, rate).map_err(|_| self.invalid_quantity_for(quantity))
     }
 }
 

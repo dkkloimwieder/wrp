@@ -140,13 +140,6 @@ async fn rate(db: &mut PgConnection, item: Uuid, unit: Uuid) -> Result<Decimal, 
     Ok(rate)
 }
 
-fn base(qty: Decimal, rate: Decimal) -> Result<Decimal, Error> {
-    if qty <= Decimal::ZERO {
-        return Err(error::quantity());
-    }
-    crate::base_quantity(qty, rate)
-}
-
 fn exact_quantity(qty: Decimal, rate: Decimal) -> Option<Decimal> {
     // Each numeric(18, 6) movement must preserve the full base quantity.
     qty.checked_div(rate)
@@ -181,7 +174,7 @@ async fn posting_quantity(
         ))
     };
     exact_quantity(qty, Decimal::ONE).ok_or_else(invalid)?;
-    base(qty, rate(db, item, unit).await?).map_err(|_| invalid())
+    crate::exact_base_quantity(qty, rate(db, item, unit).await?).map_err(|_| invalid())
 }
 
 async fn new_stock(

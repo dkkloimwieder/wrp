@@ -38,9 +38,17 @@ If a named receipt leaves another release short of its active reservations, the 
 
 Use WAMN posting transactions for inventory history, business line links, reversals and transfer receipts.
 Make sure that allocations match item, site and pool and fit both remaining supply and remaining demand.
-Extraction and posting use `base_quantity` for allocations. An incompatible unit or inexact product produces an error with the allocation number and ID.
+Extraction and posting use `exact_base_quantity` for allocations. An incompatible unit or inexact product produces an error with the allocation number and ID.
 For a partial reservation transfer, both the transferred quantity and the remainder must convert exactly.
 The posting commands sum converted quantities with PostgreSQL `numeric` so allocation ID order cannot affect reservation totals.
+
+The quantity and the conversion rate together determine the precision needed for a posting.
+For example, `999999999999.999999 * 0.99999999999 = 999999999989.99999900000000001`.
+The rate has only eleven decimal places, but the product needs 29 digits.
+Without the decimal point, those digits form a number too large for the 96-bit integer that `rust_decimal` uses.
+The stand-in rejects the posting before it can move stock or reservations.
+Even when the total fits, an intermediate reservation sum or balance can exceed this limit.
+The order of withdrawals can then affect whether a posting succeeds. Extraction can also reject a reservation sum after a successful posting.
 
 ## Keep the module boundaries
 
