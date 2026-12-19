@@ -40,8 +40,8 @@ enum Kind {
     Unknown(&'static str, String),
     #[error("{0} is not open")]
     Closed(&'static str),
-    #[error("unit does not belong to the item's quantity family")]
-    WrongUom,
+    #[error("unit does not belong to the item's quantity family{0}")]
+    WrongUom(String),
     #[error("location is outside the site or unsuitable for stock")]
     Location,
     #[error("insufficient available stock on inventory {0}")]
@@ -142,7 +142,22 @@ pub(crate) fn closed(entity: &'static str) -> Error {
 }
 
 pub(crate) fn wrong_uom() -> Error {
-    capture(Kind::WrongUom)
+    capture(Kind::WrongUom(String::new()))
+}
+
+pub(crate) fn wrong_work_order_uom(
+    order: &str,
+    input: Option<(i32, i32)>,
+    unit: Option<uuid::Uuid>,
+) -> Error {
+    let line = match input {
+        Some((operation, line)) => format!(", operation {operation}, line {line}"),
+        None => String::new(),
+    };
+    let unit = unit.map_or_else(|| "NULL".into(), |id| id.to_string());
+    capture(Kind::WrongUom(format!(
+        " (work order {order}{line}, uom_id {unit})"
+    )))
 }
 
 pub(crate) fn location() -> Error {
@@ -260,7 +275,7 @@ impl Error {
     }
     /// Returns whether a quantity used an incompatible unit.
     pub fn is_wrong_uom(&self) -> bool {
-        matches!(self.kind, Kind::WrongUom)
+        matches!(self.kind, Kind::WrongUom(_))
     }
     /// Returns whether a stock location was ineligible at the posting site.
     pub fn is_invalid_location(&self) -> bool {

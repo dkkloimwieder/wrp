@@ -308,8 +308,8 @@ async fn second_catalog(pool: &PgPool) -> Result<PgPool> {
 }
 
 async fn business_view(pool: &PgPool, result: &PlanningResult) -> Result<NormalizedResult> {
-    // Each fixture has one source per item and site. Line numbers in these
-    // fixtures include their parent document's number.
+    // Each fixture has one source per item and site and at most one job per
+    // assembly. Match generated work orders by assembly and input lineage.
     let keys: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT id, number FROM item
          UNION ALL SELECT id, number FROM location
@@ -318,6 +318,9 @@ async fn business_view(pool: &PgPool, result: &PlanningResult) -> Result<Normali
          UNION ALL SELECT id, number FROM bom
          UNION ALL SELECT id, number FROM bom_revision
          UNION ALL SELECT id, number FROM bom_operation_line
+         UNION ALL SELECT w.id, 'work/' || i.number FROM work_order w JOIN item i ON i.id = w.item_id
+         UNION ALL SELECT l.id, 'input/' || b.number FROM work_order_operation_line l
+             JOIN bom_operation_line b ON b.id = l.bom_operation_line_id
          UNION ALL SELECT id, number FROM allocation_line
          UNION ALL SELECT id, number FROM purchase_order_line
          UNION ALL SELECT id, number FROM purchase_order_line_release
@@ -333,6 +336,102 @@ async fn business_view(pool: &PgPool, result: &PlanningResult) -> Result<Normali
         rows = rows.replace(&id.to_string(), &number);
     }
     Ok(normalize(&serde_json::from_str(&rows)?))
+}
+
+async fn scrap_plans(pool: &PgPool, converted: bool) -> Result<[NormalizedResult; 3]> {
+    let f = Fixture::new(pool.clone()).await?;
+    let pump = f.item("pump").await?;
+    let motor = f.item("motor").await?;
+    let stock = f.stock("motors", motor, 50).await?;
+    f.buy(motor, 1).await?;
+    let bom = f.bom("pump-bom", pump).await?;
+    let rate = Decimal::new(1, 1);
+    let component = f.component(bom, 1, motor, 10, rate).await?;
+    f.make(pump, bom, 3).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, pump, 10, 0, 5)
+        .await?;
+
+    let (job, input) = if converted {
+        let first = published(pool).await?;
+        let lot = proposal(pool, first.id, pump).await?;
+        let commitment = accept_proposal(pool, lot).await?;
+        let job = convert_commitment(pool, commitment.id, &ConvertOptions::default()).await?;
+        let (input, gross, scrap): (Uuid, Decimal, Decimal) = sqlx::query_as(
+            "SELECT id, expected_quantity, scrap_allowance_rate FROM work_order_operation_line
+             WHERE bom_operation_line_id = $1",
+        )
+        .bind(component)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!((gross, scrap), (110.into(), Decimal::ZERO));
+        (job.order_id, input)
+    } else {
+        let job = f.work_order("pump-job", pump, 10, 0, 2, 5).await?;
+        sqlx::query("UPDATE work_order SET bom_id = $2, bom_revision_id = $3 WHERE id = $1")
+            .bind(job.id)
+            .bind(bom.id)
+            .bind(bom.revision)
+            .execute(pool)
+            .await?;
+        let input = f.work_order_input(job, 1, motor, 100, 0, rate).await?;
+        sqlx::query(
+            "UPDATE work_order_operation_line SET bom_operation_line_id = $2 WHERE id = $1",
+        )
+        .bind(input)
+        .bind(component)
+        .execute(pool)
+        .await?;
+        (job.id, input)
+    };
+
+    let lineage: (Option<Uuid>, Option<Uuid>) =
+        sqlx::query_as("SELECT bom_id, bom_revision_id FROM work_order WHERE id = $1")
+            .bind(job)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(lineage, (Some(bom.id), Some(bom.revision)));
+
+    let plan = async |expected: i32| -> Result<NormalizedResult> {
+        let result = published(pool).await?.result;
+        let need = result
+            .requirement(&DemandRef::WorkOrderOperationLine(key(input)))
+            .context("missing motor requirement")?;
+        assert_eq!(need.required_qty, Decimal::from(expected));
+        business_view(pool, &result).await
+    };
+    let before = plan(110).await?;
+    post_build(
+        pool,
+        PostBuild {
+            work_order_id: job,
+            completed_quantity: 5.into(),
+            uom_id: f.uom,
+            location_id: f.site.bin,
+            completed_at: at(0),
+            consumptions: vec![Consumption {
+                input_line_id: input,
+                inventory_id: stock,
+                quantity: 50.into(),
+                uom_id: f.uom,
+            }],
+        },
+    )
+    .await?;
+    let after = plan(60).await?;
+    let repeated = plan(60).await?;
+    assert_eq!(after, repeated);
+    Ok([before, after, repeated])
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_09_external_and_converted_inputs_agree_through_partial_build(
+    pool: PgPool,
+) -> Result<()> {
+    let replay = second_catalog(&pool).await?;
+    let converted = scrap_plans(&pool, true).await?;
+    let external = scrap_plans(&replay, false).await?;
+    assert_eq!(external, converted);
+    Ok(())
 }
 
 async fn release_plan(pool: &PgPool, explicit_first: bool) -> Result<NormalizedResult> {

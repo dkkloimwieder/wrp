@@ -25,6 +25,7 @@ struct Input {
     site_location_id: Uuid,
     demand_pool_id: Uuid,
     bom_operation_line_id: Option<Uuid>,
+    uom_id: Option<Uuid>,
     need_date: NaiveDate,
     quantity: Option<Decimal>,
 }
@@ -37,6 +38,7 @@ struct Output {
     site_location_id: Uuid,
     demand_pool_id: Uuid,
     remaining: Decimal,
+    uom_id: Uuid,
     conversion_rate: Option<Decimal>,
     planned_start: Option<NaiveDate>,
     planned_end: Option<NaiveDate>,
@@ -50,7 +52,7 @@ pub(super) async fn load(
 ) -> Result<(), Error> {
     let jobs_with_inputs = load_inputs(db, timezone, out).await?;
     let rows = sqlx::query_as::<_, Output>(
-        "SELECT w.id, w.number, w.item_id, w.site_location_id, w.demand_pool_id,
+        "SELECT w.id, w.number, w.item_id, w.site_location_id, w.demand_pool_id, w.uom_id,
                 greatest(0, w.quantity - w.built_quantity) AS remaining, u.conversion_rate,
                 (w.planned_start_at AT TIME ZONE $1::text)::date AS planned_start,
                 (w.planned_end_at AT TIME ZONE $1::text)::date AS planned_end,
@@ -71,15 +73,15 @@ pub(super) async fn load(
         if row.remaining.is_zero() && !jobs_with_inputs.contains(&row.id) {
             continue;
         }
+        let rate = row
+            .conversion_rate
+            .ok_or_else(|| error::wrong_work_order_uom(&row.number, None, Some(row.uom_id)))?;
         let mut supply = out.receipt(
             SupplyKind::WorkOrder,
             row.id,
             format!("work:{}", row.number),
             node(row.item_id, row.site_location_id, row.demand_pool_id),
-            base_quantity(
-                row.remaining,
-                row.conversion_rate.ok_or_else(error::wrong_uom)?,
-            )?,
+            base_quantity(row.remaining, rate)?,
             row.planned_end.or(row.required_completion),
         )?;
         supply.start_date = row.planned_start;
@@ -104,18 +106,18 @@ async fn load_inputs(
     timezone: &str,
     out: &mut Occurrences<'_>,
 ) -> Result<BTreeSet<Uuid>, Error> {
-    // The catalog stores expected_quantity as an absolute amount and
-    // scrap as a separate markup. Treat the unconsumed balance as net,
-    // apply the allowance once and round only the final base-unit demand.
+    // Physical issues already include scrap. Subtract them from gross demand
+    // in the line unit, then round only the final base-unit requirement.
     let rows = sqlx::query_as::<_, Input>(
         "WITH inputs AS (
              SELECT w.number AS order_number, o.line_number AS operation_number, l.line_number,
                     l.id, o.work_order_id, l.item_id, w.site_location_id,
-                    l.demand_pool_id, l.bom_operation_line_id,
+                    l.demand_pool_id, l.bom_operation_line_id, l.uom_id,
                     coalesce((coalesce(o.planned_start_at, w.planned_start_at)
                               AT TIME ZONE $1::text)::date, $2::date) AS need_date,
-                    round((l.expected_quantity - l.consumed_quantity) * u.conversion_rate
-                          * (1 + l.scrap_allowance_rate), 6) AS quantity
+                    greatest(0, l.expected_quantity * (1 + l.scrap_allowance_rate)
+                                - l.consumed_quantity) AS remaining,
+                    u.conversion_rate
              FROM work_order w
              JOIN work_order_status ws ON ws.id = w.status_id
              JOIN work_order_operation o ON o.work_order_id = w.id
@@ -126,12 +128,12 @@ async fn load_inputs(
              JOIN item i ON i.id = l.item_id
              LEFT JOIN unit_of_measure u ON u.id = l.uom_id AND u.uom_type_id = i.uom_type_id
              WHERE ws.open AND os.open AND ls.open AND t.code = 'input'
-               AND l.expected_quantity > l.consumed_quantity
          )
-         SELECT * FROM inputs i
-         WHERE need_date <= $3 OR EXISTS (
-             SELECT 1 FROM allocation_line l WHERE l.demand_work_order_operation_line_id = i.id
-         )
+         SELECT i.*, round(i.remaining * i.conversion_rate, 6) AS quantity FROM inputs i
+         WHERE i.remaining > 0
+           AND (i.need_date <= $3 OR EXISTS (
+               SELECT 1 FROM allocation_line l WHERE l.demand_work_order_operation_line_id = i.id
+           ))
          ORDER BY i.id",
     )
     .bind(timezone)
@@ -147,7 +149,13 @@ async fn load_inputs(
         if !in_horizon && row.quantity.is_none_or(|q| q <= Decimal::ZERO) {
             continue;
         }
-        let quantity = row.quantity.ok_or_else(error::wrong_uom)?;
+        let quantity = row.quantity.ok_or_else(|| {
+            error::wrong_work_order_uom(
+                &row.order_number,
+                Some((row.operation_number, row.line_number)),
+                row.uom_id,
+            )
+        })?;
         if quantity.is_zero() {
             return Err(error::quantity());
         }

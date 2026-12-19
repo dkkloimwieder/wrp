@@ -204,6 +204,46 @@ async fn loaded_make_route_does_not_replace_edited_job_inputs(pool: PgPool) -> T
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn incompatible_input_unit_identifies_the_work_order_and_line(pool: PgPool) -> TestResult {
+    let (mut f, assembly, motor) = setup(&pool).await?;
+    let job = f.work_order("WO", assembly, 1, 0, 2, 6).await?;
+    (f.uom, _) = f.units("length").await?;
+    f.work_order_input(job, 7, motor, 2, 0, 0).await?;
+
+    let Err(error) = extract(&pool, &options()).await else {
+        return Err("extraction accepted an incompatible work order input unit".into());
+    };
+    assert!(error.is_wrong_uom());
+    let message = error.to_string();
+    assert!(
+        message.contains("test-WO")
+            && message.contains("operation 10")
+            && message.contains("line 7"),
+        "{message}"
+    );
+    assert!(message.contains(&f.uom.to_string()), "{message}");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn incompatible_output_unit_identifies_the_work_order(pool: PgPool) -> TestResult {
+    let (mut f, assembly, _) = setup(&pool).await?;
+    (f.uom, _) = f.units("length").await?;
+    f.work_order("WO", assembly, 1, 0, 2, 6).await?;
+
+    let Err(error) = extract(&pool, &options()).await else {
+        return Err("extraction accepted an incompatible work order output unit".into());
+    };
+    assert!(error.is_wrong_uom());
+    let message = error.to_string();
+    assert!(
+        message.contains("test-WO") && message.contains(&f.uom.to_string()),
+        "{message}"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn frozen_input_uses_its_own_units_and_scrap_once(pool: PgPool) -> TestResult {
     let (f, assembly, motor) = setup(&pool).await?;
     let bom = f.bom("template", assembly).await?;
@@ -229,10 +269,43 @@ async fn frozen_input_uses_its_own_units_and_scrap_once(pool: PgPool) -> TestRes
     assert!(s.boms.is_empty());
     assert_eq!(s.demands.len(), 1);
     assert_eq!(s.demands[0].bom_operation_line_id, Some(key(original)));
-    // Two remaining cases of twelve plus ten percent give 26.4 motors.
-    assert_eq!(s.demands[0].quantity, Decimal::new(264, 1));
+    // Three cases with allowance require 3.3 cases. Issuing one leaves 2.3.
+    assert_eq!(s.demands[0].quantity, Decimal::new(276, 1));
     assert_eq!(s.supplies[0].remaining_run_days, Some(4));
     plan(&s)?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn scrap_remains_until_physical_issues_reach_the_gross_quantity(pool: PgPool) -> TestResult {
+    let (f, assembly, motor) = setup(&pool).await?;
+    let job = f.work_order("WO", assembly, 10, 5, 2, 6).await?;
+    let rate = Decimal::new(1, 1);
+    let open = f.work_order_input(job, 1, motor, 100, 105, rate).await?;
+    f.work_order_input(job, 2, motor, 100, 110, rate).await?;
+    f.work_order_input(job, 3, motor, 100, 111, rate).await?;
+    let s = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(s.demands.len(), 1);
+    assert_eq!(
+        s.demands[0].demand,
+        DemandRef::WorkOrderOperationLine(key(open))
+    );
+    assert_eq!(s.demands[0].quantity, 5.into());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn fractional_scrap_survives_until_final_base_unit_rounding(pool: PgPool) -> TestResult {
+    let (mut f, assembly, motor) = setup(&pool).await?;
+    let job = f.work_order("WO", assembly, 1, 0, 2, 6).await?;
+    f.uom = f.case;
+    let net = Decimal::new(3, 6);
+    f.work_order_input(job, 1, motor, net, net, Decimal::new(1, 1))
+        .await?;
+    let s = extract(&pool, &options()).await?.snapshot;
+    // 0.0000003 cases of twelve leave 0.0000036 base units before rounding.
+    assert_eq!(s.demands.len(), 1);
+    assert_eq!(s.demands[0].quantity, Decimal::new(4, 6));
     Ok(())
 }
 
