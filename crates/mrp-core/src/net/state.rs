@@ -57,8 +57,9 @@ pub(super) struct PoolState<'a> {
     pub(super) open_qty: BTreeMap<ReqId, Decimal>,
     /// Only phantom rows continue expansion without a new lot quantity.
     pub(super) phantom_basis: BTreeMap<ReqId, qty::RequirementBasis>,
-    /// Priority follows the triggering requirement, even when other needs use the lot.
+    /// Priority includes the rank inherited from the parent lot.
     pub(super) requirement_priority: BTreeMap<ReqId, Priority>,
+    /// A refill can gain regular priority during assignment, before explosion.
     pub(super) proposal_priority: BTreeMap<ProposalId, Priority>,
     pub(super) allocations: Vec<&'a HardAllocation>,
     /// Includes individually reserved stock, which never enters the queue.

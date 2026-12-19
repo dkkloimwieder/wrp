@@ -166,6 +166,16 @@ impl Need<'_> {
                 break;
             }
             self.take(key, balance)?;
+            // Explosion uses the whole lot. The first regular peg in need order
+            // sets its priority, even when part of the refill stays in reserve.
+            if let SupplyRef::Planned(id) = key
+                && pool.proposal_priority[id].1 == DemandRank::SafetyStockRefill
+            {
+                let priority = pool.requirement_priority[&self.requirement.id];
+                if priority.1 == DemandRank::Regular {
+                    pool.proposal_priority.insert(*id, priority);
+                }
+            }
             if balance.remaining_qty.is_zero() {
                 pool.queue.pop_front();
             }

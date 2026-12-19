@@ -596,6 +596,63 @@ fn customer_make_order_gets_scarce_components_before_safety_stock() -> Result<()
 }
 
 #[test]
+fn refill_pegged_to_a_sale_inherits_its_priority_before_explosion() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let a = b.item("A");
+    let reserve = b.item("B");
+    let c = b.item("C");
+    for parent in [&a, &reserve] {
+        let bom = b.bom(parent);
+        b.component(&bom, &c, 1);
+        b.make(parent, &bom, 1);
+    }
+    b.free_stock(&c, 1);
+    let sale = b.sale(&a, 1, 1);
+    let mut s = b.build();
+    // B wins a tie between two pure refills by business key.
+    s.policies[0].durable_key = "02-A".into();
+    s.policies[1].durable_key = "01-B".into();
+    s.policies[1].safety_stock_qty = Decimal::ONE;
+    s.policies[2].planning_method = PlanningMethod::None;
+
+    // Also exercise a mixed lot and a sale with lower numeric precedence.
+    for (lot, priority, customer_wins) in [(1, 0, true), (2, 0, true), (1, 1, false)] {
+        s.policies[0].safety_stock_qty = lot.into();
+        s.opening_stock[0].free_qty = lot.into();
+        s.demands[0].priority = priority;
+        let result = plan(&s)?;
+        let Some(customer) = result.requirement(&sale) else {
+            unreachable!("the sale must be present");
+        };
+        let Some(work) = result.proposals(&a).next() else {
+            unreachable!("A needs an opening refill");
+        };
+        assert_eq!(work.trigger_kind, TriggerKind::SafetyStockRefill);
+        assert_eq!(work.quantity, Decimal::from(lot));
+        assert_eq!(
+            result.pegs(customer.id).next().map(|p| &p.supply),
+            Some(&SupplyRef::Planned(work.id))
+        );
+        assert_eq!(
+            customer.covered_on_time_qty,
+            Decimal::from(i32::from(customer_wins))
+        );
+        assert_eq!(
+            work.projected_available_date,
+            customer_wins.then_some(day(1))
+        );
+        let Some(other) = result.proposals(&reserve).next() else {
+            unreachable!("B needs a reserve refill");
+        };
+        assert_eq!(
+            other.projected_available_date,
+            (!customer_wins).then_some(day(1))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn poq_lot_only_needed_for_safety_stock_yields_components_to_customers() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("A");
