@@ -449,6 +449,20 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
 | ETO job (`requires_engineering_def = true`) with 6 covered by committed job, 4 missing | 6 covered, 4 placed on `engineering_hold` (`Unknown`), no generic BOM explosion. |
 | Shuffled input rows + different persistence IDs (ties, split lot, phantom, 2 customers) | Identical normalized business quantities, dates, pegs, and exceptions. |
 | Two simultaneous `accept_proposal` calls on the same `planned_order_id`; concurrent admissions | Both accept calls return the single `mrp_commitment`; ordered `admission_seq` prevents stale supersession. |
+| 18. FOQ. Fixed lot 10. Demand 13 on D3 and 7 on D4. | Order two lots of 10 on D3. Use 13 on D3 and the remaining 7 on D4. No third order. |
+| 19. POQ. Three-day window starting D1. Demand 8 on D1, 6 on D2 and 4 on D4. Receipt 10 on D3. | Order 14 on D1 to cover the peak cumulative deficit. Use 4 from the D3 receipt on D4. |
+| 20. Forecast consumption. Forecast 5 on D2, 4 on D4 and 6 on D6. Sale 10 on D5. Look back 3 days and forward 1 day. | Consume 4 from D4, 5 from D2 and 1 from D6. Forecast 5 remains on D6. |
+| 21. Historical consumption and pool isolation. Fulfilled common sale 4 on D-1. Common forecast 10 and project demand 3 on D1. Look forward 2 days. | Common forecast 6 remains on D1. The fulfilled sale creates no demand. Project demand stays separate at 3. |
+| 22. ROP with FOQ. Free stock 8, open supply 4 and demand 2 due on D0. Reorder point 10 and fixed lot 6. | Inventory position (IP) 10 triggers one lot of 6. With free stock 9, IP 11 triggers none. Firming the lot and rerunning creates no duplicate. |
+| 23. ROP with min/max. Receipt 10 on D3. Demand 3 on D0 and 25 on D1. IP 7, reorder point 10, maximum 25 and safety stock 9. Lead time 4 days. | Order 18 for D4 with no separate safety stock refill. The D0 demand stays late until D3. The D1 demand gets 7 on D3 and 18 on D4. |
+| 24. Soft safety stock. Free stock 10, customer demand 8 on D0, safety stock 5 and lead time 2 days. | Cover all 8 on D0 without a shortage. Refill 3 on D2. A pending refill prevents a duplicate. |
+| 25. Hard safety stock. Free stock 10, customer demand 8 on D0, safety stock 5 and lead time 2 days. | Cover all 8 on D0 first. Report a separate floor shortfall of 3 on D0 and recovery on D2. Refill 3 once. No extra customer demand. |
+| 26. Expedite. Demand 10 on D3. Existing PO 10 available D6. Earliest replacement D8. | With a 2-day in-dampener, recommend `expedite` to D3. A 3-day dampener suppresses it. Both runs keep the PO peg for 10 and show 3 days of lateness. |
+| 27. Defer. PO 10 arrives D2. Peg 4 to D6 and 6 to D9. Repeat with 1 day of receiving time. | With a 3-day out-dampener, recommend `defer` once to D6. A 4-day dampener suppresses it. With receiving time, recommend D5 at 2 days and suppress the message at 3 days. |
+| 28. Time fence. Demand 1 on D3. Make lead time 2 days, one component per unit and a 3-day fence. | Required release D1. Release and component need D3. Availability D5, 2 days late. A zero fence and a 1-day fence both allow D1 release and D3 availability. With a 3-day fence and D3 closed, release on D4 for D6. |
+| 29. Time fence with existing supply. Demand 1 on D3. Make lead time 2 days and a 3-day fence. Existing PO 1 available D4. | Use the PO on D4, 1 day late. No replacement make order or component demand. On regeneration, a firm order released D1 for D2 stays unchanged inside the fence. |
+
+The forecast consumption window is anchored on the sale date `s`. Search `[s - back, s + fwd]` backward first, as rows 20 and 21 show.
 
 ---
 
