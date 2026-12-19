@@ -578,7 +578,7 @@ fn overdue_work_order_with_stocked_input_keeps_its_reservation_undated() -> Resu
 }
 
 #[test]
-fn no_inputs_anchor_at_netting_date_including_revised_eta_and_gr() -> Result<(), PlanError> {
+fn work_without_inputs_respects_known_duration() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("part");
     b.buy(&item, 20);
@@ -591,9 +591,13 @@ fn no_inputs_anchor_at_netting_date_including_revised_eta_and_gr() -> Result<(),
     snapshot.supplies[1].revised_eta = Some(day(4));
     snapshot.supplies[1].gr_processing_days = 1;
     let result = project(&snapshot)?;
-    assert_dated(&result, &first, 1, false);
+    // Ten working days from Monday D0 finish on Monday D14.
+    assert_dated(&result, &first, 14, true);
     assert_dated(&result, &second, 7, true);
     assert_eq!(result.actions_by_kind(Action::LateComponent).count(), 0);
+
+    snapshot.supplies[0].remaining_run_days = None;
+    assert_dated(&project(&snapshot)?, &first, 1, false);
     Ok(())
 }
 
