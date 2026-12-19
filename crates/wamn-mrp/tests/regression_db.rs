@@ -203,6 +203,97 @@ async fn future_job_reserved_for_a_current_sale_exposes_its_missing_input(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn future_jobs_propagate_a_component_shortage_through_each_hard_allocation(
+    pool: PgPool,
+) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let a = f.item("A").await?;
+    let b = f.item("B").await?;
+    let c = f.item("C").await?;
+    f.buy(a, 0).await?;
+    f.buy(b, 0).await?;
+    sqlx::query("UPDATE item_planning_policy SET planning_method = 'none' WHERE item_id = $1")
+        .bind(c)
+        .execute(&pool)
+        .await?;
+    let sale = f
+        .sales_line(f.sales_order("sale").await?, 1, a, 1, 0, 1)
+        .await?;
+    let wo_a = f.work_order("WO-A", a, 1, 0, 3, 4).await?;
+    let input_b = f.work_order_input(wo_a, 1, b, 1, 0, 0).await?;
+    let wo_b = f.work_order("WO-B", b, 1, 0, 2, 3).await?;
+    let input_c = f.work_order_input(wo_b, 1, c, 1, 0, 0).await?;
+    let header = f.allocation("locks").await?;
+    let lock_b = f
+        .lock(
+            header,
+            1,
+            b,
+            Supply::Work(wo_b.id),
+            Demand::WorkInput(input_b),
+            1,
+        )
+        .await?;
+    let lock_a = f
+        .lock(
+            header,
+            2,
+            a,
+            Supply::Work(wo_a.id),
+            Demand::Sales(sale, None),
+            1,
+        )
+        .await?;
+
+    let mut opts = options();
+    opts.extract.display_horizon_days = 1;
+    let outcome = run(&pool, &opts).await?;
+    assert_eq!(outcome.status, RunStatus::Published);
+    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    let cutoff: NaiveDate =
+        sqlx::query_scalar("SELECT calc_horizon_date FROM mrp_run WHERE id = $1")
+            .bind(outcome.run_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(cutoff, day(1));
+    let result = load_run(&pool, outcome.run_id).await?;
+    let customer = result
+        .requirement(&DemandRef::SalesOrderLine(key(sale)))
+        .context("missing sale")?;
+    let part = result
+        .requirement(&DemandRef::WorkOrderOperationLine(key(input_b)))
+        .context("missing B")?;
+    let material = result.requirement(&DemandRef::WorkOrderOperationLine(key(input_c)));
+    assert_eq!(
+        (
+            material.map(|r| r.uncovered_qty),
+            customer.projected_coverage_date
+        ),
+        (Some(Decimal::ONE), None),
+        "C shortage and customer promise"
+    );
+    let material = material.context("missing C")?;
+    assert_eq!(material.need_date, day(2));
+    assert_eq!(material.required_qty, Decimal::ONE);
+    assert_eq!(part.need_date, day(3));
+    for (req, job, lock) in [(customer, wo_a, lock_a), (part, wo_b, lock_b)] {
+        check_pegs(
+            &result,
+            req.id,
+            &[(external(SupplyKind::WorkOrder, job.id), 1, Some(lock))],
+        );
+        assert_eq!(req.projected_coverage_date, None);
+        assert_eq!(req.uncovered_qty, Decimal::ONE);
+        assert!(
+            result
+                .pegs(req.id)
+                .all(|p| p.supply_uncertain && p.effective_avail_date.is_none())
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn converting_an_unstarted_job_keeps_the_full_production_duration(
     pool: PgPool,
 ) -> Result<()> {

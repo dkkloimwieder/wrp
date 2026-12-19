@@ -10,7 +10,8 @@
 //! any unused protection becomes available at the original FIFO position,
 //! subject to the remaining explicit requests for that release.
 //!
-//! Keep inputs of jobs matched to current demand, even after the cutoff.
+//! Follow matched reservations from current demand through every work order
+//! and transfer awaiting dispatch. Keep their inputs even after the cutoff.
 //! Other demand beyond the calculation horizon still reserves supply. Its
 //! inventory stays hard or blocked, and its inbound quantities are deducted
 //! from the matched receipts. Future sales may still consume forecasts, but
@@ -208,10 +209,50 @@ struct Claim {
 }
 
 #[derive(Default)]
-struct Reservations {
-    future_demands: BTreeSet<DemandRef>,
+struct Reservations<'a> {
+    future_demands: BTreeMap<&'a DemandRef, Option<&'a EnabledSupply>>,
     inventory: BTreeMap<ExtKey, Decimal>,
     future_locks: Vec<HardAllocation>,
+}
+
+fn supplying_order(lock: &HardAllocation) -> Option<EnabledSupply> {
+    match &lock.supply {
+        SupplyRef::External {
+            kind: SupplyKind::WorkOrder,
+            id,
+        } => Some(EnabledSupply::WorkOrder(id.clone())),
+        SupplyRef::External {
+            kind: SupplyKind::TransferAwaitingDispatch,
+            id,
+        } => Some(EnabledSupply::TransferAwaitingDispatch(id.clone())),
+        // An in-transit leg no longer depends on origin stock.
+        _ => None,
+    }
+}
+
+impl Reservations<'_> {
+    fn required_orders(&self, current: &[HardAllocation]) -> BTreeSet<EnabledSupply> {
+        // Pairing order need not follow the dependencies. Index only matched
+        // quantities, from the order that needs an input to the order supplying it.
+        let mut upstream = BTreeMap::<_, Vec<_>>::new();
+        for lock in &self.future_locks {
+            if let Some(order) = self.future_demands[&lock.demand]
+                && let Some(supplier) = supplying_order(lock)
+            {
+                upstream.entry(order).or_default().push(supplier);
+            }
+        }
+        let mut pending: Vec<_> = current.iter().filter_map(supplying_order).collect();
+        let mut required = BTreeSet::new();
+        while let Some(order) = pending.pop() {
+            // Consume each list once, even for shared inputs and cycles.
+            if let Some(suppliers) = upstream.remove(&order) {
+                pending.extend(suppliers);
+            }
+            required.insert(order);
+        }
+        required
+    }
 }
 
 pub(super) async fn load(
@@ -261,7 +302,9 @@ pub(super) async fn load(
     }
     for row in future_demands {
         demands.insert(row.demand.clone(), &row.node, row.quantity);
-        reservations.future_demands.insert(row.demand.clone());
+        reservations
+            .future_demands
+            .insert(&row.demand, row.enables_supply.as_ref());
     }
     // Only generic claims need a queue. A named claim can use its release directly.
     for row in &rows {
@@ -334,28 +377,17 @@ pub(super) async fn load(
     for claim in claims {
         pair(claim, &mut supplies, &mut demands, &mut reservations, data)?;
     }
-    // Input locks may pair before output locks. Keep the inputs and their
-    // locks together once we know which jobs actually serve current demand.
-    let jobs: BTreeSet<_> = data
-        .snapshot
-        .hard_allocations
-        .iter()
-        .filter_map(|lock| match &lock.supply {
-            SupplyRef::External {
-                kind: SupplyKind::WorkOrder,
-                id,
-            } => Some(id),
-            _ => None,
-        })
-        .collect();
+    let required = reservations.required_orders(&data.snapshot.hard_allocations);
     for input in pending_inputs {
-        if jobs.contains(&key(input.work_order_id)) {
+        if required.contains(&EnabledSupply::WorkOrder(key(input.work_order_id))) {
             data.snapshot.demands.push(input.into_demand()?);
         }
     }
     for row in future_demands {
-        if let Some(EnabledSupply::WorkOrder(id)) = &row.enables_supply
-            && jobs.contains(id)
+        if row
+            .enables_supply
+            .as_ref()
+            .is_some_and(|order| required.contains(order))
         {
             reservations.future_demands.remove(&row.demand);
             data.snapshot.demands.push(row.clone());
@@ -363,7 +395,7 @@ pub(super) async fn load(
     }
     let mut future_receipts = BTreeMap::new();
     for lock in reservations.future_locks {
-        if !reservations.future_demands.contains(&lock.demand) {
+        if !reservations.future_demands.contains_key(&lock.demand) {
             data.snapshot.hard_allocations.push(lock);
         } else if !matches!(lock.supply, SupplyRef::HardInventory { .. }) {
             let total = future_receipts.entry(lock.supply).or_default();
@@ -391,7 +423,7 @@ fn pair(
     claim: Claim,
     supplies: &mut Book<SupplyRef>,
     demands: &mut Book<DemandRef>,
-    reservations: &mut Reservations,
+    reservations: &mut Reservations<'_>,
     data: &mut Extracted,
 ) -> Result<(), Error> {
     let mut left = claim.requested;
@@ -406,7 +438,7 @@ fn pair(
         let open_qty = left.min(available).min(needed);
         supplies.debit(&supply, open_qty)?;
         demands.debit(&demand, open_qty)?;
-        let future = reservations.future_demands.contains(&demand);
+        let future = reservations.future_demands.contains_key(&demand);
         if let SupplyRef::HardInventory { inventory_id } = &supply {
             let total = reservations
                 .inventory

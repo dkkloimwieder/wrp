@@ -947,6 +947,55 @@ async fn future_inputs_dispatches_and_sales_releases_keep_their_supply(pool: PgP
         assert_eq!(row.remaining_qty, qty.into());
     }
     validate(&s)?;
+
+    // Once the sale is current, the awaiting leg needs the dispatch, the
+    // origin job that supplies it and that job's reserved purchase.
+    sqlx::query("UPDATE sales_order_line_release SET scheduled_at = $1 WHERE id = $2")
+        .bind(at(5))
+        .bind(release)
+        .execute(&pool)
+        .await?;
+    let current = extract(&pool, &options()).await?;
+    assert!(current.warnings.is_empty());
+    let s = current.snapshot;
+    assert_eq!(s.demands.len(), 3);
+    assert_eq!(s.hard_allocations.len(), 4);
+    for (demand, supply, qty) in [
+        (
+            DemandRef::TransferOrderLine(key(line)),
+            external(SupplyKind::WorkOrder, work.id),
+            5,
+        ),
+        (
+            DemandRef::WorkOrderOperationLine(key(input)),
+            external(SupplyKind::PurchaseOrderLine, purchase),
+            10,
+        ),
+    ] {
+        assert!(s.hard_allocations.iter().any(|lock| lock.demand == demand
+            && lock.supply == supply
+            && lock.open_qty == Decimal::from(qty)));
+    }
+    validate(&s)?;
+
+    // The three units already in transit have no origin dependency.
+    sqlx::query("UPDATE allocation_line SET quantity = 3 WHERE allocation_id = $1")
+        .bind(destination)
+        .execute(&pool)
+        .await?;
+    let transit = extract(&pool, &options()).await?;
+    assert!(transit.warnings.is_empty());
+    let s = transit.snapshot;
+    assert_eq!(s.demands.len(), 1);
+    assert_eq!(
+        s.demands[0].demand,
+        DemandRef::SalesOrderLineRelease(key(release))
+    );
+    assert_eq!(s.hard_allocations.len(), 1);
+    assert_eq!(
+        s.hard_allocations[0].supply,
+        external(SupplyKind::TransferInTransit, line)
+    );
     Ok(())
 }
 
