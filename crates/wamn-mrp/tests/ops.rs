@@ -1047,6 +1047,127 @@ async fn invalid_build_rolls_back_output_and_prior_consumption(pool: PgPool) -> 
     Ok(())
 }
 
+// A, B and C reserve 10, 1e-28 and 9e-28 base units. Their sum fits
+// Decimal exactly, but the intermediate sum of A and B does not.
+async fn reserve_mixed_scales(
+    f: &Fixture,
+    item: Uuid,
+    supply: Supply<'_>,
+    demand: Demand,
+    label: &str,
+    ids: [u128; 3],
+) -> sqlx::Result<()> {
+    sqlx::query("UPDATE unit_of_measure SET conversion_rate = 1e-28 WHERE id = $1")
+        .bind(f.case)
+        .execute(&f.pool)
+        .await?;
+    let allocation = f.allocation(label).await?;
+    for (id, (line, qty, unit)) in
+        ids.into_iter()
+            .zip([(1, 10, f.uom), (2, 1, f.case), (3, 9, f.case)])
+    {
+        let lock = f.lock(allocation, line, item, supply, demand, qty).await?;
+        sqlx::query("UPDATE allocation_line SET id = $2, uom_id = $3 WHERE id = $1")
+            .bind(lock)
+            .bind(Uuid::from_u128(id))
+            .bind(unit)
+            .execute(&f.pool)
+            .await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn stock_reservation_total_is_independent_of_allocation_id_order(pool: PgPool) -> TestResult {
+    let mut a = assembly(&pool).await?;
+    let f = &a.f;
+    let sales = f.sales_order("SO").await?;
+    a.request.completed_quantity = 1.into();
+    a.request.consumptions[0].quantity = 1.into();
+    for (line, label, ids) in [(1, "BCA", [3, 1, 2]), (2, "ABC", [4, 5, 6])] {
+        let stock = f.stock(label, a.motor, 12).await?;
+        let sale = f.sales_line(sales, line, a.motor, 11, 0, 5).await?;
+        reserve_mixed_scales(
+            f,
+            a.motor,
+            Supply::Inventory(&stock),
+            Demand::Sales(sale, None),
+            label,
+            ids,
+        )
+        .await?;
+        a.request.consumptions[0].inventory_id = stock.clone();
+        post_build(&pool, a.request.clone())
+            .await
+            .map_err(|e| format!("order {label}: {e}"))?;
+        // A second withdrawal would leave 10, short by exactly 1e-27.
+        assert!(
+            post_build(&pool, a.request.clone())
+                .await
+                .is_err_and(|e| e.is_insufficient_stock()),
+            "order {label} lost the fractional reservations"
+        );
+        let remaining: Decimal = sqlx::query_scalar("SELECT quantity FROM inventory WHERE id = $1")
+            .bind(stock)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(remaining, Decimal::from(11), "order {label}");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn receipt_checks_the_exact_reservation_total_on_another_release(pool: PgPool) -> TestResult {
+    let (p, early, late) = two_releases(&pool, 11).await?;
+    let sale = p.f.sales_line(p.sales, 1, p.item, 11, 0, 5).await?;
+    reserve_mixed_scales(
+        &p.f,
+        p.item,
+        Supply::Purchase(p.line, Some(late)),
+        Demand::Sales(sale, None),
+        "ABC",
+        [1, 2, 3],
+    )
+    .await?;
+    let mut receipt = p.receipt(1);
+    receipt.release_id = Some(early);
+    // Displacing one unnamed unit onto the later release would leave only 10.
+    receive_po_line(&pool, p.receipt(1)).await?;
+    assert!(
+        receive_po_line(&pool, receipt.clone())
+            .await
+            .is_err_and(|e| e.is_overallocated_release())
+    );
+    receipt.quantity = Decimal::new(5, 1);
+    assert!(receive_po_line(&pool, receipt).await?.rolled.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn build_checks_the_exact_reservation_total_on_the_input(pool: PgPool) -> TestResult {
+    let a = assembly(&pool).await?;
+    let stock = a.f.stock("reserved", a.motor, 11).await?;
+    reserve_mixed_scales(
+        &a.f,
+        a.motor,
+        Supply::Inventory(&stock),
+        Demand::WorkInput(a.request.consumptions[0].input_line_id),
+        "ABC",
+        [1, 2, 3],
+    )
+    .await?;
+    let mut request = a.request;
+    post_build(&pool, request.clone()).await?;
+    // Reducing the remaining requirement from 14 to 10 would strand 1e-27.
+    request.consumptions[0].quantity = 4.into();
+    assert!(
+        post_build(&pool, request)
+            .await
+            .is_err_and(|e| e.is_overallocated_input())
+    );
+    Ok(())
+}
+
 async fn high_precision_reservation(
     pool: &PgPool,
     quantity: i32,

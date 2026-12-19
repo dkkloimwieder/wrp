@@ -338,6 +338,38 @@ pub async fn receive_po_line(
     })
 }
 
+// A partial sum can exceed Decimal precision even when the total fits.
+// Check each line first, then sum all releases or inputs in one numeric query.
+async fn reservation_totals<'a>(
+    db: &mut PgConnection,
+    locks: impl Iterator<Item = (Uuid, &'a Reservation)>,
+) -> Result<BTreeMap<Uuid, Decimal>, Error> {
+    let mut ids = Vec::new();
+    let mut quantities = Vec::new();
+    for (id, lock) in locks {
+        ids.push(id);
+        quantities.push(lock.converted()?.0);
+    }
+    let totals: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, trim_scale(sum(qty))::text
+         FROM unnest($1::uuid[], $2::numeric[]) AS locks(id, qty)
+         GROUP BY id ORDER BY id",
+    )
+    .bind(ids)
+    .bind(quantities)
+    .fetch_all(db)
+    .await?;
+    totals
+        .into_iter()
+        .map(|(id, total)| {
+            let qty = Decimal::from_str_exact(&total).map_err(|_| {
+                error::posting_quantity(format_args!("reservation total {total} for {id}"))
+            })?;
+            Ok((id, qty))
+        })
+        .collect()
+}
+
 // A receipt can shrink a release through FIFO absorption or the parent cap.
 // Only unnamed receipts can roll the difference on any affected release.
 async fn receipt_portions(
@@ -408,16 +440,18 @@ async fn receipt_portions(
         .bind(request.receipt_at)
         .bind(request.line_id)
         .bind(id)
-        .fetch_all(db)
+        .fetch_all(&mut *db)
         .await?;
         if locks.is_empty() {
             return Ok(portions);
         }
-        for lock in locks {
-            if let Some(release) = lock.supply_purchase_order_line_release_id {
-                lock.add_to(reserved.entry(release).or_default())?;
-            }
-        }
+        reserved = reservation_totals(
+            db,
+            locks
+                .iter()
+                .filter_map(|lock| Some((lock.supply_purchase_order_line_release_id?, lock))),
+        )
+        .await?;
     }
     let Some(line) = rows.first() else {
         return Ok(portions);
@@ -973,15 +1007,15 @@ async fn check_input_reservations(
     ))
     .bind(at)
     .bind(inputs)
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?;
+    if locks.is_empty() {
+        return Ok(());
+    }
+    let totals = reservation_totals(db, locks.iter().map(|row| (row.input_id, &row.lock))).await?;
     for lines in locks.chunk_by(|a, b| a.input_id == b.input_id) {
         let input = &lines[0];
-        let mut reserved = Decimal::ZERO;
-        for row in lines {
-            row.lock.add_to(&mut reserved)?;
-        }
-        if reserved > input.requirement {
+        if totals[&input.input_id] > input.requirement {
             return Err(error::overallocated_input(
                 input.input_number.clone(),
                 input.input_id,
@@ -1008,16 +1042,17 @@ async fn covers_reservations(
     if locks.is_empty() {
         return Ok(true);
     }
-    let mut reserved = Decimal::ZERO;
-    for lock in locks {
-        lock.add_to(&mut reserved)?;
-    }
+    let quantities = locks
+        .iter()
+        .map(|lock| Ok(lock.converted()?.0))
+        .collect::<Result<Vec<_>, Error>>()?;
     Ok(sqlx::query_scalar(
-        "SELECT i.quantity * stock.conversion_rate >= $2
+        "SELECT i.quantity * stock.conversion_rate >=
+                (SELECT sum(qty) FROM unnest($2::numeric[]) AS locks(qty))
          FROM inventory i JOIN unit_of_measure stock ON stock.id = i.uom_id WHERE i.id = $1",
     )
     .bind(inventory)
-    .bind(reserved)
+    .bind(quantities)
     .fetch_one(db)
     .await?)
 }

@@ -110,12 +110,6 @@ impl Reservation {
         }
         Ok(product)
     }
-
-    fn add_to(&self, total: &mut Decimal) -> Result<(), Error> {
-        let (open, _) = self.converted()?;
-        *total = mrp_core::qty::checked_add(*total, open).map_err(|_| self.invalid_quantity())?;
-        Ok(())
-    }
 }
 
 // Process closed releases first, then open releases in FIFO order. The parent
