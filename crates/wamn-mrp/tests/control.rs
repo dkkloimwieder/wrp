@@ -102,10 +102,11 @@ async fn insert_error_rolls_back_recovery_and_counter(pool: PgPool) -> TestResul
     let id = abandoned.run_id();
     drop(abandoned);
 
-    let mut invalid = opts.clone();
-    invalid.extract.timezone = "No/Such_Zone".into();
+    sqlx::query("UPDATE mrp_planning_control SET planning_timezone = 'No/Such_Zone'")
+        .execute(&pool)
+        .await?;
     assert!(
-        admit_after_abandonment(&pool, &invalid)
+        admit_after_abandonment(&pool, &opts)
             .await
             .is_err_and(|e| e.is_invalid_timezone())
     );
@@ -115,6 +116,7 @@ async fn insert_error_rolls_back_recovery_and_counter(pool: PgPool) -> TestResul
         .fetch_one(&pool)
         .await?;
     assert_eq!(status, "running");
+    wamn_mrp::set_planning_timezone(&pool, "UTC").await?;
     let replacement = admit_after_abandonment(&pool, &opts).await?;
     assert_eq!(replacement.admission_seq(), 2);
     Ok(())
@@ -276,7 +278,7 @@ async fn extraction_replaces_both_provisional_values_and_retains_the_snapshot(
     let path = dir.path().join("snapshot.json");
     let mut opts = options(RunKind::Authoritative);
     opts.snapshot_uri = Some(format!("file://{}", path.display()));
-    opts.extract.timezone = "America/Chicago".into();
+    wamn_mrp::set_planning_timezone(&pool, "America/Chicago").await?;
     opts.extract.display_horizon_days = 10;
     opts.extract.forecast_scenario = "optimistic".into();
     let run = admit(&pool, &opts).await?;

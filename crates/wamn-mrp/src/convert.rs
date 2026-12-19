@@ -23,21 +23,6 @@ use uuid::Uuid;
 
 use crate::{Error, error};
 
-/// Options for turning frozen planning dates into operational timestamps.
-#[derive(Debug, Clone)]
-pub struct ConvertOptions {
-    /// PostgreSQL planning timezone, the same as for extraction.
-    pub timezone: String,
-}
-
-impl Default for ConvertOptions {
-    fn default() -> Self {
-        Self {
-            timezone: "UTC".into(),
-        }
-    }
-}
-
 /// The operational order associated with a commitment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConvertedOrder {
@@ -58,14 +43,15 @@ pub struct ConvertedOrder {
 pub async fn convert_commitment(
     pool: &PgPool,
     commitment_id: Uuid,
-    options: &ConvertOptions,
 ) -> Result<ConvertedOrder, Error> {
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
-    sqlx::query("SELECT singleton_key FROM mrp_planning_control WHERE singleton_key FOR UPDATE")
-        .fetch_one(&mut *tx)
-        .await?;
+    let timezone: String = sqlx::query_scalar(
+        "SELECT planning_timezone FROM mrp_planning_control WHERE singleton_key FOR UPDATE",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
     let (kind, status, converted): (String, String, Option<Uuid>) = sqlx::query_as(
         "SELECT order_type, status, converted_order_id FROM mrp_commitment WHERE id = $1 FOR UPDATE",
     )
@@ -94,12 +80,12 @@ pub async fn convert_commitment(
 
     // Transaction-local so that date casts cannot affect the next pool user.
     sqlx::query("SELECT set_config('TimeZone', $1, true)")
-        .bind(&options.timezone)
+        .bind(&timezone)
         .fetch_one(&mut *tx)
         .await
         .map_err(
             |e| match e.as_database_error().and_then(|db| db.code()).as_deref() {
-                Some("22023") => error::timezone(&options.timezone),
+                Some("22023") => error::timezone(&timezone),
                 _ => Error::from(e),
             },
         )?;

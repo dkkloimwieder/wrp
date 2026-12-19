@@ -321,7 +321,7 @@ async fn completion_checks_kind_and_requires_persisted_simulation(pool: PgPool) 
     );
     assert_eq!(state(&pool, sim.run_id()).await?, running);
     complete_simulation(&pool, &mut sim).await?;
-    assert_completed(&state(&pool, sim.run_id()).await?, "stale");
+    assert_completed(&state(&pool, sim.run_id()).await?, "completed");
     assert!(
         complete_simulation(&pool, &mut sim)
             .await
@@ -351,9 +351,9 @@ async fn simulation_pipeline_finishes_while_control_is_locked(pool: PgPool) -> T
     .await??;
     tx.rollback().await?;
     assert_eq!(sim.admission_seq, 0);
-    assert_eq!(sim.status, RunStatus::Stale);
+    assert_eq!(sim.status, RunStatus::Completed);
     assert_eq!(sim.counts, published.counts);
-    assert_completed(&state(&pool, sim.run_id).await?, "stale");
+    assert_completed(&state(&pool, sim.run_id).await?, "completed");
     assert_eq!(control(&pool).await?, before);
     assert_completed(&state(&pool, published.run_id).await?, "published");
     Ok(())

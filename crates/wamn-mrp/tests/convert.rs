@@ -14,8 +14,8 @@ use uuid::Uuid;
 use wamn_mrp::persist::load_run;
 use wamn_mrp::run::extract_for_run;
 use wamn_mrp::{
-    Commitment, ConvertOptions, ConvertedOrder, ExtractOptions, PublishOutcome, RunKind,
-    RunOptions, accept_proposal, admit, convert_commitment, extract, persist, publish, run,
+    Commitment, ConvertedOrder, ExtractOptions, PublishOutcome, RunKind, RunOptions,
+    accept_proposal, admit, convert_commitment, extract, persist, publish, run,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -88,12 +88,9 @@ async fn round_trip(
     opts: &RunOptions,
     kind: OrderType,
 ) -> TestResult<Uuid> {
-    let convert = ConvertOptions {
-        timezone: opts.extract.timezone.clone(),
-    };
     let before = extract(pool, &opts.extract).await?;
     assert_eq!(totals(pool).await?, (1, 0));
-    let first = convert_commitment(pool, c.id, &convert).await?;
+    let first = convert_commitment(pool, c.id).await?;
     assert!(first.created);
     assert_eq!(first.order_type, kind);
     let state: (String, Uuid) =
@@ -103,7 +100,7 @@ async fn round_trip(
             .await?;
     assert_eq!(state, ("converted".into(), first.order_id));
     assert_eq!(totals(pool).await?, (2, 1));
-    let retry = convert_commitment(pool, c.id, &convert).await?;
+    let retry = convert_commitment(pool, c.id).await?;
     assert_eq!(
         retry,
         ConvertedOrder {
@@ -161,8 +158,8 @@ async fn round_trip(
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn purchase_round_trips_in_the_planning_timezone_and_base_unit(pool: PgPool) -> TestResult {
-    let mut opts = options();
-    opts.extract.timezone = "America/New_York".into();
+    let opts = options();
+    wamn_mrp::set_planning_timezone(&pool, "America/New_York").await?;
     let (f, c) = purchase(&pool, &opts).await?;
     sqlx::query("UPDATE item SET stock_uom_id = $2, purchase_uom_id = $2 WHERE id = $1")
         .bind(c.item_id)
@@ -277,14 +274,13 @@ async fn cancelled_and_missing_commitments_cannot_create_orders(pool: PgPool) ->
         .bind(c.id)
         .execute(&pool)
         .await?;
-    let opts = ConvertOptions::default();
     assert!(
-        convert_commitment(&pool, c.id, &opts)
+        convert_commitment(&pool, c.id)
             .await
             .is_err_and(|e| e.is_cancelled_commitment())
     );
     assert!(
-        convert_commitment(&pool, Uuid::now_v7(), &opts)
+        convert_commitment(&pool, Uuid::now_v7())
             .await
             .is_err_and(|e| e.is_unknown_id())
     );
@@ -295,17 +291,21 @@ async fn cancelled_and_missing_commitments_cannot_create_orders(pool: PgPool) ->
 #[sqlx::test(migrations = "../../migrations")]
 async fn timezone_is_needed_only_when_creating_the_order(pool: PgPool) -> TestResult {
     let (_, c) = purchase(&pool, &options()).await?;
-    let invalid = ConvertOptions {
-        timezone: "No/Such_Zone".into(),
-    };
+    sqlx::query("UPDATE mrp_planning_control SET planning_timezone = 'No/Such_Zone'")
+        .execute(&pool)
+        .await?;
     assert!(
-        convert_commitment(&pool, c.id, &invalid)
+        convert_commitment(&pool, c.id)
             .await
             .is_err_and(|e| e.is_invalid_timezone())
     );
     assert_eq!(totals(&pool).await?, (1, 0));
-    let first = convert_commitment(&pool, c.id, &ConvertOptions::default()).await?;
-    let retry = convert_commitment(&pool, c.id, &invalid).await?;
+    wamn_mrp::set_planning_timezone(&pool, "UTC").await?;
+    let first = convert_commitment(&pool, c.id).await?;
+    sqlx::query("UPDATE mrp_planning_control SET planning_timezone = 'No/Such_Zone'")
+        .execute(&pool)
+        .await?;
+    let retry = convert_commitment(&pool, c.id).await?;
     assert_eq!(
         retry,
         ConvertedOrder {
@@ -323,9 +323,8 @@ async fn failed_input_insert_rolls_back_order_and_allows_retry(pool: PgPool) -> 
     sqlx::query("ALTER TABLE work_order_operation_line ADD CONSTRAINT reject_input CHECK (false)")
         .execute(&pool)
         .await?;
-    let opts = ConvertOptions::default();
     assert!(
-        convert_commitment(&pool, c.id, &opts)
+        convert_commitment(&pool, c.id)
             .await
             .is_err_and(|e| e.is_database())
     );
@@ -338,7 +337,7 @@ async fn failed_input_insert_rolls_back_order_and_allows_retry(pool: PgPool) -> 
     sqlx::query("ALTER TABLE work_order_operation_line DROP CONSTRAINT reject_input")
         .execute(&pool)
         .await?;
-    assert!(convert_commitment(&pool, c.id, &opts).await?.created);
+    assert!(convert_commitment(&pool, c.id).await?.created);
     assert_eq!(totals(&pool).await?, (2, 1));
     Ok(())
 }
@@ -353,7 +352,7 @@ async fn rerun_pegs_the_job_once_and_keeps_the_frozen_motor_quantity(pool: PgPoo
     .bind(motor)
     .fetch_one(&pool)
     .await?;
-    let order = convert_commitment(&pool, c.id, &ConvertOptions::default()).await?;
+    let order = convert_commitment(&pool, c.id).await?;
     let next = run(&pool, &options()).await?;
     let result = load_run(&pool, next.run_id).await?;
     let item = ExtKey(c.item_id.to_string());
@@ -396,7 +395,7 @@ async fn conversion_after_extraction_makes_publication_stale(pool: PgPool) -> Te
     let (_, c) = purchase(&pool, &options()).await?;
     let mut candidate = admit(&pool, &options()).await?;
     let data = extract_for_run(&pool, &candidate).await?;
-    convert_commitment(&pool, c.id, &ConvertOptions::default()).await?;
+    convert_commitment(&pool, c.id).await?;
     persist(&pool, &candidate, &plan(&data.snapshot)?).await?;
     assert_eq!(publish(&pool, &mut candidate).await?, PublishOutcome::Stale);
     let authority: Uuid =
@@ -416,9 +415,7 @@ async fn concurrent_conversions_create_one_order_and_advance_once(pool: PgPool) 
         .await?;
     let convert = || {
         let pool = pool.clone();
-        tokio::spawn(
-            async move { convert_commitment(&pool, c.id, &ConvertOptions::default()).await },
-        )
+        tokio::spawn(async move { convert_commitment(&pool, c.id).await })
     };
     let first = convert();
     let second = convert();
@@ -489,7 +486,7 @@ async fn cutting_and_assembly_keep_their_centers_and_frozen_inputs(pool: PgPool)
     let plate_line = f.component(cutting_bom, 1, plate, 3, 0).await?;
     f.make(pump, bom, 3).await?;
     let c = firm(&f, pump, &options()).await?;
-    let order = convert_commitment(&pool, c.id, &ConvertOptions::default()).await?;
+    let order = convert_commitment(&pool, c.id).await?;
     let rows: Vec<(i32, Uuid, Uuid, bool, Uuid, Decimal)> = sqlx::query_as(
         "SELECT o.line_number, o.bom_operation_id, o.work_center_id, o.optional,
                 l.bom_operation_line_id, l.expected_quantity
@@ -567,7 +564,7 @@ async fn phantom_leaf_uses_first_operation_without_foreign_revision_lineage(
     f.component(kit_bom, 1, bolt, 4, 0).await?;
     f.make(pump, bom, 3).await?;
     let c = firm(&f, pump, &options()).await?;
-    let job = convert_commitment(&pool, c.id, &ConvertOptions::default()).await?;
+    let job = convert_commitment(&pool, c.id).await?;
     assert_eq!(
         converted_inputs(&pool, job.order_id).await?,
         [
@@ -588,7 +585,7 @@ async fn deleted_source_line_keeps_the_frozen_input_on_the_first_operation(
         .bind(line)
         .execute(&pool)
         .await?;
-    let job = convert_commitment(&pool, c.id, &ConvertOptions::default()).await?;
+    let job = convert_commitment(&pool, c.id).await?;
     assert_eq!(
         converted_inputs(&pool, job.order_id).await?,
         [(first, motor, 20.into(), None)]
@@ -619,7 +616,7 @@ async fn revision_without_operations_cannot_generate_a_job(pool: PgPool) -> Test
         .execute(&pool)
         .await?;
     assert!(
-        convert_commitment(&pool, c.id, &ConvertOptions::default())
+        convert_commitment(&pool, c.id)
             .await
             .is_err_and(|e| e.is_missing_bom_operation())
     );
@@ -646,7 +643,7 @@ async fn inactive_output_and_component_base_units_each_block_conversion(
             .execute(&pool)
             .await?;
         assert!(
-            convert_commitment(&pool, c.id, &ConvertOptions::default())
+            convert_commitment(&pool, c.id)
                 .await
                 .is_err_and(|e| e.is_wrong_uom())
         );
@@ -656,11 +653,7 @@ async fn inactive_output_and_component_base_units_each_block_conversion(
             .execute(&pool)
             .await?;
     }
-    assert!(
-        convert_commitment(&pool, c.id, &ConvertOptions::default())
-            .await?
-            .created
-    );
+    assert!(convert_commitment(&pool, c.id).await?.created);
     Ok(())
 }
 
@@ -697,10 +690,7 @@ async fn conversion_locks_bom_site_and_observes_deactivation(pool: PgPool) -> Te
     .fetch_one(&mut *approval)
     .await?;
     let worker = pool.clone();
-    let task =
-        tokio::spawn(
-            async move { convert_commitment(&worker, c.id, &ConvertOptions::default()).await },
-        );
+    let task = tokio::spawn(async move { convert_commitment(&worker, c.id).await });
     wait_for_conversion(&mut approval).await?;
     approval.commit().await?;
     let result = timeout(Duration::from_secs(10), task).await??;
@@ -717,10 +707,7 @@ async fn conversion_waits_for_commitment_and_observes_cancellation(pool: PgPool)
         .fetch_one(&mut *cancellation)
         .await?;
     let worker = pool.clone();
-    let task =
-        tokio::spawn(
-            async move { convert_commitment(&worker, c.id, &ConvertOptions::default()).await },
-        );
+    let task = tokio::spawn(async move { convert_commitment(&worker, c.id).await });
     wait_for_conversion(&mut cancellation).await?;
     sqlx::query("UPDATE mrp_commitment SET status = 'cancelled' WHERE id = $1")
         .bind(c.id)

@@ -17,17 +17,12 @@ fn command(pool: &PgPool) -> Command {
     cmd.env(
         "DATABASE_URL",
         pool.connect_options().to_url_lossy().as_str(),
-    )
-    .env_remove("WAMN_MRP_TIMEZONE");
+    );
     cmd
 }
 
 fn success(pool: &PgPool, args: &[&str]) -> Result<String> {
-    stdout(command(pool).args(args))
-}
-
-fn stdout(cmd: &mut Command) -> Result<String> {
-    let out = cmd.output()?;
+    let out = command(pool).args(args).output()?;
     assert!(
         out.status.success(),
         "command failed: {}",
@@ -189,6 +184,9 @@ async fn empty_database_migrates_and_invalid_commands_report_errors(pool: PgPool
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(failure(&pool, &["show"])?.contains("authoritative"));
+    assert!(
+        failure(&pool, &["set-timezone", "No/Such_Zone"])?.contains("invalid planning timezone")
+    );
     success(&pool, SEED)?;
     assert!(failure(&pool, SEED)?.contains("already contains items"));
     let missing = Uuid::now_v7().to_string();
@@ -210,8 +208,6 @@ async fn scoped_simulation_saves_snapshot_and_preserves_authority(pool: PgPool) 
     let simulation = success(
         &pool,
         &[
-            "--timezone",
-            "UTC",
             "simulate",
             "--snapshot-at",
             INSTANT,
@@ -225,7 +221,7 @@ async fn scoped_simulation_saves_snapshot_and_preserves_authority(pool: PgPool) 
     )?;
     let simulated = id(&simulation)?;
     assert_ne!(published, simulated);
-    assert!(simulation.contains("stale"));
+    assert!(simulation.contains("status completed"));
     let snapshot = wamn_mrp::snapshot_file::read(std::fs::File::open(file)?)?.snapshot;
     assert_eq!(
         snapshot.scope_subsidiary_id,
@@ -243,7 +239,8 @@ async fn scoped_simulation_saves_snapshot_and_preserves_authority(pool: PgPool) 
     assert_eq!(id(&success(&pool, &["show"])?)?, published);
     let shown = success(&pool, &["show", "--run", &simulated.to_string()])?;
     assert_eq!(id(&shown)?, simulated);
-    assert!(shown.contains("simulation"));
+    assert!(shown.contains("status completed  simulation"));
+    assert!(shown.contains("UTC"));
     Ok(())
 }
 
@@ -287,6 +284,31 @@ async fn show_counts_uncertain_pegs_within_uncovered_demand(pool: PgPool) -> Res
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn stored_timezone_overrides_the_legacy_environment_at_midnight(pool: PgPool) -> Result<()> {
+    success(&pool, &["set-timezone", "America/New_York"])?;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("snapshot.json");
+    let out = command(&pool)
+        .env("WAMN_MRP_TIMEZONE", "UTC")
+        .args([
+            "run",
+            "--snapshot-at",
+            &common::snapshot_at().to_rfc3339(),
+            "--snapshot-file",
+        ])
+        .arg(&file)
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let snapshot = wamn_mrp::snapshot_file::read(std::fs::File::open(file)?)?.snapshot;
+    assert_eq!(snapshot.as_of_date, mrp_core::fixture::day(-1));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn new_york_conversion_preserves_today_purchase_without_reordering(
     pool: PgPool,
 ) -> Result<()> {
@@ -295,26 +317,21 @@ async fn new_york_conversion_preserves_today_purchase_without_reordering(
     f.buy(item, 0).await?;
     f.sales_line(f.sales_order("sale").await?, 1, item, 10, 0, 0)
         .await?;
-    let ny = |args: &[&str]| {
-        stdout(
-            command(&pool)
-                .env("WAMN_MRP_TIMEZONE", "America/New_York")
-                .args(args),
-        )
-    };
+    success(&pool, &["set-timezone", "America/New_York"])?;
     // Midnight UTC is still the previous day in New York. A conversion using
     // UTC would move this same-day receipt back another day, making it overdue.
     let instant = common::snapshot_at().to_rfc3339();
     let run = ["run", "--snapshot-at", &instant];
-    let first = id(&ny(&run)?)?;
+    let first = id(&success(&pool, &run)?)?;
+    assert!(success(&pool, &["show"])?.contains("America/New_York"));
     let proposal: Uuid = sqlx::query_scalar(
         "SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1 AND order_type = 'purchase'",
     )
     .bind(first)
     .fetch_one(&pool)
     .await?;
-    let commitment = id(&ny(&["accept", &proposal.to_string()])?)?;
-    let order = id(&ny(&["convert", &commitment.to_string()])?)?;
+    let commitment = id(&success(&pool, &["accept", &proposal.to_string()])?)?;
+    let order = id(&success(&pool, &["convert", &commitment.to_string()])?)?;
     let receipt: chrono::NaiveDate = sqlx::query_scalar(
         "SELECT (promised_at AT TIME ZONE 'America/New_York')::date
          FROM purchase_order_line WHERE purchase_order_id = $1",
@@ -323,7 +340,7 @@ async fn new_york_conversion_preserves_today_purchase_without_reordering(
     .fetch_one(&pool)
     .await?;
     assert_eq!(receipt, mrp_core::fixture::day(-1));
-    let next = id(&ny(&run)?)?;
+    let next = id(&success(&pool, &run)?)?;
     let result = wamn_mrp::persist::load_run(&pool, next).await?;
     assert!(result.planned_orders.is_empty());
     assert_eq!(result.requirements.len(), 1);

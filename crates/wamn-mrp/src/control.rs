@@ -82,6 +82,26 @@ impl RunHandle {
     }
 }
 
+/// Sets the database planning timezone for admission, extraction and conversion.
+///
+/// # Errors
+///
+/// Returns [an invalid timezone error](Error::is_invalid_timezone) for names
+/// absent from PostgreSQL's timezone catalog. Database failures propagate.
+pub async fn set_planning_timezone(pool: &PgPool, name: &str) -> Result<(), Error> {
+    let updated = sqlx::query(
+        "UPDATE mrp_planning_control SET planning_timezone = $1
+         WHERE singleton_key AND EXISTS (SELECT FROM pg_catalog.pg_timezone_names WHERE name = $1)",
+    )
+    .bind(name)
+    .execute(pool)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(error::timezone(name));
+    }
+    Ok(())
+}
+
 /// Inserts a running ledger entry with provisional snapshot metadata.
 ///
 /// # Errors
@@ -114,13 +134,13 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
     }
 
     let mut tx = conn.begin().await?;
-    let (admission_seq, base_acceptance_seq) = if simulation {
-        let base: i64 = sqlx::query_scalar(
-            "SELECT last_acceptance_seq FROM mrp_planning_control WHERE singleton_key",
+    let (admission_seq, base_acceptance_seq, timezone) = if simulation {
+        sqlx::query_as(
+            "SELECT 0::bigint, last_acceptance_seq, planning_timezone
+             FROM mrp_planning_control WHERE singleton_key",
         )
         .fetch_one(&mut *tx)
-        .await?;
-        (0, base)
+        .await?
     } else {
         admit_authoritative(&mut tx).await?
     };
@@ -140,14 +160,14 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
     .bind(env!("CARGO_PKG_VERSION"))
     .bind(extract.snapshot_at)
     .bind(days)
-    .bind(&extract.timezone)
+    .bind(&timezone)
     .bind(&extract.forecast_scenario)
     .bind(simulation)
     .execute(&mut *tx)
     .await
     .map_err(
         |e| match e.as_database_error().and_then(|db| db.code()).as_deref() {
-            Some("22023") => error::timezone(&extract.timezone),
+            Some("22023") => error::timezone(&timezone),
             Some("22008") => error::horizon(),
             _ => Error::from(e),
         },
@@ -164,9 +184,10 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
     })
 }
 
-async fn admit_authoritative(db: &mut PgConnection) -> Result<(i64, i64), Error> {
-    let base = sqlx::query_scalar(
-        "SELECT last_acceptance_seq FROM mrp_planning_control WHERE singleton_key FOR UPDATE",
+async fn admit_authoritative(db: &mut PgConnection) -> Result<(i64, i64, String), Error> {
+    let admission = sqlx::query_as(
+        "UPDATE mrp_planning_control SET next_admission_seq = next_admission_seq + 1
+         WHERE singleton_key RETURNING next_admission_seq, last_acceptance_seq, planning_timezone",
     )
     .fetch_one(&mut *db)
     .await?;
@@ -177,15 +198,9 @@ async fn admit_authoritative(db: &mut PgConnection) -> Result<(i64, i64), Error>
                 error_message = 'Authoritative run lost its database session'
          WHERE NOT simulation AND status = 'running'",
     )
-    .execute(&mut *db)
+    .execute(db)
     .await?;
-    let seq = sqlx::query_scalar(
-        "UPDATE mrp_planning_control SET next_admission_seq = next_admission_seq + 1
-         WHERE singleton_key RETURNING next_admission_seq",
-    )
-    .fetch_one(db)
-    .await?;
-    Ok((seq, base))
+    Ok(admission)
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -367,9 +382,6 @@ pub async fn publish(pool: &PgPool, run: &mut RunHandle) -> Result<PublishOutcom
 
 /// Finishes a persisted simulation without locking or changing planning control.
 ///
-/// Section 3.3 has no completed simulation status. A successful simulation
-/// uses `stale` with a completion timestamp and no error.
-///
 /// # Errors
 ///
 /// Rejects authoritative runs, missing or finished runs, incomplete runs and database failures.
@@ -379,7 +391,7 @@ pub async fn complete_simulation(pool: &PgPool, run: &mut RunHandle) -> Result<(
     }
     let mut tx = pool.begin().await?;
     lock_for_completion(&mut tx, run).await?;
-    finish(&mut tx, run.run_id, "stale").await?;
+    finish(&mut tx, run.run_id, "completed").await?;
     tx.commit().await?;
     Ok(())
 }

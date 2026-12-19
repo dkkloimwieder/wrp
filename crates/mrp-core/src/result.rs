@@ -19,7 +19,9 @@ pub enum RunStatus {
     Running,
     /// Published as the authoritative run.
     Published,
-    /// Ineligible for publication after a concurrent change.
+    /// Simulation finished successfully.
+    Completed,
+    /// Authoritative run failed the publication freshness checks.
     Stale,
     /// Execution failed.
     Failed,

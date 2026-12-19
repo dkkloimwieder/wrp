@@ -22,8 +22,8 @@ use wamn_mrp::ops::{Consumption, PostBuild, ReceivePoLine, post_build, receive_p
 use wamn_mrp::persist::load_run;
 use wamn_mrp::run::extract_for_run;
 use wamn_mrp::{
-    ConvertOptions, ExtractOptions, RunKind, RunOptions, RunStatus, accept_proposal,
-    convert_commitment, run, snapshot_file,
+    ExtractOptions, RunKind, RunOptions, RunStatus, accept_proposal, convert_commitment, run,
+    snapshot_file,
 };
 use wamn_mrp::{PublishOutcome, admit, persist, publish};
 
@@ -121,8 +121,7 @@ async fn row_09_partial_build_retains_only_open_receipts_and_inputs(pool: PgPool
     let lot = proposal(&pool, first.id, pump).await?;
     let commitment = accept_proposal(&pool, lot).await?;
     assert_eq!(commitment.quantity, Decimal::TEN);
-    let opts = ConvertOptions::default();
-    let job = convert_commitment(&pool, commitment.id, &opts).await?;
+    let job = convert_commitment(&pool, commitment.id).await?;
     assert!(job.created);
     let input: Uuid = sqlx::query_scalar(
         "SELECT l.id FROM work_order_operation_line l
@@ -149,7 +148,7 @@ async fn row_09_partial_build_retains_only_open_receipts_and_inputs(pool: PgPool
         },
     )
     .await?;
-    let retry = convert_commitment(&pool, commitment.id, &opts).await?;
+    let retry = convert_commitment(&pool, commitment.id).await?;
     assert!(!retry.created);
     assert_eq!(retry.order_id, job.order_id);
 
@@ -355,7 +354,7 @@ async fn scrap_plans(pool: &PgPool, converted: bool) -> Result<[NormalizedResult
         let first = published(pool).await?;
         let lot = proposal(pool, first.id, pump).await?;
         let commitment = accept_proposal(pool, lot).await?;
-        let job = convert_commitment(pool, commitment.id, &ConvertOptions::default()).await?;
+        let job = convert_commitment(pool, commitment.id).await?;
         let (input, gross, scrap): (Uuid, Decimal, Decimal) = sqlx::query_as(
             "SELECT id, expected_quantity, scrap_allowance_rate FROM work_order_operation_line
              WHERE bom_operation_line_id = $1",

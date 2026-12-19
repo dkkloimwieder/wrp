@@ -45,23 +45,39 @@ async fn control_read_requires_both_transaction_settings(pool: PgPool) -> TestRe
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn planning_timezone_defines_day_zero(pool: PgPool) -> TestResult {
-    let mut opts = options();
-    assert_eq!(opts.timezone, "UTC");
+    let opts = options();
     assert_eq!(opts.forecast_scenario, "baseline");
     let utc = extract(&pool, &opts).await?.snapshot;
     assert_eq!(utc.as_of_date, day(0));
     assert_eq!(utc.display_horizon_date, day(180));
     assert_eq!(utc.calc_horizon_date, day(180));
-    opts.timezone = "America/Chicago".into();
+    wamn_mrp::set_planning_timezone(&pool, "America/Chicago").await?;
     let local = extract(&pool, &opts).await?.snapshot;
     assert_eq!(local.as_of_date, day(-1));
     assert_eq!(local.display_horizon_date, day(179));
-    opts.timezone = "No/Such_Zone".into();
-    assert!(
-        extract(&pool, &opts)
+    for invalid in ["No/Such_Zone", "+03:00"] {
+        let error = wamn_mrp::set_planning_timezone(&pool, invalid)
             .await
-            .is_err_and(|e| e.is_invalid_timezone())
-    );
+            .err()
+            .ok_or("accepted invalid timezone")?;
+        assert!(error.is_invalid_timezone());
+        assert!(error.to_string().contains(invalid));
+    }
+    assert_eq!(extract(&pool, &opts).await?.snapshot, local);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn extraction_identifies_an_invalid_stored_timezone(pool: PgPool) -> TestResult {
+    sqlx::query("UPDATE mrp_planning_control SET planning_timezone = 'No/Such_Zone'")
+        .execute(&pool)
+        .await?;
+    let error = extract(&pool, &options())
+        .await
+        .err()
+        .ok_or("extraction accepted an invalid stored timezone")?;
+    assert!(error.is_invalid_timezone(), "{error}");
+    assert!(error.to_string().contains("No/Such_Zone"));
     Ok(())
 }
 
@@ -161,8 +177,8 @@ async fn transfer_follows_vendor_lead_with_elapsed_transit(pool: PgPool) -> Test
         .execute(&pool)
         .await?;
 
+    wamn_mrp::set_planning_timezone(&pool, "America/Chicago").await?;
     let opts = ExtractOptions {
-        timezone: "America/Chicago".into(),
         display_horizon_days: 8,
         scope_subsidiary_id: Some(f.site.subsidiary),
         ..options()
@@ -492,10 +508,8 @@ async fn two_site_revisions_require_an_explicit_choice(pool: PgPool) -> TestResu
 #[sqlx::test(migrations = "../../migrations")]
 async fn revision_must_cover_both_ends_of_extended_interval(pool: PgPool) -> TestResult {
     make_route(&pool).await?;
-    let opts = ExtractOptions {
-        timezone: "America/Chicago".into(),
-        ..options()
-    };
+    wamn_mrp::set_planning_timezone(&pool, "America/Chicago").await?;
+    let opts = options();
     // Local Day 0 is Sunday (offset -1), and the horizon is offset 184.
     for (start, end, valid) in [(0, 185, true), (0, 184, false), (1, 185, false)] {
         sqlx::query("UPDATE bom_revision SET effective_at = $1, expiration_at = $2")

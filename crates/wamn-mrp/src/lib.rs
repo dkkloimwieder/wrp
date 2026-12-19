@@ -13,9 +13,9 @@ pub mod snapshot_file;
 pub use accept::{Commitment, accept_proposal};
 pub use control::{
     PublishOutcome, RunHandle, RunKind, RunOptions, admit, complete_simulation, fail, publish,
-    update_after_extract,
+    set_planning_timezone, update_after_extract,
 };
-pub use convert::{ConvertOptions, ConvertedOrder, convert_commitment};
+pub use convert::{ConvertedOrder, convert_commitment};
 pub use error::Error;
 pub use extract::{ExtractOptions, Extracted, extract};
 pub use mrp_core::RunStatus;

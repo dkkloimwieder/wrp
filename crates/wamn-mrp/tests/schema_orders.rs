@@ -464,3 +464,22 @@ async fn receipts_match_the_source_site_and_release(pool: PgPool) -> Result<(), 
             (SELECT id FROM purchase_order_line_release WHERE number = 'PO-20-1') WHERE number = 'RP-10'").await;
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn release_status_cannot_be_both_open_and_closed(pool: PgPool) {
+    rejects(
+        &pool,
+        CHECK,
+        "purchase_order_line_release_status_open_closed_check",
+        "INSERT INTO purchase_order_line_release_status (code, name, open, closed)
+         VALUES ('both', 'Both', true, true)",
+    )
+    .await;
+    rejects(
+        &pool,
+        CHECK,
+        "sales_order_line_release_status_open_closed_check",
+        "UPDATE sales_order_line_release_status SET closed = true WHERE open",
+    )
+    .await;
+}

@@ -295,10 +295,8 @@ async fn local_dates_fallbacks_and_horizon_after_reconciliation(pool: PgPool) ->
         .await?;
     f.sales_release(split, 1, 6, 300).await?;
     f.sales_line(so, 4, item, 1, 0, 300).await?;
-    let opts = ExtractOptions {
-        timezone: "America/Chicago".into(),
-        ..options()
-    };
+    wamn_mrp::set_planning_timezone(&pool, "America/Chicago").await?;
+    let opts = options();
     let s = extract(&pool, &opts).await?.snapshot;
     assert_eq!(s.supplies.len(), 2);
     for (id, date) in [(undated, None), (future, Some(day(299)))] {

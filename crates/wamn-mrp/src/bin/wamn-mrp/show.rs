@@ -8,9 +8,10 @@ pub(super) async fn display(pool: &PgPool, requested: Option<Uuid>) -> Result<()
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
-    let (run, status, simulation): (Uuid, String, bool) = sqlx::query_as(
-        "SELECT id, status, simulation FROM mrp_run
-         WHERE id = coalesce($1, (SELECT authoritative_run_id FROM mrp_planning_control))",
+    let (run, status, simulation, timezone): (Uuid, String, bool, String) = sqlx::query_as(
+        "SELECT r.id, r.status, r.simulation, c.planning_timezone
+         FROM mrp_run r CROSS JOIN mrp_planning_control c
+         WHERE c.singleton_key AND r.id = coalesce($1, c.authoritative_run_id)",
     )
     .bind(requested)
     .fetch_optional(&mut *tx)
@@ -66,6 +67,7 @@ pub(super) async fn display(pool: &PgPool, requested: Option<Uuid>) -> Result<()
 
     let scope = if simulation { "  simulation" } else { "" };
     println!("Run {run}  status {status}{scope}");
+    println!("Current planning timezone  {timezone}");
     table(
         "Proposals",
         &[

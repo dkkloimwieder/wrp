@@ -127,6 +127,7 @@ fn policy_and_ledger_codes_match_database_check_lists() -> serde_json::Result<()
     round_trip::<Vec<RunStatus>>(json!([
         "running",
         "published",
+        "completed",
         "stale",
         "failed",
         "superseded"

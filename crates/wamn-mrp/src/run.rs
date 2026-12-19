@@ -17,7 +17,7 @@ use crate::{
 pub struct RunOutcome {
     /// Ledger entry for the run.
     pub run_id: Uuid,
-    /// Status at completion, including stale for a finished simulation.
+    /// Status at completion of the run.
     pub status: RunStatus,
     /// Authoritative admission number, or zero for a simulation.
     pub admission_seq: i64,
@@ -54,7 +54,7 @@ async fn run_admitted(pool: &PgPool, handle: &mut RunHandle) -> Result<RunOutcom
         },
         RunKind::Simulation => {
             control::complete_simulation(pool, handle).await?;
-            RunStatus::Stale
+            RunStatus::Completed
         }
     };
     Ok(RunOutcome {

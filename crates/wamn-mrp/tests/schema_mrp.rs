@@ -74,10 +74,11 @@ async fn buy_source(pool: &PgPool) -> Result<(), sqlx::Error> {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn planning_control_starts_with_one_row(pool: PgPool) -> Result<(), sqlx::Error> {
-    let keys: Vec<bool> = sqlx::query_scalar("SELECT singleton_key FROM mrp_planning_control")
-        .fetch_all(&pool)
-        .await?;
-    assert_eq!(keys, [true]);
+    let keys: Vec<(bool, String)> =
+        sqlx::query_as("SELECT singleton_key, planning_timezone FROM mrp_planning_control")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(keys, [(true, "UTC".into())]);
     rejects(
         &pool,
         UNIQUE,
@@ -209,6 +210,21 @@ async fn sources_require_their_own_route_and_valid_dates(pool: PgPool) -> Result
 const INSERT_RUN: &str =
     "INSERT INTO mrp_run (id, admission_seq, base_acceptance_seq, status, engine_version, snapshot_at, calc_horizon_date)
      VALUES (uuidv7(), 1, 0, 'running', 'test', '2026-12-18 00:00Z', '2027-06-30')";
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn simulation_and_authoritative_outcomes_are_distinct(
+    pool: PgPool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(INSERT_RUN).execute(&pool).await?;
+    for sql in [
+        "UPDATE mrp_run SET status = 'completed'",
+        "UPDATE mrp_run SET simulation = true, status = 'stale'",
+        "UPDATE mrp_run SET simulation = true, status = 'published'",
+    ] {
+        rejects(&pool, CHECK, "mrp_run_status_check", sql).await;
+    }
+    Ok(())
+}
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn subsidiary_scope_requires_simulation(pool: PgPool) -> Result<(), sqlx::Error> {
@@ -548,11 +564,13 @@ async fn moving_output_checks_both_runs(pool: PgPool) -> Result<(), sqlx::Error>
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn failed_and_stale_runs_cannot_receive_output(pool: PgPool) -> Result<(), sqlx::Error> {
+async fn completed_failed_and_stale_runs_cannot_receive_output(
+    pool: PgPool,
+) -> Result<(), sqlx::Error> {
     buy_source(&pool).await?;
-    for status in ["failed", "stale"] {
+    for status in ["failed", "stale", "completed"] {
         sqlx::query(INSERT_RUN).execute(&pool).await?;
-        sqlx::query("UPDATE mrp_run SET status = $1")
+        sqlx::query("UPDATE mrp_run SET status = $1, simulation = ($1 = 'completed')")
             .bind(status)
             .execute(&pool)
             .await?;

@@ -27,8 +27,6 @@ use crate::{Error, error};
 pub struct ExtractOptions {
     /// Caller-supplied instant defining Day 0 and allocation expiry.
     pub snapshot_at: DateTime<Utc>,
-    /// PostgreSQL timezone used for all planning dates.
-    pub timezone: String,
     /// Calendar days from Day 0 to the display horizon.
     pub display_horizon_days: u32,
     /// Owner of the sites in a scoped simulation, or None for all subsidiaries.
@@ -38,11 +36,10 @@ pub struct ExtractOptions {
 }
 
 impl ExtractOptions {
-    /// Starts a consolidated baseline run with a 180-day display horizon in UTC.
+    /// Starts a consolidated baseline run with a 180-day display horizon.
     pub fn new(snapshot_at: DateTime<Utc>) -> Self {
         Self {
             snapshot_at,
-            timezone: "UTC".into(),
             display_horizon_days: 180,
             scope_subsidiary_id: None,
             forecast_scenario: "baseline".into(),
@@ -169,6 +166,7 @@ fn elapsed_days(start: NaiveDate, end: NaiveDate) -> Option<u32> {
 
 /// Extracts master data, stock, orders and commitments in one read-only, repeatable-read transaction.
 ///
+/// The transaction reads the planning timezone together with the acceptance counter.
 /// Unresolved make routes are left for [mrp_core::validate] to report.
 ///
 /// # Errors
@@ -179,22 +177,26 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
-    let (base_acceptance_seq, common_pool, as_of_date): (i64, Uuid, NaiveDate) = sqlx::query_as(
-        "SELECT c.last_acceptance_seq, p.id, ($1::timestamptz AT TIME ZONE $2::text)::date
+    let (base_acceptance_seq, common_pool, timezone): (i64, Uuid, String) = sqlx::query_as(
+        "SELECT c.last_acceptance_seq, p.id, c.planning_timezone
          FROM mrp_planning_control c CROSS JOIN demand_pool p
          WHERE c.singleton_key AND p.is_default
          ORDER BY c.singleton_key, p.id",
     )
-    .bind(options.snapshot_at)
-    .bind(&options.timezone)
     .fetch_one(&mut *tx)
-    .await
-    .map_err(
-        |e| match e.as_database_error().and_then(|db| db.code()).as_deref() {
-            Some("22023") => error::timezone(&options.timezone),
-            _ => Error::from(e),
-        },
-    )?;
+    .await?;
+    let as_of_date: NaiveDate =
+        sqlx::query_scalar("SELECT ($1::timestamptz AT TIME ZONE $2::text)::date")
+            .bind(options.snapshot_at)
+            .bind(&timezone)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(
+                |e| match e.as_database_error().and_then(|db| db.code()).as_deref() {
+                    Some("22023") => error::timezone(&timezone),
+                    _ => Error::from(e),
+                },
+            )?;
 
     let display_horizon_date = as_of_date
         .checked_add_days(Days::new(options.display_horizon_days.into()))
@@ -216,7 +218,7 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
         demands: Vec::new(),
         hard_allocations: Vec::new(),
     };
-    master::load_routes(&mut tx, &options.timezone, &mut snapshot).await?;
+    master::load_routes(&mut tx, &timezone, &mut snapshot).await?;
     let mut data = Extracted {
         snapshot,
         base_acceptance_seq,
@@ -224,9 +226,9 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
     };
     let inventory = stock::load(&mut tx, options.snapshot_at).await?;
     let mut rows = Occurrences::new(&data.snapshot)?;
-    work_orders::load(&mut tx, &options.timezone, &mut rows).await?;
-    let releases = orders::load(&mut tx, &options.timezone, &mut rows, &mut data.warnings).await?;
-    transfers::load(&mut tx, &options.timezone, &mut rows, &mut data.warnings).await?;
+    work_orders::load(&mut tx, &timezone, &mut rows).await?;
+    let releases = orders::load(&mut tx, &timezone, &mut rows, &mut data.warnings).await?;
+    transfers::load(&mut tx, &timezone, &mut rows, &mut data.warnings).await?;
     commitments::load(&mut tx, &mut rows).await?;
     let Occurrences {
         supplies,

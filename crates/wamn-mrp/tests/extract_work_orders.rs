@@ -322,10 +322,8 @@ async fn missing_dates_use_local_job_start_then_day_zero(pool: PgPool) -> TestRe
         .bind(job.id)
         .execute(&pool)
         .await?;
-    let opts = ExtractOptions {
-        timezone: "America/Chicago".into(),
-        ..options()
-    };
+    wamn_mrp::set_planning_timezone(&pool, "America/Chicago").await?;
+    let opts = options();
     let s = extract(&pool, &opts).await?.snapshot;
     let supply = &s.supplies[0];
     assert_eq!(supply.start_date, Some(day(2)));

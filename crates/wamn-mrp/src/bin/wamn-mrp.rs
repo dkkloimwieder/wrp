@@ -10,7 +10,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use clap::{Args, Parser, Subcommand};
 use sqlx::PgPool;
 use uuid::Uuid;
-use wamn_mrp::{ConvertOptions, ExtractOptions, RunKind, RunOptions};
+use wamn_mrp::{ExtractOptions, RunKind, RunOptions};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -18,9 +18,6 @@ struct Cli {
     /// PostgreSQL connection URL.
     #[arg(long, global = true, env = "DATABASE_URL", hide_env_values = true)]
     database_url: Option<String>,
-    /// PostgreSQL planning timezone. Use the same timezone for every command on one database.
-    #[arg(long, global = true, env = "WAMN_MRP_TIMEZONE", default_value = "UTC")]
-    timezone: String,
     #[command(subcommand)]
     command: Command,
 }
@@ -29,6 +26,8 @@ struct Cli {
 enum Command {
     /// Apply pending database migrations.
     Migrate,
+    /// Set the database planning timezone using a PostgreSQL timezone name.
+    SetTimezone { name: String },
     /// Load a two-site example into a migrated database with no items.
     SeedDemo {
         /// First planning day (YYYY-MM-DD, defaults to today in UTC).
@@ -73,7 +72,6 @@ struct PlanArgs {
 async fn plan(
     pool: &PgPool,
     args: PlanArgs,
-    timezone: String,
     kind: RunKind,
     subsidiary: Option<Uuid>,
 ) -> Result<()> {
@@ -81,7 +79,6 @@ async fn plan(
     let options = RunOptions {
         kind,
         extract: ExtractOptions {
-            timezone,
             display_horizon_days: args.horizon_days,
             scope_subsidiary_id: subsidiary,
             ..ExtractOptions::new(instant)
@@ -128,12 +125,16 @@ async fn main() -> Result<()> {
             seed::load(&pool, date).await?;
             println!("Loaded the two-site demo for {date}.");
         }
-        Command::Run(args) => plan(&pool, args, cli.timezone, RunKind::Authoritative, None).await?,
+        Command::SetTimezone { name } => {
+            wamn_mrp::set_planning_timezone(&pool, &name).await?;
+            println!("Planning timezone  {name}");
+        }
+        Command::Run(args) => plan(&pool, args, RunKind::Authoritative, None).await?,
         Command::Simulate {
             plan: args,
             subsidiary,
         } => {
-            plan(&pool, args, cli.timezone, RunKind::Simulation, subsidiary).await?;
+            plan(&pool, args, RunKind::Simulation, subsidiary).await?;
         }
         Command::Show { run } => show::display(&pool, run).await?,
         Command::Accept { proposal_id } => {
@@ -141,10 +142,7 @@ async fn main() -> Result<()> {
             println!("Commitment {}  created {}", c.id, c.created);
         }
         Command::Convert { commitment_id } => {
-            let options = ConvertOptions {
-                timezone: cli.timezone,
-            };
-            let order = wamn_mrp::convert_commitment(&pool, commitment_id, &options).await?;
+            let order = wamn_mrp::convert_commitment(&pool, commitment_id).await?;
             let kind = format!("{:?}", order.order_type).to_ascii_lowercase();
             println!(
                 "Order {}  type {kind}  created {}",
