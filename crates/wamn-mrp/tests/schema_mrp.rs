@@ -3,6 +3,7 @@ use sqlx::PgPool;
 const CHECK: &str = "23514";
 const UNIQUE: &str = "23505";
 const WRITE_GUARD: &str = "MR001";
+const RUN_GUARD: &str = "MR002";
 
 async fn rejects<'e>(
     executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
@@ -436,6 +437,45 @@ async fn commitment_claims_a_proposal_once_and_records_conversion(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn run_transitions_preserve_freshness_and_terminal_metadata(
+    pool: PgPool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(INSERT_RUN).execute(&pool).await?;
+    for sql in [
+        "UPDATE mrp_run SET status = 'superseded'",
+        "UPDATE mrp_run SET status = 'published', admission_seq = 2",
+        "UPDATE mrp_run SET status = 'published', base_acceptance_seq = 1",
+    ] {
+        rejects(&pool, RUN_GUARD, "mrp_run_transition", sql).await;
+    }
+    sqlx::query("UPDATE mrp_run SET status = 'published', completed_at = now()")
+        .execute(&pool)
+        .await?;
+    for sql in [
+        "UPDATE mrp_run SET status = 'running'",
+        "UPDATE mrp_run SET status = 'failed'",
+        "UPDATE mrp_run SET status = 'stale'",
+        "UPDATE mrp_run SET admission_seq = 2",
+        "UPDATE mrp_run SET base_acceptance_seq = 1",
+        "UPDATE mrp_run SET status = 'superseded', snapshot_at = snapshot_at + interval '1 day'",
+        "UPDATE mrp_run SET status = 'superseded', completed_at = NULL",
+    ] {
+        rejects(&pool, RUN_GUARD, "mrp_run_transition", sql).await;
+    }
+    sqlx::query("UPDATE mrp_run SET status = 'superseded'")
+        .execute(&pool)
+        .await?;
+    for sql in [
+        "UPDATE mrp_run SET status = 'running'",
+        "UPDATE mrp_run SET status = 'published'",
+        "UPDATE mrp_run SET snapshot_uri = 'changed'",
+    ] {
+        rejects(&pool, RUN_GUARD, "mrp_run_transition", sql).await;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn published_outputs_are_write_once_but_the_run_can_be_superseded(
     pool: PgPool,
 ) -> Result<(), sqlx::Error> {
@@ -575,6 +615,12 @@ async fn completed_failed_and_stale_runs_cannot_receive_output(
             .execute(&pool)
             .await?;
         rejects(&pool, WRITE_GUARD, "mrp_output_run_running", INSERT_PLAN).await;
+        for sql in [
+            "UPDATE mrp_run SET status = 'running'",
+            "UPDATE mrp_run SET base_acceptance_seq = 1",
+        ] {
+            rejects(&pool, RUN_GUARD, "mrp_run_transition", sql).await;
+        }
         sqlx::query("DELETE FROM mrp_run").execute(&pool).await?;
     }
     Ok(())

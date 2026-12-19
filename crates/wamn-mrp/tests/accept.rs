@@ -215,6 +215,42 @@ async fn first_accept_freezes_the_make_lot_and_retry_changes_nothing(pool: PgPoo
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn published_purchase_cannot_be_reopened_and_rewritten_before_acceptance(
+    pool: PgPool,
+) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("motor").await?;
+    f.buy(item, 1).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 10, 0, 10)
+        .await?;
+    let run_id = published(&pool).await?;
+    let id = proposal(&pool, run_id, item).await?;
+
+    let reopen = sqlx::query("UPDATE mrp_run SET status = 'running' WHERE id = $1")
+        .bind(run_id)
+        .execute(&pool)
+        .await;
+    let rewrite = sqlx::query("UPDATE mrp_planned_order SET quantity = 20 WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await;
+    sqlx::query("UPDATE mrp_run SET status = 'published' WHERE id = $1 AND status = 'running'")
+        .bind(run_id)
+        .execute(&pool)
+        .await?;
+
+    let purchase = accept_proposal(&pool, id).await?;
+    assert_eq!(
+        purchase.quantity,
+        10.into(),
+        "acceptance must freeze the published lot"
+    );
+    assert!(reopen.is_err(), "the published run returned to running");
+    assert!(rewrite.is_err(), "the published proposal was rewritten");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn cancelling_live_demand_does_not_change_the_published_lot(pool: PgPool) -> TestResult {
     let a = assembly(&pool).await?;
     let id = proposal(&pool, published(&pool).await?, a.product).await?;
