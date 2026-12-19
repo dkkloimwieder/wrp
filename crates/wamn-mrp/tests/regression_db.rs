@@ -109,6 +109,60 @@ fn check_pegs(result: &PlanningResult, requirement: ReqId, expected: &[ExpectedP
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn converting_an_unstarted_job_keeps_the_full_production_duration(
+    pool: PgPool,
+) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let pump = f.item("pump").await?;
+    let motor = f.item("motor").await?;
+    f.stock("motor", motor, 1).await?;
+    f.buy(motor, 1).await?;
+    let bom = f.bom("pump-bom", pump).await?;
+    f.component(bom, 1, motor, 1, 0).await?;
+    f.make(pump, bom, 1).await?;
+    let sale = f
+        .sales_line(f.sales_order("sale").await?, 1, pump, 1, 0, 0)
+        .await?;
+
+    // Yesterday's release is still unstarted on the customer's due date.
+    let mut yesterday = options();
+    yesterday.extract.snapshot_at = at(-1);
+    let first = run(&pool, &yesterday).await?;
+    let lot = proposal(&pool, first.run_id, pump).await?;
+    let commitment = accept_proposal(&pool, lot).await?;
+    let before = published(&pool).await?;
+    let job = convert_commitment(&pool, commitment.id).await?;
+    let after = published(&pool).await?;
+
+    for (plan, supply) in [
+        (before, external(SupplyKind::Commitment, commitment.id)),
+        (after, external(SupplyKind::WorkOrder, job.order_id)),
+    ] {
+        let customer = plan
+            .result
+            .requirement(&DemandRef::SalesOrderLine(key(sale)))
+            .context("missing pump sale")?;
+        check_pegs(&plan.result, customer.id, &[(supply, 1, None)]);
+        let peg = plan
+            .result
+            .pegs(customer.id)
+            .next()
+            .context("missing pump peg")?;
+        assert_eq!(
+            (
+                peg.effective_avail_date,
+                customer.projected_coverage_date,
+                customer.covered_on_time_qty,
+                customer.covered_late_qty,
+            ),
+            (Some(day(1)), Some(day(1)), Decimal::ZERO, Decimal::ONE)
+        );
+        assert_eq!(plan.snapshot.supplies[0].remaining_run_days, Some(1));
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn row_09_partial_build_retains_only_open_receipts_and_inputs(pool: PgPool) -> Result<()> {
     let f = Fixture::new(pool.clone()).await?;
     let pump = f.item("pump").await?;
