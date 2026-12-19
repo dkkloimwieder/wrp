@@ -277,6 +277,33 @@ async fn receipt_rejects_an_inexact_product_with_an_eleven_place_rate(pool: PgPo
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn reverse_conversion_rejects_an_inexact_purchase_line_receipt(pool: PgPool) -> TestResult {
+    let p = purchase(&pool).await?;
+    sqlx::query("UPDATE unit_of_measure SET conversion_rate = 0.99999999999 WHERE id = $1")
+        .bind(p.f.case)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "UPDATE purchase_order_line SET uom_id = $1, ordered_quantity = 999999999999.999999
+         WHERE id = $2",
+    )
+    .bind(p.f.case)
+    .bind(p.line)
+    .execute(&pool)
+    .await?;
+
+    let mut receipt = p.receipt(1);
+    receipt.quantity = Decimal::from_str_exact("999999999989.999999")?;
+    rejected_receipt(&pool, receipt, |error| {
+        error.is_invalid_quantity()
+            && error
+                .to_string()
+                .contains(&format!("purchase line {}", p.line))
+    })
+    .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn receipt_cannot_round_up_to_a_whole_reserved_unit(pool: PgPool) -> TestResult {
     let mut p = purchase(&pool).await?;
     p.f.uom = p.f.case;

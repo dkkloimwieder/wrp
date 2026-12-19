@@ -144,7 +144,9 @@ fn exact_quantity(qty: Decimal, rate: Decimal) -> Option<Decimal> {
     // Each numeric(18, 6) movement must preserve the full base quantity.
     qty.checked_div(rate)
         .filter(|n| *n > Decimal::ZERO && *n < Decimal::from(1_000_000_000_000_i64))
-        .filter(|n| n.normalize().scale() <= 6 && n.checked_mul(rate) == Some(qty))
+        .filter(|n| n.normalize().scale() <= 6)
+        // A rounded product can hide a rounded quotient.
+        .filter(|n| crate::exact_base_quantity(*n, rate).ok() == Some(qty))
 }
 
 fn in_unit(
@@ -551,9 +553,7 @@ impl Reservation {
                 self.uom_id,
                 format_args!("allocation line {} ({})", self.number, self.id),
             )?;
-            // A rounded division can round-trip through a rounded product.
-            // Both parts must convert exactly when extraction reads them.
-            self.exact_base_quantity(taken, unit)?;
+            // in_unit checked the movement. The remaining lock must also convert exactly.
             let remaining =
                 qty::checked_sub(self.remaining, taken).map_err(|_| self.invalid_quantity())?;
             self.exact_base_quantity(remaining, unit)?;
@@ -1084,4 +1084,18 @@ async fn consume_reservations(
         .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Decimal, exact_quantity};
+
+    #[test]
+    fn reverse_conversion_rejects_a_rounded_product() -> Result<(), rust_decimal::Error> {
+        let qty = Decimal::from_str_exact("999999999989.999999")?;
+        let rate = Decimal::from_str_exact("0.99999999999")?;
+        // 999999999999.999999 times this rate is 999999999989.99999900000000001.
+        assert_eq!(exact_quantity(qty, rate), None);
+        Ok(())
+    }
 }
