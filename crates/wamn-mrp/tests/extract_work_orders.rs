@@ -714,6 +714,84 @@ async fn input_rounds_half_up_once_and_rejects_a_vanishing_requirement(pool: PgP
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn cancelled_input_lock_cannot_hide_a_vanishing_future_requirement(
+    pool: PgPool,
+) -> TestResult {
+    let mut f = Fixture::new(pool.clone()).await?;
+    let assembly = f.item("assembly").await?;
+    let motor = f.item("motor").await?;
+    f.buy(assembly, 0).await?;
+    f.buy(motor, 0).await?;
+    let sale = f
+        .sales_line(f.sales_order("SO").await?, 1, assembly, 1, 0, 1)
+        .await?;
+    let job = f.work_order("WO", assembly, 1, 0, 2, 3).await?;
+    let header = f.allocation("locks").await?;
+    f.lock(
+        header,
+        1,
+        assembly,
+        Supply::Work(job.id),
+        Demand::Sales(sale, None),
+        1,
+    )
+    .await?;
+    let stock = f.stock("stock", motor, 1).await?;
+    f.uom = sqlx::query_scalar(
+        "INSERT INTO unit_of_measure (uom_type_id, code, name, conversion_rate)
+         SELECT uom_type_id, 'quarter', 'Quarter', 0.25 FROM item WHERE id = $1 RETURNING id",
+    )
+    .bind(motor)
+    .fetch_one(&pool)
+    .await?;
+    let qty = Decimal::new(1, 6);
+    let input = f.work_order_input(job, 1, motor, qty, 0, 0).await?;
+    let mut opts = options();
+    opts.display_horizon_days = 1;
+    assert!(
+        extract(&pool, &opts)
+            .await
+            .is_err_and(|e| e.is_invalid_quantity())
+    );
+
+    // The cancelled reference must not change how the job's 0.00000025 base units are validated.
+    let lock = f
+        .lock(
+            header,
+            2,
+            motor,
+            Supply::Inventory(&stock),
+            Demand::WorkInput(input),
+            qty,
+        )
+        .await?;
+    sqlx::query(
+        "UPDATE allocation_line SET status_id = (SELECT id FROM allocation_line_status WHERE code = 'cancelled')
+         WHERE id = $1",
+    )
+    .bind(lock)
+    .execute(&pool)
+    .await?;
+    assert!(
+        extract(&pool, &opts)
+            .await
+            .is_err_and(|e| e.is_invalid_quantity()),
+        "a cancelled allocation hid the job's positive input that rounded to zero"
+    );
+
+    // When the sale moves past the cutoff, this job no longer supplies current demand.
+    sqlx::query("UPDATE sales_order_line SET requested_at = $1, promised_at = $1 WHERE id = $2")
+        .bind(at(3))
+        .bind(sale)
+        .execute(&pool)
+        .await?;
+    let snapshot = extract(&pool, &opts).await?.snapshot;
+    assert_eq!(snapshot.calc_horizon_date, day(1));
+    assert!(snapshot.demands.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn receipt_during_long_shutdown_reports_a_calendar_error(pool: PgPool) -> TestResult {
     let (f, assembly, _) = setup(&pool).await?;
     f.work_order("WO", assembly, 1, 0, 0, 2).await?;

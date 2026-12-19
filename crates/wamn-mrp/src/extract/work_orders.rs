@@ -164,11 +164,10 @@ async fn load_inputs(
     for row in rows {
         if row.need_date <= out.snapshot.calc_horizon_date {
             jobs_with_inputs.insert(row.work_order_id);
-        } else if !row.referenced {
-            // Validate this input only if its job actually supplies current demand.
+        } else if !row.referenced || row.quantity == Some(Decimal::ZERO) {
+            // A rounded zero cannot take a reservation, but must still fail
+            // validation if the job supplies current demand.
             pending.push(row);
-            continue;
-        } else if row.quantity == Some(Decimal::ZERO) {
             continue;
         }
         out.push_demand(row.into_demand()?);
