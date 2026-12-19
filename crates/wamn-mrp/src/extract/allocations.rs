@@ -1,12 +1,22 @@
 //! Resolve active locks against open occurrences (section 4.2, item 4).
 //!
+//! Protect explicit release requests independently on the supply and demand
+//! sides before pairing any claims. Each release serves its explicit claims
+//! in order of `created_at` and the durable `allocation_line.number`.
+//! Generic endpoints draw only the unprotected balance, FIFO across releases
+//! and then the line residual. Transfers use transit before awaiting dispatch.
+//!
+//! Pair each claim once, debiting only matched units. When one side is short,
+//! any unused protection becomes available at the original FIFO position,
+//! subject to the remaining explicit requests for that release.
+//!
 //! Valid demand beyond the calculation horizon still reserves supply. Its
 //! inventory stays hard or blocked, and its inbound quantities are deducted
 //! from the matched receipts. Neither that demand nor a hard allocation for
 //! it enters the snapshot. Missing or invalid endpoints instead drop the lock
 //! with a warning.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use mrp_core::{
@@ -80,11 +90,17 @@ fn subtract(left: Decimal, right: Decimal) -> Result<Decimal, Error> {
     qty::checked_sub(left, right).map_err(|_| error::quantity())
 }
 
-// Parent queues point at the same balances as explicit release references.
-// Only the queue heads advance, so each exhausted occurrence is skipped once.
+struct Release<K> {
+    parent: K,
+    position: usize,
+    pending: Decimal,
+}
+
 struct Book<K> {
     balances: BTreeMap<K, (PoolNodeKey, Decimal)>,
-    queues: BTreeMap<K, VecDeque<K>>,
+    // Index by schedule position so a skipped release can rejoin the FIFO.
+    queues: BTreeMap<K, BTreeMap<usize, K>>,
+    releases: BTreeMap<K, Release<K>>,
 }
 
 impl<K: Ord + Clone> Book<K> {
@@ -92,6 +108,7 @@ impl<K: Ord + Clone> Book<K> {
         Self {
             balances: BTreeMap::new(),
             queues: BTreeMap::new(),
+            releases: BTreeMap::new(),
         }
     }
 
@@ -102,33 +119,76 @@ impl<K: Ord + Clone> Book<K> {
     }
 
     fn schedule(&mut self, parent: K, ids: impl Iterator<Item = K>) {
-        // The residual line or either leg of a transfer may have no balance.
-        let parts = ids.filter(|id| self.balances.contains_key(id)).collect();
+        // Keep individual balances. A blanket's total need not fit a Decimal.
+        let mut parts = BTreeMap::new();
+        for (position, id) in ids.enumerate() {
+            if !self.balances.contains_key(&id) {
+                continue;
+            }
+            if id != parent {
+                self.releases.insert(
+                    id.clone(),
+                    Release {
+                        parent: parent.clone(),
+                        position,
+                        pending: Decimal::ZERO,
+                    },
+                );
+            }
+            parts.insert(position, id);
+        }
         self.queues.insert(parent, parts);
     }
 
     fn node(&self, target: &K) -> Option<&PoolNodeKey> {
         let id = match self.queues.get(target) {
-            Some(queue) => queue.front()?,
+            Some(queue) => queue.first_key_value()?.1,
             None => target,
         };
         self.balances.get(id).map(|(node, _)| node)
     }
 
-    fn head(&mut self, target: &K) -> Option<(K, Decimal)> {
-        if let Some(queue) = self.queues.get_mut(target) {
-            while let Some(id) = queue.front() {
-                let qty = self.balances[id].1;
-                if qty > Decimal::ZERO {
-                    return Some((id.clone(), qty));
-                }
-                queue.pop_front();
-            }
-            None
-        } else {
-            let qty = self.balances.get(target)?.1;
-            (qty > Decimal::ZERO).then(|| (target.clone(), qty))
+    fn protect(&mut self, target: &K, requested: Decimal) -> Result<(), Error> {
+        if let Some(release) = self.releases.get_mut(target) {
+            release.pending =
+                qty::checked_add(release.pending, requested).map_err(|_| error::quantity())?;
         }
+        Ok(())
+    }
+
+    fn finish(&mut self, target: &K, requested: Decimal) -> Result<(), Error> {
+        if let Some(release) = self.releases.get_mut(target) {
+            release.pending = subtract(release.pending, requested)?;
+            if self.balances[target].1 > release.pending {
+                let Some(queue) = self.queues.get_mut(&release.parent) else {
+                    unreachable!("a release must have a parent schedule")
+                };
+                queue
+                    .entry(release.position)
+                    .or_insert_with(|| target.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn head(&mut self, target: &K) -> Result<Option<(K, Decimal)>, Error> {
+        let Some(queue) = self.queues.get_mut(target) else {
+            // Explicit claims compete in precedence order for the full balance.
+            let qty = self.balances[target].1;
+            return Ok((qty > Decimal::ZERO).then(|| (target.clone(), qty)));
+        };
+        while let Some(entry) = queue.first_entry() {
+            let id = entry.get();
+            let mut free = self.balances[id].1;
+            if let Some(release) = self.releases.get(id) {
+                free = subtract(free, release.pending)?;
+            }
+            if free > Decimal::ZERO {
+                return Ok(Some((id.clone(), free)));
+            }
+            entry.remove();
+        }
+        Ok(None)
     }
 
     fn debit(&mut self, id: &K, quantity: Decimal) -> Result<(), Error> {
@@ -158,7 +218,7 @@ pub(super) async fn load(
     db: &mut PgConnection,
     snapshot_at: DateTime<Utc>,
     inventory: &[Identity],
-    releases: Releases,
+    mut releases: Releases,
     future_demands: Vec<DemandOccurrence>,
     data: &mut Extracted,
 ) -> Result<BTreeMap<ExtKey, Decimal>, Error> {
@@ -202,27 +262,34 @@ pub(super) async fn load(
         demands.insert(row.demand.clone(), &row.node, row.quantity);
         reservations.future_demands.insert(row.demand);
     }
-    for (id, releases) in releases.purchases {
-        let parent = external(SupplyKind::PurchaseOrderLine, id);
-        supplies.schedule(
-            parent.clone(),
-            releases
-                .into_iter()
-                .map(|r| external(SupplyKind::PurchaseOrderLineRelease, r))
-                .chain([parent]),
-        );
-    }
-    for (id, releases) in releases.sales {
-        let parent = DemandRef::SalesOrderLine(key(id));
-        demands.schedule(
-            parent.clone(),
-            releases
-                .into_iter()
-                .map(|r| DemandRef::SalesOrderLineRelease(key(r)))
-                .chain([parent]),
-        );
-    }
+    // Only generic claims need a queue. A named claim can use its release directly.
     for row in &rows {
+        if row.supply_purchase_order_line_release_id.is_none()
+            && let Some(id) = row.supply_purchase_order_line_id
+            && let Some(parts) = releases.purchases.remove(&id)
+        {
+            let parent = external(SupplyKind::PurchaseOrderLine, id);
+            supplies.schedule(
+                parent.clone(),
+                parts
+                    .into_iter()
+                    .map(|r| external(SupplyKind::PurchaseOrderLineRelease, r))
+                    .chain([parent]),
+            );
+        }
+        if row.demand_sales_order_line_release_id.is_none()
+            && let Some(id) = row.demand_sales_order_line_id
+            && let Some(parts) = releases.sales.remove(&id)
+        {
+            let parent = DemandRef::SalesOrderLine(key(id));
+            demands.schedule(
+                parent.clone(),
+                parts
+                    .into_iter()
+                    .map(|r| DemandRef::SalesOrderLineRelease(key(r)))
+                    .chain([parent]),
+            );
+        }
         if let Some(id) = row.supply_transfer_order_line_id {
             let transit = external(SupplyKind::TransferInTransit, id);
             let awaiting = external(SupplyKind::TransferAwaitingDispatch, id);
@@ -252,6 +319,8 @@ pub(super) async fn load(
                 .push(format!("Allocation {} dropped due to {reason}", row.id));
             continue;
         }
+        supplies.protect(&supply, row.open_qty)?;
+        demands.protect(&demand, row.open_qty)?;
         claims.push(Claim {
             id: row.id,
             supply,
@@ -260,8 +329,7 @@ pub(super) async fn load(
         });
     }
 
-    // SQL orders named locks first. Pair each one before the next claim
-    // sees its balances, so an unmatched tail never consumes capacity.
+    // Every generic side can now use the shared FIFO without taking a named unit.
     for claim in claims {
         pair(claim, &mut supplies, &mut demands, &mut reservations, data)?;
     }
@@ -292,10 +360,10 @@ fn pair(
     let mut left = claim.requested;
     // Each step exhausts a queue head or finishes the lock.
     while left > Decimal::ZERO {
-        let Some((supply, available)) = supplies.head(&claim.supply) else {
+        let Some((supply, available)) = supplies.head(&claim.supply)? else {
             break;
         };
-        let Some((demand, needed)) = demands.head(&claim.demand) else {
+        let Some((demand, needed)) = demands.head(&claim.demand)? else {
             break;
         };
         let open_qty = left.min(available).min(needed);
@@ -325,6 +393,8 @@ fn pair(
         }
         left = subtract(left, open_qty)?;
     }
+    supplies.finish(&claim.supply, claim.requested)?;
+    demands.finish(&claim.demand, claim.requested)?;
     let paired = subtract(claim.requested, left)?;
     if paired < claim.requested {
         let source = match &claim.supply {

@@ -928,3 +928,449 @@ async fn check_named_receipt_locks(pool: PgPool, received: i32, still_reserved: 
     plan(&data.snapshot)?;
     Ok(())
 }
+
+struct ReleasePair {
+    purchase: Uuid,
+    p1: Uuid,
+    p2: Uuid,
+    sale: Uuid,
+    s1: Uuid,
+    s2: Uuid,
+}
+
+impl ReleasePair {
+    async fn new(f: &Fixture, item: Uuid) -> sqlx::Result<Self> {
+        let po = f.purchase_order("po").await?;
+        let purchase = f.purchase_line(po, 1, item, 10, 0, 4).await?;
+        let so = f.sales_order("so").await?;
+        let sale = f.sales_line(so, 1, item, 10, 0, 5).await?;
+        Ok(Self {
+            purchase,
+            p1: f.purchase_release(purchase, 1, 5, 1).await?,
+            p2: f.purchase_release(purchase, 2, 5, 2).await?,
+            sale,
+            s1: f.sales_release(sale, 1, 5, 3).await?,
+            s2: f.sales_release(sale, 2, 5, 4).await?,
+        })
+    }
+}
+
+fn release_portion(id: Uuid, purchase: Uuid, sale: Uuid, quantity: i32) -> HardAllocation {
+    portion(
+        id,
+        external(SupplyKind::PurchaseOrderLineRelease, purchase),
+        DemandRef::SalesOrderLineRelease(key(sale)),
+        quantity,
+    )
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_crossed_release_claims_keep_all_ten_units(pool: PgPool) -> TestResult {
+    check_crossed_claims(pool, 1, 2).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_mirrored_release_claims_keep_all_ten_units(pool: PgPool) -> TestResult {
+    check_crossed_claims(pool, 2, 1).await
+}
+
+async fn check_crossed_claims(pool: PgPool, named_purchase: i32, named_sale: i32) -> TestResult {
+    let (f, item) = setup(&pool).await?;
+    let r = ReleasePair::new(&f, item).await?;
+    let header = f.allocation("locks").await?;
+    let reserve = |number| {
+        f.lock(
+            header,
+            number,
+            item,
+            Supply::Purchase(r.purchase, (number == named_purchase).then_some(r.p1)),
+            Demand::Sales(r.sale, (number == named_sale).then_some(r.s1)),
+            5,
+        )
+    };
+    for purchase_first in [true, false] {
+        let (purchase, sale) = if purchase_first {
+            (reserve(named_purchase).await?, reserve(named_sale).await?)
+        } else {
+            let sale = reserve(named_sale).await?;
+            (reserve(named_purchase).await?, sale)
+        };
+        for older in [purchase, sale] {
+            sqlx::query(
+                "UPDATE allocation_line SET created_at =
+                    CASE WHEN id = $1 THEN $2::timestamptz ELSE $3 END",
+            )
+            .bind(older)
+            .bind(at(-1))
+            .bind(snapshot_at())
+            .execute(&pool)
+            .await?;
+            let data = extract(&pool, &options()).await?;
+            assert!(data.warnings.is_empty(), "{:?}", data.warnings);
+            let locks = &data.snapshot.hard_allocations;
+            assert_eq!(locks.len(), 2);
+            assert!(locks.contains(&release_portion(purchase, r.p1, r.s2, 5)));
+            assert!(locks.contains(&release_portion(sale, r.p2, r.s1, 5)));
+            validate(&data.snapshot)?;
+        }
+        sqlx::query("DELETE FROM allocation_line WHERE allocation_id = $1")
+            .bind(header)
+            .execute(&pool)
+            .await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_three_claims_share_the_remaining_release_balances(pool: PgPool) -> TestResult {
+    let (f, item) = setup(&pool).await?;
+    let r = ReleasePair::new(&f, item).await?;
+    let header = f.allocation("locks").await?;
+    let reserve = |number, purchase, sale, qty: i32| {
+        f.lock(
+            header,
+            number,
+            item,
+            Supply::Purchase(r.purchase, purchase),
+            Demand::Sales(r.sale, sale),
+            qty,
+        )
+    };
+    let generic = reserve(1, None, None, 2).await?;
+    let purchase = reserve(2, Some(r.p1), None, 4).await?;
+    let sale = reserve(3, None, Some(r.s1), 4).await?;
+
+    let data = extract(&pool, &options()).await?;
+    assert!(data.warnings.is_empty(), "{:?}", data.warnings);
+    let locks = &data.snapshot.hard_allocations;
+    assert_eq!(locks.len(), 5);
+    // Each named claim leaves one unit on its release for the other's generic side.
+    assert!(locks.contains(&release_portion(purchase, r.p1, r.s1, 1)));
+    assert!(locks.contains(&release_portion(purchase, r.p1, r.s2, 3)));
+    assert!(locks.contains(&release_portion(sale, r.p1, r.s1, 1)));
+    assert!(locks.contains(&release_portion(sale, r.p2, r.s1, 3)));
+    assert!(locks.contains(&release_portion(generic, r.p2, r.s2, 2)));
+    validate(&data.snapshot)?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_oversubscribed_release_clamps_later_claim_in_either_insert_order(
+    pool: PgPool,
+) -> TestResult {
+    let (f, item) = setup(&pool).await?;
+    let r = ReleasePair::new(&f, item).await?;
+    let header = f.allocation("locks").await?;
+    let reserve = |number, sale| {
+        f.lock(
+            header,
+            number,
+            item,
+            Supply::Purchase(r.purchase, Some(r.p1)),
+            Demand::Sales(r.sale, Some(sale)),
+            4,
+        )
+    };
+    for first in [1, 2] {
+        let (a, b) = if first == 1 {
+            (reserve(1, r.s1).await?, reserve(2, r.s2).await?)
+        } else {
+            let b = reserve(2, r.s2).await?;
+            (reserve(1, r.s1).await?, b)
+        };
+        // Line 2 wins by age. At equal timestamps line 1 wins by business number.
+        for (created, winner, loser, qa, qb) in [(at(-1), b, a, 1, 4), (snapshot_at(), a, b, 4, 1)]
+        {
+            sqlx::query("UPDATE allocation_line SET created_at = $1 WHERE id = $2")
+                .bind(created)
+                .bind(b)
+                .execute(&pool)
+                .await?;
+            let data = extract(&pool, &options()).await?;
+            assert_eq!(data.warnings.len(), 1);
+            assert!(data.warnings[0].contains(&loser.to_string()));
+            assert!(!data.warnings[0].contains(&winner.to_string()));
+            assert!(data.warnings[0].contains("clamped from 4 to 1"));
+            let locks = &data.snapshot.hard_allocations;
+            assert_eq!(locks.len(), 2);
+            assert!(locks.contains(&release_portion(a, r.p1, r.s1, qa)));
+            assert!(locks.contains(&release_portion(b, r.p1, r.s2, qb)));
+        }
+        sqlx::query("DELETE FROM allocation_line WHERE allocation_id = $1")
+            .bind(header)
+            .execute(&pool)
+            .await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_short_supply_leaves_named_demand_for_a_parent_lock(pool: PgPool) -> TestResult {
+    let (f, item) = setup(&pool).await?;
+    let r = ReleasePair::new(&f, item).await?;
+    let po = f.purchase_order("short").await?;
+    let short = f.purchase_line(po, 1, item, 2, 0, 1).await?;
+    let header = f.allocation("locks").await?;
+    let named = f
+        .lock(
+            header,
+            1,
+            item,
+            Supply::Purchase(short, None),
+            Demand::Sales(r.sale, Some(r.s1)),
+            5,
+        )
+        .await?;
+    let generic = f
+        .lock(
+            header,
+            2,
+            item,
+            Supply::Purchase(r.purchase, None),
+            Demand::Sales(r.sale, None),
+            5,
+        )
+        .await?;
+    let data = extract(&pool, &options()).await?;
+    assert_eq!(data.warnings.len(), 1);
+    assert!(data.warnings[0].contains(&named.to_string()));
+    let locks = &data.snapshot.hard_allocations;
+    assert_eq!(locks.len(), 3);
+    assert!(locks.contains(&portion(
+        named,
+        external(SupplyKind::PurchaseOrderLine, short),
+        DemandRef::SalesOrderLineRelease(key(r.s1)),
+        2
+    )));
+    assert!(locks.contains(&release_portion(generic, r.p1, r.s1, 3)));
+    assert!(locks.contains(&release_portion(generic, r.p1, r.s2, 2)));
+    validate(&data.snapshot)?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_12_named_sales_release_uses_transit_before_dispatch(pool: PgPool) -> TestResult {
+    let dest = Fixture::new(pool.clone()).await?;
+    let item = dest.item("part").await?;
+    let mut src = dest.clone();
+    src.site = dest.site("origin", dest.site.subsidiary, 127).await?;
+    src.policy(item, Policy::default()).await?;
+    src.buy(item, 2).await?;
+    dest.transfer(item, src.site.id, 3).await?;
+    let order = dest.transfer_order("to", src.site.id, 1, 4).await?;
+    let line = dest.transfer_line(order, 1, item, 10, 4, 1).await?;
+    let so = dest.sales_order("so").await?;
+    let sale = dest.sales_line(so, 1, item, 9, 0, 5).await?;
+    let s1 = dest.sales_release(sale, 1, 4, 4).await?;
+    let s2 = dest.sales_release(sale, 2, 5, 5).await?;
+    let header = dest.allocation("locks").await?;
+    let generic = dest
+        .lock(
+            header,
+            1,
+            item,
+            Supply::Transfer(line),
+            Demand::Sales(sale, None),
+            4,
+        )
+        .await?;
+    let named = dest
+        .lock(
+            header,
+            2,
+            item,
+            Supply::Transfer(line),
+            Demand::Sales(sale, Some(s2)),
+            5,
+        )
+        .await?;
+    let data = extract(&pool, &options()).await?;
+    assert!(data.warnings.is_empty(), "{:?}", data.warnings);
+    let locks = &data.snapshot.hard_allocations;
+    let transit = external(SupplyKind::TransferInTransit, line);
+    let awaiting = external(SupplyKind::TransferAwaitingDispatch, line);
+    let late = DemandRef::SalesOrderLineRelease(key(s2));
+    assert_eq!(locks.len(), 3);
+    assert!(locks.contains(&portion(named, transit, late.clone(), 3)));
+    assert!(locks.contains(&portion(named, awaiting.clone(), late, 2)));
+    assert!(locks.contains(&portion(
+        generic,
+        awaiting,
+        DemandRef::SalesOrderLineRelease(key(s1)),
+        4
+    )));
+    validate(&data.snapshot)?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_explicit_supply_beats_older_generic_supply_with_named_demand(
+    pool: PgPool,
+) -> TestResult {
+    check_release_priority(pool, true).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_explicit_demand_beats_older_generic_demand_with_named_supply(
+    pool: PgPool,
+) -> TestResult {
+    check_release_priority(pool, false).await
+}
+
+async fn check_release_priority(pool: PgPool, generic_supply: bool) -> TestResult {
+    let (f, item) = setup(&pool).await?;
+    let (p1_qty, s1_qty) = if generic_supply { (5, 10) } else { (10, 5) };
+    let po = f.purchase_order("po").await?;
+    let purchase = f.purchase_line(po, 1, item, p1_qty + 5, 0, 4).await?;
+    let p1 = f.purchase_release(purchase, 1, p1_qty, 1).await?;
+    let p2 = f.purchase_release(purchase, 2, 5, 2).await?;
+    let so = f.sales_order("so").await?;
+    let sale = f.sales_line(so, 1, item, s1_qty + 5, 0, 5).await?;
+    let s1 = f.sales_release(sale, 1, s1_qty, 3).await?;
+    let s2 = f.sales_release(sale, 2, 5, 4).await?;
+    let header = f.allocation("locks").await?;
+    let (older, newer) = if generic_supply {
+        ((p2, s1), (p1, s2))
+    } else {
+        ((p1, s2), (p2, s1))
+    };
+    let reserve = |number| {
+        let (supply, demand, qty) = if number == 1 {
+            (
+                (!generic_supply).then_some(p1),
+                generic_supply.then_some(s1),
+                10,
+            )
+        } else {
+            (Some(newer.0), Some(newer.1), 5)
+        };
+        f.lock(
+            header,
+            number,
+            item,
+            Supply::Purchase(purchase, supply),
+            Demand::Sales(sale, demand),
+            qty,
+        )
+    };
+    for order in [[1, 2], [2, 1]] {
+        let first = reserve(order[0]).await?;
+        let second = reserve(order[1]).await?;
+        let (a, b) = if order[0] == 1 {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        sqlx::query("UPDATE allocation_line SET created_at = $1 WHERE id = $2")
+            .bind(at(-1))
+            .bind(a)
+            .execute(&pool)
+            .await?;
+
+        let data = extract(&pool, &options()).await?;
+        assert_eq!(data.warnings.len(), 1);
+        assert!(
+            data.warnings[0].contains(&a.to_string()),
+            "{:?}",
+            data.warnings
+        );
+        assert!(data.warnings[0].contains("clamped from 10 to 5"));
+        let locks = &data.snapshot.hard_allocations;
+        assert_eq!(locks.len(), 2);
+        assert!(locks.contains(&release_portion(a, older.0, older.1, 5)));
+        assert!(locks.contains(&release_portion(b, newer.0, newer.1, 5)));
+        validate(&data.snapshot)?;
+        sqlx::query("DELETE FROM allocation_line WHERE allocation_id = $1")
+            .bind(header)
+            .execute(&pool)
+            .await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn unrelated_blanket_total_cannot_overflow_allocation_extraction(pool: PgPool) -> TestResult {
+    let (mut f, item) = setup(&pool).await?;
+    let r = ReleasePair::new(&f, item).await?;
+    let header = f.allocation("locks").await?;
+    let lock = f
+        .lock(
+            header,
+            1,
+            item,
+            Supply::Purchase(r.purchase, None),
+            Demand::Sales(r.sale, None),
+            5,
+        )
+        .await?;
+
+    // Each release converts to 5e28 base units. Only their sum exceeds Decimal::MAX.
+    f.uom = f.case;
+    sqlx::query("UPDATE unit_of_measure SET conversion_rate = 1e18 WHERE id = $1")
+        .bind(f.uom)
+        .execute(&pool)
+        .await?;
+    let po = f.purchase_order("blanket").await?;
+    let blanket = f.purchase_line(po, 1, item, 0, 0, 4).await?;
+    sqlx::query("UPDATE purchase_order_line SET ordered_quantity = NULL WHERE id = $1")
+        .bind(blanket)
+        .execute(&pool)
+        .await?;
+    for number in [1, 2] {
+        f.purchase_release(blanket, number, 50_000_000_000_i64, number)
+            .await?;
+    }
+    let data = extract(&pool, &options()).await?;
+    assert!(data.warnings.is_empty(), "{:?}", data.warnings);
+    assert_eq!(data.snapshot.supplies.len(), 4);
+    assert_eq!(
+        data.snapshot.hard_allocations,
+        [release_portion(lock, r.p1, r.s1, 5)]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_unused_explicit_units_return_to_their_original_fifo_position(
+    pool: PgPool,
+) -> TestResult {
+    let (f, item) = setup(&pool).await?;
+    let r = ReleasePair::new(&f, item).await?;
+    let header = f.allocation("locks").await?;
+    let reserve = |number, purchase, sale, qty: i32| {
+        f.lock(
+            header,
+            number,
+            item,
+            Supply::Purchase(r.purchase, purchase),
+            Demand::Sales(r.sale, sale),
+            qty,
+        )
+    };
+    let older = reserve(1, None, Some(r.s1), 3).await?;
+    let named = reserve(2, Some(r.p1), Some(r.s1), 5).await?;
+    let generic = reserve(3, None, None, 5).await?;
+
+    let data = extract(&pool, &options()).await?;
+    assert_eq!(data.warnings.len(), 1);
+    assert!(data.warnings[0].contains(&named.to_string()));
+    let locks = &data.snapshot.hard_allocations;
+    assert_eq!(locks.len(), 4);
+    // The first claim skips P1. S1 can then accept only two of its five units.
+    assert!(locks.contains(&release_portion(older, r.p2, r.s1, 3)));
+    assert!(locks.contains(&release_portion(named, r.p1, r.s1, 2)));
+    let split: Vec<_> = locks
+        .iter()
+        .filter(|lock| lock.allocation_line_id == key(generic))
+        .cloned()
+        .collect();
+    assert_eq!(
+        split,
+        [
+            release_portion(generic, r.p1, r.s2, 3),
+            release_portion(generic, r.p2, r.s2, 2),
+        ]
+    );
+    validate(&data.snapshot)?;
+    Ok(())
+}
