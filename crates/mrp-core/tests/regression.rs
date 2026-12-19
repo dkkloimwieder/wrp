@@ -3,8 +3,9 @@
 //! All sites work every day, Day 0 is open and goods processing takes zero days.
 
 use mrp_core::{
-    Action, ActionMessage, ActionTarget, AllocationKind, DemandRef, ExtKey, OrderType, PlanError,
-    PlannedOrder, PlanningMethod, PlanningResult, PoolNodeKey, Requirement, SupplyRef,
+    Action, ActionMessage, ActionTarget, AllocationKind, DemandRef, ExtKey, LotSizingRule,
+    OrderType, PlanError, PlannedOrder, PlanningMethod, PlanningResult, PoolNodeKey, Requirement,
+    SupplyRef,
     fixture::{SnapshotBuilder, day},
     plan,
 };
@@ -737,6 +738,103 @@ fn row_15_hold_the_uncovered_balance_without_exploding_the_generic_bom() -> Resu
         ActionTarget::Requirement(row.id),
         4,
         Some(5),
+        None,
+    );
+    Ok(())
+}
+
+fn assert_lots_fully_used(result: &PlanningResult) {
+    for order in &result.planned_orders {
+        let pegged: Decimal = result
+            .peggings
+            .iter()
+            .filter(|peg| peg.supply == SupplyRef::Planned(order.id))
+            .map(|peg| peg.pegged_qty)
+            .sum();
+        assert_eq!(pegged, order.quantity);
+    }
+}
+
+#[test]
+fn row_18_foq_reuses_the_second_fixed_lot() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 0);
+    let first = b.sale(&item, 13, 3);
+    let second = b.sale(&item, 7, 4);
+    let mut snapshot = b.build();
+    snapshot.policies[0].lot_sizing_rule = LotSizingRule::Foq;
+    snapshot.policies[0].fixed_order_qty = Some(Decimal::TEN);
+
+    let result = plan(&snapshot)?;
+    snapshot.demands.reverse();
+    assert_eq!(plan(&snapshot)?, result);
+    assert_eq!(result.planned_orders.len(), 2);
+    let a = assert_order(
+        &result.planned_orders[0],
+        &item,
+        OrderType::Purchase,
+        10,
+        [3; 4],
+    );
+    let b = assert_order(
+        &result.planned_orders[1],
+        &item,
+        OrderType::Purchase,
+        10,
+        [3; 4],
+    );
+    let row = assert_coverage(&result, &first, 3, 13, [13, 0, 0], Some(3), false);
+    assert_pegs(
+        &result,
+        row,
+        &[(&a, 10, OnTime(3), None), (&b, 3, OnTime(3), None)],
+    );
+    let row = assert_coverage(&result, &second, 4, 7, [7, 0, 0], Some(3), false);
+    assert_pegs(&result, row, &[(&b, 7, OnTime(3), None)]);
+    assert_lots_fully_used(&result);
+    assert!(result.actions.is_empty());
+    Ok(())
+}
+
+#[test]
+fn row_19_poq_covers_the_peak_before_the_receipt() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 0);
+    let first = b.sale(&item, 8, 1);
+    let second = b.sale(&item, 6, 2);
+    let later = b.sale(&item, 4, 4);
+    let po = b.po(&item, 10, 3);
+    let mut snapshot = b.build();
+    snapshot.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    snapshot.policies[0].period_order_days = Some(3);
+
+    let result = plan(&snapshot)?;
+    snapshot.demands.reverse();
+    assert_eq!(plan(&snapshot)?, result);
+    assert_eq!(result.planned_orders.len(), 1);
+    let lot = assert_order(
+        &result.planned_orders[0],
+        &item,
+        OrderType::Purchase,
+        14,
+        [1; 4],
+    );
+    for (sale, need, qty) in [(first, 1, 8), (second, 2, 6)] {
+        let row = assert_coverage(&result, &sale, need, qty, [qty, 0, 0], Some(1), false);
+        assert_pegs(&result, row, &[(&lot, qty, OnTime(1), None)]);
+    }
+    assert_lots_fully_used(&result);
+    let row = assert_coverage(&result, &later, 4, 4, [4, 0, 0], Some(3), false);
+    assert_pegs(&result, row, &[(&po, 4, OnTime(3), None)]);
+    assert_eq!(result.actions.len(), 1);
+    assert_action(
+        &result.actions[0],
+        Action::ExcessWithinHorizon,
+        ActionTarget::PurchaseOrderLine(external_id(&po)),
+        6,
+        Some(3),
         None,
     );
     Ok(())

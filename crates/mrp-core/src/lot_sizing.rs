@@ -69,6 +69,30 @@ impl LotBounds {
         self.upper
     }
 
+    /// Repeat the legal split of one fixed quantity until it covers the shortage.
+    pub(crate) fn split_fixed(
+        &self,
+        shortage: Decimal,
+        fixed: Decimal,
+    ) -> Result<Vec<Decimal>, PlanError> {
+        let mut lots = self.split(fixed)?;
+        let batch_len = lots.len();
+        let mut remaining = shortage;
+        loop {
+            // Keep the whole batch, even if its first lot covers the last units.
+            for &lot in &lots[..batch_len] {
+                if remaining <= lot {
+                    return Ok(lots);
+                }
+                remaining = checked_sub(remaining, lot)?;
+            }
+            if lots.len() + batch_len > MAX_LOTS_PER_SPLIT {
+                return Err(error::lot_limit_exceeded(MAX_LOTS_PER_SPLIT));
+            }
+            lots.extend_from_within(..batch_len);
+        }
+    }
+
     /// Splits a positive shortage into the fewest feasible lots.
     ///
     /// Section 4.1 specifies only the total for a maximum without a multiple.
@@ -214,6 +238,20 @@ mod tests {
         // The shortage fits, but dividing it by 40 rounds the quotient to 1.
         let shortage = checked_add(cap, tiny)?;
         assert_eq!(bounds.split(shortage)?, [cap, tiny]);
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_lots_share_one_split_limit() -> Result<(), PlanError> {
+        let bounds = validate(&source(5, Some(9), Some(2)))?;
+        // Each fixed quantity produces two six-unit orders.
+        let lots = bounds.split_fixed(60_000.into(), Decimal::TEN)?;
+        assert_eq!(lots.len(), 10_000);
+        assert!(
+            bounds
+                .split_fixed(60_001.into(), Decimal::TEN)
+                .is_err_and(|error| error.is_lot_limit_exceeded())
+        );
         Ok(())
     }
 

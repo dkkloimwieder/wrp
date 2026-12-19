@@ -108,13 +108,6 @@ fn check_supported_policies(
                 _ => "rop (foq)",
             });
         }
-        // E8.1 (wrp-46r.1) implements fixed and period lots for MRP.
-        if matches!(p.lot_sizing_rule, LotSizingRule::Foq | LotSizingRule::Poq) {
-            return Err(error::unsupported_lot_sizing(
-                node.clone(),
-                p.lot_sizing_rule,
-            ));
-        }
         // E8.2 (wrp-46r.2) implements forecast consumption.
         if forecasts.contains(&key) {
             return unsupported("forecast");

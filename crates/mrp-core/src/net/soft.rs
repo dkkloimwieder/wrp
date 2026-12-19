@@ -1,4 +1,4 @@
-//! Chronological assignment and lot-for-lot replenishment (section 4.3, item 4).
+//! Chronological assignment and MRP replenishment (section 4.3, item 4).
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -25,31 +25,19 @@ pub(super) struct Replenishment<'a> {
     source: &'a ItemSource,
     route: Route<'a>,
     bounds: LotBounds,
-    gr_days: u32,
+    policy: &'a ItemPlanningPolicy,
     intercompany: bool,
 }
 
 /// Only an automatically replenished MRP node can set a finite limit on late supply.
 pub(super) fn replenishment<'a>(
-    policy: &ItemPlanningPolicy,
+    policy: &'a ItemPlanningPolicy,
     source: Option<&'a ItemSource>,
     calendars: &CalendarIndex<'a>,
     subsidiaries: &BTreeMap<&ExtKey, &ExtKey>,
 ) -> Result<Option<Replenishment<'a>>, PlanError> {
     // Engineering holds allow only existing supply, even with an active MRP source.
-    if !policy.mrp_enabled() {
-        return Ok(None);
-    }
-    if policy.lot_sizing_rule != LotSizingRule::L4l {
-        return Err(error::unsupported_lot_sizing(
-            NodeKey {
-                item_id: policy.item_id.clone(),
-                site_location_id: policy.site_location_id.clone(),
-            },
-            policy.lot_sizing_rule,
-        ));
-    }
-    if policy.phantom {
+    if !policy.mrp_enabled() || policy.phantom {
         return Ok(None);
     }
     let Some(source) = source else {
@@ -63,7 +51,7 @@ pub(super) fn replenishment<'a>(
         source,
         route: calendars.for_source(source)?,
         bounds: lot_sizing::validate(source)?,
-        gr_days: policy.gr_processing_days,
+        policy,
         intercompany,
     }))
 }
@@ -77,9 +65,11 @@ pub(super) fn run(
 ) -> Result<Range<usize>, PlanError> {
     let result = &mut plan.result;
     let first = result.planned_orders.len();
-    for requirement in &result.requirements[requirements] {
+    let mut requirements = result.requirements[requirements].iter();
+    while let Some(requirement) = requirements.next() {
         let mut need = Need {
             requirement,
+            following: requirements.as_slice(),
             open: pool.open_qty[&requirement.id],
             pegs: &mut result.peggings,
         };
@@ -116,18 +106,40 @@ fn attainable_schedule(
     need_date: NaiveDate,
 ) -> Result<Option<Schedule>, PlanError> {
     route
-        .map(|r| r.route.schedule(need_date, r.gr_days))
+        .map(|r| r.route.schedule(need_date, r.policy.gr_processing_days))
         .transpose()
 }
 
 /// The unassigned part of a single requirement, separate from its coverage fields.
 struct Need<'a> {
     requirement: &'a Requirement,
+    following: &'a [Requirement],
     open: Decimal,
     pegs: &'a mut Vec<Pegging>,
 }
 
 impl Need<'_> {
+    fn peak_deficit(&self, pool: &PoolState<'_>, days: u32) -> Result<Decimal, PlanError> {
+        // Opening stock and receipts through the attainable day have already
+        // reduced this need. Only unassigned balances enter the projection.
+        let mut deficit = self.open;
+        let mut peak = deficit;
+        let mut receipts = pool.queue.iter().map(|key| &pool.supplies[key]).peekable();
+        for row in self.following {
+            if (row.need_date - self.requirement.need_date).num_days() >= i64::from(days) {
+                break;
+            }
+            // Only demand can raise the peak. Count each receipt once, before
+            // same-day demand, and carry any negative deficit forward as stock.
+            while let Some(receipt) = receipts.next_if(|s| s.netting_date <= Some(row.need_date)) {
+                deficit = qty::checked_sub(deficit, receipt.remaining_qty)?;
+            }
+            deficit = qty::checked_add(deficit, pool.open_qty[&row.id])?;
+            peak = peak.max(deficit);
+        }
+        Ok(peak)
+    }
+
     fn consume_through(
         &mut self,
         pool: &mut PoolState<'_>,
@@ -174,6 +186,32 @@ impl Need<'_> {
 }
 
 impl Replenishment<'_> {
+    fn lots(&self, need: &Need<'_>, pool: &PoolState<'_>) -> Result<Vec<Decimal>, PlanError> {
+        let policy = self.policy;
+        match policy.lot_sizing_rule {
+            LotSizingRule::L4l => self.bounds.split(need.open),
+            LotSizingRule::Foq => {
+                let Some(fixed) = policy.fixed_order_qty else {
+                    unreachable!("validated FOQ policy must have a fixed quantity");
+                };
+                self.bounds.split_fixed(need.open, fixed)
+            }
+            LotSizingRule::Poq => {
+                let Some(days) = policy.period_order_days else {
+                    unreachable!("validated POQ policy must have a period length");
+                };
+                self.bounds.split(need.peak_deficit(pool, days)?)
+            }
+            LotSizingRule::MinMax => Err(error::unsupported_lot_sizing(
+                NodeKey {
+                    item_id: policy.item_id.clone(),
+                    site_location_id: policy.site_location_id.clone(),
+                },
+                policy.lot_sizing_rule,
+            )),
+        }
+    }
+
     fn propose(
         &self,
         schedule: Schedule,
@@ -189,7 +227,7 @@ impl Replenishment<'_> {
             SourceType::Make => OrderType::Work,
             SourceType::Transfer => OrderType::Transfer,
         };
-        for (split_index, quantity) in (1..).zip(self.bounds.split(need.open)?) {
+        for (split_index, quantity) in (1..).zip(self.lots(need, pool)?) {
             let id = *next;
             next.0 += 1;
             pool.proposal_priority
@@ -226,7 +264,9 @@ impl Replenishment<'_> {
                 netting_date: Some(schedule.available_date),
                 uncertain: false,
             };
-            need.take(&key, &mut balance)?;
+            if !need.open.is_zero() {
+                need.take(&key, &mut balance)?;
+            }
             pool.add_lot(key, balance);
         }
         assert!(
@@ -301,24 +341,6 @@ mod tests {
         assert_eq!(peg.effective_avail_date, date);
         assert_eq!(peg.is_late, late);
         assert!(!peg.supply_uncertain);
-    }
-
-    #[test]
-    fn mrp_buy_rejects_fixed_order_quantity_in_phase_one() {
-        let (mut b, item) = buy(5);
-        b.sale(&item, 4, 1);
-        let mut snapshot = b.build();
-        snapshot.policies[0].lot_sizing_rule = LotSizingRule::Foq;
-        snapshot.policies[0].fixed_order_qty = Some(Decimal::TEN);
-
-        let err = net(&snapshot).unwrap_err();
-        assert!(err.is_unsupported_lot_sizing());
-        assert_eq!(err.node().map(|n| &n.item_id), Some(&item.item_id));
-        assert_eq!(
-            err.node().map(|n| &n.site_location_id),
-            Some(&item.site_location_id)
-        );
-        assert!(err.to_string().contains("Foq"));
     }
 
     #[test]

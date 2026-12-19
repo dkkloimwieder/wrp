@@ -260,7 +260,7 @@ fn hard_pegs_follow_allocation_order_before_soft_pegs_in_need_order() -> Result<
 }
 
 #[test]
-fn validation_error_precedes_an_unsupported_netting_rule() -> Result<(), PlanError> {
+fn validation_rejects_zero_demand_before_fixed_lot_sizing() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("part");
     b.buy(&item, 1);
@@ -277,8 +277,9 @@ fn validation_error_precedes_an_unsupported_netting_rule() -> Result<(), PlanErr
         Some(("demand quantity", Decimal::ZERO))
     );
     snapshot.demands[0].quantity = Decimal::ONE;
-    validate(&snapshot)?;
-    assert!(plan(&snapshot).is_err_and(|e| e.is_unsupported_lot_sizing()));
+    let result = plan(&snapshot)?;
+    assert_eq!(result.planned_orders.len(), 1);
+    assert_eq!(result.planned_orders[0].quantity, Decimal::from(5));
     Ok(())
 }
 
@@ -313,14 +314,104 @@ fn assert_unsupported(snapshot: &PlanningSnapshot, policy: &str) {
 }
 
 #[test]
-fn unsupported_fixed_and_period_lots_fail_even_without_demand() {
-    let mut s = purchase_policy();
-    s.policies[0].lot_sizing_rule = LotSizingRule::Foq;
-    s.policies[0].fixed_order_qty = Some(5.into());
-    assert_unsupported(&s, "foq");
-    s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
-    s.policies[0].period_order_days = Some(7);
-    assert_unsupported(&s, "poq");
+fn fixed_and_period_targets_respect_min_max_and_multiple() -> Result<(), PlanError> {
+    // Only 6 and 8 are legal. Each target of 10 splits into two lots of 6.
+    for (rule, first, second, count) in [
+        (LotSizingRule::Foq, 13, 11, 4),
+        (LotSizingRule::Foq, 11, 1, 2),
+        (LotSizingRule::Poq, 2, 8, 2),
+    ] {
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("gear");
+        b.buy(&item, 0);
+        b.sale(&item, first, 1);
+        b.sale(&item, second, 2);
+        let mut snapshot = b.build();
+        let policy = &mut snapshot.policies[0];
+        policy.lot_sizing_rule = rule;
+        policy.fixed_order_qty = (rule == LotSizingRule::Foq).then_some(Decimal::TEN);
+        policy.period_order_days = (rule == LotSizingRule::Poq).then_some(2);
+        let source = &mut snapshot.sources[0];
+        source.min_order_qty = 5.into();
+        source.max_order_qty = Some(9.into());
+        source.order_multiple = Some(Decimal::TWO);
+
+        let result = plan(&snapshot)?;
+        assert_eq!(result.planned_orders.len(), count);
+        for (index, order) in (1..).zip(&result.planned_orders) {
+            assert_eq!(order.split_index, index);
+            assert_eq!(order.quantity, Decimal::from(6));
+            assert_eq!(order.available_date, day(1));
+        }
+        for row in &result.requirements {
+            assert_eq!(row.covered_on_time_qty, row.required_qty);
+        }
+        assert!(result.peggings.iter().all(|p| p.pegged_qty > Decimal::ZERO));
+    }
+    Ok(())
+}
+
+#[test]
+fn poq_sizes_the_first_order_for_a_peak_in_the_middle_of_the_window() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 0);
+    b.sale(&item, 3, 1);
+    b.sale(&item, 4, 2);
+    b.sale(&item, 6, 3);
+    b.po(&item, 5, 3);
+    b.po(&item, 5, 3);
+    let mut snapshot = b.build();
+    snapshot.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    snapshot.policies[0].period_order_days = Some(3);
+
+    // The cumulative deficit rises from 3 to 7, then falls to 3 on D3.
+    let result = plan(&snapshot)?;
+    assert_eq!(result.planned_orders.len(), 1);
+    let order = &result.planned_orders[0];
+    assert_eq!(order.quantity, Decimal::from(7));
+    assert_eq!(order.available_date, day(1));
+    assert_eq!(result.requirements.len(), 3);
+    for (row, qty) in result.requirements.iter().zip([3, 4, 6]) {
+        assert_eq!(row.covered_on_time_qty, Decimal::from(qty));
+        assert_eq!(row.covered_late_qty, Decimal::ZERO);
+        assert_eq!(row.uncovered_qty, Decimal::ZERO);
+    }
+    Ok(())
+}
+
+#[test]
+fn poq_counts_only_free_balances_once_and_excludes_the_end_date() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 0);
+    b.free_stock(&item, 1);
+    b.sale(&item, 4, 1);
+    b.sale(&item, 2, 2);
+    let third = b.sale(&item, 10, 3);
+    let outside = b.sale(&item, 8, 4);
+    let reserved = b.hard_inventory(&item, 1);
+    b.hard_allocation(&reserved, &third, 1);
+    let po = b.po(&item, 10, 2);
+    b.hard_allocation(&po, &outside, 3);
+    b.po(&item, 20, -1);
+    let mut snapshot = b.build();
+    snapshot.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    snapshot.policies[0].period_order_days = Some(3);
+
+    // Free demand is 3, 2, 9. The 7 free units on D2 give deficits 3, -2, 7.
+    let result = plan(&snapshot)?;
+    snapshot.demands.reverse();
+    snapshot.supplies.reverse();
+    snapshot.hard_allocations.reverse();
+    assert_eq!(plan(&snapshot)?, result);
+    let lots: Vec<_> = result
+        .planned_orders
+        .iter()
+        .map(|o| (o.available_date, o.quantity))
+        .collect();
+    assert_eq!(lots, [(day(1), 7.into()), (day(4), 5.into())]);
+    Ok(())
 }
 
 #[test]
