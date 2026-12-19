@@ -1525,6 +1525,78 @@ fn review_receipt_only_when_delayed_make_arrives_later() -> Result<(), PlanError
 }
 
 #[test]
+fn purchase_under_review_for_a_delayed_make_is_not_deferred() -> Result<(), PlanError> {
+    for gear_day in [0, 2] {
+        let mut b = SnapshotBuilder::default();
+        let pump = b.item("pump");
+        let gear = b.item("gear");
+        let bom = b.bom(&pump);
+        b.component(&bom, &gear, 1);
+        b.make(&pump, &bom, 1);
+        b.buy(&gear, 2);
+        let early = b.sale(&pump, 1, 1);
+        let later = b.sale(&pump, 1, 5);
+        let purchase = b.po(&pump, 2, 2);
+        let component = b.po(&gear, 1, gear_day);
+        let result = plan_in_both_orders(&b.build())?;
+
+        // Only the component arrival changes. The make nets on D1 in both runs.
+        assert_eq!(result.planned_orders.len(), 1);
+        let order = &result.planned_orders[0];
+        let projected = gear_day + 1;
+        let make = assert_order(order, &pump, OrderType::Work, 1, [0, 0, 1, projected]);
+        let delayed = gear_day == 2;
+        let coverage = if delayed { [0, 1, 0] } else { [1, 0, 0] };
+        let input = assert_coverage(
+            &result,
+            &DemandRef::PlannedWorkOrder(order.id),
+            0,
+            1,
+            coverage,
+            Some(gear_day),
+            delayed,
+        );
+        let timing = if delayed { Late(2) } else { OnTime(0) };
+        assert_pegs(&result, input, &[(&component, 1, timing, None)]);
+        let first = assert_coverage(&result, &early, 1, 1, coverage, Some(projected), delayed);
+        let timing = if delayed { Late(3) } else { OnTime(1) };
+        assert_pegs(&result, first, &[(&make, 1, timing, None)]);
+        let second = assert_coverage(&result, &later, 5, 1, [1, 0, 0], Some(2), false);
+        assert_pegs(&result, second, &[(&purchase, 1, OnTime(2), None)]);
+
+        let target = ActionTarget::PurchaseOrderLine(external_id(&purchase));
+        let messages: Vec<_> = result
+            .actions
+            .iter()
+            .filter(|a| a.target == target)
+            .map(|a| {
+                (
+                    a.action,
+                    a.scheduled_qty,
+                    a.scheduled_date,
+                    a.suggested_date,
+                    a.suggested_qty,
+                )
+            })
+            .collect();
+        let unassigned = |action| (action, Some(Decimal::ONE), Some(day(2)), None, None);
+        if delayed {
+            assert_eq!(messages, [unassigned(Action::ReviewDisplacedReceipt)]);
+        } else {
+            let defer = (
+                Action::Defer,
+                Some(Decimal::TWO),
+                Some(day(2)),
+                Some(day(5)),
+                None,
+            );
+            assert_eq!(messages, [unassigned(Action::ExcessWithinHorizon), defer]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn displaced_receipt_stays_under_review_after_firming_the_delayed_make() -> Result<(), PlanError> {
     for kind in [
         SupplyKind::PlannedOrder,

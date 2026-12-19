@@ -16,6 +16,7 @@ use crate::{
 struct PoolDemand {
     review_uncertain: bool,
     late_pegs: Vec<(Projected, Decimal)>,
+    alternatives: BTreeMap<SupplyRef, Decimal>,
     deferred: BTreeMap<SupplyRef, NaiveDate>,
 }
 
@@ -104,6 +105,14 @@ pub(super) fn run(
             }
         }
     }
+    // Decide which receipts must stay early before any defer consumes floor margin.
+    for group in unassigned.chunk_by(|a, b| a.receipt.node == b.receipt.node) {
+        if let Some(pool) = pools.get_mut(&group[0].receipt.node)
+            && !pool.late_pegs.is_empty()
+        {
+            find_alternatives(group, dates, pool)?;
+        }
+    }
     if !earliest.is_empty() {
         reschedule(
             snapshot,
@@ -163,6 +172,16 @@ fn reschedule(
         let action = if available > need && shift < -i64::from(policy.reschedule_in_dampener_days) {
             Action::Expedite
         } else if available < need && shift > i64::from(policy.reschedule_out_dampener_days) {
+            let key = SupplyRef::External {
+                kind: receipt.kind,
+                id: receipt.id.clone(),
+            };
+            if pools
+                .get(node)
+                .is_some_and(|pool| pool.alternatives.contains_key(&key))
+            {
+                continue;
+            }
             // Only unreserved units support the floor. Each defer must leave
             // enough stock even if the planner follows all earlier advice.
             if let Some(margin) = margins.get_mut(node)
@@ -184,10 +203,6 @@ fn reschedule(
                     *qty = qty::checked_sub(*qty, free)?;
                 }
                 if let Some(pool) = pools.get_mut(node) {
-                    let key = SupplyRef::External {
-                        kind: receipt.kind,
-                        id: receipt.id.clone(),
-                    };
                     pool.deferred.insert(key, suggested_available);
                 }
             }
@@ -223,9 +238,9 @@ fn classify(
         let end = group[0].after_actions;
         actions.extend(previous.by_ref().take(end - copied));
         copied = end;
-        let mut pool = pools.remove(&group[0].receipt.node).unwrap_or_default();
+        let pool = pools.remove(&group[0].receipt.node).unwrap_or_default();
         let margin = margins.get(&group[0].receipt.node);
-        let quantities = receipt_quantities(group, dates, &mut pool, margin)?;
+        let quantities = receipt_quantities(group, dates, &pool, margin)?;
         let mut reviews = Vec::new();
         for (balance, (amount, excess)) in group.iter().zip(quantities) {
             let receipt = balance.receipt;
@@ -281,39 +296,39 @@ fn classify(
     Ok(())
 }
 
-// Return the displaced and excess quantities in the original receipt order.
+fn dated_receipt(
+    balance: &net::UnassignedReceipt<'_>,
+    dates: &Dates,
+) -> Option<(SupplyRef, NaiveDate)> {
+    if balance.uncertain {
+        return None;
+    }
+    let key = SupplyRef::External {
+        kind: balance.receipt.kind,
+        id: balance.receipt.id.clone(),
+    };
+    let date = dates[&key].date()?;
+    Some((key, date))
+}
+
 // For review only, Unknown sorts after every reliable dated receipt.
 // Count each pegged unit once, without changing its assignment.
-fn receipt_quantities(
+fn find_alternatives(
     group: &[net::UnassignedReceipt<'_>],
     dates: &Dates,
     pool: &mut PoolDemand,
-    margin: Option<&BTreeMap<NaiveDate, Decimal>>,
-) -> Result<Vec<(Decimal, Decimal)>, PlanError> {
-    let mut quantities: Vec<_> = group.iter().map(|b| (Decimal::ZERO, b.quantity)).collect();
+) -> Result<(), PlanError> {
     let late = &mut pool.late_pegs;
-    if late.is_empty() && margin.is_none() {
-        return Ok(quantities);
-    }
     let mut candidates = Vec::new();
     for (index, balance) in group.iter().enumerate() {
-        if balance.uncertain {
-            continue;
-        }
-        let receipt = balance.receipt;
-        let key = SupplyRef::External {
-            kind: receipt.kind,
-            id: receipt.id.clone(),
-        };
-        if let Some(date) = dates[&key].date() {
-            let excess_from = pool.deferred.get(&key).copied().unwrap_or(date);
-            candidates.push((date, &receipt.durable_key, index, excess_from));
+        if let Some((key, date)) = dated_receipt(balance, dates) {
+            candidates.push((date, &balance.receipt.durable_key, index, key));
         }
     }
     candidates.sort_unstable();
     late.sort_unstable_by_key(|&(date, _)| date);
     let mut pegs = late.iter_mut().peekable();
-    for &(date, _, index, _) in &candidates {
+    for (date, _, index, key) in candidates {
         let mut remaining = group[index].quantity;
         while !remaining.is_zero() {
             let Some((arrival, quantity)) = pegs.peek_mut() else {
@@ -327,25 +342,48 @@ fn receipt_quantities(
             *quantity = qty::checked_sub(*quantity, take)?;
             remaining = qty::checked_sub(remaining, take)?;
         }
-        quantities[index].0 = qty::checked_sub(group[index].quantity, remaining)?;
+        let amount = qty::checked_sub(group[index].quantity, remaining)?;
+        if !amount.is_zero() {
+            pool.alternatives.insert(key, amount);
+        }
+    }
+    Ok(())
+}
+
+// Return the displaced and excess quantities in the original receipt order.
+fn receipt_quantities(
+    group: &[net::UnassignedReceipt<'_>],
+    dates: &Dates,
+    pool: &PoolDemand,
+    margin: Option<&BTreeMap<NaiveDate, Decimal>>,
+) -> Result<Vec<(Decimal, Decimal)>, PlanError> {
+    let mut quantities: Vec<_> = group.iter().map(|b| (Decimal::ZERO, b.quantity)).collect();
+    if pool.alternatives.is_empty() && margin.is_none() {
+        return Ok(quantities);
+    }
+    let mut candidates = Vec::new();
+    for (index, balance) in group.iter().enumerate() {
+        let Some((key, date)) = dated_receipt(balance, dates) else {
+            continue;
+        };
+        if let Some(&amount) = pool.alternatives.get(&key) {
+            quantities[index].0 = amount;
+        } else if margin.is_some() {
+            let start = pool.deferred.get(&key).copied().unwrap_or(date);
+            candidates.push((start, &balance.receipt.durable_key, index));
+        }
     }
     if let Some(margin) = margin {
-        // Review uses projected dates. For excess, a deferred receipt only
-        // contributes to the shared margin from its suggested availability.
-        if !pool.deferred.is_empty() {
-            candidates.sort_unstable_by_key(|&(_, key, index, start)| (start, key, index));
-        }
+        candidates.sort_unstable();
         let mut changes = margin.iter().rev().peekable();
         let mut spare = Decimal::MAX;
-        for (_, _, index, date) in candidates.into_iter().rev() {
+        for (date, _, index) in candidates.into_iter().rev() {
             while let Some((_, &balance)) = changes.next_if(|&(&day, _)| day >= date) {
                 spare = spare.min(balance.max(Decimal::ZERO));
             }
-            let (review, excess) = &mut quantities[index];
-            if review.is_zero() {
-                *excess = (*excess).min(spare);
-                spare = qty::checked_sub(spare, *excess)?;
-            }
+            let excess = &mut quantities[index].1;
+            *excess = (*excess).min(spare);
+            spare = qty::checked_sub(spare, *excess)?;
         }
     }
     Ok(quantities)
