@@ -196,6 +196,65 @@ async fn row_09_partial_build_retains_only_open_receipts_and_inputs(pool: PgPool
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn row_13_unnamed_receipt_rolls_the_earliest_release_reservation(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("part").await?;
+    f.buy(item, 5).await?;
+    let line = f
+        .purchase_line(f.purchase_order("po").await?, 1, item, 10, 0, 25)
+        .await?;
+    let early = f.purchase_release(line, 1, 5, 2).await?;
+    let late = f.purchase_release(line, 2, 5, 20).await?;
+    let sale = f
+        .sales_line(f.sales_order("sale").await?, 1, item, 5, 0, 2)
+        .await?;
+    let lock = f
+        .lock(
+            f.allocation("reserved").await?,
+            1,
+            item,
+            Supply::Purchase(line, Some(early)),
+            Demand::Sales(sale, None),
+            5,
+        )
+        .await?;
+    let receipt = receive_po_line(
+        &pool,
+        ReceivePoLine {
+            line_id: line,
+            release_id: None,
+            quantity: 5.into(),
+            uom_id: f.uom,
+            location_id: f.site.bin,
+            inspection: false,
+            receipt_at: snapshot_at(),
+        },
+    )
+    .await?;
+
+    let after = published(&pool).await?;
+    assert!(after.result.planned_orders.is_empty());
+    assert_eq!(after.snapshot.supplies.len(), 1);
+    assert_eq!(after.snapshot.supplies[0].id, key(late));
+    assert_eq!(after.snapshot.supplies[0].remaining_qty, 5.into());
+    assert_eq!(receipt.rolled.len(), 1);
+    let moved = &receipt.rolled[0];
+    assert_eq!(moved.inbound_id, lock);
+    assert_eq!(moved.quantity, 5.into());
+    check_sale(
+        &after.result,
+        sale,
+        &[(
+            SupplyRef::HardInventory {
+                inventory_id: ExtKey(receipt.inventory_id),
+            },
+            5,
+            Some(moved.on_hand_id),
+        )],
+    )
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn row_13_receipt_rolls_reserved_pieces_before_free_stock(pool: PgPool) -> Result<()> {
     let f = Fixture::new(pool.clone()).await?;
     let po = f.purchase_order("po").await?;

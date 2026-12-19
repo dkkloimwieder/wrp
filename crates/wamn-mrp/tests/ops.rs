@@ -300,6 +300,42 @@ async fn competing_locks_use_need_then_creation_then_id(pool: PgPool) -> TestRes
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn unnamed_receipt_caps_each_release_before_rolling_parent_locks(pool: PgPool) -> TestResult {
+    let p = purchase(&pool).await?;
+    let late = p.f.purchase_release(p.line, 1, 95, 20).await?;
+    let early = p.f.purchase_release(p.line, 2, 5, 2).await?;
+    let mut named = p.receipt(1);
+    named.release_id = Some(late);
+    receive_po_line(&pool, named).await?;
+    receive_po_line(&pool, p.receipt(1)).await?;
+
+    let parent = p.reserve(10, 3, 1, None).await?;
+    let later_lock = p.reserve(20, 5, 2, Some(late)).await?;
+    let earlier_lock = p.reserve(30, 1, 3, Some(early)).await?;
+    // Four units finish the early release. Only two reach the later one,
+    // even though its sale is due sooner. The parent gets the three free units.
+    let receipt = receive_po_line(&pool, p.receipt(6)).await?;
+    let moved: Vec<_> = receipt
+        .rolled
+        .iter()
+        .map(|r| (r.inbound_id, r.quantity))
+        .collect();
+    assert_eq!(
+        moved,
+        [
+            (earlier_lock, 1.into()),
+            (later_lock, 2.into()),
+            (parent, 3.into())
+        ]
+    );
+    assert_eq!(
+        lock_state(&pool, later_lock).await?,
+        ("active".into(), 3.into(), 0.into())
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn release_precedes_parent_and_excludes_other_releases(pool: PgPool) -> TestResult {
     let p = purchase(&pool).await?;
     let a = p.f.purchase_release(p.line, 1, 50, 2).await?;

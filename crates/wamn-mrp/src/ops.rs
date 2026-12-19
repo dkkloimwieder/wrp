@@ -1,6 +1,6 @@
 //! Minimal READ COMMITTED postings for the MRP stand-in.
 //!
-//! Receipts lock the PO line, its optional release, eligible allocation lines,
+//! Receipts lock the PO line, its named release or schedule, eligible allocation lines,
 //! then any work order inputs referenced by the new reservations.
 //! Builds lock the work order, its operation lines and downstream input lines
 //! together, allocation lines, then source inventory.
@@ -205,6 +205,9 @@ async fn new_stock(
 }
 
 /// Posts one purchase receipt, moving eligible reservations before leaving free stock.
+///
+/// A receipt without a release ID stays unnamed. Its quantity follows the
+/// remaining schedule in date order for reservation rollover.
 pub async fn receive_po_line(
     pool: &PgPool,
     request: ReceivePoLine,
@@ -242,11 +245,16 @@ pub async fn receive_po_line(
             return Err(error::closed("purchase release"));
         }
     }
-    let at = request.receipt_at;
-    let source = Source::Purchase(request.line_id, request.release_id);
-    let locks = lock_allocations(&mut tx, source, &[], at).await?;
     let qty = posting_quantity(&mut tx, order.item_id, request.quantity, request.uom_id).await?;
-    let received = in_unit(qty, rate(&mut tx, order.item_id, order.uom_id).await?)?;
+    let line_rate = rate(&mut tx, order.item_id, order.uom_id).await?;
+    let received = in_unit(qty, line_rate)?;
+    let portions = match request.release_id {
+        Some(id) => BTreeMap::from([(id, qty)]),
+        None => unnamed_portions(&mut tx, request.line_id, line_rate, qty).await?,
+    };
+    let at = request.receipt_at;
+    let source = Source::Purchase(request.line_id, portions.keys().copied().collect());
+    let locks = lock_allocations(&mut tx, source, &[], at).await?;
     let inventory_id = new_stock(
         &mut tx,
         &order,
@@ -296,6 +304,7 @@ pub async fn receive_po_line(
         &inventory_id,
         Some(receipt_line_id),
         qty,
+        portions,
         at,
     )
     .await?;
@@ -308,8 +317,61 @@ pub async fn receive_po_line(
     })
 }
 
+// Match extract::orders in base units. Named receipts already occupy their
+// releases, including cancelled ones. Lay out the remaining quantities closed
+// first, then FIFO. Only the overlap with this receipt belongs to each release.
+async fn unnamed_portions(
+    db: &mut PgConnection,
+    line: Uuid,
+    rate: Decimal,
+    qty: Decimal,
+) -> Result<BTreeMap<Uuid, Decimal>, Error> {
+    let rows: Vec<(Uuid, Decimal)> = sqlx::query_as(
+        "WITH locked AS (
+             SELECT * FROM purchase_order_line_release
+             WHERE purchase_order_line_id = $1 ORDER BY id FOR UPDATE
+         ), named AS (
+             SELECT rl.purchase_order_line_release_id AS id,
+                    sum(rl.received_quantity * u.conversion_rate) AS qty
+             FROM receipt_line rl
+             JOIN receipt h ON h.id = rl.receipt_id
+             JOIN receipt_status hs ON hs.id = h.status_id AND hs.code = 'posted'
+             JOIN receipt_line_status ls ON ls.id = rl.status_id AND ls.code = 'posted'
+             JOIN purchase_order_line l ON l.id = rl.purchase_order_line_id
+                                       AND l.purchase_order_id = h.purchase_order_id
+             JOIN item i ON i.id = l.item_id
+             JOIN unit_of_measure u ON u.id = rl.uom_id AND u.uom_type_id = i.uom_type_id
+             WHERE l.id = $1 AND rl.purchase_order_line_release_id IS NOT NULL
+             GROUP BY rl.purchase_order_line_release_id
+         ), balances AS (
+             SELECT r.id, r.scheduled_at, r.release_number, s.open, s.closed,
+                    greatest(0, r.quantity * $2 - coalesce(n.qty, 0)) AS balance,
+                    l.received_quantity * $2 - coalesce(sum(n.qty) OVER (), 0) AS prior
+             FROM locked r
+             JOIN purchase_order_line l ON l.id = r.purchase_order_line_id
+             JOIN purchase_order_line_release_status s ON s.id = r.status_id
+             LEFT JOIN named n ON n.id = r.id
+         ), schedule AS (
+             SELECT id, open, balance, prior,
+                    coalesce(sum(balance) OVER (
+                        ORDER BY closed DESC, scheduled_at, release_number, id
+                        ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS start_qty
+             FROM balances WHERE open OR closed
+         )
+         SELECT id, least(start_qty + balance, prior + $3) - greatest(start_qty, prior)
+         FROM schedule WHERE open AND balance > 0
+           AND start_qty < prior + $3 AND start_qty + balance > prior",
+    )
+    .bind(line)
+    .bind(rate)
+    .bind(qty)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
 enum Source {
-    Purchase(Uuid, Option<Uuid>),
+    Purchase(Uuid, Vec<Uuid>),
     Work(Uuid),
 }
 
@@ -320,9 +382,9 @@ async fn lock_allocations(
     stock: &[String],
     at: DateTime<Utc>,
 ) -> Result<Vec<Uuid>, Error> {
-    let (po, release, wo) = match source {
-        Source::Purchase(line, release) => (Some(line), release, None),
-        Source::Work(id) => (None, None, Some(id)),
+    let (po, releases, wo) = match source {
+        Source::Purchase(line, releases) => (Some(line), releases, None),
+        Source::Work(id) => (None, Vec::new(), Some(id)),
     };
     let rows: Vec<(Uuid, bool)> = sqlx::query_as(
         "SELECT l.id, l.supply_inventory_id IS NULL
@@ -333,12 +395,12 @@ async fn lock_allocations(
            AND (a.expires_at IS NULL OR a.expires_at > $5)
            AND ((l.supply_purchase_order_line_id = $1 AND
                  (l.supply_purchase_order_line_release_id IS NULL
-                  OR l.supply_purchase_order_line_release_id = $2))
+                  OR l.supply_purchase_order_line_release_id = ANY($2)))
                 OR l.supply_work_order_id = $3 OR l.supply_inventory_id = ANY($4))
          ORDER BY l.id FOR UPDATE OF l",
     )
     .bind(po)
-    .bind(release)
+    .bind(releases)
     .bind(wo)
     .bind(stock)
     .bind(at)
@@ -353,6 +415,7 @@ async fn lock_allocations(
 #[derive(FromRow)]
 struct Reservation {
     id: Uuid,
+    supply_purchase_order_line_release_id: Option<Uuid>,
     item_id: Uuid,
     uom_id: Uuid,
     remaining: Decimal,
@@ -384,6 +447,7 @@ async fn rollover(
     inventory: &str,
     origin: Option<Uuid>,
     mut available: Decimal,
+    mut portions: BTreeMap<Uuid, Decimal>,
     at: DateTime<Utc>,
 ) -> Result<Vec<Rollover>, Error> {
     if locks.is_empty() {
@@ -412,8 +476,10 @@ async fn rollover(
     .execute(&mut *db)
     .await?;
     let candidates: Vec<Reservation> = sqlx::query_as(
-        "SELECT l.id, l.item_id, l.uom_id, l.quantity - l.consumed_quantity AS remaining
+        "SELECT l.id, l.item_id, l.uom_id, l.quantity - l.consumed_quantity AS remaining,
+                l.supply_purchase_order_line_release_id
          FROM allocation_line l
+         LEFT JOIN purchase_order_line_release p ON p.id = l.supply_purchase_order_line_release_id
          LEFT JOIN sales_order_line_release r ON r.id = l.demand_sales_order_line_release_id
          LEFT JOIN sales_order_line s ON s.id = l.demand_sales_order_line_id
          LEFT JOIN work_order_operation_line i ON i.id = l.demand_work_order_operation_line_id
@@ -421,7 +487,7 @@ async fn rollover(
          LEFT JOIN transfer_order_line t ON t.id = l.demand_transfer_order_line_id
          LEFT JOIN transfer_order x ON x.id = t.transfer_order_id
          WHERE l.id = ANY($1)
-         ORDER BY l.supply_purchase_order_line_release_id IS NULL,
+         ORDER BY p.scheduled_at, p.release_number, p.id,
                   (COALESCE(r.scheduled_at, s.promised_at, s.requested_at,
                             o.planned_start_at, x.dispatch_at) AT TIME ZONE 'UTC')::date NULLS LAST,
                   l.created_at, l.id",
@@ -434,8 +500,25 @@ async fn rollover(
         if available.is_zero() {
             break;
         }
-        let (quantity, left) = lock.take(db, available).await?;
-        available = left;
+        // A specific lock can use only its release's share. Parent locks
+        // follow all specific locks and can use the entire unreserved rest.
+        let quantity = if let Some(id) = lock.supply_purchase_order_line_release_id {
+            let Some(portion) = portions.get_mut(&id) else {
+                unreachable!("locked release {id} has no receipt portion");
+            };
+            if portion.is_zero() {
+                continue;
+            }
+            let (quantity, left) = lock.take(db, *portion).await?;
+            let taken = portion.checked_sub(left).ok_or_else(error::quantity)?;
+            *portion = left;
+            available = available.checked_sub(taken).ok_or_else(error::quantity)?;
+            quantity
+        } else {
+            let (quantity, left) = lock.take(db, available).await?;
+            available = left;
+            quantity
+        };
         let on_hand_id = sqlx::query_scalar(
             "INSERT INTO allocation_line
                  (allocation_id, line_number, number, status_id, item_id, demand_pool_id, uom_id,
@@ -552,7 +635,16 @@ pub async fn post_build(pool: &PgPool, request: PostBuild) -> Result<BuildOutcom
     for consumption in &groups {
         consume(&mut tx, &order, consumption, at).await?;
     }
-    let rolled = rollover(&mut tx, &locks, &inventory_id, None, qty, at).await?;
+    let rolled = rollover(
+        &mut tx,
+        &locks,
+        &inventory_id,
+        None,
+        qty,
+        BTreeMap::new(),
+        at,
+    )
+    .await?;
     tx.commit().await?;
     Ok(BuildOutcome {
         inventory_id,
@@ -732,7 +824,8 @@ async fn consume_reservations(
 ) -> Result<(), Error> {
     let mut qty = c.base_qty;
     let locks: Vec<Reservation> = sqlx::query_as(
-        "SELECT l.id, l.item_id, l.uom_id, l.quantity - l.consumed_quantity AS remaining
+        "SELECT l.id, l.item_id, l.uom_id, l.quantity - l.consumed_quantity AS remaining,
+                l.supply_purchase_order_line_release_id
          FROM allocation_line l JOIN allocation_line_status s ON s.id = l.status_id
          JOIN allocation a ON a.id = l.allocation_id
          JOIN allocation_status h ON h.id = a.status_id
