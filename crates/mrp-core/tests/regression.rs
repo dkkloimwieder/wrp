@@ -5,7 +5,7 @@
 use mrp_core::{
     Action, ActionMessage, ActionTarget, AllocationKind, DemandRef, ExtKey, LotSizingRule,
     OrderType, PlanError, PlannedOrder, PlanningMethod, PlanningResult, PlanningSnapshot,
-    PoolNodeKey, Requirement, SafetyStockPolicy, SupplyRef, TriggerKind,
+    PoolNodeKey, Requirement, SafetyStockPolicy, SupplyKind, SupplyRef, TriggerKind,
     fixture::{SnapshotBuilder, day, normalize},
     plan,
 };
@@ -1526,7 +1526,11 @@ fn review_receipt_only_when_delayed_make_arrives_later() -> Result<(), PlanError
 
 #[test]
 fn displaced_receipt_stays_under_review_after_firming_the_delayed_make() -> Result<(), PlanError> {
-    for firmed in [false, true] {
+    for kind in [
+        SupplyKind::PlannedOrder,
+        SupplyKind::Commitment,
+        SupplyKind::WorkOrder,
+    ] {
         let mut b = SnapshotBuilder::default();
         let pump = b.item("pump");
         let part = b.item("gear");
@@ -1536,22 +1540,160 @@ fn displaced_receipt_stays_under_review_after_firming_the_delayed_make() -> Resu
         b.buy(&part, 2);
         let sale = b.sale(&pump, 1, 1);
         let po = b.po(&pump, 1, 2);
-        let firm = firmed.then(|| {
-            let job = b.commitment(&pump, 1, 1, OrderType::Work);
-            b.commitment_line(&job, &part, 1, 0);
-            job
-        });
+        let existing = match kind {
+            SupplyKind::PlannedOrder => None,
+            SupplyKind::Commitment => {
+                let job = b.commitment(&pump, 1, 1, OrderType::Work);
+                b.commitment_line(&job, &part, 1, 0);
+                Some(job)
+            }
+            SupplyKind::WorkOrder => {
+                let job = b.work_order(&pump, 1, 0, 1, Some(1));
+                b.work_order_input(&job, &part, 1, 0);
+                Some(job)
+            }
+            _ => unreachable!("unexpected make state"),
+        };
         let mut s = b.build();
-        if firmed {
+        if kind == SupplyKind::Commitment {
             s.supplies[1].start_date = Some(day(0));
             s.supplies[1].remaining_run_days = Some(1);
         }
         let result = plan_in_both_orders(&s)?;
-        let supply = firm.unwrap_or_else(|| SupplyRef::Planned(result.planned_orders[0].id));
+        let supply = existing.unwrap_or_else(|| SupplyRef::Planned(result.planned_orders[0].id));
         let row = assert_coverage(&result, &sale, 1, 1, [0, 1, 0], Some(3), true);
         assert_pegs(&result, row, &[(&supply, 1, Late(3), None)]);
         assert_purchase_advice(&result, &po, Action::ReviewDisplacedReceipt, 1, 2);
+        if kind == SupplyKind::WorkOrder {
+            let expedite: Vec<_> = result.actions_by_kind(Action::Expedite).collect();
+            assert_eq!(expedite.len(), 1);
+            assert_action(
+                expedite[0],
+                Action::Expedite,
+                ActionTarget::WorkOrder(external_id(&supply)),
+                1,
+                Some(3),
+                Some(1),
+            );
+        }
     }
+    Ok(())
+}
+
+#[test]
+fn displaced_receipt_for_undispatched_transfer_preserves_both_expedites() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let site = b.site(&ExtKey("daily".into()));
+    let origin = b.item_at("pump", &site);
+    let dest = b.item("pump");
+    b.buy(&origin, 2);
+    b.transfer(&dest, &site, 1);
+    let (leg, dispatch) = b.transfer_awaiting_dispatch("line", &dest, &site, 1, 0, 1);
+    let input = b.po(&origin, 1, 2);
+    let alternative = b.po(&dest, 1, 2);
+    let sale = b.sale(&dest, 1, 1);
+    let result = plan_in_both_orders(&b.build())?;
+    let row = assert_coverage(&result, &dispatch, 0, 1, [0, 1, 0], Some(2), true);
+    assert_pegs(&result, row, &[(&input, 1, Late(2), None)]);
+    let row = assert_coverage(&result, &sale, 1, 1, [0, 1, 0], Some(3), true);
+    assert_pegs(&result, row, &[(&leg, 1, Late(3), None)]);
+    assert_purchase_advice(&result, &alternative, Action::ReviewDisplacedReceipt, 1, 2);
+    assert_eq!(result.actions_by_kind(Action::Expedite).count(), 2);
+    for (target, from, to) in [
+        (ActionTarget::TransferOrderLine(external_id(&leg)), 3, 1),
+        (ActionTarget::PurchaseOrderLine(external_id(&input)), 2, 0),
+    ] {
+        let advice = result
+            .actions_by_kind(Action::Expedite)
+            .find(|a| a.target == target)
+            .expect("missing expedite");
+        assert_action(advice, Action::Expedite, target, 1, Some(from), Some(to));
+    }
+    Ok(())
+}
+
+#[test]
+fn displaced_receipt_requires_a_soft_peg_and_a_strictly_earlier_date() -> Result<(), PlanError> {
+    for (reserved, arrival) in [(true, 2), (false, 3)] {
+        let mut b = SnapshotBuilder::default();
+        let pump = b.item("pump");
+        let part = b.item("gear");
+        b.buy(&pump, 4);
+        b.buy(&part, 2);
+        let job = b.work_order(&pump, 1, 0, 1, Some(1));
+        b.work_order_input(&job, &part, 1, 0);
+        let sale = b.sale(&pump, 1, 1);
+        let lock = reserved.then(|| b.hard_allocation(&job, &sale, 1));
+        let alternative = b.po(&pump, 1, arrival);
+        let result = plan_in_both_orders(&b.build())?;
+        let row = assert_coverage(&result, &sale, 1, 1, [0, 1, 0], Some(3), true);
+        assert_pegs(&result, row, &[(&job, 1, Late(3), lock.as_ref())]);
+        assert_purchase_advice(
+            &result,
+            &alternative,
+            Action::ExcessWithinHorizon,
+            1,
+            arrival,
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn purchase_restoring_the_hard_floor_is_not_excess() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 2);
+    let po = b.po(&item, 5, 2);
+    let mut s = b.build();
+    s.policies[0].safety_stock_qty = 5.into();
+    s.policies[0].safety_stock_policy = SafetyStockPolicy::Hard;
+
+    let result = plan(&s)?;
+    assert!(result.planned_orders.is_empty());
+    assert!(result.peggings.is_empty());
+    let breaches: Vec<_> = result.actions_by_kind(Action::Shortage).collect();
+    assert_eq!(breaches.len(), 1);
+    assert_action(
+        breaches[0],
+        Action::Shortage,
+        ActionTarget::Node,
+        5,
+        Some(0),
+        Some(2),
+    );
+    assert_eq!(
+        result.actions_by_kind(Action::ExcessWithinHorizon).count(),
+        0
+    );
+
+    s.supplies[0].remaining_qty = 7.into();
+    assert_purchase_advice(&plan(&s)?, &po, Action::ExcessWithinHorizon, 2, 2);
+    Ok(())
+}
+
+#[test]
+fn excess_receipts_share_only_the_margin_that_survives_later_needs() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 2);
+    b.free_stock(&item, 5);
+    b.sale(&item, 5, 3);
+    let first = b.po(&item, 4, 1);
+    let last = b.po(&item, 3, 2);
+    let mut s = b.build();
+    s.policies[0].safety_stock_qty = 5.into();
+    s.policies[0].safety_stock_policy = SafetyStockPolicy::Hard;
+    let result = plan_in_both_orders(&s)?;
+    assert!(result.planned_orders.is_empty());
+    // D3 consumes opening stock. Keep all four on D1 and one of the three on D2.
+    assert!(
+        !result
+            .actions
+            .iter()
+            .any(|a| a.target == ActionTarget::PurchaseOrderLine(external_id(&first)))
+    );
+    assert_purchase_advice(&result, &last, Action::ExcessWithinHorizon, 2, 2);
     Ok(())
 }
 

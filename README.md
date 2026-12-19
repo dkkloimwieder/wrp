@@ -435,7 +435,8 @@ These rules fill gaps in the documents or select how to implement a broader rule
 | 44b | Advice details | Only free units support the hard floor, and the planner accounts for earlier deferrals. If a deferral breaches the floor from original availability through the day before deferred availability, the planner suppresses it. | dates, quantities, coverage |
 | 45a | Forecast history | Matching uses the full bucket history and all eligible dated sales, including fulfilled sales. Cumulative fulfillment goes to closed releases first, then open releases in schedule order, then the line remainder. | quantities, dates |
 | 45b | Forecast cutoff | Matching includes sales and buckets through `calc_horizon_date + forecast_consume_back_days` so later sales prefer nearer buckets. Only residual buckets from `as_of_date - forecast_consume_back_days` through `calc_horizon_date` create forecast requirements. | quantities, dates |
-| 46a | Displaced receipts | If a reliable receipt precedes a delayed proposal or commitment with a late or uncertain peg, the planner issues `review_displaced_receipt`. Unknown projected dates sort last, and equal dates keep `excess_within_horizon`. | none |
+| 46a | Displaced receipts | If a reliable receipt arrives before delayed supply with a late or uncertain soft peg, the planner issues `review_displaced_receipt`. This applies to proposals, commitments, work orders and transfers awaiting dispatch. Unknown dates sort last. Equal dates and hard reservations do not trigger review. Expedite advice remains independent. | none |
+| 46b | Hard safety stock | If an unassigned receipt protects or restores the hard floor, only the surplus counts as excess. The planner keeps earlier receipts for the floor and accounts for later needs and suggested deferrals. A pure safety refill has no customer peg. | none |
 | 47 | Review outcomes | Method `none` skips floor reports, advice uses eligible outstanding quantity, and expedite dates never precede Day 0. Builds reject excess remaining reservations, and conversion relies on WAMN for work center site integrity. | quantities, dates, coverage, allocation, commitments |
 
 ### temporary POC limitation
@@ -448,7 +449,6 @@ These entries cover current limits and the former Phase 2 restriction.
 | 6b | Split size | One split allows at most 10,000 lots, including FOQ repetitions. | quantities |
 | 30 | Work order availability | If both built quantity and material consumption are zero, manual and converted work orders keep their full known production interval. Firm commitments keep their frozen receiving time. After conversion, the next run applies current receiving time and shows the effect on projected coverage. | dates, coverage, commitments |
 | 38b | Phase 2 rollout | Extraction and planning used temporary restrictions during development. Phase 2 now supports all those policies, so the restrictions no longer apply. | none |
-| 46b | Delayed refill | A delayed refill solely for safety stock has no customer peg, so an earlier free receipt stays excess. A refill with a late or uncertain customer peg follows rule 46a. | none |
 
 ### stand-in schema deviation
 
@@ -479,7 +479,7 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 - PostgreSQL rounds excess fractional digits on assignment to `numeric(18, 6)`. Before writing, the persistence layer of `wamn-mrp` rejects any planning result with a quantity that the type cannot store exactly.
 - Extraction reads the full forecast history for each planned node. Until WAMN archives old buckets, that history grows without limit.
 - The stand-in stores cumulative fulfillment on the sales line. Extraction attributes it to closed releases first, then open releases in schedule order, then the line remainder.
-- A firm refill later than the attainable refill date cannot prevent a new refill. A delayed refill without a customer peg leaves the alternative receipt as `excess_within_horizon`.
+- A firm refill later than the attainable refill date cannot prevent a new refill. If the alternative receipt protects the hard floor, the planner excludes those units from excess advice.
 - Expedite and defer show eligible outstanding supply in `scheduled_qty`. This excludes quantities reserved beyond the horizon and can differ from the full open receipt. Advice leaves `suggested_qty` empty.
 - The engine omits rescheduling advice for uncertain, dispatched, frozen or entirely unassigned receipts. If no feasible date exists, the engine also omits advice.
 - Acceptance can still firm a proposal after cancellation of its original demand. Run planning again to see operational changes before acceptance.

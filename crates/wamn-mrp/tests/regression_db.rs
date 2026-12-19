@@ -486,6 +486,59 @@ async fn partial_progress_keeps_only_the_remaining_production_time(pool: PgPool)
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn displaced_receipt_stays_under_review_after_firming_the_delayed_make(
+    pool: PgPool,
+) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let pump = f.item("pump").await?;
+    let gear = f.item("gear").await?;
+    let bom = f.bom("pump-bom", pump).await?;
+    f.component(bom, 1, gear, 1, 0).await?;
+    f.make(pump, bom, 1).await?;
+    f.buy(gear, 2).await?;
+    let sale = f
+        .sales_line(f.sales_order("sale").await?, 1, pump, 1, 0, 1)
+        .await?;
+    let po = f
+        .purchase_line(f.purchase_order("po").await?, 1, pump, 1, 0, 2)
+        .await?;
+
+    let first = published(&pool).await?;
+    let make = &first.result.planned_orders[0];
+    assert_eq!(make.release_date, day(0));
+    assert_eq!(make.available_date, day(1));
+    let planned = SupplyRef::Planned(make.id);
+    let lot = proposal(&pool, first.id, pump).await?;
+    let commitment = accept_proposal(&pool, lot).await?;
+    let firm = published(&pool).await?;
+    let job = convert_commitment(&pool, commitment.id).await?;
+    let converted = published(&pool).await?;
+    for (plan, supply) in [
+        (first, planned),
+        (firm, external(SupplyKind::Commitment, commitment.id)),
+        (converted, external(SupplyKind::WorkOrder, job.order_id)),
+    ] {
+        let result = plan.result;
+        let customer = result
+            .requirement(&DemandRef::SalesOrderLine(key(sale)))
+            .context("missing pump sale")?;
+        check_pegs(&result, customer.id, &[(supply, 1, None)]);
+        assert_eq!(customer.projected_coverage_date, Some(day(3)));
+        assert_eq!(customer.covered_late_qty, Decimal::ONE);
+        let messages: Vec<_> = result
+            .actions
+            .iter()
+            .filter(|a| a.target == ActionTarget::PurchaseOrderLine(key(po)))
+            .collect();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].action, Action::ReviewDisplacedReceipt);
+        assert_eq!(messages[0].scheduled_date, Some(day(2)));
+        assert_eq!(messages[0].scheduled_qty, Some(Decimal::ONE));
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn converting_an_unstarted_job_keeps_the_full_production_duration(
     pool: PgPool,
 ) -> Result<()> {

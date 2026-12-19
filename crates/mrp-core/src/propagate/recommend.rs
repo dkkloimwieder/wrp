@@ -7,7 +7,7 @@ use rust_decimal::Decimal;
 
 use super::{Assignments, Dates, Projected, Timing, peg_date};
 use crate::{
-    Action, ActionMessage, AllocationKind, PlanError, PlanningResult, PlanningSnapshot,
+    Action, ActionMessage, AllocationKind, ExtKey, PlanError, PlanningResult, PlanningSnapshot,
     PoolNodeKey, ReqId, SupplyKind, SupplyOccurrence, SupplyRef, net, qty,
     schedule::{CalendarIndex, add_gr_days, receipt_by},
 };
@@ -20,7 +20,7 @@ struct PoolDemand {
 
 /// Assess unused balances and the earliest assigned need from the same final pegs.
 ///
-/// A delayed safety stock refill has no customer peg, so its unused alternative retains `excess_within_horizon`.
+/// A pure reserve refill has no customer peg. Its alternatives still protect the hard floor.
 pub(super) fn run(
     snapshot: &PlanningSnapshot,
     calendars: &CalendarIndex<'_>,
@@ -47,9 +47,13 @@ pub(super) fn run(
             delayed.insert(SupplyRef::Planned(order.id));
         }
     }
-    // Firming freezes the order, but its inputs can still delay the same peg.
+    // Input delays can persist through acceptance and conversion.
     for receipt in &snapshot.supplies {
-        if receipt.kind != SupplyKind::Commitment || !pools.contains_key(&receipt.node) {
+        if !matches!(
+            receipt.kind,
+            SupplyKind::Commitment | SupplyKind::WorkOrder | SupplyKind::TransferAwaitingDispatch
+        ) || !pools.contains_key(&receipt.node)
+        {
             continue;
         }
         let key = SupplyRef::External {
@@ -72,38 +76,56 @@ pub(super) fn run(
         }
         for &i in &input.pegs {
             let peg = &result.peggings[i];
-            match (&peg.supply, peg_date(peg, dates)) {
-                (supply, projected)
-                    if (peg.is_late || projected == Projected::Unknown)
-                        && delayed.contains(supply) =>
-                {
-                    pools
-                        .entry(&row.node)
-                        .or_default()
-                        .late_pegs
-                        .push((projected, peg.pegged_qty));
+            let projected = peg_date(peg, dates);
+            if peg.allocation_kind == AllocationKind::Soft
+                && (peg.is_late || projected == Projected::Unknown)
+                && delayed.contains(&peg.supply)
+            {
+                pools
+                    .entry(&row.node)
+                    .or_default()
+                    .late_pegs
+                    .push((projected, peg.pegged_qty));
+            }
+            // An alternative does not cancel advice on the assigned receipt.
+            if let (SupplyRef::External { kind, id }, Projected::On(available)) =
+                (&peg.supply, projected)
+            {
+                let (need, _, reserved) = earliest.entry((*kind, id)).or_insert((
+                    row.need_date,
+                    available,
+                    Decimal::ZERO,
+                ));
+                *need = (*need).min(row.need_date);
+                if peg.allocation_kind == AllocationKind::Hard {
+                    *reserved = qty::checked_add(*reserved, peg.pegged_qty)?;
                 }
-                (SupplyRef::External { kind, id }, Projected::On(available)) => {
-                    let (need, _, reserved) = earliest.entry((*kind, id)).or_insert((
-                        row.need_date,
-                        available,
-                        Decimal::ZERO,
-                    ));
-                    *need = (*need).min(row.need_date);
-                    if peg.allocation_kind == AllocationKind::Hard {
-                        *reserved = qty::checked_add(*reserved, peg.pegged_qty)?;
-                    }
-                }
-                _ => {}
             }
         }
     }
+    if !earliest.is_empty() {
+        reschedule(
+            snapshot,
+            calendars,
+            earliest,
+            &mut margins,
+            &mut result.actions,
+        )?;
+    }
+    // A deferral and an excess message cannot both use the same free units.
     if !pools.is_empty() {
-        classify(unassigned, dates, pools, &mut result.actions)?;
+        classify(unassigned, dates, pools, &margins, &mut result.actions)?;
     }
-    if earliest.is_empty() {
-        return Ok(());
-    }
+    Ok(())
+}
+
+fn reschedule(
+    snapshot: &PlanningSnapshot,
+    calendars: &CalendarIndex<'_>,
+    earliest: BTreeMap<(SupplyKind, &ExtKey), (NaiveDate, NaiveDate, Decimal)>,
+    margins: &mut BTreeMap<&PoolNodeKey, BTreeMap<NaiveDate, Decimal>>,
+    actions: &mut Vec<ActionMessage>,
+) -> Result<(), PlanError> {
     let policies: BTreeMap<_, _> = snapshot
         .policies
         .iter()
@@ -164,7 +186,7 @@ pub(super) fn run(
         } else {
             continue;
         };
-        result.actions.push(ActionMessage {
+        actions.push(ActionMessage {
             node: node.clone(),
             target: net::receipt_target(receipt),
             action,
@@ -183,6 +205,7 @@ fn classify(
     unassigned: &[net::UnassignedReceipt<'_>],
     dates: &Dates,
     mut pools: BTreeMap<&PoolNodeKey, PoolDemand>,
+    margins: &BTreeMap<&PoolNodeKey, BTreeMap<NaiveDate, Decimal>>,
     actions: &mut Vec<ActionMessage>,
 ) -> Result<(), PlanError> {
     let mut previous = std::mem::take(actions).into_iter();
@@ -192,9 +215,10 @@ fn classify(
         actions.extend(previous.by_ref().take(end - copied));
         copied = end;
         let mut pool = pools.remove(&group[0].receipt.node).unwrap_or_default();
-        let affected = displaced(group, dates, &mut pool.late_pegs)?;
+        let margin = margins.get(&group[0].receipt.node);
+        let quantities = receipt_quantities(group, dates, &mut pool.late_pegs, margin)?;
         let mut reviews = Vec::new();
-        for (balance, amount) in group.iter().zip(affected) {
+        for (balance, (amount, excess)) in group.iter().zip(quantities) {
             let receipt = balance.receipt;
             let item = &receipt.node.item_id.0;
             let (action, quantity, reason) = if !amount.is_zero() {
@@ -211,15 +235,20 @@ fn classify(
                     balance.quantity,
                     format!("The uncertain receipt for item {item} could not cover demand."),
                 )
-            } else {
+            } else if !excess.is_zero() {
                 (
                     Action::ExcessWithinHorizon,
-                    balance.quantity,
-                    format!(
-                        "The receipt for item {item} has {} unassigned units.",
-                        balance.quantity
-                    ),
+                    excess,
+                    if excess < balance.quantity {
+                        format!(
+                            "Of the unassigned units for item {item}, {excess} exceed the hard safety stock floor."
+                        )
+                    } else {
+                        format!("The receipt for item {item} has {excess} unassigned units.")
+                    },
                 )
+            } else {
+                continue;
             };
             let message = ActionMessage {
                 node: receipt.node.clone(),
@@ -243,17 +272,18 @@ fn classify(
     Ok(())
 }
 
-// Netting already exhausted eligible receipts through each proposal's nominal day.
+// Return the displaced and excess quantities in the original receipt order.
 // For review only, Unknown sorts after every reliable dated receipt.
 // Count each pegged unit once, without changing its assignment.
-fn displaced(
+fn receipt_quantities(
     group: &[net::UnassignedReceipt<'_>],
     dates: &Dates,
     late: &mut [(Projected, Decimal)],
-) -> Result<Vec<Decimal>, PlanError> {
-    let mut affected = vec![Decimal::ZERO; group.len()];
-    if late.is_empty() {
-        return Ok(affected);
+    margin: Option<&BTreeMap<NaiveDate, Decimal>>,
+) -> Result<Vec<(Decimal, Decimal)>, PlanError> {
+    let mut quantities: Vec<_> = group.iter().map(|b| (Decimal::ZERO, b.quantity)).collect();
+    if late.is_empty() && margin.is_none() {
+        return Ok(quantities);
     }
     let mut candidates = Vec::new();
     for (index, balance) in group.iter().enumerate() {
@@ -272,7 +302,7 @@ fn displaced(
     candidates.sort_unstable();
     late.sort_unstable_by_key(|&(date, _)| date);
     let mut pegs = late.iter_mut().peekable();
-    for (date, _, index) in candidates {
+    for &(date, _, index) in &candidates {
         let mut remaining = group[index].quantity;
         while !remaining.is_zero() {
             let Some((arrival, quantity)) = pegs.peek_mut() else {
@@ -286,9 +316,25 @@ fn displaced(
             *quantity = qty::checked_sub(*quantity, take)?;
             remaining = qty::checked_sub(remaining, take)?;
         }
-        affected[index] = qty::checked_sub(group[index].quantity, remaining)?;
+        quantities[index].0 = qty::checked_sub(group[index].quantity, remaining)?;
     }
-    Ok(affected)
+    if let Some(margin) = margin {
+        // Keep earlier receipts for the floor. A unit is excess only if it
+        // stays above the floor on every date from its arrival onward.
+        let mut changes = margin.iter().rev().peekable();
+        let mut spare = Decimal::MAX;
+        for (date, _, index) in candidates.into_iter().rev() {
+            while let Some((_, &balance)) = changes.next_if(|&(&day, _)| day >= date) {
+                spare = spare.min(balance.max(Decimal::ZERO));
+            }
+            let (review, excess) = &mut quantities[index];
+            if review.is_zero() {
+                *excess = (*excess).min(spare);
+                spare = qty::checked_sub(spare, *excess)?;
+            }
+        }
+    }
+    Ok(quantities)
 }
 
 /// A bounded calendar search can fail without invalidating settled coverage.
