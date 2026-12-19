@@ -108,7 +108,7 @@ fn snapshot_nodes(
 /// Builds the sourcing graph for the inclusive calculation interval.
 ///
 /// Scoped runs omit nodes and sources at sites owned by other subsidiaries.
-/// Only automatically planned or phantom nodes off engineering hold expand BOMs.
+/// Only automatically planned or phantom nodes off engineering hold add outgoing edges.
 /// Repeated in-scope source IDs fail before any routes are resolved.
 ///
 /// A route that cannot resolve its components or dispatch scope returns a
@@ -160,15 +160,12 @@ pub fn build(snapshot: &PlanningSnapshot) -> Result<SourcingGraph, PlanError> {
     for source in sources.into_values().flatten() {
         let parent = node(&source.item_id, &source.site_location_id);
         let deps = nodes.entry(parent.clone()).or_default();
-        if !source.active || !intersects_horizon(source, snapshot) {
+        if !source.active || !intersects_horizon(source, snapshot) || !expand.contains(&parent) {
             continue;
         }
         match source.source_type {
             SourceType::Buy => {}
             SourceType::Make => {
-                if !expand.contains(&parent) {
-                    continue;
-                }
                 let Some(id) = &source.bom_revision_id else {
                     return Err(error::missing_route(parent));
                 };

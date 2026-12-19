@@ -1081,6 +1081,45 @@ fn sourcing_cycle_returns_the_closed_path() {
 }
 
 #[test]
+fn unused_return_route_keeps_the_transfer_from_stock_free_of_cycles() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let origin = b.item("gear");
+    let site = b.site(&ExtKey("daily".into()));
+    let dest = b.item_at("gear", &site);
+    b.transfer(&origin, &site, 1);
+    b.transfer(&dest, &origin.site_location_id, 1);
+    let stock = b.free_stock(&origin, 1);
+    b.sale(&dest, 1, 2);
+    let mut snapshot = b.build();
+    assert!(plan(&snapshot).is_err_and(|error| error.is_cycle()));
+
+    for (hold, method) in [(true, PlanningMethod::Mrp), (false, PlanningMethod::None)] {
+        snapshot.policies[0].requires_engineering_def = hold;
+        snapshot.policies[0].planning_method = method;
+        let result = plan(&snapshot)?;
+        assert_eq!(result.planned_orders.len(), 1);
+        let order = &result.planned_orders[0];
+        assert_eq!(order.order_type, OrderType::Transfer);
+        assert_eq!(order.node, dest);
+        assert_eq!(order.quantity, Decimal::ONE);
+        assert_eq!(order.release_date, day(1));
+        assert_eq!(order.projected_available_date, Some(day(2)));
+        let Some(dispatch) = result.requirement(&DemandRef::PlannedTransferOrder(order.id)) else {
+            unreachable!("a transfer needs a dispatch");
+        };
+        assert_eq!(dispatch.node, origin);
+        assert_eq!(dispatch.need_date, day(1));
+        assert_eq!(dispatch.covered_on_time_qty, Decimal::ONE);
+        assert_eq!(
+            result.pegs(dispatch.id).next().map(|p| &p.supply),
+            Some(&stock)
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
 fn fenced_transfer_preserves_past_due_and_uses_dispatch_and_receiving_calendars()
 -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
