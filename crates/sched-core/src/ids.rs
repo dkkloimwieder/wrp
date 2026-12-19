@@ -1,0 +1,138 @@
+//! Identifiers, elapsed time and resource classifications.
+
+use serde::{Deserialize, Serialize};
+
+/// An opaque external identifier independent of the business sort key.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ExtKey(
+    /// The identifier supplied by the caller.
+    pub String,
+);
+
+/// An instant in integer seconds relative to the snapshot origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SchedTime(
+    /// Signed offset from the origin.
+    pub i64,
+);
+
+/// A nonempty half-open interval of elapsed time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct TimeInterval {
+    /// Inclusive start.
+    pub start_s: SchedTime,
+    /// Exclusive end strictly after the start.
+    pub end_s: SchedTime,
+}
+
+/// An order identity qualified by its source.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum OrderRef {
+    /// A firm work order.
+    WorkOrder(
+        /// Work order identifier.
+        ExtKey,
+    ),
+    /// An advisory commitment.
+    Commitment(
+        /// Commitment identifier.
+        ExtKey,
+    ),
+    /// An advisory planned order.
+    PlannedOrder(
+        /// Planned order identifier.
+        ExtKey,
+    ),
+    /// A standalone simulation order.
+    WhatIf(
+        /// Simulation order identifier.
+        ExtKey,
+    ),
+}
+
+/// The identity of one operation within its order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct OpKey {
+    /// Order containing this operation.
+    pub order_ref: OrderRef,
+    /// Operation identifier.
+    pub op_id: ExtKey,
+}
+
+/// The business classification of a resource.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ResourceType {
+    /// A production work center.
+    WorkCenter,
+    /// An equipment unit.
+    Equipment,
+    /// A human operator.
+    Operator,
+    /// A tool or fixture.
+    Tooling,
+    /// An application-defined resource class.
+    Other(
+        /// Resource class name.
+        String,
+    ),
+}
+
+/// Portion of an operation needing a resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum RequirementPhase {
+    /// Only setup requires this resource.
+    SetupOnly,
+    /// Only the run requires this resource.
+    RunOnly,
+    /// Both phases require this resource.
+    SetupAndRun,
+}
+
+/// The phase occupying a booked segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum BookingPhase {
+    /// Preparation before production.
+    Setup,
+    /// Production work.
+    Run,
+}
+
+/// Resource identity constraint across segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Continuity {
+    /// Keep one assigned instance.
+    SameInstance,
+    /// Allow a different qualified instance for each segment.
+    AnyQualifiedPerSegment,
+}
+
+/// Preceding setup state matched by a matrix entry.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SetupFrom {
+    /// A specific previous family.
+    Family(
+        /// Previous setup family identifier.
+        ExtKey,
+    ),
+    /// No previous family.
+    ColdStart,
+    /// Fallback for any preceding state.
+    Any,
+}
+
+/// The resource or qualified pool charged for a booking.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum LoadTarget {
+    /// An individual resource.
+    Resource(
+        /// Resource identifier.
+        ExtKey,
+    ),
+    /// Combined capacity of eligible group members.
+    Pool {
+        /// Group supplying the capacity.
+        group_id: ExtKey,
+        /// Sorted, deduplicated capability identifiers.
+        required_capabilities: Vec<ExtKey>,
+    },
+}

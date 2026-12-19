@@ -1,0 +1,316 @@
+//! Small single-site snapshots for tests and benchmarks.
+//!
+//! Use distinct names for business identities. Adjust public fields on an
+//! [operation] before adding it to an order, or on the finished snapshot
+//! for uncommon policies and deliberately invalid cases.
+
+use rust_decimal::Decimal;
+
+use crate::{
+    CapacityMode, Continuity, Direction, DispatchPolicy, EdgeLag, ExtKey, LoadBucketDef,
+    MaterialConstraintMode, MaterialStatus, OpKey, OrderRef, PreExpandedCalendar, PrecedenceEdge,
+    RequirementPhase, Resource, ResourceGroup, ResourceRequirement, ResourceSelector, ResourceType,
+    RunDuration, SchedError, SchedOperation, SchedOrder, SchedTime, ScheduleConfig,
+    SchedulingSnapshot, SiteDayTable, SiteWorkingDay, TimeInterval, error,
+};
+
+fn key(name: &str) -> ExtKey {
+    ExtKey(name.to_owned())
+}
+
+/// Creates a one-unit operation with a single primary for both phases.
+///
+/// Setup is zero and contiguous, production is interruptible, and all
+/// passive delays are zero. Set fields directly to override the defaults.
+pub fn operation(
+    name: &str,
+    line_number: i32,
+    selector: ResourceSelector,
+    run_duration: RunDuration,
+) -> SchedOperation {
+    SchedOperation {
+        op_id: key(name),
+        durable_key: name.to_owned(),
+        line_number,
+        remaining_qty: Decimal::ONE,
+        run_duration,
+        base_setup_seconds: 0,
+        setup_family_id: None,
+        queue_seconds: 0,
+        move_seconds: 0,
+        wait_seconds: 0,
+        setup_interruptible: false,
+        run_interruptible: true,
+        prior_planned_start_s: None,
+        material_status: MaterialStatus::NotRequired,
+        requirements: vec![ResourceRequirement {
+            line_number: 1,
+            selector,
+            quantity: 1,
+            phase: RequirementPhase::SetupAndRun,
+            continuity: Continuity::SameInstance,
+            is_primary: true,
+        }],
+        pin: None,
+    }
+}
+
+/// Identifies a named operation for use in an edge or assertion.
+pub fn op_key(order: &OrderRef, name: &str) -> OpKey {
+    OpKey {
+        order_ref: order.clone(),
+        op_id: key(name),
+    }
+}
+
+/// Builds an empty infinite-capacity run with a seven-day horizon by default.
+#[derive(Debug)]
+pub struct SnapshotBuilder {
+    snapshot: SchedulingSnapshot,
+}
+
+impl Default for SnapshotBuilder {
+    fn default() -> Self {
+        Self {
+            snapshot: SchedulingSnapshot {
+                config: ScheduleConfig {
+                    capacity_mode: CapacityMode::Infinite,
+                    direction: Direction::Forward,
+                    material_mode: MaterialConstraintMode::Off,
+                    dispatch_policy: DispatchPolicy::Edd,
+                    horizon_end_s: SchedTime(604_800),
+                },
+                calendars: vec![],
+                site_day_tables: vec![],
+                load_buckets: vec![],
+                capabilities: vec![],
+                resources: vec![],
+                resource_groups: vec![],
+                capability_windows: vec![],
+                setup_matrix: vec![],
+                initial_setup_families: Default::default(),
+                orders: vec![],
+                precedence_edges: vec![],
+            },
+        }
+    }
+}
+
+impl SnapshotBuilder {
+    /// Sets direction, material constraints and the horizon in seconds.
+    pub fn config(
+        &mut self,
+        direction: Direction,
+        material_mode: MaterialConstraintMode,
+        horizon_end_s: i64,
+    ) {
+        self.snapshot.config.direction = direction;
+        self.snapshot.config.material_mode = material_mode;
+        self.snapshot.config.horizon_end_s = SchedTime(horizon_end_s);
+    }
+
+    /// Adds half-open availability windows in the supplied order.
+    pub fn calendar(&mut self, name: &str, windows: &[(i64, i64)]) -> ExtKey {
+        self.snapshot.calendars.push(PreExpandedCalendar {
+            calendar_id: key(name),
+            intervals: windows
+                .iter()
+                .map(|&(start, end)| TimeInterval {
+                    start_s: SchedTime(start),
+                    end_s: SchedTime(end),
+                })
+                .collect(),
+        });
+        key(name)
+    }
+
+    /// Repeats shift pairs given in seconds from midnight for fixed-length days.
+    ///
+    /// Day zero starts at the origin. The caller chooses the day count and
+    /// horizon. No windows are clipped or sorted. Offsets can cross midnight.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-duration error if any shifted endpoint overflows.
+    pub fn daily_shifts(
+        &mut self,
+        name: &str,
+        days: u32,
+        shifts: &[(i64, i64)],
+    ) -> Result<ExtKey, SchedError> {
+        let overflow = || error::invalid_duration("daily shift exceeds the time range");
+        let mut windows = Vec::new();
+        for day in 0..days {
+            let midnight = i64::from(day).checked_mul(86_400).ok_or_else(overflow)?;
+            for &(start, end) in shifts {
+                windows.push((
+                    midnight.checked_add(start).ok_or_else(overflow)?,
+                    midnight.checked_add(end).ok_or_else(overflow)?,
+                ));
+            }
+        }
+        Ok(self.calendar(name, &windows))
+    }
+
+    /// Adds a table of working-day (start, end, cutoff) triples in seconds.
+    pub fn site_day_table(&mut self, name: &str, days: &[(i64, i64, i64)]) -> ExtKey {
+        self.snapshot.site_day_tables.push(SiteDayTable {
+            id: key(name),
+            working_days: days
+                .iter()
+                .map(|&(start, end, cutoff)| SiteWorkingDay {
+                    day_start_s: SchedTime(start),
+                    day_end_s: SchedTime(end),
+                    cutoff_s: SchedTime(cutoff),
+                })
+                .collect(),
+        });
+        key(name)
+    }
+
+    /// Adds a work center with unit capacity and nominal efficiency.
+    pub fn resource(&mut self, name: &str, calendar: &ExtKey) -> ExtKey {
+        self.snapshot.resources.push(Resource {
+            id: key(name),
+            durable_key: name.to_owned(),
+            resource_type: ResourceType::WorkCenter,
+            site_location_id: key("site"),
+            capacity_units: 1,
+            calendar_id: calendar.clone(),
+            efficiency_factor: Decimal::ONE,
+        });
+        key(name)
+    }
+
+    /// Adds a resource group and returns its unfiltered primary selector.
+    pub fn pool(&mut self, name: &str, members: &[ExtKey]) -> ResourceSelector {
+        self.snapshot.resource_groups.push(ResourceGroup {
+            id: key(name),
+            durable_key: name.to_owned(),
+            site_location_id: key("site"),
+            member_resource_ids: members.to_vec(),
+        });
+        ResourceSelector::Pool {
+            group_id: key(name),
+            required_capabilities: vec![],
+        }
+    }
+
+    /// Adds one half-open reporting interval in seconds.
+    pub fn bucket(&mut self, name: &str, start: i64, end: i64) -> ExtKey {
+        self.snapshot.load_buckets.push(LoadBucketDef {
+            bucket_id: key(name),
+            start_s: SchedTime(start),
+            end_s: SchedTime(end),
+        });
+        key(name)
+    }
+
+    /// Adds a one-unit what-if order with the supplied routing and due time.
+    pub fn order(
+        &mut self,
+        name: &str,
+        due_s: i64,
+        operations: impl IntoIterator<Item = SchedOperation>,
+    ) -> OrderRef {
+        let order_ref = OrderRef::WhatIf(key(name));
+        self.snapshot.orders.push(SchedOrder {
+            order_ref: order_ref.clone(),
+            durable_key: name.to_owned(),
+            site_location_id: key("site"),
+            item_id: key("item"),
+            quantity: Decimal::ONE,
+            priority: 0,
+            earliest_start_s: None,
+            due_s: SchedTime(due_s),
+            operations: operations.into_iter().collect(),
+        });
+        order_ref
+    }
+
+    /// Adds an explicit dependency between operations of different orders.
+    pub fn edge(&mut self, predecessor: OpKey, successor: OpKey, lag: EdgeLag) {
+        self.snapshot.precedence_edges.push(PrecedenceEdge {
+            predecessor,
+            successor,
+            lag,
+        });
+    }
+
+    /// Returns the assembled snapshot without validation or normalization.
+    pub fn build(self) -> SchedulingSnapshot {
+        self.snapshot
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SnapshotBuilder, op_key, operation};
+    use crate::{
+        Direction, EdgeLag, MaterialConstraintMode, MaterialStatus, ResourceSelector, RunDuration,
+        SchedTime, SchedulingSnapshot,
+    };
+    use rust_decimal::Decimal;
+
+    #[test]
+    fn daily_shifts_keep_breaks_and_repeat_at_midnight() -> Result<(), crate::SchedError> {
+        let mut builder = SnapshotBuilder::default();
+        builder.daily_shifts("split", 2, &[(0, 60), (90, 120)])?;
+        assert!(matches!(
+            builder.daily_shifts("overflow", 2, &[(0, i64::MAX)]),
+            Err(err) if err.is_invalid_duration()
+        ));
+        let snapshot = builder.build();
+        assert_eq!(snapshot.calendars.len(), 1);
+        let pairs: Vec<_> = snapshot.calendars[0]
+            .intervals
+            .iter()
+            .map(|i| (i.start_s.0, i.end_s.0))
+            .collect();
+        assert_eq!(
+            pairs,
+            [(0, 60), (90, 120), (86_400, 86_460), (86_490, 86_520)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn linked_orders_round_trip_through_json() -> serde_json::Result<()> {
+        let mut builder = SnapshotBuilder::default();
+        builder.config(Direction::Backward, MaterialConstraintMode::On, 172_800);
+        let cal = builder.calendar("open", &[(0, 172_800)]);
+        let days =
+            builder.site_day_table("receiving", &[(0, 86_400, 60), (86_400, 172_800, 86_460)]);
+        let saw = builder.resource("saw", &cal);
+        let pool = builder.pool("shop", std::slice::from_ref(&saw));
+        builder.bucket("first", 0, 86_400);
+        let mut cut = operation(
+            "cut",
+            10,
+            ResourceSelector::Specific(saw),
+            RunDuration::FixedSeconds(120),
+        );
+        cut.base_setup_seconds = 30;
+        cut.material_status = MaterialStatus::ReadyAt(SchedTime(60));
+        let parts = builder.order("parts", 600, [cut]);
+        let pack = operation(
+            "pack",
+            10,
+            pool,
+            RunDuration::RatePerHour(Decimal::from(60)),
+        );
+        let goods = builder.order("goods", 100_000, [pack]);
+        builder.edge(
+            op_key(&parts, "cut"),
+            op_key(&goods, "pack"),
+            EdgeLag::WorkingDays {
+                site_day_table_id: days,
+                days: 1,
+            },
+        );
+        let snapshot = builder.build();
+        let decoded: SchedulingSnapshot = serde_json::from_slice(&serde_json::to_vec(&snapshot)?)?;
+        assert_eq!(decoded, snapshot);
+        Ok(())
+    }
+}

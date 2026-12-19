@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/mrp-core", "crates/wamn-mrp"]
+members = ["crates/mrp-core", "crates/sched-core", "crates/wamn-mrp"]
 resolver = "3"
 
 [workspace.package]
@@ -10,6 +10,7 @@ edition = "2024"
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 mrp-core = { path = "crates/mrp-core" }
+sched-core = { path = "crates/sched-core" }
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 proptest = "1"
 rust_decimal = { version = "1", features = ["serde"] }

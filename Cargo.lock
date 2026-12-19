@@ -1214,6 +1214,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sched-core"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rust_decimal",
+ "sched-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
