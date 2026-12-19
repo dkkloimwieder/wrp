@@ -13,8 +13,8 @@ use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
-use crate::control::RunStage;
-use crate::{Error, RunHandle, control, error};
+use crate::control::{self, RunHandle, RunStage};
+use crate::{Error, error};
 
 pub use load::load_run;
 
@@ -326,7 +326,7 @@ fn validate_result(result: &PlanningResult) -> Result<(), Error> {
 /// Rejects missing or finished runs, provisional snapshot metadata, repeated
 /// persistence, invalid references and quantities that cannot be stored exactly.
 /// Database errors roll back all four ledgers together.
-pub async fn persist(
+pub(crate) async fn persist(
     pool: &PgPool,
     run: &RunHandle,
     result: &PlanningResult,

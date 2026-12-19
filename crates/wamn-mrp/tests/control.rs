@@ -10,11 +10,8 @@ use sqlx::PgPool;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
-use wamn_mrp::run::extract_for_run;
-use wamn_mrp::{
-    Error, ExtractOptions, RunHandle, RunKind, RunOptions, admit, extract, fail, snapshot_file,
-    update_after_extract,
-};
+use wamn_mrp::test_util::{RunHandle, admit, extract_for_run, fail, update_after_extract};
+use wamn_mrp::{Error, ExtractOptions, RunKind, RunOptions, extract, snapshot_file};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 

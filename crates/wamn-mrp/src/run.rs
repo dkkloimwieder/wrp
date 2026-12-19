@@ -7,10 +7,9 @@ use mrp_core::{RunStatus, plan};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{
-    Error, Extracted, PersistSummary, PublishOutcome, RunHandle, RunKind, RunOptions, control,
-    error, extract, persist, snapshot_file,
-};
+use crate::control::{self, PublishOutcome, RunHandle};
+use crate::persist::persist;
+use crate::{Error, Extracted, PersistSummary, RunKind, RunOptions, error, extract, snapshot_file};
 
 /// Committed outcome of a complete planning run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +27,42 @@ pub struct RunOutcome {
 }
 
 /// Admits, extracts, plans, persists and completes one run.
+///
+/// The library owns every stage of a run. A caller cannot substitute another
+/// run's result or remove pegs from the plan before publication.
+///
+/// ```compile_fail
+/// # async fn substitute(pool: &sqlx::PgPool, opts: &wamn_mrp::RunOptions, other: &mrp_core::PlanningResult) -> Result<(), wamn_mrp::Error> {
+/// let handle = wamn_mrp::admit(pool, opts).await?;
+/// wamn_mrp::run::extract_for_run(pool, &handle).await?;
+/// wamn_mrp::persist(pool, &handle, other).await?;
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # async fn partial(pool: &sqlx::PgPool, handle: &wamn_mrp::RunHandle, mut result: mrp_core::PlanningResult) -> Result<(), wamn_mrp::Error> {
+/// result.peggings.clear();
+/// wamn_mrp::persist::persist(pool, handle, &result).await?;
+/// # Ok(()) }
+/// ```
+///
+/// The snapshot and its acceptance counter come from the same extraction.
+/// Callers cannot attach a different snapshot or change its counter.
+///
+/// ```compile_fail
+/// # async fn replace(pool: &sqlx::PgPool, opts: &wamn_mrp::RunOptions, other: &wamn_mrp::Extracted) -> Result<(), wamn_mrp::Error> {
+/// let handle = wamn_mrp::control::admit(pool, opts).await?;
+/// wamn_mrp::control::update_after_extract(pool, &handle, other).await
+/// # }
+/// ```
+///
+/// ```compile_fail
+/// # async fn stale(pool: &sqlx::PgPool, handle: &mut wamn_mrp::RunHandle, mut old: wamn_mrp::Extracted) -> Result<(), wamn_mrp::Error> {
+/// old.base_acceptance_seq += 1;
+/// wamn_mrp::update_after_extract(pool, handle, &old).await?;
+/// wamn_mrp::publish(pool, handle).await?;
+/// # Ok(()) }
+/// ```
 ///
 /// # Errors
 ///
@@ -68,14 +103,12 @@ async fn run_admitted(pool: &PgPool, handle: &mut RunHandle) -> Result<RunOutcom
 
 /// Extracts inputs, optionally writes a local snapshot, and records its metadata.
 ///
-/// Accepts a local path or a literal absolute `file:///` URI. For other storage,
-/// the caller can use [extract()], [snapshot_file::write] and [crate::update_after_extract].
+/// Accepts a local path or a literal absolute `file:///` URI.
 ///
 /// # Errors
 ///
 /// Propagates extraction and ledger errors. Returns a snapshot I/O error for
-/// unsupported destinations, existing files or failed writes. The caller
-/// should finish the run with [crate::fail] on error.
+/// unsupported destinations, existing files or failed writes.
 pub async fn extract_for_run(pool: &PgPool, run: &RunHandle) -> Result<Extracted, Error> {
     let options = run.options();
     let extracted = extract(pool, &options.extract).await?;

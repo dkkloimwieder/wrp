@@ -11,10 +11,11 @@ use sqlx::PgPool;
 use tokio::time::timeout;
 use uuid::Uuid;
 use wamn_mrp::persist::load_run;
-use wamn_mrp::run::extract_for_run;
+use wamn_mrp::test_util::{
+    PublishOutcome, RunHandle, admit, complete_simulation, extract_for_run, fail, persist, publish,
+};
 use wamn_mrp::{
-    Error, ExtractOptions, PersistSummary, PublishOutcome, RunHandle, RunKind, RunOptions,
-    RunStatus, admit, complete_simulation, fail, persist, publish, run, snapshot_file,
+    Error, ExtractOptions, PersistSummary, RunKind, RunOptions, RunStatus, run, snapshot_file,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;

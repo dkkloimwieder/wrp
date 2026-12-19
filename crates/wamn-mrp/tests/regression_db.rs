@@ -22,12 +22,11 @@ use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 use wamn_mrp::ops::{Consumption, PostBuild, ReceivePoLine, post_build, receive_po_line};
 use wamn_mrp::persist::load_run;
-use wamn_mrp::run::extract_for_run;
+use wamn_mrp::test_util::{PublishOutcome, admit, extract_for_run, persist, publish};
 use wamn_mrp::{
     ExtractOptions, RunKind, RunOptions, RunStatus, accept_proposal, convert_commitment, run,
     snapshot_file,
 };
-use wamn_mrp::{PublishOutcome, admit, persist, publish};
 
 fn options() -> RunOptions {
     RunOptions {

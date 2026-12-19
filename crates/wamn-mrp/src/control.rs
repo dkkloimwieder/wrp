@@ -229,12 +229,13 @@ pub(crate) async fn lock_running(db: &mut PgConnection, id: Uuid) -> Result<Lock
 /// Records the snapshot transaction's counter, calculation horizon and retained URI.
 ///
 /// If a destination was supplied, write the snapshot before calling this function.
-/// [crate::run::extract_for_run] handles this for local files.
+/// [crate::test_util::extract_for_run] handles this for local files.
 ///
 /// # Errors
 ///
 /// Rejects a second update with [Error::is_snapshot_already_recorded].
 /// Also returns an error for a missing or finished run or a database failure.
+#[cfg(feature = "test-util")]
 pub async fn update_after_extract(
     pool: &PgPool,
     run: &RunHandle,

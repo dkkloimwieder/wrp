@@ -14,10 +14,8 @@ use rust_decimal::Decimal;
 use sqlx::PgPool;
 use uuid::Uuid;
 use wamn_mrp::persist::load_run;
-use wamn_mrp::run::extract_for_run;
-use wamn_mrp::{
-    ExtractOptions, PersistSummary, RunHandle, RunKind, RunOptions, admit, extract, fail, persist,
-};
+use wamn_mrp::test_util::{RunHandle, admit, extract_for_run, fail, persist, update_after_extract};
+use wamn_mrp::{ExtractOptions, PersistSummary, RunKind, RunOptions, extract};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -480,7 +478,7 @@ async fn persistence_requires_recorded_snapshot_metadata(pool: PgPool) -> TestRe
             .is_err_and(|e| e.is_invalid_result())
     );
     assert!(output_ids(&pool, run.run_id()).await?.is_empty());
-    wamn_mrp::update_after_extract(&pool, &run, &extracted).await?;
+    update_after_extract(&pool, &run, &extracted).await?;
     persist(&pool, &run, &result).await?;
     Ok(())
 }

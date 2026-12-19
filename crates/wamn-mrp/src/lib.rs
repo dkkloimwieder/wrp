@@ -1,26 +1,44 @@
 //! Snapshot extraction and result persistence for WAMN material requirements planning.
 
 pub mod accept;
-pub mod control;
+mod control;
 pub mod convert;
 mod error;
 pub mod extract;
 pub mod ops;
 pub mod persist;
-pub mod run;
+mod run;
 pub mod snapshot_file;
 
 pub use accept::{Commitment, accept_proposal};
-pub use control::{
-    PublishOutcome, RunHandle, RunKind, RunOptions, admit, complete_simulation, fail, publish,
-    set_planning_timezone, update_after_extract,
-};
+pub use control::{RunKind, RunOptions, set_planning_timezone};
 pub use convert::{ConvertedOrder, convert_commitment};
 pub use error::Error;
 pub use extract::{ExtractOptions, Extracted, extract};
 pub use mrp_core::RunStatus;
-pub use persist::{PersistSummary, persist};
+pub use persist::PersistSummary;
 pub use run::{RunOutcome, run};
+
+/// Individual stages for integration tests that interrupt or interleave runs.
+///
+/// Tests can supply arbitrary results and snapshot metadata. Production callers
+/// use [crate::run()] to keep the plan and its snapshot together.
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    pub use crate::control::{
+        PublishOutcome, RunHandle, admit, complete_simulation, fail, publish, update_after_extract,
+    };
+    pub use crate::run::extract_for_run;
+
+    /// Writes caller-supplied output to exercise ledger checks and rollback.
+    pub async fn persist(
+        pool: &sqlx::PgPool,
+        run: &RunHandle,
+        result: &mrp_core::PlanningResult,
+    ) -> Result<crate::PersistSummary, crate::Error> {
+        crate::persist::persist(pool, run, result).await
+    }
+}
 
 use rust_decimal::Decimal;
 
