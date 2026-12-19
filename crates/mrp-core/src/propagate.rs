@@ -476,7 +476,8 @@ fn existing(
     for (need, coverage) in inputs {
         let available = match coverage {
             Projected::Unknown => return Ok(Projected::Unknown),
-            Projected::Immediate => continue,
+            // Stock pegs stay undated, but their projected coverage starts on Day 0.
+            Projected::Immediate => as_of,
             Projected::On(date) => date,
         };
         if receipt.kind != SupplyKind::WorkOrder {

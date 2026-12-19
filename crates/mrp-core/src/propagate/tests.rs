@@ -364,6 +364,36 @@ fn on_time_operation_input_keeps_scheduled_completion() -> Result<(), PlanError>
 }
 
 #[test]
+fn opening_stock_and_day_zero_receipt_delay_an_overdue_operation_equally() -> Result<(), PlanError>
+{
+    for from_stock in [false, true] {
+        let mut b = SnapshotBuilder::default();
+        let product = b.item("product");
+        let part = b.item("part");
+        b.buy(&product, 2);
+        b.buy(&part, 2);
+        let job = b.work_order(&product, 1, -1, 1, Some(1));
+        let input = b.work_order_input(&job, &part, 1, -1);
+        if from_stock {
+            b.free_stock(&part, 1);
+        } else {
+            b.po(&part, 1, 0);
+        }
+        let sale = b.sale(&product, 1, 1);
+
+        let result = project(&b.build())?;
+        if from_stock {
+            assert_eq!(only_peg(&result, &input).effective_avail_date, None);
+            assert_coverage(requirement(&result, &input), [1, 0, 0], Some(0), false);
+        } else {
+            assert_dated(&result, &input, 0, true);
+        }
+        assert_dated(&result, &sale, 2, true);
+    }
+    Ok(())
+}
+
+#[test]
 fn late_operation_input_shifts_completion_by_only_its_working_day_delay() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let product = b.item("product");
