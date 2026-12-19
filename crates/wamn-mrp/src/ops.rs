@@ -5,8 +5,9 @@
 //! Builds lock the work order, its operation lines and downstream input lines
 //! together, allocation lines, then source inventory.
 //! Each set is locked in ID order. Rollover locks allocation headers in ID order
-//! before assigning new line numbers. Demand priority uses UTC need dates,
-//! with undated demands last, then creation timestamp and ID.
+//! before assigning new line numbers. Demand priority uses need dates in the
+//! planning timezone, with undated demands last, then creation timestamp and ID.
+//! Work inputs use the operation start, then the work order start, then the posting date.
 //!
 //! The catalog tracks release receipts through receipt lines until it adds a
 //! release received total. Builds post balances directly. There are no build
@@ -479,20 +480,25 @@ async fn rollover(
         "SELECT l.id, l.item_id, l.uom_id, l.quantity - l.consumed_quantity AS remaining,
                 l.supply_purchase_order_line_release_id
          FROM allocation_line l
+         JOIN mrp_planning_control c ON c.singleton_key
          LEFT JOIN purchase_order_line_release p ON p.id = l.supply_purchase_order_line_release_id
          LEFT JOIN sales_order_line_release r ON r.id = l.demand_sales_order_line_release_id
          LEFT JOIN sales_order_line s ON s.id = l.demand_sales_order_line_id
          LEFT JOIN work_order_operation_line i ON i.id = l.demand_work_order_operation_line_id
          LEFT JOIN work_order_operation o ON o.id = i.work_order_operation_id
+         LEFT JOIN work_order w ON w.id = o.work_order_id
          LEFT JOIN transfer_order_line t ON t.id = l.demand_transfer_order_line_id
          LEFT JOIN transfer_order x ON x.id = t.transfer_order_id
          WHERE l.id = ANY($1)
          ORDER BY p.scheduled_at, p.release_number, p.id,
-                  (COALESCE(r.scheduled_at, s.promised_at, s.requested_at,
-                            o.planned_start_at, x.dispatch_at) AT TIME ZONE 'UTC')::date NULLS LAST,
+                  (CASE WHEN i.id IS NOT NULL
+                        THEN COALESCE(o.planned_start_at, w.planned_start_at, $2::timestamptz)
+                        ELSE COALESCE(r.scheduled_at, s.promised_at, s.requested_at, x.dispatch_at)
+                   END AT TIME ZONE c.planning_timezone)::date NULLS LAST,
                   l.created_at, l.id",
     )
     .bind(locks)
+    .bind(at)
     .fetch_all(&mut *db)
     .await?;
     let mut rolled = Vec::new();

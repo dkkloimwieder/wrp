@@ -870,6 +870,77 @@ async fn a_case_reservation_splits_only_at_representable_quantities(pool: PgPool
     Ok(())
 }
 
+async fn reserve_input_without_operation_start(p: &Purchase) -> sqlx::Result<(Uuid, Uuid)> {
+    let assembly = p.f.item("assembly").await?;
+    let wo = p.f.work_order("WO", assembly, 5, 0, 1, 6).await?;
+    sqlx::query("UPDATE work_order_operation SET planned_start_at = NULL WHERE id = $1")
+        .bind(wo.operation)
+        .execute(&p.f.pool)
+        .await?;
+    let input = p.f.work_order_input(wo, 10, p.item, 5, 0, 0).await?;
+    let work =
+        p.f.lock(
+            p.allocation,
+            20,
+            p.item,
+            Supply::Purchase(p.line, None),
+            Demand::WorkInput(input),
+            5,
+        )
+        .await?;
+    Ok((wo.id, work))
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn rollover_uses_work_order_start_when_operation_start_is_missing(
+    pool: PgPool,
+) -> TestResult {
+    let p = purchase(&pool).await?;
+    let sale = p.reserve(10, 5, 3, None).await?;
+    let (_, work) = reserve_input_without_operation_start(&p).await?;
+    // Receive after both needs so the posting date cannot stand in for the job start.
+    let mut receipt = p.receipt(5);
+    receipt.receipt_at = at(4);
+    let result = receive_po_line(&pool, receipt).await?;
+    assert_eq!(result.rolled.len(), 1);
+    assert_eq!(
+        result.rolled[0].inbound_id, work,
+        "the D1 work order input must roll before the D3 sale"
+    );
+    assert_eq!(result.rolled[0].quantity, 5.into());
+    assert_eq!(lock_state(&pool, sale).await?.0, "active");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn rollover_uses_local_posting_date_when_both_starts_are_missing(pool: PgPool) -> TestResult {
+    let p = purchase(&pool).await?;
+    wamn_mrp::set_planning_timezone(&pool, "America/New_York").await?;
+    let sale = p.reserve(10, 5, 3, None).await?;
+    let (job, work) = reserve_input_without_operation_start(&p).await?;
+    sqlx::query("UPDATE work_order SET planned_start_at = NULL WHERE id = $1")
+        .bind(job)
+        .execute(&pool)
+        .await?;
+    // Midnight and noon UTC fall on D2 and D3 locally. The older sale wins a UTC tie.
+    sqlx::query("UPDATE sales_order_line SET promised_at = $1 WHERE sales_order_id = $2")
+        .bind(at(3) + chrono::Duration::hours(12))
+        .bind(p.sales)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE allocation_line SET created_at = $2 WHERE id = $1")
+        .bind(sale)
+        .bind(at(-1))
+        .execute(&pool)
+        .await?;
+    let mut receipt = p.receipt(5);
+    receipt.receipt_at = at(3);
+    let result = receive_po_line(&pool, receipt).await?;
+    assert_eq!(result.rolled.len(), 1);
+    assert_eq!(result.rolled[0].inbound_id, work);
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn rollover_prioritizes_dispatch_operation_and_sales_release_dates(
     pool: PgPool,
