@@ -162,6 +162,14 @@ async fn main() -> Result<()> {
                 "Order {}  type {kind}  created {}",
                 order.order_id, order.created
             );
+            for assignment in order.fallback_assignments {
+                println!(
+                    "Fallback  commitment line {}  line {}  operation {}",
+                    assignment.commitment_line_id,
+                    assignment.line_number,
+                    assignment.operation_number
+                );
+            }
         }
     }
     Ok(())

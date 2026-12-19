@@ -61,7 +61,7 @@ The command reads `DATABASE_URL` or accepts `--database-url`. A snapshot capture
 - `simulate` saves a plan without publishing it. Use `--subsidiary` with a subsidiary identifier to limit the scope.
 - `show` displays the current plan. Use `--run` for a specific run or `--commitment` for one commitment and its origin.
 - `accept PROPOSAL_ID` freezes a proposal from the current plan or returns its existing commitment.
-- `convert COMMITMENT_ID` creates or retrieves the purchase, work or transfer order for that commitment.
+- `convert COMMITMENT_ID` creates or retrieves the purchase, work or transfer order for that commitment. When it creates a work order, it prints one line for each fallback assignment. Retries return the order without repeating these notices.
 
 Both planning commands accept `--snapshot-at` for the planning instant and `--horizon-days` for the display period (default 180 days).
 The instant sets the planning date and reservation expiry boundary. Extraction reads current database rows and selects the `baseline` forecast scenario by default.
@@ -359,7 +359,6 @@ The affects column lists planning effects. Advice alone changes no assignments o
 - Default 19. Decide how closed releases absorb receipts that name no release.
 - Default 21. If a nonstock parent lacks a stock unit, decide which production unit applies.
 - Default 22. Decide whether the extraction cutoff must cover the longest route across different working calendars.
-- Default 28. Decide where to place inputs without a matching operation in the frozen revision.
 - Default 29. Decide whether intercompany transfers need one transfer order or a paired purchase order and sales order.
 - Default 32b. Decide which business number can replace a commitment UUID in ties.
 - Default 33. Decide whether the cutoff must include needs between two feasible deliveries.
@@ -390,6 +389,7 @@ The MRP document or an explicit user decision sets these rules.
 | 25 | Simulation status | Successful simulations finish as `completed`. Only authoritative candidates that fail the publication conditions get `stale`. | none |
 | 26 | Run admission | A dedicated connection holds the session advisory lock for one authoritative run. The next authoritative admission or timezone change marks abandoned authoritative runs `failed`. | none |
 | 27 | Site approval | Work conversion requires active site approval for the frozen BOM revision and retains the frozen inputs. If approval lapses, the commitment stays `firmed` for retry. | commitments, quantities |
+| 28 | Operation assignment | Conversion copies active operations, including optional ones. If an input has no matching source line, the first active operation receives it. This includes phantom leaves. The work order input keeps the frozen line number and has no BOM line reference. Conversion reports the commitment line ID, line number and operation number. | commitments, dates |
 | 31 | Planning timezone | One database timezone defaults to UTC, and `set-timezone` fails during an authoritative run. After publication, a timezone change affects later reads and conversions of frozen dates. | dates, commitments |
 | 32a | Stable ties | The planner uses durable business keys to break ties before database identifiers. Order, line and release numbers distinguish order records. | allocation |
 | 36a | Run control | Successful simulations use `completed`, and all sites share one database timezone. Release statuses cannot mean both open and closed. | dates, coverage |
@@ -422,7 +422,6 @@ These rules fill gaps in the documents or select how to implement a broader rule
 | 19 | Release totals | Named receipts count against their releases first, then unnamed quantities consume closed releases before open ones in schedule order. If another release loses supply for a hard reservation, posting names that release and rolls back the entire receipt. | quantities, dates, allocation |
 | 21 | Nonstock parent | A parent without a stock unit uses its family base unit as the production unit. Its conversion rate is one. | quantities |
 | 22 | Route duration | The calculation cutoff covers the longest supply path across calendars, handoffs and time fences. Each POQ route with a window of W days adds `W - 1` calendar days to both bounds. | quantities, dates, coverage |
-| 28 | Operation assignment | Commitments retain BOM line references, and conversion copies active operations including optional ones. Unmatched inputs such as phantom leaves go to the first operation and lose the source line reference. | commitments, dates |
 | 29 | Intercompany transfers | For transfers between subsidiaries, conversion creates one transfer order. The commitment retains the intercompany flag, and both the catalog and the stand-in omit it from `transfer_order`. | commitments |
 | 32b | Commitment ties | A commitment lacks a business number, so extraction uses its UUID as the key. | allocation, commitments |
 | 33 | Boundary dates | Extraction schedules from the display boundary and the next day, carrying both bounds and each POQ extension through parent routes. The cutoff includes the first bound and all dates before the second bound. | dates, quantities |

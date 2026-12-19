@@ -90,6 +90,72 @@ async fn accept_and_show_keep_the_original_snapshot_after_republication(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn convert_reports_the_frozen_phantom_leaf_and_fallback_operation(
+    pool: PgPool,
+) -> Result<()> {
+    use common::planning::Policy;
+
+    let f = common::Fixture::new(pool.clone()).await?;
+    let pump = f.item("pump").await?;
+    let kit = f.item("kit").await?;
+    let bolt = f.item("bolt").await?;
+    let pump_bom = f.bom("pump-bom", pump).await?;
+    let kit_bom = f.bom("kit-bom", kit).await?;
+    f.policy(
+        kit,
+        Policy {
+            phantom: true,
+            ..Policy::default()
+        },
+    )
+    .await?;
+    f.component(pump_bom, 1, kit, 1, 0).await?;
+    let leaf = f.component(kit_bom, 1, bolt, 1, 0).await?;
+    f.make(pump, pump_bom, 1).await?;
+    f.make(kit, kit_bom, 1).await?;
+    f.buy(bolt, 1).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, pump, 1, 0, 5)
+        .await?;
+    let instant = common::snapshot_at().to_rfc3339();
+    success(&pool, &["run", "--snapshot-at", &instant])?;
+    let proposal: Uuid = sqlx::query_scalar("SELECT id FROM mrp_planned_order WHERE item_id = $1")
+        .bind(pump)
+        .fetch_one(&pool)
+        .await?;
+    let commitment = id(&success(&pool, &["accept", &proposal.to_string()])?)?;
+    let frozen: Uuid = sqlx::query_scalar(
+        "SELECT id FROM mrp_commitment_line WHERE commitment_id = $1 AND line_number = 1
+         AND bom_operation_line_id = $2 AND quantity = 1",
+    )
+    .bind(commitment)
+    .bind(leaf)
+    .fetch_one(&pool)
+    .await?;
+    let args = ["convert", &commitment.to_string()];
+    let output = success(&pool, &args)?;
+    let job = id(&output)?;
+    let inputs: Vec<(i32, i32, Uuid, Decimal, Option<Uuid>)> = sqlx::query_as(
+        "SELECT o.line_number, l.line_number, l.item_id, l.expected_quantity, l.bom_operation_line_id
+         FROM work_order_operation o JOIN work_order_operation_line l ON l.work_order_operation_id = o.id
+         WHERE o.work_order_id = $1",
+    )
+    .bind(job)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(inputs, [(10, 1, bolt, Decimal::ONE, None)]);
+    let notice = format!("Fallback  commitment line {frozen}  line 1  operation 10");
+    assert!(
+        output.lines().any(|line| line == notice),
+        "missing fallback in {output}"
+    );
+    let retry = success(&pool, &args)?;
+    assert_eq!(id(&retry)?, job);
+    assert!(retry.contains("created false"));
+    assert!(!retry.contains("Fallback"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn demo_converted_work_replaces_the_pump_proposal(pool: PgPool) -> Result<()> {
     success(&pool, &["migrate"])?;
     success(&pool, SEED)?;

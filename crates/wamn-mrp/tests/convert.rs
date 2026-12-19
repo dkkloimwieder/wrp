@@ -14,8 +14,8 @@ use uuid::Uuid;
 use wamn_mrp::persist::load_run;
 use wamn_mrp::test_util::{PublishOutcome, admit, extract_for_run, persist, publish};
 use wamn_mrp::{
-    Commitment, ConvertedOrder, ExtractOptions, RunKind, RunOptions, accept_proposal,
-    convert_commitment, extract, run,
+    Commitment, ConvertedOrder, ExtractOptions, FallbackAssignment, RunKind, RunOptions,
+    accept_proposal, convert_commitment, extract, run,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -92,6 +92,7 @@ async fn round_trip(
     assert_eq!(totals(pool).await?, (1, 0));
     let first = convert_commitment(pool, c.id).await?;
     assert!(first.created);
+    assert!(first.fallback_assignments.is_empty());
     assert_eq!(first.order_type, kind);
     let state: (String, Uuid) =
         sqlx::query_as("SELECT status, converted_order_id FROM mrp_commitment WHERE id = $1")
@@ -633,6 +634,25 @@ async fn phantom_leaf_uses_first_operation_without_foreign_revision_lineage(
             (bom.operation, motor, 20.into(), Some(motor_line)),
         ]
     );
+    let (commitment_line_id, line_number) = sqlx::query_as(
+        "SELECT id, line_number FROM mrp_commitment_line WHERE commitment_id = $1 AND item_id = $2",
+    )
+    .bind(c.id)
+    .bind(bolt)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        job.fallback_assignments,
+        [FallbackAssignment {
+            commitment_line_id,
+            line_number,
+            operation_number: 5
+        }]
+    );
+    let retry = convert_commitment(&pool, c.id).await?;
+    assert_eq!(retry.order_id, job.order_id);
+    assert!(!retry.created);
+    assert!(retry.fallback_assignments.is_empty());
     Ok(())
 }
 
@@ -650,6 +670,18 @@ async fn deleted_source_line_keeps_the_frozen_input_on_the_first_operation(
     assert_eq!(
         converted_inputs(&pool, job.order_id).await?,
         [(first, motor, 20.into(), None)]
+    );
+    let frozen = sqlx::query_scalar("SELECT id FROM mrp_commitment_line WHERE commitment_id = $1")
+        .bind(c.id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        job.fallback_assignments,
+        [FallbackAssignment {
+            commitment_line_id: frozen,
+            line_number: 1,
+            operation_number: 5
+        }]
     );
     Ok(())
 }

@@ -98,6 +98,11 @@ During an authoritative run, `set-timezone` fails because it requests the same a
 Simulations can run concurrently. After publication, conversion uses the current timezone to map frozen dates to local midnight.
 
 Preserve the frozen manufacturing revision and input quantities. Require active site approval and enforce work center site membership.
+If a frozen input has no matching source line, assign it to the first active operation and keep its frozen line number.
+The commitment line retains the original BOM reference. The work order input has no BOM reference in this case.
+When conversion creates the order, report each fallback with its commitment line ID, line number and operation number.
+Retries return the order without repeating the notices.
+
 If both built quantity and material consumption are zero, manual and converted jobs keep their full known production interval.
 Firm commitments keep their frozen receiving time. Operational orders store the physical receipt date.
 After conversion, the next run uses current receiving time and shows the effect on projected coverage.
@@ -135,4 +140,3 @@ The [current retry test](../crates/wamn-mrp/tests/accept.rs) starts with a commi
 - Quantities. Which unit stores inventory balances? What precision preserves exact base quantities after conversion?
 - Schedules. How will WAMN attribute receipts and fulfillment to releases? Will it accept quantities above the order total and treat the remaining balance as zero?
 - Intercompany transfers. Will WAMN use one transfer order with a transfer price or a paired purchase order and sales order?
-- Manufacturing. Which operation receives components without a matching source line?

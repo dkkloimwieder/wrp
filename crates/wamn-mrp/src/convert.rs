@@ -23,8 +23,19 @@ use uuid::Uuid;
 
 use crate::{Error, error};
 
-/// The operational order associated with a commitment.
+/// A frozen input assigned to the first active operation without a matching BOM line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FallbackAssignment {
+    /// Identifier of the frozen commitment line.
+    pub commitment_line_id: Uuid,
+    /// Frozen line number preserved on the work order input.
+    pub line_number: i32,
+    /// Number of the work order operation that received the input.
+    pub operation_number: i32,
+}
+
+/// The operational order associated with a commitment.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvertedOrder {
     /// Kind of operational document.
     pub order_type: OrderType,
@@ -32,9 +43,14 @@ pub struct ConvertedOrder {
     pub order_id: Uuid,
     /// True only for the call that created the order.
     pub created: bool,
+    /// Unmatched inputs assigned by this call, in frozen line order. Empty on retries.
+    pub fallback_assignments: Vec<FallbackAssignment>,
 }
 
 /// Converts a firmed commitment once, returning the same order on retries.
+///
+/// Only the creating call reports fallback assignments. Retries return the
+/// stored order ID without reading potentially edited work order inputs.
 ///
 /// # Errors
 ///
@@ -72,6 +88,7 @@ pub async fn convert_commitment(
             order_type,
             order_id,
             created: false,
+            fallback_assignments: Vec::new(),
         });
     }
     if status == "cancelled" {
@@ -98,10 +115,10 @@ pub async fn convert_commitment(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(error::wrong_uom)?;
-    let order_id = match order_type {
-        OrderType::Purchase => purchase(&mut tx, commitment_id, uom).await?,
+    let (order_id, fallback_assignments) = match order_type {
+        OrderType::Purchase => (purchase(&mut tx, commitment_id, uom).await?, Vec::new()),
         OrderType::Work => work(&mut tx, commitment_id, uom).await?,
-        OrderType::Transfer => transfer(&mut tx, commitment_id, uom).await?,
+        OrderType::Transfer => (transfer(&mut tx, commitment_id, uom).await?, Vec::new()),
     };
     sqlx::query(
         "UPDATE mrp_commitment SET status = 'converted', converted_order_id = $2
@@ -122,6 +139,7 @@ pub async fn convert_commitment(
         order_type,
         order_id,
         created: true,
+        fallback_assignments,
     })
 }
 
@@ -176,7 +194,11 @@ async fn transfer(db: &mut PgConnection, id: Uuid, uom: Uuid) -> sqlx::Result<Uu
     .await
 }
 
-async fn work(db: &mut PgConnection, id: Uuid, uom: Uuid) -> Result<Uuid, Error> {
+async fn work(
+    db: &mut PgConnection,
+    id: Uuid,
+    uom: Uuid,
+) -> Result<(Uuid, Vec<FallbackAssignment>), Error> {
     // The header FK permits historical orders to retain a deactivated association.
     // New generation needs approval to remain active through commit.
     sqlx::query(
@@ -207,15 +229,20 @@ async fn work(db: &mut PgConnection, id: Uuid, uom: Uuid) -> Result<Uuid, Error>
     .fetch_one(&mut *db)
     .await?;
 
-    copy_operations(db, id, job).await?;
-    Ok(job)
+    let assignments = copy_operations(db, id, job).await?;
+    Ok((job, assignments))
 }
 
-async fn copy_operations(db: &mut PgConnection, id: Uuid, job: Uuid) -> Result<(), Error> {
+async fn copy_operations(
+    db: &mut PgConnection,
+    id: Uuid,
+    job: Uuid,
+) -> Result<Vec<FallbackAssignment>, Error> {
     // Resolve lineage once for both operation dates and input ownership. Only
     // the route comes from the BOM. Section 4.1 gives all inputs of a lot the
     // same need date, which extraction reads from their operation's start.
-    let (has_operations, missing_unit): (bool, bool) = sqlx::query_as(
+    type CopyResult = (bool, bool, Vec<(Uuid, i32, i32)>);
+    let (has_operations, missing_unit, assignments): CopyResult = sqlx::query_as(
         "WITH route AS (
              SELECT o.* FROM bom_operation o
              JOIN bom_operation_status s ON s.id = o.status_id
@@ -242,7 +269,7 @@ async fn copy_operations(db: &mut PgConnection, id: Uuid, job: Uuid) -> Result<(
                     (SELECT id FROM work_order_operation_type WHERE code = 'standard'),
                     (SELECT id FROM work_order_operation_status WHERE code = 'open')
              FROM route r CROSS JOIN work_order w WHERE w.id = $2 ORDER BY r.line_number
-             RETURNING id, number, bom_operation_id
+             RETURNING id, number, line_number, bom_operation_id
          ), components AS (
              INSERT INTO work_order_operation_line
                  (work_order_operation_id, line_number, number, item_id, demand_pool_id, uom_id,
@@ -258,7 +285,10 @@ async fn copy_operations(db: &mut PgConnection, id: Uuid, job: Uuid) -> Result<(
              RETURNING uom_id
          )
          SELECT EXISTS (SELECT FROM operations),
-                EXISTS (SELECT FROM components WHERE uom_id IS NULL)",
+                EXISTS (SELECT FROM components WHERE uom_id IS NULL),
+                ARRAY(SELECT (l.id, l.line_number, o.line_number)
+                      FROM inputs l JOIN operations o ON o.bom_operation_id = l.operation_id
+                      WHERE l.source_line_id IS NULL ORDER BY l.line_number)",
     )
     .bind(id)
     .bind(job)
@@ -271,5 +301,14 @@ async fn copy_operations(db: &mut PgConnection, id: Uuid, job: Uuid) -> Result<(
     if missing_unit {
         return Err(error::wrong_uom());
     }
-    Ok(())
+    Ok(assignments
+        .into_iter()
+        .map(
+            |(commitment_line_id, line_number, operation_number)| FallbackAssignment {
+                commitment_line_id,
+                line_number,
+                operation_number,
+            },
+        )
+        .collect())
 }
