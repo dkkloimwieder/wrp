@@ -1047,6 +1047,73 @@ async fn invalid_build_rolls_back_output_and_prior_consumption(pool: PgPool) -> 
     Ok(())
 }
 
+async fn high_precision_reservation(
+    pool: &PgPool,
+    quantity: i32,
+) -> sqlx::Result<(Purchase, Uuid)> {
+    let mut p = purchase(pool).await?;
+    sqlx::query(
+        "UPDATE unit_of_measure SET conversion_rate = 1.0000000000000000000000000001 WHERE id = $1",
+    )
+    .bind(p.f.case)
+    .execute(pool)
+    .await?;
+    let base = p.f.uom;
+    p.f.uom = p.f.case;
+    let lock = p.reserve(10, quantity, 3, None).await?;
+    p.f.uom = base;
+    Ok((p, lock))
+}
+
+async fn rejected_split(pool: &PgPool, request: ReceivePoLine, lock: Uuid) -> TestResult {
+    let before = lock_state(pool, lock).await?;
+    rejected_receipt(pool, request, |error| {
+        let message = error.to_string();
+        assert!(
+            message.contains("test-reserve-10") && message.contains(&lock.to_string()),
+            "expected original allocation line test-reserve-10 ({lock}), got {error}"
+        );
+        error.is_invalid_quantity()
+    })
+    .await?;
+    assert_eq!(lock_state(pool, lock).await?, before);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM allocation_line")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(count, 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn partial_rollover_rejects_a_rounded_product_on_the_original_line(
+    pool: PgPool,
+) -> TestResult {
+    let (p, lock) = high_precision_reservation(&pool, 1).await?;
+    let mut receipt = p.receipt(1);
+    receipt.quantity = Decimal::new(1, 1);
+    rejected_split(&pool, receipt, lock).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn partial_rollover_rejects_an_inexact_remaining_reservation(pool: PgPool) -> TestResult {
+    // Ten units and one unit convert exactly. Nine need a 29-digit
+    // mantissa larger than Decimal can store.
+    let (p, lock) = high_precision_reservation(&pool, 10).await?;
+    sqlx::query("UPDATE purchase_order_line SET uom_id = $1 WHERE id = $2")
+        .bind(p.f.case)
+        .bind(p.line)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE item SET stock_uom_id = $1 WHERE id = $2")
+        .bind(p.f.case)
+        .bind(p.item)
+        .execute(&pool)
+        .await?;
+    let mut receipt = p.receipt(1);
+    receipt.uom_id = p.f.case;
+    rejected_split(&pool, receipt, lock).await
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_case_reservation_splits_only_at_representable_quantities(pool: PgPool) -> TestResult {
     let p = purchase(&pool).await?;

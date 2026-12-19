@@ -67,11 +67,15 @@ struct Reservation {
 
 impl Reservation {
     fn invalid_quantity(&self) -> Error {
+        self.invalid_quantity_for(self.remaining)
+    }
+
+    fn invalid_quantity_for(&self, quantity: Decimal) -> Error {
         error::posting_quantity(format_args!(
             "allocation line {} ({}), quantity {}, uom_id {}, rate {}",
             self.number,
             self.id,
-            self.remaining,
+            quantity,
             self.uom_id,
             self.conversion_rate.as_deref().unwrap_or("NULL")
         ))
@@ -84,22 +88,27 @@ impl Reservation {
             .as_deref()
             .ok_or_else(|| error::wrong_allocation_uom(&self.number, self.id, self.uom_id))?;
         let rate = Decimal::from_str_exact(rate).map_err(|_| self.invalid_quantity())?;
-        let open = base_quantity(self.remaining, rate).map_err(|_| self.invalid_quantity())?;
+        Ok((self.exact_base_quantity(self.remaining, rate)?, rate))
+    }
+
+    fn exact_base_quantity(&self, quantity: Decimal, rate: Decimal) -> Result<Decimal, Error> {
+        let product =
+            base_quantity(quantity, rate).map_err(|_| self.invalid_quantity_for(quantity))?;
         // checked_mul can reduce scale. A peg may lose only trailing zeros.
-        let mut left = self.remaining.mantissa();
+        let mut left = quantity.mantissa();
         let mut right = rate.mantissa();
-        for _ in open.scale()..self.remaining.scale() + rate.scale() {
+        for _ in product.scale()..quantity.scale() + rate.scale() {
             for factor in [2, 5] {
                 if left % factor == 0 {
                     left /= factor;
                 } else if right % factor == 0 {
                     right /= factor;
                 } else {
-                    return Err(self.invalid_quantity());
+                    return Err(self.invalid_quantity_for(quantity));
                 }
             }
         }
-        Ok((open, rate))
+        Ok(product)
     }
 
     fn add_to(&self, total: &mut Decimal) -> Result<(), Error> {

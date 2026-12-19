@@ -524,6 +524,12 @@ impl Reservation {
                 self.uom_id,
                 format_args!("allocation line {} ({})", self.number, self.id),
             )?;
+            // A rounded division can round-trip through a rounded product.
+            // Both parts must convert exactly when extraction reads them.
+            self.exact_base_quantity(taken, unit)?;
+            let remaining =
+                qty::checked_sub(self.remaining, taken).map_err(|_| self.invalid_quantity())?;
+            self.exact_base_quantity(remaining, unit)?;
             Ok((taken, Decimal::ZERO))
         }
     }
