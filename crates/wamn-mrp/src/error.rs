@@ -1,9 +1,9 @@
-//! Failures reported by the database layer.
+//! Failures reported by the database and snapshot file APIs.
 
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
 
-/// A database operation failure with a capture-site backtrace.
+/// An operation failure with a capture-site backtrace.
 #[derive(Debug)]
 pub struct Error {
     kind: Kind,
@@ -38,6 +38,14 @@ enum Kind {
     Scheduling(Box<mrp_core::PlanError>),
     #[error("cannot schedule receipt: {0}")]
     ReceiptSchedule(Box<mrp_core::PlanError>),
+    #[error("planning failed: {0}")]
+    Planning(Box<mrp_core::PlanError>),
+    #[error("unsupported snapshot format version {0}")]
+    UnsupportedSnapshotVersion(u64),
+    #[error("invalid snapshot document: {0}")]
+    SnapshotJson(serde_json::Error),
+    #[error("snapshot I/O failed: {0}")]
+    SnapshotIo(std::io::Error),
     #[error("database operation failed: {0}")]
     Database(sqlx::Error),
 }
@@ -101,6 +109,22 @@ pub(crate) fn receipt_schedule(source: mrp_core::PlanError) -> Error {
     capture(Kind::ReceiptSchedule(Box::new(source)))
 }
 
+pub(crate) fn unsupported_snapshot_version(version: u64) -> Error {
+    capture(Kind::UnsupportedSnapshotVersion(version))
+}
+
+pub(crate) fn snapshot_io(source: std::io::Error) -> Error {
+    capture(Kind::SnapshotIo(source))
+}
+
+pub(crate) fn snapshot_json(source: serde_json::Error) -> Error {
+    if source.is_io() {
+        snapshot_io(source.into())
+    } else {
+        capture(Kind::SnapshotJson(source))
+    }
+}
+
 impl Error {
     /// Returns whether a referenced row was missing or belonged to another document.
     pub fn is_unknown_id(&self) -> bool {
@@ -150,9 +174,31 @@ impl Error {
     pub fn is_receipt_schedule_error(&self) -> bool {
         matches!(self.kind, Kind::ReceiptSchedule(_))
     }
+    /// Returns whether the planning engine failed to produce a plan.
+    pub fn is_planning_error(&self) -> bool {
+        matches!(self.kind, Kind::Planning(_))
+    }
+    /// Returns whether the snapshot uses an unsupported format version.
+    pub fn is_unsupported_snapshot_version(&self) -> bool {
+        matches!(self.kind, Kind::UnsupportedSnapshotVersion(_))
+    }
+    /// Returns whether the JSON or the snapshot document structure was invalid.
+    pub fn is_invalid_snapshot_document(&self) -> bool {
+        matches!(self.kind, Kind::SnapshotJson(_))
+    }
+    /// Returns whether the snapshot reader or writer reported an I/O failure.
+    pub fn is_snapshot_io(&self) -> bool {
+        matches!(self.kind, Kind::SnapshotIo(_))
+    }
     /// Returns whether the database driver reported a failure.
     pub fn is_database(&self) -> bool {
         matches!(self.kind, Kind::Database(_))
+    }
+}
+
+impl From<mrp_core::PlanError> for Error {
+    fn from(source: mrp_core::PlanError) -> Self {
+        capture(Kind::Planning(Box::new(source)))
     }
 }
 
@@ -176,7 +222,11 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.kind {
             Kind::Database(source) => Some(source),
-            Kind::Scheduling(source) | Kind::ReceiptSchedule(source) => Some(source.as_ref()),
+            Kind::SnapshotJson(source) => Some(source),
+            Kind::SnapshotIo(source) => Some(source),
+            Kind::Scheduling(source) | Kind::ReceiptSchedule(source) | Kind::Planning(source) => {
+                Some(source.as_ref())
+            }
             _ => None,
         }
     }

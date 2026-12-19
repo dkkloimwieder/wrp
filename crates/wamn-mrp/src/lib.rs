@@ -3,6 +3,7 @@
 mod error;
 pub mod extract;
 pub mod ops;
+pub mod snapshot_file;
 
 pub use error::Error;
 pub use extract::{ExtractOptions, Extracted, extract};
