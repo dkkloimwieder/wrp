@@ -71,15 +71,16 @@ DATABASE_URL=postgres://wamn:wamn@127.0.0.1:55432/wamn cargo bench -p wamn-mrp -
 
 - `scripts/gate.sh` starts the container and sets a default `DATABASE_URL`. The default is in `.env.example`.
 - The build needs no database. Database tests use `#[sqlx::test]`, which creates one database for each test.
+- The pipeline benchmark creates and drops a scratch database. The user in `DATABASE_URL` needs permission to create databases.
 - The toolchain is stable Rust (`rust-toolchain.toml`), edition 2024.
 - If you need Python, use `uv run python`.
 
 ## Architecture Overview
 
-Material requirements planning (MRP) computes what to buy, make, and move, and when.
+Material requirements planning (MRP) determines what to buy, make or move and on which dates.
 This proof of concept implements Phase 1 and Phase 2 of the MRP document.
 Phase 2 adds forecast consumption, safety stock, reorder points, fixed and period order quantities, time fences, and rescheduling advice.
-See [README.md](README.md) for the demo, regression suite, benchmark, and planning defaults.
+See [README.md](README.md) for the demo, regression suite, benchmarks and planning defaults.
 See the [WAMN adaptation notes](docs/wamn-adaptation.md) for catalog differences and open questions.
 
 The specification lives in `docs/plan/`.
@@ -93,6 +94,10 @@ The engine has three stages with a strict boundary.
 2. Plan. `mrp-core` computes `plan(&PlanningSnapshot) -> Result<PlanningResult, PlanError>`.
 3. Persist. `wamn-mrp` assigns UUIDs, writes the `mrp_*` rows, and controls publication, acceptance, and conversion.
 
+In production, only `wamn_mrp::run()` can write and publish a plan.
+The `test-util` feature exposes individual stages and run handles for tests and benchmarks.
+All sites share one planning timezone. During an authoritative run, `set-timezone` fails.
+
 The repository separates planning, database access, and migrations.
 
 - `crates/mrp-core/` is the pure planning library. It has no database, no network, no clock, and no async code.
@@ -102,8 +107,8 @@ The repository separates planning, database access, and migrations.
 - `migrations/0003_*` adds `completed` for simulations, stores the planning timezone, and names the release status constraints.
 - `migrations/0004_*` protects run transitions. A published run can only become `superseded`.
 - `migrations/0005_*` requires planning records to reference sites, including both ends of a transfer.
-- `migrations/0006_*` checks the frozen vendor, BOM, revision, origin site and intercompany flag against the order type on proposals and commitments.
-- `migrations/0007_*` checks each run once per output insert statement. Updates and deletes keep their row guards.
+- `migrations/0006_*` requires the frozen fields on proposals and commitments to match the order type.
+- `migrations/0007_*` locks each distinct run once per output insert statement in ascending ID order. Updates and deletes keep their row guards.
 
 ## Conventions & Patterns
 
