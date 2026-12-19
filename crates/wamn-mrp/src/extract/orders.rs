@@ -29,6 +29,10 @@ struct ScheduleRow {
     release_id: Option<Uuid>,
     release_date: Option<NaiveDate>,
     release_qty: Decimal,
+    named_base: Decimal,
+    invalid_receipt: bool,
+    mismatched_receipt_lines: Vec<Uuid>,
+    open: bool,
     closed: bool,
 }
 
@@ -44,11 +48,13 @@ pub(super) async fn load(
     db: &mut PgConnection,
     timezone: &str,
     out: &mut Occurrences<'_>,
+    warnings: &mut Vec<String>,
 ) -> Result<Releases, Error> {
     // Keep the full timestamp for FIFO ordering, even within one planning day.
     let rows = sqlx::query_as::<_, ScheduleRow>(
         "WITH lines AS (
-             SELECT true AS purchase, h.number AS order_number, l.line_number, l.id AS line_id, l.item_id, h.site_location_id,
+             SELECT true AS purchase, l.purchase_order_id, h.number AS order_number,
+                    l.line_number, l.id AS line_id, l.item_id, h.site_location_id,
                     l.demand_pool_id, l.uom_id, l.ordered_quantity, l.received_quantity AS cumulative,
                     coalesce(l.promised_at, l.requested_at) AS due_at,
                     CASE WHEN EXISTS (
@@ -61,7 +67,7 @@ pub(super) async fn load(
              JOIN purchase_order_line_status ls ON ls.id = l.status_id
              WHERE hs.open AND ls.open
              UNION ALL
-             SELECT false, h.number, l.line_number, l.id, l.item_id, h.site_location_id, l.demand_pool_id, l.uom_id,
+             SELECT false, NULL, h.number, l.line_number, l.id, l.item_id, h.site_location_id, l.demand_pool_id, l.uom_id,
                     l.ordered_quantity, l.fulfilled_quantity, coalesce(l.promised_at, l.requested_at),
                     NULL
              FROM sales_order_line l
@@ -69,15 +75,34 @@ pub(super) async fn load(
              JOIN sales_order_status hs ON hs.id = h.status_id
              JOIN sales_order_line_status ls ON ls.id = l.status_id
              WHERE hs.open AND ls.open
+         ), named AS (
+             SELECT rl.purchase_order_line_release_id AS release_id,
+                    sum(rl.received_quantity * u.conversion_rate)
+                        FILTER (WHERE h.purchase_order_id = p.purchase_order_id) AS named_base,
+                    bool_or(u.id IS NULL) AS invalid_receipt,
+                    array_agg(rl.id ORDER BY rl.number)
+                        FILTER (WHERE h.purchase_order_id IS DISTINCT FROM p.purchase_order_id)
+                        AS mismatched_receipt_lines
+             FROM receipt_line rl
+             JOIN receipt h ON h.id = rl.receipt_id
+             JOIN receipt_status hs ON hs.id = h.status_id AND hs.code = 'posted'
+             JOIN receipt_line_status ls ON ls.id = rl.status_id AND ls.code = 'posted'
+             JOIN lines p ON p.purchase AND p.line_id = rl.purchase_order_line_id
+             JOIN item i ON i.id = p.item_id
+             LEFT JOIN unit_of_measure u ON u.id = rl.uom_id AND u.uom_type_id = i.uom_type_id
+             WHERE rl.purchase_order_line_release_id IS NOT NULL
+             GROUP BY rl.purchase_order_line_release_id
          ), releases AS (
              SELECT true AS purchase, r.purchase_order_line_id AS line_id, r.id, r.release_number,
-                    r.scheduled_at, r.quantity, s.closed
+                    r.scheduled_at, r.quantity, s.open, s.closed, n.named_base, n.invalid_receipt,
+                    n.mismatched_receipt_lines
              FROM purchase_order_line_release r
              JOIN purchase_order_line_release_status s ON s.id = r.status_id
-             WHERE s.open OR s.closed
+             LEFT JOIN named n ON n.release_id = r.id
+             WHERE s.open OR s.closed OR n.release_id IS NOT NULL
              UNION ALL
              SELECT false, r.sales_order_line_id, r.id, r.release_number,
-                    r.scheduled_at, r.quantity, s.closed
+                    r.scheduled_at, r.quantity, s.open, s.closed, 0, false, NULL
              FROM sales_order_line_release r
              JOIN sales_order_line_release_status s ON s.id = r.status_id
              WHERE s.open OR s.closed
@@ -89,7 +114,10 @@ pub(super) async fn load(
                 (l.due_at AT TIME ZONE $1::text)::date AS line_date,
                 (l.start_at AT TIME ZONE $1::text)::date AS start_date,
                 r.id AS release_id, (r.scheduled_at AT TIME ZONE $1::text)::date AS release_date,
-                coalesce(r.quantity, 0) AS release_qty, coalesce(r.closed, false) AS closed
+                coalesce(r.quantity, 0) AS release_qty, coalesce(r.named_base, 0) AS named_base,
+                coalesce(r.invalid_receipt, false) AS invalid_receipt,
+                coalesce(r.mismatched_receipt_lines, '{}') AS mismatched_receipt_lines,
+                coalesce(r.open, false) AS open, coalesce(r.closed, false) AS closed
          FROM lines l
          JOIN item i ON i.id = l.item_id
          LEFT JOIN unit_of_measure u ON u.id = l.uom_id AND u.uom_type_id = i.uom_type_id
@@ -102,7 +130,7 @@ pub(super) async fn load(
 
     let mut releases = Releases::default();
     for schedule in rows.chunk_by(|a, b| a.purchase == b.purchase && a.line_id == b.line_id) {
-        reconcile(schedule, out, &mut releases)?;
+        reconcile(schedule, out, &mut releases, warnings)?;
     }
     Ok(releases)
 }
@@ -111,26 +139,62 @@ fn reconcile(
     rows: &[ScheduleRow],
     out: &mut Occurrences<'_>,
     releases: &mut Releases,
+    warnings: &mut Vec<String>,
 ) -> Result<(), Error> {
     let line = &rows[0];
     let rate = line.conversion_rate.ok_or_else(error::wrong_uom)?;
     let mut residual = line.line_open.map(|q| base_quantity(q, rate)).transpose()?;
-    let mut cumulative = base_quantity(line.cumulative, rate)?;
+    let cumulative = base_quantity(line.cumulative, rate)?;
+    // Even a subsequently cancelled release retains its posted receipts.
+    let mut named = Decimal::ZERO;
+    for row in rows {
+        for receipt_line in &row.mismatched_receipt_lines {
+            warnings.push(format!(
+                "Ignored release assignment for receipt line {receipt_line} because its header names a different purchase order than purchase line {}",
+                line.line_id
+            ));
+        }
+        if row.invalid_receipt
+            && let Some(id) = row.release_id
+        {
+            warnings.push(format!(
+                "Ignored receipts with incompatible units on purchase line {}, release {id}",
+                line.line_id
+            ));
+        }
+        named = named
+            .checked_add(row.named_base)
+            .ok_or_else(error::quantity)?;
+    }
+    if named > cumulative {
+        warnings.push(format!(
+            "Purchase line {} named receipts ({}) exceed cumulative receipts ({}) in base units",
+            line.line_id,
+            named.normalize(),
+            cumulative.normalize()
+        ));
+    }
+    let mut unassigned = cumulative
+        .checked_sub(named)
+        .ok_or_else(error::quantity)?
+        .max(Decimal::ZERO);
 
-    // Closed releases take precedence even if later in the schedule.
-    for row in rows.iter().filter(|r| r.closed) {
-        cumulative = cumulative
-            .checked_sub(base_quantity(row.release_qty, rate)?)
+    // Closed releases absorb first, then open releases in the same schedule order.
+    let closed = rows.iter().filter(|r| r.closed);
+    let open = rows.iter().filter(|r| r.open);
+    for row in closed.chain(open) {
+        let Some(id) = row.release_id else { continue };
+        let qty = base_quantity(row.release_qty, rate)?
+            .checked_sub(row.named_base)
             .ok_or_else(error::quantity)?
             .max(Decimal::ZERO);
-    }
-    for row in rows.iter().filter(|r| !r.closed) {
-        let Some(id) = row.release_id else { continue };
-        let qty = base_quantity(row.release_qty, rate)?;
-        let absorbed = cumulative.min(qty);
-        cumulative = cumulative
+        let absorbed = unassigned.min(qty);
+        unassigned = unassigned
             .checked_sub(absorbed)
             .ok_or_else(error::quantity)?;
+        if row.closed {
+            continue;
+        }
         let mut remaining = qty.checked_sub(absorbed).ok_or_else(error::quantity)?;
         // Cap in FIFO order to trim the latest releases first. A blanket
         // line has neither a cap nor a residual.

@@ -850,3 +850,81 @@ async fn future_inputs_dispatches_and_sales_releases_keep_their_supply(pool: PgP
     validate(&s)?;
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_named_receipt_rolls_matching_lock_and_preserves_fifo(pool: PgPool) -> TestResult {
+    check_named_receipt_locks(pool, 5, 0).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_partial_named_receipt_preserves_remaining_locks(pool: PgPool) -> TestResult {
+    check_named_receipt_locks(pool, 2, 3).await
+}
+
+async fn check_named_receipt_locks(pool: PgPool, received: i32, still_reserved: i32) -> TestResult {
+    let (f, item) = setup(&pool).await?;
+    let po = f.purchase_order("po").await?;
+    let line = f.purchase_line(po, 1, item, 10, 0, 25).await?;
+    let early = f.purchase_release(line, 1, 5, 2).await?;
+    let late = f.purchase_release(line, 2, 5, 20).await?;
+    let so = f.sales_order("so").await?;
+    let sale = f.sales_line(so, 1, item, 10, 0, 2).await?;
+    let header = f.allocation("locks").await?;
+    let reserve = |number, release, qty: i32| {
+        f.lock(
+            header,
+            number,
+            item,
+            Supply::Purchase(line, release),
+            Demand::Sales(sale, None),
+            qty,
+        )
+    };
+    let generic = reserve(1, None, 3).await?;
+    let early_lock = reserve(2, Some(early), 2).await?;
+    let late_lock = reserve(3, Some(late), 5).await?;
+    let receipt = receive_po_line(
+        &pool,
+        ReceivePoLine {
+            line_id: line,
+            release_id: Some(late),
+            quantity: received.into(),
+            uom_id: f.uom,
+            location_id: f.site.bin,
+            inspection: false,
+            receipt_at: snapshot_at(),
+        },
+    )
+    .await?;
+    assert_eq!(receipt.rolled.len(), 1);
+    let rolled = &receipt.rolled[0];
+    assert_eq!(rolled.inbound_id, late_lock);
+    assert_eq!(rolled.quantity, received.into());
+
+    let data = extract(&pool, &options()).await?;
+    assert!(data.warnings.is_empty(), "{:?}", data.warnings);
+    let locks = &data.snapshot.hard_allocations;
+    let supply = external(SupplyKind::PurchaseOrderLineRelease, early);
+    let demand = DemandRef::SalesOrderLine(key(sale));
+    if still_reserved > 0 {
+        assert_eq!(locks.len(), 4);
+        assert!(locks.contains(&portion(
+            late_lock,
+            external(SupplyKind::PurchaseOrderLineRelease, late),
+            demand.clone(),
+            still_reserved,
+        )));
+    } else {
+        assert_eq!(locks.len(), 3);
+    }
+    assert!(locks.contains(&portion(early_lock, supply.clone(), demand.clone(), 2)));
+    assert!(locks.contains(&portion(generic, supply, demand.clone(), 3)));
+    assert!(locks.contains(&portion(
+        rolled.on_hand_id,
+        inventory(&receipt.inventory_id),
+        demand,
+        received
+    )));
+    plan(&data.snapshot)?;
+    Ok(())
+}
