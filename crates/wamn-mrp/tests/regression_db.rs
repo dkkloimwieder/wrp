@@ -1063,3 +1063,104 @@ async fn row_17_newer_admission_wins_even_with_matching_acceptance_counters(
     assert_eq!(status, "stale");
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_20_sale_consumes_forecast_backward_then_forward(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("gear").await?;
+    f.buy(item, 0).await?;
+    sqlx::query(
+        "UPDATE item_planning_policy SET forecast_consume_back_days = 3,
+         forecast_consume_fwd_days = 1 WHERE item_id = $1",
+    )
+    .bind(item)
+    .execute(&pool)
+    .await?;
+    let later = f.forecast(item, "baseline", 6, 6).await?;
+    f.forecast(item, "baseline", 5, 2).await?;
+    f.forecast(item, "baseline", 4, 4).await?;
+    let sale = f
+        .sales_line(f.sales_order("sale").await?, 1, item, 10, 0, 5)
+        .await?;
+
+    let result = published(&pool).await?.result;
+    assert_eq!(result.requirements.len(), 2);
+    assert_eq!(result.planned_orders.len(), 2);
+    for (demand, due, qty) in [
+        (DemandRef::SalesOrderLine(key(sale)), 5, 10),
+        (DemandRef::Forecast(key(later)), 6, 5),
+    ] {
+        let row = result.requirement(&demand).context("missing demand")?;
+        assert_eq!(row.need_date, mrp_core::fixture::day(due));
+        assert_eq!(row.required_qty, qty.into());
+        assert_eq!(row.covered_on_time_qty, qty.into());
+        let order = result
+            .planned_orders
+            .iter()
+            .find(|o| o.available_date == row.need_date)
+            .context("missing proposal")?;
+        assert_eq!(order.quantity, qty.into());
+        check_pegs(
+            &result,
+            row.id,
+            &[(SupplyRef::Planned(order.id), qty, None)],
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_21_fulfilled_sale_consumes_only_common_forecast(pool: PgPool) -> Result<()> {
+    let mut f = Fixture::new(pool.clone()).await?;
+    let item = f.item("gear").await?;
+    f.buy(item, 0).await?;
+    sqlx::query("UPDATE item_planning_policy SET forecast_consume_fwd_days = 2 WHERE item_id = $1")
+        .bind(item)
+        .execute(&pool)
+        .await?;
+    let common = f.demand_pool;
+    let forecast = f.forecast(item, "baseline", 10, 1).await?;
+    f.order_status = "closed";
+    let shipped = f
+        .sales_line(f.sales_order("shipped").await?, 1, item, 4, 4, -1)
+        .await?;
+    f.order_status = "open";
+    f.demand_pool = f.project_pool("project").await?;
+    let sale = f
+        .sales_line(f.sales_order("project").await?, 1, item, 3, 0, 1)
+        .await?;
+
+    let Published {
+        snapshot, result, ..
+    } = published(&pool).await?;
+    let actual = snapshot
+        .demands
+        .iter()
+        .find(|d| d.demand == DemandRef::SalesOrderLine(key(shipped)))
+        .context("missing shipment")?;
+    assert_eq!(actual.fulfilled_qty, 4.into());
+    assert!(actual.quantity.is_zero());
+    assert_eq!(result.requirements.len(), 2);
+    assert_eq!(result.planned_orders.len(), 2);
+    for (demand, pool_id, qty) in [
+        (DemandRef::Forecast(key(forecast)), common, 6),
+        (DemandRef::SalesOrderLine(key(sale)), f.demand_pool, 3),
+    ] {
+        let row = result.requirement(&demand).context("missing demand")?;
+        assert_eq!(row.node.demand_pool_id, key(pool_id));
+        assert_eq!(row.need_date, mrp_core::fixture::day(1));
+        assert_eq!(row.required_qty, qty.into());
+        assert_eq!(row.covered_on_time_qty, qty.into());
+        let order = result
+            .proposals(&row.node)
+            .next()
+            .context("missing proposal")?;
+        assert_eq!(order.quantity, qty.into());
+        check_pegs(
+            &result,
+            row.id,
+            &[(SupplyRef::Planned(order.id), qty, None)],
+        );
+    }
+    Ok(())
+}

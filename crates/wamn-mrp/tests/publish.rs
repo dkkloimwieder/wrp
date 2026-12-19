@@ -507,65 +507,56 @@ async fn hard_safety_stock_persists_a_node_shortage_and_firms_one_refill(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn unsupported_forecast_respects_scenario_scope_and_calculation_horizon(
-    pool: PgPool,
-) -> TestResult {
-    let f = Fixture::new(pool.clone()).await?;
+async fn forecast_and_safety_stock_publish_in_base_units(pool: PgPool) -> TestResult {
+    use mrp_core::{DemandRef, ExtKey, SupplyRef, TriggerKind, fixture::day};
+
+    let mut f = Fixture::new(pool.clone()).await?;
     let item = f.item("gear").await?;
     f.buy(item, 1).await?;
-    let mut opts = options(RunKind::Simulation);
-    let snapshot = wamn_mrp::extract(&pool, &opts.extract).await?.snapshot;
-    let cutoff = snapshot.calc_horizon_date;
-    assert!(cutoff > snapshot.display_horizon_date);
-    sqlx::query(
-        "INSERT INTO demand_forecast
-            (id, item_id, site_location_id, demand_pool_id, bucket_date, quantity, uom_id, scenario)
-         VALUES (uuidv7(), $1, $2, $3, $4, 0, $5, 'baseline'),
-                (uuidv7(), $1, $2, $3, $4, 5, $5, 'growth')",
-    )
-    .bind(item)
-    .bind(f.site.id)
-    .bind(f.demand_pool)
-    .bind(cutoff)
-    .bind(f.uom)
-    .execute(&pool)
-    .await?;
-    wamn_mrp::extract(&pool, &opts.extract).await?;
-    opts.extract.forecast_scenario = "growth".into();
-    opts.extract.scope_subsidiary_id = Some(f.subsidiary("other").await?);
-    wamn_mrp::extract(&pool, &opts.extract).await?;
-    opts.extract.scope_subsidiary_id = Some(f.site.subsidiary);
-    sqlx::query("UPDATE demand_forecast SET bucket_date = $1::date + 1 WHERE scenario = 'growth'")
-        .bind(cutoff)
-        .execute(&pool)
-        .await?;
-    let after = wamn_mrp::extract(&pool, &opts.extract).await?;
-    assert_eq!(after.snapshot.calc_horizon_date, cutoff);
-    sqlx::query("UPDATE demand_forecast SET bucket_date = $1 WHERE scenario = 'growth'")
-        .bind(cutoff)
-        .execute(&pool)
-        .await?;
-    let err = run(&pool, &opts)
-        .await
-        .err()
-        .ok_or("simulation ignored forecast demand")?;
-    assert!(err.is_unsupported_policy());
-    let message = err.to_string();
-    assert!(message.contains("forecast"), "{message}");
-    assert!(message.contains(&item.to_string()));
-    assert!(message.contains(&f.site.id.to_string()));
-    let id = sqlx::query_scalar("SELECT id FROM mrp_run WHERE simulation")
-        .fetch_one(&pool)
-        .await?;
-    let failed = state(&pool, id).await?;
-    assert_eq!(failed.status, "failed");
-    assert_eq!(failed.error_message, Some(message));
-
-    sqlx::query("UPDATE item_planning_policy SET planning_method = 'none' WHERE item_id = $1")
+    sqlx::query("UPDATE item_planning_policy SET safety_stock_qty = 2 WHERE item_id = $1")
         .bind(item)
         .execute(&pool)
         .await?;
-    assert_eq!(run(&pool, &opts).await?.status, RunStatus::Completed);
+    f.stock("floor", item, 2).await?;
+    f.uom = f.case;
+    let bucket = f.forecast(item, "baseline", 1, 5).await?;
+    let outcome = run(&pool, &options(RunKind::Authoritative)).await?;
+    assert_eq!(outcome.status, RunStatus::Published);
+    assert_eq!(
+        control(&pool).await?.authoritative_run_id,
+        Some(outcome.run_id)
+    );
+    let result = load_run(&pool, outcome.run_id).await?;
+    let forecast = result
+        .requirement(&DemandRef::Forecast(ExtKey(bucket.to_string())))
+        .ok_or("missing forecast requirement")?;
+    assert_eq!(forecast.need_date, day(5));
+    assert_eq!(forecast.required_qty, 12.into());
+    assert_eq!(forecast.covered_on_time_qty, 12.into());
+    assert_eq!(result.planned_orders.len(), 2);
+    let refill = result
+        .planned_orders
+        .iter()
+        .find(|o| o.trigger_kind == TriggerKind::SafetyStockRefill)
+        .ok_or("missing refill")?;
+    assert_eq!(refill.quantity, 2.into());
+    let order = result
+        .planned_orders
+        .iter()
+        .find(|o| o.trigger_kind == TriggerKind::MrpShortage)
+        .ok_or("missing forecast proposal")?;
+    assert_eq!(order.quantity, 10.into());
+    assert_eq!(result.pegs(forecast.id).count(), 2);
+    for (supply, qty) in [
+        (SupplyRef::AggregatedInventory(forecast.node.clone()), 2),
+        (SupplyRef::Planned(order.id), 10),
+    ] {
+        assert!(
+            result
+                .pegs(forecast.id)
+                .any(|p| p.supply == supply && p.pegged_qty == qty.into())
+        );
+    }
     Ok(())
 }
 

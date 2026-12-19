@@ -107,6 +107,10 @@ BEGIN
     INSERT INTO item_source (id, item_id, site_location_id, source_type, lead_time_days, src_site_location_id)
     VALUES (uuidv7(), pump, depot, 'transfer', 2, plant);
 
+    -- Independent service demand for spare bearings.
+    INSERT INTO demand_forecast (id, item_id, site_location_id, demand_pool_id, bucket_date, quantity, uom_id)
+    VALUES (uuidv7(), bearing, plant, default_demand_pool_id(), day_zero + 30, 3, each_unit);
+
     -- Stock covers the first sale. The second drives one lot at each level.
     INSERT INTO inventory (item_id, location_id, demand_pool_id, quantity, uom_id, type_id, status_id)
     SELECT part, l.id, default_demand_pool_id(), qty, each_unit,

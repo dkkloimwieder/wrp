@@ -91,29 +91,9 @@ async fn residual_forecast_and_its_peg_round_trip(pool: PgPool) -> TestResult {
     f.buy(item, 0).await?;
     f.sales_line(f.sales_order("sale").await?, 1, item, 3, 0, 2)
         .await?;
-    let run = admit(
-        &pool,
-        &RunOptions {
-            extract: ExtractOptions::new(snapshot_at()),
-            kind: RunKind::Simulation,
-            snapshot_uri: None,
-        },
-    )
-    .await?;
-    let mut snapshot = extract_for_run(&pool, &run).await?.snapshot;
-    // Supply the bucket in memory while database extraction remains guarded.
-    let forecast = DemandRef::Forecast(ExtKey(Uuid::now_v7().to_string()));
-    snapshot.demands.push(mrp_core::DemandOccurrence {
-        durable_key: format!("forecast:baseline/{}", day(3)),
-        demand: forecast.clone(),
-        need_date: day(3),
-        quantity: 8.into(),
-        ..snapshot.demands[0].clone()
-    });
-    let result = plan(&snapshot)?;
-    persist(&pool, &run, &result).await?;
-    let loaded = load_run(&pool, run.run_id()).await?;
-    assert_eq!(loaded, result);
+    let id = f.forecast(item, "baseline", 8, 3).await?;
+    let forecast = DemandRef::Forecast(ExtKey(id.to_string()));
+    let (_, loaded) = round_trip(&pool).await?;
     let row = loaded.requirement(&forecast).ok_or("missing forecast")?;
     assert_eq!(row.required_qty, Decimal::from(5));
     let peg = loaded.pegs(row.id).next().ok_or("missing forecast peg")?;

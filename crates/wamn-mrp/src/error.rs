@@ -64,8 +64,6 @@ enum Kind {
     ReceiptSchedule(Box<mrp_core::PlanError>),
     #[error("planning failed: {0}")]
     Planning(Box<mrp_core::PlanError>),
-    #[error("unsupported planning policy forecast for item {item} at site {site}")]
-    UnsupportedForecast { item: uuid::Uuid, site: uuid::Uuid },
     #[error("unsupported snapshot format version {0}")]
     UnsupportedSnapshotVersion(u64),
     #[error("invalid snapshot document: {0}")]
@@ -85,10 +83,6 @@ fn capture(kind: Kind) -> Error {
 
 pub(crate) fn invalid_result(detail: impl Into<String>) -> Error {
     capture(Kind::InvalidResult(detail.into()))
-}
-
-pub(crate) fn unsupported_forecast(item: uuid::Uuid, site: uuid::Uuid) -> Error {
-    capture(Kind::UnsupportedForecast { item, site })
 }
 
 pub(crate) fn stale_proposal(id: uuid::Uuid) -> Error {
@@ -322,10 +316,6 @@ impl Error {
     /// Returns whether the planning engine failed to produce a plan.
     pub fn is_planning_error(&self) -> bool {
         matches!(self.kind, Kind::Planning(_))
-    }
-    /// Returns whether extraction found an unsupported active forecast.
-    pub fn is_unsupported_policy(&self) -> bool {
-        matches!(self.kind, Kind::UnsupportedForecast { .. })
     }
     /// Returns whether the snapshot uses an unsupported format version.
     pub fn is_unsupported_snapshot_version(&self) -> bool {

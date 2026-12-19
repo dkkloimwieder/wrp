@@ -592,3 +592,221 @@ async fn only_firmed_orders_and_their_frozen_inputs_survive(pool: PgPool) -> Tes
     plan(&s)?;
     Ok(())
 }
+
+// Daily calendar, calculation horizon D6 and a three-day lookback.
+async fn forecast_window(pool: &PgPool) -> sqlx::Result<(Fixture, Uuid, ExtractOptions)> {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("gear").await?;
+    f.buy(item, 1).await?;
+    sqlx::query(
+        "UPDATE item_planning_policy SET forecast_consume_back_days = 3,
+         forecast_consume_fwd_days = 2 WHERE item_id = $1",
+    )
+    .bind(item)
+    .execute(pool)
+    .await?;
+    let mut opts = options();
+    opts.display_horizon_days = 5;
+    Ok((f, item, opts))
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn shipped_sale_after_horizon_cannot_consume_the_last_forecast(pool: PgPool) -> TestResult {
+    let (f, item, opts) = forecast_window(&pool).await?;
+    let last = f.forecast(item, "baseline", 5, 6).await?;
+    f.forecast(item, "baseline", 5, 7).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 5, 5, 7)
+        .await?;
+
+    let s = extract(&pool, &opts).await?.snapshot;
+    assert_eq!(s.calc_horizon_date, day(6));
+    assert_eq!(s.demands.len(), 1);
+    assert_eq!(s.demands[0].demand, DemandRef::Forecast(key(last)));
+    let result = plan(&s)?;
+    assert_eq!(result.requirements.len(), 1);
+    assert_eq!(result.requirements[0].need_date, day(6));
+    assert_eq!(result.requirements[0].required_qty, 5.into());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn future_partial_sale_reserves_stock_without_consuming_forecast(pool: PgPool) -> TestResult {
+    use common::allocation::{Demand, Supply};
+
+    let (f, item, opts) = forecast_window(&pool).await?;
+    let last = f.forecast(item, "baseline", 8, 6).await?;
+    let stock = f.stock("bin", item, 3).await?;
+    let sale = f
+        .sales_line(f.sales_order("sale").await?, 1, item, 5, 2, 9)
+        .await?;
+    f.lock(
+        f.allocation("locks").await?,
+        1,
+        item,
+        Supply::Inventory(&stock),
+        Demand::Sales(sale, None),
+        3,
+    )
+    .await?;
+
+    let data = extract(&pool, &opts).await?;
+    assert!(data.warnings.is_empty());
+    let s = data.snapshot;
+    assert_eq!(s.calc_horizon_date, day(6));
+    assert_eq!(s.demands.len(), 1);
+    assert_eq!(s.demands[0].demand, DemandRef::Forecast(key(last)));
+    assert!(s.opening_stock[0].free_qty.is_zero());
+    assert_eq!(s.opening_stock[0].hard_inventory[&ExtKey(stock)], 3.into());
+    let result = plan(&s)?;
+    assert_eq!(result.requirements.len(), 1);
+    assert_eq!(result.requirements[0].required_qty, 8.into());
+    assert_eq!(result.planned_orders.len(), 1);
+    assert_eq!(result.planned_orders[0].quantity, 8.into());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn forecast_scenario_scope_pool_and_inclusive_consumption_bounds(pool: PgPool) -> TestResult {
+    let (f, item, mut opts) = forecast_window(&pool).await?;
+    opts.forecast_scenario = "growth".into();
+    opts.scope_subsidiary_id = Some(f.site.subsidiary);
+    let mut other = Fixture::named(pool.clone(), "other").await?;
+    let foreign = other.item("gear").await?;
+    other.forecast(foreign, "growth", 1, 0).await?;
+    other.order_status = "closed";
+    other
+        .sales_line(other.sales_order("sale").await?, 1, foreign, 1, 1, 0)
+        .await?;
+    // Excluded rows must not even require compatible units.
+    let mut project = f.clone();
+    project.demand_pool = f.project_pool("project").await?;
+    project.uom = other.uom;
+    project.forecast(item, "growth", 3, 0).await?;
+    f.forecast(item, "baseline", 6, 0).await?;
+    f.forecast(item, "growth", 0, 0).await?;
+    f.forecast(item, "growth", 1, -4).await?;
+    f.forecast(item, "growth", 1, 7).await?;
+    let first = f.forecast(item, "growth", 7, -3).await?;
+    let last = f.forecast(item, "growth", 8, 6).await?;
+    let so = f.sales_order("sale").await?;
+    f.sales_line(so, 1, item, 4, 4, -6).await?;
+    let past = f.sales_line(so, 2, item, 3, 3, -5).await?;
+    let at_horizon = f.sales_line(so, 3, item, 2, 2, 6).await?;
+    f.sales_line(so, 4, item, 1, 1, 7).await?;
+
+    let s = extract(&pool, &opts).await?.snapshot;
+    assert_eq!(s.calc_horizon_date, day(6));
+    assert_eq!(s.demands.len(), 4);
+    for (id, due, qty) in [(past, -5, 3), (at_horizon, 6, 2)] {
+        let sale = s
+            .demands
+            .iter()
+            .find(|d| d.demand == DemandRef::SalesOrderLine(key(id)))
+            .ok_or("missing fulfilled sale")?;
+        assert_eq!(sale.need_date, day(due));
+        assert!(sale.quantity.is_zero());
+        assert_eq!(sale.fulfilled_qty, qty.into());
+    }
+    let result = plan(&s)?;
+    assert_eq!(result.requirements.len(), 2);
+    for (id, due, qty) in [(first, -3, 4), (last, 6, 6)] {
+        let demand = DemandRef::Forecast(key(id));
+        let bucket = s
+            .demands
+            .iter()
+            .find(|d| d.demand == demand)
+            .ok_or("missing bucket")?;
+        assert_eq!(
+            bucket.durable_key,
+            format!("forecast:growth\0test-gear\0test-site\0{}", day(due))
+        );
+        let req = result.requirement(&demand).ok_or("missing forecast")?;
+        assert_eq!(req.need_date, day(due));
+        assert_eq!(req.required_qty, qty.into());
+    }
+    sqlx::query("UPDATE demand_forecast SET uom_id = $2 WHERE id = $1")
+        .bind(first)
+        .bind(other.uom)
+        .execute(&pool)
+        .await?;
+    assert!(extract(&pool, &opts).await.is_err_and(|e| e.is_wrong_uom()));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_dated_fulfillment_consumes_forecast_on_closed_lines(pool: PgPool) -> TestResult {
+    let mut f = Fixture::new(pool.clone()).await?;
+    let item = f.item("gear").await?;
+    f.buy(item, 0).await?;
+    let bucket = f.forecast(item, "baseline", 10, 1).await?;
+    let so = f.sales_order("sale").await?;
+    f.order_status = "closed";
+    let partial = f.sales_line(so, 1, item, 8, 3, 1).await?;
+    let undated = f.sales_line(so, 2, item, 5, 5, 1).await?;
+    sqlx::query(
+        "UPDATE sales_order_line SET promised_at = NULL, requested_at = NULL WHERE id = $1",
+    )
+    .bind(undated)
+    .execute(&pool)
+    .await?;
+    let s = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(s.demands.len(), 2);
+    let sale = s
+        .demands
+        .iter()
+        .find(|d| d.demand == DemandRef::SalesOrderLine(key(partial)))
+        .ok_or("missing partial shipment")?;
+    assert_eq!(sale.fulfilled_qty, 3.into());
+    assert!(sale.quantity.is_zero());
+    let result = plan(&s)?;
+    assert_eq!(result.requirements.len(), 1);
+    let forecast = result
+        .requirement(&DemandRef::Forecast(key(bucket)))
+        .ok_or("missing forecast")?;
+    assert_eq!(forecast.required_qty, 7.into());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn forecast_consumes_fulfilled_releases_and_residual_once_in_base_units(
+    pool: PgPool,
+) -> TestResult {
+    let mut f = Fixture::new(pool.clone()).await?;
+    let item = f.item("gear").await?;
+    f.buy(item, 0).await?;
+    let bucket = f.forecast(item, "baseline", 100, 1).await?;
+    f.uom = f.case;
+    let so = f.sales_order("sale").await?;
+    let line = f.sales_line(so, 1, item, 6, 4, 1).await?;
+    f.order_status = "closed";
+    f.sales_release(line, 1, 1, -20).await?;
+    let closed = f.sales_release(line, 2, 2, -1).await?;
+    f.order_status = "open";
+    let partial = f.sales_release(line, 3, 2, 0).await?;
+    let residual = f.sales_line(so, 2, item, 2, 1, 2).await?;
+    let old = f.sales_line(so, 3, item, 2, 1, -20).await?;
+    let snapshot = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(snapshot.demands.len(), 6);
+    for (demand, open, fulfilled) in [
+        (DemandRef::SalesOrderLineRelease(key(closed)), 0, 24),
+        (DemandRef::SalesOrderLineRelease(key(partial)), 12, 12),
+        (DemandRef::SalesOrderLine(key(line)), 12, 0),
+        (DemandRef::SalesOrderLine(key(residual)), 12, 12),
+        (DemandRef::SalesOrderLine(key(old)), 12, 0),
+    ] {
+        let row = snapshot
+            .demands
+            .iter()
+            .find(|d| d.demand == demand)
+            .ok_or("missing sale")?;
+        assert_eq!(row.quantity, open.into());
+        assert_eq!(row.fulfilled_qty, fulfilled.into());
+    }
+    // Four cases shipped and three open within the bucket's window.
+    let result = plan(&snapshot)?;
+    let forecast = result
+        .requirement(&DemandRef::Forecast(key(bucket)))
+        .ok_or("missing forecast")?;
+    assert_eq!(forecast.required_qty, 16.into());
+    Ok(())
+}

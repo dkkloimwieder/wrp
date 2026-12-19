@@ -71,6 +71,30 @@ impl Fixture {
         Ok(())
     }
 
+    /// Adds a forecast bucket in the current site, pool and unit.
+    pub async fn forecast(
+        &self,
+        item: Uuid,
+        scenario: &str,
+        qty: impl Into<Decimal>,
+        offset: i32,
+    ) -> Result<Uuid> {
+        sqlx::query_scalar(
+            "INSERT INTO demand_forecast
+                (id, item_id, site_location_id, demand_pool_id, bucket_date, quantity, uom_id, scenario)
+             VALUES (uuidv7(), $1, $2, $3, $4, $5, $6, $7) RETURNING id",
+        )
+        .bind(item)
+        .bind(self.site.id)
+        .bind(self.demand_pool)
+        .bind(mrp_core::fixture::day(offset))
+        .bind(qty.into())
+        .bind(self.uom)
+        .bind(scenario)
+        .fetch_one(&self.pool)
+        .await
+    }
+
     /// Adds a buy source without lot limits.
     pub async fn buy(&self, item: Uuid, lead_days: i32) -> Result<Uuid> {
         self.buy_with_limits(item, lead_days, LotLimits::default())
