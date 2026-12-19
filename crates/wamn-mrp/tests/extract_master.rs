@@ -97,10 +97,12 @@ async fn two_level_bom_counts_processing_and_holidays(pool: PgPool) -> TestResul
     // full weeks and four weekdays end on Friday Feb 6 (Day 32).
     let first = extract(&pool, &opts).await?.snapshot;
     assert_eq!(first.display_horizon_date, day(7));
-    assert_eq!(first.calc_horizon_date, day(32));
+    // A need on Saturday or Sunday still requires the Monday release.
+    // Starting one day later would make the lot available on Day 35.
+    assert_eq!(first.calc_horizon_date, day(34));
     assert_eq!(
         Calendar::new(&first.calendars[0]).add_working_days(day(7), 19)?,
-        first.calc_horizon_date
+        day(32)
     );
     let result = plan(&first)?;
     assert!(result.planned_orders.is_empty());
@@ -127,7 +129,7 @@ async fn two_level_bom_counts_processing_and_holidays(pool: PgPool) -> TestResul
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn transfer_includes_origin_lead_and_slowest_vendor_calendar(pool: PgPool) -> TestResult {
+async fn transfer_follows_vendor_lead_with_elapsed_transit(pool: PgPool) -> TestResult {
     let f = Fixture::new(pool.clone()).await?;
     let item = f.item("gear").await?;
     let vendor_calendar = f.calendar("weekdays", 31).await?;
@@ -200,8 +202,9 @@ async fn transfer_includes_origin_lead_and_slowest_vendor_calendar(pool: PgPool)
     assert_eq!(inbound.source_type, SourceType::Transfer);
     assert_eq!(inbound.src_site_location_id, Some(key(origin.site.id)));
     assert_eq!(inbound.site_location_id, key(f.site.id));
-    // Six working days after Monday Jan 12 is Tuesday Jan 20 for the
-    // supplier. Both sites would finish on Sunday Jan 18.
+    // Monday procurement completes Friday and transit ends Sunday.
+    // Tuesday procurement completes the next Monday, so needs through
+    // Tuesday (Day 15) still require procurement by the display boundary.
     assert_eq!(s.display_horizon_date, day(7));
     assert_eq!(s.calc_horizon_date, day(15));
     validate(s)?;

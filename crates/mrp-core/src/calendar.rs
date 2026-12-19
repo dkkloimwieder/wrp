@@ -6,7 +6,7 @@ use chrono::{Datelike, NaiveDate};
 
 use crate::{CalendarDef, PlanError, error};
 
-const CLOSED_DAY_LIMIT: u32 = 366;
+pub(crate) const CLOSED_DAY_LIMIT: u32 = 366;
 
 /// A working calendar borrowed from a planning snapshot.
 ///

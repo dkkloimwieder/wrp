@@ -149,6 +149,13 @@ pub struct ItemPlanningPolicy {
 }
 
 impl ItemPlanningPolicy {
+    /// Whether MRP is enabled and engineering has cleared this item.
+    ///
+    /// Phantoms still expand directly without a replenishment order.
+    pub fn mrp_enabled(&self) -> bool {
+        self.planning_method == PlanningMethod::Mrp && !self.requires_engineering_def
+    }
+
     /// Whether planning needs a route to replenish or expand this node.
     pub(crate) fn requires_route(&self) -> bool {
         !self.requires_engineering_def

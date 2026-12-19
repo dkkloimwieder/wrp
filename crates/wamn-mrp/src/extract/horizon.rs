@@ -1,64 +1,95 @@
-//! Maximum cumulative lead time over the Day 0 sourcing graph.
+//! Extend the display boundary along the Day 0 sourcing graph.
 
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use mrp_core::{Calendar, NodeKey, PlanningSnapshot, graph};
+use mrp_core::{NodeKey, PlanningSnapshot, graph, schedule::CalendarIndex};
 
 use crate::{Error, error};
 
-pub(super) fn calculate(snapshot: &PlanningSnapshot) -> Result<NaiveDate, Error> {
-    let days = cumulative_days(snapshot)?;
-    let mut latest = snapshot.display_horizon_date;
-    for def in &snapshot.calendars {
-        let date = Calendar::new(def)
-            .add_working_days(snapshot.display_horizon_date, days)
-            .map_err(error::scheduling)?;
-        latest = latest.max(date);
-    }
-    Ok(latest)
+// Carry both starts through the whole chain. A need after the first delivery
+// can still require a release in the display window until the second delivery.
+#[derive(Clone, Copy)]
+struct Dates {
+    at_boundary: NaiveDate,
+    // None means the hypothetical later start has no known delivery bound.
+    after_boundary: Option<NaiveDate>,
 }
 
-fn cumulative_days(snapshot: &PlanningSnapshot) -> Result<u32, Error> {
-    // Core orders parents before components and transfer origins, and detects
-    // cycles without recursing through potentially deep bills of materials.
+impl Dates {
+    fn latest(self, other: Self) -> Self {
+        Self {
+            at_boundary: self.at_boundary.max(other.at_boundary),
+            after_boundary: self
+                .after_boundary
+                .zip(other.after_boundary)
+                .map(|(a, b)| a.max(b)),
+        }
+    }
+}
+
+pub(super) fn calculate(snapshot: &PlanningSnapshot) -> Result<NaiveDate, Error> {
     let graph = graph::build(snapshot).map_err(error::scheduling)?;
+    let calendars = CalendarIndex::new(snapshot).map_err(error::scheduling)?;
     let gr: BTreeMap<_, _> = snapshot
         .policies
         .iter()
+        .filter(|p| p.mrp_enabled() && !p.phantom)
         .map(|p| ((&p.item_id, &p.site_location_id), p.gr_processing_days))
         .collect();
-    let mut days = BTreeMap::<NodeKey, u32>::new();
+    let mut sources = BTreeMap::new();
     for source in &snapshot.sources {
-        let processing = gr
-            .get(&(&source.item_id, &source.site_location_id))
-            .copied()
-            .unwrap_or(0);
-        let lead = source
-            .lead_time_days
-            .checked_add(processing)
-            .ok_or_else(error::horizon)?;
-        let node = NodeKey {
-            item_id: source.item_id.clone(),
-            site_location_id: source.site_location_id.clone(),
-        };
-        // Multiple active routes are a validation error. Keep the largest
-        // contribution here so extraction never has to choose between them.
-        let own = days.entry(node).or_default();
-        *own = (*own).max(lead);
+        sources
+            .entry((&source.item_id, &source.site_location_id))
+            .or_insert_with(Vec::new)
+            .push(source);
     }
-    let mut longest = 0;
+
+    let boundary = Dates {
+        at_boundary: snapshot.display_horizon_date,
+        after_boundary: Some(
+            snapshot
+                .display_horizon_date
+                .succ_opt()
+                .ok_or_else(error::horizon)?,
+        ),
+    };
+    // Component availability gates production, and origin availability gates
+    // dispatch. Reverse graph order visits every child before its parents.
+    let mut horizons = BTreeMap::<NodeKey, Dates>::new();
+    let mut latest = boundary;
     for node in graph.order.into_iter().rev() {
-        let upstream = graph.nodes[&node]
+        let start = graph.nodes[&node]
             .children
             .iter()
-            .filter_map(|child| days.get(child))
-            .max()
-            .copied()
-            .unwrap_or(0);
-        let total = days.entry(node).or_default();
-        *total = total.checked_add(upstream).ok_or_else(error::horizon)?;
-        longest = longest.max(*total);
+            .map(|child| horizons[child])
+            .fold(boundary, Dates::latest);
+        let mut end = start;
+        let key = (&node.item_id, &node.site_location_id);
+        // Phantoms pass their component dates straight through. Bound every
+        // candidate for replenished items and leave ambiguity to validation.
+        if let (Some(&processing), Some(routes)) = (gr.get(&key), sources.get(&key)) {
+            for source in routes {
+                let route = calendars.for_source(source).map_err(error::scheduling)?;
+                end = end.latest(Dates {
+                    at_boundary: route
+                        .forward(start.at_boundary, processing)
+                        .map_err(error::scheduling)?
+                        .available_date,
+                    after_boundary: start
+                        .after_boundary
+                        .and_then(|date| route.demand_limit(date, processing)),
+                });
+            }
+        }
+        latest = latest.latest(end);
+        horizons.insert(node, end);
     }
-    Ok(longest)
+    // Apply the inclusive cutoff only once. Passing a weekend deadline to
+    // the next route as a start would move it to the next working week.
+    let last_need = latest
+        .after_boundary
+        .and_then(|date| date.pred_opt())
+        .unwrap_or(NaiveDate::MAX);
+    Ok(latest.at_boundary.max(last_need))
 }

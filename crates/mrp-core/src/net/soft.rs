@@ -12,8 +12,8 @@ use super::{
 };
 use crate::{
     AllocationKind, ExtKey, ItemPlanningPolicy, ItemSource, LotSizingRule, NodeKey, OrderType,
-    Pegging, PlanError, PlannedOrder, PlanningMethod, ProposalId, Requirement, SourceType,
-    SupplyRef, TriggerKind, error,
+    Pegging, PlanError, PlannedOrder, ProposalId, Requirement, SourceType, SupplyRef, TriggerKind,
+    error,
     lot_sizing::{self, LotBounds},
     qty,
     schedule::{CalendarIndex, Route, Schedule},
@@ -37,7 +37,7 @@ pub(super) fn replenishment<'a>(
     subsidiaries: &BTreeMap<&ExtKey, &ExtKey>,
 ) -> Result<Option<Replenishment<'a>>, PlanError> {
     // Engineering holds allow only existing supply, even with an active MRP source.
-    if policy.requires_engineering_def || policy.planning_method != PlanningMethod::Mrp {
+    if !policy.mrp_enabled() {
         return Ok(None);
     }
     if policy.lot_sizing_rule != LotSizingRule::L4l {

@@ -186,8 +186,30 @@ impl Route<'_> {
         Ok(self.forward(self.as_of_date, gr_days)?.available_date)
     }
 
+    /// Returns an exclusive cutoff for demand that can require release before `start`.
+    ///
+    /// Returns `None` if the calendar cannot establish a finite cutoff.
+    pub fn demand_limit(&self, start: NaiveDate, gr_days: u32) -> Option<NaiveDate> {
+        match self.forward(start, gr_days) {
+            Ok(order) => Some(order.available_date),
+            Err(e) if e.conflicting_calendars().is_some() => {
+                // No common dispatch day in the forward window. Once the
+                // backward window lies entirely on or after start, it cannot
+                // select an earlier dispatch, even if no common day exists.
+                let days = crate::calendar::CLOSED_DAY_LIMIT - 1;
+                let deadline = start.checked_add_days(Days::new(days.into()))?;
+                let receipt = self.destination.next_working_day(deadline).ok()?;
+                add_gr_days(&self.destination, receipt, gr_days).ok()
+            }
+            Err(_) => None,
+        }
+    }
+
     /// Schedules from the earliest possible start, including any input delay.
-    pub(crate) fn forward(&self, start: NaiveDate, gr_days: u32) -> Result<Schedule, PlanError> {
+    ///
+    /// Advances through release, receipt and goods processing in route order.
+    /// Returns a scheduling conflict if a required date cannot be reached.
+    pub fn forward(&self, start: NaiveDate, gr_days: u32) -> Result<Schedule, PlanError> {
         let (release_date, receipt_date) = run(
             self.kind,
             &self.release,
@@ -200,7 +222,7 @@ impl Route<'_> {
             release_date,
             receipt_date,
             available_date: add_gr_days(&self.destination, receipt_date, gr_days)?,
-            past_due: false,
+            past_due: release_date < self.as_of_date,
         })
     }
 }
@@ -321,6 +343,39 @@ mod tests {
     }
 
     #[test]
+    fn forward_marks_a_release_before_day_zero_as_past_due() -> Result<(), PlanError> {
+        let data = snapshot(SourceType::Buy, DAILY, DAILY, 0);
+        let order = route(&data)?.forward(day(-1), 0)?;
+        assert_eq!(order.required_release_date, day(-1));
+        assert!(order.past_due);
+        Ok(())
+    }
+
+    #[test]
+    fn forward_vendor_walk_includes_receiving_and_the_vendor_holiday() -> Result<(), PlanError> {
+        let mut data = snapshot(SourceType::Buy, 0b001_0001, 0b000_0011, 1);
+        data.calendars[1].exceptions.insert(day(14), false);
+        let route = route(&data)?;
+        assert_eq!(route.forward(day(7), 0)?.receipt_date, day(14));
+        assert_eq!(route.forward(day(8), 0)?.receipt_date, day(21));
+        assert_eq!(route.schedule(day(20), 0)?.release_date, day(7));
+        assert_eq!(route.schedule(day(21), 0)?.release_date, day(18));
+        Ok(())
+    }
+
+    #[test]
+    fn forward_transfer_walk_includes_processing_after_a_common_day() -> Result<(), PlanError> {
+        let data = snapshot(SourceType::Transfer, 0b001_0001, 0b001_0010, 0);
+        let route = route(&data)?;
+        // Monday is closed for receiving. Friday is shared and processing finishes Tuesday.
+        let order = route.forward(day(7), 1)?;
+        assert_eq!(order.release_date, day(11));
+        assert_eq!(order.receipt_date, day(11));
+        assert_eq!(order.available_date, day(15));
+        Ok(())
+    }
+
+    #[test]
     fn make_counts_site_days_for_production_and_processing() -> Result<(), PlanError> {
         let mut data = snapshot(SourceType::Make, DAILY, WEEKDAYS, 3);
         data.calendars[0].exceptions.insert(day(8), false);
@@ -385,6 +440,27 @@ mod tests {
         assert_eq!(order.receipt_date, day(8));
         assert_eq!(order.available_date, day(9));
         assert_eq!(route.attainable_day(1)?, day(9));
+        Ok(())
+    }
+
+    #[test]
+    fn transfer_demand_limit_includes_the_last_prior_dispatch_and_processing()
+    -> Result<(), PlanError> {
+        let mut data = snapshot(SourceType::Transfer, 1, 2, 0);
+        data.calendars[0]
+            .exceptions
+            .extend([(day(7), true), (day(385), true)]);
+        let route = route(&data)?;
+        assert!(
+            route
+                .forward(day(8), 1)
+                .is_err_and(|e| e.is_scheduling_conflict())
+        );
+        // The Day 372 receipt deadline can still look back to Day 7.
+        // The next deadline (Day 379) cannot. Processing takes one open day.
+        assert_eq!(route.demand_limit(day(8), 1), Some(day(385)));
+        assert_eq!(route.schedule(day(384), 1)?.release_date, day(7));
+        assert_eq!(route.schedule(day(385), 1)?.release_date, day(385));
         Ok(())
     }
 
