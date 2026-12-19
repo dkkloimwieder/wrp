@@ -52,8 +52,8 @@ enum Kind {
     Item,
     #[error("inventory and input belong to different demand pools")]
     Pool,
-    #[error("quantity must be positive and representable in the posting units")]
-    Quantity,
+    #[error("quantity must be positive and representable in the posting units{0}")]
+    Quantity(String),
     #[error("invalid planning timezone {0:?}")]
     Timezone(String),
     #[error("site {0} has no working calendar")]
@@ -183,7 +183,11 @@ pub(crate) fn pool() -> Error {
 }
 
 pub(crate) fn quantity() -> Error {
-    capture(Kind::Quantity)
+    capture(Kind::Quantity(String::new()))
+}
+
+pub(crate) fn posting_quantity(context: impl fmt::Display) -> Error {
+    capture(Kind::Quantity(format!(" ({context})")))
 }
 
 pub(crate) fn timezone(name: &str) -> Error {
@@ -305,7 +309,7 @@ impl Error {
     }
     /// Returns whether a quantity was invalid or outside the supported precision.
     pub fn is_invalid_quantity(&self) -> bool {
-        matches!(self.kind, Kind::Quantity)
+        matches!(self.kind, Kind::Quantity(_))
     }
     /// Returns whether PostgreSQL rejected the planning timezone.
     pub fn is_invalid_timezone(&self) -> bool {

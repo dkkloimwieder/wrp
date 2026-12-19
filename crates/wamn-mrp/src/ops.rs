@@ -146,22 +146,41 @@ fn base(qty: Decimal, rate: Decimal) -> Result<Decimal, Error> {
     crate::base_quantity(qty, rate)
 }
 
-fn in_unit(qty: Decimal, rate: Decimal) -> Result<Decimal, Error> {
+fn exact_quantity(qty: Decimal, rate: Decimal) -> Option<Decimal> {
     // Each numeric(18, 6) movement must preserve the full base quantity.
     qty.checked_div(rate)
         .filter(|n| *n > Decimal::ZERO && *n < Decimal::from(1_000_000_000_000_i64))
         .filter(|n| n.normalize().scale() <= 6 && n.checked_mul(rate) == Some(qty))
-        .ok_or_else(error::quantity)
+}
+
+fn in_unit(
+    qty: Decimal,
+    rate: Decimal,
+    unit: Uuid,
+    record: impl std::fmt::Display,
+) -> Result<Decimal, Error> {
+    exact_quantity(qty, rate).ok_or_else(|| {
+        error::posting_quantity(format_args!(
+            "{record}, quantity {} in base units, target unit {unit}",
+            qty.normalize()
+        ))
+    })
 }
 
 async fn posting_quantity(
     db: &mut PgConnection,
+    record: Uuid,
     item: Uuid,
     qty: Decimal,
     unit: Uuid,
 ) -> Result<Decimal, Error> {
-    in_unit(qty, Decimal::ONE)?;
-    base(qty, rate(db, item, unit).await?)
+    let invalid = || {
+        error::posting_quantity(format_args!(
+            "record {record}, quantity {qty} in unit {unit}"
+        ))
+    };
+    exact_quantity(qty, Decimal::ONE).ok_or_else(invalid)?;
+    base(qty, rate(db, item, unit).await?).map_err(|_| invalid())
 }
 
 async fn new_stock(
@@ -188,7 +207,12 @@ async fn new_stock(
         .fetch_one(&mut *db)
         .await?;
     let stock = stock.ok_or_else(error::wrong_uom)?;
-    let amount = in_unit(qty, rate(db, order.item_id, stock).await?)?;
+    let amount = in_unit(
+        qty,
+        rate(db, order.item_id, stock).await?,
+        stock,
+        format_args!("stock for item {}", order.item_id),
+    )?;
     Ok(sqlx::query_scalar(
         "INSERT INTO inventory
              (item_id, demand_pool_id, location_id, quantity, uom_id, type_id, status_id)
@@ -246,9 +270,21 @@ pub async fn receive_po_line(
             return Err(error::closed("purchase release"));
         }
     }
-    let qty = posting_quantity(&mut tx, order.item_id, request.quantity, request.uom_id).await?;
+    let qty = posting_quantity(
+        &mut tx,
+        request.line_id,
+        order.item_id,
+        request.quantity,
+        request.uom_id,
+    )
+    .await?;
     let line_rate = rate(&mut tx, order.item_id, order.uom_id).await?;
-    let received = in_unit(qty, line_rate)?;
+    let received = in_unit(
+        qty,
+        line_rate,
+        order.uom_id,
+        format_args!("purchase line {}", request.line_id),
+    )?;
     let portions = match request.release_id {
         Some(id) => BTreeMap::from([(id, qty)]),
         None => unnamed_portions(&mut tx, request.line_id, line_rate, qty).await?,
@@ -437,7 +473,13 @@ impl Reservation {
                 available.checked_sub(open).ok_or_else(error::quantity)?,
             ))
         } else {
-            Ok((in_unit(available, unit)?, Decimal::ZERO))
+            let taken = in_unit(
+                available,
+                unit,
+                self.uom_id,
+                format_args!("allocation line {}", self.id),
+            )?;
+            Ok((taken, Decimal::ZERO))
         }
     }
 }
@@ -579,6 +621,9 @@ async fn rollover(
 
 /// Posts a build atomically, including input consumption and output reservations.
 ///
+/// Withdrawals consume reservations on each inventory identity. Each input
+/// line records the combined quantity in its own unit, without rounding.
+///
 /// Returns an [overallocated input](Error::is_overallocated_input) error if
 /// consumption would leave more reserved than an input still needs.
 pub async fn post_build(pool: &PgPool, request: PostBuild) -> Result<BuildOutcome, Error> {
@@ -629,20 +674,27 @@ pub async fn post_build(pool: &PgPool, request: PostBuild) -> Result<BuildOutcom
 
     let qty = posting_quantity(
         &mut tx,
+        order.id,
         order.item_id,
         request.completed_quantity,
         request.uom_id,
     )
     .await?;
-    let built = in_unit(qty, rate(&mut tx, order.item_id, order.uom_id).await?)?;
+    let built = in_unit(
+        qty,
+        rate(&mut tx, order.item_id, order.uom_id).await?,
+        order.uom_id,
+        format_args!("work order {}", order.id),
+    )?;
     let inventory_id = new_stock(&mut tx, &order, request.location_id, qty, false).await?;
     sqlx::query("UPDATE work_order SET built_quantity = built_quantity + $2 WHERE id = $1")
         .bind(order.id)
         .bind(built)
         .execute(&mut *tx)
         .await?;
-    for consumption in &groups {
-        consume(&mut tx, &order, consumption, at).await?;
+    // Groups are ordered by input line, then inventory identity.
+    for line in groups.chunk_by(|a, b| a.input_line_id == b.input_line_id) {
+        consume_input(&mut tx, &order, line, at).await?;
     }
     check_input_reservations(&mut tx, &groups, at).await?;
     let rolled = rollover(
@@ -687,7 +739,7 @@ struct ConsumptionGroup {
     base_qty: Decimal,
 }
 
-// Convert to posting units only after summing each pair in base units.
+// Each input and inventory pair has its own withdrawal and reservations.
 async fn group_consumptions(
     db: &mut PgConnection,
     order_id: Uuid,
@@ -705,7 +757,7 @@ async fn group_consumptions(
         let input = load_input(db, order_id, input_line_id).await?;
         let mut base_qty = Decimal::ZERO;
         for (unit, quantity) in amounts {
-            let qty = posting_quantity(db, input.item_id, quantity, unit).await?;
+            let qty = posting_quantity(db, input_line_id, input.item_id, quantity, unit).await?;
             base_qty = base_qty.checked_add(qty).ok_or_else(error::quantity)?;
         }
         groups.push(ConsumptionGroup {
@@ -745,7 +797,38 @@ async fn load_input(
     Ok(input)
 }
 
-async fn consume(
+async fn consume_input(
+    db: &mut PgConnection,
+    order: &Order,
+    line: &[ConsumptionGroup],
+    at: DateTime<Utc>,
+) -> Result<(), Error> {
+    let mut total = Decimal::ZERO;
+    for c in line {
+        withdraw(db, order, c, at).await?;
+        total = total.checked_add(c.base_qty).ok_or_else(error::quantity)?;
+    }
+    // Only the line total must be representable in the input unit.
+    let first = &line[0];
+    let input = &first.input;
+    let used = in_unit(
+        total,
+        rate(db, input.item_id, input.uom_id).await?,
+        input.uom_id,
+        format_args!("work order input {}", first.input_line_id),
+    )?;
+    sqlx::query(
+        "UPDATE work_order_operation_line SET consumed_quantity = consumed_quantity + $2
+         WHERE id = $1",
+    )
+    .bind(first.input_line_id)
+    .bind(used)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+async fn withdraw(
     db: &mut PgConnection,
     order: &Order,
     c: &ConsumptionGroup,
@@ -775,8 +858,12 @@ async fn consume(
     let item = input.item_id;
     let qty = c.base_qty;
     let stock_rate = rate(db, item, stock.uom_id).await?;
-    let withdrawn = in_unit(qty, stock_rate)?;
-    let used = in_unit(qty, rate(db, item, input.uom_id).await?)?;
+    let withdrawn = in_unit(
+        qty,
+        stock_rate,
+        stock.uom_id,
+        format_args!("inventory {}", c.inventory_id),
+    )?;
     let balance = stock
         .quantity
         .checked_mul(stock_rate)
@@ -793,14 +880,6 @@ async fn consume(
     if !covers_reservations(db, &c.inventory_id, at).await? {
         return Err(error::stock(&c.inventory_id));
     }
-    sqlx::query(
-        "UPDATE work_order_operation_line SET consumed_quantity = consumed_quantity + $2
-         WHERE id = $1",
-    )
-    .bind(c.input_line_id)
-    .bind(used)
-    .execute(db)
-    .await?;
     Ok(())
 }
 

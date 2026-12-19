@@ -206,7 +206,14 @@ async fn case_line_accepts_only_exact_receipts_and_preserves_totals(pool: PgPool
         .bind(p.line)
         .execute(&pool)
         .await?;
-    rejected_receipt(&pool, p.receipt(1), Error::is_invalid_quantity).await?;
+    rejected_receipt(&pool, p.receipt(1), |error| {
+        let message = error.to_string();
+        assert!(message.contains(&p.line.to_string()), "{message}");
+        assert!(message.contains("quantity 1 "), "{message}");
+        assert!(message.contains(&p.f.case.to_string()), "{message}");
+        error.is_invalid_quantity()
+    })
+    .await?;
 
     for (pieces, cases) in [
         (12, 1.into()),
@@ -414,7 +421,7 @@ async fn unreserved_over_receipt_is_all_free(pool: PgPool) -> TestResult {
 async fn rejected_receipt(
     pool: &PgPool,
     request: ReceivePoLine,
-    check: fn(&Error) -> bool,
+    check: impl FnOnce(&Error) -> bool,
 ) -> TestResult {
     let result = receive_po_line(pool, request).await;
     assert!(
@@ -669,6 +676,69 @@ async fn build_rejects_inexact_output_and_input_movements(pool: PgPool) -> TestR
             (0.into(), 0.into(), 20.into(), 1)
         );
         sqlx::query(sql).bind(a.f.uom).execute(&pool).await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn build_combines_one_and_eleven_pieces_from_separate_stock_into_one_case(
+    pool: PgPool,
+) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let mut cases = f.clone();
+    cases.uom = f.case;
+    let product = f.item("assembly").await?;
+    let motor = f.item("motor").await?;
+    let order = f.work_order("WO", product, 1, 0, 0, 4).await?;
+    let input = cases.work_order_input(order, 10, motor, 1, 0, 0).await?;
+    let allocation = f.allocation("motors").await?;
+    let mut consumptions = Vec::new();
+    let mut withdrawals = Vec::new();
+    for (label, pieces) in [("A", 1), ("B", 11)] {
+        let stock = f.stock(label, motor, pieces).await?;
+        let lock = f
+            .lock(
+                allocation,
+                pieces,
+                motor,
+                Supply::Inventory(&stock),
+                Demand::WorkInput(input),
+                pieces,
+            )
+            .await?;
+        withdrawals.push((stock.clone(), lock, Decimal::from(pieces)));
+        consumptions.push(Consumption {
+            input_line_id: input,
+            inventory_id: stock,
+            quantity: pieces.into(),
+            uom_id: f.uom,
+        });
+    }
+
+    post_build(
+        &pool,
+        PostBuild {
+            work_order_id: order.id,
+            completed_quantity: Decimal::ONE,
+            uom_id: f.uom,
+            location_id: f.site.bin,
+            completed_at: at(2),
+            consumptions,
+        },
+    )
+    .await?;
+    let used: Decimal =
+        sqlx::query_scalar("SELECT consumed_quantity FROM work_order_operation_line WHERE id = $1")
+            .bind(input)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(used, Decimal::ONE);
+    for (stock, lock, pieces) in withdrawals {
+        assert_eq!(balances(&pool, &stock).await?, (0.into(), 0.into()));
+        assert_eq!(
+            lock_state(&pool, lock).await?,
+            ("closed".into(), pieces, pieces)
+        );
     }
     Ok(())
 }
