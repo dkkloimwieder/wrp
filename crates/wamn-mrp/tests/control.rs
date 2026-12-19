@@ -418,6 +418,45 @@ async fn rejected_metadata_removes_only_the_new_snapshot(pool: PgPool) -> TestRe
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn uncertain_metadata_commit_keeps_the_new_snapshot(pool: PgPool) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("snapshot.json");
+    let mut opts = options(RunKind::Simulation);
+    opts.snapshot_uri = Some(path.display().to_string());
+    let run = admit(&pool, &opts).await?;
+    let expected = extract(&pool, &opts.extract).await?;
+
+    // Disconnect only this transaction's backend during COMMIT, after the
+    // metadata UPDATE has succeeded and before the client gets confirmation.
+    sqlx::raw_sql(
+        "CREATE FUNCTION disconnect_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_terminate_backend(pg_backend_pid());
+             RETURN NEW;
+         END;
+         $$;
+         CREATE CONSTRAINT TRIGGER disconnect_snapshot
+         AFTER UPDATE OF snapshot_uri ON mrp_run DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW EXECUTE FUNCTION disconnect_at_commit();",
+    )
+    .execute(&pool)
+    .await?;
+    assert!(
+        extract_for_run(&pool, &run)
+            .await
+            .is_err_and(|e| e.is_database())
+    );
+    assert!(
+        extract_for_run(&pool, &run)
+            .await
+            .is_err_and(|e| e.is_snapshot_already_recorded())
+    );
+    assert!(path.try_exists()?, "uncertain commit lost the snapshot");
+    assert_eq!(snapshot_file::read(File::open(path)?)?, expected);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn absent_or_unwritable_snapshot_leaves_uri_null(pool: PgPool) -> TestResult {
     let mut opts = options(RunKind::Simulation);
     let run = admit(&pool, &opts).await?;

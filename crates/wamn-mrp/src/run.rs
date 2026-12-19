@@ -132,8 +132,11 @@ pub async fn extract_for_run(pool: &PgPool, run: &RunHandle) -> Result<Extracted
         snapshot_file::write(BufWriter::new(file), &extracted)
     })
     .await;
+    // Once COMMIT starts, the ledger can reference the file even if the
+    // connection fails before PostgreSQL confirms the commit.
     if result.is_err()
         && let Some(path) = created
+        && *run.stage.lock().await == control::RunStage::Admitted
     {
         fs::remove_file(path).map_err(error::snapshot_io)?;
     }
