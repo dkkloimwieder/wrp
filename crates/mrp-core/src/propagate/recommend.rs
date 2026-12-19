@@ -9,7 +9,7 @@ use super::{Assignments, Dates, Projected, Timing, peg_date};
 use crate::{
     Action, ActionMessage, AllocationKind, PlanError, PlanningResult, PlanningSnapshot,
     PoolNodeKey, ReqId, SupplyKind, SupplyOccurrence, SupplyRef, net, qty,
-    schedule::{CalendarIndex, receipt_by},
+    schedule::{CalendarIndex, add_gr_days, receipt_by},
 };
 
 #[derive(Default)]
@@ -144,11 +144,19 @@ pub(super) fn run(
             if let Some(margin) = margins.get_mut(node)
                 && receipt.remaining_qty > reserved
             {
+                // The deferred units can support the floor as soon as processing ends.
+                let Ok(suggested_available) = calendars
+                    .site(&node.site_location_id)
+                    .and_then(|site| add_gr_days(&site, suggested, receipt.gr_processing_days))
+                else {
+                    continue;
+                };
+                let gap = available..suggested_available.max(available);
                 let free = qty::checked_sub(receipt.remaining_qty, reserved)?;
-                if margin.range(available..need).any(|(_, &qty)| qty < free) {
+                if margin.range(gap.clone()).any(|(_, &qty)| qty < free) {
                     continue;
                 }
-                for (_, qty) in margin.range_mut(available..need) {
+                for (_, qty) in margin.range_mut(gap) {
                     *qty = qty::checked_sub(*qty, free)?;
                 }
             }

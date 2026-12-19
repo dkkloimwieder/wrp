@@ -1242,6 +1242,50 @@ fn defer_keeps_the_receipt_that_supports_the_hard_floor() -> Result<(), PlanErro
 }
 
 #[test]
+fn defer_checks_the_hard_floor_until_suggested_availability() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 1);
+    let po_b = b.po(&item, 1, 0);
+    let po_a = b.po(&item, 2, 3);
+    let friday = b.sale(&item, 1, 4);
+    let saturday = b.sale(&item, 1, 5);
+    let mut s = b.build();
+    s.calendars[0].workday_mask = 0b001_1111;
+    s.supplies[0].durable_key = "po:B".into();
+    s.supplies[1].durable_key = "po:A".into();
+    s.policies[0].safety_stock_qty = Decimal::ONE;
+    s.policies[0].safety_stock_policy = SafetyStockPolicy::Hard;
+
+    let result = plan_in_both_orders(&s)?;
+    let row = assert_coverage(&result, &friday, 4, 1, [1, 0, 0], Some(0), false);
+    assert_pegs(&result, row, &[(&po_b, 1, OnTime(0), None)]);
+    let row = assert_coverage(&result, &saturday, 5, 1, [1, 0, 0], Some(3), false);
+    assert_pegs(&result, row, &[(&po_a, 1, OnTime(3), None)]);
+
+    // B holds the floor through Thursday. A is usable before Friday's sale.
+    let advice: Vec<_> = result.actions_by_kind(Action::Defer).collect();
+    assert_eq!(advice.len(), 1);
+    assert_action(
+        advice[0],
+        Action::Defer,
+        ActionTarget::PurchaseOrderLine(external_id(&po_a)),
+        2,
+        Some(3),
+        Some(4),
+    );
+
+    // With one processing day, a Thursday receipt cannot protect Thursday's floor.
+    s.demands[0].need_date = day(3);
+    s.supplies[1].fixed_receipt_date = Some(day(1));
+    s.supplies[1].gr_processing_days = 1;
+    s.supplies[1].available_date = Some(day(2));
+    let unsafe_move = plan_in_both_orders(&s)?;
+    assert_eq!(unsafe_move.actions_by_kind(Action::Defer).count(), 0);
+    Ok(())
+}
+
+#[test]
 fn defers_share_only_the_unreserved_stock_above_the_floor() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
