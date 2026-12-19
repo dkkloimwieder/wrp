@@ -1640,6 +1640,48 @@ fn displaced_receipt_requires_a_soft_peg_and_a_strictly_earlier_date() -> Result
 }
 
 #[test]
+fn t5_deferred_receipt_keeps_excess_advice_for_its_unassigned_unit() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 1);
+    b.free_stock(&item, 1);
+    let po = b.po(&item, 2, 1);
+    let sale = b.sale(&item, 1, 3);
+    let lock = b.hard_allocation(&po, &sale, 1);
+    let mut s = b.build();
+    s.policies[0].safety_stock_qty = Decimal::ONE;
+    s.policies[0].safety_stock_policy = SafetyStockPolicy::Hard;
+
+    let result = plan(&s)?;
+    let row = assert_coverage(&result, &sale, 3, 1, [1, 0, 0], Some(1), false);
+    assert_pegs(&result, row, &[(&po, 1, OnTime(1), Some(&lock))]);
+    let target = ActionTarget::PurchaseOrderLine(external_id(&po));
+    let defers: Vec<_> = result.actions_by_kind(Action::Defer).collect();
+    assert_eq!(defers.len(), 1);
+    assert_action(
+        defers[0],
+        Action::Defer,
+        target.clone(),
+        2,
+        Some(1),
+        Some(3),
+    );
+    let excess: Vec<_> = result
+        .actions_by_kind(Action::ExcessWithinHorizon)
+        .collect();
+    assert_eq!(excess.len(), 1);
+    assert_action(
+        excess[0],
+        Action::ExcessWithinHorizon,
+        target,
+        1,
+        Some(1),
+        None,
+    );
+    Ok(())
+}
+
+#[test]
 fn purchase_restoring_the_hard_floor_is_not_excess() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
