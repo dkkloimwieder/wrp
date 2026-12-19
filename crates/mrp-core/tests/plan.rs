@@ -2,7 +2,8 @@
 
 use mrp_core::{
     Action, ActionTarget, AllocationKind, DemandRef, EnabledSupply, LotSizingRule, NodeKey,
-    OrderType, PlanError, PlanningSnapshot, PoolNodeKey, ProposalId, ReqId, SupplyRef,
+    OrderType, PlanError, PlanningMethod, PlanningSnapshot, PoolNodeKey, ProposalId, ReqId,
+    SafetyStockPolicy, SupplyRef,
     fixture::{SnapshotBuilder, day},
     plan, validate,
 };
@@ -278,6 +279,113 @@ fn validation_error_precedes_an_unsupported_netting_rule() -> Result<(), PlanErr
     snapshot.demands[0].quantity = Decimal::ONE;
     validate(&snapshot)?;
     assert!(plan(&snapshot).is_err_and(|e| e.is_unsupported_lot_sizing()));
+    Ok(())
+}
+
+fn purchase_policy() -> PlanningSnapshot {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 1);
+    b.build()
+}
+
+fn assert_unsupported(snapshot: &PlanningSnapshot, policy: &str) {
+    assert!(
+        validate(snapshot).is_ok(),
+        "{policy} must be structurally valid"
+    );
+    let Err(error) = plan(snapshot) else {
+        unreachable!("plan silently accepted {policy}");
+    };
+    assert!(error.is_unsupported_policy(), "{error}");
+    let message = error.to_string().to_lowercase();
+    assert!(message.contains(policy), "{message}");
+    assert_eq!(
+        error
+            .node()
+            .map(|n| (n.item_id.0.as_str(), n.site_location_id.0.as_str())),
+        Some(("gear", "site"))
+    );
+    assert!(
+        message.contains("gear") && message.contains("site"),
+        "{message}"
+    );
+}
+
+#[test]
+fn unsupported_fixed_and_period_lots_fail_even_without_demand() {
+    let mut s = purchase_policy();
+    s.policies[0].lot_sizing_rule = LotSizingRule::Foq;
+    s.policies[0].fixed_order_qty = Some(5.into());
+    assert_unsupported(&s, "foq");
+    s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[0].period_order_days = Some(7);
+    assert_unsupported(&s, "poq");
+}
+
+#[test]
+fn unsupported_reorder_point_and_min_max_fail_even_at_zero_threshold() {
+    let mut s = purchase_policy();
+    let p = &mut s.policies[0];
+    p.planning_method = PlanningMethod::Rop;
+    p.reorder_point_qty = Some(Decimal::ZERO);
+    p.lot_sizing_rule = LotSizingRule::Foq;
+    p.fixed_order_qty = Some(5.into());
+    assert_unsupported(&s, "rop");
+    s.policies[0].lot_sizing_rule = LotSizingRule::MinMax;
+    s.policies[0].max_stock_qty = Some(10.into());
+    assert_unsupported(&s, "min_max");
+}
+
+#[test]
+fn unsupported_safety_stock_fails_for_both_policies() {
+    let mut s = purchase_policy();
+    s.policies[0].safety_stock_qty = Decimal::ONE;
+    assert_unsupported(&s, "safety_stock_qty (soft)");
+    s.policies[0].safety_stock_policy = SafetyStockPolicy::Hard;
+    assert_unsupported(&s, "safety_stock_qty (hard)");
+}
+
+#[test]
+fn unsupported_time_fence_and_each_dampener_fail_independently() {
+    let mut s = purchase_policy();
+    s.policies[0].planning_time_fence_days = 1;
+    assert_unsupported(&s, "planning_time_fence_days");
+    s.policies[0].planning_time_fence_days = 0;
+    s.policies[0].reschedule_in_dampener_days = 1;
+    assert_unsupported(&s, "reschedule_in_dampener_days");
+    s.policies[0].reschedule_in_dampener_days = 0;
+    s.policies[0].reschedule_out_dampener_days = 1;
+    assert_unsupported(&s, "reschedule_out_dampener_days");
+}
+
+#[test]
+fn unsupported_forecast_fails_for_a_snapshot_bucket() {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 1);
+    b.forecast(&item, 3, 2);
+    assert_unsupported(&b.build(), "forecast");
+}
+
+#[test]
+fn inactive_policy_values_and_foreign_nodes_pass() -> Result<(), PlanError> {
+    let mut s = purchase_policy();
+    s.policies[0].safety_stock_policy = SafetyStockPolicy::Hard;
+    s.policies[0].fixed_order_qty = Some(10.into());
+    s.policies[0].period_order_days = Some(2);
+    plan(&s)?;
+    let p = &mut s.policies[0];
+    p.planning_method = PlanningMethod::None;
+    p.lot_sizing_rule = LotSizingRule::Foq;
+    p.safety_stock_qty = Decimal::ONE;
+    p.planning_time_fence_days = 2;
+    p.reschedule_in_dampener_days = 3;
+    p.reschedule_out_dampener_days = 4;
+    plan(&s)?;
+    s.policies[0].planning_method = PlanningMethod::Mrp;
+    s.sites[0].subsidiary_id.0 = "foreign".into();
+    plan(&s)?;
     Ok(())
 }
 

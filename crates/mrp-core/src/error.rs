@@ -22,6 +22,8 @@ enum Kind {
     InfeasibleLot(ExtKey),
     #[error("Phase 1 does not support lot sizing rule {rule:?} for {node:?}")]
     UnsupportedLotSizing { node: NodeKey, rule: LotSizingRule },
+    #[error("unsupported planning policy {policy} for {node:?}")]
+    UnsupportedPolicy { node: NodeKey, policy: &'static str },
     #[error("a single split would exceed the limit of {limit} lots")]
     LotLimitExceeded { limit: usize },
     #[error("insufficient working days in the scheduling window for calendar {0:?}")]
@@ -74,6 +76,13 @@ pub(crate) fn infeasible_lot(item_source_id: ExtKey) -> PlanError {
 
 pub(crate) fn unsupported_lot_sizing(node: NodeKey, rule: LotSizingRule) -> PlanError {
     capture(Kind::UnsupportedLotSizing { node, rule })
+}
+
+pub(crate) fn unsupported_policy(node: &NodeKey, policy: &'static str) -> PlanError {
+    capture(Kind::UnsupportedPolicy {
+        node: node.clone(),
+        policy,
+    })
 }
 
 pub(crate) fn lot_limit_exceeded(limit: usize) -> PlanError {
@@ -194,6 +203,14 @@ impl PlanError {
         matches!(self.kind, Kind::UnsupportedLotSizing { .. })
     }
 
+    /// Whether an active policy requires an unimplemented planning feature.
+    pub fn is_unsupported_policy(&self) -> bool {
+        matches!(
+            self.kind,
+            Kind::UnsupportedPolicy { .. } | Kind::UnsupportedLotSizing { .. }
+        )
+    }
+
     /// Whether a single shortage requires more lots than the splitter allows.
     pub fn is_lot_limit_exceeded(&self) -> bool {
         matches!(self.kind, Kind::LotLimitExceeded { .. })
@@ -294,6 +311,7 @@ impl PlanError {
             Kind::MissingRoute(node)
             | Kind::AmbiguousRoute(node)
             | Kind::MissingPolicy(node)
+            | Kind::UnsupportedPolicy { node, .. }
             | Kind::UnsupportedLotSizing { node, .. } => Some(node),
             _ => None,
         }

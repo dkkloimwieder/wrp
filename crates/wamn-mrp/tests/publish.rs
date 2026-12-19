@@ -457,6 +457,89 @@ async fn extraction_error_is_recorded_and_returned(pool: PgPool) -> TestResult {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn unsupported_safety_stock_fails_publication_with_the_node_and_policy(
+    pool: PgPool,
+) -> TestResult {
+    let (f, item) = demand(&pool).await?;
+    f.buy(item, 1).await?;
+    sqlx::query("UPDATE item_planning_policy SET safety_stock_qty = 1 WHERE item_id = $1")
+        .bind(item)
+        .execute(&pool)
+        .await?;
+    let err = failed_pipeline(&pool).await?;
+    assert!(err.is_planning_error());
+    assert!(err.is_unsupported_policy());
+    let message = err.to_string();
+    assert!(message.contains("safety_stock"), "{message}");
+    assert!(message.contains(&item.to_string()));
+    assert!(message.contains(&f.site.id.to_string()));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn unsupported_forecast_respects_scenario_scope_and_calculation_horizon(
+    pool: PgPool,
+) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("gear").await?;
+    f.buy(item, 1).await?;
+    let mut opts = options(RunKind::Simulation);
+    let snapshot = wamn_mrp::extract(&pool, &opts.extract).await?.snapshot;
+    let cutoff = snapshot.calc_horizon_date;
+    assert!(cutoff > snapshot.display_horizon_date);
+    sqlx::query(
+        "INSERT INTO demand_forecast
+            (id, item_id, site_location_id, demand_pool_id, bucket_date, quantity, uom_id, scenario)
+         VALUES (uuidv7(), $1, $2, $3, $4, 0, $5, 'baseline'),
+                (uuidv7(), $1, $2, $3, $4, 5, $5, 'growth')",
+    )
+    .bind(item)
+    .bind(f.site.id)
+    .bind(f.demand_pool)
+    .bind(cutoff)
+    .bind(f.uom)
+    .execute(&pool)
+    .await?;
+    wamn_mrp::extract(&pool, &opts.extract).await?;
+    opts.extract.forecast_scenario = "growth".into();
+    opts.extract.scope_subsidiary_id = Some(f.subsidiary("other").await?);
+    wamn_mrp::extract(&pool, &opts.extract).await?;
+    opts.extract.scope_subsidiary_id = Some(f.site.subsidiary);
+    sqlx::query("UPDATE demand_forecast SET bucket_date = $1::date + 1 WHERE scenario = 'growth'")
+        .bind(cutoff)
+        .execute(&pool)
+        .await?;
+    let after = wamn_mrp::extract(&pool, &opts.extract).await?;
+    assert_eq!(after.snapshot.calc_horizon_date, cutoff);
+    sqlx::query("UPDATE demand_forecast SET bucket_date = $1 WHERE scenario = 'growth'")
+        .bind(cutoff)
+        .execute(&pool)
+        .await?;
+    let err = run(&pool, &opts)
+        .await
+        .err()
+        .ok_or("simulation ignored forecast demand")?;
+    assert!(err.is_unsupported_policy());
+    let message = err.to_string();
+    assert!(message.contains("forecast"), "{message}");
+    assert!(message.contains(&item.to_string()));
+    assert!(message.contains(&f.site.id.to_string()));
+    let id = sqlx::query_scalar("SELECT id FROM mrp_run WHERE simulation")
+        .fetch_one(&pool)
+        .await?;
+    let failed = state(&pool, id).await?;
+    assert_eq!(failed.status, "failed");
+    assert_eq!(failed.error_message, Some(message));
+
+    sqlx::query("UPDATE item_planning_policy SET planning_method = 'none' WHERE item_id = $1")
+        .bind(item)
+        .execute(&pool)
+        .await?;
+    assert_eq!(run(&pool, &opts).await?.status, RunStatus::Completed);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn missing_route_fails_in_planning_and_preserves_the_error(pool: PgPool) -> TestResult {
     demand(&pool).await?;
     assert!(failed_pipeline(&pool).await?.is_planning_error());

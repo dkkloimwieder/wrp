@@ -172,7 +172,8 @@ fn elapsed_days(start: NaiveDate, end: NaiveDate) -> Option<u32> {
 /// # Errors
 ///
 /// Returns an error on database failures, invalid calendars or units, an
-/// unknown timezone, or a sourcing graph with no finite planning horizon.
+/// unknown timezone, unsupported forecast demand, or a sourcing graph with
+/// no finite planning horizon.
 pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracted, Error> {
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -219,6 +220,27 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
         hard_allocations: Vec::new(),
     };
     master::load_routes(&mut tx, &timezone, &mut snapshot).await?;
+    // E8.2 (wrp-46r.2) implements forecast consumption. Until buckets are
+    // loaded, reject positive forecasts through the calculation horizon.
+    if let Some((item, site)) = sqlx::query_as(
+        "SELECT f.item_id, f.site_location_id
+         FROM demand_forecast f JOIN location l ON l.id = f.site_location_id
+         LEFT JOIN item_planning_policy p
+           ON p.item_id = f.item_id AND p.site_location_id = f.site_location_id
+         WHERE f.scenario = $1 AND f.quantity > 0
+           AND ($2::uuid IS NULL OR l.subsidiary_id = $2)
+           AND f.bucket_date <= $3
+           AND p.planning_method IS DISTINCT FROM 'none'
+         ORDER BY f.item_id, f.site_location_id LIMIT 1",
+    )
+    .bind(&options.forecast_scenario)
+    .bind(options.scope_subsidiary_id)
+    .bind(snapshot.calc_horizon_date)
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        return Err(error::unsupported_forecast(item, site));
+    }
     let mut data = Extracted {
         snapshot,
         base_acceptance_seq,
