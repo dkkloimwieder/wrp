@@ -6,13 +6,14 @@ use std::fs::File;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use chrono::NaiveDate;
 use common::allocation::{Demand, Supply};
 use common::planning::{LotLimits, Policy};
 use common::{Fixture, at, snapshot_at};
-use mrp_core::fixture::{NormalizedResult, normalize};
+use mrp_core::fixture::{NormalizedResult, day, normalize};
 use mrp_core::{
-    AllocationKind, DemandRef, EnabledSupply, ExtKey, PlanningResult, PlanningSnapshot,
-    PoolNodeKey, ReqId, SupplyKind, SupplyRef, qty,
+    Action, ActionTarget, AllocationKind, DemandRef, EnabledSupply, ExtKey, PlanningResult,
+    PlanningSnapshot, PoolNodeKey, ReqId, SupplyKind, SupplyRef, TriggerKind, qty,
 };
 use rust_decimal::Decimal;
 use sqlx::PgPool;
@@ -1091,7 +1092,7 @@ async fn row_20_sale_consumes_forecast_backward_then_forward(pool: PgPool) -> Re
         (DemandRef::Forecast(key(later)), 6, 5),
     ] {
         let row = result.requirement(&demand).context("missing demand")?;
-        assert_eq!(row.need_date, mrp_core::fixture::day(due));
+        assert_eq!(row.need_date, day(due));
         assert_eq!(row.required_qty, qty.into());
         assert_eq!(row.covered_on_time_qty, qty.into());
         let order = result
@@ -1148,7 +1149,7 @@ async fn row_21_fulfilled_sale_consumes_only_common_forecast(pool: PgPool) -> Re
     ] {
         let row = result.requirement(&demand).context("missing demand")?;
         assert_eq!(row.node.demand_pool_id, key(pool_id));
-        assert_eq!(row.need_date, mrp_core::fixture::day(1));
+        assert_eq!(row.need_date, day(1));
         assert_eq!(row.required_qty, qty.into());
         assert_eq!(row.covered_on_time_qty, qty.into());
         let order = result
@@ -1162,5 +1163,203 @@ async fn row_21_fulfilled_sale_consumes_only_common_forecast(pool: PgPool) -> Re
             &[(SupplyRef::Planned(order.id), qty, None)],
         );
     }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_22_rop_at_the_point_orders_one_fixed_lot_once(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("gear").await?;
+    f.buy(item, 2).await?;
+    sqlx::query(
+        "UPDATE item_planning_policy SET planning_method = 'rop', lot_sizing_rule = 'foq',
+         reorder_point_qty = 10, fixed_order_qty = 6 WHERE item_id = $1",
+    )
+    .bind(item)
+    .execute(&pool)
+    .await?;
+    let bin = f.stock("bin", item, 9).await?;
+    let po = f.purchase_order("receipts").await?;
+    f.purchase_line(po, 1, item, 1, 0, 1).await?;
+    f.purchase_line(po, 2, item, 3, 0, 3).await?;
+    let sale = f
+        .sales_line(f.sales_order("sale").await?, 1, item, 2, 0, 0)
+        .await?;
+
+    // IP 11 is above the point. Removing one free unit brings IP to 10.
+    let above = published(&pool).await?;
+    check_supply(&above, item, [9, 0, 4, 0, 0], 13)?;
+    assert!(above.result.planned_orders.is_empty());
+    sqlx::query("UPDATE inventory SET quantity = 8 WHERE id = $1")
+        .bind(bin)
+        .execute(&pool)
+        .await?;
+    let at_point = published(&pool).await?;
+    check_supply(&at_point, item, [8, 0, 4, 0, 6], 18)?;
+    let result = &at_point.result;
+    assert_eq!(result.requirements.len(), 1);
+    let due = &result.requirements[0];
+    assert_eq!(due.need_date, day(0));
+    assert_eq!(due.covered_on_time_qty, 2.into());
+    check_sale(
+        result,
+        sale,
+        &[(SupplyRef::AggregatedInventory(due.node.clone()), 2, None)],
+    )?;
+    assert_eq!(result.planned_orders.len(), 1);
+    let order = &result.planned_orders[0];
+    assert_eq!(order.trigger_kind, TriggerKind::RopTrigger);
+    assert_eq!(order.quantity, 6.into());
+    assert_eq!(order.available_date, day(2));
+
+    accept_proposal(&pool, proposal(&pool, at_point.id, item).await?).await?;
+    let rerun = published(&pool).await?;
+    check_supply(&rerun, item, [8, 0, 4, 6, 0], 18)?;
+    assert!(rerun.result.planned_orders.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_25_hard_safety_stock_preserves_customer_coverage(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("gear").await?;
+    f.buy(item, 2).await?;
+    f.stock("bin", item, 10).await?;
+    let sale = f
+        .sales_line(f.sales_order("sale").await?, 1, item, 8, 0, 0)
+        .await?;
+    sqlx::query(
+        "UPDATE item_planning_policy SET safety_stock_qty = 5, safety_stock_policy = 'hard'
+         WHERE item_id = $1",
+    )
+    .bind(item)
+    .execute(&pool)
+    .await?;
+
+    let result = published(&pool).await?.result;
+    assert_eq!(result.requirements.len(), 1);
+    let customer = &result.requirements[0];
+    assert_eq!(customer.need_date, day(0));
+    assert_eq!(customer.required_qty, 8.into());
+    assert_eq!(customer.covered_on_time_qty, 8.into());
+    assert!(!customer.at_risk);
+    check_sale(
+        &result,
+        sale,
+        &[(
+            SupplyRef::AggregatedInventory(customer.node.clone()),
+            8,
+            None,
+        )],
+    )?;
+    assert_eq!(result.planned_orders.len(), 1);
+    let refill = &result.planned_orders[0];
+    assert_eq!(refill.trigger_kind, TriggerKind::SafetyStockRefill);
+    assert_eq!(refill.quantity, 3.into());
+    assert_eq!(refill.available_date, day(2));
+    assert_eq!(result.actions.len(), 1);
+    let breach = &result.actions[0];
+    assert_eq!(breach.target, ActionTarget::Node);
+    assert_eq!(breach.node, customer.node);
+    assert_eq!(breach.action, Action::Shortage);
+    assert_eq!(breach.scheduled_qty, Some(3.into()));
+    assert_eq!(breach.scheduled_date, Some(day(0)));
+    assert_eq!(breach.suggested_date, Some(day(2)));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_29_fence_preserves_firm_supply_and_waits_for_the_po(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let pump = f.item("pump").await?;
+    let buy = f.buy(pump, 1).await?;
+    let sale = f
+        .sales_line(f.sales_order("sale").await?, 1, pump, 1, 0, 2)
+        .await?;
+    let first = published(&pool).await?;
+    let firm = accept_proposal(&pool, proposal(&pool, first.id, pump).await?).await?;
+    assert_eq!(firm.release_date, day(1));
+    assert_eq!(firm.available_date, day(2));
+
+    // Move the sale to D3 and switch new supply to a fenced make route.
+    sqlx::query("UPDATE sales_order_line SET promised_at = $2 WHERE id = $1")
+        .bind(sale)
+        .bind(at(3))
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE item_source SET active = false WHERE id = $1")
+        .bind(buy)
+        .execute(&pool)
+        .await?;
+    let part = f.item("gear").await?;
+    f.buy(part, 1).await?;
+    f.stock("bin", part, 1).await?;
+    let bom = f.bom("pump-bom", pump).await?;
+    f.component(bom, 1, part, 1, 0).await?;
+    f.make(pump, bom, 2).await?;
+    sqlx::query("UPDATE item_planning_policy SET planning_time_fence_days = 3 WHERE item_id = $1")
+        .bind(pump)
+        .execute(&pool)
+        .await?;
+
+    let rerun = published(&pool).await?;
+    let stored: (NaiveDate, NaiveDate, NaiveDate, Decimal, String) = sqlx::query_as(
+        "SELECT release_date, receipt_date, available_date, quantity, status
+         FROM mrp_commitment WHERE id = $1",
+    )
+    .bind(firm.id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        stored,
+        (
+            firm.release_date,
+            firm.receipt_date,
+            firm.available_date,
+            firm.quantity,
+            firm.status,
+        )
+    );
+    let receipt = rerun
+        .snapshot
+        .supplies
+        .iter()
+        .find(|s| s.id == key(firm.id))
+        .context("missing firm purchase")?;
+    assert_eq!(receipt.start_date, Some(day(1)));
+    assert_eq!(receipt.available_date, Some(day(2)));
+    assert!(rerun.result.planned_orders.is_empty());
+    assert_eq!(rerun.result.requirements.len(), 1);
+    check_sale(
+        &rerun.result,
+        sale,
+        &[(external(SupplyKind::Commitment, firm.id), 1, None)],
+    )?;
+    assert_eq!(rerun.result.peggings.len(), 1);
+    assert_eq!(rerun.result.peggings[0].effective_avail_date, Some(day(2)));
+
+    // The supplier now promises D4, one day before a new make order can arrive.
+    let po = convert_commitment(&pool, firm.id).await?;
+    let line: Uuid = sqlx::query_scalar(
+        "UPDATE purchase_order_line SET promised_at = $2 WHERE purchase_order_id = $1 RETURNING id",
+    )
+    .bind(po.order_id)
+    .bind(at(4))
+    .fetch_one(&pool)
+    .await?;
+    let result = published(&pool).await?.result;
+    assert!(result.planned_orders.is_empty());
+    assert_eq!(result.requirements.len(), 1);
+    let customer = &result.requirements[0];
+    assert_eq!(customer.need_date, day(3));
+    assert_eq!(customer.required_qty, 1.into());
+    assert_eq!(customer.covered_late_qty, 1.into());
+    assert_eq!(customer.projected_coverage_date, Some(day(4)));
+    assert!(customer.at_risk);
+    check_sale(
+        &result,
+        sale,
+        &[(external(SupplyKind::PurchaseOrderLine, line), 1, None)],
+    )?;
     Ok(())
 }

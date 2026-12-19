@@ -1,12 +1,12 @@
 //! Pure planning regressions from section 5 of the MRP specification.
 //!
-//! All sites work every day, Day 0 is open and goods processing takes zero days.
+//! Unless stated otherwise, all days are working days and goods processing takes zero days.
 
 use mrp_core::{
     Action, ActionMessage, ActionTarget, AllocationKind, DemandRef, ExtKey, LotSizingRule,
     OrderType, PlanError, PlannedOrder, PlanningMethod, PlanningResult, PlanningSnapshot,
     PoolNodeKey, Requirement, SafetyStockPolicy, SupplyRef, TriggerKind,
-    fixture::{SnapshotBuilder, day},
+    fixture::{SnapshotBuilder, day, normalize},
     plan,
 };
 use rust_decimal::Decimal;
@@ -847,6 +847,31 @@ fn row_15_hold_the_uncovered_balance_without_exploding_the_generic_bom() -> Resu
     Ok(())
 }
 
+// Every Phase 2 scenario has full dated coverage, including late receipts.
+#[track_caller]
+fn plan_in_both_orders(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
+    let result = plan(snapshot)?;
+    let mut reversed = snapshot.clone();
+    reversed.calendars.reverse();
+    reversed.policies.reverse();
+    reversed.sources.reverse();
+    reversed.opening_stock.reverse();
+    reversed.demands.reverse();
+    reversed.supplies.reverse();
+    assert_ne!(&reversed, snapshot, "expected a change in input order");
+    let replay = plan(&reversed)?;
+    assert_eq!(normalize(&replay), normalize(&result));
+    assert_eq!(replay, result);
+
+    for row in &result.requirements {
+        let pegged: Decimal = result.pegs(row.id).map(|p| p.pegged_qty).sum();
+        assert_eq!(pegged, row.required_qty);
+        assert_eq!(row.covered_on_time_qty + row.covered_late_qty, pegged);
+        assert!(row.uncovered_qty.is_zero());
+    }
+    Ok(result)
+}
+
 fn assert_lots_fully_used(result: &PlanningResult) {
     for order in &result.planned_orders {
         let pegged: Decimal = result
@@ -870,9 +895,7 @@ fn row_18_foq_reuses_the_second_fixed_lot() -> Result<(), PlanError> {
     snapshot.policies[0].lot_sizing_rule = LotSizingRule::Foq;
     snapshot.policies[0].fixed_order_qty = Some(Decimal::TEN);
 
-    let result = plan(&snapshot)?;
-    snapshot.demands.reverse();
-    assert_eq!(plan(&snapshot)?, result);
+    let result = plan_in_both_orders(&snapshot)?;
     assert_eq!(result.planned_orders.len(), 2);
     let a = assert_order(
         &result.planned_orders[0],
@@ -914,9 +937,7 @@ fn row_19_poq_covers_the_peak_before_the_receipt() -> Result<(), PlanError> {
     snapshot.policies[0].lot_sizing_rule = LotSizingRule::Poq;
     snapshot.policies[0].period_order_days = Some(3);
 
-    let result = plan(&snapshot)?;
-    snapshot.demands.reverse();
-    assert_eq!(plan(&snapshot)?, result);
+    let result = plan_in_both_orders(&snapshot)?;
     assert_eq!(result.planned_orders.len(), 1);
     let lot = assert_order(
         &result.planned_orders[0],
@@ -965,9 +986,7 @@ fn row_20_sale_consumes_forecast_backward_then_forward() -> Result<(), PlanError
     snapshot.policies[0].forecast_consume_back_days = 3;
     snapshot.policies[0].forecast_consume_fwd_days = 1;
 
-    let result = plan(&snapshot)?;
-    snapshot.demands.reverse();
-    assert_eq!(plan(&snapshot)?, result);
+    let result = plan_in_both_orders(&snapshot)?;
     assert_eq!(result.requirements.len(), 2);
     assert!(result.requirement(&early).is_none());
     assert!(result.requirement(&near).is_none());
@@ -1000,9 +1019,7 @@ fn row_21_fulfilled_sale_consumes_only_common_forecast() -> Result<(), PlanError
     snapshot.demands[0].fulfilled_qty = 4.into();
     snapshot.policies[0].forecast_consume_fwd_days = 2;
 
-    let result = plan(&snapshot)?;
-    snapshot.demands.reverse();
-    assert_eq!(plan(&snapshot)?, result);
+    let result = plan_in_both_orders(&snapshot)?;
     assert_eq!(result.requirements.len(), 2);
     assert!(result.requirement(&shipped).is_none());
     assert_eq!(result.planned_orders.len(), 2);
@@ -1035,9 +1052,7 @@ fn row_22_rop_at_the_point_orders_one_fixed_lot_once() -> Result<(), PlanError> 
     policy.lot_sizing_rule = LotSizingRule::Foq;
     policy.fixed_order_qty = Some(6.into());
 
-    let result = plan(&snapshot)?;
-    snapshot.supplies.reverse();
-    assert_eq!(plan(&snapshot)?, result);
+    let result = plan_in_both_orders(&snapshot)?;
     assert_eq!(result.planned_orders.len(), 1);
     let order = &result.planned_orders[0];
     assert_eq!(order.trigger_kind, TriggerKind::RopTrigger);
@@ -1055,12 +1070,12 @@ fn row_22_rop_at_the_point_orders_one_fixed_lot_once() -> Result<(), PlanError> 
 
     // IP 11 is above the point. Back at IP 10, firming adds six open units.
     snapshot.opening_stock[0].free_qty = 9.into();
-    assert!(plan(&snapshot)?.planned_orders.is_empty());
+    assert!(plan_in_both_orders(&snapshot)?.planned_orders.is_empty());
     snapshot.opening_stock[0].free_qty = 8.into();
     let mut firm = SnapshotBuilder::default();
     firm.commitment(&item, order.quantity, 2, OrderType::Purchase);
     snapshot.supplies.extend(firm.build().supplies);
-    assert!(plan(&snapshot)?.planned_orders.is_empty());
+    assert!(plan_in_both_orders(&snapshot)?.planned_orders.is_empty());
     Ok(())
 }
 
@@ -1081,9 +1096,7 @@ fn row_23_rop_min_max_preserves_late_coverage_without_a_second_refill() -> Resul
     policy.safety_stock_qty = 9.into();
 
     // IP is 10 - 3 = 7 before assigning the future need.
-    let result = plan(&snapshot)?;
-    snapshot.demands.reverse();
-    assert_eq!(plan(&snapshot)?, result);
+    let result = plan_in_both_orders(&snapshot)?;
     assert_eq!(result.planned_orders.len(), 1);
     let order = &result.planned_orders[0];
     assert_eq!(order.trigger_kind, TriggerKind::RopTrigger);
@@ -1116,9 +1129,7 @@ fn safety_stock_scenario(policy: SafetyStockPolicy) -> Result<PlanningResult, Pl
     bin.free_qty = 4.into();
     snapshot.opening_stock.push(bin);
 
-    let result = plan(&snapshot)?;
-    snapshot.opening_stock.reverse();
-    assert_eq!(plan(&snapshot)?, result);
+    let result = plan_in_both_orders(&snapshot)?;
     assert_eq!(result.requirements.len(), 1);
     let row = assert_coverage(&result, &sale, 0, 8, [8, 0, 0], Some(0), false);
     assert_pegs(&result, row, &[(&stock, 8, OnHand, None)]);
@@ -1136,7 +1147,7 @@ fn safety_stock_scenario(policy: SafetyStockPolicy) -> Result<PlanningResult, Pl
     let mut firm = SnapshotBuilder::default();
     firm.commitment(&item, 3, 2, OrderType::Purchase);
     snapshot.supplies.extend(firm.build().supplies);
-    let pending = plan(&snapshot)?;
+    let pending = plan_in_both_orders(&snapshot)?;
     assert!(pending.planned_orders.is_empty());
     assert!(
         pending
@@ -1168,18 +1179,6 @@ fn row_25_hard_safety_stock_reports_the_breach_and_recovery_separately() -> Resu
         Some(2),
     );
     Ok(())
-}
-
-fn plan_in_both_orders(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
-    let result = plan(snapshot)?;
-    let mut reversed = snapshot.clone();
-    reversed.calendars.reverse();
-    reversed.policies.reverse();
-    reversed.sources.reverse();
-    reversed.demands.reverse();
-    reversed.supplies.reverse();
-    assert_eq!(plan(&reversed)?, result);
-    Ok(result)
 }
 
 #[test]
@@ -1354,7 +1353,7 @@ fn row_29_existing_supply_through_fenced_availability_prevents_explosion() -> Re
         if arrival == 2 {
             assert!(result.actions.is_empty());
             s.policies[0].planning_time_fence_days = 0;
-            assert_eq!(plan(&s)?, result);
+            assert_eq!(plan_in_both_orders(&s)?, result);
         }
     }
     Ok(())
