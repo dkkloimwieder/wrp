@@ -6,6 +6,11 @@ edition.workspace = true
 [features]
 test-util = []
 
+[[bench]]
+name = "plan"
+harness = false
+required-features = ["test-util"]
+
 [dependencies]
 chrono.workspace = true
 rust_decimal.workspace = true
