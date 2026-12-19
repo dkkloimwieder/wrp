@@ -354,7 +354,7 @@ CREATE INDEX mrp_action_run_idx ON mrp_action_message (mrp_run_id, action, item_
   * Work backward from `need_date` through `gr_processing_days` $\to$ `receipt_date`, then `lead_time_days` $\to$ `required_release_date`.
   * Define `next_working_day(d)` as **inclusive** when `d` is open.
   * If `required_release_date < as_of_date`, flag `past_due = true`, emit `past_due_release`, and forward-schedule from `release_date = next_working_day(as_of_date)` to compute `receipt_date` and `available_date`.
-  * **Child requirement need dates:** Always **`release_date`** (the attainable production start or transfer dispatch day)—*never* the finished-item `available_date`. Existing work-order inputs use their scheduled operation need date; downstream consumers use post-processing availability.
+  * **Child requirement need dates:** Always **`release_date`** (the attainable production start or transfer dispatch day)—*never* the finished-item `available_date`. Existing work-order inputs use their scheduled operation need date for both netting and delay propagation; downstream consumers use post-processing availability.
 * **Overdue Supply:** An open receipt with `scheduled_date < as_of_date` and no revised ETA is marked `supply_uncertain = true` (`effective_avail_date = NULL` / `Unknown`); it never enters the dated on-time queue.
 * **Positive-Feasibility Lot Sizing & Precision:**
   * Validate every active `item_source` before netting. When `order_multiple` ($\mu$) is set, compute positive lower bound $L_+ = \max(\mu, \lceil \text{min}/\mu \rceil \mu)$ and upper bound $U = \lfloor \text{max}/\mu \rfloor \mu$ (when `max` is set); reject $U = 0$ or $L_+ > U$.
@@ -396,9 +396,11 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
    * **`transfer` proposals:** Emit one origin dispatch requirement (`planned_transfer_order`) at `src_site_location_id` on **`release_date`**, preserving `demand_pool_id` and setting `enables_supply = ('planned_order', proposal.id)`.
 
 ### 4.4 Actual-Dependency Delay Propagation & Uncertain-Peg Reconciliation (`mrp-core`)
-1. **Memoized DFS Over Actual Edges:** For every supply occurrence (`work_order`, `transfer_awaiting_dispatch`, `commitment`, `planned_order`), compute `projected_available_date` by traversing its actual enabling `mrp_requirement`s and their `mrp_pegging`s—completely independent of the current sourcing DAG:
+1. **Memoized DFS Over Actual Edges:** For every supply occurrence (`work_order`, `transfer_awaiting_dispatch`, `commitment`, `planned_order`), compute `projected_available_date` by traversing its actual enabling `mrp_requirement`s and their `mrp_pegging`s—completely independent of the current sourcing DAG.
+   For an existing work order, input lateness is `max(0, projected coverage date - scheduled operation need date)` on the producing site's working calendar. An input available on or before its need date adds no delay. Shift scheduled completion by the largest input lateness and apply receiving time once. Respect the attainable start, remaining duration and fixed receipt floor. Unknown input coverage gives unknown completion.
+   For proposed orders, commitments and transfers awaiting dispatch, use the latest input date in the following formula.
    $$\text{projected\_available} = \max\!\Big(\text{fixed\_receipt\_floor},\; \text{add\_gr\_days}\!\big(\text{add\_run\_days}(\max(\text{attainable\_start},\; \max_{i} \text{input}_i.\text{projected\_coverage}),\; \text{remaining\_run\_days}),\; \text{gr\_days}\big)\Big)$$
-   using each step's calendar and frozen/extracted timing for historic jobs and commitments. Purchases, on-hand stock, and `transfer_in_transit` anchor directly.
+   Use each step's calendar and frozen/extracted timing for historic jobs and commitments. Purchases, on-hand stock, and `transfer_in_transit` anchor directly.
 2. **Cycle Detection & Strict `Unknown` Propagation:** Maintain an active `visiting` stack; on a cycle in actual assignments, break it, return `Unknown` (`NULL`), and emit `dependency_cycle`. If *any* unit of a requirement is uncovered (`uncovered_qty > 0`), its `projected_coverage_date` is `NULL` (`Unknown`), never `max(known_dates)`.
 3. **Final Reconciliation Pass (Post-Propagation):** Classify every peg into three mutually exclusive buckets:
    * `known_on_time`: `!supply_uncertain` and (on-hand `effective_avail_date IS NULL` OR `effective_avail_date <= need_date`).

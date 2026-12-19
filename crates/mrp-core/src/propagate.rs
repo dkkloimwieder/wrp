@@ -7,8 +7,8 @@ use rust_decimal::Decimal;
 
 use crate::{
     Action, ActionMessage, ActionTarget, EnabledSupply, ItemSource, OrderType, Pegging, PlanError,
-    PlannedOrder, PlanningResult, PlanningSnapshot, PoolNodeKey, ReqId, SourceType, SupplyKind,
-    SupplyOccurrence, SupplyRef, net, qty,
+    PlannedOrder, PlanningResult, PlanningSnapshot, PoolNodeKey, ReqId, Requirement, SourceType,
+    SupplyKind, SupplyOccurrence, SupplyRef, net, qty,
     schedule::{CalendarIndex, add_gr_days, add_run_days},
 };
 
@@ -74,7 +74,7 @@ enum Timing<'a> {
 
 struct Supply<'a> {
     timing: Timing<'a>,
-    inputs: Vec<ReqId>,
+    inputs: Vec<&'a Requirement>,
 }
 
 fn enabled_key(enabled: &EnabledSupply) -> SupplyRef {
@@ -169,13 +169,13 @@ fn index<'a>(
             && let Some(supply) = supplies.get_mut(&enabled_key(enabled))
         {
             // An in-scope dispatch can enable an out-of-scope transfer.
-            supply.inputs.push(row.id);
+            supply.inputs.push(row);
         }
     }
     // A job's inputs can belong to different graph nodes. Visit them by
     // their business lineage so node visitation cannot choose a cycle target.
     for supply in supplies.values_mut() {
-        supply.inputs.sort_by_key(|id| &requirement_keys[id]);
+        supply.inputs.sort_by_key(|row| &requirement_keys[&row.id]);
     }
     for (i, peg) in result.peggings.iter().enumerate() {
         let Some(row) = assignments.get_mut(&peg.requirement_id) else {
@@ -279,7 +279,7 @@ fn walk(
                     let inputs = supplies[key]
                         .inputs
                         .iter()
-                        .flat_map(|id| &assignments[id].pegs);
+                        .flat_map(|row| &assignments[&row.id].pegs);
                     for &i in inputs.rev() {
                         let child = &pegs[i].supply;
                         if visiting.contains(child) {
@@ -302,14 +302,13 @@ fn walk(
                         continue;
                     }
                     let supply = &supplies[key];
-                    let latest = supply
+                    let inputs = supply
                         .inputs
                         .iter()
-                        .map(|id| assignments[id].coverage(pegs, &dates))
-                        .max();
-                    let projected = supply.timing.project(latest, as_of, calendars)?;
+                        .map(|row| (row.need_date, assignments[&row.id].coverage(pegs, &dates)));
+                    let projected = supply.timing.project(inputs, as_of, calendars)?;
                     // Only dependent supplies can have a late component.
-                    if latest.is_some() && supply.timing.late_or_unknown(projected) {
+                    if !supply.inputs.is_empty() && supply.timing.late_or_unknown(projected) {
                         delayed.insert(key);
                     }
                     dates.insert(key.clone(), projected);
@@ -396,23 +395,23 @@ impl Timing<'_> {
         }
     }
 
-    // None means no enabling requirements. Immediate means actual inputs, all in stock.
     fn project(
         &self,
-        latest: Option<Projected>,
+        inputs: impl ExactSizeIterator<Item = (NaiveDate, Projected)>,
         as_of: NaiveDate,
         calendars: &CalendarIndex<'_>,
     ) -> Result<Projected, PlanError> {
-        if latest == Some(Projected::Unknown) {
-            return Ok(Projected::Unknown);
-        }
-        let input_date = latest.and_then(Projected::date);
         match self {
             Self::Planned {
                 order,
                 source,
                 gr_days,
             } => {
+                let latest = inputs.map(|(_, date)| date).max();
+                if latest == Some(Projected::Unknown) {
+                    return Ok(Projected::Unknown);
+                }
+                let input_date = latest.and_then(Projected::date);
                 let Some(start) = input_date.filter(|&date| date > order.release_date) else {
                     return Ok(Projected::On(order.available_date));
                 };
@@ -426,13 +425,13 @@ impl Timing<'_> {
                 if uncertain {
                     return Ok(Projected::Unknown);
                 }
-                if latest.is_none() {
+                if inputs.len() == 0 {
                     return Ok(date.map_or(Projected::Unknown, Projected::On));
                 }
                 // Keep the original floor and honor a later revised ETA so propagation
                 // never promises availability earlier than netting did.
                 let floor = receipt.available_date.max(date);
-                existing(receipt, floor, input_date, as_of, calendars)
+                existing(receipt, floor, inputs, as_of, calendars)
             }
         }
     }
@@ -441,7 +440,7 @@ impl Timing<'_> {
 fn existing(
     receipt: &SupplyOccurrence,
     floor: Option<NaiveDate>,
-    input_date: Option<NaiveDate>,
+    inputs: impl Iterator<Item = (NaiveDate, Projected)>,
     as_of: NaiveDate,
     calendars: &CalendarIndex<'_>,
 ) -> Result<Projected, PlanError> {
@@ -469,15 +468,41 @@ fn existing(
     };
     let release = calendars.site(origin)?;
     let start = release.next_working_day(receipt.start_date.unwrap_or(as_of).max(as_of))?;
-    let ready = input_date.unwrap_or(start).max(start);
+    let mut ready = start;
+    let mut delay = 0;
+    for (need, coverage) in inputs {
+        let available = match coverage {
+            Projected::Unknown => return Ok(Projected::Unknown),
+            Projected::Immediate => continue,
+            Projected::On(date) => date,
+        };
+        if receipt.kind != SupplyKind::WorkOrder {
+            ready = ready.max(available);
+        } else if available > need {
+            // An operation can start partway through the job. Count only
+            // working days lost at that operation, keeping the largest slip.
+            let mut operation = release.next_working_day(need)?;
+            let mut late = 0;
+            while operation < available {
+                operation = release.add_working_days(operation, 1)?;
+                late += 1;
+            }
+            delay = delay.max(late);
+        }
+    }
     let Some(days) = receipt.remaining_run_days else {
         // Without a duration only an undelayed floor is defensible.
         return Ok(floor
-            .filter(|_| ready == start)
+            .filter(|_| ready == start && delay == 0)
             .map_or(Projected::Unknown, Projected::On));
     };
     let destination = calendars.site(dest)?;
-    let arrival = add_run_days(kind, &release, &destination, ready, days)?;
+    let mut arrival = add_run_days(kind, &release, &destination, ready, days)?;
+    if delay > 0 {
+        // The attainable start may already account for some of the delay.
+        let scheduled = receipt.fixed_receipt_date.unwrap_or(arrival);
+        arrival = arrival.max(destination.add_working_days(scheduled, delay)?);
+    }
     let available = add_gr_days(&destination, arrival, receipt.gr_processing_days)?;
     Ok(Projected::On(
         floor.map_or(available, |date| date.max(available)),

@@ -341,7 +341,7 @@ fn work_starts_no_earlier_than_day_zero_and_waits_for_every_input() -> Result<()
 }
 
 #[test]
-fn on_time_operation_input_can_still_delay_projected_completion() -> Result<(), PlanError> {
+fn on_time_operation_input_keeps_scheduled_completion() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let product = b.item("product");
     let part = b.item("part");
@@ -351,19 +351,47 @@ fn on_time_operation_input_can_still_delay_projected_completion() -> Result<(), 
     let input = b.work_order_input(&job, &part, 1, 2);
     b.po(&part, 1, 2);
     let sale = b.sale(&product, 1, 4);
-    let result = project(&b.build())?;
+    let mut snapshot = b.build();
+    let result = project(&snapshot)?;
     assert_dated(&result, &input, 2, false);
-    assert_dated(&result, &sale, 6, true);
-    assert_eq!(result.actions.len(), 2);
-    assert_eq!(result.actions_by_kind(Action::Expedite).count(), 1);
+    assert_dated(&result, &sale, 4, false);
+    assert!(result.actions.is_empty());
+
+    snapshot.supplies[1].fixed_receipt_date = Some(day(1));
+    snapshot.supplies[1].available_date = Some(day(1));
+    assert_dated(&project(&snapshot)?, &sale, 4, false);
+    Ok(())
+}
+
+#[test]
+fn late_operation_input_shifts_completion_by_only_its_working_day_delay() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let product = b.item("product");
+    let part = b.item("part");
+    b.buy(&product, 20);
+    b.buy(&part, 20);
+    let job = b.work_order(&product, 1, 0, 4, Some(4));
+    let input = b.work_order_input(&job, &part, 1, 2);
+    b.po(&part, 1, 3);
+    let sale = b.sale(&product, 1, 4);
+    let mut snapshot = b.build();
+    let result = project(&snapshot)?;
+    assert_dated(&result, &input, 3, true);
+    assert_dated(&result, &sale, 5, true);
     assert_late_component(
         &result.actions[0],
         work_target(&job),
         &product,
         4,
-        Some(6),
+        Some(5),
         1,
     );
+
+    // One working day moves Friday completion to Monday, then receiving takes Tuesday.
+    snapshot.calendars[0].workday_mask = 0b001_1111;
+    snapshot.supplies[0].gr_processing_days = 1;
+    snapshot.supplies[0].available_date = Some(day(7));
+    assert_dated(&project(&snapshot)?, &sale, 8, true);
     Ok(())
 }
 
@@ -386,7 +414,7 @@ fn later_on_time_input_does_not_hide_a_delayed_work_order() -> Result<(), PlanEr
     let result = project(&b.build())?;
     assert_dated(&result, &first, 2, true);
     assert_dated(&result, &second, 3, false);
-    assert_dated(&result, &sale, 7, true);
+    assert_dated(&result, &sale, 6, true);
     assert_eq!(result.actions.len(), 3);
     assert_eq!(result.actions_by_kind(Action::Expedite).count(), 2);
     assert_late_component(
@@ -394,7 +422,7 @@ fn later_on_time_input_does_not_hide_a_delayed_work_order() -> Result<(), PlanEr
         work_target(&job),
         &product,
         4,
-        Some(7),
+        Some(6),
         1,
     );
     Ok(())

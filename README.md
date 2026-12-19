@@ -167,7 +167,7 @@ Day 0 is the local planning date at `snapshot_at`. Admission, extraction and con
 - Engineering holds. Items awaiting an engineering definition can use existing supply. The engine holds unassigned demand without generating orders from a generic BOM.
 - Manual planning. Method `none` uses existing supply and reports shortages without automatic orders.
 - Uncertain supply. A missing date or an overdue receipt without a credible revision prevents dependable coverage. A hard reservation still blocks replacement, and reserved inspection stock triggers `blocked_reservation`.
-- Delay propagation. The latest input limits each dependent start. The engine adds remaining production or transit time and receiving time, then reports cycles as `dependency_cycle` with unknown dates.
+- Delay propagation. For existing work orders, the largest input delay against its scheduled operation need date shifts completion on the plant calendar. Other dependent orders wait for the latest input before starting. The engine applies receiving time once and reports cycles as `dependency_cycle` with unknown dates.
 - Reconciliation. Uncovered demand includes both unassigned quantities and uncertain pegs. Late or uncovered units put demand at risk, and any uncovered unit makes the full coverage date unknown.
 - Acceptance. A planner can accept any current proposal independently. The engine freezes the lot and its actual component or dispatch requirements, then uses them on later runs.
 - Conversion. Each firm commitment creates one operational order. Retries return that order, and subsequent runs use its remaining balances instead of the commitment.
@@ -334,8 +334,8 @@ These rules fill gaps in the documents or select how to implement a broader rule
 | 10 | Distant receipts | Extraction retains open receipts beyond the cutoff for review. The planner issues no excess advice for unused balances beyond the cutoff. | none |
 | 11 | Uncertain balances | If the pool generates a proposal or leaves demand unassigned, unused uncertain supply gets `review_displaced_receipt`. Otherwise it gets `excess_within_horizon`. | none |
 | 12 | Engineering and reservations | The planner excludes uncertain hard assignments from `engineering_hold`. Those units still count as uncovered. | coverage, allocation |
-| 13 | Unknown duration | If an input delays a job beyond its attainable start and remaining duration is unknown, the completion date becomes unknown. | dates, coverage |
-| 14 | Earliest projection | For existing supply with dependencies, the later of original and revised availability sets the earliest projected date. Both include processing time. | dates, coverage |
+| 13 | Unknown duration | If an input delays its scheduled operation and the work order's remaining duration is unknown, completion becomes unknown. An on-time input preserves the scheduled date. | dates, coverage |
+| 14 | Earliest projection | For existing supply with dependencies, the later of original and revised availability sets the earliest projected date. Both include processing time. A work order's operation delays shift its scheduled completion only once, even if the attainable start has already moved. | dates, coverage |
 | 15 | Component warning | A late or unknown projection for dependent supply triggers `late_component`. The engine reports a cycle with `dependency_cycle` and can omit a separate component warning there. | none |
 | 17 | Rounding uncertainty | If intermediate precision loss makes the final rounding direction uncertain near a midpoint, component arithmetic returns an error. A positive requirement cannot round to zero. | quantities |
 | 18b | Remaining quantity | If purchase receipts or sales fulfillment exceed the ordered quantity, extraction sets the remaining line quantity to zero. | quantities, coverage |
