@@ -39,6 +39,8 @@ If a named receipt leaves another release short of its active reservations, the 
 Use WAMN posting transactions for inventory history, business line links, reversals and transfer receipts.
 Make sure that allocations match item, site and pool and fit both remaining supply and remaining demand.
 Extraction and posting use `base_quantity` for allocations. An incompatible unit or inexact product produces an error with the allocation number and ID.
+For a partial reservation transfer, both the transferred quantity and the remainder must convert exactly.
+The posting commands sum converted quantities with PostgreSQL `numeric` so allocation ID order cannot affect reservation totals.
 
 ## Keep the module boundaries
 
@@ -66,7 +68,7 @@ The planner cannot recover rows that the caller omits.
 - Future dates. Include buckets and sales through `calc_horizon_date + forecast_consume_back_days`. Later sales can consume earlier buckets and prefer nearer ones.
 - Demand. Default 41 keeps positive residual forecasts on their original dates from `as_of_date - forecast_consume_back_days` through `calc_horizon_date`. Older and later buckets only affect matching. Zero buckets, project forecasts and fulfilled sales add no demand.
 - Reservations. Database extraction withholds stock for sales beyond the cutoff. If a direct caller supplies an explicit hard allocation for a later sale, the planner retains that requirement and its assignment.
-- Work orders. If a future job supplies current demand through a hard allocation, include its outstanding inputs and their reservations.
+- Future orders. From current demand, follow matched hard allocations through work orders and transfers awaiting dispatch. Include outstanding inputs and reservations at every level. Goods in transit need no further origin stock.
 
 ## Preserve output and quantities
 
@@ -117,6 +119,7 @@ The [current retry test](../crates/wamn-mrp/tests/accept.rs) starts with a commi
 
 - Timezone. Which timezone belongs in `mrp_planning_control.planning_timezone`? A change affects later reads and conversions. Does historical replay require a copy on each run?
 - Locks. Which WAMN commands share the advisory lock key or lock the same operational rows? Which lock order prevents conflicts?
+- Missing runs. [Migration 0007](../migrations/0007_output_insert_guards.sql) defers six foreign keys until commit so the insert guard reports `MR001` for a missing run. With immediate foreign keys, PostgreSQL reports `23503` for a missing run before the guard runs. Which error does WAMN expect?
 - Arrival estimates. A revised ETA is an updated physical arrival estimate. The stand-in lacks this column. Which WAMN source can supply a credible `revised_eta` before the planner adds receiving time?
 - Business keys. A durable key preserves business identity across database copies. If database identifiers change, which commitment number stays stable? Which item, site, order, line and release numbers stay stable?
 - Quantities. Which unit stores inventory balances? What precision preserves exact base quantities after conversion?

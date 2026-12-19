@@ -7,7 +7,7 @@ Material requirements planning (MRP) determines what to buy, make or move and on
 ## Status
 
 This proof of concept (POC) implements Phase 1 and Phase 2 of the [MRP document](docs/plan/wamn_mrp_v2_3.md). Phase 3 and WASM fall outside its scope. PostgreSQL tables stand in for the [WAMN base catalog](docs/plan/wamn_schema_v0_101.md).
-The gate passes all 738 tests. The [regression suite](#regression-suite) covers 29 numbered scenarios and the fixes from the first external review.
+All 749 workspace tests pass. The [regression suite](#regression-suite) covers 29 numbered scenarios and the fixes from the first external review and its follow-up.
 
 ## Quick start
 
@@ -166,7 +166,7 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Purchases. The vendor calendar controls lead time (time from release to receipt). If the vendor lacks a calendar, the destination site supplies one.
 - Production. Each new order creates component demand at its attainable start on the plant calendar. Isolated components retain the parent pool. Other components use the common pool.
 - Existing jobs. The engine reads remaining good output and open operation inputs, including manual lines. It never rebuilds those inputs from the current BOM.
-- Future jobs. If a hard allocation assigns future output to demand inside the calculation horizon, extraction keeps the job's remaining inputs and their reservations.
+- Future jobs. From demand inside the calculation horizon, extraction follows matched hard allocations through every work order and transfer awaiting dispatch. It keeps the outstanding inputs and their reservations at each level.
 - Transfers. The source calendar controls dispatch, transit uses elapsed days and the destination calendar controls receipt. A zero-day transfer needs a shared working day within the 366-day search limit.
 - Transfer demand. Only units awaiting dispatch need origin stock, in the same pool on the dispatch date. A transfer from outside a simulation scope needs no local origin supply.
 - Scheduling. The engine works backward from need through destination processing and lead time. A required order start before Day 0 triggers `past_due_release` and forward scheduling from Day 0.
@@ -175,11 +175,13 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Lot sizes. A lot is one order quantity. Lot-for-lot (`l4l`) covers the remaining shortage subject to minimum, maximum and multiple constraints.
 - Splitting. The engine rejects impossible positive lot sizes before netting. It splits large orders into legal lots and reuses surplus on its availability date.
 - Components. Gross demand includes a scrap allowance for expected loss. The engine multiplies before division and rounds each final requirement half-up once to six decimal places.
+- Consumption. Actual consumption includes scrap. The planner applies no second allowance to frozen gross inputs.
 - Phantoms. A phantom is a nonstock assembly. Its components inherit its need date and supply link without an intermediate order.
 - Engineering holds. Items awaiting an engineering definition can use existing supply. The engine holds unassigned demand without generating orders from a generic BOM.
 - Manual planning. Method `none` uses existing supply and reports shortages without automatic orders.
 - Uncertain supply. A missing date or an overdue receipt without a credible revision prevents dependable coverage. A hard reservation still blocks replacement, and reserved inspection stock triggers `blocked_reservation`.
 - Delay propagation. For existing work orders, the planner measures each input against its scheduled operation need date on the plant calendar. Only the largest delay shifts scheduled completion.
+- Production time. Even without material inputs, the planner adds the known remaining duration to the earliest attainable work order start. It adds receiving time once and respects the later of original and revised availability.
 - Other dependencies. Proposed orders, commitments and transfers awaiting dispatch use the latest input date. The engine applies receiving time once and reports cycles as `dependency_cycle` with unknown dates.
 - Reconciliation. Uncovered demand includes both unassigned quantities and uncertain pegs. Late or uncovered units put demand at risk, and any uncovered unit makes the full coverage date unknown.
 - Acceptance. A planner can accept any current proposal independently. The engine freezes the lot and its actual component or dispatch requirements, then uses them on later runs.
@@ -196,7 +198,8 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Safety stock. This reserve targets a minimum free balance in the common pool after demand. Soft policy requests a refill without a shortage, and hard policy also reports the dated shortfall and recovery.
 - Reserve refills. The planner counts dependable receipts through the attainable refill date once. Hard safety stock reports include items on engineering hold.
 - Time fence. This interval blocks new releases before Day 0 plus the configured calendar days. Existing orders stay in place and lateness still uses the original need date.
-- Expedite and defer. The engine subtracts processing time from the earliest assigned need to suggest an earlier or later receipt. It leaves assignments and coverage intact.
+- Expedite and defer. The engine subtracts processing time from the earliest assigned need, including hard reservations, to suggest a receipt date. It leaves assignments and coverage intact.
+- Deferral dates. The destination calendar and receiving time determine availability after a deferral. From that day, the deferred units can support the hard safety stock floor again.
 - Dampeners. A dampener suppresses small date changes. Only shifts beyond the directional threshold in calendar days trigger advice, at most once per eligible receipt or release.
 - Excess. The engine reports unused receipts inside the calculation horizon. After delay propagation, it highlights better alternatives for review without moving assignments or cancelling orders.
 
@@ -205,13 +208,13 @@ Include matching sales and buckets through the calculation cutoff plus each poli
 
 ## Regression suite
 
-The gate passes 405 tests in `mrp-core` and 333 in `wamn-mrp`, including five documentation tests. It reports zero failures and zero ignored tests.
-The first review added 48 tests across these groups.
+`cargo test --workspace` passes 407 tests in `mrp-core` and 342 in `wamn-mrp`, including five documentation tests. It reports zero failures and zero ignored tests.
+The first review added 48 tests. The seven follow-up fixes added 10 more across the same groups.
 
-- Planning. `plan`, `propagate` and `regression` cover refill priority, operation delays, deferrals that protect safety stock and displaced receipts after acceptance.
-- Extraction. `extract_horizon`, `extract_orders` and `extract_work_orders` cover nested POQ windows, forecast history and future work orders.
-- Posting and allocation. `ops` and `extract_allocations` cover reservations across releases and exact unit conversion.
-- Production. `regression_db` covers unstarted converted orders and future jobs that supply current sales.
+- Planning. `plan` and `propagate` cover refill priority, stock for overdue operations and production time without material inputs. `regression` covers deferrals across weekends, safety stock until deferred availability and displaced receipts after acceptance.
+- Extraction. `extract_horizon` and `extract_orders` cover nested POQ windows and forecast history. `extract_work_orders` covers rejection of future inputs that round to zero, including inputs with cancelled reservations.
+- Posting and allocation. `ops` covers reservations across releases, exact reservation splits and totals independent of allocation ID order. `extract_allocations` covers unit conversion and the difference between transfers awaiting dispatch and goods in transit.
+- Production. `regression_db` covers unstarted converted orders with and without inputs. It also follows shortages through multiple future jobs that supply a current sale.
 - Run control. `publish` covers timezone changes and lock loss. Four documentation tests in `run.rs` make sure that production callers cannot compile code that bypasses `run()`.
 - Schema. `schema_sites`, `schema_order_types` and `schema_mrp` cover site references, frozen order fields and output insert guards.
 
@@ -348,7 +351,7 @@ The affects column lists planning effects. Advice alone changes no assignments o
 - Default 11. Decide which unused uncertain receipts warrant review instead of an excess message.
 - Default 12. Decide whether a blocked reservation also needs an engineering hold message.
 - Default 13. If the remaining duration is unknown, decide whether an input delay must make completion unknown.
-- Default 14. Decide whether an earlier revised arrival can advance a dependent receipt.
+- Default 14. Decide whether an earlier revised arrival can advance a dependent receipt. Decide whether stock for an overdue operation counts as late from the input need date to Day 0.
 - Default 15. Decide whether an unknown projection warrants the same warning as a known delay.
 - Default 17. Decide whether to reject ambiguous rounding or require higher precision for such cases.
 - Default 18a. Decide whether to allow receipts and fulfillment above the ordered quantity.
@@ -381,7 +384,7 @@ The MRP document or an explicit user decision sets these rules.
 | ---: | --- | --- | --- |
 | 1 | Demand priority | Extraction assigns external demand priority zero. After hard reservations, the planner sorts by need date, ascending priority and stable identity. | allocation |
 | 3 | Overdue supply | An open physical receipt before Day 0 without a credible revised arrival date counts as uncertain. Reservations remain, but free uncertain units neither prevent replacement nor increase inventory position. | dates, coverage, allocation, quantities |
-| 4 | Base units | Extraction converts each quantity to the family base unit before aggregation. For allocations, extraction and postings require compatible units and exact conversion or report the line number and ID. | quantities, allocation |
+| 4 | Base units | Extraction converts quantities to the family base unit before aggregation. Allocations require compatible units and exact conversion, including both the transferred quantity and the remainder of a split reservation. | quantities, allocation |
 | 16 | Conservation | Internal assertions panic on a violation of supply or demand totals. Invalid inputs and arithmetic failures return errors. | none |
 | 23 | Phase 2 decisions | The user approved the time fence and advice rules in `wrp-46r.5` and scenarios 18 through 29 in `wrp-46r.7`. Defaults 39 through 47 give the details. | quantities, dates, coverage, allocation, commitments |
 | 24 | Storage precision | Intermediate calculations retain extra precision. If a quantity cannot fit `numeric(18, 6)` exactly, `wamn-mrp` rejects the result and names the column and value. | quantities |
@@ -413,8 +416,8 @@ These rules fill gaps in the documents or select how to implement a broader rule
 | 10 | Distant receipts | Extraction retains open receipts beyond the cutoff for review. The planner issues no excess advice for unused balances beyond the cutoff. | none |
 | 11 | Uncertain balances | If the pool generates a proposal or leaves demand unassigned, unused uncertain supply gets `review_displaced_receipt`. Otherwise it gets `excess_within_horizon`. | none |
 | 12 | Engineering and reservations | The planner excludes uncertain hard assignments from `engineering_hold`. Those units still count as uncovered. | coverage, allocation |
-| 13 | Unknown duration | Unknown input coverage makes completion unknown. If remaining duration is unknown, a delay at any operation makes completion unknown, but on-time inputs preserve the fixed date. | dates, coverage |
-| 14 | Earliest projection | Existing work orders use the later of attainable completion and scheduled completion plus the largest operation delay in working days. The planner adds receiving time once and never projects dependent supply before the later of original and revised availability. | dates, coverage |
+| 13 | Unknown duration | Unknown input coverage makes completion unknown. Without a known duration, an input delay makes completion unknown, but on-time inputs or no inputs preserve the scheduled date. | dates, coverage |
+| 14 | Earliest projection | For operation delays, opening stock counts as available on Day 0, like a receipt usable that day. Work orders use the later of attainable completion and scheduled completion plus the largest delay in working days. | dates, coverage |
 | 15 | Component warning | A late or unknown projection for dependent supply triggers `late_component`. The engine reports a cycle with `dependency_cycle` and can omit a separate component warning there. | none |
 | 17 | Rounding uncertainty | If intermediate precision loss makes the final rounding direction uncertain near a midpoint, component arithmetic returns an error. A positive requirement cannot round to zero. | quantities |
 | 18b | Remaining quantity | If purchase receipts or sales fulfillment exceed the ordered quantity, extraction sets the remaining line quantity to zero. | quantities, coverage |
@@ -425,12 +428,12 @@ These rules fill gaps in the documents or select how to implement a broader rule
 | 29 | Intercompany transfers | For transfers between subsidiaries, conversion creates one transfer order. The commitment retains the intercompany flag, and both the catalog and the stand-in omit it from `transfer_order`. | commitments |
 | 32b | Commitment ties | A commitment lacks a business number, so extraction uses its UUID as the key. | allocation, commitments |
 | 33 | Boundary dates | Extraction schedules from the display boundary and the next day, carrying both bounds and each POQ extension through parent routes. The cutoff includes the first bound and all dates before the second bound. | dates, quantities |
-| 34 | Partial consumption | Remaining input equals `max(0, expected_quantity × (1 + scrap_allowance_rate) - consumed_quantity)`. Actual consumption includes scrap, and frozen gross inputs incur no second allowance. | quantities |
-| 35 | Incompatible units | Extraction rejects incompatible units on outstanding inputs through the cutoff and names the line. Beyond the cutoff, it also rejects them on inputs that allocations reference or jobs need to fill current hard allocations. | quantities, coverage, allocation |
+| 34 | Partial consumption | Remaining input equals `max(0, expected_quantity × (1 + scrap_allowance_rate) - consumed_quantity)`. If a positive input rounds to zero in base units, extraction rejects it for every retained job, including future jobs. | quantities |
+| 35 | Incompatible units | Extraction rejects incompatible units on outstanding inputs through the cutoff and names the line. Beyond the cutoff, this covers inputs with allocation references and inputs at every level of a hard allocation chain serving current demand. | quantities, coverage, allocation |
 | 39b | Fixed lots | FOQ counts actual split quantities. If a target of ten yields two legal lots of six, one repetition covers eleven. | quantities |
 | 42 | Reorder timing | ROP counts demand due through Day 0 and excludes uncertain receipts, undated receipts and arrivals beyond the calculation horizon. It schedules the earliest feasible release from Day 0 subject to calendars and the fence, without a separate refill. | quantities, dates, coverage |
 | 43 | Reserve priority | Before component planning, a refill takes the priority and rank of its first regular demand for the entire lot. Only pure reserve refills rank last at equal date and priority. | quantities, dates, coverage, allocation |
-| 44b | Advice details | Hard reservations can guide the suggested date, but only free units support the hard safety stock floor. The planner suppresses a deferral if it and earlier recommendations together breach the floor between original availability and the day the deferred units become usable. The check excludes that last day. | dates, quantities, coverage |
+| 44b | Advice details | Only free units support the hard floor, and the planner accounts for earlier deferrals. If a deferral breaches the floor from original availability through the day before deferred availability, the planner suppresses it. | dates, quantities, coverage |
 | 45a | Forecast history | Matching uses the full bucket history and all eligible dated sales, including fulfilled sales. Cumulative fulfillment goes to closed releases first, then open releases in schedule order, then the line remainder. | quantities, dates |
 | 45b | Forecast cutoff | Matching includes sales and buckets through `calc_horizon_date + forecast_consume_back_days` so later sales prefer nearer buckets. Only residual buckets from `as_of_date - forecast_consume_back_days` through `calc_horizon_date` create forecast requirements. | quantities, dates |
 | 46a | Displaced receipts | If a reliable receipt precedes a delayed proposal or commitment with a late or uncertain peg, the planner issues `review_displaced_receipt`. Unknown projected dates sort last, and equal dates keep `excess_within_horizon`. | none |
@@ -442,9 +445,9 @@ These entries cover current limits and the former Phase 2 restriction.
 
 | No. | Default | Behavior | Affects |
 | ---: | --- | --- | --- |
-| 5 | Posting scope | `ops.rs` posts purchase receipts and builds directly to balances without an `inv_trx` ledger or build documents. If a posting encounters an invalid allocation quantity or unit, the transaction rolls back. | quantities, allocation |
+| 5 | Posting scope | `ops.rs` posts purchase receipts and builds directly to balances without an `inv_trx` ledger or build documents. After exact conversion of each reservation, postings use PostgreSQL `numeric` sums so allocation ID order cannot change the total. | quantities, allocation |
 | 6b | Split size | One split allows at most 10,000 lots, including FOQ repetitions. | quantities |
-| 30 | Converted availability | With zero output built and no input consumption, a converted work order keeps its full planned production interval. Operational orders lack frozen availability, so extraction applies current receiving time to the physical receipt date. | dates, coverage, commitments |
+| 30 | Converted availability | With no units built or inputs consumed, a converted work order keeps its full production interval even without material inputs. Operational orders lack frozen availability, so extraction applies current receiving time to the physical receipt date. | dates, coverage, commitments |
 | 38b | Phase 2 rollout | Extraction and planning used temporary restrictions during development. Phase 2 now supports all those policies, so the restrictions no longer apply. | none |
 | 46b | Delayed refill | A delayed refill solely for safety stock has no customer peg, so an earlier free receipt stays excess. A refill with a late or uncertain customer peg follows rule 46a. | none |
 
@@ -468,9 +471,13 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 
 - The plan assumes unlimited capacity, fixed lead times and one effective route. It reports delays without repeating the planning pass.
 - Retention. The engine cannot prune a terminal run with output rows. The guards protect immutable output without a blanket `DELETE` exception.
+- Future work orders. Beyond the cutoff, extraction keeps input demand only along matched hard allocations from current demand. Other future reservations still withhold supply. A cancelled allocation cannot hide a required input that rounds to zero.
+- Overdue operations. Opening stock counts as on time for input coverage, and its peg stays undated. For job completion, the planner counts working days from the input need date to Day 0 as delay.
 - Manual work orders. Without recorded progress, a manual order still gets credit for working days since its planned start. Only a converted order with no progress keeps the full production interval. The rule for manual orders remains open.
 - Scrap exhaustion. An order calls for 10 outputs and 11 gross input units. After the plant builds 5 outputs and consumes all 11 input units, the remaining 5 outputs show zero input demand. Section 4.2 item 3 uses line totals. Whether to require more input for those outputs remains open.
 - The lot splitter rejects more than 10,000 lots per split.
+- Extreme conversion rates. A whole reservation can convert exactly even though one part cannot. If either part needs rounding, the posting names the allocation line and rolls back. For example, a rate of `1.0000000000000000000000000001` prevents a withdrawal of `0.1` base units from one reserved unit.
+- Decimal limits in the stand-in postings. The postings and extraction use decimals with 28 significant digits. A conversion rate with about 28 decimal places exceeds that limit. In that case, a posting can round the last digit. A later run can also reject the stored quantities. WAMN replaces the stand-in postings.
 - PostgreSQL rounds excess fractional digits on assignment to `numeric(18, 6)`. Before writing, the persistence layer of `wamn-mrp` rejects any planning result with a quantity that the type cannot store exactly.
 - Extraction reads the full forecast history for each planned node. Until WAMN archives old buckets, that history grows without limit.
 - The stand-in stores cumulative fulfillment on the sales line. Extraction attributes it to closed releases first, then open releases in schedule order, then the line remainder.
