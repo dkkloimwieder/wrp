@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     DemandOccurrence, DemandRef, EnabledSupply, NodeKey, OrderType, PlanError, PlannedOrder,
-    PoolNodeKey, ReqId, SupplyRef, graph::Dependencies, qty,
+    PoolNodeKey, ReqId, SupplyRef, TriggerKind, graph::Dependencies, qty,
 };
 
 /// Expand only orders created by this pool, once per lot regardless of peg count.
@@ -25,6 +25,12 @@ pub(super) fn run(
 ) -> Result<(), PlanError> {
     for order in &plan.result.planned_orders[new_orders] {
         let key = &pool.supplies[&SupplyRef::Planned(order.id)].durable_key;
+        // A POQ split can leave an entire lot for the floor without a peg.
+        let priority = match pool.proposal_priority.get(&order.id) {
+            Some(&priority) => priority,
+            None if order.trigger_kind == TriggerKind::RopTrigger => (0, DemandRank::Regular),
+            None => (0, DemandRank::SafetyStockRefill),
+        };
         match order.order_type {
             OrderType::Purchase => {}
             OrderType::Work => {
@@ -36,7 +42,7 @@ pub(super) fn run(
                         node: &order.node,
                         basis: order.quantity.into(),
                         need_date: order.release_date,
-                        priority: pool.proposal_priority[&order.id],
+                        priority,
                         demand: DemandRef::PlannedWorkOrder(order.id),
                         enables_supply: Some(EnabledSupply::PlannedOrder(order.id)),
                         phantom_parent: None,
@@ -48,12 +54,7 @@ pub(super) fn run(
                     .external_sources
                     .contains(&order.item_source_id)
                 {
-                    dispatch(
-                        &mut plan.pending,
-                        order,
-                        key,
-                        pool.proposal_priority[&order.id],
-                    );
+                    dispatch(&mut plan.pending, order, key, priority);
                 }
             }
         }

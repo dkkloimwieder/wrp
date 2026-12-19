@@ -825,6 +825,100 @@ fn poq_keeps_a_parent_refill_behind_customer_demand_for_components() -> Result<(
 }
 
 #[test]
+fn poq_split_ranks_the_parent_refill_between_two_sales_by_its_actual_peg() -> Result<(), PlanError>
+{
+    let mut b = SnapshotBuilder::default();
+    let parent = b.item("P");
+    let item = b.item("A");
+    let part = b.item("B");
+    let parent_bom = b.bom(&parent);
+    b.component(&parent_bom, &item, 1);
+    b.make(&parent, &parent_bom, 0);
+    let bom = b.bom(&item);
+    b.component(&bom, &part, 1);
+    b.make(&item, &bom, 0);
+    let stock = b.free_stock(&part, 2);
+    let first = b.sale(&item, 1, 0);
+    let second = b.sale(&item, 1, 1);
+    let mut s = b.build();
+    s.policies[0].safety_stock_qty = Decimal::ONE;
+    s.policies[1].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[1].period_order_days = Some(2);
+    s.sources[1].max_order_qty = Some(Decimal::ONE);
+    s.policies[2].planning_method = PlanningMethod::None;
+
+    let result = plan(&s)?;
+    let refill = result.proposals(&parent).next().expect("missing P refill");
+    assert_eq!(refill.trigger_kind, TriggerKind::SafetyStockRefill);
+    let lots: Vec<_> = result.proposals(&item).collect();
+    assert_eq!(lots.len(), 3);
+    let reserve = DemandRef::PlannedWorkOrder(refill.id);
+    for (lot, demand) in lots.iter().zip([&first, &reserve, &second]) {
+        assert_eq!(lot.quantity, Decimal::ONE);
+        let row = result.requirement(demand).expect("missing A demand");
+        assert_eq!(
+            result.pegs(row.id).next().map(|p| &p.supply),
+            Some(&SupplyRef::Planned(lot.id))
+        );
+    }
+    for sale in [&first, &second] {
+        let row = result.requirement(sale).expect("missing sale");
+        assert_eq!(
+            row.covered_on_time_qty,
+            Decimal::ONE,
+            "sale due {}",
+            row.need_date
+        );
+    }
+    for (lot, expected) in lots.iter().zip([Some(&stock), None, Some(&stock)]) {
+        let input = result
+            .requirement(&DemandRef::PlannedWorkOrder(lot.id))
+            .expect("missing B demand");
+        assert_eq!(result.pegs(input.id).next().map(|p| &p.supply), expected);
+    }
+    s.demands.reverse();
+    s.policies.reverse();
+    s.sources.reverse();
+    s.boms.reverse();
+    assert_eq!(plan(&s)?, result);
+    Ok(())
+}
+
+#[test]
+fn poq_split_uses_the_priority_of_each_sale_for_same_day_inputs() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("A");
+    let part = b.item("B");
+    let bom = b.bom(&item);
+    b.component(&bom, &part, 1);
+    b.make(&item, &bom, 0);
+    b.free_stock(&part, 1);
+    let first = b.sale(&item, 1, 0);
+    let second = b.sale(&item, 1, 1);
+    let mut s = b.build();
+    s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[0].period_order_days = Some(2);
+    s.sources[0].max_order_qty = Some(Decimal::ONE);
+    s.policies[1].planning_method = PlanningMethod::None;
+    s.demands[1].priority = -1;
+
+    // Both lots need B on D0. The D1 sale has the higher priority.
+    let result = plan(&s)?;
+    assert_eq!(
+        result
+            .requirement(&second)
+            .expect("D1 sale")
+            .covered_on_time_qty,
+        Decimal::ONE
+    );
+    assert_eq!(
+        result.requirement(&first).expect("D0 sale").uncovered_qty,
+        Decimal::ONE
+    );
+    Ok(())
+}
+
+#[test]
 fn safety_stock_rank_follows_dispatch_through_make_and_phantom_needs() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let origin = b.site(&ExtKey("daily".into()));

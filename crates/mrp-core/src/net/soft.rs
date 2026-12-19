@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 
 use super::{
     PlanState,
-    state::{DemandRank, PoolState, Priority, SupplyBalance},
+    state::{DemandRank, PoolState, SupplyBalance},
 };
 use crate::{
     AllocationKind, ExtKey, ItemPlanningPolicy, ItemSource, LotSizingRule, OrderType, Pegging,
@@ -114,7 +114,6 @@ pub(super) fn run(
                         node: &requirement.node,
                         kind: TriggerKind::MrpShortage,
                         key: &plan.requirement_keys[&requirement.id],
-                        priority: pool.requirement_priority[&requirement.id],
                     },
                     pool,
                     &mut plan.next_proposal,
@@ -173,12 +172,11 @@ impl Need<'_> {
             self.take(key, balance)?;
             // Explosion uses the whole lot. The first regular peg in need order
             // sets its priority, even when part of the refill stays in reserve.
-            if let SupplyRef::Planned(id) = key
-                && pool.proposal_priority[id].1 == DemandRank::SafetyStockRefill
-            {
+            if let SupplyRef::Planned(id) = key {
                 let priority = pool.requirement_priority[&self.requirement.id];
-                if priority.1 == DemandRank::Regular {
-                    pool.proposal_priority.insert(*id, priority);
+                let lot = pool.proposal_priority.entry(*id).or_insert(priority);
+                if lot.1 == DemandRank::SafetyStockRefill && priority.1 == DemandRank::Regular {
+                    *lot = priority;
                 }
             }
             if balance.remaining_qty.is_zero() {
@@ -216,13 +214,6 @@ struct Trigger<'a> {
     node: &'a PoolNodeKey,
     kind: TriggerKind,
     key: &'a str,
-    priority: Priority,
-}
-
-struct Lots {
-    quantities: Vec<Decimal>,
-    // A POQ split can include both inherited refills and the local floor.
-    customer_peak: Option<Decimal>,
 }
 
 impl Replenishment<'_> {
@@ -293,15 +284,11 @@ impl Replenishment<'_> {
             .forward(plan.as_of_date, policy.gr_processing_days)?;
         self.propose(
             self.fence_earliest(schedule)?,
-            Lots {
-                quantities: self.bounds.split(target)?,
-                customer_peak: None,
-            },
+            self.bounds.split(target)?,
             Trigger {
                 node,
                 kind: TriggerKind::RopTrigger,
                 key: &format!("rop:{}", policy.durable_key),
-                priority: (0, DemandRank::Regular),
             },
             pool,
             &mut plan.next_proposal,
@@ -364,7 +351,6 @@ impl Replenishment<'_> {
                 node,
                 kind: TriggerKind::SafetyStockRefill,
                 key: &format!("safety:{}\0{day}", policy.durable_key),
-                priority: (0, DemandRank::SafetyStockRefill),
             },
             pool,
             &mut plan.next_proposal,
@@ -380,10 +366,9 @@ impl Replenishment<'_> {
         following: &[Requirement],
         pool: &PoolState<'_>,
         counted: usize,
-    ) -> Result<Lots, PlanError> {
+    ) -> Result<Vec<Decimal>, PlanError> {
         let policy = self.policy;
-        let mut customer_peak = None;
-        let quantities = match policy.lot_sizing_rule {
+        match policy.lot_sizing_rule {
             LotSizingRule::L4l => self.bounds.split(target),
             LotSizingRule::Foq => {
                 let Some(fixed) = policy.fixed_order_qty else {
@@ -399,8 +384,6 @@ impl Replenishment<'_> {
                 // through the attainable date, including any pending refill.
                 let mut deficit = target;
                 let mut peak = deficit;
-                let mut regular_deficit = target;
-                let mut regular_peak = regular_deficit;
                 let mut receipts = pool
                     .queue
                     .iter()
@@ -425,7 +408,6 @@ impl Replenishment<'_> {
                         receipts.next_if(|s| s.netting_date <= Some(row.need_date))
                     {
                         deficit = qty::checked_sub(deficit, receipt.remaining_qty)?;
-                        regular_deficit = qty::checked_sub(regular_deficit, receipt.remaining_qty)?;
                     }
                     // Only the portion covering a retained input can reduce the
                     // lot. Keep any balance for the next such input in the window.
@@ -445,30 +427,18 @@ impl Replenishment<'_> {
                     }
                     deficit = qty::checked_add(deficit, open)?;
                     peak = peak.max(deficit);
-                    // A parent's refill increases the lot target without promoting its inputs.
-                    if pool.requirement_priority[&row.id].1 == DemandRank::Regular {
-                        regular_deficit = qty::checked_add(regular_deficit, open)?;
-                        regular_peak = regular_peak.max(regular_deficit);
-                    }
                 }
                 // The constant floor shifts the whole window by the same amount.
-                if regular_peak < peak || !floor.is_zero() {
-                    customer_peak = Some(regular_peak);
-                }
                 self.bounds.split(qty::checked_add(peak, floor)?)
             }
             LotSizingRule::MinMax => unreachable!("min/max requires reorder-point planning"),
-        }?;
-        Ok(Lots {
-            quantities,
-            customer_peak,
-        })
+        }
     }
 
     fn propose(
         &self,
         schedule: Schedule,
-        lots: Lots,
+        lots: Vec<Decimal>,
         trigger: Trigger<'_>,
         pool: &mut PoolState<'_>,
         next: &mut ProposalId,
@@ -482,19 +452,9 @@ impl Replenishment<'_> {
             SourceType::Make => OrderType::Work,
             SourceType::Transfer => OrderType::Transfer,
         };
-        let mut customer_remaining = lots.customer_peak;
-        for (split_index, quantity) in (1..).zip(lots.quantities) {
+        for (split_index, quantity) in (1..).zip(lots) {
             let id = *next;
             next.0 += 1;
-            let mut priority = trigger.priority;
-            if let Some(remaining) = customer_remaining {
-                if remaining <= Decimal::ZERO {
-                    priority.1 = DemandRank::SafetyStockRefill;
-                } else {
-                    customer_remaining = Some(qty::checked_sub(remaining, quantity)?);
-                }
-            }
-            pool.proposal_priority.insert(id, priority);
             orders.push(PlannedOrder {
                 id,
                 node: trigger.node.clone(),
