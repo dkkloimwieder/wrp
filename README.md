@@ -130,6 +130,10 @@ A separate dependency graph follows actual assignments, including old jobs. It c
 - [0004](migrations/0004_mrp_run_transitions.sql) prevents changes to run kind and reopening of finished runs. A published run can only become `superseded`.
 - [0005](migrations/0005_planning_sites.sql) requires planning records to reference sites, including both ends of a transfer.
 - [0006](migrations/0006_frozen_order_types.sql) checks the frozen vendor, BOM, revision, origin site and intercompany flag against the order type on proposals and commitments.
+- [0007](migrations/0007_output_insert_guards.sql) checks each run once per output insert statement. Updates and deletes keep their row guards.
+
+Migration 0007 defers six foreign keys that include the run ID until commit.
+This lets the insert guard report `MR001` for a missing run. PostgreSQL still rejects deletion of a referenced run immediately.
 
 ### Run control
 
@@ -270,18 +274,22 @@ Each family has three item levels, a purchase order, a work order, ten sales lin
 The depot buys material and sends it to the plant. The two sites use different work calendars.
 For a smaller workload, set `MRP_BENCH_FAMILIES=50` before the command.
 
-After one warm-up run, the benchmark alternates between runs with and without the four output row guards.
+After one warm-up run, the benchmark alternates between runs with and without the four output insert guards.
 It changes the guards only in the scratch database and drops that database at the end.
 Each time below is the median of three runs. The timers exclude setup, admission and changes to the guards.
 
 The machine used an Intel Core i7-1185G7 at 3.00 GHz, 60 GiB of memory, Rust 1.100.1 and PostgreSQL 19.0 in Docker.
 
-| Output row guards | Extraction | Planning | Persistence and publication |
+| Output insert guards | Extraction | Planning | Persistence and publication |
 |---|---:|---:|---:|
-| Enabled | 112.629 ms | 407.798 ms | 4.336 s |
-| Disabled | 102.438 ms | 450.140 ms | 2.664 s |
+| Row guards before 0007 | 112.629 ms | 407.798 ms | 4.336 s |
+| Disabled before 0007 | 102.438 ms | 450.140 ms | 2.664 s |
+| Statement guards after 0007 | 111.885 ms | 426.985 ms | 2.509 s |
+| Disabled after 0007 | 107.739 ms | 425.131 ms | 2.522 s |
 
-The difference was 38.6% of the persistence time with the guards enabled.
+The row guards accounted for 38.6% of the original persistence time.
+After migration 0007, the median persistence time fell by 42.1%.
+The 13 ms difference between the two new medians was smaller than the variation between runs.
 Every run wrote the same number of rows to each table.
 
 ```text

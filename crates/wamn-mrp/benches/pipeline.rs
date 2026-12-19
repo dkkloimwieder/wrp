@@ -111,8 +111,8 @@ async fn benchmark(connection: PgConnectOptions, name: String, families: i32) ->
     Ok(())
 }
 
-// Migration 0002 uses one trigger per table for all writes. The benchmark only
-// inserts output rows. Keep foreign keys and the 0004 run update guard active.
+// Toggle only the statement guards from 0007. Leave the row guards for updates
+// and deletes, the foreign keys and the run transition guard active.
 async fn set_guards(pool: &PgPool, enabled: bool) -> Result<()> {
     let mode = if enabled { "ENABLE" } else { "DISABLE" };
     for table in [
@@ -122,7 +122,7 @@ async fn set_guards(pool: &PgPool, enabled: bool) -> Result<()> {
         "mrp_action_message",
     ] {
         sqlx::query(AssertSqlSafe(format!(
-            "ALTER TABLE {table} {mode} TRIGGER {table}_write_guard"
+            "ALTER TABLE {table} {mode} TRIGGER {table}_insert_guard"
         )))
         .execute(pool)
         .await?;

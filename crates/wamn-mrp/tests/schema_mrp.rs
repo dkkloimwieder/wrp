@@ -534,6 +534,113 @@ async fn published_outputs_are_write_once_but_the_run_can_be_superseded(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn one_closed_run_rejects_the_whole_output_insert(pool: PgPool) -> Result<(), sqlx::Error> {
+    planning_node(&pool).await?;
+    sqlx::query(INSERT_RUN).execute(&pool).await?;
+    sqlx::query(INSERT_SIMULATION).execute(&pool).await?;
+    sqlx::query("UPDATE mrp_run SET status = 'completed' WHERE simulation")
+        .execute(&pool)
+        .await?;
+    rejects(
+        &pool,
+        WRITE_GUARD,
+        "mrp_output_run_running",
+        "INSERT INTO mrp_action_message (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
+                                         target_type, action, reason)
+         SELECT uuidv7(), id, (SELECT id FROM item), (SELECT id FROM location),
+                default_demand_pool_id(), 'node', 'shortage', 'Test shortage'
+         FROM mrp_run ORDER BY simulation",
+    )
+    .await;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM mrp_action_message")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(count, 0, "the running run's row must also roll back");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn missing_run_reports_the_output_guard_before_foreign_keys(
+    pool: PgPool,
+) -> Result<(), sqlx::Error> {
+    running_outputs(&pool).await?;
+    for sql in [
+        "INSERT INTO mrp_planned_order (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
+                                        item_source_id, order_type, vendor_id, quantity, required_release_date,
+                                        release_date, receipt_date, available_date, trigger_kind)
+         SELECT uuidv7(), uuidv7(), item_id, site_location_id, demand_pool_id, item_source_id,
+                order_type, vendor_id, quantity, required_release_date, release_date, receipt_date,
+                available_date, trigger_kind FROM mrp_planned_order",
+        "INSERT INTO mrp_requirement (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
+                                      demand_type, demand_id, parent_requirement_id, need_date,
+                                      required_qty, covered_on_time_qty)
+         SELECT uuidv7(), uuidv7(), item_id, site_location_id, demand_pool_id, demand_type,
+                demand_id, id, need_date, required_qty, covered_on_time_qty FROM mrp_requirement",
+        "INSERT INTO mrp_pegging (id, mrp_run_id, requirement_id, allocation_kind, supply_type, pegged_qty)
+         SELECT uuidv7(), uuidv7(), id, 'soft', 'inventory', required_qty FROM mrp_requirement",
+        "INSERT INTO mrp_action_message (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
+                                         target_type, action, reason)
+         SELECT uuidv7(), uuidv7(), item_id, site_location_id, demand_pool_id,
+                target_type, action, reason FROM mrp_action_message",
+    ] {
+        rejects(&pool, WRITE_GUARD, "mrp_output_run_running", sql).await;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn output_insert_holds_the_run_against_status_changes(
+    pool: PgPool,
+) -> Result<(), sqlx::Error> {
+    buy_source(&pool).await?;
+    sqlx::query(INSERT_RUN).execute(&pool).await?;
+    let mut writer = pool.begin().await?;
+    sqlx::query(INSERT_PLAN).execute(&mut *writer).await?;
+
+    // A status update needs this lock. A foreign key's KEY SHARE alone permits it.
+    let result = sqlx::query("SELECT id FROM mrp_run FOR NO KEY UPDATE NOWAIT")
+        .execute(&pool)
+        .await;
+    assert_eq!(
+        result
+            .as_ref()
+            .err()
+            .and_then(sqlx::Error::as_database_error)
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("55P03"),
+        "expected the insert to block publication, got {result:?}"
+    );
+    writer.commit().await?;
+    sqlx::query("UPDATE mrp_run SET status = 'published'")
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_referenced_run_cannot_be_deleted_even_temporarily(
+    pool: PgPool,
+) -> Result<(), sqlx::Error> {
+    buy_source(&pool).await?;
+    sqlx::query(INSERT_RUN).execute(&pool).await?;
+    sqlx::query(INSERT_PLAN).execute(&pool).await?;
+    sqlx::query("UPDATE mrp_run SET status = 'published'")
+        .execute(&pool)
+        .await?;
+    let mut tx = pool.begin().await?;
+    rejects(
+        &mut *tx,
+        "23001", // PostgreSQL reports an immediate RESTRICT violation.
+        "mrp_planned_order_mrp_run_id_fkey",
+        "DELETE FROM mrp_run",
+    )
+    .await;
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn deleting_a_run_cannot_unlock_its_output(pool: PgPool) -> Result<(), sqlx::Error> {
     buy_source(&pool).await?;
     sqlx::query(INSERT_RUN).execute(&pool).await?;
@@ -569,22 +676,23 @@ async fn temporary_run_copy_cannot_unlock_published_output(
     pool: PgPool,
 ) -> Result<(), sqlx::Error> {
     running_outputs(&pool).await?;
-    let mut tx = pool.begin().await?;
-    sqlx::raw_sql(
-        "UPDATE mrp_run SET status = 'published';
-         CREATE TEMP TABLE mrp_run ON COMMIT DROP AS SELECT * FROM mrp_run;
-         UPDATE pg_temp.mrp_run SET status = 'running';",
-    )
-    .execute(&mut *tx)
-    .await?;
-    rejects(
-        &mut *tx,
-        WRITE_GUARD,
-        "mrp_output_run_running",
+    sqlx::query("UPDATE mrp_run SET status = 'published'")
+        .execute(&pool)
+        .await?;
+    for sql in [
+        INSERT_MESSAGE,
         "UPDATE mrp_action_message SET reason = 'Changed'",
-    )
-    .await;
-    tx.rollback().await?;
+    ] {
+        let mut tx = pool.begin().await?;
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE mrp_run ON COMMIT DROP AS SELECT * FROM mrp_run;
+             UPDATE pg_temp.mrp_run SET status = 'running';",
+        )
+        .execute(&mut *tx)
+        .await?;
+        rejects(&mut *tx, WRITE_GUARD, "mrp_output_run_running", sql).await;
+        tx.rollback().await?;
+    }
     Ok(())
 }
 

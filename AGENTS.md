@@ -170,6 +170,9 @@ The repository separates planning, database access, and migrations.
 - `migrations/0002_*` holds the `wamn_mrp` tables from section 3 of the MRP document.
 - `migrations/0003_*` adds `completed` for simulations, stores the planning timezone, and names the release status constraints.
 - `migrations/0004_*` protects run transitions. A published run can only become `superseded`.
+- `migrations/0005_*` requires planning records to reference sites, including both ends of a transfer.
+- `migrations/0006_*` checks the frozen vendor, BOM, revision, origin site and intercompany flag against the order type on proposals and commitments.
+- `migrations/0007_*` checks each run once per output insert statement. Updates and deletes keep their row guards.
 
 ## Conventions & Patterns
 
