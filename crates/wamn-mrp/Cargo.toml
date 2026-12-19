@@ -6,6 +6,11 @@ edition.workspace = true
 [features]
 test-util = []
 
+[[bench]]
+name = "pipeline"
+harness = false
+required-features = ["test-util"]
+
 [dependencies]
 anyhow.workspace = true
 chrono = { workspace = true, features = ["clock"] }

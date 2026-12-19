@@ -66,6 +66,7 @@ scripts/gate.sh               # fmt, clippy -D warnings, and all tests
 cargo test -p mrp-core        # pure tests, no database
 cargo test -p wamn-mrp        # database tests, need DATABASE_URL
 cargo bench -p mrp-core --bench plan --features test-util
+DATABASE_URL=postgres://wamn:wamn@127.0.0.1:55432/wamn cargo bench -p wamn-mrp --bench pipeline --features test-util
 ```
 
 - `scripts/gate.sh` starts the container and sets a default `DATABASE_URL`. The default is in `.env.example`.

@@ -226,6 +226,8 @@ Each cell names one representative test in [mrp-core](crates/mrp-core/tests/) or
 
 ## Benchmark
 
+### Planning alone
+
 Run the default workload from the repository root.
 
 ```bash
@@ -253,6 +255,38 @@ The software versions are `rustc 1.100.1 (20ddd0171 2026-11-25)` and PostgreSQL 
 
 On Linux, `peak_rss` reads `VmHWM` from `/proc/self/status`. It measures peak resident memory for the whole process.
 The test utilities build a fixture (synthetic input data) before timing the engine. Fixture construction time grows faster than linearly with workload size. This observation applies to the builder alone.
+
+### Full run with PostgreSQL
+
+If the Docker server is down, run `docker compose up -d --wait` first.
+The benchmark creates a scratch database on the server in `DATABASE_URL`. The database user needs permission to create databases.
+
+```bash
+DATABASE_URL=postgres://wamn:wamn@127.0.0.1:55432/wamn cargo bench -p wamn-mrp --bench pipeline --features test-util
+```
+
+The benchmark applies the migrations and loads 500 product families with bulk SQL.
+Each family has three item levels, a purchase order, a work order, ten sales lines and five forecast buckets.
+The depot buys material and sends it to the plant. The two sites use different work calendars.
+For a smaller workload, set `MRP_BENCH_FAMILIES=50` before the command.
+
+After one warm-up run, the benchmark alternates between runs with and without the four output row guards.
+It changes the guards only in the scratch database and drops that database at the end.
+Each time below is the median of three runs. The timers exclude setup, admission and changes to the guards.
+
+The machine used an Intel Core i7-1185G7 at 3.00 GHz, 60 GiB of memory, Rust 1.100.1 and PostgreSQL 19.0 in Docker.
+
+| Output row guards | Extraction | Planning | Persistence and publication |
+|---|---:|---:|---:|
+| Enabled | 112.629 ms | 407.798 ms | 4.336 s |
+| Disabled | 102.438 ms | 450.140 ms | 2.664 s |
+
+The difference was 38.6% of the persistence time with the guards enabled.
+Every run wrote the same number of rows to each table.
+
+```text
+mrp_run=1 mrp_planned_order=48359 mrp_requirement=41432 mrp_pegging=51076 mrp_action_message=9079
+```
 
 ## Decisions and defaults
 
