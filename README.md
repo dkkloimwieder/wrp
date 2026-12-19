@@ -183,7 +183,7 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Manual planning. Method `none` uses existing supply and reports shortages without automatic orders.
 - Uncertain supply. A missing date or an overdue receipt without a credible revision prevents dependable coverage. A hard reservation still blocks replacement, and reserved inspection stock triggers `blocked_reservation`.
 - Delay propagation. For existing work orders, the planner measures each input against its scheduled operation need date on the plant calendar. Only the largest delay shifts scheduled completion.
-- Production time. Even without material inputs, the planner adds the known remaining duration to the earliest attainable work order start. It adds receiving time once and respects the later of original and revised availability.
+- Production time. Work commitments and work orders need production time even without material inputs. The planner adds the known remaining duration to the earliest attainable start. It adds receiving time once and respects the later of original and revised availability.
 - Other dependencies. Proposed orders, commitments and transfers awaiting dispatch use the latest input date. The engine applies receiving time once and reports cycles as `dependency_cycle` with unknown dates.
 - Reconciliation. Uncovered demand includes both unassigned quantities and uncertain pegs. Late or uncovered units put demand at risk, and any uncovered unit makes the full coverage date unknown.
 - Acceptance. A planner can accept any current proposal independently. The engine freezes the lot and its actual component or dispatch requirements, then uses them on later runs.

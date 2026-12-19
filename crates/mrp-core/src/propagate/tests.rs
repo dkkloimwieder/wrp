@@ -578,6 +578,25 @@ fn overdue_work_order_with_stocked_input_keeps_its_reservation_undated() -> Resu
 }
 
 #[test]
+fn work_commitment_without_inputs_keeps_its_production_day() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("pump");
+    let bom = b.bom(&item);
+    b.make(&item, &bom, 1);
+    let firm = b.commitment(&item, 1, 0, OrderType::Work);
+    let sale = b.sale(&item, 1, 0);
+    let mut snapshot = b.build();
+    snapshot.supplies[0].start_date = Some(day(-1));
+    snapshot.supplies[0].remaining_run_days = Some(1);
+
+    let result = project(&snapshot)?;
+    assert_eq!(only_peg(&result, &sale).supply, firm);
+    assert_dated(&result, &sale, 1, true);
+    assert_eq!(result.actions_by_kind(Action::LateComponent).count(), 0);
+    Ok(())
+}
+
+#[test]
 fn work_without_inputs_respects_known_duration() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("part");

@@ -363,23 +363,110 @@ async fn scoped_simulation_stops_at_the_inbound_transfer(pool: PgPool) -> Result
     Ok(())
 }
 
+fn check_unstarted_production_day(plan: &Published, sale: Uuid, supply: SupplyRef) -> Result<()> {
+    let receipt = &plan.snapshot.supplies[0];
+    assert_eq!(receipt.start_date, Some(day(-1)));
+    assert_eq!(receipt.fixed_receipt_date, Some(day(0)));
+    assert_eq!(receipt.remaining_run_days, Some(1));
+    assert_eq!(receipt.remaining_qty, Decimal::ONE);
+    let customer = plan
+        .result
+        .requirement(&DemandRef::SalesOrderLine(key(sale)))
+        .context("missing pump sale")?;
+    check_pegs(&plan.result, customer.id, &[(supply, 1, None)]);
+    let peg = plan
+        .result
+        .pegs(customer.id)
+        .next()
+        .context("missing pump peg")?;
+    assert_eq!(peg.effective_avail_date, Some(day(1)));
+    assert_eq!(customer.projected_coverage_date, Some(day(1)));
+    assert_eq!(customer.covered_on_time_qty, Decimal::ZERO);
+    assert_eq!(customer.covered_late_qty, Decimal::ONE);
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
-async fn converting_an_unstarted_job_keeps_the_full_production_duration(
+async fn unstarted_manual_job_keeps_its_day_with_or_without_material_inputs(
     pool: PgPool,
 ) -> Result<()> {
     let f = Fixture::new(pool.clone()).await?;
     let pump = f.item("pump").await?;
+    f.buy(pump, 1).await?;
+    let job = f.work_order("pump-job", pump, 1, 0, -1, 0).await?;
+    let sale = f
+        .sales_line(f.sales_order("sale").await?, 1, pump, 1, 0, 0)
+        .await?;
+    let supply = external(SupplyKind::WorkOrder, job.id);
+    let without = published(&pool).await?;
+    assert_eq!(without.result.requirements.len(), 1);
+    check_unstarted_production_day(&without, sale, supply.clone())?;
+
     let motor = f.item("motor").await?;
     f.stock("motor", motor, 1).await?;
     f.buy(motor, 1).await?;
+    f.work_order_input(job, 1, motor, 1, 0, 0).await?;
+    let with = published(&pool).await?;
+    assert_eq!(with.result.requirements.len(), 2);
+    check_unstarted_production_day(&with, sale, supply)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn partial_progress_keeps_only_the_remaining_production_time(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let pump = f.item("pump").await?;
+    f.buy(pump, 1).await?;
+    let job = f.work_order("pump-job", pump, 2, 1, -1, 0).await?;
+    let sale = f
+        .sales_line(f.sales_order("sale").await?, 1, pump, 1, 0, 0)
+        .await?;
+    let today = published(&pool).await?;
+    let receipt = &today.snapshot.supplies[0];
+    assert_eq!(receipt.remaining_qty, Decimal::ONE);
+    assert_eq!(receipt.remaining_run_days, Some(0));
+    check_sale(
+        &today.result,
+        sale,
+        &[(external(SupplyKind::WorkOrder, job.id), 1, None)],
+    )?;
+    let customer = today
+        .result
+        .requirement(&DemandRef::SalesOrderLine(key(sale)))
+        .context("missing pump sale")?;
+    assert_eq!(customer.projected_coverage_date, Some(day(0)));
+    assert_eq!(customer.covered_on_time_qty, Decimal::ONE);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn converting_an_unstarted_job_keeps_the_full_production_duration(
+    pool: PgPool,
+) -> Result<()> {
+    check_unstarted_conversion(pool, true).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn converted_job_without_material_inputs_keeps_its_production_day(
+    pool: PgPool,
+) -> Result<()> {
+    check_unstarted_conversion(pool, false).await
+}
+
+async fn check_unstarted_conversion(pool: PgPool, with_input: bool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let pump = f.item("pump").await?;
     let bom = f.bom("pump-bom", pump).await?;
-    f.component(bom, 1, motor, 1, 0).await?;
+    if with_input {
+        let motor = f.item("motor").await?;
+        f.stock("motor", motor, 1).await?;
+        f.buy(motor, 1).await?;
+        f.component(bom, 1, motor, 1, 0).await?;
+    }
     f.make(pump, bom, 1).await?;
     let sale = f
         .sales_line(f.sales_order("sale").await?, 1, pump, 1, 0, 0)
         .await?;
 
-    // Yesterday's release is still unstarted on the customer's due date.
     let mut yesterday = options();
     yesterday.extract.snapshot_at = at(-1);
     let first = run(&pool, &yesterday).await?;
@@ -393,67 +480,12 @@ async fn converting_an_unstarted_job_keeps_the_full_production_duration(
         (before, external(SupplyKind::Commitment, commitment.id)),
         (after, external(SupplyKind::WorkOrder, job.order_id)),
     ] {
-        let customer = plan
-            .result
-            .requirement(&DemandRef::SalesOrderLine(key(sale)))
-            .context("missing pump sale")?;
-        check_pegs(&plan.result, customer.id, &[(supply, 1, None)]);
-        let peg = plan
-            .result
-            .pegs(customer.id)
-            .next()
-            .context("missing pump peg")?;
         assert_eq!(
-            (
-                peg.effective_avail_date,
-                customer.projected_coverage_date,
-                customer.covered_on_time_qty,
-                customer.covered_late_qty,
-            ),
-            (Some(day(1)), Some(day(1)), Decimal::ZERO, Decimal::ONE)
+            plan.result.requirements.len(),
+            if with_input { 2 } else { 1 }
         );
-        assert_eq!(plan.snapshot.supplies[0].remaining_run_days, Some(1));
+        check_unstarted_production_day(&plan, sale, supply)?;
     }
-    Ok(())
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn converted_job_without_material_inputs_keeps_its_production_day(
-    pool: PgPool,
-) -> Result<()> {
-    let f = Fixture::new(pool.clone()).await?;
-    let pump = f.item("pump").await?;
-    let bom = f.bom("pump-bom", pump).await?;
-    f.make(pump, bom, 1).await?;
-    let sale = f
-        .sales_line(f.sales_order("sale").await?, 1, pump, 1, 0, 0)
-        .await?;
-
-    let mut yesterday = options();
-    yesterday.extract.snapshot_at = at(-1);
-    let first = run(&pool, &yesterday).await?;
-    let lot = proposal(&pool, first.run_id, pump).await?;
-    let commitment = accept_proposal(&pool, lot).await?;
-    let job = convert_commitment(&pool, commitment.id).await?;
-
-    let today = published(&pool).await?;
-    let receipt = &today.snapshot.supplies[0];
-    assert_eq!(receipt.start_date, Some(day(-1)));
-    assert_eq!(receipt.fixed_receipt_date, Some(day(0)));
-    assert_eq!(receipt.remaining_run_days, Some(1));
-    assert_eq!(receipt.remaining_qty, Decimal::ONE);
-    assert_eq!(today.result.requirements.len(), 1);
-    let customer = today
-        .result
-        .requirement(&DemandRef::SalesOrderLine(key(sale)))
-        .context("missing pump sale")?;
-    check_pegs(
-        &today.result,
-        customer.id,
-        &[(external(SupplyKind::WorkOrder, job.order_id), 1, None)],
-    );
-    assert_eq!(customer.projected_coverage_date, Some(day(1)));
-    assert_eq!(customer.covered_late_qty, Decimal::ONE);
     Ok(())
 }
 

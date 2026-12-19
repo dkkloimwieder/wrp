@@ -428,10 +428,11 @@ impl Timing<'_> {
                 if uncertain {
                     return Ok(Projected::Unknown);
                 }
-                // An unstarted converted job still needs its production time without materials.
-                let timed_job =
-                    receipt.kind == SupplyKind::WorkOrder && receipt.remaining_run_days.is_some();
-                if inputs.len() == 0 && !timed_job {
+                // Work needs production time even without materials, before and after conversion.
+                let work = receipt.kind == SupplyKind::WorkOrder
+                    || (receipt.kind == SupplyKind::Commitment
+                        && receipt.commitment_order_type == Some(OrderType::Work));
+                if inputs.len() == 0 && (!work || receipt.remaining_run_days.is_none()) {
                     return Ok(date.map_or(Projected::Unknown, Projected::On));
                 }
                 // Keep the original floor and honor a later revised ETA so propagation
