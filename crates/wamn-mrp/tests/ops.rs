@@ -306,6 +306,108 @@ async fn competing_locks_use_need_then_creation_then_id(pool: PgPool) -> TestRes
     Ok(())
 }
 
+async fn two_releases(pool: &PgPool, late_qty: i32) -> sqlx::Result<(Purchase, Uuid, Uuid)> {
+    let p = purchase(pool).await?;
+    sqlx::query("UPDATE purchase_order_line SET ordered_quantity = $2 WHERE id = $1")
+        .bind(p.line)
+        .bind(1 + late_qty)
+        .execute(pool)
+        .await?;
+    let early = p.f.purchase_release(p.line, 1, 1, 1).await?;
+    let late = p.f.purchase_release(p.line, 2, late_qty, 2).await?;
+    Ok((p, early, late))
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn named_receipt_cannot_displace_an_unnamed_receipt_onto_reserved_supply(
+    pool: PgPool,
+) -> TestResult {
+    let (p, early, late) = two_releases(&pool, 1).await?;
+    let lock = p.reserve(1, 1, 2, Some(late)).await?;
+    let first = receive_po_line(&pool, p.receipt(1)).await?;
+    assert!(first.rolled.is_empty());
+
+    let state = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT ROW(
+            ARRAY(SELECT p::text FROM purchase_order_line p ORDER BY id),
+            ARRAY(SELECT r::text FROM purchase_order_line_release r ORDER BY id),
+            ARRAY(SELECT i::text FROM inventory i ORDER BY id),
+            ARRAY(SELECT h::text FROM receipt h ORDER BY id),
+            ARRAY(SELECT l::text FROM receipt_line l ORDER BY id),
+            ARRAY(SELECT a::text FROM allocation a ORDER BY id),
+            ARRAY(SELECT l::text FROM allocation_line l ORDER BY id)
+         )::text",
+        )
+        .fetch_one(&pool)
+    };
+    let before = state().await?;
+    let mut named = p.receipt(1);
+    named.release_id = Some(early);
+    let result = receive_po_line(&pool, named).await;
+    assert!(
+        result.as_ref().is_err_and(
+            |e| e.is_overallocated_release() && e.to_string().contains(&late.to_string())
+        ),
+        "expected a reservation conflict on D2: {result:?}"
+    );
+    assert_eq!(state().await?, before);
+
+    // The same quantity can still be received against the reserved release.
+    let mut retry = p.receipt(1);
+    retry.release_id = Some(late);
+    let receipt = receive_po_line(&pool, retry).await?;
+    assert_eq!(receipt.rolled.len(), 1);
+    assert_eq!(receipt.rolled[0].inbound_id, lock);
+    assert_eq!(receipt.rolled[0].quantity, Decimal::ONE);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn named_then_unnamed_receipt_rolls_the_second_release_reservation(
+    pool: PgPool,
+) -> TestResult {
+    let (p, early, late) = two_releases(&pool, 1).await?;
+    let lock = p.reserve(1, 1, 2, Some(late)).await?;
+    let mut named = p.receipt(1);
+    named.release_id = Some(early);
+    assert!(receive_po_line(&pool, named).await?.rolled.is_empty());
+    let receipt = receive_po_line(&pool, p.receipt(1)).await?;
+    assert_eq!(receipt.rolled.len(), 1);
+    assert_eq!(receipt.rolled[0].inbound_id, lock);
+    assert_eq!(receipt.rolled[0].quantity, Decimal::ONE);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn named_receipt_can_displace_only_unreserved_units(pool: PgPool) -> TestResult {
+    let (p, early, late) = two_releases(&pool, 2).await?;
+    let lock = p.reserve(1, 1, 2, Some(late)).await?;
+    let other = p.reserve(2, 1, 3, Some(late)).await?;
+    receive_po_line(&pool, p.receipt(1)).await?;
+    let mut named = p.receipt(1);
+    named.release_id = Some(early);
+    // Neither lock alone exceeds the remaining unit, but together they do.
+    assert!(
+        receive_po_line(&pool, named.clone())
+            .await
+            .is_err_and(|e| e.is_overallocated_release())
+    );
+    sqlx::query(
+        "UPDATE allocation_line SET status_id =
+                 (SELECT id FROM allocation_line_status WHERE code = 'closed') WHERE id = $1",
+    )
+    .bind(other)
+    .execute(&pool)
+    .await?;
+    assert!(receive_po_line(&pool, named).await?.rolled.is_empty());
+    assert_eq!(
+        lock_state(&pool, lock).await?,
+        ("active".into(), 1.into(), 0.into())
+    );
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn unnamed_receipt_caps_each_release_before_rolling_parent_locks(pool: PgPool) -> TestResult {
     let p = purchase(&pool).await?;

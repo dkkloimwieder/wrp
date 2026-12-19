@@ -48,6 +48,8 @@ enum Kind {
     Stock(String),
     #[error("active reservations exceed the remaining requirement of work order input {0} ({1})")]
     OverallocatedInput(String, uuid::Uuid),
+    #[error("receipt would leave insufficient supply for reservations on purchase release {0}")]
+    OverallocatedRelease(uuid::Uuid),
     #[error("inventory item does not match the work order input")]
     Item,
     #[error("inventory and input belong to different demand pools")]
@@ -174,6 +176,10 @@ pub(crate) fn overallocated_input(number: String, id: uuid::Uuid) -> Error {
     capture(Kind::OverallocatedInput(number, id))
 }
 
+pub(crate) fn overallocated_release(id: uuid::Uuid) -> Error {
+    capture(Kind::OverallocatedRelease(id))
+}
+
 pub(crate) fn item() -> Error {
     capture(Kind::Item)
 }
@@ -298,6 +304,10 @@ impl Error {
     /// Returns whether a build would leave more reserved than an input still needs.
     pub fn is_overallocated_input(&self) -> bool {
         matches!(self.kind, Kind::OverallocatedInput(..))
+    }
+    /// Returns whether a receipt would strand reservations on another purchase release.
+    pub fn is_overallocated_release(&self) -> bool {
+        matches!(self.kind, Kind::OverallocatedRelease(_))
     }
     /// Returns whether an input and inventory item differed.
     pub fn is_wrong_item(&self) -> bool {

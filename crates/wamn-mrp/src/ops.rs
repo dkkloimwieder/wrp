@@ -1,6 +1,6 @@
 //! Minimal READ COMMITTED postings for the MRP stand-in.
 //!
-//! Receipts lock the PO line, its named release or schedule, eligible allocation lines,
+//! Receipts lock the PO line, its release schedule, eligible allocation lines,
 //! then any work order inputs referenced by the new reservations.
 //! Builds lock the work order, its operation lines and downstream input lines
 //! together, allocation lines, then source inventory.
@@ -232,7 +232,8 @@ async fn new_stock(
 /// Posts one purchase receipt, moving eligible reservations before leaving free stock.
 ///
 /// A receipt without a release ID stays unnamed. Its quantity follows the
-/// remaining schedule in date order for reservation rollover.
+/// remaining schedule in date order for reservation rollover. A named receipt
+/// cannot displace supply needed by reservations on another release.
 pub async fn receive_po_line(
     pool: &PgPool,
     request: ReceivePoLine,
@@ -255,21 +256,6 @@ pub async fn receive_po_line(
     if !order.open {
         return Err(error::closed("purchase order or line"));
     }
-    if let Some(release) = request.release_id {
-        let open: bool = sqlx::query_scalar(
-            "SELECT s.open FROM purchase_order_line_release r
-             JOIN purchase_order_line_release_status s ON s.id = r.status_id
-             WHERE r.id = $1 AND r.purchase_order_line_id = $2 FOR UPDATE OF r",
-        )
-        .bind(release)
-        .bind(request.line_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| error::unknown("purchase release", release))?;
-        if !open {
-            return Err(error::closed("purchase release"));
-        }
-    }
     let qty = posting_quantity(
         &mut tx,
         request.line_id,
@@ -285,10 +271,7 @@ pub async fn receive_po_line(
         order.uom_id,
         format_args!("purchase line {}", request.line_id),
     )?;
-    let portions = match request.release_id {
-        Some(id) => BTreeMap::from([(id, qty)]),
-        None => unnamed_portions(&mut tx, request.line_id, line_rate, qty).await?,
-    };
+    let portions = receipt_portions(&mut tx, &request, line_rate, qty).await?;
     let at = request.receipt_at;
     let source = Source::Purchase(request.line_id, portions.keys().copied().collect());
     let locks = lock_allocations(&mut tx, source, &[], at).await?;
@@ -355,16 +338,17 @@ pub async fn receive_po_line(
 }
 
 // A receipt can shrink a release through FIFO absorption or the parent cap.
-// Roll only the difference between its two reconciled balances.
-async fn unnamed_portions(
+// Only unnamed receipts can roll the difference on any affected release.
+async fn receipt_portions(
     db: &mut PgConnection,
-    line: Uuid,
+    request: &ReceivePoLine,
     rate: Decimal,
     qty: Decimal,
 ) -> Result<BTreeMap<Uuid, Decimal>, Error> {
     #[derive(FromRow)]
     struct Release {
         id: Uuid,
+        open: bool,
         closed: bool,
         balance: Decimal,
         prior: Decimal,
@@ -388,30 +372,65 @@ async fn unnamed_portions(
              WHERE l.id = $1 AND rl.purchase_order_line_release_id IS NOT NULL
              GROUP BY rl.purchase_order_line_release_id
          )
-         SELECT r.id, s.closed, greatest(0, r.quantity * $2 - coalesce(n.qty, 0)) AS balance,
+         SELECT r.id, s.open, s.closed, greatest(0, r.quantity * $2 - coalesce(n.qty, 0)) AS balance,
                 l.received_quantity * $2 - coalesce((SELECT sum(qty) FROM named), 0) AS prior,
                 (l.ordered_quantity - l.received_quantity) * $2 AS line_open
          FROM locked r
          JOIN purchase_order_line l ON l.id = r.purchase_order_line_id
          JOIN purchase_order_line_release_status s ON s.id = r.status_id
          LEFT JOIN named n ON n.id = r.id
-         WHERE s.open OR s.closed
+         WHERE s.open OR s.closed OR r.id = $3
          ORDER BY s.closed DESC, r.scheduled_at, r.release_number, r.id",
     )
-    .bind(line)
+    .bind(request.line_id)
     .bind(rate)
-    .fetch_all(db)
+    .bind(request.release_id)
+    .fetch_all(&mut *db)
     .await?;
     let mut portions = BTreeMap::new();
+    let mut reserved = BTreeMap::new();
+    if let Some(id) = request.release_id {
+        let release = rows
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| error::unknown("purchase release", id))?;
+        if !release.open {
+            return Err(error::closed("purchase release"));
+        }
+        portions.insert(id, qty);
+        // Read active balances after locking the line and all its releases.
+        let locks: Vec<(Uuid, Decimal)> = sqlx::query_as(concat!(
+            "WITH active_lines AS (",
+            include_str!("extract/active_allocation_lines.sql"),
+            ")
+             SELECT supply_purchase_order_line_release_id, sum(open_qty) FROM active_lines
+             WHERE supply_purchase_order_line_id = $2 AND supply_purchase_order_line_release_id <> $3
+             GROUP BY supply_purchase_order_line_release_id"
+        ))
+        .bind(request.receipt_at)
+        .bind(request.line_id)
+        .bind(id)
+        .fetch_all(db)
+        .await?;
+        if locks.is_empty() {
+            return Ok(portions);
+        }
+        reserved.extend(locks);
+    }
     let Some(line) = rows.first() else {
         return Ok(portions);
     };
     let mut prior = line.prior.max(Decimal::ZERO);
-    let mut posted = line
-        .prior
-        .checked_add(qty)
-        .ok_or_else(error::quantity)?
-        .max(Decimal::ZERO);
+    // A named receipt increases both cumulative and named quantities equally.
+    // The same unassigned units can then spill onto a later release.
+    let mut posted = if request.release_id.is_some() {
+        prior
+    } else {
+        line.prior
+            .checked_add(qty)
+            .ok_or_else(error::quantity)?
+            .max(Decimal::ZERO)
+    };
     let mut old_cap = line.line_open.map(|q| q.max(Decimal::ZERO));
     let mut new_cap = old_cap
         .map(|q| q.checked_sub(qty).ok_or_else(error::quantity))
@@ -420,9 +439,22 @@ async fn unnamed_portions(
     for row in rows {
         let (before, _) =
             crate::reconcile_release(row.balance, row.closed, &mut prior, &mut old_cap)?;
-        let (after, _) =
-            crate::reconcile_release(row.balance, row.closed, &mut posted, &mut new_cap)?;
-        if before > after {
+        let balance = if request.release_id == Some(row.id) {
+            row.balance
+                .checked_sub(qty)
+                .ok_or_else(error::quantity)?
+                .max(Decimal::ZERO)
+        } else {
+            row.balance
+        };
+        let (after, _) = crate::reconcile_release(balance, row.closed, &mut posted, &mut new_cap)?;
+        if before <= after {
+            continue;
+        }
+        if reserved.get(&row.id).is_some_and(|&locked| locked > after) {
+            return Err(error::overallocated_release(row.id));
+        }
+        if request.release_id.is_none() {
             portions.insert(
                 row.id,
                 before.checked_sub(after).ok_or_else(error::quantity)?,
