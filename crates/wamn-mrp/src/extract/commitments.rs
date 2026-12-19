@@ -29,6 +29,7 @@ struct Commitment {
 struct Line {
     id: Uuid,
     commitment_id: Uuid,
+    line_number: i32,
     item_id: Uuid,
     site_location_id: Uuid,
     demand_pool_id: Uuid,
@@ -84,7 +85,7 @@ pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Re
     }
 
     let lines = sqlx::query_as::<_, Line>(
-        "SELECT l.id, l.commitment_id, l.item_id, l.site_location_id, l.demand_pool_id,
+        "SELECT l.id, l.commitment_id, l.line_number, l.item_id, l.site_location_id, l.demand_pool_id,
                 l.quantity, l.need_date, l.bom_operation_line_id
          FROM mrp_commitment_line l JOIN mrp_commitment c ON c.id = l.commitment_id
          WHERE c.status = 'firmed' AND l.need_date <= $1 ORDER BY l.commitment_id, l.line_number, l.id",
@@ -94,7 +95,7 @@ pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Re
     .await?;
     for line in lines {
         out.demands.push(DemandOccurrence {
-            durable_key: line.id.to_string(),
+            durable_key: format!("{}/{:010}", line.commitment_id, line.line_number),
             demand: DemandRef::CommitmentLine(key(line.id)),
             node: node(line.item_id, line.site_location_id, line.demand_pool_id),
             need_date: line.need_date,

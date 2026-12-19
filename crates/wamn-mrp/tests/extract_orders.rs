@@ -593,6 +593,65 @@ async fn only_firmed_orders_and_their_frozen_inputs_survive(pool: PgPool) -> Tes
     Ok(())
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn first_commitment_line_gets_the_motor_for_both_uuid_orders(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let assembly = f.item("assembly").await?;
+    let motor = f.item("motor").await?;
+    f.buy(motor, 1).await?;
+    f.stock("motor", motor, 1).await?;
+    let bom = f.bom("bom", assembly).await?;
+    let component = f.component(bom, 1, motor, 1, 0).await?;
+    let make = f.make(assembly, bom, 4).await?;
+    let work = commitment(&f, make, "firmed").await?;
+    let low = Uuid::from_u128(1);
+    let high = Uuid::from_u128(2);
+    for (first, second) in [(low, high), (high, low)] {
+        sqlx::query(
+            "INSERT INTO mrp_commitment_line
+                 (id, commitment_id, line_number, line_kind, item_id, site_location_id,
+                  demand_pool_id, bom_operation_line_id, quantity, need_date)
+             VALUES ($1, $3, 1, 'component', $4, $5, $6, $7, 1, $8),
+                    ($2, $3, 2, 'component', $4, $5, $6, $7, 1, $8)",
+        )
+        .bind(first)
+        .bind(second)
+        .bind(work)
+        .bind(motor)
+        .bind(f.site.id)
+        .bind(f.demand_pool)
+        .bind(component)
+        .bind(day(2))
+        .execute(&pool)
+        .await?;
+
+        let result = plan(&extract(&pool, &options()).await?.snapshot)?;
+        let stock = SupplyRef::AggregatedInventory(node(&f, motor));
+        let peg = result
+            .peggings
+            .iter()
+            .find(|p| p.supply == stock)
+            .ok_or("missing stock peg")?;
+        assert_eq!(peg.pegged_qty, Decimal::ONE);
+        let requirement = result
+            .requirements
+            .iter()
+            .find(|r| r.id == peg.requirement_id)
+            .ok_or("missing pegged requirement")?;
+        assert_eq!(
+            requirement.demand,
+            DemandRef::CommitmentLine(key(first)),
+            "line 1 must get the motor"
+        );
+
+        sqlx::query("DELETE FROM mrp_commitment_line WHERE commitment_id = $1")
+            .bind(work)
+            .execute(&pool)
+            .await?;
+    }
+    Ok(())
+}
+
 // Daily calendar, calculation horizon D6 and a three-day lookback.
 async fn forecast_window(pool: &PgPool) -> sqlx::Result<(Fixture, Uuid, ExtractOptions)> {
     let f = Fixture::new(pool.clone()).await?;
