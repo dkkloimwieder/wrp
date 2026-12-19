@@ -139,11 +139,11 @@ pub struct ItemPlanningPolicy {
     pub reorder_point_qty: Option<Decimal>,
     /// Target inventory position for min/max replenishment.
     pub max_stock_qty: Option<Decimal>,
-    /// Length of the stability window from day zero.
+    /// Calendar days from day zero during which new orders cannot be released.
     pub planning_time_fence_days: u32,
-    /// Tolerance for moving a receipt earlier.
+    /// Calendar days of pull-in tolerated before advising expedite.
     pub reschedule_in_dampener_days: u32,
-    /// Tolerance for moving a receipt later.
+    /// Calendar days of push-out tolerated before advising defer.
     pub reschedule_out_dampener_days: u32,
     /// Days to search for forecast buckets before a sale's need date.
     pub forecast_consume_back_days: u32,

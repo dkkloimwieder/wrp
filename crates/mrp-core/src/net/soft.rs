@@ -124,7 +124,7 @@ pub(super) fn run(
                     pool,
                     &mut plan.next_proposal,
                     &mut result.planned_orders,
-                );
+                )?;
                 // All older supply through this day was exhausted above.
                 need.consume_through(pool, attainable_day)?;
                 assert!(
@@ -146,9 +146,7 @@ fn attainable_schedule(
     route: Option<&Replenishment<'_>>,
     need_date: NaiveDate,
 ) -> Result<Option<Schedule>, PlanError> {
-    route
-        .map(|r| r.route.schedule(need_date, r.policy.gr_processing_days))
-        .transpose()
+    route.map(|r| r.schedule(need_date)).transpose()
 }
 
 /// The unassigned part of a single requirement, separate from its coverage fields.
@@ -212,6 +210,26 @@ struct Trigger<'a> {
 }
 
 impl Replenishment<'_> {
+    fn schedule(&self, need_date: NaiveDate) -> Result<Schedule, PlanError> {
+        let gr = self.policy.gr_processing_days;
+        let required = self.route.backward(need_date, gr)?;
+        self.route
+            .schedule_release(required, gr, self.policy.planning_time_fence_days)
+    }
+
+    // ROP and an immediate safety refill have no earlier requested date.
+    // Preserve the first feasible unfenced release as their ideal release.
+    fn fence_earliest(&self, earliest: Schedule) -> Result<Schedule, PlanError> {
+        if self.policy.planning_time_fence_days == 0 {
+            return Ok(earliest);
+        }
+        self.route.schedule_release(
+            earliest.required_release_date,
+            self.policy.gr_processing_days,
+            self.policy.planning_time_fence_days,
+        )
+    }
+
     /// Evaluate the common pool once, after hard matching and before soft assignment.
     pub(super) fn reorder(
         &self,
@@ -258,7 +276,7 @@ impl Replenishment<'_> {
             .route
             .forward(plan.as_of_date, policy.gr_processing_days)?;
         self.propose(
-            schedule,
+            self.fence_earliest(schedule)?,
             self.bounds.split(target)?,
             Trigger {
                 node,
@@ -269,8 +287,7 @@ impl Replenishment<'_> {
             pool,
             &mut plan.next_proposal,
             &mut plan.result.planned_orders,
-        );
-        Ok(())
+        )
     }
 
     fn refill(
@@ -307,13 +324,13 @@ impl Replenishment<'_> {
             .route
             .forward(plan.as_of_date, policy.gr_processing_days)?;
         let schedule = if day <= earliest.available_date {
-            if net_through(earliest.available_date)? {
-                return Ok(());
-            }
-            earliest
+            self.fence_earliest(earliest)?
         } else {
-            self.route.schedule(day, policy.gr_processing_days)?
+            self.schedule(day)?
         };
+        if net_through(schedule.available_date)? {
+            return Ok(());
+        }
         self.propose(
             schedule,
             self.lots(
@@ -332,8 +349,7 @@ impl Replenishment<'_> {
             pool,
             &mut plan.next_proposal,
             &mut plan.result.planned_orders,
-        );
-        Ok(())
+        )
     }
 
     fn lots(
@@ -395,8 +411,10 @@ impl Replenishment<'_> {
         pool: &mut PoolState<'_>,
         next: &mut ProposalId,
         orders: &mut Vec<PlannedOrder>,
-    ) {
+    ) -> Result<(), PlanError> {
         let source = self.source;
+        // A fence can push the release beyond a supplied snapshot's horizon.
+        crate::validate::route_dates(source, schedule.release_date, schedule.release_date)?;
         let order_type = match source.source_type {
             SourceType::Buy => OrderType::Purchase,
             SourceType::Make => OrderType::Work,
@@ -440,6 +458,7 @@ impl Replenishment<'_> {
             };
             pool.add_lot(key, balance);
         }
+        Ok(())
     }
 }
 

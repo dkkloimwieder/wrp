@@ -323,13 +323,9 @@ impl Error {
     pub fn is_planning_error(&self) -> bool {
         matches!(self.kind, Kind::Planning(_))
     }
-    /// Returns whether extraction or planning found an unsupported active policy.
+    /// Returns whether extraction found an unsupported active forecast.
     pub fn is_unsupported_policy(&self) -> bool {
-        match &self.kind {
-            Kind::UnsupportedForecast { .. } => true,
-            Kind::Planning(error) => error.is_unsupported_policy(),
-            _ => false,
-        }
+        matches!(self.kind, Kind::UnsupportedForecast { .. })
     }
     /// Returns whether the snapshot uses an unsupported format version.
     pub fn is_unsupported_snapshot_version(&self) -> bool {

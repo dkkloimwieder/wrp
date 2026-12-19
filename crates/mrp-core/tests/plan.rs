@@ -5,7 +5,7 @@ use mrp_core::{
     OrderType, PlanError, PlanningMethod, PlanningSnapshot, PoolNodeKey, ProposalId, ReqId,
     SafetyStockPolicy, SupplyRef, TriggerKind,
     fixture::{SnapshotBuilder, day},
-    plan, validate,
+    plan,
 };
 use rust_decimal::Decimal;
 
@@ -288,29 +288,6 @@ fn purchase_policy() -> PlanningSnapshot {
     let item = b.item("gear");
     b.buy(&item, 1);
     b.build()
-}
-
-fn assert_unsupported(snapshot: &PlanningSnapshot, policy: &str) {
-    assert!(
-        validate(snapshot).is_ok(),
-        "{policy} must be structurally valid"
-    );
-    let Err(error) = plan(snapshot) else {
-        unreachable!("plan silently accepted {policy}");
-    };
-    assert!(error.is_unsupported_policy(), "{error}");
-    let message = error.to_string().to_lowercase();
-    assert!(message.contains(policy), "{message}");
-    assert_eq!(
-        error
-            .node()
-            .map(|n| (n.item_id.0.as_str(), n.site_location_id.0.as_str())),
-        Some(("gear", "site"))
-    );
-    assert!(
-        message.contains("gear") && message.contains("site"),
-        "{message}"
-    );
 }
 
 #[test]
@@ -835,7 +812,8 @@ fn poq_includes_the_floor_and_counts_pending_supply_once() -> Result<(), PlanErr
         result.planned_orders[0].trigger_kind,
         TriggerKind::SafetyStockRefill
     );
-    assert!(result.actions.is_empty());
+    assert_eq!(result.actions.len(), 1);
+    assert_eq!(result.actions[0].action, Action::Defer);
     Ok(())
 }
 
@@ -926,19 +904,6 @@ fn hard_safety_stock_recovery_follows_actual_component_availability() -> Result<
     assert_eq!(breaches.len(), 1);
     assert_eq!(breaches[0].suggested_date, None);
     Ok(())
-}
-
-#[test]
-fn unsupported_time_fence_and_each_dampener_fail_independently() {
-    let mut s = purchase_policy();
-    s.policies[0].planning_time_fence_days = 1;
-    assert_unsupported(&s, "planning_time_fence_days");
-    s.policies[0].planning_time_fence_days = 0;
-    s.policies[0].reschedule_in_dampener_days = 1;
-    assert_unsupported(&s, "reschedule_in_dampener_days");
-    s.policies[0].reschedule_in_dampener_days = 0;
-    s.policies[0].reschedule_out_dampener_days = 1;
-    assert_unsupported(&s, "reschedule_out_dampener_days");
 }
 
 #[test]
@@ -1113,4 +1078,251 @@ fn sourcing_cycle_returns_the_closed_path() {
         site_location_id: node.site_location_id.clone(),
     });
     assert_eq!(error.cycle_path(), Some(path.as_slice()));
+}
+
+#[test]
+fn fenced_transfer_preserves_past_due_and_uses_dispatch_and_receiving_calendars()
+-> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let weekdays = b.calendar(0b001_1111);
+    let site = b.site(&weekdays);
+    let origin = b.item_at("gear", &site);
+    let dest = b.item("gear");
+    b.buy(&origin, 1);
+    b.free_stock(&origin, 4);
+    b.transfer(&dest, &site, 2);
+    b.sale(&dest, 4, 2);
+    let mut s = b.build();
+    s.policies[1].planning_time_fence_days = 5;
+    s.policies[1].gr_processing_days = 1;
+    s.calendars[0].exceptions.insert(day(9), false);
+    let result = plan(&s)?;
+    assert_eq!(result.planned_orders.len(), 1);
+    let order = &result.planned_orders[0];
+    // Ideal dispatch on Sunday rolls back to Friday. The fence ends on
+    // Saturday, so the transfer leaves on Monday and misses a closed receipt day.
+    assert_eq!(order.required_release_date, day(-3));
+    assert!(order.past_due);
+    assert_eq!(order.release_date, day(7));
+    assert_eq!(order.receipt_date, day(10));
+    assert_eq!(order.available_date, day(11));
+    let Some(dispatch) = result.requirement(&DemandRef::PlannedTransferOrder(order.id)) else {
+        unreachable!("a transfer needs a dispatch");
+    };
+    assert_eq!(dispatch.need_date, day(7));
+    assert_eq!(dispatch.covered_on_time_qty, 4.into());
+    assert_eq!(result.actions.len(), 1);
+    assert_eq!(result.actions[0].action, Action::PastDueRelease);
+    assert_eq!(result.actions[0].suggested_date, Some(day(7)));
+    Ok(())
+}
+
+#[test]
+fn fence_applies_to_rop_and_safety_stock_and_waits_for_pending_supply() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    let weekdays = b.calendar(0b001_1111);
+    b.buy(&item, 2);
+    let mut s = b.build();
+    s.sources[0].vendor_calendar_id = Some(weekdays);
+    s.policies[0].planning_time_fence_days = 6;
+    s.policies[0].safety_stock_qty = 5.into();
+    for method in [PlanningMethod::Mrp, PlanningMethod::Rop] {
+        if method == PlanningMethod::Rop {
+            let policy = &mut s.policies[0];
+            policy.planning_method = method;
+            policy.reorder_point_qty = Some(0.into());
+            policy.lot_sizing_rule = LotSizingRule::Foq;
+            policy.fixed_order_qty = Some(5.into());
+        }
+        let result = plan(&s)?;
+        assert_eq!(result.planned_orders.len(), 1);
+        let order = &result.planned_orders[0];
+        assert_eq!(order.required_release_date, day(0));
+        assert!(!order.past_due);
+        assert_eq!(order.release_date, day(7));
+        assert_eq!(order.available_date, day(9));
+        let mut firm = SnapshotBuilder::default();
+        firm.commitment(&item, 5, 9, OrderType::Purchase);
+        let mut pending = s.clone();
+        pending.supplies = firm.build().supplies;
+        assert!(plan(&pending)?.planned_orders.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn hard_reservation_keeps_its_receipt_and_date_across_the_fence() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 1);
+    let po = b.po(&item, 4, 8);
+    let sale = b.sale(&item, 4, 2);
+    let lock = b.hard_allocation(&po, &sale, 4);
+    let mut s = b.build();
+    let initial = plan(&s)?;
+    s.policies[0].planning_time_fence_days = 3;
+    let result = plan(&s)?;
+    assert_eq!(initial, result);
+    assert!(result.planned_orders.is_empty());
+    assert_eq!(result.peggings.len(), 1);
+    let peg = &result.peggings[0];
+    assert_eq!(peg.allocation_line_id.as_ref(), Some(&lock));
+    assert_eq!(peg.supply, po);
+    assert_eq!(peg.effective_avail_date, Some(day(8)));
+    assert_eq!(result.requirements[0].covered_late_qty, 4.into());
+    Ok(())
+}
+
+#[test]
+fn no_reschedule_for_in_transit_uncertain_frozen_or_unpegged_receipts() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let site = b.site(&ExtKey("daily".into()));
+    let item = b.item("gear");
+    b.buy(&item, 10);
+    b.transfer_in_transit("shipped", &item, &site, 1, 3);
+    b.commitment(&item, 1, 4, OrderType::Purchase);
+    let stale = b.po(&item, 1, -1);
+    let sale = b.sale(&item, 3, 1);
+    b.hard_allocation(&stale, &sale, 1);
+    b.po(&item, 1, 12);
+    let result = plan(&b.build())?;
+    assert_eq!(result.requirements[0].covered_late_qty, 2.into());
+    assert_eq!(result.requirements[0].uncovered_qty, 1.into());
+    assert_eq!(result.actions.len(), 1);
+    assert_eq!(result.actions[0].action, Action::ExcessWithinHorizon);
+    assert_eq!(result.actions[0].scheduled_date, Some(day(12)));
+    Ok(())
+}
+
+#[test]
+fn revised_eta_and_physical_receipt_use_calendar_day_dampeners() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 12);
+    b.po(&item, 2, -1);
+    b.sale(&item, 2, 7);
+    let mut s = b.build();
+    s.calendars[0].workday_mask = 0b001_1111;
+    s.supplies[0].revised_eta = Some(day(8));
+    s.supplies[0].gr_processing_days = 1;
+    // Monday's demand needs a Friday receipt, four calendar days before Tuesday.
+    s.policies[0].reschedule_in_dampener_days = 3;
+    let result = plan(&s)?;
+    assert_eq!(result.actions.len(), 1);
+    let advice = &result.actions[0];
+    assert_eq!(advice.action, Action::Expedite);
+    assert_eq!(advice.scheduled_date, Some(day(8)));
+    assert_eq!(advice.suggested_date, Some(day(4)));
+    assert_eq!(result.peggings[0].effective_avail_date, Some(day(9)));
+    s.policies[0].reschedule_in_dampener_days = 4;
+    assert!(plan(&s)?.actions.is_empty());
+    Ok(())
+}
+
+#[test]
+fn fenced_release_cannot_use_an_expired_source_on_a_short_snapshot() {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 2);
+    b.sale(&item, 10, 3);
+    let mut s = b.build();
+    s.display_horizon_date = day(5);
+    s.calc_horizon_date = day(7);
+    s.sources[0].expiration_at = Some(day(7));
+    s.policies[0].planning_time_fence_days = 8;
+    assert!(plan(&s).is_err_and(|e| e.is_missing_route()));
+}
+
+#[test]
+fn existing_work_precedes_same_day_rop_and_safety_stock_lots() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 1);
+    let work = b.work_order(&item, 5, 0, 4, Some(4));
+    b.sale(&item, 5, 4);
+    let mut s = b.build();
+    s.supplies[0].durable_key = "work:001".into();
+    s.policies[0].planning_time_fence_days = 3;
+    s.policies[0].lot_sizing_rule = LotSizingRule::Foq;
+    for (method, trigger) in [
+        (PlanningMethod::Rop, TriggerKind::RopTrigger),
+        (PlanningMethod::Mrp, TriggerKind::SafetyStockRefill),
+    ] {
+        let policy = &mut s.policies[0];
+        policy.planning_method = method;
+        if method == PlanningMethod::Rop {
+            policy.reorder_point_qty = Some(5.into());
+            policy.fixed_order_qty = Some(5.into());
+        } else {
+            // Five pending units leave one missing. A full fixed lot restores
+            // the floor even after the sale uses all five existing units.
+            policy.safety_stock_qty = 6.into();
+            policy.fixed_order_qty = Some(6.into());
+        }
+        let result = plan(&s)?;
+        assert_eq!(result.planned_orders.len(), 1);
+        assert_eq!(result.planned_orders[0].trigger_kind, trigger);
+        assert_eq!(result.planned_orders[0].available_date, day(4));
+        assert_eq!(result.peggings.len(), 1);
+        assert_eq!(result.peggings[0].supply, work);
+        assert_eq!(result.peggings[0].pegged_qty, 5.into());
+        assert!(result.actions.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn transfer_advice_uses_the_last_feasible_dispatch_before_testing_the_dampener()
+-> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let mondays = b.calendar(1);
+    let site = b.site(&mondays);
+    let origin = b.item_at("gear", &site);
+    let dest = b.item("gear");
+    b.buy(&origin, 0);
+    b.transfer(&dest, &site, 0);
+    b.free_stock(&origin, 1);
+    b.transfer_awaiting_dispatch("line", &dest, &site, 1, 7, 7);
+    b.sale(&dest, 1, 11);
+    let mut s = b.build();
+    // Friday D11 cannot improve on the scheduled Monday D7 for zero transit.
+    assert!(plan(&s)?.actions.is_empty());
+
+    // With two days in transit and one processing day, Friday D18 permits
+    // Monday D14 dispatch and Wednesday D16 receipt, seven days later.
+    s.supplies[0].remaining_run_days = Some(2);
+    s.supplies[0].fixed_receipt_date = Some(day(9));
+    s.supplies[0].gr_processing_days = 1;
+    s.supplies[0].available_date = Some(day(10));
+    s.demands[1].need_date = day(18);
+    s.policies[1].reschedule_out_dampener_days = 6;
+    let result = plan(&s)?;
+    assert_eq!(result.actions.len(), 1);
+    let advice = &result.actions[0];
+    assert_eq!(advice.action, Action::Defer);
+    assert_eq!(advice.scheduled_date, Some(day(9)));
+    assert_eq!(advice.suggested_date, Some(day(16)));
+    s.policies[1].reschedule_out_dampener_days = 7;
+    assert!(plan(&s)?.actions.is_empty());
+    Ok(())
+}
+
+#[test]
+fn exhausted_advisory_search_preserves_settled_coverage() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 1);
+    let po = b.po(&item, 1, 0);
+    b.sale(&item, 1, 366);
+    let mut s = b.build();
+    s.calc_horizon_date = day(366);
+    for d in 1..=366 {
+        s.calendars[0].exceptions.insert(day(d), false);
+    }
+    let result = plan(&s)?;
+    assert!(result.actions.is_empty());
+    assert_eq!(result.peggings[0].supply, po);
+    assert_eq!(result.requirements[0].covered_on_time_qty, Decimal::ONE);
+    Ok(())
 }

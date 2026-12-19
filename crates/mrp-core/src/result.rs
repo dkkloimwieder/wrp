@@ -131,7 +131,8 @@ pub struct PlanningResult {
     /// Hard pegs follow demand and supply business keys, then allocation line ID,
     /// [SupplyRef], [DemandRef] and quantity. Soft pegs follow [ReqId], then
     /// consumption order. Free stock comes first, then queued supply by netting
-    /// date, business key and [SupplyRef], then new lots by [ProposalId].
+    /// date. Existing receipts precede new lots on the same day, with business
+    /// key and [SupplyRef] breaking ties within each group.
     /// Propagation preserves this order.
     pub peggings: Vec<Pegging>,
     /// Netting messages in pool visit order followed by propagation messages.
@@ -142,7 +143,8 @@ pub struct PlanningResult {
     /// appends dependency cycles first and late components second, each by
     /// [SupplyRef]. Cycles with the same target use the other end of the back
     /// edge as the tie breaker. Hard safety stock shortages follow in pool
-    /// visit order, then by date.
+    /// visit order, then by date. Receipt recommendations come last in
+    /// business key order, then by supply kind and ID.
     pub actions: Vec<ActionMessage>,
 }
 

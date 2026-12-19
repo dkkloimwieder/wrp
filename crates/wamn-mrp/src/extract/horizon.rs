@@ -31,11 +31,11 @@ impl Dates {
 pub(super) fn calculate(snapshot: &PlanningSnapshot) -> Result<NaiveDate, Error> {
     let graph = graph::build(snapshot).map_err(error::scheduling)?;
     let calendars = CalendarIndex::new(snapshot).map_err(error::scheduling)?;
-    let gr: BTreeMap<_, _> = snapshot
+    let policies: BTreeMap<_, _> = snapshot
         .policies
         .iter()
         .filter(|p| p.replenishes_stock())
-        .map(|p| ((&p.item_id, &p.site_location_id), p.gr_processing_days))
+        .map(|p| ((&p.item_id, &p.site_location_id), p))
         .collect();
     let mut sources = BTreeMap::new();
     for source in &snapshot.sources {
@@ -68,17 +68,22 @@ pub(super) fn calculate(snapshot: &PlanningSnapshot) -> Result<NaiveDate, Error>
         let key = (&node.item_id, &node.site_location_id);
         // Phantoms pass their component dates straight through. Bound every
         // candidate for replenished items and leave ambiguity to validation.
-        if let (Some(&processing), Some(routes)) = (gr.get(&key), sources.get(&key)) {
+        if let (Some(policy), Some(routes)) = (policies.get(&key), sources.get(&key)) {
+            let processing = policy.gr_processing_days;
             for source in routes {
                 let route = calendars.for_source(source).map_err(error::scheduling)?;
+                let order = route
+                    .schedule_release(
+                        start.at_boundary,
+                        processing,
+                        policy.planning_time_fence_days,
+                    )
+                    .map_err(error::scheduling)?;
                 end = end.latest(Dates {
-                    at_boundary: route
-                        .forward(start.at_boundary, processing)
-                        .map_err(error::scheduling)?
-                        .available_date,
-                    after_boundary: start
-                        .after_boundary
-                        .and_then(|date| route.demand_limit(date, processing)),
+                    at_boundary: order.available_date,
+                    after_boundary: start.after_boundary.and_then(|date| {
+                        route.demand_limit(date.max(order.release_date), processing)
+                    }),
                 });
             }
         }

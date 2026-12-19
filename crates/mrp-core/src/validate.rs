@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
+use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use crate::{
@@ -176,17 +177,28 @@ fn select_route<'a>(
         [one] => *one,
         _ => return Err(error::ambiguous_route(key.clone())),
     };
-    if source
-        .effective_at
-        .is_some_and(|start| start > snapshot.as_of_date)
-        || source
-            .expiration_at
-            .is_some_and(|end| end < snapshot.calc_horizon_date)
-        || (phantom && source.source_type != SourceType::Make)
-    {
+    if phantom && source.source_type != SourceType::Make {
         return Err(error::missing_route(key.clone()));
     }
+    route_dates(source, snapshot.as_of_date, snapshot.calc_horizon_date)?;
     Ok(source)
+}
+
+/// A selected source must cover the entire interval, including both endpoints.
+pub(super) fn route_dates(
+    source: &ItemSource,
+    first: NaiveDate,
+    last: NaiveDate,
+) -> Result<(), PlanError> {
+    if source.effective_at.is_some_and(|start| start > first)
+        || source.expiration_at.is_some_and(|end| end < last)
+    {
+        return Err(error::missing_route(node(
+            &source.item_id,
+            &source.site_location_id,
+        )));
+    }
+    Ok(())
 }
 
 fn validate_policy(key: &NodeKey, p: &ItemPlanningPolicy) -> Result<(), PlanError> {

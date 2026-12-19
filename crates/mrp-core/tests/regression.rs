@@ -4,8 +4,8 @@
 
 use mrp_core::{
     Action, ActionMessage, ActionTarget, AllocationKind, DemandRef, ExtKey, LotSizingRule,
-    OrderType, PlanError, PlannedOrder, PlanningMethod, PlanningResult, PoolNodeKey, Requirement,
-    SafetyStockPolicy, SupplyRef, TriggerKind,
+    OrderType, PlanError, PlannedOrder, PlanningMethod, PlanningResult, PlanningSnapshot,
+    PoolNodeKey, Requirement, SafetyStockPolicy, SupplyRef, TriggerKind,
     fixture::{SnapshotBuilder, day},
     plan,
 };
@@ -124,7 +124,15 @@ fn row_01_wait_for_the_earlier_receipt() -> Result<(), PlanError> {
 
     let result = plan(&b.build())?;
     assert!(result.planned_orders.is_empty());
-    assert!(result.actions.is_empty());
+    assert_eq!(result.actions.len(), 1);
+    assert_action(
+        &result.actions[0],
+        Action::Expedite,
+        ActionTarget::PurchaseOrderLine(external_id(&po)),
+        10,
+        Some(4),
+        Some(2),
+    );
     let row = assert_coverage(&result, &sale, 2, 10, [0, 10, 0], Some(4), true);
     assert_pegs(&result, row, &[(&po, 10, Late(4), None)]);
     Ok(())
@@ -151,7 +159,7 @@ fn row_02_buy_only_the_balance() -> Result<(), PlanError> {
         &[(&early, 4, Late(4), None), (&buy, 6, Late(5), None)],
     );
     assert!(result.peggings.iter().all(|p| p.supply != distant));
-    assert_eq!(result.actions.len(), 2);
+    assert_eq!(result.actions.len(), 3);
     assert_action(
         &result.actions[0],
         Action::PastDueRelease,
@@ -167,6 +175,14 @@ fn row_02_buy_only_the_balance() -> Result<(), PlanError> {
         6,
         Some(30),
         None,
+    );
+    assert_action(
+        &result.actions[2],
+        Action::Expedite,
+        ActionTarget::PurchaseOrderLine(external_id(&early)),
+        4,
+        Some(4),
+        Some(2),
     );
     Ok(())
 }
@@ -339,7 +355,7 @@ fn row_06_delay_completion_from_the_attainable_release() -> Result<(), PlanError
         if arrival == 3 {
             let row = assert_coverage(&result, &input, 0, 1, [0, 1, 0], Some(3), true);
             assert_pegs(&result, row, &[(&po, 1, Late(3), None)]);
-            assert_eq!(result.actions.len(), 2);
+            assert_eq!(result.actions.len(), 3);
             assert_action(
                 &result.actions[1],
                 Action::LateComponent,
@@ -347,6 +363,14 @@ fn row_06_delay_completion_from_the_attainable_release() -> Result<(), PlanError
                 1,
                 Some(5),
                 Some(8),
+            );
+            assert_action(
+                &result.actions[2],
+                Action::Expedite,
+                ActionTarget::PurchaseOrderLine(external_id(&po)),
+                1,
+                Some(3),
+                Some(0),
             );
         } else {
             let row = assert_coverage(&result, &input, 0, 1, [1, 0, 0], Some(0), false);
@@ -521,7 +545,7 @@ fn row_10_follow_historical_jobs_and_detect_actual_cycles() -> Result<(), PlanEr
             );
             assert_pegs(&result, row, &[(supply, qty, Late(arrival), None)]);
         }
-        assert_eq!(result.actions.len(), 2);
+        assert_eq!(result.actions.len(), 5);
         assert_action(
             &result.actions[0],
             Action::LateComponent,
@@ -537,6 +561,30 @@ fn row_10_follow_historical_jobs_and_detect_actual_cycles() -> Result<(), PlanEr
             7,
             Some(2),
             Some(6),
+        );
+        assert_action(
+            &result.actions[2],
+            Action::Expedite,
+            ActionTarget::PurchaseOrderLine(external_id(&po)),
+            7,
+            Some(4),
+            Some(0),
+        );
+        assert_action(
+            &result.actions[3],
+            Action::Expedite,
+            ActionTarget::WorkOrder(external_id(&job_a)),
+            3,
+            Some(9),
+            Some(5),
+        );
+        assert_action(
+            &result.actions[4],
+            Action::Expedite,
+            ActionTarget::WorkOrder(external_id(&job_b)),
+            7,
+            Some(6),
+            Some(2),
         );
     }
 
@@ -617,7 +665,7 @@ fn row_11_only_customers_of_the_delayed_batch_are_at_risk() -> Result<(), PlanEr
     }
     let row = assert_coverage(&result, &third, 4, 1, [1, 0, 0], Some(0), false);
     assert_pegs(&result, row, &[(&stock, 1, OnHand, None)]);
-    assert_eq!(result.actions.len(), 1);
+    assert_eq!(result.actions.len(), 3);
     assert_action(
         &result.actions[0],
         Action::LateComponent,
@@ -625,6 +673,22 @@ fn row_11_only_customers_of_the_delayed_batch_are_at_risk() -> Result<(), PlanEr
         10,
         Some(4),
         Some(9),
+    );
+    assert_action(
+        &result.actions[1],
+        Action::Expedite,
+        ActionTarget::PurchaseOrderLine(external_id(&po)),
+        10,
+        Some(6),
+        Some(1),
+    );
+    assert_action(
+        &result.actions[2],
+        Action::Expedite,
+        ActionTarget::WorkOrder(external_id(&job)),
+        10,
+        Some(9),
+        Some(4),
     );
     Ok(())
 }
@@ -661,7 +725,7 @@ fn row_12_only_undispatched_units_inherit_the_origin_delay() -> Result<(), PlanE
     let row = assert_coverage(&result, &second, 4, 40, [0, 40, 0], Some(9), true);
     assert_pegs(&result, row, &[(&waiting, 40, Late(9), None)]);
     let target = ActionTarget::TransferOrderLine(external_id(&waiting));
-    assert_eq!(result.actions.len(), 1);
+    assert_eq!(result.actions.len(), 3);
     assert_action(
         &result.actions[0],
         Action::LateComponent,
@@ -669,6 +733,22 @@ fn row_12_only_undispatched_units_inherit_the_origin_delay() -> Result<(), PlanE
         40,
         Some(4),
         Some(9),
+    );
+    assert_action(
+        &result.actions[1],
+        Action::Expedite,
+        ActionTarget::PurchaseOrderLine(external_id(&po)),
+        40,
+        Some(6),
+        Some(1),
+    );
+    assert_action(
+        &result.actions[2],
+        Action::Expedite,
+        ActionTarget::TransferOrderLine(external_id(&waiting)),
+        40,
+        Some(9),
+        Some(4),
     );
 
     // A single 50-unit reservation takes all 35 dispatched units and 15 of the 40.
@@ -691,7 +771,7 @@ fn row_12_only_undispatched_units_inherit_the_origin_delay() -> Result<(), PlanE
             (&waiting, 15, Late(9), Some(&lock)),
         ],
     );
-    assert_eq!(result.actions.len(), 2);
+    assert_eq!(result.actions.len(), 4);
     assert_action(
         &result.actions[0],
         Action::ExcessWithinHorizon,
@@ -707,6 +787,22 @@ fn row_12_only_undispatched_units_inherit_the_origin_delay() -> Result<(), PlanE
         40,
         Some(4),
         Some(9),
+    );
+    assert_action(
+        &result.actions[2],
+        Action::Expedite,
+        ActionTarget::PurchaseOrderLine(external_id(&po)),
+        40,
+        Some(6),
+        Some(1),
+    );
+    assert_action(
+        &result.actions[3],
+        Action::Expedite,
+        ActionTarget::TransferOrderLine(external_id(&waiting)),
+        40,
+        Some(9),
+        Some(4),
     );
     Ok(())
 }
@@ -731,7 +827,7 @@ fn row_15_hold_the_uncovered_balance_without_exploding_the_generic_bom() -> Resu
     assert_eq!(result.requirements.len(), 1);
     let row = assert_coverage(&result, &sale, 5, 10, [6, 0, 4], None, true);
     assert_pegs(&result, row, &[(&job, 6, OnTime(3), None)]);
-    assert_eq!(result.actions.len(), 1);
+    assert_eq!(result.actions.len(), 2);
     assert_action(
         &result.actions[0],
         Action::EngineeringHold,
@@ -739,6 +835,14 @@ fn row_15_hold_the_uncovered_balance_without_exploding_the_generic_bom() -> Resu
         4,
         Some(5),
         None,
+    );
+    assert_action(
+        &result.actions[1],
+        Action::Defer,
+        ActionTarget::WorkOrder(external_id(&job)),
+        6,
+        Some(3),
+        Some(5),
     );
     Ok(())
 }
@@ -828,7 +932,7 @@ fn row_19_poq_covers_the_peak_before_the_receipt() -> Result<(), PlanError> {
     assert_lots_fully_used(&result);
     let row = assert_coverage(&result, &later, 4, 4, [4, 0, 0], Some(3), false);
     assert_pegs(&result, row, &[(&po, 4, OnTime(3), None)]);
-    assert_eq!(result.actions.len(), 1);
+    assert_eq!(result.actions.len(), 2);
     assert_action(
         &result.actions[0],
         Action::ExcessWithinHorizon,
@@ -836,6 +940,14 @@ fn row_19_poq_covers_the_peak_before_the_receipt() -> Result<(), PlanError> {
         6,
         Some(3),
         None,
+    );
+    assert_action(
+        &result.actions[1],
+        Action::Defer,
+        ActionTarget::PurchaseOrderLine(external_id(&po)),
+        10,
+        Some(3),
+        Some(4),
     );
     Ok(())
 }
@@ -1055,5 +1167,195 @@ fn row_25_hard_safety_stock_reports_the_breach_and_recovery_separately() -> Resu
         Some(0),
         Some(2),
     );
+    Ok(())
+}
+
+fn plan_in_both_orders(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
+    let result = plan(snapshot)?;
+    let mut reversed = snapshot.clone();
+    reversed.calendars.reverse();
+    reversed.policies.reverse();
+    reversed.sources.reverse();
+    reversed.demands.reverse();
+    reversed.supplies.reverse();
+    assert_eq!(plan(&reversed)?, result);
+    Ok(result)
+}
+
+#[test]
+fn row_26_expedite_only_beyond_the_in_dampener() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    let vendor = b.calendar(127);
+    b.buy(&item, 8);
+    let sale = b.sale(&item, 10, 3);
+    let po = b.po(&item, 10, 6);
+    let mut s = b.build();
+    s.sources[0].vendor_calendar_id = Some(vendor);
+    s.policies[0].reschedule_in_dampener_days = 2;
+    let mut result = plan_in_both_orders(&s)?;
+    assert!(result.planned_orders.is_empty());
+    let row = assert_coverage(&result, &sale, 3, 10, [0, 10, 0], Some(6), true);
+    assert_pegs(&result, row, &[(&po, 10, Late(6), None)]);
+    assert_eq!(result.peggings.len(), 1);
+    assert_eq!(result.peggings[0].pegged_qty, s.supplies[0].remaining_qty);
+    assert_eq!(result.actions.len(), 1);
+    assert_action(
+        &result.actions[0],
+        Action::Expedite,
+        ActionTarget::PurchaseOrderLine(external_id(&po)),
+        10,
+        Some(6),
+        Some(3),
+    );
+
+    s.policies[0].reschedule_in_dampener_days = 3;
+    result.actions.clear();
+    assert_eq!(plan_in_both_orders(&s)?, result);
+    Ok(())
+}
+
+#[test]
+fn row_27_defer_to_the_first_need_less_receiving_time() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 8);
+    let first = b.sale(&item, 4, 6);
+    let second = b.sale(&item, 6, 9);
+    let po = b.po(&item, 10, 2);
+    let mut s = b.build();
+    for (processing, available, suggested, threshold) in [(0, 2, 6, 4), (1, 3, 5, 3)] {
+        s.supplies[0].gr_processing_days = processing;
+        s.supplies[0].available_date = Some(day(available));
+        s.policies[0].gr_processing_days = processing;
+        s.policies[0].reschedule_out_dampener_days = threshold - 1;
+        let mut result = plan_in_both_orders(&s)?;
+        assert!(result.planned_orders.is_empty());
+        for (sale, qty, need) in [(&first, 4, 6), (&second, 6, 9)] {
+            let row = assert_coverage(
+                &result,
+                sale,
+                need,
+                qty,
+                [qty, 0, 0],
+                Some(available),
+                false,
+            );
+            assert_pegs(&result, row, &[(&po, qty, OnTime(available), None)]);
+        }
+        let assigned: Decimal = result.peggings.iter().map(|p| p.pegged_qty).sum();
+        assert_eq!(assigned, s.supplies[0].remaining_qty);
+        assert_eq!(result.actions.len(), 1);
+        assert_action(
+            &result.actions[0],
+            Action::Defer,
+            ActionTarget::PurchaseOrderLine(external_id(&po)),
+            10,
+            Some(2),
+            Some(suggested),
+        );
+        s.policies[0].reschedule_out_dampener_days = threshold;
+        result.actions.clear();
+        assert_eq!(plan_in_both_orders(&s)?, result);
+    }
+    Ok(())
+}
+
+fn fenced_assembly() -> (SnapshotBuilder, PoolNodeKey, DemandRef, SupplyRef) {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("pump");
+    let part = b.item("gear");
+    let bom = b.bom(&item);
+    b.component(&bom, &part, 1);
+    b.make(&item, &bom, 2);
+    b.buy(&part, 1);
+    let stock = b.free_stock(&part, 1);
+    let sale = b.sale(&item, 1, 3);
+    (b, item, sale, stock)
+}
+
+#[test]
+fn row_28_time_fence_delays_release_and_component_need() -> Result<(), PlanError> {
+    let (b, item, sale, stock) = fenced_assembly();
+    let mut s = b.build();
+    // When D3 is closed, work back from D2 for the ideal start. The first
+    // open day outside the fence is D4.
+    for (fence, closed, required, release, available) in [
+        (3, false, 1, 3, 5),
+        (0, false, 1, 1, 3),
+        (1, false, 1, 1, 3),
+        (3, true, 0, 4, 6),
+    ] {
+        s.policies[0].planning_time_fence_days = fence;
+        s.calendars[0].exceptions.insert(day(3), !closed);
+        let result = plan_in_both_orders(&s)?;
+        assert!(result.actions.is_empty());
+        assert_eq!(result.planned_orders.len(), 1);
+        let order = &result.planned_orders[0];
+        let work = assert_order(
+            order,
+            &item,
+            OrderType::Work,
+            1,
+            [required, release, available, available],
+        );
+        let late = available > 3;
+        let (coverage, timing) = if late {
+            ([0, 1, 0], Late(available))
+        } else {
+            ([1, 0, 0], OnTime(available))
+        };
+        let row = assert_coverage(&result, &sale, 3, 1, coverage, Some(available), late);
+        assert_pegs(&result, row, &[(&work, 1, timing, None)]);
+        let input = assert_coverage(
+            &result,
+            &DemandRef::PlannedWorkOrder(order.id),
+            release,
+            1,
+            [1, 0, 0],
+            Some(0),
+            false,
+        );
+        assert_pegs(&result, input, &[(&stock, 1, OnHand, None)]);
+        assert_lots_fully_used(&result);
+    }
+    Ok(())
+}
+
+#[test]
+fn row_29_existing_supply_through_fenced_availability_prevents_explosion() -> Result<(), PlanError>
+{
+    for arrival in [4, 5, 2] {
+        let (mut b, item, sale, _) = fenced_assembly();
+        let supply = if arrival == 2 {
+            b.commitment(&item, 1, arrival, OrderType::Purchase)
+        } else {
+            b.po(&item, 1, arrival)
+        };
+        let mut s = b.build();
+        if arrival == 2 {
+            s.supplies[0].start_date = Some(day(1));
+            s.supplies[0].remaining_run_days = Some(1);
+        }
+        s.policies[0].planning_time_fence_days = 3;
+        let result = plan_in_both_orders(&s)?;
+        assert!(result.planned_orders.is_empty());
+        assert_eq!(result.requirements.len(), 1);
+        let late = arrival > 3;
+        let (coverage, timing) = if late {
+            ([0, 1, 0], Late(arrival))
+        } else {
+            ([1, 0, 0], OnTime(arrival))
+        };
+        let row = assert_coverage(&result, &sale, 3, 1, coverage, Some(arrival), late);
+        assert_pegs(&result, row, &[(&supply, 1, timing, None)]);
+        assert_eq!(result.peggings.len(), 1);
+        assert_eq!(result.peggings[0].pegged_qty, s.supplies[0].remaining_qty);
+        if arrival == 2 {
+            assert!(result.actions.is_empty());
+            s.policies[0].planning_time_fence_days = 0;
+            assert_eq!(plan(&s)?, result);
+        }
+    }
     Ok(())
 }

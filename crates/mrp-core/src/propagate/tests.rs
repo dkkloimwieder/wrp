@@ -130,7 +130,8 @@ fn row_06_delayed_component_moves_completion_but_not_release() -> Result<(), Pla
         assert_dated(&result, &sale, completion, true);
         assert_eq!(result.actions[0].action, Action::PastDueRelease);
         if arrival == 3 {
-            assert_eq!(result.actions.len(), 2);
+            assert_eq!(result.actions.len(), 3);
+            assert_eq!(result.actions_by_kind(Action::Expedite).count(), 1);
             assert_late_component(
                 &result.actions[1],
                 ActionTarget::PlannedOrder(job.id),
@@ -286,7 +287,8 @@ fn planned_transfer_uses_elapsed_transit_and_destination_processing() -> Result<
     assert_eq!(order.available_date, day(3));
     assert_eq!(order.projected_available_date, Some(day(8)));
     assert_dated(&result, &sale, 8, true);
-    assert_eq!(result.actions.len(), 2);
+    assert_eq!(result.actions.len(), 3);
+    assert_eq!(result.actions_by_kind(Action::Expedite).count(), 1);
     assert_eq!(result.actions[0].action, Action::PastDueRelease);
     assert_late_component(
         &result.actions[1],
@@ -352,7 +354,8 @@ fn on_time_operation_input_can_still_delay_projected_completion() -> Result<(), 
     let result = project(&b.build())?;
     assert_dated(&result, &input, 2, false);
     assert_dated(&result, &sale, 6, true);
-    assert_eq!(result.actions.len(), 1);
+    assert_eq!(result.actions.len(), 2);
+    assert_eq!(result.actions_by_kind(Action::Expedite).count(), 1);
     assert_late_component(
         &result.actions[0],
         work_target(&job),
@@ -384,7 +387,8 @@ fn later_on_time_input_does_not_hide_a_delayed_work_order() -> Result<(), PlanEr
     assert_dated(&result, &first, 2, true);
     assert_dated(&result, &second, 3, false);
     assert_dated(&result, &sale, 7, true);
-    assert_eq!(result.actions.len(), 1);
+    assert_eq!(result.actions.len(), 3);
+    assert_eq!(result.actions_by_kind(Action::Expedite).count(), 2);
     assert_late_component(
         &result.actions[0],
         work_target(&job),
@@ -453,6 +457,7 @@ fn commitments_use_frozen_floors_and_original_durations() -> Result<(), PlanErro
 
         if kind != OrderType::Purchase {
             // A one-day input delay still leaves room before the frozen floor.
+            snapshot.supplies[1].fixed_receipt_date = Some(day(2));
             snapshot.supplies[1].available_date = Some(day(2));
             let within_floor = project(&snapshot)?;
             assert_dated(&within_floor, &sale, 6, false);
@@ -460,12 +465,14 @@ fn commitments_use_frozen_floors_and_original_durations() -> Result<(), PlanErro
                 within_floor.actions_by_kind(Action::LateComponent).count(),
                 0
             );
+            snapshot.supplies[1].fixed_receipt_date = Some(day(5));
             snapshot.supplies[1].available_date = Some(day(5));
             // Work can start Saturday. Dispatch must wait until Monday.
             let completion = if kind == OrderType::Transfer { 10 } else { 8 };
             let delayed = project(&snapshot)?;
             assert_dated(&delayed, &sale, completion, true);
-            assert_eq!(delayed.actions.len(), 1);
+            assert_eq!(delayed.actions.len(), 2);
+            assert_eq!(delayed.actions_by_kind(Action::Expedite).count(), 1);
             assert_late_component(
                 &delayed.actions[0],
                 ActionTarget::Commitment(snapshot.supplies[0].id.clone()),
@@ -675,7 +682,8 @@ fn row_10_both_historical_jobs_and_customers_follow_c_in_all_node_orders() -> Re
         assert_dated(&result, &sale_b, 6, true);
         assert_dated(&result, &sale_a, 9, true);
         // Supply key order is the reverse of the order in which the jobs finish DFS.
-        assert_eq!(result.actions.len(), 2);
+        assert_eq!(result.actions.len(), 5);
+        assert_eq!(result.actions_by_kind(Action::Expedite).count(), 3);
         assert_late_component(&result.actions[0], work_target(&top), &a, 5, Some(9), 3);
         assert_late_component(&result.actions[1], work_target(&middle), &b, 2, Some(6), 7);
 
@@ -882,7 +890,8 @@ fn planned_lot_in_a_cycle_makes_mixed_customer_coverage_unknown() -> Result<(), 
         unreachable!("expected one shared assembly lot");
     };
     assert_eq!(lot.projected_available_date, None);
-    assert_eq!(result.actions.len(), 3);
+    assert_eq!(result.actions.len(), 4);
+    assert_eq!(result.actions_by_kind(Action::Defer).count(), 1);
     assert_cycle(
         &result.actions[0],
         ActionTarget::PlannedOrder(lot.id),

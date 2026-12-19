@@ -12,6 +12,7 @@ use crate::{
     schedule::{CalendarIndex, add_gr_days, add_run_days},
 };
 
+mod recommend;
 mod reconcile;
 mod safety;
 #[cfg(test)]
@@ -227,6 +228,7 @@ pub(crate) fn run(
     for floor in &inputs.hard_floors {
         safety::report(floor, snapshot.as_of_date, &dates, &assignments, result)?;
     }
+    recommend::run(snapshot, calendars, &assignments, result);
     Ok(())
 }
 

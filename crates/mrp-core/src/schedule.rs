@@ -111,7 +111,7 @@ impl<'a> CalendarIndex<'a> {
                     .src_site_location_id
                     .as_ref()
                     .ok_or_else(|| error::missing_calendar("dispatch site", &source.id))?;
-                self.site(origin)?
+                return self.transfer(origin, destination, source.lead_time_days);
             }
         };
         Ok(Route {
@@ -119,6 +119,22 @@ impl<'a> CalendarIndex<'a> {
             kind: source.source_type,
             lead: source.lead_time_days,
             release,
+            destination,
+        })
+    }
+
+    /// Use the dispatch and receiving calendars for a new or existing transfer.
+    pub(crate) fn transfer(
+        &self,
+        origin: &ExtKey,
+        destination: Calendar<'a>,
+        transit: u32,
+    ) -> Result<Route<'a>, PlanError> {
+        Ok(Route {
+            as_of_date: self.as_of_date,
+            kind: SourceType::Transfer,
+            lead: transit,
+            release: self.site(origin)?,
             destination,
         })
     }
@@ -137,17 +153,39 @@ pub struct Route<'a> {
 impl Route<'_> {
     /// Schedules as late as possible, recovering forward from day zero if needed.
     pub fn schedule(&self, need_date: NaiveDate, gr_days: u32) -> Result<Schedule, PlanError> {
-        let required_release_date = self.backward(need_date, gr_days)?;
+        self.schedule_release(self.backward(need_date, gr_days)?, gr_days, 0)
+    }
+
+    /// Apply the release fence only to the forward leg of a new order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a planning error if the fence or the delivery exceeds the
+    /// supported date range or the route calendars cannot be reconciled.
+    pub fn schedule_release(
+        &self,
+        required_release_date: NaiveDate,
+        gr_days: u32,
+        fence_days: u32,
+    ) -> Result<Schedule, PlanError> {
+        let boundary = self
+            .as_of_date
+            .checked_add_days(Days::new(fence_days.into()))
+            .ok_or_else(|| error::invalid_snapshot("planning_time_fence_days", fence_days))?;
         Ok(Schedule {
             required_release_date,
             past_due: required_release_date < self.as_of_date,
-            ..self.forward(required_release_date.max(self.as_of_date), gr_days)?
+            ..self.forward(required_release_date.max(boundary), gr_days)?
         })
     }
 
-    fn backward(&self, need_date: NaiveDate, gr_days: u32) -> Result<NaiveDate, PlanError> {
-        let deadline = self.destination.prev_working_day(need_date)?;
-        let receipt = self.destination.sub_working_days(deadline, gr_days)?;
+    /// Ideal release date before recovering from a past due date or time fence.
+    pub(crate) fn backward(
+        &self,
+        need_date: NaiveDate,
+        gr_days: u32,
+    ) -> Result<NaiveDate, PlanError> {
+        let receipt = receipt_by(&self.destination, need_date, gr_days)?;
         let estimate = match self.kind {
             // With zero transit the receipt deadline is the uncorrected
             // estimate. Only the forward search can rule out dispatch.
@@ -260,6 +298,16 @@ fn run(
             .ok_or_else(error::transit_out_of_range)?,
     };
     Ok((release_date, destination.next_working_day(arrival)?))
+}
+
+/// Latest working receipt day that leaves enough processing time for the need.
+pub(crate) fn receipt_by(
+    destination: &Calendar<'_>,
+    need: NaiveDate,
+    gr_days: u32,
+) -> Result<NaiveDate, PlanError> {
+    let deadline = destination.prev_working_day(need)?;
+    destination.sub_working_days(deadline, gr_days)
 }
 
 /// Returns usable stock availability after destination working days of processing.

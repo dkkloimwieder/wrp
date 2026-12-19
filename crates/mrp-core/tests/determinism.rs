@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mrp_core::{
-    Action, AllocationKind, DemandRef, ExtKey, LotSizingRule, OrderType, PlanError, PlanningMethod,
-    PlanningResult, PlanningSnapshot, PoolNodeKey, SupplyRef,
+    Action, ActionTarget, AllocationKind, DemandRef, ExtKey, LotSizingRule, OrderType, PlanError,
+    PlanningMethod, PlanningResult, PlanningSnapshot, PoolNodeKey, SupplyRef,
     fixture::{SnapshotBuilder, day, normalize},
     plan,
 };
@@ -281,12 +281,20 @@ fn row_16_business_keys_break_ties_between_sales_and_early_receipts() -> Result<
             };
             need.demand = DemandRef::SalesOrderLine(ExtKey(sale.durable_key.clone()));
         }
+        let purchase_key = |id: &ExtKey| {
+            let Some(po) = snapshot.supplies.iter().find(|s| s.id == *id) else {
+                unreachable!("external receipt must identify a purchase line");
+            };
+            ExtKey(po.durable_key.clone())
+        };
         for peg in &mut result.peggings {
             if let SupplyRef::External { id, .. } = &mut peg.supply {
-                let Some(po) = snapshot.supplies.iter().find(|s| s.id == *id) else {
-                    unreachable!("external receipt must identify a purchase line");
-                };
-                *id = ExtKey(po.durable_key.clone());
+                *id = purchase_key(id);
+            }
+        }
+        for action in &mut result.actions {
+            if let ActionTarget::PurchaseOrderLine(id) = &mut action.target {
+                *id = purchase_key(id);
             }
         }
         Ok(normalize(&result))

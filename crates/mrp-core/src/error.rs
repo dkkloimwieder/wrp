@@ -20,8 +20,6 @@ enum Kind {
     Cycle(Vec<NodeKey>),
     #[error("no positive lot satisfies the constraints of source {0:?}")]
     InfeasibleLot(ExtKey),
-    #[error("unsupported planning policy {policy} for {node:?}")]
-    UnsupportedPolicy { node: NodeKey, policy: &'static str },
     #[error("a single split would exceed the limit of {limit} lots")]
     LotLimitExceeded { limit: usize },
     #[error("insufficient working days in the scheduling window for calendar {0:?}")]
@@ -70,13 +68,6 @@ pub(crate) fn cycle(path: Vec<NodeKey>) -> PlanError {
 /// Report a source whose constraints admit no positive order quantity.
 pub(crate) fn infeasible_lot(item_source_id: ExtKey) -> PlanError {
     capture(Kind::InfeasibleLot(item_source_id))
-}
-
-pub(crate) fn unsupported_policy(node: &NodeKey, policy: &'static str) -> PlanError {
-    capture(Kind::UnsupportedPolicy {
-        node: node.clone(),
-        policy,
-    })
 }
 
 pub(crate) fn lot_limit_exceeded(limit: usize) -> PlanError {
@@ -192,11 +183,6 @@ impl PlanError {
         matches!(self.kind, Kind::InfeasibleLot(_))
     }
 
-    /// Whether an active policy requires an unimplemented planning feature.
-    pub fn is_unsupported_policy(&self) -> bool {
-        matches!(self.kind, Kind::UnsupportedPolicy { .. })
-    }
-
     /// Whether a single shortage requires more lots than the splitter allows.
     pub fn is_lot_limit_exceeded(&self) -> bool {
         matches!(self.kind, Kind::LotLimitExceeded { .. })
@@ -294,10 +280,9 @@ impl PlanError {
     /// Item and site with a policy, route selection or lot sizing error.
     pub fn node(&self) -> Option<&NodeKey> {
         match &self.kind {
-            Kind::MissingRoute(node)
-            | Kind::AmbiguousRoute(node)
-            | Kind::MissingPolicy(node)
-            | Kind::UnsupportedPolicy { node, .. } => Some(node),
+            Kind::MissingRoute(node) | Kind::AmbiguousRoute(node) | Kind::MissingPolicy(node) => {
+                Some(node)
+            }
             _ => None,
         }
     }

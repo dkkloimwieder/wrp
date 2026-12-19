@@ -55,7 +55,6 @@ pub use validate::validate;
 /// # Errors
 ///
 /// Returns [PlanError] if validation fails (including a sourcing cycle),
-/// an [active policy is unsupported](PlanError::is_unsupported_policy),
 /// a lot cannot be sized, a date cannot be scheduled or a quantity cannot
 /// be computed safely. Cycles in actual assignments produce unknown coverage
 /// and a [dependency cycle action](Action::DependencyCycle).
@@ -67,44 +66,9 @@ pub use validate::validate;
 pub fn plan(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
     // Section 6.2 steps 1–2 validate and build the calendar index and sourcing graph.
     let (calendars, graph) = validate::prepare(snapshot)?;
-    check_supported_policies(snapshot, &graph)?;
     // Steps 3–4 group by pool and net each node in graph order.
     let (mut result, inputs) = net::run(snapshot, &graph, &calendars)?;
     // Steps 5–6 propagate delays, reconcile coverage and check conservation.
     propagate::run(snapshot, &calendars, &inputs, &mut result)?;
     Ok(result)
-}
-
-// The graph gives a stable order and excludes sites outside a scoped simulation.
-// Check even nodes without open demand, before netting can skip their empty pools.
-fn check_supported_policies(
-    snapshot: &PlanningSnapshot,
-    graph: &graph::SourcingGraph,
-) -> Result<(), PlanError> {
-    use std::collections::BTreeMap;
-
-    let policies: BTreeMap<_, _> = snapshot
-        .policies
-        .iter()
-        .filter(|p| p.planning_method != PlanningMethod::None)
-        .map(|p| ((&p.item_id, &p.site_location_id), p))
-        .collect();
-    for node in graph.nodes.keys() {
-        let key = (&node.item_id, &node.site_location_id);
-        let Some(p) = policies.get(&key) else {
-            continue;
-        };
-        let unsupported = |policy| Err(error::unsupported_policy(node, policy));
-        // E8.5 (wrp-46r.5) implements the time fence and both dampeners.
-        if p.planning_time_fence_days > 0 {
-            return unsupported("planning_time_fence_days");
-        }
-        if p.reschedule_in_dampener_days > 0 {
-            return unsupported("reschedule_in_dampener_days");
-        }
-        if p.reschedule_out_dampener_days > 0 {
-            return unsupported("reschedule_out_dampener_days");
-        }
-    }
-    Ok(())
 }

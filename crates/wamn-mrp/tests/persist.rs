@@ -653,3 +653,61 @@ async fn empty_result_has_zero_counts_and_an_empty_view(pool: PgPool) -> TestRes
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn rescheduling_advice_round_trips_physical_dates_for_lines_and_releases(
+    pool: PgPool,
+) -> TestResult {
+    use mrp_core::ActionTarget;
+
+    let f = Fixture::new(pool.clone()).await?;
+    let late = f.item("late").await?;
+    let early = f.item("early").await?;
+    f.buy(late, 8).await?;
+    f.buy(early, 8).await?;
+    f.policy(
+        early,
+        Policy {
+            gr_processing_days: 1,
+            ..Policy::default()
+        },
+    )
+    .await?;
+    let sale = f.sales_order("sale").await?;
+    f.sales_line(sale, 1, late, 5, 0, 3).await?;
+    f.sales_line(sale, 2, early, 10, 0, 6).await?;
+    let po = f.purchase_order("po").await?;
+    let line = f.purchase_line(po, 1, late, 5, 0, 6).await?;
+    let parent = f.purchase_line(po, 2, early, 10, 0, 2).await?;
+    let release = f.purchase_release(parent, 1, 10, 2).await?;
+
+    let (_, result) = round_trip(&pool).await?;
+    assert_eq!(result.actions.len(), 2);
+    for (action, target, qty, from, to) in [
+        (
+            Action::Expedite,
+            ActionTarget::PurchaseOrderLine(ExtKey(line.to_string())),
+            5,
+            6,
+            3,
+        ),
+        (
+            Action::Defer,
+            ActionTarget::PurchaseOrderLineRelease(ExtKey(release.to_string())),
+            10,
+            2,
+            5,
+        ),
+    ] {
+        let message = result
+            .actions_by_kind(action)
+            .next()
+            .ok_or("missing recommendation")?;
+        assert_eq!(message.target, target);
+        assert_eq!(message.scheduled_date, Some(day(from)));
+        assert_eq!(message.suggested_date, Some(day(to)));
+        assert_eq!(message.scheduled_qty, Some(qty.into()));
+        assert_eq!(message.suggested_qty, None);
+    }
+    Ok(())
+}

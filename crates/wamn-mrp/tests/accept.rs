@@ -669,3 +669,43 @@ async fn row_17_simultaneous_accepts_claim_the_same_proposal_once(pool: PgPool) 
     assert_eq!(totals(&pool).await?, (1, 1, 1));
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn fenced_receipt_stays_in_the_calculation_horizon_after_acceptance(
+    pool: PgPool,
+) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("gear").await?;
+    f.buy(item, 2).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 10, 0, 3)
+        .await?;
+    sqlx::query("UPDATE item_planning_policy SET planning_time_fence_days = 8 WHERE item_id = $1")
+        .bind(item)
+        .execute(&pool)
+        .await?;
+    let mut opts = options(RunKind::Authoritative);
+    opts.extract.display_horizon_days = 5;
+    let first = run(&pool, &opts).await?.run_id;
+    let loaded = load_run(&pool, first).await?;
+    assert_eq!(loaded.planned_orders.len(), 1);
+    let order = &loaded.planned_orders[0];
+    assert_eq!(order.quantity, Decimal::TEN);
+    assert_eq!(order.release_date, day(8));
+    assert_eq!(order.available_date, day(10));
+    let firm = accept_proposal(&pool, proposal(&pool, first, item).await?).await?;
+    let next = run(&pool, &opts).await?.run_id;
+    let rerun = load_run(&pool, next).await?;
+    assert!(rerun.planned_orders.is_empty());
+    assert_eq!(rerun.peggings.len(), 1);
+    let peg = &rerun.peggings[0];
+    assert_eq!(
+        peg.supply,
+        SupplyRef::External {
+            kind: SupplyKind::Commitment,
+            id: ExtKey(firm.id.to_string())
+        }
+    );
+    assert_eq!(peg.pegged_qty, Decimal::TEN);
+    assert_eq!(peg.effective_avail_date, Some(day(10)));
+    Ok(())
+}

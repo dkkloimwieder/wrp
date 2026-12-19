@@ -107,9 +107,17 @@ fn demand_key(
 }
 
 impl SupplyBalance<'_> {
-    // Only free stock has no date in the queue. Use the same key for initial receipts and later surplus.
-    fn queue_key<'a>(&'a self, key: &'a SupplyRef) -> (Option<NaiveDate>, &'a str, &'a SupplyRef) {
-        (self.netting_date, &self.durable_key, key)
+    // Free stock has no date. Existing receipts win same-day ties with new lots.
+    fn queue_key<'a>(
+        &'a self,
+        key: &'a SupplyRef,
+    ) -> (Option<NaiveDate>, bool, &'a str, &'a SupplyRef) {
+        (
+            self.netting_date,
+            matches!(key, SupplyRef::Planned(_)),
+            &self.durable_key,
+            key,
+        )
     }
 }
 
@@ -136,7 +144,7 @@ impl<'a> PoolState<'a> {
         eligible.sort_unstable();
         self.queue = eligible
             .into_iter()
-            .map(|(_, _, key)| key.clone())
+            .map(|(_, _, _, key)| key.clone())
             .collect();
     }
 

@@ -279,3 +279,29 @@ async fn next_dispatch_outside_search_window_keeps_boundary_transfer(pool: PgPoo
     assert_eq!(transfer.receipt_date, day(7));
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn source_expiring_before_fenced_release_cannot_cover_the_horizon(
+    pool: PgPool,
+) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("gear").await?;
+    let source = f.buy(item, 2).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 10, 0, 3)
+        .await?;
+    sqlx::query("UPDATE item_planning_policy SET planning_time_fence_days = 8 WHERE item_id = $1")
+        .bind(item)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE item_source SET expiration_at = $2 WHERE id = $1")
+        .bind(source)
+        .bind(common::at(7))
+        .execute(&pool)
+        .await?;
+    let mut opts = ExtractOptions::new(snapshot_at());
+    opts.display_horizon_days = 5;
+    let snapshot = extract(&pool, &opts).await?.snapshot;
+    assert_eq!(snapshot.calc_horizon_date, day(10));
+    assert!(plan(&snapshot).is_err_and(|e| e.is_missing_route()));
+    Ok(())
+}
