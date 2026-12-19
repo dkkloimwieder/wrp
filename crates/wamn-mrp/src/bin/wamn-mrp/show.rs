@@ -1,0 +1,152 @@
+//! Read the ledger directly so proposal IDs can be passed to `accept`.
+
+use anyhow::{Context, Result};
+use sqlx::{PgPool, Row, postgres::PgRow};
+use uuid::Uuid;
+
+pub(super) async fn display(pool: &PgPool, requested: Option<Uuid>) -> Result<()> {
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let (run, status, simulation): (Uuid, String, bool) = sqlx::query_as(
+        "SELECT id, status, simulation FROM mrp_run
+         WHERE id = coalesce($1, (SELECT authoritative_run_id FROM mrp_planning_control))",
+    )
+    .bind(requested)
+    .fetch_optional(&mut *tx)
+    .await?
+    .with_context(|| match requested {
+        Some(id) => format!("Unknown run {id}"),
+        None => "No authoritative run has been published".into(),
+    })?;
+
+    let proposals = sqlx::query(
+        "SELECT p.id::text, i.number, concat_ws(' ', s.number, s.name), p.order_type,
+                trim_scale(p.quantity)::text, p.release_date::text, p.receipt_date::text,
+                p.available_date::text, coalesce(p.projected_available_date::text, 'unknown')
+         FROM mrp_planned_order p JOIN item i ON i.id = p.item_id
+         JOIN location s ON s.id = p.site_location_id
+         WHERE p.mrp_run_id = $1 ORDER BY p.release_date, i.number, s.number, p.split_index, p.id",
+    )
+    .bind(run)
+    .fetch_all(&mut *tx)
+    .await?;
+    let requirements = sqlx::query(
+        "WITH pegs AS (
+             SELECT requirement_id, sum(pegged_qty) FILTER (WHERE supply_uncertain) AS uncertain,
+                    string_agg(DISTINCT supply_type, ', ' ORDER BY supply_type) AS supply
+             FROM mrp_pegging WHERE mrp_run_id = $1 GROUP BY requirement_id
+         )
+         SELECT r.id::text, r.demand_type, r.demand_id::text, i.number,
+                concat_ws(' ', s.number, s.name), d.number, r.need_date::text,
+                trim_scale(r.required_qty)::text, trim_scale(r.covered_on_time_qty)::text,
+                trim_scale(r.covered_late_qty)::text, trim_scale(coalesce(p.uncertain, 0))::text,
+                trim_scale(r.uncovered_qty)::text, CASE WHEN r.at_risk THEN 'yes' ELSE 'no' END,
+                coalesce(r.projected_coverage_date::text, 'unknown'), p.supply
+         FROM mrp_requirement r JOIN item i ON i.id = r.item_id
+         JOIN demand_pool d ON d.id = r.demand_pool_id
+         JOIN location s ON s.id = r.site_location_id LEFT JOIN pegs p ON p.requirement_id = r.id
+         WHERE r.mrp_run_id = $1 ORDER BY r.need_date, i.number, s.number, r.id",
+    )
+    .bind(run)
+    .fetch_all(&mut *tx)
+    .await?;
+    let actions = sqlx::query(
+        "SELECT i.number, concat_ws(' ', s.number, s.name), a.action, a.target_type, a.target_id::text,
+                a.scheduled_date::text, a.suggested_date::text, trim_scale(a.scheduled_qty)::text,
+                trim_scale(a.suggested_qty)::text, a.reason
+         FROM mrp_action_message a JOIN item i ON i.id = a.item_id
+         JOIN location s ON s.id = a.site_location_id
+         WHERE a.mrp_run_id = $1 ORDER BY a.scheduled_date, i.number, s.number, a.action, a.id",
+    )
+    .bind(run)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let scope = if simulation { "  simulation" } else { "" };
+    println!("Run {run}  status {status}{scope}");
+    table(
+        "Proposals",
+        &[
+            "ID",
+            "Item",
+            "Site",
+            "Type",
+            "Qty",
+            "Release",
+            "Receipt",
+            "Available",
+            "Projected",
+        ],
+        &proposals,
+    )?;
+    table(
+        "Requirements",
+        &[
+            "Requirement ID",
+            "Demand type",
+            "Demand ID",
+            "Item",
+            "Site",
+            "Demand pool",
+            "Need",
+            "Qty",
+            "On-time",
+            "Late",
+            "Uncertain",
+            "Uncovered",
+            "At risk",
+            "Projected coverage",
+            "Pegged supply",
+        ],
+        &requirements,
+    )?;
+    println!("Uncovered includes uncertain supply.");
+    table(
+        "Actions",
+        &[
+            "Item",
+            "Site",
+            "Action",
+            "Target",
+            "Target ID",
+            "Scheduled",
+            "Suggested",
+            "Qty",
+            "New qty",
+            "Reason",
+        ],
+        &actions,
+    )?;
+    Ok(())
+}
+
+// Each query returns text columns, using NULL for inapplicable values.
+fn table(title: &str, headers: &[&str], rows: &[PgRow]) -> Result<()> {
+    let mut widths: Vec<_> = headers.iter().map(|h| h.len()).collect();
+    let mut lines = vec![headers.to_vec()];
+    for row in rows {
+        let mut line = Vec::new();
+        for (i, width) in widths.iter_mut().enumerate() {
+            let value = row.try_get::<Option<&str>, _>(i)?.unwrap_or("-");
+            *width = (*width).max(value.chars().count());
+            line.push(value);
+        }
+        lines.push(line);
+    }
+    println!("\n{title} ({})", rows.len());
+    // Leave the last cell unpadded so the stored action reason prints verbatim.
+    if let Some(last) = widths.last_mut() {
+        *last = 0;
+    }
+    for line in lines {
+        let cells: Vec<_> = line
+            .iter()
+            .zip(&widths)
+            .map(|(value, width)| format!("{value:<width$}"))
+            .collect();
+        println!("{}", cells.join("  "));
+    }
+    Ok(())
+}
