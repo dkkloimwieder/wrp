@@ -388,7 +388,7 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
      * **If `s.day <= attainable_day`:** Match `take = min(remaining, s.qty)` as late coverage, decrement both, and repeat.
      * **Else:** Break; if `planning_method = 'mrp'`, compute target quantity (Phase 1: `l4l`; Phase 2: `foq` repeated lots or `poq` peak cumulative deficit $\max_{k \in [t, t+W)} \max(0, \text{Floor}_k + \sum_{j=t}^k D_j - \text{Open}_t - \sum_{j=t}^k R_j)$ counting each receipt once), apply legal lot splitting, match `remaining` against the new lot(s), and push any lot-sizing surplus back into the ordered supply queue at `attainable_day`.
    * **Phase 2 Safety Stock, Forecast Consumption & ROP (`'common'` pool only):**
-     * *Forecast consumption:* Match eligible actuals (retained through the consumption window even if shipped early) backward then forward within `[bucket - back, bucket + fwd]`.
+     * *Forecast consumption:* Match each eligible actual with date `s` (retained through the consumption window even if shipped early) against forecast buckets within `[s - back, s + fwd]`, backward from `s` first, then forward.
      * *ROP:* Evaluate **once** from balances after hard matches and *before* soft assignment of future needs: $IP = \text{FreeOnHand} + \text{FreeOpenSupply} - \text{RemainingDueDemand} \le ROP$, sizing via `foq` or `min_max` (`max_stock_qty - IP`) through the lot splitter.
      * *Safety stock:* Evaluate on free `'common'` balance (never double-ordering alongside ROP; netting pending refills once).
 5. **Explosion:**

@@ -286,7 +286,6 @@ The affects column lists planning effects. Advice alone changes no assignments o
 - Default 34. Decide whether to add the scrap allowance before subtracting actual consumption.
 - Default 35. Decide whether an incompatible unit on any input that extraction loads must stop the run.
 - Default 39b. Decide whether actual split quantities count toward FOQ coverage.
-- Default 40. Decide whether to align section 4.3 with the approved sale date window in rows 20 and 21.
 - Default 41. Decide whether past forecast balances remain due on their original dates.
 - Default 42. Decide which due demand and dependable receipts enter the single reorder calculation.
 - Default 43. Decide when pending receipts prevent a refill and how to rank refill demand.
@@ -318,7 +317,7 @@ The MRP document or an explicit user decision sets these rules.
 | 37 | Snapshot acceptance | A first acceptance uses the current published snapshot even if someone cancels live demand. The command shows the origin run and snapshot time, and the next run reflects operational changes. | commitments |
 | 38a | Unsupported policies | During Phase 2 development, the engine had to reject active policies that required unavailable features. The error named the item, site and policy. | none |
 | 39a | Period lots | POQ covers the peak cumulative deficit in the period and counts each eligible receipt once. | quantities |
-| 40 | Forecast window | A sale on `s` consumes `[s - back, s + fwd]` backward from `s`, then forward from the next day. Section 5 rows 20 and 21 settle the conflict with section 4.3. | quantities, dates |
+| 40 | Forecast window | A sale on `s` consumes `[s - back, s + fwd]` backward from `s`, then forward from the next day. Section 4.3 and section 5 rows 20 and 21 state this window. | quantities, dates |
 | 44a | Fence and advice | A fence of N calendar days keeps automatic releases on or after Day 0 + N and preserves required dates. Existing supply wins ties, and advice leaves orders, reservations and coverage unchanged. | dates, coverage, allocation, commitments |
 | 45c | Policy units | Section 3.1 defines policy quantities in the base unit of each item family. | quantities |
 
