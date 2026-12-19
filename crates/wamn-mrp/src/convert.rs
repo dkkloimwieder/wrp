@@ -1,0 +1,289 @@
+//! Convert a firmed commitment to one operational order (section 4.5).
+//!
+//! The repository lock order is planning control first, then the commitment,
+//! even though section 4.5 names the commitment first.
+//!
+//! Stand-in defaults
+//!
+//! - Purchase and work orders use the receiving site's subsidiary. Transfers
+//!   identify both sites and have no separate intercompany flag.
+//! - Standard orders and operations start open. Numbers use the commitment
+//!   UUID with a type prefix and child line numbers. Issue dates use release.
+//! - Dates become local midnight in the planning timezone. Purchase lines
+//!   request and promise the receipt date. Work orders are due at planned end.
+//! - Each item uses its family's active base unit. Frozen component
+//!   quantities already include scrap.
+//! - Copy the selected revision's active operations, including optional ones.
+//!   Inputs without a source in that route go under the first operation
+//!   with no source reference. Operations without inputs start at release.
+
+use mrp_core::OrderType;
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+use crate::{Error, error};
+
+/// Options for turning frozen planning dates into operational timestamps.
+#[derive(Debug, Clone)]
+pub struct ConvertOptions {
+    /// PostgreSQL planning timezone, the same as for extraction.
+    pub timezone: String,
+}
+
+impl Default for ConvertOptions {
+    fn default() -> Self {
+        Self {
+            timezone: "UTC".into(),
+        }
+    }
+}
+
+/// The operational order associated with a commitment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConvertedOrder {
+    /// Kind of operational document.
+    pub order_type: OrderType,
+    /// Order header identifier.
+    pub order_id: Uuid,
+    /// True only for the call that created the order.
+    pub created: bool,
+}
+
+/// Converts a firmed commitment once, returning the same order on retries.
+///
+/// # Errors
+///
+/// Rejects unknown or cancelled commitments. A new conversion also requires
+/// a valid timezone, base units and the operational catalog references.
+pub async fn convert_commitment(
+    pool: &PgPool,
+    commitment_id: Uuid,
+    options: &ConvertOptions,
+) -> Result<ConvertedOrder, Error> {
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    sqlx::query("SELECT singleton_key FROM mrp_planning_control WHERE singleton_key FOR UPDATE")
+        .fetch_one(&mut *tx)
+        .await?;
+    let (kind, status, converted): (String, String, Option<Uuid>) = sqlx::query_as(
+        "SELECT order_type, status, converted_order_id FROM mrp_commitment WHERE id = $1 FOR UPDATE",
+    )
+    .bind(commitment_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| error::unknown("commitment", commitment_id))?;
+    let order_type = match kind.as_str() {
+        "purchase" => OrderType::Purchase,
+        "work" => OrderType::Work,
+        "transfer" => OrderType::Transfer,
+        _ => return Err(error::unknown("commitment order type", kind)),
+    };
+    // The commitment CHECK requires an order ID exactly when converted.
+    if let Some(order_id) = converted {
+        tx.commit().await?;
+        return Ok(ConvertedOrder {
+            order_type,
+            order_id,
+            created: false,
+        });
+    }
+    if status == "cancelled" {
+        return Err(error::cancelled_commitment(commitment_id));
+    }
+
+    // Transaction-local so that date casts cannot affect the next pool user.
+    sqlx::query("SELECT set_config('TimeZone', $1, true)")
+        .bind(&options.timezone)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(
+            |e| match e.as_database_error().and_then(|db| db.code()).as_deref() {
+                Some("22023") => error::timezone(&options.timezone),
+                _ => Error::from(e),
+            },
+        )?;
+    let uom: Uuid = sqlx::query_scalar(
+        "SELECT u.id FROM mrp_commitment c JOIN item i ON i.id = c.item_id
+         JOIN unit_of_measure u ON u.uom_type_id = i.uom_type_id AND u.base AND u.active
+         WHERE c.id = $1",
+    )
+    .bind(commitment_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(error::wrong_uom)?;
+    let order_id = match order_type {
+        OrderType::Purchase => purchase(&mut tx, commitment_id, uom).await?,
+        OrderType::Work => work(&mut tx, commitment_id, uom).await?,
+        OrderType::Transfer => transfer(&mut tx, commitment_id, uom).await?,
+    };
+    sqlx::query(
+        "UPDATE mrp_commitment SET status = 'converted', converted_order_id = $2
+         WHERE id = $1 AND status = 'firmed' RETURNING id",
+    )
+    .bind(commitment_id)
+    .bind(order_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE mrp_planning_control SET last_acceptance_seq = last_acceptance_seq + 1
+         WHERE singleton_key RETURNING last_acceptance_seq",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(ConvertedOrder {
+        order_type,
+        order_id,
+        created: true,
+    })
+}
+
+async fn purchase(db: &mut PgConnection, id: Uuid, uom: Uuid) -> sqlx::Result<Uuid> {
+    sqlx::query_scalar(
+        "WITH header AS (
+             INSERT INTO purchase_order
+                 (number, subsidiary_id, site_location_id, vendor_id, issued_at, type_id, status_id)
+             SELECT 'PO-' || c.id, s.subsidiary_id, s.id, c.vendor_id, c.release_date,
+                    (SELECT id FROM purchase_order_type WHERE code = 'standard'),
+                    (SELECT id FROM purchase_order_status WHERE code = 'open')
+             FROM mrp_commitment c JOIN location s ON s.id = c.site_location_id
+             WHERE c.id = $1 RETURNING id, number
+         )
+         INSERT INTO purchase_order_line
+             (purchase_order_id, line_number, number, item_id, demand_pool_id, uom_id,
+              ordered_quantity, requested_at, promised_at, status_id)
+         SELECT h.id, 1, h.number || '-1', c.item_id, c.demand_pool_id, $2,
+                c.quantity, c.receipt_date, c.receipt_date,
+                (SELECT id FROM purchase_order_line_status WHERE code = 'open')
+         FROM header h CROSS JOIN mrp_commitment c WHERE c.id = $1
+         RETURNING purchase_order_id",
+    )
+    .bind(id)
+    .bind(uom)
+    .fetch_one(db)
+    .await
+}
+
+async fn transfer(db: &mut PgConnection, id: Uuid, uom: Uuid) -> sqlx::Result<Uuid> {
+    sqlx::query_scalar(
+        "WITH header AS (
+             INSERT INTO transfer_order
+                 (number, src_site_location_id, dst_site_location_id, dispatch_at, delivery_at,
+                  issued_at, type_id, status_id)
+             SELECT 'TO-' || id, src_site_location_id, site_location_id, release_date, receipt_date,
+                    release_date, (SELECT id FROM transfer_order_type WHERE code = 'standard'),
+                    (SELECT id FROM transfer_order_status WHERE code = 'open')
+             FROM mrp_commitment WHERE id = $1 RETURNING id, number
+         )
+         INSERT INTO transfer_order_line
+             (transfer_order_id, line_number, number, item_id, demand_pool_id, uom_id,
+              quantity, status_id)
+         SELECT h.id, 1, h.number || '-1', c.item_id, c.demand_pool_id, $2, c.quantity,
+                (SELECT id FROM transfer_order_line_status WHERE code = 'open')
+         FROM header h CROSS JOIN mrp_commitment c WHERE c.id = $1
+         RETURNING transfer_order_id",
+    )
+    .bind(id)
+    .bind(uom)
+    .fetch_one(db)
+    .await
+}
+
+async fn work(db: &mut PgConnection, id: Uuid, uom: Uuid) -> Result<Uuid, Error> {
+    // The header FK permits historical orders to retain a deactivated association.
+    // New generation needs approval to remain active through commit.
+    sqlx::query(
+        "SELECT b.active FROM bom_site b JOIN mrp_commitment c
+           ON c.bom_id = b.bom_id AND c.site_location_id = b.site_location_id
+         WHERE c.id = $1 AND b.active FOR UPDATE OF b",
+    )
+    .bind(id)
+    .fetch_optional(&mut *db)
+    .await?
+    .ok_or_else(|| error::inactive_bom_site(id))?;
+
+    let job: Uuid = sqlx::query_scalar(
+        "INSERT INTO work_order
+             (number, subsidiary_id, site_location_id, item_id, demand_pool_id, uom_id,
+              bom_id, bom_revision_id, quantity, planned_start_at, planned_end_at,
+              required_completion_at, issued_at, type_id, status_id)
+         SELECT 'WO-' || c.id, s.subsidiary_id, s.id, c.item_id, c.demand_pool_id, $2,
+                c.bom_id, c.bom_revision_id, c.quantity, c.release_date, c.receipt_date,
+                c.receipt_date, c.release_date,
+                (SELECT id FROM work_order_type WHERE code = 'standard'),
+                (SELECT id FROM work_order_status WHERE code = 'open')
+         FROM mrp_commitment c JOIN location s ON s.id = c.site_location_id
+         WHERE c.id = $1 RETURNING id",
+    )
+    .bind(id)
+    .bind(uom)
+    .fetch_one(&mut *db)
+    .await?;
+
+    copy_operations(db, id, job).await?;
+    Ok(job)
+}
+
+async fn copy_operations(db: &mut PgConnection, id: Uuid, job: Uuid) -> Result<(), Error> {
+    // Resolve lineage once for both operation dates and input ownership. Only
+    // the route comes from the BOM. Section 4.1 gives all inputs of a lot the
+    // same need date, which extraction reads from their operation's start.
+    let (has_operations, missing_unit): (bool, bool) = sqlx::query_as(
+        "WITH route AS (
+             SELECT o.* FROM bom_operation o
+             JOIN bom_operation_status s ON s.id = o.status_id
+             JOIN work_order w ON w.bom_revision_id = o.bom_revision_id
+             WHERE w.id = $2 AND s.code = 'active'
+         ), inputs AS (
+             SELECT l.*, b.id AS source_line_id,
+                    coalesce(b.bom_operation_id,
+                             (SELECT id FROM route ORDER BY line_number LIMIT 1)) AS operation_id
+             FROM mrp_commitment_line l
+             LEFT JOIN (bom_operation_line b JOIN route r ON r.id = b.bom_operation_id)
+               ON b.id = l.bom_operation_line_id
+             WHERE l.commitment_id = $1 AND l.line_kind = 'component'
+         ), operations AS (
+             INSERT INTO work_order_operation
+                 (work_order_id, line_number, number, bom_operation_id, optional,
+                  work_center_id, location_id, setup_time, run_rate, quantity, uom_id,
+                  planned_start_at, planned_end_at, type_id, status_id)
+             SELECT w.id, r.line_number, w.number || '-' || r.line_number, r.id, r.optional,
+                    r.work_center_id, r.location_id, r.setup_time, r.run_rate, w.quantity, w.uom_id,
+                    coalesce((SELECT DISTINCT need_date::timestamptz FROM inputs
+                              WHERE operation_id = r.id), w.planned_start_at),
+                    w.planned_end_at,
+                    (SELECT id FROM work_order_operation_type WHERE code = 'standard'),
+                    (SELECT id FROM work_order_operation_status WHERE code = 'open')
+             FROM route r CROSS JOIN work_order w WHERE w.id = $2 ORDER BY r.line_number
+             RETURNING id, number, bom_operation_id
+         ), components AS (
+             INSERT INTO work_order_operation_line
+                 (work_order_operation_id, line_number, number, item_id, demand_pool_id, uom_id,
+                  expected_quantity, bom_operation_line_id, type_id, status_id, requirement_id)
+             SELECT o.id, l.line_number, o.number || '-' || l.line_number,
+                    l.item_id, l.demand_pool_id, u.id, l.quantity, l.source_line_id,
+                    (SELECT id FROM work_order_operation_line_type WHERE code = 'input'),
+                    (SELECT id FROM work_order_operation_line_status WHERE code = 'open'),
+                    (SELECT id FROM operation_requirement WHERE code = 'material')
+             FROM inputs l JOIN operations o ON o.bom_operation_id = l.operation_id
+             JOIN item i ON i.id = l.item_id
+             LEFT JOIN unit_of_measure u ON u.uom_type_id = i.uom_type_id AND u.base AND u.active
+             RETURNING uom_id
+         )
+         SELECT EXISTS (SELECT FROM operations),
+                EXISTS (SELECT FROM components WHERE uom_id IS NULL)",
+    )
+    .bind(id)
+    .bind(job)
+    .fetch_one(db)
+    .await?;
+    if !has_operations {
+        return Err(error::missing_bom_operation(id));
+    }
+    // The stand-in permits NULL input units. Roll back instead of losing a component.
+    if missing_unit {
+        return Err(error::wrong_uom());
+    }
+    Ok(())
+}

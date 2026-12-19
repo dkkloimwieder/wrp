@@ -2,6 +2,7 @@
 
 pub mod accept;
 pub mod control;
+pub mod convert;
 mod error;
 pub mod extract;
 pub mod ops;
@@ -14,6 +15,7 @@ pub use control::{
     PublishOutcome, RunHandle, RunKind, RunOptions, admit, complete_simulation, fail, publish,
     update_after_extract,
 };
+pub use convert::{ConvertOptions, ConvertedOrder, convert_commitment};
 pub use error::Error;
 pub use extract::{ExtractOptions, Extracted, extract};
 pub use mrp_core::RunStatus;

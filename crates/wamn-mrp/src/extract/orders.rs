@@ -22,6 +22,7 @@ struct ScheduleRow {
     line_open: Option<Decimal>,
     cumulative: Decimal,
     line_date: Option<NaiveDate>,
+    start_date: Option<NaiveDate>,
     release_id: Option<Uuid>,
     release_date: Option<NaiveDate>,
     release_qty: Decimal,
@@ -46,7 +47,11 @@ pub(super) async fn load(
         "WITH lines AS (
              SELECT true AS purchase, l.id AS line_id, l.item_id, h.site_location_id,
                     l.demand_pool_id, l.uom_id, l.ordered_quantity, l.received_quantity AS cumulative,
-                    coalesce(l.promised_at, l.requested_at) AS due_at
+                    coalesce(l.promised_at, l.requested_at) AS due_at,
+                    CASE WHEN EXISTS (
+                        SELECT 1 FROM mrp_commitment c
+                        WHERE c.converted_order_id = h.id AND c.order_type = 'purchase'
+                    ) THEN h.issued_at END AS start_at
              FROM purchase_order_line l
              JOIN purchase_order h ON h.id = l.purchase_order_id
              JOIN purchase_order_status hs ON hs.id = h.status_id
@@ -54,7 +59,8 @@ pub(super) async fn load(
              WHERE hs.open AND ls.open
              UNION ALL
              SELECT false, l.id, l.item_id, h.site_location_id, l.demand_pool_id, l.uom_id,
-                    l.ordered_quantity, l.fulfilled_quantity, coalesce(l.promised_at, l.requested_at)
+                    l.ordered_quantity, l.fulfilled_quantity, coalesce(l.promised_at, l.requested_at),
+                    NULL
              FROM sales_order_line l
              JOIN sales_order h ON h.id = l.sales_order_id
              JOIN sales_order_status hs ON hs.id = h.status_id
@@ -78,6 +84,7 @@ pub(super) async fn load(
                 CASE WHEN l.ordered_quantity IS NOT NULL
                      THEN greatest(0, l.ordered_quantity - l.cumulative) END AS line_open,
                 (l.due_at AT TIME ZONE $1::text)::date AS line_date,
+                (l.start_at AT TIME ZONE $1::text)::date AS start_date,
                 r.id AS release_id, (r.scheduled_at AT TIME ZONE $1::text)::date AS release_date,
                 coalesce(r.quantity, 0) AS release_qty, coalesce(r.closed, false) AS closed
          FROM lines l
@@ -158,13 +165,11 @@ fn emit(
         } else {
             SupplyKind::PurchaseOrderLine
         };
-        out.supplies.push(out.receipt(
-            kind,
-            release.unwrap_or(line.line_id),
-            node,
-            quantity,
-            date,
-        )?);
+        let mut supply =
+            out.receipt(kind, release.unwrap_or(line.line_id), node, quantity, date)?;
+        // Only conversion defines the PO issue date as the frozen release date.
+        supply.start_date = line.start_date;
+        out.supplies.push(supply);
     } else {
         out.push_demand(DemandOccurrence {
             demand: match release {

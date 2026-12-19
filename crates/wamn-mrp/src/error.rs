@@ -16,6 +16,12 @@ enum Kind {
     InvalidResult(String),
     #[error("proposal {0} does not belong to the authoritative run")]
     StaleProposal(uuid::Uuid),
+    #[error("commitment {0} is cancelled")]
+    CancelledCommitment(uuid::Uuid),
+    #[error("commitment {0} requires an active BOM site association")]
+    InactiveBomSite(uuid::Uuid),
+    #[error("commitment {0} has no active operation in its BOM revision")]
+    MissingBomOperation(uuid::Uuid),
     #[error("an authoritative run is already in progress")]
     RunInProgress,
     #[error("only a simulation can specify a subsidiary")]
@@ -81,6 +87,18 @@ pub(crate) fn invalid_result(detail: impl Into<String>) -> Error {
 
 pub(crate) fn stale_proposal(id: uuid::Uuid) -> Error {
     capture(Kind::StaleProposal(id))
+}
+
+pub(crate) fn cancelled_commitment(id: uuid::Uuid) -> Error {
+    capture(Kind::CancelledCommitment(id))
+}
+
+pub(crate) fn inactive_bom_site(id: uuid::Uuid) -> Error {
+    capture(Kind::InactiveBomSite(id))
+}
+
+pub(crate) fn missing_bom_operation(id: uuid::Uuid) -> Error {
+    capture(Kind::MissingBomOperation(id))
 }
 
 pub(crate) fn run_in_progress() -> Error {
@@ -191,6 +209,18 @@ impl Error {
     /// Returns whether an unclaimed proposal belongs to a non-authoritative run.
     pub fn is_stale_proposal(&self) -> bool {
         matches!(self.kind, Kind::StaleProposal(_))
+    }
+    /// Returns whether conversion was rejected because the commitment was cancelled.
+    pub fn is_cancelled_commitment(&self) -> bool {
+        matches!(self.kind, Kind::CancelledCommitment(_))
+    }
+    /// Returns whether the BOM lacks active approval at the work order site.
+    pub fn is_inactive_bom_site(&self) -> bool {
+        matches!(self.kind, Kind::InactiveBomSite(_))
+    }
+    /// Returns whether the selected BOM revision has no active operation to copy.
+    pub fn is_missing_bom_operation(&self) -> bool {
+        matches!(self.kind, Kind::MissingBomOperation(_))
     }
     /// Returns whether another session owns the authoritative run lock.
     pub fn is_run_in_progress(&self) -> bool {
