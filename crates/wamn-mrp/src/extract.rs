@@ -1,5 +1,6 @@
 //! Read a consistent planning snapshot from the operational catalog.
 
+mod allocations;
 mod commitments;
 mod horizon;
 mod master;
@@ -79,6 +80,7 @@ struct Occurrences<'a> {
     processing: BTreeMap<(&'a ExtKey, &'a ExtKey), u32>,
     supplies: Vec<SupplyOccurrence>,
     demands: Vec<DemandOccurrence>,
+    future_demands: Vec<DemandOccurrence>,
 }
 
 impl<'a> Occurrences<'a> {
@@ -93,6 +95,7 @@ impl<'a> Occurrences<'a> {
                 .collect(),
             supplies: Vec::new(),
             demands: Vec::new(),
+            future_demands: Vec::new(),
         })
     }
 
@@ -139,6 +142,8 @@ impl<'a> Occurrences<'a> {
     fn push_demand(&mut self, demand: DemandOccurrence) {
         if demand.need_date <= self.snapshot.calc_horizon_date {
             self.demands.push(demand);
+        } else {
+            self.future_demands.push(demand);
         }
     }
 }
@@ -215,17 +220,30 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
         base_acceptance_seq,
         warnings: Vec::new(),
     };
-    stock::load(&mut tx, options.snapshot_at, &mut data).await?;
+    let inventory = stock::load(&mut tx, options.snapshot_at).await?;
     let mut rows = Occurrences::new(&data.snapshot)?;
     work_orders::load(&mut tx, &options.timezone, &mut rows).await?;
-    orders::load(&mut tx, &options.timezone, &mut rows).await?;
+    let releases = orders::load(&mut tx, &options.timezone, &mut rows).await?;
     transfers::load(&mut tx, &options.timezone, &mut rows, &mut data.warnings).await?;
     commitments::load(&mut tx, &mut rows).await?;
     let Occurrences {
-        supplies, demands, ..
+        supplies,
+        demands,
+        future_demands,
+        ..
     } = rows;
     data.snapshot.supplies = supplies;
     data.snapshot.demands = demands;
+    let reserved = allocations::load(
+        &mut tx,
+        options.snapshot_at,
+        &inventory,
+        releases,
+        future_demands,
+        &mut data,
+    )
+    .await?;
+    stock::aggregate(inventory, &reserved, &mut data.snapshot)?;
     tx.commit().await?;
     Ok(data)
 }

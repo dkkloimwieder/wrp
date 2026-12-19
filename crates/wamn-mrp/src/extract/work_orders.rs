@@ -122,7 +122,11 @@ async fn load_inputs(
              WHERE ws.open AND os.open AND ls.open AND t.code = 'input'
                AND l.expected_quantity > l.consumed_quantity
          )
-         SELECT * FROM inputs WHERE need_date <= $3 ORDER BY id",
+         SELECT * FROM inputs i
+         WHERE need_date <= $3 OR EXISTS (
+             SELECT 1 FROM allocation_line l WHERE l.demand_work_order_operation_line_id = i.id
+         )
+         ORDER BY i.id",
     )
     .bind(timezone)
     .bind(out.snapshot.as_of_date)
@@ -132,12 +136,19 @@ async fn load_inputs(
 
     let mut jobs_with_inputs = BTreeSet::new();
     for row in rows {
+        let in_horizon = row.need_date <= out.snapshot.calc_horizon_date;
+        // Invalid future endpoints stay absent so their locks are dropped.
+        if !in_horizon && row.quantity.is_none_or(|q| q <= Decimal::ZERO) {
+            continue;
+        }
         let quantity = row.quantity.ok_or_else(error::wrong_uom)?;
         if quantity.is_zero() {
             return Err(error::quantity());
         }
-        jobs_with_inputs.insert(row.work_order_id);
-        out.demands.push(DemandOccurrence {
+        if in_horizon {
+            jobs_with_inputs.insert(row.work_order_id);
+        }
+        out.push_demand(DemandOccurrence {
             demand: DemandRef::WorkOrderOperationLine(key(row.id)),
             node: node(row.item_id, row.site_location_id, row.demand_pool_id),
             need_date: row.need_date,

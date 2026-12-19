@@ -1,5 +1,7 @@
 //! Purchase receipts and sales needs share one release reconciliation rule.
 
+use std::collections::BTreeMap;
+
 use chrono::NaiveDate;
 use mrp_core::{DemandOccurrence, DemandRef, SupplyKind};
 use rust_decimal::Decimal;
@@ -26,11 +28,19 @@ struct ScheduleRow {
     closed: bool,
 }
 
+// Preserve the SQL schedule order for parent-line locks. The snapshot's
+// planning dates alone cannot distinguish two times on the same day.
+#[derive(Default)]
+pub(super) struct Releases {
+    pub purchases: BTreeMap<Uuid, Vec<Uuid>>,
+    pub sales: BTreeMap<Uuid, Vec<Uuid>>,
+}
+
 pub(super) async fn load(
     db: &mut PgConnection,
     timezone: &str,
     out: &mut Occurrences<'_>,
-) -> Result<(), Error> {
+) -> Result<Releases, Error> {
     // Keep the full timestamp for FIFO ordering, even within one planning day.
     let rows = sqlx::query_as::<_, ScheduleRow>(
         "WITH lines AS (
@@ -80,13 +90,18 @@ pub(super) async fn load(
     .fetch_all(db)
     .await?;
 
+    let mut releases = Releases::default();
     for schedule in rows.chunk_by(|a, b| a.purchase == b.purchase && a.line_id == b.line_id) {
-        reconcile(schedule, out)?;
+        reconcile(schedule, out, &mut releases)?;
     }
-    Ok(())
+    Ok(releases)
 }
 
-fn reconcile(rows: &[ScheduleRow], out: &mut Occurrences<'_>) -> Result<(), Error> {
+fn reconcile(
+    rows: &[ScheduleRow],
+    out: &mut Occurrences<'_>,
+    releases: &mut Releases,
+) -> Result<(), Error> {
     let line = &rows[0];
     let rate = line.conversion_rate.ok_or_else(error::wrong_uom)?;
     let mut residual = line.line_open.map(|q| base_quantity(q, rate)).transpose()?;
@@ -115,6 +130,12 @@ fn reconcile(rows: &[ScheduleRow], out: &mut Occurrences<'_>) -> Result<(), Erro
         }
         if remaining > Decimal::ZERO {
             emit(out, line, Some(id), row.release_date, remaining)?;
+            let index = if line.purchase {
+                &mut releases.purchases
+            } else {
+                &mut releases.sales
+            };
+            index.entry(line.line_id).or_default().push(id);
         }
     }
     if let Some(qty) = residual.filter(|q| *q > Decimal::ZERO) {
