@@ -17,10 +17,22 @@ use crate::{
 /// Each graph node owns its pools in ascending demand pool ID order.
 pub(super) type PendingNodes<'a> = BTreeMap<NodeKey, BTreeMap<ExtKey, PoolState<'a>>>;
 
+/// Break equal date and priority ties before comparing business keys.
+/// Descendants of a refill inherit its rank through every level of explosion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum DemandRank {
+    Regular,
+    SafetyStockRefill,
+}
+
+/// Numeric priority and tie rank travel together through planned lots.
+pub(super) type Priority = (i32, DemandRank);
+
 /// A phantom child retains its parent's demand key, so its lineage needs a run-local ID.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct PendingDemand {
     pub(super) occurrence: DemandOccurrence,
+    pub(super) rank: DemandRank,
     pub(super) phantom_parent: Option<ReqId>,
     /// Preserve the full BOM path even when the occurrence is rounded for display.
     pub(super) basis: qty::RequirementBasis,
@@ -31,6 +43,7 @@ impl From<DemandOccurrence> for PendingDemand {
         Self {
             basis: occurrence.quantity.into(),
             occurrence,
+            rank: DemandRank::Regular,
             phantom_parent: None,
         }
     }
@@ -45,8 +58,8 @@ pub(super) struct PoolState<'a> {
     /// Only phantom rows continue expansion without a new lot quantity.
     pub(super) phantom_basis: BTreeMap<ReqId, qty::RequirementBasis>,
     /// Priority follows the triggering requirement, even when other needs use the lot.
-    pub(super) requirement_priority: BTreeMap<ReqId, i32>,
-    pub(super) proposal_priority: BTreeMap<ProposalId, i32>,
+    pub(super) requirement_priority: BTreeMap<ReqId, Priority>,
+    pub(super) proposal_priority: BTreeMap<ProposalId, Priority>,
     pub(super) allocations: Vec<&'a HardAllocation>,
     /// Includes individually reserved stock, which never enters the queue.
     pub(super) supplies: BTreeMap<SupplyRef, SupplyBalance<'a>>,
@@ -76,7 +89,7 @@ fn demand_key(
     pending: &PendingDemand,
 ) -> (
     NaiveDate,
-    i32,
+    Priority,
     &str,
     &DemandRef,
     &Option<ExtKey>,
@@ -85,7 +98,7 @@ fn demand_key(
     let demand = &pending.occurrence;
     (
         demand.need_date,
-        demand.priority,
+        (demand.priority, pending.rank),
         &demand.durable_key,
         &demand.demand,
         &demand.bom_operation_line_id,

@@ -457,22 +457,52 @@ async fn extraction_error_is_recorded_and_returned(pool: PgPool) -> TestResult {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn unsupported_safety_stock_fails_publication_with_the_node_and_policy(
+async fn hard_safety_stock_persists_a_node_shortage_and_firms_one_refill(
     pool: PgPool,
 ) -> TestResult {
-    let (f, item) = demand(&pool).await?;
-    f.buy(item, 1).await?;
-    sqlx::query("UPDATE item_planning_policy SET safety_stock_qty = 1 WHERE item_id = $1")
-        .bind(item)
-        .execute(&pool)
+    use mrp_core::{Action, ActionTarget, TriggerKind, fixture::day};
+
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("gear").await?;
+    f.buy(item, 2).await?;
+    f.stock("bin", item, 10).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 8, 0, 0)
         .await?;
-    let err = failed_pipeline(&pool).await?;
-    assert!(err.is_planning_error());
-    assert!(err.is_unsupported_policy());
-    let message = err.to_string();
-    assert!(message.contains("safety_stock"), "{message}");
-    assert!(message.contains(&item.to_string()));
-    assert!(message.contains(&f.site.id.to_string()));
+    sqlx::query(
+        "UPDATE item_planning_policy SET safety_stock_qty = 5, safety_stock_policy = 'hard'
+         WHERE item_id = $1",
+    )
+    .bind(item)
+    .execute(&pool)
+    .await?;
+    let opts = options(RunKind::Authoritative);
+    let first = run(&pool, &opts).await?.run_id;
+    let loaded = load_run(&pool, first).await?;
+    assert_eq!(loaded.planned_orders.len(), 1);
+    let refill = &loaded.planned_orders[0];
+    assert_eq!(refill.trigger_kind, TriggerKind::SafetyStockRefill);
+    assert_eq!(refill.quantity, 3.into());
+    assert_eq!(refill.available_date, day(2));
+    assert_eq!(loaded.actions.len(), 1);
+    let breach = &loaded.actions[0];
+    assert_eq!(breach.target, ActionTarget::Node);
+    assert_eq!(breach.node, refill.node);
+    assert_eq!(breach.action, Action::Shortage);
+    assert_eq!(breach.scheduled_qty, Some(3.into()));
+    assert_eq!(breach.scheduled_date, Some(day(0)));
+    assert_eq!(breach.suggested_date, Some(day(2)));
+
+    let id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1 AND trigger_kind = 'safety_stock_refill'",
+    )
+    .bind(first)
+    .fetch_one(&pool)
+    .await?;
+    wamn_mrp::accept_proposal(&pool, id).await?;
+    let next = run(&pool, &opts).await?.run_id;
+    let rerun = load_run(&pool, next).await?;
+    assert!(rerun.planned_orders.is_empty());
+    assert!(rerun.actions.contains(breach));
     Ok(())
 }
 

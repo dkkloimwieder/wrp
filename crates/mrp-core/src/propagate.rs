@@ -13,6 +13,7 @@ use crate::{
 };
 
 mod reconcile;
+mod safety;
 #[cfg(test)]
 mod tests;
 
@@ -194,10 +195,10 @@ fn index<'a>(
 pub(crate) fn run(
     snapshot: &PlanningSnapshot,
     calendars: &CalendarIndex<'_>,
-    requirement_keys: &BTreeMap<ReqId, String>,
+    inputs: &net::ProjectionInputs,
     result: &mut PlanningResult,
 ) -> Result<(), PlanError> {
-    let dependencies = index(snapshot, result, requirement_keys)?;
+    let dependencies = index(snapshot, result, &inputs.requirement_keys)?;
     let (dates, actions) = walk(
         &dependencies,
         &result.peggings,
@@ -222,7 +223,11 @@ pub(crate) fn run(
             peg.is_late = projected.date().is_some_and(|d| d > row.need_date);
         }
     }
-    reconcile::run(snapshot, result, &assignments)
+    reconcile::run(snapshot, result, &assignments)?;
+    for floor in &inputs.hard_floors {
+        safety::report(floor, snapshot.as_of_date, &dates, &assignments, result)?;
+    }
+    Ok(())
 }
 
 fn walk(

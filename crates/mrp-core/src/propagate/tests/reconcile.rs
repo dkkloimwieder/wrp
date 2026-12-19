@@ -196,13 +196,12 @@ fn corrupt_last_peg(stock: i32, needs: &[i32], amount: i32) -> Result<(), PlanEr
     snapshot.policies[0].planning_method = PlanningMethod::None;
     validate(&snapshot)?;
     let calendars = CalendarIndex::new(&snapshot)?;
-    let (mut result, requirement_keys) =
-        net::run(&snapshot, &graph::build(&snapshot)?, &calendars)?;
+    let (mut result, inputs) = net::run(&snapshot, &graph::build(&snapshot)?, &calendars)?;
     let Some(peg) = result.peggings.last_mut() else {
         unreachable!("expected a stock peg to corrupt");
     };
     peg.pegged_qty = amount.into();
-    propagate::run(&snapshot, &calendars, &requirement_keys, &mut result)
+    propagate::run(&snapshot, &calendars, &inputs, &mut result)
 }
 
 #[test]

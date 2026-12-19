@@ -14,7 +14,7 @@ pub(super) fn run(
 ) -> Result<(), PlanError> {
     // Phantoms never consume stock. Other held items can wait for any eligible receipt.
     if !phantom {
-        soft::run(plan, pool, requirements.clone(), None)?;
+        soft::run(plan, pool, requirements.clone(), None, None)?;
     }
     for row in &mut plan.result.requirements[requirements] {
         let open = pool.open_qty[&row.id];

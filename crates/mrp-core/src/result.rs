@@ -93,7 +93,7 @@ pub enum ActionTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
-    /// Some demand lacks known coverage.
+    /// Demand lacks known coverage or free stock falls below a hard floor.
     Shortage,
     /// An input delays its dependent supply.
     LateComponent,
@@ -141,7 +141,8 @@ pub struct PlanningResult {
     /// receipts and displaced receipt reviews, each by [SupplyRef]. Propagation
     /// appends dependency cycles first and late components second, each by
     /// [SupplyRef]. Cycles with the same target use the other end of the back
-    /// edge as the tie breaker.
+    /// edge as the tie breaker. Hard safety stock shortages follow in pool
+    /// visit order, then by date.
     pub actions: Vec<ActionMessage>,
 }
 

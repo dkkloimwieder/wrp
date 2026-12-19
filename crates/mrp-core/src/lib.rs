@@ -69,9 +69,9 @@ pub fn plan(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
     let (calendars, graph) = validate::prepare(snapshot)?;
     check_supported_policies(snapshot, &graph)?;
     // Steps 3–4 group by pool and net each node in graph order.
-    let (mut result, requirement_keys) = net::run(snapshot, &graph, &calendars)?;
+    let (mut result, inputs) = net::run(snapshot, &graph, &calendars)?;
     // Steps 5–6 propagate delays, reconcile coverage and check conservation.
-    propagate::run(snapshot, &calendars, &requirement_keys, &mut result)?;
+    propagate::run(snapshot, &calendars, &inputs, &mut result)?;
     Ok(result)
 }
 
@@ -95,17 +95,6 @@ fn check_supported_policies(
             continue;
         };
         let unsupported = |policy| Err(error::unsupported_policy(node, policy));
-        // E8.4 (wrp-46r.4) implements both soft and hard safety stock.
-        // ROP replaces soft refills, but a hard floor still needs a dated shortage.
-        if p.safety_stock_qty > rust_decimal::Decimal::ZERO
-            && (p.planning_method == PlanningMethod::Mrp
-                || p.safety_stock_policy == SafetyStockPolicy::Hard)
-        {
-            return unsupported(match p.safety_stock_policy {
-                SafetyStockPolicy::Soft => "safety_stock_qty (soft)",
-                SafetyStockPolicy::Hard => "safety_stock_qty (hard)",
-            });
-        }
         // E8.5 (wrp-46r.5) implements the time fence and both dampeners.
         if p.planning_time_fence_days > 0 {
             return unsupported("planning_time_fence_days");

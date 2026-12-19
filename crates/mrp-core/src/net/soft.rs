@@ -8,12 +8,12 @@ use rust_decimal::Decimal;
 
 use super::{
     PlanState,
-    state::{PoolState, SupplyBalance},
+    state::{DemandRank, PoolState, Priority, SupplyBalance},
 };
 use crate::{
     AllocationKind, ExtKey, ItemPlanningPolicy, ItemSource, LotSizingRule, OrderType, Pegging,
-    PlanError, PlannedOrder, PlanningSnapshot, PoolNodeKey, ProposalId, Requirement, SourceType,
-    SupplyRef, TriggerKind,
+    PlanError, PlannedOrder, PoolNodeKey, ProposalId, Requirement, SourceType, SupplyRef,
+    TriggerKind,
     lot_sizing::{self, LotBounds},
     qty,
     schedule::{CalendarIndex, Route, Schedule},
@@ -29,7 +29,7 @@ pub(super) struct Replenishment<'a> {
     intercompany: bool,
 }
 
-/// Resolve the route for either demand-driven or reorder-point replenishment.
+/// Resolve the route shared by demand, reorder point and safety stock proposals.
 pub(super) fn replenishment<'a>(
     policy: &'a ItemPlanningPolicy,
     source: Option<&'a ItemSource>,
@@ -65,14 +65,26 @@ pub(super) fn run(
     pool: &mut PoolState<'_>,
     requirements: Range<usize>,
     route: Option<&Replenishment<'_>>,
+    floor: Option<&PoolNodeKey>,
 ) -> Result<(), PlanError> {
+    // ROP alone controls orders at a reorder-point node, even with a hard floor.
     let route = route.filter(|r| r.policy.mrp_enabled());
-    let result = &mut plan.result;
-    let mut requirements = result.requirements[requirements].iter();
-    while let Some(requirement) = requirements.next() {
+    let refill = route.zip(floor);
+    let mut day = plan.as_of_date;
+    for i in requirements.clone() {
+        let date = plan.result.requirements[i].need_date;
+        // A breach can start only at opening or after consumption. Give all
+        // requirements due through that day first claim on the free stock.
+        if let Some((route, node)) = refill
+            && date > day
+        {
+            route.refill(plan, pool, node, day, i..requirements.end)?;
+            day = date;
+        }
+        let result = &mut plan.result;
+        let requirement = &result.requirements[i];
         let mut need = Need {
             requirement,
-            following: requirements.as_slice(),
             open: pool.open_qty[&requirement.id],
             pegs: &mut result.peggings,
         };
@@ -88,9 +100,21 @@ pub(super) fn run(
             if !need.open.is_zero()
                 && let (Some(route), Some(schedule)) = (route, schedule)
             {
+                let target =
+                    if floor.is_some() && route.policy.lot_sizing_rule == LotSizingRule::Poq {
+                        qty::checked_add(need.open, route.policy.safety_stock_qty)?
+                    } else {
+                        need.open
+                    };
                 route.propose(
                     schedule,
-                    route.lots(&need, pool)?,
+                    route.lots(
+                        target,
+                        date,
+                        &result.requirements[i + 1..requirements.end],
+                        pool,
+                        0,
+                    )?,
                     Trigger {
                         node: &requirement.node,
                         kind: TriggerKind::MrpShortage,
@@ -111,6 +135,9 @@ pub(super) fn run(
         }
         pool.open_qty.insert(requirement.id, need.open);
     }
+    if let Some((route, node)) = refill {
+        route.refill(plan, pool, node, day, requirements.end..requirements.end)?;
+    }
     Ok(())
 }
 
@@ -127,33 +154,11 @@ fn attainable_schedule(
 /// The unassigned part of a single requirement, separate from its coverage fields.
 struct Need<'a> {
     requirement: &'a Requirement,
-    following: &'a [Requirement],
     open: Decimal,
     pegs: &'a mut Vec<Pegging>,
 }
 
 impl Need<'_> {
-    fn peak_deficit(&self, pool: &PoolState<'_>, days: u32) -> Result<Decimal, PlanError> {
-        // Opening stock and receipts through the attainable day have already
-        // reduced this need. Only unassigned balances enter the projection.
-        let mut deficit = self.open;
-        let mut peak = deficit;
-        let mut receipts = pool.queue.iter().map(|key| &pool.supplies[key]).peekable();
-        for row in self.following {
-            if (row.need_date - self.requirement.need_date).num_days() >= i64::from(days) {
-                break;
-            }
-            // Only demand can raise the peak. Count each receipt once, before
-            // same-day demand, and carry any negative deficit forward as stock.
-            while let Some(receipt) = receipts.next_if(|s| s.netting_date <= Some(row.need_date)) {
-                deficit = qty::checked_sub(deficit, receipt.remaining_qty)?;
-            }
-            deficit = qty::checked_add(deficit, pool.open_qty[&row.id])?;
-            peak = peak.max(deficit);
-        }
-        Ok(peak)
-    }
-
     fn consume_through(
         &mut self,
         pool: &mut PoolState<'_>,
@@ -203,7 +208,7 @@ struct Trigger<'a> {
     node: &'a PoolNodeKey,
     kind: TriggerKind,
     key: &'a str,
-    priority: i32,
+    priority: Priority,
 }
 
 impl Replenishment<'_> {
@@ -213,7 +218,7 @@ impl Replenishment<'_> {
         plan: &mut PlanState<'_>,
         pool: &mut PoolState<'_>,
         requirements: Range<usize>,
-        snapshot: &PlanningSnapshot,
+        node: &PoolNodeKey,
     ) -> Result<(), PlanError> {
         let policy = self.policy;
         let Some(point) = policy.reorder_point_qty else {
@@ -226,7 +231,7 @@ impl Replenishment<'_> {
             position = qty::checked_add(position, pool.supplies[key].remaining_qty)?;
         }
         for row in &plan.result.requirements[requirements] {
-            if row.need_date > snapshot.as_of_date {
+            if row.need_date > plan.as_of_date {
                 break;
             }
             position = qty::checked_sub(position, pool.open_qty[&row.id])?;
@@ -249,22 +254,17 @@ impl Replenishment<'_> {
             }
             _ => unreachable!("validated ROP policy must use FOQ or min/max"),
         };
-        let node = PoolNodeKey {
-            item_id: policy.item_id.clone(),
-            site_location_id: policy.site_location_id.clone(),
-            demand_pool_id: snapshot.common_pool_id.clone(),
-        };
         let schedule = self
             .route
-            .forward(snapshot.as_of_date, policy.gr_processing_days)?;
+            .forward(plan.as_of_date, policy.gr_processing_days)?;
         self.propose(
             schedule,
             self.bounds.split(target)?,
             Trigger {
-                node: &node,
+                node,
                 kind: TriggerKind::RopTrigger,
                 key: &format!("rop:{}", policy.durable_key),
-                priority: 0,
+                priority: (0, DemandRank::Regular),
             },
             pool,
             &mut plan.next_proposal,
@@ -273,21 +273,115 @@ impl Replenishment<'_> {
         Ok(())
     }
 
-    fn lots(&self, need: &Need<'_>, pool: &PoolState<'_>) -> Result<Vec<Decimal>, PlanError> {
+    fn refill(
+        &self,
+        plan: &mut PlanState<'_>,
+        pool: &mut PoolState<'_>,
+        node: &PoolNodeKey,
+        day: NaiveDate,
+        following: Range<usize>,
+    ) -> Result<(), PlanError> {
+        let policy = self.policy;
+        // Count free receipts through the refill due date, leaving them
+        // available to subsequent needs and out of the POQ lookahead.
+        let mut gap = policy.safety_stock_qty;
+        let mut counted = 0;
+        let mut net_through = |limit| -> Result<bool, PlanError> {
+            while let Some(key) = pool.queue.get(counted) {
+                let balance = &pool.supplies[key];
+                if balance.netting_date > Some(limit) {
+                    break;
+                }
+                counted += 1;
+                if balance.remaining_qty >= gap {
+                    return Ok(true);
+                }
+                gap = qty::checked_sub(gap, balance.remaining_qty)?;
+            }
+            Ok(false)
+        };
+        if net_through(day)? {
+            return Ok(());
+        }
+        let earliest = self
+            .route
+            .forward(plan.as_of_date, policy.gr_processing_days)?;
+        let schedule = if day <= earliest.available_date {
+            if net_through(earliest.available_date)? {
+                return Ok(());
+            }
+            earliest
+        } else {
+            self.route.schedule(day, policy.gr_processing_days)?
+        };
+        self.propose(
+            schedule,
+            self.lots(
+                gap,
+                day,
+                &plan.result.requirements[following],
+                pool,
+                counted,
+            )?,
+            Trigger {
+                node,
+                kind: TriggerKind::SafetyStockRefill,
+                key: &format!("safety:{}\0{day}", policy.durable_key),
+                priority: (0, DemandRank::SafetyStockRefill),
+            },
+            pool,
+            &mut plan.next_proposal,
+            &mut plan.result.planned_orders,
+        );
+        Ok(())
+    }
+
+    fn lots(
+        &self,
+        target: Decimal,
+        day: NaiveDate,
+        following: &[Requirement],
+        pool: &PoolState<'_>,
+        counted: usize,
+    ) -> Result<Vec<Decimal>, PlanError> {
         let policy = self.policy;
         match policy.lot_sizing_rule {
-            LotSizingRule::L4l => self.bounds.split(need.open),
+            LotSizingRule::L4l => self.bounds.split(target),
             LotSizingRule::Foq => {
                 let Some(fixed) = policy.fixed_order_qty else {
                     unreachable!("validated FOQ policy must have a fixed quantity");
                 };
-                self.bounds.split_fixed(need.open, fixed)
+                self.bounds.split_fixed(target, fixed)
             }
             LotSizingRule::Poq => {
                 let Some(days) = policy.period_order_days else {
                     unreachable!("validated POQ policy must have a period length");
                 };
-                self.bounds.split(need.peak_deficit(pool, days)?)
+                // The target already accounts for free stock and receipts
+                // through the attainable date, including any pending refill.
+                let mut deficit = target;
+                let mut peak = deficit;
+                let mut receipts = pool
+                    .queue
+                    .iter()
+                    .skip(counted)
+                    .map(|key| &pool.supplies[key])
+                    .peekable();
+                for row in following {
+                    if (row.need_date - day).num_days() >= i64::from(days) {
+                        break;
+                    }
+                    // Only demand can raise the peak. Count each receipt once, before
+                    // same-day demand, and carry any negative deficit forward as stock.
+                    while let Some(receipt) =
+                        receipts.next_if(|s| s.netting_date <= Some(row.need_date))
+                    {
+                        deficit = qty::checked_sub(deficit, receipt.remaining_qty)?;
+                    }
+                    deficit = qty::checked_add(deficit, pool.open_qty[&row.id])?;
+                    peak = peak.max(deficit);
+                }
+                self.bounds.split(peak)
             }
             LotSizingRule::MinMax => unreachable!("min/max requires reorder-point planning"),
         }
@@ -392,7 +486,7 @@ mod tests {
             &BTreeMap::new(),
         )?;
         let requirements = plan.prepare_pool(&mut pool, &snapshot.policies[0])?;
-        run(&mut plan, &mut pool, requirements, route.as_ref())?;
+        run(&mut plan, &mut pool, requirements, route.as_ref(), None)?;
         Ok((pool, plan.result))
     }
 

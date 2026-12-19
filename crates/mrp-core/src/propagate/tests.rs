@@ -12,8 +12,8 @@ mod reconcile;
 fn project(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
     validate(snapshot)?;
     let calendars = CalendarIndex::new(snapshot)?;
-    let (mut result, requirement_keys) = net::run(snapshot, &graph::build(snapshot)?, &calendars)?;
-    super::run(snapshot, &calendars, &requirement_keys, &mut result)?;
+    let (mut result, inputs) = net::run(snapshot, &graph::build(snapshot)?, &calendars)?;
+    super::run(snapshot, &calendars, &inputs, &mut result)?;
     Ok(result)
 }
 

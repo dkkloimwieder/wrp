@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 
 use super::{
     Catalog, PlanState,
-    state::{PendingDemand, PendingNodes, PoolState},
+    state::{DemandRank, PendingDemand, PendingNodes, PoolState, Priority},
 };
 use crate::{
     DemandOccurrence, DemandRef, EnabledSupply, NodeKey, OrderType, PlanError, PlannedOrder,
@@ -68,7 +68,7 @@ pub(super) struct ComponentParent<'a> {
     pub(super) node: &'a PoolNodeKey,
     pub(super) basis: qty::RequirementBasis,
     pub(super) need_date: NaiveDate,
-    pub(super) priority: i32,
+    pub(super) priority: Priority,
     pub(super) demand: DemandRef,
     pub(super) enables_supply: Option<EnabledSupply>,
     pub(super) phantom_parent: Option<ReqId>,
@@ -80,6 +80,7 @@ pub(super) fn components(
     catalog: &Catalog<'_>,
     parent: ComponentParent<'_>,
 ) -> Result<(), PlanError> {
+    let (priority, rank) = parent.priority;
     let site = &parent.node.site_location_id;
     let source = catalog.sources[&(&parent.node.item_id, site)];
     let (Some(revision), Some(stock_rate)) = (&source.bom_revision_id, source.parent_stock_rate)
@@ -121,11 +122,12 @@ pub(super) fn components(
                 need_date: parent.need_date,
                 quantity: basis.rounded()?,
                 fulfilled_qty: Decimal::ZERO,
-                priority: parent.priority,
+                priority,
                 enables_supply: parent.enables_supply.clone(),
                 parent: None,
                 bom_operation_line_id: Some(line.bom_operation_line_id.clone()),
             },
+            rank,
             parent.phantom_parent,
             basis,
         );
@@ -133,7 +135,12 @@ pub(super) fn components(
     Ok(())
 }
 
-fn dispatch(pending: &mut PendingNodes<'_>, order: &PlannedOrder, key: &str, priority: i32) {
+fn dispatch(
+    pending: &mut PendingNodes<'_>,
+    order: &PlannedOrder,
+    key: &str,
+    (priority, rank): Priority,
+) {
     let Some(origin) = &order.src_site_location_id else {
         unreachable!("transfer proposal {:?} requires an origin site", order.id);
     };
@@ -154,6 +161,7 @@ fn dispatch(pending: &mut PendingNodes<'_>, order: &PlannedOrder, key: &str, pri
             parent: None,
             bom_operation_line_id: None,
         },
+        rank,
         None,
         order.quantity.into(),
     );
@@ -162,6 +170,7 @@ fn dispatch(pending: &mut PendingNodes<'_>, order: &PlannedOrder, key: &str, pri
 fn enqueue(
     pending: &mut PendingNodes<'_>,
     demand: DemandOccurrence,
+    rank: DemandRank,
     phantom_parent: Option<ReqId>,
     basis: qty::RequirementBasis,
 ) {
@@ -180,6 +189,7 @@ fn enqueue(
         .demands
         .push(PendingDemand {
             occurrence: demand,
+            rank,
             phantom_parent,
             basis,
         });

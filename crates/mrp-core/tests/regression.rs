@@ -5,7 +5,7 @@
 use mrp_core::{
     Action, ActionMessage, ActionTarget, AllocationKind, DemandRef, ExtKey, LotSizingRule,
     OrderType, PlanError, PlannedOrder, PlanningMethod, PlanningResult, PoolNodeKey, Requirement,
-    SupplyRef, TriggerKind,
+    SafetyStockPolicy, SupplyRef, TriggerKind,
     fixture::{SnapshotBuilder, day},
     plan,
 };
@@ -986,5 +986,74 @@ fn row_23_rop_min_max_preserves_late_coverage_without_a_second_refill() -> Resul
         &[(&po, 7, Late(3), None), (&refill, 18, Late(4), None)],
     );
     assert_lots_fully_used(&result);
+    Ok(())
+}
+
+fn safety_stock_scenario(policy: SafetyStockPolicy) -> Result<PlanningResult, PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 2);
+    let stock = b.free_stock(&item, 10);
+    let sale = b.sale(&item, 8, 0);
+    let mut snapshot = b.build();
+    snapshot.policies[0].safety_stock_qty = 5.into();
+    snapshot.policies[0].safety_stock_policy = policy;
+    // Split the ten free units across two bins to exercise input ordering.
+    snapshot.opening_stock[0].free_qty = 6.into();
+    let mut bin = snapshot.opening_stock[0].clone();
+    bin.free_qty = 4.into();
+    snapshot.opening_stock.push(bin);
+
+    let result = plan(&snapshot)?;
+    snapshot.opening_stock.reverse();
+    assert_eq!(plan(&snapshot)?, result);
+    assert_eq!(result.requirements.len(), 1);
+    let row = assert_coverage(&result, &sale, 0, 8, [8, 0, 0], Some(0), false);
+    assert_pegs(&result, row, &[(&stock, 8, OnHand, None)]);
+    assert_eq!(result.planned_orders.len(), 1);
+    let refill = &result.planned_orders[0];
+    assert_eq!(refill.trigger_kind, TriggerKind::SafetyStockRefill);
+    assert_order(refill, &item, OrderType::Purchase, 3, [0, 0, 2, 2]);
+    let assigned: Decimal = result.peggings.iter().map(|p| p.pegged_qty).sum();
+    assert_eq!(assigned, row.required_qty);
+    assert_eq!(
+        Decimal::TEN - assigned + refill.quantity,
+        snapshot.policies[0].safety_stock_qty
+    );
+
+    let mut firm = SnapshotBuilder::default();
+    firm.commitment(&item, 3, 2, OrderType::Purchase);
+    snapshot.supplies.extend(firm.build().supplies);
+    let pending = plan(&snapshot)?;
+    assert!(pending.planned_orders.is_empty());
+    assert!(
+        pending
+            .actions_by_kind(Action::Shortage)
+            .eq(result.actions_by_kind(Action::Shortage))
+    );
+    Ok(result)
+}
+
+#[test]
+fn row_24_soft_safety_stock_refills_once_without_a_shortage() -> Result<(), PlanError> {
+    let result = safety_stock_scenario(SafetyStockPolicy::Soft)?;
+    assert!(result.actions.is_empty());
+    Ok(())
+}
+
+#[test]
+fn row_25_hard_safety_stock_reports_the_breach_and_recovery_separately() -> Result<(), PlanError> {
+    let result = safety_stock_scenario(SafetyStockPolicy::Hard)?;
+    assert_eq!(result.actions.len(), 1);
+    let breach = &result.actions[0];
+    assert_eq!(breach.node, result.requirements[0].node);
+    assert_action(
+        breach,
+        Action::Shortage,
+        ActionTarget::Node,
+        3,
+        Some(0),
+        Some(2),
+    );
     Ok(())
 }

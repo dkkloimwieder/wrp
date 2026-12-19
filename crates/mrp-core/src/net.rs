@@ -3,11 +3,13 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use crate::{
     BomComponentLine, DemandRef, ExtKey, ItemPlanningPolicy, ItemSource, PlanError, PlanningMethod,
-    PlanningResult, PlanningSnapshot, ProposalId, ReqId, Requirement,
+    PlanningResult, PlanningSnapshot, PoolNodeKey, ProposalId, ReqId, Requirement,
+    SafetyStockPolicy, SupplyRef,
     graph::{self, SourcingGraph},
     schedule::CalendarIndex,
 };
@@ -27,6 +29,7 @@ pub(crate) use state::receipt_timing;
 /// Run-local output and the pools still waiting for their parents to finish.
 #[derive(Debug)]
 struct PlanState<'a> {
+    as_of_date: NaiveDate,
     pending: state::PendingNodes<'a>,
     result: PlanningResult,
     requirement_keys: BTreeMap<ReqId, String>,
@@ -84,14 +87,31 @@ impl<'a> Catalog<'a> {
     }
 }
 
+/// Business ordering and residual balances needed to project actual availability.
+#[derive(Debug)]
+pub(crate) struct ProjectionInputs {
+    pub(crate) requirement_keys: BTreeMap<ReqId, String>,
+    pub(crate) hard_floors: Vec<HardFloor>,
+}
+
+/// Unassigned supply stays free. Soft assignments stay free until their need date.
+#[derive(Debug)]
+pub(crate) struct HardFloor {
+    pub(crate) node: PoolNodeKey,
+    pub(crate) quantity: Decimal,
+    pub(crate) requirements: Range<usize>,
+    pub(crate) unassigned: Vec<(SupplyRef, Decimal)>,
+}
+
 /// Nets a validated snapshot in graph order, then pool order within each node.
 pub(crate) fn run(
     snapshot: &PlanningSnapshot,
     graph: &SourcingGraph,
     calendars: &CalendarIndex<'_>,
-) -> Result<(PlanningResult, BTreeMap<ReqId, String>), PlanError> {
+) -> Result<(PlanningResult, ProjectionInputs), PlanError> {
     let mut plan = PlanState::new(snapshot, graph, calendars)?;
     let catalog = Catalog::new(snapshot);
+    let mut hard_floors = Vec::new();
     let subsidiaries: BTreeMap<_, _> = snapshot
         .sites
         .iter()
@@ -109,8 +129,17 @@ pub(crate) fn run(
             );
             continue;
         };
-        // Zero inventory can trigger a reorder even without a single input row.
-        if policy.planning_method == PlanningMethod::Rop && policy.replenishes_stock() {
+        // Zero inventory can trigger a reorder or refill without any input rows.
+        let plan_stock = policy.replenishes_stock()
+            && (policy.planning_method == PlanningMethod::Rop
+                || policy.safety_stock_qty > Decimal::ZERO);
+        // Engineering holds block new orders but cannot hide a stock breach.
+        let report_floor = !policy.phantom
+            && policy.planning_method != PlanningMethod::None
+            && policy.safety_stock_policy == SafetyStockPolicy::Hard
+            && policy.safety_stock_qty > Decimal::ZERO;
+        let evaluate_stock = plan_stock || report_floor;
+        if evaluate_stock {
             pools.entry(snapshot.common_pool_id.clone()).or_default();
         }
         if pools.is_empty() {
@@ -125,20 +154,46 @@ pub(crate) fn run(
         for (pool_id, mut pool) in pools {
             let requirements = plan.prepare_pool(&mut pool, policy)?;
             let first_order = plan.result.planned_orders.len();
+            let common =
+                (evaluate_stock && pool_id == snapshot.common_pool_id).then(|| PoolNodeKey {
+                    item_id: node.item_id.clone(),
+                    site_location_id: node.site_location_id.clone(),
+                    demand_pool_id: pool_id,
+                });
             if policy.requires_engineering_def {
                 hold::run(&mut plan, &mut pool, requirements.clone(), policy.phantom)?;
             } else if policy.phantom {
                 phantom::expand(&mut plan, &pool, requirements.clone(), &catalog)?;
             } else {
                 if policy.planning_method == PlanningMethod::Rop
-                    && pool_id == snapshot.common_pool_id
-                    && let Some(route) = &route
+                    && let (Some(route), Some(node)) = (&route, &common)
                 {
-                    route.reorder(&mut plan, &mut pool, requirements.clone(), snapshot)?;
+                    route.reorder(&mut plan, &mut pool, requirements.clone(), node)?;
                 }
-                soft::run(&mut plan, &mut pool, requirements.clone(), route.as_ref())?;
+                let floor = common
+                    .as_ref()
+                    .filter(|_| policy.safety_stock_qty > Decimal::ZERO);
+                soft::run(
+                    &mut plan,
+                    &mut pool,
+                    requirements.clone(),
+                    route.as_ref(),
+                    floor,
+                )?;
                 let new_orders = first_order..plan.result.planned_orders.len();
                 explode::run(&mut plan, &pool, new_orders, &catalog, &graph.nodes[node])?;
+            }
+            if report_floor && let Some(node) = common {
+                hard_floors.push(HardFloor {
+                    node,
+                    quantity: policy.safety_stock_qty,
+                    requirements: requirements.clone(),
+                    unassigned: pool
+                        .queue
+                        .iter()
+                        .map(|key| (key.clone(), pool.supplies[key].remaining_qty))
+                        .collect(),
+                });
             }
             actions::run(
                 &pool,
@@ -151,7 +206,13 @@ pub(crate) fn run(
         }
     }
     plan.resolve_parents(snapshot);
-    Ok((plan.result, plan.requirement_keys))
+    Ok((
+        plan.result,
+        ProjectionInputs {
+            requirement_keys: plan.requirement_keys,
+            hard_floors,
+        },
+    ))
 }
 
 // Until snapshot links are resolved at the end of the run, only phantom children
@@ -171,6 +232,7 @@ impl<'a> PlanState<'a> {
         calendars: &CalendarIndex<'_>,
     ) -> Result<Self, PlanError> {
         Ok(Self {
+            as_of_date: snapshot.as_of_date,
             pending: state::group(snapshot, graph, calendars)?,
             requirement_keys: BTreeMap::new(),
             result: PlanningResult {
@@ -198,7 +260,7 @@ impl<'a> PlanState<'a> {
             if quantity.is_zero() {
                 continue;
             }
-            let priority = pending.occurrence.priority;
+            let priority = (pending.occurrence.priority, pending.rank);
             let basis = pending.basis;
             let id = self.add_requirement(pending);
             if policy.phantom {
