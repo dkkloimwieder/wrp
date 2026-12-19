@@ -144,11 +144,7 @@ async fn load_inputs(
 
     let mut jobs_with_inputs = BTreeSet::new();
     for row in rows {
-        let in_horizon = row.need_date <= out.snapshot.calc_horizon_date;
-        // Invalid future endpoints stay absent so their locks are dropped.
-        if !in_horizon && row.quantity.is_none_or(|q| q <= Decimal::ZERO) {
-            continue;
-        }
+        // Skipping an incompatible future input would free its reserved supply.
         let quantity = row.quantity.ok_or_else(|| {
             error::wrong_work_order_uom(
                 &row.order_number,
@@ -156,6 +152,10 @@ async fn load_inputs(
                 row.uom_id,
             )
         })?;
+        let in_horizon = row.need_date <= out.snapshot.calc_horizon_date;
+        if !in_horizon && quantity <= Decimal::ZERO {
+            continue;
+        }
         if quantity.is_zero() {
             return Err(error::quantity());
         }

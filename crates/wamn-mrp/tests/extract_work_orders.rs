@@ -1,5 +1,6 @@
 mod common;
 
+use common::allocation::{Demand, Supply};
 use common::planning::Policy;
 use common::{Fixture, at, snapshot_at};
 use mrp_core::fixture::day;
@@ -224,6 +225,52 @@ async fn incompatible_input_unit_identifies_the_work_order_and_line(pool: PgPool
         "{message}"
     );
     assert!(message.contains(&f.uom.to_string()), "{message}");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn reserved_future_input_with_wrong_unit_stops_extraction(pool: PgPool) -> TestResult {
+    let (f, assembly, motor) = setup(&pool).await?;
+    let opts = ExtractOptions {
+        display_horizon_days: 0, // The ten-day assembly route extends calculation to Day 10.
+        ..options()
+    };
+    let stock = f.stock("A", motor, 5).await?;
+    let sale = f.sales_order("SO").await?;
+    f.sales_line(sale, 1, motor, 5, 0, 2).await?;
+    let job = f.work_order("WO", assembly, 1, 0, 20, 21).await?;
+    let mut length = f.clone();
+    (length.uom, _) = f.units("length").await?;
+    let input = length.work_order_input(job, 7, motor, 5, 0, 0).await?;
+    f.lock(
+        f.allocation("reserved").await?,
+        1,
+        motor,
+        Supply::Inventory(&stock),
+        Demand::WorkInput(input),
+        5,
+    )
+    .await?;
+
+    let error = match extract(&pool, &opts).await {
+        Ok(data) => {
+            assert_eq!(data.snapshot.calc_horizon_date, day(10));
+            return Err(format!(
+                "accepted a reserved future input with a length unit: {:?}",
+                data.warnings
+            )
+            .into());
+        }
+        Err(error) => error,
+    };
+    assert!(error.is_wrong_uom(), "{error}");
+    let message = error.to_string();
+    assert!(
+        message.contains("test-WO")
+            && message.contains("operation 10")
+            && message.contains("line 7"),
+        "{message}"
+    );
     Ok(())
 }
 
