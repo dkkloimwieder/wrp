@@ -67,6 +67,23 @@ pub(super) fn run(
     route: Option<&Replenishment<'_>>,
     floor: Option<&PoolNodeKey>,
 ) -> Result<(), PlanError> {
+    // Match the separate queue after hard reservations. The ordinary queue
+    // and POQ lookahead then see only the unmet part of each retained need.
+    if !pool.future_inputs.is_empty() && !pool.beyond_horizon.is_empty() {
+        for requirement in &plan.result.requirements[requirements.clone()] {
+            if !pool.future_inputs.contains(&requirement.id) {
+                continue;
+            }
+            let mut need = Need {
+                requirement,
+                open: pool.open_qty[&requirement.id],
+                pegs: &mut plan.result.peggings,
+                retained_orders: &mut plan.retained_orders,
+            };
+            need.consume_through(pool, Some(requirement.need_date), true)?;
+            pool.open_qty.insert(requirement.id, need.open);
+        }
+    }
     // ROP alone controls orders at a reorder-point node, even with a hard floor.
     let route = route.filter(|r| r.policy.mrp_enabled());
     let refill = route.zip(floor);
@@ -92,12 +109,12 @@ pub(super) fn run(
         if need.open.is_zero() {
             continue;
         }
-        need.consume_through(pool, Some(requirement.need_date))?;
+        need.consume_through(pool, Some(requirement.need_date), false)?;
         if !need.open.is_zero() {
             // The schedule is fixed for this need even as successive receipts reduce it.
             let schedule = attainable_schedule(route, requirement.need_date)?;
             let attainable_day = schedule.map(|s| s.available_date);
-            need.consume_through(pool, attainable_day)?;
+            need.consume_through(pool, attainable_day, false)?;
             if !need.open.is_zero()
                 && let (Some(route), Some(schedule)) = (route, schedule)
             {
@@ -109,7 +126,7 @@ pub(super) fn run(
                         date,
                         &result.requirements[i + 1..requirements.end],
                         pool,
-                        (0, Decimal::ZERO),
+                        0,
                     )?,
                     Trigger {
                         node: &requirement.node,
@@ -121,7 +138,7 @@ pub(super) fn run(
                     &mut result.planned_orders,
                 )?;
                 // All older supply through this day was exhausted above.
-                need.consume_through(pool, attainable_day)?;
+                need.consume_through(pool, attainable_day, false)?;
                 assert!(
                     need.open.is_zero(),
                     "lot split must cover the entire shortage"
@@ -157,14 +174,14 @@ impl Need<'_> {
         &mut self,
         pool: &mut PoolState<'_>,
         limit: Option<NaiveDate>,
+        after_cutoff: bool,
     ) -> Result<(), PlanError> {
+        let queue = if after_cutoff {
+            &mut pool.beyond_horizon
+        } else {
+            &mut pool.queue
+        };
         while self.open > Decimal::ZERO {
-            let future = pool.future_receipt_first(self.requirement);
-            let queue = if future {
-                &mut pool.beyond_horizon
-            } else {
-                &mut pool.queue
-            };
             let Some(key) = queue.front() else { break };
             let Some(balance) = pool.supplies.get_mut(key) else {
                 unreachable!("queued supply {key:?} has no balance");
@@ -172,15 +189,11 @@ impl Need<'_> {
             if limit.is_some_and(|day| balance.netting_date > Some(day)) {
                 break;
             }
-            let quantity = self.take(key, balance)?;
-            let retained = pool.future_inputs.contains(&self.requirement.id);
-            if retained && !future && balance.netting_date <= Some(self.requirement.need_date) {
-                pool.retained_depletion = qty::checked_add(pool.retained_depletion, quantity)?;
-            }
+            self.take(key, balance)?;
             // Explosion uses the whole lot. The first regular peg in need order
             // sets its priority, even when part of the refill stays in reserve.
             if let SupplyRef::Planned(id) = key {
-                if retained {
+                if pool.future_inputs.contains(&self.requirement.id) {
                     self.retained_orders
                         .insert(EnabledSupply::PlannedOrder(*id));
                 }
@@ -197,11 +210,7 @@ impl Need<'_> {
         Ok(())
     }
 
-    fn take(
-        &mut self,
-        key: &SupplyRef,
-        supply: &mut SupplyBalance<'_>,
-    ) -> Result<Decimal, PlanError> {
+    fn take(&mut self, key: &SupplyRef, supply: &mut SupplyBalance<'_>) -> Result<(), PlanError> {
         let quantity = self.open.min(supply.remaining_qty);
         assert!(
             quantity > Decimal::ZERO && !supply.uncertain,
@@ -221,7 +230,7 @@ impl Need<'_> {
                 .netting_date
                 .is_some_and(|date| date > self.requirement.need_date),
         });
-        Ok(quantity)
+        Ok(())
     }
 }
 
@@ -323,18 +332,6 @@ impl Replenishment<'_> {
         // Count free receipts through the refill due date, leaving them
         // available to subsequent needs and out of the POQ lookahead.
         let mut gap = policy.safety_stock_qty;
-        let mut credited = Decimal::ZERO;
-        for receipt in pool.future_floor_receipts() {
-            let (key, amount) = receipt?;
-            if pool.supplies[key].netting_date > Some(day) {
-                break;
-            }
-            if amount >= gap {
-                return Ok(());
-            }
-            gap = qty::checked_sub(gap, amount)?;
-            credited = qty::checked_add(credited, amount)?;
-        }
         let mut counted = 0;
         let mut net_through = |limit| -> Result<bool, PlanError> {
             while let Some(key) = pool.queue.get(counted) {
@@ -372,7 +369,7 @@ impl Replenishment<'_> {
                 day,
                 &plan.result.requirements[following],
                 pool,
-                (counted, credited),
+                counted,
             )?,
             Trigger {
                 node,
@@ -392,7 +389,7 @@ impl Replenishment<'_> {
         day: NaiveDate,
         following: &[Requirement],
         pool: &PoolState<'_>,
-        (counted, mut credited): (usize, Decimal),
+        counted: usize,
     ) -> Result<Vec<Decimal>, PlanError> {
         let policy = self.policy;
         match policy.lot_sizing_rule {
@@ -417,14 +414,6 @@ impl Replenishment<'_> {
                     .skip(counted)
                     .map(|key| &pool.supplies[key])
                     .peekable();
-                let mut future = pool
-                    .beyond_horizon
-                    .iter()
-                    .map(|key| {
-                        let balance = &pool.supplies[key];
-                        (balance.netting_date, balance.remaining_qty)
-                    })
-                    .peekable();
                 for row in following {
                     if (row.need_date - day).num_days() >= i64::from(days) {
                         break;
@@ -436,27 +425,7 @@ impl Replenishment<'_> {
                     {
                         deficit = qty::checked_sub(deficit, receipt.remaining_qty)?;
                     }
-                    // Only the portion covering a retained input can reduce the
-                    // lot. Keep any balance for the next such input in the window.
-                    let mut open = pool.open_qty[&row.id];
-                    if pool.future_inputs.contains(&row.id) {
-                        while open > Decimal::ZERO
-                            && let Some((date, left)) = future.peek_mut()
-                            && *date <= Some(row.need_date)
-                        {
-                            // A refill can credit only part of a receipt.
-                            let used = credited.min(*left);
-                            credited = qty::checked_sub(credited, used)?;
-                            *left = qty::checked_sub(*left, used)?;
-                            let take = open.min(*left);
-                            open = qty::checked_sub(open, take)?;
-                            *left = qty::checked_sub(*left, take)?;
-                            if left.is_zero() {
-                                future.next();
-                            }
-                        }
-                    }
-                    deficit = qty::checked_add(deficit, open)?;
+                    deficit = qty::checked_add(deficit, pool.open_qty[&row.id])?;
                     peak = peak.max(deficit);
                 }
                 // The constant floor shifts the whole window by the same amount.

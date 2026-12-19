@@ -7,19 +7,20 @@ use rust_decimal::Decimal;
 
 use super::{Assignments, Dates};
 use crate::{
-    Action, ActionMessage, ActionTarget, AllocationKind, PlanError, PlanningResult, ReqId,
-    SupplyRef, net::HardFloor, qty,
+    Action, ActionMessage, ActionTarget, AllocationKind, PlanError, PlanningResult,
+    PlanningSnapshot, ReqId, SupplyRef, net::HardFloor, qty,
 };
 
 /// Recover only when dependable free stock reaches the floor after the day's needs.
 /// Return the margin above the floor at each balance change for defer advice.
 pub(super) fn report(
     floor: &HardFloor,
-    as_of: NaiveDate,
+    snapshot: &PlanningSnapshot,
     dates: &Dates,
     assignments: &BTreeMap<ReqId, Assignments>,
     result: &mut PlanningResult,
 ) -> Result<BTreeMap<NaiveDate, Decimal>, PlanError> {
+    let as_of = snapshot.as_of_date;
     let mut changes = BTreeMap::from([(as_of, Decimal::ZERO)]);
     let available = |key: &SupplyRef| match key {
         SupplyRef::AggregatedInventory(_) => Some(as_of),
@@ -37,6 +38,12 @@ pub(super) fn report(
         for &i in &assignments[&row.id].pegs {
             let peg = &result.peggings[i];
             if peg.allocation_kind == AllocationKind::Hard || peg.supply_uncertain {
+                continue;
+            }
+            // Receipts admitted only for retained needs never entered free stock.
+            if matches!(peg.supply, SupplyRef::External { .. })
+                && peg.effective_avail_date > Some(snapshot.calc_horizon_date)
+            {
                 continue;
             }
             if let Some(date) = available(&peg.supply)

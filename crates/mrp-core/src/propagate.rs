@@ -209,6 +209,13 @@ pub(crate) fn run(
     let assignments = dependencies.assignments;
     result.actions.extend(actions);
 
+    // Use settled dates for the floor while the pegs still identify receipts
+    // that were outside the ordinary queue at netting time.
+    let mut margins = BTreeMap::new();
+    for floor in &inputs.hard_floors {
+        let margin = safety::report(floor, snapshot, &dates, &assignments, result)?;
+        margins.insert(&floor.node, margin);
+    }
     for order in &mut result.planned_orders {
         order.projected_available_date = dates[&SupplyRef::Planned(order.id)].date();
     }
@@ -225,11 +232,6 @@ pub(crate) fn run(
         }
     }
     reconcile::run(snapshot, result, &assignments)?;
-    let mut margins = BTreeMap::new();
-    for floor in &inputs.hard_floors {
-        let margin = safety::report(floor, snapshot.as_of_date, &dates, &assignments, result)?;
-        margins.insert(&floor.node, margin);
-    }
     recommend::run(
         snapshot,
         calendars,

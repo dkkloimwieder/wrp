@@ -108,7 +108,7 @@ pub(crate) struct UnassignedReceipt<'a> {
     pub(crate) after_actions: usize,
 }
 
-/// Unassigned supply stays free. Soft assignments stay free until their need date.
+/// Ordinary free supply includes soft assignments until their need date.
 #[derive(Debug)]
 pub(crate) struct HardFloor {
     pub(crate) node: PoolNodeKey,
@@ -199,20 +199,15 @@ pub(crate) fn run<'a>(
                 explode::run(&mut plan, &pool, new_orders, &catalog, &graph.nodes[node])?;
             }
             if report_floor && let Some(node) = common {
-                let mut unassigned: Vec<_> = pool
-                    .queue
-                    .iter()
-                    .map(|key| (key.clone(), pool.supplies[key].remaining_qty))
-                    .collect();
-                for receipt in pool.future_floor_receipts() {
-                    let (key, amount) = receipt?;
-                    unassigned.push((key.clone(), amount));
-                }
                 hard_floors.push(HardFloor {
                     node,
                     quantity: policy.safety_stock_qty,
                     requirements: requirements.clone(),
-                    unassigned,
+                    unassigned: pool
+                        .queue
+                        .iter()
+                        .map(|key| (key.clone(), pool.supplies[key].remaining_qty))
+                        .collect(),
                 });
             }
             actions::run(
@@ -285,7 +280,6 @@ impl<'a> PlanState<'a> {
             .unwrap_or(NaiveDate::MIN);
         let forecast_window = first_bucket..=self.calc_horizon_date;
         let first = self.result.requirements.len();
-        let mut last_retained = None;
         for pending in pool.demands.drain(..) {
             // Buckets outside the window participate only in matching. Later
             // sales still need a requirement if the caller supplied a lock.
@@ -317,7 +311,6 @@ impl<'a> PlanState<'a> {
             let id = self.add_requirement(pending);
             if retained {
                 pool.future_inputs.insert(id);
-                last_retained = Some(date);
             }
             if policy.phantom {
                 pool.phantom_basis.insert(id, basis);
@@ -326,10 +319,6 @@ impl<'a> PlanState<'a> {
             pool.requirement_priority.insert(id, priority);
         }
         let requirements = first..self.result.requirements.len();
-        // The floor can use the same receipts as the retained needs in this
-        // pool. Ordinary needs still draw only from the regular queue.
-        pool.beyond_horizon
-            .retain(|key| pool.supplies[key].netting_date <= last_retained);
         if !policy.phantom {
             hard::pre_match(
                 pool,
@@ -458,49 +447,43 @@ mod tests {
         let sale = b.sale(&pump, 1, 1);
         let job = b.work_order(&pump, 1, 2, 3, Some(1));
         b.hard_allocation(&job, &sale, 1);
-        b.work_order_input(&job, &motor, 1, 2);
-        if ordinary_day == 1 {
-            b.sale(&motor, 1, 1);
+        let retained = b.work_order_input(&job, &motor, 1, 2);
+        let ordinary = if ordinary_day == 1 {
+            b.sale(&motor, 1, 1)
         } else {
             let later = b.sale(&pump, 1, 4);
             let other = b.work_order(&pump, 1, 2, 3, Some(1));
             b.hard_allocation(&other, &later, 1);
-            b.work_order_input(&other, &motor, 1, 2);
-        }
+            b.work_order_input(&other, &motor, 1, 2)
+        };
         let mut s = b.build();
         s.display_horizon_date = day(1);
         s.calc_horizon_date = day(1);
         s.policies[1].safety_stock_qty = Decimal::TWO;
         s.policies[1].safety_stock_policy = SafetyStockPolicy::Hard;
 
-        validate(&s)?;
-        let (result, inputs) = run(&s, &graph::build(&s)?, &CalendarIndex::new(&s)?)?;
-        assert_eq!(
-            result.peggings.iter().filter(|p| p.supply == stock).count(),
-            2
-        );
+        let result = crate::plan(&s)?;
+        for (demand, supply) in [(retained, po), (ordinary, stock)] {
+            let row = result.requirement(&demand).expect("motor requirement");
+            assert_eq!(row.covered_on_time_qty, Decimal::ONE);
+            assert_eq!(
+                result.pegs(row.id).next().expect("motor peg").supply,
+                supply
+            );
+        }
         let refills: Vec<_> = result
             .proposals(&motor)
             .map(|lot| (lot.trigger_kind, lot.available_date, lot.quantity))
             .collect();
-        // The D1 refill alone cannot show how much of the D2 PO the hard floor counts.
-        let credit: Decimal = inputs.hard_floors[0]
-            .unassigned
-            .iter()
-            .filter(|(key, _)| key == &po)
-            .map(|(_, qty)| *qty)
-            .sum();
         assert_eq!(
-            (refills, credit),
-            (
-                vec![(
-                    TriggerKind::SafetyStockRefill,
-                    day(ordinary_day),
-                    Decimal::ONE
-                )],
+            refills,
+            [(
+                TriggerKind::SafetyStockRefill,
+                day(ordinary_day),
                 Decimal::ONE
-            )
+            )]
         );
+        assert_eq!(result.actions_by_kind(Action::Shortage).count(), 0);
         Ok(())
     }
 

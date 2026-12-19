@@ -8,8 +8,8 @@ use rust_decimal::Decimal;
 
 use crate::{
     DemandOccurrence, DemandRef, EnabledSupply, ExtKey, HardAllocation, NodeKey, OrderType,
-    PlanError, PlanningSnapshot, PoolNodeKey, ProposalId, ReqId, Requirement, SupplyKind,
-    SupplyOccurrence, SupplyRef,
+    PlanError, PlanningSnapshot, PoolNodeKey, ProposalId, ReqId, SupplyKind, SupplyOccurrence,
+    SupplyRef,
     graph::SourcingGraph,
     qty,
     schedule::{CalendarIndex, add_gr_days},
@@ -71,10 +71,8 @@ pub(super) struct PoolState<'a> {
     pub(super) uncertain: Vec<SupplyRef>,
     /// Needs beyond the cutoff on a retained dependency chain.
     pub(super) future_inputs: BTreeSet<ReqId>,
-    /// Independent receipts through the last retained need. Excluded from ROP.
+    /// Independent receipts after the cutoff, for retained needs only.
     pub(super) beyond_horizon: VecDeque<SupplyRef>,
-    /// Free stock consumed by retained needs, excluding direct matches to later receipts.
-    pub(super) retained_depletion: Decimal,
 }
 
 /// Nominal timing and unassigned quantity before dependency propagation.
@@ -160,35 +158,6 @@ impl<'a> PoolState<'a> {
                 self.beyond_horizon.push_back(key.clone());
             }
         }
-    }
-
-    // Existing receipts precede proposal surplus on the same day.
-    pub(super) fn future_receipt_first(&self, need: &Requirement) -> bool {
-        self.beyond_horizon.front().is_some_and(|next| {
-            self.supplies[next].netting_date <= Some(need.need_date)
-                && self.future_inputs.contains(&need.id)
-                && self.queue.front().is_none_or(|head| {
-                    self.supplies[next].queue_key(next) < self.supplies[head].queue_key(head)
-                })
-        })
-    }
-
-    /// Share a single credit limit across receipts in availability order.
-    pub(super) fn future_floor_receipts(
-        &self,
-    ) -> impl Iterator<Item = Result<(&SupplyRef, Decimal), PlanError>> {
-        self.beyond_horizon
-            .iter()
-            .scan(self.retained_depletion, |left, key| {
-                if left.is_zero() {
-                    return None;
-                }
-                let amount = self.supplies[key].remaining_qty.min(*left);
-                Some(qty::checked_sub(*left, amount).map(|rest| {
-                    *left = rest;
-                    (key, amount)
-                }))
-            })
     }
 
     /// Retain the lot balance and make any surplus available in chronological order.
