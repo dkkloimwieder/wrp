@@ -7,7 +7,7 @@ Material requirements planning (MRP) determines what to buy, make or move and on
 ## Status
 
 This proof of concept (POC) implements Phase 1 and Phase 2 of the [MRP document](docs/plan/wamn_mrp_v2_3.md). Phase 3 and WASM fall outside its scope. PostgreSQL tables stand in for the [WAMN base catalog](docs/plan/wamn_schema_v0_101.md).
-All 776 workspace tests pass. The [regression suite](#regression-suite) covers 29 numbered scenarios and the fixes from the first external review and its follow-up.
+All 789 workspace tests pass. The [regression suite](#regression-suite) covers 29 numbered scenarios and the fixes from the first external review and its follow-up.
 
 ## Quick start
 
@@ -213,7 +213,7 @@ Include matching sales and buckets through the calculation cutoff plus each poli
 
 ## Regression suite
 
-`cargo test --workspace` passes 417 tests in `mrp-core` and 359 in `wamn-mrp`, including five documentation tests. It reports zero failures and zero ignored tests.
+`cargo test --workspace` passes 430 tests in `mrp-core` and 359 in `wamn-mrp`. These counts include five documentation tests. The command reports zero failures and zero ignored tests.
 These groups cover the first external review and the final corrections.
 
 - Planning. `plan` and `propagate` cover priority for each split lot, stock for overdue operations and production time without material inputs. `regression` covers deferrals across weekends, safety stock until deferred availability and displaced receipts through conversion.
@@ -300,31 +300,33 @@ The benchmark creates a scratch database on the server in `DATABASE_URL`. The da
 DATABASE_URL=postgres://wamn:wamn@127.0.0.1:55432/wamn cargo bench -p wamn-mrp --bench pipeline --features test-util
 ```
 
-The benchmark applies the migrations and loads 500 product families with bulk SQL.
+The benchmark applies migrations 0001 through 0008 and loads 500 product families with bulk SQL.
 Each family has three item levels, a purchase order, a work order, ten sales lines and five forecast buckets.
 The depot buys material and sends it to the plant. The two sites use different work calendars.
 For a smaller workload, set `MRP_BENCH_FAMILIES=50` before the command.
 
-After one warm-up run, the benchmark alternates between runs with and without the four output insert guards.
-It changes the guards only in the scratch database and drops that database at the end.
-Each time below is the median of three runs. The timers exclude setup, admission and changes to the guards.
+After one warm-up run, the benchmark alternates between runs with and without the four statement-level insert guards.
+It drops and restores the guards only in the scratch database and drops that database at the end.
+Both variants keep the immediate foreign key checks from migration 0008.
+The timers exclude setup, admission and changes to the guards.
 
 The machine used an Intel Core i7-1185G7 at 3.00 GHz, 60 GiB of memory, Rust 1.100.1 and PostgreSQL 19.0 in Docker.
 
-| Output insert guards | Extraction | Planning | Persistence and publication |
-|---|---:|---:|---:|
-| Row guards before 0007 | 112.629 ms | 407.798 ms | 4.336 s |
-| Disabled before 0007 | 102.438 ms | 450.140 ms | 2.664 s |
-| Statement guards after 0007 | 111.885 ms | 426.985 ms | 2.509 s |
-| Disabled after 0007 | 107.739 ms | 425.131 ms | 2.522 s |
+Each cell shows the median of three runs and the range in parentheses.
 
-The row guards accounted for 38.6% of the original persistence time.
-After migration 0007, the median persistence time fell by 42.1%.
-The 13 ms difference between the two new medians was smaller than the variation between runs.
+| Stage | With insert guards | Without insert guards |
+|---|---:|---:|
+| Extraction (ms) | 92.139 (81.166 to 103.669) | 95.986 (89.392 to 97.146) |
+| Planning (ms) | 331.625 (325.531 to 405.062) | 344.141 (333.185 to 380.613) |
+| Persistence and publication (s) | 2.262 (2.159 to 2.562) | 2.408 (2.279 to 2.460) |
+
+Earlier persistence medians were higher at 2.509 s with statement guards and deferred keys, and 2.664 s without guards.
+The ranges overlap, so these runs show no clear cost for the guards.
 Every run wrote the same number of rows to each table.
 
 ```text
 mrp_run=1 mrp_planned_order=48359 mrp_requirement=41432 mrp_pegging=51076 mrp_action_message=9079
+Shared across runs: mrp_planning_control=1 mrp_commitment=0 mrp_commitment_line=0
 ```
 
 ## Decisions and defaults

@@ -71,11 +71,19 @@ async fn benchmark(connection: PgConnectOptions, name: String, families: i32) ->
 
     // Warm the caches and give every measured publication a plan to supersede.
     let (_, counts) = measure(&pool, &options).await?;
+    let guards = insert_guards(&pool).await?;
     let mut guarded = [Times::default(); 3];
     let mut unguarded = [Times::default(); 3];
     for i in 0..3 {
         for (enabled, samples) in [(true, &mut guarded), (false, &mut unguarded)] {
-            set_guards(&pool, enabled).await?;
+            if !enabled || i > 0 {
+                for (drop, create) in &guards {
+                    let sql = if enabled { create } else { drop };
+                    sqlx::query(AssertSqlSafe(sql.as_str()))
+                        .execute(&pool)
+                        .await?;
+                }
+            }
             let (times, written) = measure(&pool, &options).await?;
             ensure!(
                 written == counts,
@@ -111,23 +119,22 @@ async fn benchmark(connection: PgConnectOptions, name: String, families: i32) ->
     Ok(())
 }
 
-// Toggle only the statement guards from 0007. Leave the row guards for updates
-// and deletes, the foreign keys and the run transition guard active.
-async fn set_guards(pool: &PgPool, enabled: bool) -> Result<()> {
-    let mode = if enabled { "ENABLE" } else { "DISABLE" };
-    for table in [
-        "mrp_planned_order",
-        "mrp_requirement",
-        "mrp_pegging",
-        "mrp_action_message",
-    ] {
-        sqlx::query(AssertSqlSafe(format!(
-            "ALTER TABLE {table} {mode} TRIGGER {table}_insert_guard"
-        )))
-        .execute(pool)
-        .await?;
-    }
-    Ok(())
+// Save the definitions from the scratch database to restore the four guards
+// between samples. Leave the foreign keys and all other triggers in place.
+async fn insert_guards(pool: &PgPool) -> Result<Vec<(String, String)>> {
+    let guards = sqlx::query_as(
+        "SELECT format('DROP TRIGGER %I ON %s', tgname, tgrelid::regclass),
+                pg_get_triggerdef(oid)
+         FROM pg_trigger
+         WHERE tgrelid IN ('mrp_planned_order'::regclass, 'mrp_requirement'::regclass,
+                           'mrp_pegging'::regclass, 'mrp_action_message'::regclass)
+           AND tgname = tgrelid::regclass::text || '_insert_guard'
+         ORDER BY tgname",
+    )
+    .fetch_all(pool)
+    .await?;
+    ensure!(guards.len() == 4, "Expected four output insert guards");
+    Ok(guards)
 }
 
 #[derive(Clone, Copy, Default)]
