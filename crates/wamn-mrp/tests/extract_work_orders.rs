@@ -229,6 +229,34 @@ async fn incompatible_input_unit_identifies_the_work_order_and_line(pool: PgPool
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn future_only_output_lock_does_not_pull_in_unreserved_inputs(pool: PgPool) -> TestResult {
+    let (mut f, assembly, motor) = setup(&pool).await?;
+    let job = f.work_order("WO", assembly, 1, 0, 20, 21).await?;
+    let sale = f
+        .sales_line(f.sales_order("SO").await?, 1, assembly, 1, 0, 21)
+        .await?;
+    f.lock(
+        f.allocation("lock").await?,
+        1,
+        assembly,
+        Supply::Work(job.id),
+        Demand::Sales(sale, None),
+        1,
+    )
+    .await?;
+    // Neither the sale nor the unreserved input needs evaluation by Day 11.
+    (f.uom, _) = f.units("length").await?;
+    f.work_order_input(job, 1, motor, 1, 0, 0).await?;
+    let mut opts = options();
+    opts.display_horizon_days = 1;
+    let s = extract(&pool, &opts).await?.snapshot;
+    assert!(s.demands.is_empty());
+    assert!(s.hard_allocations.is_empty());
+    assert_eq!(s.supplies[0].remaining_qty, Decimal::ZERO);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn reserved_future_input_with_wrong_unit_stops_extraction(pool: PgPool) -> TestResult {
     let (f, assembly, motor) = setup(&pool).await?;
     let opts = ExtractOptions {

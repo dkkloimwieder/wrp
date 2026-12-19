@@ -109,6 +109,101 @@ fn check_pegs(result: &PlanningResult, requirement: ReqId, expected: &[ExpectedP
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn future_job_reserved_for_a_current_sale_exposes_its_missing_input(
+    pool: PgPool,
+) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let pump = f.item("pump").await?;
+    f.buy(pump, 0).await?;
+    let motor = f.item("motor").await?;
+    sqlx::query("UPDATE item_planning_policy SET planning_method = 'none' WHERE item_id = $1")
+        .bind(motor)
+        .execute(&pool)
+        .await?;
+    let sale = f
+        .sales_line(f.sales_order("sale").await?, 1, pump, 1, 0, 1)
+        .await?;
+    let job = f.work_order("job", pump, 1, 0, 2, 3).await?;
+    let input = f.work_order_input(job, 1, motor, 1, 0, 0).await?;
+    let lock = f
+        .lock(
+            f.allocation("lock").await?,
+            1,
+            pump,
+            Supply::Work(job.id),
+            Demand::Sales(sale, None),
+            1,
+        )
+        .await?;
+
+    let mut opts = options();
+    opts.extract.display_horizon_days = 1;
+    let outcome = run(&pool, &opts).await?;
+    assert_eq!(outcome.status, RunStatus::Published);
+    let cutoff: NaiveDate =
+        sqlx::query_scalar("SELECT calc_horizon_date FROM mrp_run WHERE id = $1")
+            .bind(outcome.run_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(cutoff, day(1));
+    let result = load_run(&pool, outcome.run_id).await?;
+    check_sale(
+        &result,
+        sale,
+        &[(external(SupplyKind::WorkOrder, job.id), 1, Some(lock))],
+    )?;
+    let customer = result
+        .requirement(&DemandRef::SalesOrderLine(key(sale)))
+        .context("missing sale")?;
+    let component = result.requirement(&DemandRef::WorkOrderOperationLine(key(input)));
+    assert_eq!(
+        (
+            component.map(|r| r.uncovered_qty),
+            customer.projected_coverage_date
+        ),
+        (Some(Decimal::ONE), None)
+    );
+    let component = component.context("missing motor requirement")?;
+    assert_eq!(component.need_date, day(2));
+    assert_eq!(component.required_qty, Decimal::ONE);
+    assert_eq!(customer.uncovered_qty, Decimal::ONE);
+    assert!(customer.at_risk);
+
+    // A lock on the future input itself must also reach the plan.
+    let stock = f.stock("motor", motor, 1).await?;
+    let motor_lock = f
+        .lock(
+            f.allocation("input").await?,
+            1,
+            motor,
+            Supply::Inventory(&stock),
+            Demand::WorkInput(input),
+            1,
+        )
+        .await?;
+    let covered = load_run(&pool, run(&pool, &opts).await?.run_id).await?;
+    let component = covered
+        .requirement(&DemandRef::WorkOrderOperationLine(key(input)))
+        .context("missing reserved motor")?;
+    check_pegs(
+        &covered,
+        component.id,
+        &[(
+            SupplyRef::HardInventory {
+                inventory_id: ExtKey(stock),
+            },
+            1,
+            Some(motor_lock),
+        )],
+    );
+    let customer = covered
+        .requirement(&DemandRef::SalesOrderLine(key(sale)))
+        .context("missing sale")?;
+    assert_eq!(customer.projected_coverage_date, Some(day(3)));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn converting_an_unstarted_job_keeps_the_full_production_duration(
     pool: PgPool,
 ) -> Result<()> {

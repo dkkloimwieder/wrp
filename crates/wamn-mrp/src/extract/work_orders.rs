@@ -15,12 +15,12 @@ use super::{Occurrences, key, node, working_days};
 use crate::{Error, base_quantity, error};
 
 #[derive(sqlx::FromRow)]
-struct Input {
+pub(super) struct Input {
     order_number: String,
     operation_number: i32,
     line_number: i32,
     id: Uuid,
-    work_order_id: Uuid,
+    pub(super) work_order_id: Uuid,
     item_id: Uuid,
     site_location_id: Uuid,
     demand_pool_id: Uuid,
@@ -28,6 +28,7 @@ struct Input {
     uom_id: Option<Uuid>,
     need_date: NaiveDate,
     quantity: Option<Decimal>,
+    referenced: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -50,8 +51,9 @@ pub(super) async fn load(
     db: &mut PgConnection,
     timezone: &str,
     out: &mut Occurrences<'_>,
-) -> Result<(), Error> {
-    let jobs_with_inputs = load_inputs(db, timezone, out).await?;
+) -> Result<Vec<Input>, Error> {
+    let mut pending = Vec::new();
+    let jobs_with_inputs = load_inputs(db, timezone, out, &mut pending).await?;
     let rows = sqlx::query_as::<_, Output>(
         "SELECT w.id, w.number, w.item_id, w.site_location_id, w.demand_pool_id, w.uom_id,
                 greatest(0, w.quantity - w.built_quantity) AS remaining, u.conversion_rate,
@@ -111,13 +113,14 @@ pub(super) async fn load(
         }
         out.supplies.push(supply);
     }
-    Ok(())
+    Ok(pending)
 }
 
 async fn load_inputs(
     db: &mut PgConnection,
     timezone: &str,
     out: &mut Occurrences<'_>,
+    pending: &mut Vec<Input>,
 ) -> Result<BTreeSet<Uuid>, Error> {
     // Physical issues already include scrap. Subtract them from gross demand
     // in the line unit, then round only the final base-unit requirement.
@@ -130,7 +133,9 @@ async fn load_inputs(
                               AT TIME ZONE $1::text)::date, $2::date) AS need_date,
                     greatest(0, l.expected_quantity * (1 + l.scrap_allowance_rate)
                                 - l.consumed_quantity) AS remaining,
-                    u.conversion_rate
+                    u.conversion_rate, EXISTS (
+                        SELECT 1 FROM allocation_line a WHERE a.demand_work_order_operation_line_id = l.id
+                    ) AS referenced
              FROM work_order w
              JOIN work_order_status ws ON ws.id = w.status_id
              JOIN work_order_operation o ON o.work_order_id = w.id
@@ -144,8 +149,8 @@ async fn load_inputs(
          )
          SELECT i.*, round(i.remaining * i.conversion_rate, 6) AS quantity FROM inputs i
          WHERE i.remaining > 0
-           AND (i.need_date <= $3 OR EXISTS (
-               SELECT 1 FROM allocation_line l WHERE l.demand_work_order_operation_line_id = i.id
+           AND (i.need_date <= $3 OR i.referenced OR EXISTS (
+               SELECT 1 FROM allocation_line l WHERE l.supply_work_order_id = i.work_order_id
            ))
          ORDER BY i.id",
     )
@@ -157,39 +162,47 @@ async fn load_inputs(
 
     let mut jobs_with_inputs = BTreeSet::new();
     for row in rows {
-        // Skipping an incompatible future input would free its reserved supply.
-        let quantity = row.quantity.ok_or_else(|| {
-            error::wrong_work_order_uom(
-                &row.order_number,
-                Some((row.operation_number, row.line_number)),
-                row.uom_id,
-            )
-        })?;
-        let in_horizon = row.need_date <= out.snapshot.calc_horizon_date;
-        if !in_horizon && quantity <= Decimal::ZERO {
+        if row.need_date <= out.snapshot.calc_horizon_date {
+            jobs_with_inputs.insert(row.work_order_id);
+        } else if !row.referenced {
+            // Validate this input only if its job actually supplies current demand.
+            pending.push(row);
+            continue;
+        } else if row.quantity == Some(Decimal::ZERO) {
             continue;
         }
+        out.push_demand(row.into_demand()?);
+    }
+    Ok(jobs_with_inputs)
+}
+
+impl Input {
+    pub(super) fn into_demand(self) -> Result<DemandOccurrence, Error> {
+        // Skipping an incompatible future input would free its reserved supply.
+        let quantity = self.quantity.ok_or_else(|| {
+            error::wrong_work_order_uom(
+                &self.order_number,
+                Some((self.operation_number, self.line_number)),
+                self.uom_id,
+            )
+        })?;
         if quantity.is_zero() {
             return Err(error::quantity());
         }
-        if in_horizon {
-            jobs_with_inputs.insert(row.work_order_id);
-        }
-        out.push_demand(DemandOccurrence {
+        Ok(DemandOccurrence {
             durable_key: format!(
                 "work:{}/{:010}/{:010}",
-                row.order_number, row.operation_number, row.line_number
+                self.order_number, self.operation_number, self.line_number
             ),
-            demand: DemandRef::WorkOrderOperationLine(key(row.id)),
-            node: node(row.item_id, row.site_location_id, row.demand_pool_id),
-            need_date: row.need_date,
+            demand: DemandRef::WorkOrderOperationLine(key(self.id)),
+            node: node(self.item_id, self.site_location_id, self.demand_pool_id),
+            need_date: self.need_date,
             quantity,
             fulfilled_qty: Decimal::ZERO,
             priority: 0,
-            enables_supply: Some(EnabledSupply::WorkOrder(key(row.work_order_id))),
+            enables_supply: Some(EnabledSupply::WorkOrder(key(self.work_order_id))),
             parent: None,
-            bom_operation_line_id: row.bom_operation_line_id.map(key),
-        });
+            bom_operation_line_id: self.bom_operation_line_id.map(key),
+        })
     }
-    Ok(jobs_with_inputs)
 }

@@ -10,7 +10,8 @@
 //! any unused protection becomes available at the original FIFO position,
 //! subject to the remaining explicit requests for that release.
 //!
-//! Valid demand beyond the calculation horizon still reserves supply. Its
+//! Keep inputs of jobs matched to current demand, even after the cutoff.
+//! Other demand beyond the calculation horizon still reserves supply. Its
 //! inventory stays hard or blocked, and its inbound quantities are deducted
 //! from the matched receipts. Neither that demand nor a hard allocation for
 //! it enters the snapshot. Missing or invalid endpoints instead drop the lock
@@ -20,7 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use mrp_core::{
-    DemandOccurrence, DemandRef, ExtKey, HardAllocation, PoolNodeKey, SupplyKind, SupplyRef, qty,
+    DemandOccurrence, DemandRef, EnabledSupply, ExtKey, HardAllocation, PoolNodeKey, SupplyKind,
+    SupplyRef, qty,
 };
 use rust_decimal::Decimal;
 use sqlx::PgConnection;
@@ -211,7 +213,7 @@ struct Claim {
 struct Reservations {
     future_demands: BTreeSet<DemandRef>,
     inventory: BTreeMap<ExtKey, Decimal>,
-    future_receipts: BTreeMap<SupplyRef, Decimal>,
+    future_locks: Vec<HardAllocation>,
 }
 
 pub(super) async fn load(
@@ -220,6 +222,7 @@ pub(super) async fn load(
     inventory: &[Identity],
     mut releases: Releases,
     future_demands: Vec<DemandOccurrence>,
+    pending_inputs: Vec<super::work_orders::Input>,
     data: &mut Extracted,
 ) -> Result<BTreeMap<ExtKey, Decimal>, Error> {
     let rows = sqlx::query_as::<_, Line>(concat!(
@@ -258,9 +261,9 @@ pub(super) async fn load(
     for row in &data.snapshot.demands {
         demands.insert(row.demand.clone(), &row.node, row.quantity);
     }
-    for row in future_demands {
+    for row in &future_demands {
         demands.insert(row.demand.clone(), &row.node, row.quantity);
-        reservations.future_demands.insert(row.demand);
+        reservations.future_demands.insert(row.demand.clone());
     }
     // Only generic claims need a queue. A named claim can use its release directly.
     for row in &rows {
@@ -333,12 +336,48 @@ pub(super) async fn load(
     for claim in claims {
         pair(claim, &mut supplies, &mut demands, &mut reservations, data)?;
     }
+    // Input locks may pair before output locks. Keep the inputs and their
+    // locks together once we know which jobs actually serve current demand.
+    let jobs: BTreeSet<_> = data
+        .snapshot
+        .hard_allocations
+        .iter()
+        .filter_map(|lock| match &lock.supply {
+            SupplyRef::External {
+                kind: SupplyKind::WorkOrder,
+                id,
+            } => Some(id),
+            _ => None,
+        })
+        .collect();
+    for input in pending_inputs {
+        if jobs.contains(&key(input.work_order_id)) {
+            data.snapshot.demands.push(input.into_demand()?);
+        }
+    }
+    for row in future_demands {
+        if let Some(EnabledSupply::WorkOrder(id)) = &row.enables_supply
+            && jobs.contains(id)
+        {
+            reservations.future_demands.remove(&row.demand);
+            data.snapshot.demands.push(row);
+        }
+    }
+    let mut future_receipts = BTreeMap::new();
+    for lock in reservations.future_locks {
+        if !reservations.future_demands.contains(&lock.demand) {
+            data.snapshot.hard_allocations.push(lock);
+        } else if !matches!(lock.supply, SupplyRef::HardInventory { .. }) {
+            let total = future_receipts.entry(lock.supply).or_default();
+            *total = qty::checked_add(*total, lock.open_qty).map_err(|_| error::quantity())?;
+        }
+    }
     for row in &mut data.snapshot.supplies {
         let id = SupplyRef::External {
             kind: row.kind,
             id: row.id.clone(),
         };
-        if let Some(&reserved) = reservations.future_receipts.get(&id) {
+        if let Some(&reserved) = future_receipts.get(&id) {
             row.remaining_qty = subtract(row.remaining_qty, reserved)?;
         }
     }
@@ -376,20 +415,17 @@ fn pair(
                 .entry(inventory_id.clone())
                 .or_default();
             *total = qty::checked_add(*total, open_qty).map_err(|_| error::quantity())?;
-        } else if future {
-            let total = reservations
-                .future_receipts
-                .entry(supply.clone())
-                .or_default();
-            *total = qty::checked_add(*total, open_qty).map_err(|_| error::quantity())?;
         }
-        if !future {
-            data.snapshot.hard_allocations.push(HardAllocation {
-                allocation_line_id: key(claim.id),
-                supply,
-                demand,
-                open_qty,
-            });
+        let lock = HardAllocation {
+            allocation_line_id: key(claim.id),
+            supply,
+            demand,
+            open_qty,
+        };
+        if future {
+            reservations.future_locks.push(lock);
+        } else {
+            data.snapshot.hard_allocations.push(lock);
         }
         left = subtract(left, open_qty)?;
     }

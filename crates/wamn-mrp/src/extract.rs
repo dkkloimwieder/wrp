@@ -227,7 +227,7 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
     };
     let inventory = stock::load(&mut tx, options.snapshot_at).await?;
     let mut rows = Occurrences::new(&data.snapshot)?;
-    work_orders::load(&mut tx, &timezone, &mut rows).await?;
+    let pending_inputs = work_orders::load(&mut tx, &timezone, &mut rows).await?;
     let releases = orders::load(
         &mut tx,
         &timezone,
@@ -252,6 +252,7 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
         &inventory,
         releases,
         future_demands,
+        pending_inputs,
         &mut data,
     )
     .await?;
