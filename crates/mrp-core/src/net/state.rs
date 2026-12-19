@@ -7,9 +7,8 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use crate::{
-    DemandOccurrence, DemandRef, EnabledSupply, ExtKey, HardAllocation, NodeKey, OrderType,
-    PlanError, PlanningSnapshot, PoolNodeKey, ProposalId, ReqId, SupplyKind, SupplyOccurrence,
-    SupplyRef,
+    DemandOccurrence, DemandRef, EnabledSupply, ExtKey, HardAllocation, NodeKey, PlanError,
+    PlanningSnapshot, PoolNodeKey, ProposalId, ReqId, SupplyKind, SupplyOccurrence, SupplyRef,
     graph::SourcingGraph,
     qty,
     schedule::{CalendarIndex, add_gr_days},
@@ -71,7 +70,7 @@ pub(super) struct PoolState<'a> {
     pub(super) uncertain: Vec<SupplyRef>,
     /// Needs beyond the cutoff on a retained dependency chain.
     pub(super) future_inputs: BTreeSet<ReqId>,
-    /// Independent receipts after the cutoff, for retained needs only.
+    /// Dependable receipts after the cutoff, for retained needs only.
     pub(super) beyond_horizon: VecDeque<SupplyRef>,
 }
 
@@ -131,7 +130,7 @@ impl<'a> PoolState<'a> {
             .sort_unstable_by(|a, b| demand_key(a).cmp(&demand_key(b)));
     }
 
-    fn index_supplies(&mut self, horizon: NaiveDate) {
+    fn index_supplies(&mut self, snapshot: &PlanningSnapshot) {
         let mut eligible = Vec::new();
         for (key, balance) in &self.supplies {
             if matches!(key, SupplyRef::HardInventory { .. }) {
@@ -145,15 +144,11 @@ impl<'a> PoolState<'a> {
         }
         eligible.sort_unstable();
         for (date, _, _, key) in eligible {
-            if date <= Some(horizon) {
+            if date <= Some(snapshot.calc_horizon_date) {
                 self.queue.push_back(key.clone());
-            } else if self.supplies[key].receipt.is_some_and(|r| match r.kind {
-                // Future production and dispatch inputs can be absent from the snapshot.
-                SupplyKind::PurchaseOrderLine
-                | SupplyKind::PurchaseOrderLineRelease
-                | SupplyKind::TransferInTransit => true,
-                SupplyKind::Commitment => r.commitment_order_type == Some(OrderType::Purchase),
-                _ => false,
+            } else if self.supplies[key].receipt.is_some_and(|r| {
+                r.dependent_order()
+                    .is_none_or(|order| snapshot.retained_orders.contains(&order))
             }) {
                 self.beyond_horizon.push_back(key.clone());
             }
@@ -339,11 +334,13 @@ pub(super) fn group<'a>(
                 a.open_qty,
             )
         });
-        pool.index_supplies(snapshot.calc_horizon_date);
+        pool.index_supplies(snapshot);
     }
     // A future allocation continues a chain but cannot start one. Visit
     // each order once, even for shared inputs and dependency cycles.
-    let mut retained = BTreeSet::new();
+    // Existing job inputs need not follow the current sourcing graph. Mark
+    // their chains before visiting any pool, even if the component sorts first.
+    let mut retained = snapshot.retained_orders.clone();
     while let Some(order) = roots.pop() {
         if let Some(suppliers) = upstream.remove(&order) {
             roots.extend(suppliers);

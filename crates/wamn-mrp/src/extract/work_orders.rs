@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use chrono::NaiveDate;
-use mrp_core::{DemandOccurrence, DemandRef, EnabledSupply, SupplyKind};
+use mrp_core::{DemandOccurrence, DemandRef, EnabledSupply, PoolNodeKey, SupplyKind};
 use rust_decimal::Decimal;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -26,7 +26,7 @@ pub(super) struct Input {
     demand_pool_id: Uuid,
     bom_operation_line_id: Option<Uuid>,
     uom_id: Option<Uuid>,
-    need_date: NaiveDate,
+    pub(super) need_date: NaiveDate,
     quantity: Option<Decimal>,
     referenced: bool,
 }
@@ -146,9 +146,6 @@ async fn load_inputs(
              SELECT i.*, round((i.gross - i.consumed_quantity) * i.conversion_rate, 6) AS quantity
              FROM inputs i
              WHERE i.gross > i.consumed_quantity
-               AND (i.need_date <= $3 OR i.referenced OR EXISTS (
-                   SELECT 1 FROM allocation_line l WHERE l.supply_work_order_id = i.work_order_id
-               ))
          )
          -- Skip a rounded zero only when the original gross was representable.
          -- Keep missing conversions and initially vanishing inputs for validation.
@@ -158,7 +155,6 @@ async fn load_inputs(
     )
     .bind(timezone)
     .bind(out.snapshot.as_of_date)
-    .bind(out.snapshot.calc_horizon_date)
     .fetch_all(db)
     .await?;
 
@@ -178,6 +174,10 @@ async fn load_inputs(
 }
 
 impl Input {
+    pub(super) fn node(&self) -> PoolNodeKey {
+        node(self.item_id, self.site_location_id, self.demand_pool_id)
+    }
+
     pub(super) fn into_demand(self) -> Result<DemandOccurrence, Error> {
         // Skipping an incompatible future input would free its reserved supply.
         let quantity = self.quantity.ok_or_else(|| {
@@ -196,7 +196,7 @@ impl Input {
                 self.order_number, self.operation_number, self.line_number
             ),
             demand: DemandRef::WorkOrderOperationLine(key(self.id)),
-            node: node(self.item_id, self.site_location_id, self.demand_pool_id),
+            node: self.node(),
             need_date: self.need_date,
             quantity,
             fulfilled_qty: Decimal::ZERO,

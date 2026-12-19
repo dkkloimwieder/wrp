@@ -88,13 +88,12 @@ pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Re
         "SELECT l.id, l.commitment_id, l.line_number, l.item_id, l.site_location_id, l.demand_pool_id,
                 l.quantity, l.need_date, l.bom_operation_line_id
          FROM mrp_commitment_line l JOIN mrp_commitment c ON c.id = l.commitment_id
-         WHERE c.status = 'firmed' AND l.need_date <= $1 ORDER BY l.commitment_id, l.line_number, l.id",
+         WHERE c.status = 'firmed' ORDER BY l.commitment_id, l.line_number, l.id",
     )
-    .bind(out.snapshot.calc_horizon_date)
     .fetch_all(db)
     .await?;
     for line in lines {
-        out.demands.push(DemandOccurrence {
+        out.push_demand(DemandOccurrence {
             durable_key: format!("{}/{:010}", line.commitment_id, line.line_number),
             demand: DemandRef::CommitmentLine(key(line.id)),
             node: node(line.item_id, line.site_location_id, line.demand_pool_id),

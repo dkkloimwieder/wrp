@@ -108,6 +108,299 @@ fn check_pegs(result: &PlanningResult, requirement: ReqId, expected: &[ExpectedP
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn f9_retained_jobs_load_each_level_but_skip_later_and_unrelated_jobs(
+    pool: PgPool,
+) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let (motor, input) = retained_motor(&f).await?;
+    let gear = f.item("gear").await?;
+    let steel = f.item("steel").await?;
+    for item in [motor, gear, steel] {
+        f.buy(item, 0).await?;
+    }
+    let job = f.work_order("motor", motor, 1, 0, 2, 2).await?;
+    let gear_input = f.work_order_input(job, 1, gear, 1, 0, 0).await?;
+    let upstream = f.work_order("gear", gear, 1, 0, 2, 2).await?;
+    let steel_input = f.work_order_input(upstream, 1, steel, 1, 0, 0).await?;
+    let po = f
+        .purchase_line(f.purchase_order("steel").await?, 1, steel, 1, 0, 2)
+        .await?;
+    let other = f.item("other").await?;
+    f.buy(other, 0).await?;
+    for (label, item, date) in [("late", motor, 3), ("unrelated", other, 2)] {
+        let skipped = f.work_order(label, item, 1, 0, 2, date).await?;
+        f.work_order_input(skipped, 1, steel, 1, 0, 0).await?;
+    }
+    let plan = load_run(&pool, motor_run(&pool, 1).await?).await?;
+    assert!(plan.planned_orders.is_empty());
+    assert_eq!(plan.requirements.len(), 4);
+    for (need, supply) in [
+        (input, external(SupplyKind::WorkOrder, job.id)),
+        (
+            DemandRef::WorkOrderOperationLine(key(gear_input)),
+            external(SupplyKind::WorkOrder, upstream.id),
+        ),
+        (
+            DemandRef::WorkOrderOperationLine(key(steel_input)),
+            external(SupplyKind::PurchaseOrderLine, po),
+        ),
+    ] {
+        let row = plan.requirement(&need).context("missing retained input")?;
+        check_pegs(&plan, row.id, &[(supply, 1, None)]);
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn f9_planned_descendant_cannot_use_a_job_with_omitted_inputs(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let (motor, _) = retained_motor(&f).await?;
+    let gear = f.item("gear").await?;
+    let steel = f.item("steel").await?;
+    let bom = f.bom("motor", motor).await?;
+    f.component(bom, 1, gear, 1, 0).await?;
+    f.make(motor, bom, 0).await?;
+    f.buy(gear, 0).await?;
+    f.buy(steel, 0).await?;
+    let job = f.work_order("gear", gear, 1, 0, 2, 2).await?;
+    let omitted = f.work_order_input(job, 1, steel, 1, 0, 0).await?;
+    let plan = load_run(&pool, motor_run(&pool, 1).await?).await?;
+    assert!(
+        plan.requirement(&DemandRef::WorkOrderOperationLine(key(omitted)))
+            .is_none()
+    );
+    assert_eq!(plan.proposals_for_item(&key(gear)).count(), 1);
+    assert!(
+        !plan
+            .peggings
+            .iter()
+            .any(|p| p.supply == external(SupplyKind::WorkOrder, job.id))
+    );
+    Ok(())
+}
+
+// A D1 sale reserves the pump. Its D2 motor input survives the D1 cutoff.
+async fn retained_motor(f: &Fixture) -> Result<(Uuid, DemandRef)> {
+    let pump = f.item("pump").await?;
+    let motor = f.item("motor").await?;
+    f.buy(pump, 0).await?;
+    let sale = f
+        .sales_line(f.sales_order("sale").await?, 1, pump, 1, 0, 1)
+        .await?;
+    let job = f.work_order("pump", pump, 1, 0, 2, 3).await?;
+    let input = f.work_order_input(job, 1, motor, 1, 0, 0).await?;
+    f.lock(
+        f.allocation("lock").await?,
+        1,
+        pump,
+        Supply::Work(job.id),
+        Demand::Sales(sale, None),
+        1,
+    )
+    .await?;
+    Ok((motor, DemandRef::WorkOrderOperationLine(key(input))))
+}
+
+async fn motor_run(pool: &PgPool, days: u32) -> Result<Uuid> {
+    let mut opts = options();
+    opts.extract.display_horizon_days = days;
+    let outcome = run(pool, &opts).await?;
+    assert_eq!(outcome.status, RunStatus::Published);
+    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    let cutoff: NaiveDate =
+        sqlx::query_scalar("SELECT calc_horizon_date FROM mrp_run WHERE id = $1")
+            .bind(outcome.run_id)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(cutoff, day(i32::try_from(days)?));
+    Ok(outcome.run_id)
+}
+
+// R4. Compare every stage with a horizon that includes the D3 pump completion.
+async fn motor_plans(pool: &PgPool) -> Result<[PlanningResult; 2]> {
+    let short = load_run(pool, motor_run(pool, 1).await?).await?;
+    let long = load_run(pool, motor_run(pool, 5).await?).await?;
+    Ok([short, long])
+}
+
+fn check_motor_plans(
+    plans: &[PlanningResult; 2],
+    input: &DemandRef,
+    supply: SupplyRef,
+    date: Option<NaiveDate>,
+) -> Result<()> {
+    assert_eq!(
+        plans.each_ref().map(|p| p.planned_orders.len()),
+        [0, 0],
+        "proposals at D1 and D5 cutoffs for {supply:?}"
+    );
+    for plan in plans {
+        let row = plan.requirement(input).context("missing motor input")?;
+        check_pegs(plan, row.id, &[(supply.clone(), 1, None)]);
+        assert_eq!(row.projected_coverage_date, date);
+        assert_eq!(
+            row.covered_on_time_qty,
+            if date.is_some() {
+                Decimal::ONE
+            } else {
+                Decimal::ZERO
+            }
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn f9_r1_retained_motor_uses_frozen_and_converted_make(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let (motor, input) = retained_motor(&f).await?;
+    let gear = f.item("gear").await?;
+    let bom = f.bom("motor", motor).await?;
+    f.component(bom, 1, gear, 1, 0).await?;
+    f.make(motor, bom, 0).await?;
+    f.buy(gear, 0).await?;
+    let po = f
+        .purchase_line(f.purchase_order("gear").await?, 1, gear, 1, 0, 2)
+        .await?;
+    let lot = proposal(&pool, motor_run(&pool, 1).await?, motor).await?;
+    let firm = accept_proposal(&pool, lot).await?;
+    assert_eq!(firm.receipt_date, day(2));
+    let accepted = motor_plans(&pool).await?;
+    let job = convert_commitment(&pool, firm.id).await?;
+    let converted = motor_plans(&pool).await?;
+    for (plans, supply, parent) in [
+        (
+            accepted,
+            external(SupplyKind::Commitment, firm.id),
+            EnabledSupply::Commitment(key(firm.id)),
+        ),
+        (
+            converted,
+            external(SupplyKind::WorkOrder, job.order_id),
+            EnabledSupply::WorkOrder(key(job.order_id)),
+        ),
+    ] {
+        check_motor_plans(&plans, &input, supply, Some(day(2)))?;
+        for plan in plans {
+            let line = plan
+                .requirements
+                .iter()
+                .find(|r| r.enables_supply.as_ref() == Some(&parent))
+                .context("missing gear input")?;
+            assert_eq!(line.node.item_id, key(gear));
+            assert_eq!(line.need_date, day(2));
+            check_pegs(
+                &plan,
+                line.id,
+                &[(external(SupplyKind::PurchaseOrderLine, po), 1, None)],
+            );
+        }
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn f9_r2_retained_motor_uses_open_job_and_propagates_missing_gear(
+    pool: PgPool,
+) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let (motor, input) = retained_motor(&f).await?;
+    f.buy(motor, 0).await?;
+    let job = f.work_order("motor", motor, 1, 0, 1, 2).await?;
+    let ready = motor_plans(&pool).await?;
+    let gear = f.item("gear").await?;
+    sqlx::query("UPDATE item_planning_policy SET planning_method = 'none' WHERE item_id = $1")
+        .bind(gear)
+        .execute(&pool)
+        .await?;
+    f.work_order_input(job, 1, gear, 1, 0, 0).await?;
+    let blocked = motor_plans(&pool).await?;
+    let supply = external(SupplyKind::WorkOrder, job.id);
+    check_motor_plans(&ready, &input, supply.clone(), Some(day(2)))?;
+    check_motor_plans(&blocked, &input, supply, None)
+}
+
+async fn firm_motor_transfer(pool: &PgPool) -> Result<(DemandRef, Uuid, Uuid)> {
+    let f = Fixture::new(pool.clone()).await?;
+    let (motor, input) = retained_motor(&f).await?;
+    let mut origin = f.clone();
+    origin.site = f.site("origin", f.site.subsidiary, 127).await?;
+    origin.policy(motor, Policy::default()).await?;
+    origin.buy(motor, 0).await?;
+    origin.stock("motor", motor, 1).await?;
+    f.transfer(motor, origin.site.id, 0).await?;
+    let lot = proposal(pool, motor_run(pool, 1).await?, motor).await?;
+    let firm = accept_proposal(pool, lot).await?;
+    Ok((input, firm.id, origin.site.id))
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn f9_transfer_commitment_without_dispatch_cannot_cover_retained_need(
+    pool: PgPool,
+) -> Result<()> {
+    let (input, firm, _) = firm_motor_transfer(&pool).await?;
+    sqlx::query("DELETE FROM mrp_commitment_line WHERE commitment_id = $1")
+        .bind(firm)
+        .execute(&pool)
+        .await?;
+    let plan = load_run(&pool, motor_run(&pool, 1).await?).await?;
+    let row = plan.requirement(&input).context("missing motor input")?;
+    assert_eq!(plan.planned_orders.len(), 1);
+    check_pegs(
+        &plan,
+        row.id,
+        &[(SupplyRef::Planned(plan.planned_orders[0].id), 1, None)],
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn f9_r3_retained_motor_uses_transfer_and_its_dispatch(pool: PgPool) -> Result<()> {
+    let (input, firm, origin) = firm_motor_transfer(&pool).await?;
+    let accepted = motor_plans(&pool).await?;
+    let transfer = convert_commitment(&pool, firm).await?;
+    let line =
+        sqlx::query_scalar("SELECT id FROM transfer_order_line WHERE transfer_order_id = $1")
+            .bind(transfer.order_id)
+            .fetch_one(&pool)
+            .await?;
+    let existing = motor_plans(&pool).await?;
+    for (plans, supply, parent) in [
+        (
+            accepted,
+            external(SupplyKind::Commitment, firm),
+            EnabledSupply::Commitment(key(firm)),
+        ),
+        (
+            existing,
+            external(SupplyKind::TransferAwaitingDispatch, line),
+            EnabledSupply::TransferAwaitingDispatch(key(line)),
+        ),
+    ] {
+        check_motor_plans(&plans, &input, supply, Some(day(2)))?;
+        for plan in plans {
+            let dispatch = plan
+                .requirements
+                .iter()
+                .find(|r| r.enables_supply.as_ref() == Some(&parent))
+                .context("missing origin demand")?;
+            assert_eq!(dispatch.node.site_location_id, key(origin));
+            assert_eq!(dispatch.need_date, day(2));
+            check_pegs(
+                &plan,
+                dispatch.id,
+                &[(
+                    SupplyRef::AggregatedInventory(dispatch.node.clone()),
+                    1,
+                    None,
+                )],
+            );
+        }
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn future_job_reserved_for_a_current_sale_exposes_its_missing_input(
     pool: PgPool,
 ) -> Result<()> {

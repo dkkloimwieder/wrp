@@ -218,6 +218,7 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
         supplies: Vec::new(),
         demands: Vec::new(),
         hard_allocations: Vec::new(),
+        retained_orders: Default::default(),
     };
     master::load_routes(&mut tx, &timezone, &mut snapshot).await?;
     let mut data = Extracted {

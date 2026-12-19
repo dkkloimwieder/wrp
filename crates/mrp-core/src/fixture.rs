@@ -88,6 +88,7 @@ impl Default for SnapshotBuilder {
                 supplies: vec![],
                 demands: vec![],
                 hard_allocations: vec![],
+                retained_orders: Default::default(),
             },
         }
     }

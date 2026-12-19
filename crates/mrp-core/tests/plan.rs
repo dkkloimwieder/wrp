@@ -392,6 +392,62 @@ fn poq_counts_only_free_balances_once_and_excludes_the_end_date() -> Result<(), 
 }
 
 #[test]
+fn f9_future_production_is_only_for_retained_inputs() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let pump = b.item("pump");
+    let motor = b.item("motor");
+    b.buy(&pump, 0);
+    b.buy(&motor, 4);
+    let sale = b.sale(&pump, 1, 1);
+    let job = b.work_order(&pump, 1, 3, 4, Some(1));
+    b.hard_allocation(&job, &sale, 1);
+    let retained = b.work_order_input(&job, &motor, 1, 3);
+    let ordinary = b.sale(&motor, 1, 1);
+    let stock = b.free_stock(&motor, 1);
+    let production = b.work_order(&motor, 5, 2, 2, Some(0));
+    let mut s = b.build();
+    s.retained_orders
+        .insert(s.supplies[1].dependent_order().expect("verified motor job"));
+    s.display_horizon_date = day(1);
+    s.calc_horizon_date = day(1);
+    s.policies[1].safety_stock_qty = Decimal::ONE;
+    s.policies[1].safety_stock_policy = SafetyStockPolicy::Hard;
+    s.policies[1].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[1].period_order_days = Some(4);
+    let result = plan(&s)?;
+    for (input, supply) in [(retained, production.clone()), (ordinary, stock)] {
+        let row = result.requirement(&input).expect("motor input");
+        assert_eq!(
+            result.pegs(row.id).next().expect("motor peg").supply,
+            supply
+        );
+    }
+    let lots: Vec<_> = result
+        .proposals(&motor)
+        .map(|lot| (lot.available_date, lot.quantity))
+        .collect();
+    assert_eq!(lots, [(day(4), Decimal::ONE)]);
+    let breaches: Vec<_> = result
+        .actions_by_kind(Action::Shortage)
+        .filter(|a| a.node == motor)
+        .map(|a| (a.scheduled_date, a.suggested_date))
+        .collect();
+    assert_eq!(breaches, [(Some(day(1)), Some(day(4)))]);
+    let policy = &mut s.policies[1];
+    policy.planning_method = PlanningMethod::Rop;
+    policy.lot_sizing_rule = LotSizingRule::Foq;
+    policy.reorder_point_qty = Some(Decimal::ONE);
+    policy.fixed_order_qty = Some(Decimal::ONE);
+    policy.period_order_days = None;
+    assert_eq!(plan(&s)?.proposals(&motor).count(), 1);
+
+    // A stale physical receipt remains uncertain even with a future availability date.
+    s.supplies[1].fixed_receipt_date = Some(day(-1));
+    assert!(!plan(&s)?.peggings.iter().any(|p| p.supply == production));
+    Ok(())
+}
+
+#[test]
 fn t1_reserved_transfer_dispatch_uses_the_origin_purchase() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let site = b.site(&ExtKey("daily".into()));

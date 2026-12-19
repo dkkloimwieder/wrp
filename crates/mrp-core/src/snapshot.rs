@@ -4,7 +4,7 @@
 //! quantities use each item's family base unit. BOM ratios retain their
 //! original units so explosion can round only the final requirement.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -45,6 +45,12 @@ pub struct PlanningSnapshot {
     pub demands: Vec<DemandOccurrence>,
     /// Active reservation portions assigned to specific occurrences.
     pub hard_allocations: Vec<HardAllocation>,
+    /// Orders checked for retained needs, with all outstanding inputs loaded.
+    ///
+    /// An empty input list alone cannot distinguish a job without inputs from
+    /// one whose future lines were omitted. Older snapshots make no such claim.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub retained_orders: BTreeSet<EnabledSupply>,
 }
 
 /// Site ownership and calendar used for scheduling and transfer scope.
@@ -312,6 +318,22 @@ pub struct SupplyOccurrence {
     pub commitment_order_type: Option<OrderType>,
     /// Original dispatch site for transfer scheduling, including firmed transfers.
     pub src_site_location_id: Option<ExtKey>,
+}
+
+impl SupplyOccurrence {
+    /// Identifies the order whose material or dispatch requirements enable this receipt.
+    pub fn dependent_order(&self) -> Option<EnabledSupply> {
+        match self.kind {
+            SupplyKind::WorkOrder => Some(EnabledSupply::WorkOrder(self.id.clone())),
+            SupplyKind::TransferAwaitingDispatch => {
+                Some(EnabledSupply::TransferAwaitingDispatch(self.id.clone()))
+            }
+            SupplyKind::Commitment if self.commitment_order_type != Some(OrderType::Purchase) => {
+                Some(EnabledSupply::Commitment(self.id.clone()))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Demand with its stable input identity and dependency links.
