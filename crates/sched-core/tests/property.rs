@@ -1,4 +1,4 @@
-//! Check generated schedules across directions, input shuffles and early-start mutations.
+//! Check generated schedules across capacity modes, directions, shuffles and external key changes.
 
 mod common;
 
@@ -6,19 +6,20 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use proptest::collection::vec;
-use proptest::prelude::{Just, Strategy, any, prop_assert_eq, prop_oneof};
+use proptest::prelude::{Just, Strategy, any, prop_oneof};
 use proptest::sample::Index;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::{
     Config, FileFailurePersistence, RngSeed, TestCaseError, TestRunner, contextualize_config,
 };
 use rust_decimal::Decimal;
-use sched_core::fixture::{SnapshotBuilder, op_key, operation};
+use sched_core::fixture::{SnapshotBuilder, frozen, in_progress, op_key, operation};
 use sched_core::{
-    Direction, EdgeLag, ExceptionType, ExtKey, LoadTarget, MaterialConstraintMode, MaterialStatus,
-    OpKey, OperationScheduleStatus, PrecedenceEdge, ResourceSelector, RunDuration, SchedError,
-    SchedException, SchedOperation, SchedTime, SchedulingResult, SchedulingSnapshot,
-    verify_schedule,
+    BookingPhase::{Run, Setup},
+    CapacityMode, Direction, DispatchPolicy, EdgeLag, ExceptionType, ExtKey, LoadTarget,
+    MaterialConstraintMode, MaterialStatus, OpKey, OperationScheduleStatus, PinnedState,
+    PrecedenceEdge, ResourceSelector, RunDuration, SchedError, SchedException, SchedOperation,
+    SchedTime, SchedulingResult, SchedulingSnapshot, verify_schedule,
 };
 
 fn operations() -> impl Strategy<Value = SchedOperation> {
@@ -74,7 +75,7 @@ fn operations() -> impl Strategy<Value = SchedOperation> {
         )
 }
 
-// Two independent orders fill the same shift and overload their target.
+// In Infinite mode two independent orders fill the same shift and overload their target.
 fn concurrent_orders(b: &mut SnapshotBuilder, pooled: bool, seconds: u32) {
     let split = i64::from(seconds);
     let cal = b.calendar("short", &[(0, split)]);
@@ -105,6 +106,26 @@ fn concurrent_orders(b: &mut SnapshotBuilder, pooled: bool, seconds: u32) {
     }
 }
 
+// This pair has a dedicated pool so random routes cannot consume its early gap.
+fn parallel_jobs(b: &mut SnapshotBuilder, seconds: u32) {
+    let cal = b.calendar("parallel", &[(0, 36)]);
+    let left = b.resource("left-machine", &cal);
+    let right = b.resource("right-machine", &cal);
+    let pool = b.pool("parallel-pool", &[right, left.clone()]);
+    let run = RunDuration::FixedSeconds(u64::from(seconds));
+    let mut pin = operation("reserved", 1, pool.clone(), run.clone());
+    pin.pin = Some(frozen(&left, &[(Setup, 8, 9), (Run, 9, 12)]));
+    b.order("reserved", 12, [pin]);
+    // Two jobs fit in parallel. The third misses its due time only in Finite.
+    for name in ["one", "two", "three"] {
+        b.order(
+            name,
+            i64::from(seconds),
+            [operation("parallel", 1, pool.clone(), run.clone())],
+        );
+    }
+}
+
 fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
     let lag = prop_oneof![
         (0..=10u64).prop_map(EdgeLag::WallSeconds),
@@ -114,7 +135,8 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
         }),
     ];
     let order = (
-        vec(operations(), 1..=4),
+        vec((operations(), 0..=7u8, 0..=28i64, 2..=5u64), 1..=4),
+        0..=9i32,
         prop_oneof![
             3 => Just(None),
             1 => (-3..=0i64).prop_map(|t| Some(SchedTime(t))),
@@ -128,7 +150,13 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
         5..=20i64,
     );
     (
-        prop_oneof![Just(Direction::Forward), Just(Direction::Backward)],
+        prop_oneof![
+            Just((Direction::Forward, None)),
+            Just((Direction::Backward, None)),
+            Just((Direction::Forward, Some(DispatchPolicy::Edd))),
+            Just((Direction::Forward, Some(DispatchPolicy::PriorityEdd))),
+            Just((Direction::Forward, Some(DispatchPolicy::CriticalRatio))),
+        ],
         prop_oneof![
             Just(MaterialConstraintMode::Off),
             Just(MaterialConstraintMode::On)
@@ -139,10 +167,11 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
         vec(order, 2..=4),
         any::<[bool; 4]>(),
         proptest::option::of((any::<bool>(), 1..=6u32)),
+        proptest::option::of(1..=6u32),
     )
         .prop_map(
             |(
-                direction,
+                (direction, policy),
                 mode,
                 horizon,
                 resources,
@@ -150,9 +179,13 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
                 orders,
                 membership,
                 concurrent,
+                parallel,
             )| {
                 let mut b = SnapshotBuilder::default();
                 b.config(direction, mode, horizon);
+                if let Some(policy) = policy {
+                    b.finite(policy);
+                }
                 let mut members = Vec::new();
                 for (name, (windows, _)) in ["a", "b", "c"].into_iter().zip(resources) {
                     let (start, end, second, close, last) = windows;
@@ -181,25 +214,61 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
                 b.bucket("whole", 0, horizon);
 
                 let mut constraints = Vec::new();
-                for (i, (mut route, release, due, incoming)) in orders.into_iter().enumerate() {
-                    for (line, op) in (1..).zip(&mut route) {
-                        op.line_number = line;
-                        // Reuse operation identities across orders to exercise C16 on every shuffle.
-                        op.durable_key = format!("op-{line}");
-                        op.op_id = ExtKey(op.durable_key.clone());
-                    }
+                for (i, (route, priority, release, due, incoming)) in orders.into_iter().enumerate()
+                {
+                    let route = (1..)
+                        .zip(route)
+                        .map(|(line, (mut op, kind, start, total))| {
+                            op.line_number = line;
+                            // Reuse operation identities across orders to exercise C16 on every shuffle.
+                            op.durable_key = format!("op-{line}");
+                            op.op_id = ExtKey(op.durable_key.clone());
+                            let assigned = match &op.requirements[0].selector {
+                                ResourceSelector::Specific(id) => Some(id),
+                                ResourceSelector::Pool { .. } => {
+                                    selected.iter().find(|id| id.0 != "offline")
+                                }
+                            };
+                            if let Some(id) = assigned {
+                                if kind == 0 {
+                                    // At most four seconds left. Every active first shift
+                                    // includes [4,8), even at minimum availability.
+                                    op.run_duration = RunDuration::FixedSeconds(total);
+                                    op.pin = Some(in_progress(id, -1, 1));
+                                } else if kind == 1 {
+                                    // End <= 33 and every horizon is at least 36.
+                                    let setup_end = start
+                                        .checked_add(1)
+                                        .unwrap_or_else(|| unreachable!("start <= 28"));
+                                    let end = start
+                                        .checked_add(5)
+                                        .unwrap_or_else(|| unreachable!("start <= 28"));
+                                    op.pin = Some(frozen(
+                                        id,
+                                        &[(Setup, start, setup_end), (Run, setup_end, end)],
+                                    ));
+                                }
+                            }
+                            op
+                        });
                     b.order(&format!("order-{i}"), due, route);
-                    constraints.push((release, incoming));
+                    constraints.push((priority, release, incoming));
                 }
                 if let Some((pooled, seconds)) = concurrent {
                     concurrent_orders(&mut b, pooled, seconds);
+                }
+                if let Some(seconds) = parallel {
+                    parallel_jobs(&mut b, seconds);
                 }
                 let mut snapshot = b.build();
                 for (r, (_, efficiency)) in snapshot.resources.iter_mut().zip(resources) {
                     r.efficiency_factor = Decimal::new(efficiency, 1);
                 }
                 let mut previous = Vec::<OpKey>::new();
-                for (order, (release, incoming)) in snapshot.orders.iter_mut().zip(constraints) {
+                for (order, (priority, release, incoming)) in
+                    snapshot.orders.iter_mut().zip(constraints)
+                {
+                    order.priority = priority;
                     order.earliest_start_s = release;
                     // Every route is nonempty. Only earlier orders can supply this one.
                     let current: Vec<_> = order
@@ -231,11 +300,13 @@ fn non_overload_exceptions(result: &SchedulingResult) -> Vec<&SchedException> {
         .collect()
 }
 
-// Return the generated direction first so the mutation and shuffle still use it.
-fn checked_both_directions(
+fn check_other_direction(
     snapshot: &SchedulingSnapshot,
-) -> Result<(SchedulingResult, SchedulingResult), SchedError> {
-    let result = common::checked(snapshot)?;
+    result: &SchedulingResult,
+) -> Result<Option<SchedulingResult>, SchedError> {
+    if snapshot.config.capacity_mode == CapacityMode::Finite {
+        return Ok(None);
+    }
     let mut opposite = snapshot.clone();
     opposite.config.direction = match snapshot.config.direction {
         Direction::Forward => Direction::Backward,
@@ -255,10 +326,10 @@ fn checked_both_directions(
     // Canonical order lets us compare every field and preserve multiplicity.
     // Each verifier checks overloads against its own direction's bucket rows.
     assert_eq!(
-        non_overload_exceptions(&result),
+        non_overload_exceptions(result),
         non_overload_exceptions(&other)
     );
-    Ok((result, other))
+    Ok(Some(other))
 }
 
 // Prefer a one-second shift across a positive release. If no such operation
@@ -269,6 +340,9 @@ fn check_early_start_mutation(s: &SchedulingSnapshot, result: &SchedulingResult)
         .iter()
         .enumerate()
         .filter_map(|(index, op)| {
+            if op.status != OperationScheduleStatus::Scheduled {
+                return None;
+            }
             let start = op.scheduled_start_s?;
             let order = s
                 .orders
@@ -305,10 +379,27 @@ fn check_early_start_mutation(s: &SchedulingSnapshot, result: &SchedulingResult)
             booking.end_s = earlier(booking.end_s);
         }
     }
-    // Placement and bucket checks may also fail, but order precedence is checked first.
+    // Finite occupancy is checked before precedence, so a move onto the previous
+    // job reports the collision. Every other check comes after order precedence.
+    let op = &result.operations[index];
+    let moved = changed.operations[index].scheduled_start_s..op.scheduled_start_s;
+    let target = result.bookings.iter().find(|b| b.op_key == op.op_key);
+    let collides = s.config.capacity_mode == CapacityMode::Finite
+        && target.is_some_and(|own| {
+            result.operations.iter().any(|o| {
+                o.op_key != op.op_key
+                    && o.scheduled_start_s < moved.end
+                    && o.scheduled_end_s > moved.start
+                    && result
+                        .bookings
+                        .iter()
+                        .any(|b| b.op_key == o.op_key && b.target == own.target)
+            })
+        });
     let check = verify_schedule(s, &changed);
     assert!(
-        matches!(&check, Err(e) if e.is_precedence_violation()),
+        matches!(&check, Err(e) if e.is_precedence_violation()
+            || (collides && e.is_concurrency_violation())),
         "{:?}: {check:?}",
         result.operations[index].op_key
     );
@@ -334,7 +425,57 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
             .new_tree(&mut runner)
             .map_err(|e| e.to_string())?
             .current();
-        let (result, other) = checked_both_directions(&s)?;
+        let result = common::checked(&s)?;
+        let other = check_other_direction(&s, &result)?;
+        for op in s.orders.iter().flat_map(|o| &o.operations) {
+            match op.pin {
+                Some(PinnedState::FrozenSchedule { .. }) => hit("frozen"),
+                Some(PinnedState::InProgress { .. }) => hit("in progress"),
+                None => {}
+            }
+        }
+        for e in &result.exceptions {
+            match e.exception_type {
+                ExceptionType::PinnedOverlap => hit("pinned overlap"),
+                ExceptionType::PinnedPrecedenceViolation => hit("pinned precedence"),
+                ExceptionType::PinnedMaterialViolation => hit("pinned material"),
+                ExceptionType::PinnedLate => hit("pinned late"),
+                ExceptionType::CapacityConstrained => hit("capacity constrained"),
+                _ => {}
+            }
+        }
+        if s.config.capacity_mode == CapacityMode::Finite {
+            hit(match s.config.dispatch_policy {
+                DispatchPolicy::Edd => "finite Edd",
+                DispatchPolicy::PriorityEdd => "finite PriorityEdd",
+                DispatchPolicy::CriticalRatio => "finite CriticalRatio",
+                DispatchPolicy::SetupAwareEdd { .. } => {
+                    unreachable!("unsupported policy generated")
+                }
+            });
+            let jobs: Vec<_> = result
+                .bookings
+                .iter()
+                .filter(|b| {
+                    b.op_key.op_id.0 == "parallel" && matches!(b.target, LoadTarget::Resource(_))
+                })
+                .collect();
+            if jobs.iter().any(|a| {
+                jobs.iter()
+                    .any(|b| a.target != b.target && a.start_s < b.end_s && b.start_s < a.end_s)
+            }) {
+                hit("parallel pool bookings");
+            }
+            if result.bookings.iter().any(|pin| {
+                pin.op_key.op_id.0 == "reserved"
+                    && pin.phase == Setup
+                    && jobs
+                        .iter()
+                        .any(|b| b.target == pin.target && b.end_s <= pin.start_s)
+            }) {
+                hit("gap before pin");
+            }
+        }
         if check_early_start_mutation(&s, &result) {
             hit("early start mutation");
         }
@@ -405,7 +546,9 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
                 hit("working days");
             }
         }
-        if s.config.direction == Direction::Backward {
+        if let Some(other) = other
+            && s.config.direction == Direction::Backward
+        {
             for (later, earlier) in result.operations.iter().zip(&other.operations) {
                 if let (Some(b), Some(f)) = (later.scheduled_start_s, earlier.scheduled_start_s)
                     && b > f
@@ -417,6 +560,18 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
     }
     eprintln!("512 snapshots with seed 137: {counts:?}");
     for event in [
+        "finite Edd",
+        "finite PriorityEdd",
+        "finite CriticalRatio",
+        "frozen",
+        "in progress",
+        "pinned overlap",
+        "pinned precedence",
+        "pinned material",
+        "pinned late",
+        "capacity constrained",
+        "parallel pool bookings",
+        "gap before pin",
         "material",
         "predecessor",
         "window",
@@ -452,9 +607,10 @@ fn schedules_verify_and_are_shuffle_invariant() -> Result<(), Box<dyn std::error
     let cases = config.cases;
     let successes = Cell::new(0u32);
     let mut runner = TestRunner::new(config);
-    runner.run(&(snapshots(), any::<[u8; 32]>()), |(mut snapshot, seed)| {
+    runner.run(&(snapshots(), any::<[u8; 32]>()), |(snapshot, seed)| {
         // By construction all generated inputs are valid, even if work cannot fit.
-        let (result, _) = checked_both_directions(&snapshot)?;
+        let result = common::keys::check_shuffle_and_replacement(snapshot.clone(), seed)?;
+        check_other_direction(&snapshot, &result)?;
         check_early_start_mutation(&snapshot, &result);
         successes.set(
             successes
@@ -462,8 +618,6 @@ fn schedules_verify_and_are_shuffle_invariant() -> Result<(), Box<dyn std::error
                 .checked_add(1)
                 .ok_or_else(|| TestCaseError::fail("case counter overflow"))?,
         );
-        common::shuffle(&mut snapshot, seed);
-        prop_assert_eq!(common::checked(&snapshot)?, result);
         Ok(())
     })?;
     assert!(

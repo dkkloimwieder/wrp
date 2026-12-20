@@ -1,5 +1,7 @@
 //! Public API checks shared by the integration suites.
 
+pub mod keys;
+
 use proptest::prelude::RngExt;
 use proptest::test_runner::{RngAlgorithm, TestRng};
 use sched_core::{SchedError, SchedulingResult, SchedulingSnapshot, schedule, verify_schedule};
@@ -35,6 +37,9 @@ pub fn shuffle(snapshot: &mut SchedulingSnapshot, seed: [u8; 32]) {
     for order in &mut snapshot.orders {
         permute(&mut order.operations, &mut rng);
         for op in &mut order.operations {
+            if let Some(sched_core::PinnedState::FrozenSchedule { bookings, .. }) = &mut op.pin {
+                permute(bookings, &mut rng);
+            }
             permute(&mut op.requirements, &mut rng);
             for req in &mut op.requirements {
                 if let sched_core::ResourceSelector::Pool {

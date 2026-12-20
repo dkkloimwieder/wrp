@@ -1,17 +1,16 @@
-//! Milestone 1 functional scenarios from section 6.
+//! Functional scenarios from section 6.
 
 mod common;
 mod determinism;
 
 use common::checked;
 use rust_decimal::Decimal;
-use sched_core::fixture::{SnapshotBuilder, op_key, operation};
+use sched_core::fixture::{SnapshotBuilder, frozen, in_progress, op_key, operation};
 use sched_core::{
     BookingPhase, CapacityMode, Continuity, Direction, DispatchPolicy, EdgeLag, ExceptionType,
     ExtKey, LoadTarget, MaterialConstraintMode, MaterialStatus, OperationScheduleStatus,
-    PinnedAssignment, PinnedBooking, PinnedState, RequirementPhase, ResourceSelector, RunDuration,
-    SchedError, SchedOperation, SchedTime, SchedulingResult, SchedulingSnapshot, SetupFrom,
-    SetupMatrixEntry, schedule, verify_schedule,
+    RequirementPhase, ResourceSelector, RunDuration, SchedError, SchedOperation, SchedTime,
+    SchedulingResult, SchedulingSnapshot, SetupFrom, SetupMatrixEntry, schedule, verify_schedule,
 };
 
 fn key(name: &str) -> ExtKey {
@@ -45,50 +44,98 @@ fn single() -> SchedulingSnapshot {
 fn unsupported(change: impl FnOnce(&mut SchedulingSnapshot)) {
     let mut input = single();
     change(&mut input);
-    match schedule(&input) {
-        Err(error) => assert!(error.is_unsupported_feature(), "{error}"),
-        Ok(result) => {
-            let verification = verify_schedule(&input, &result);
-            unreachable!("unsupported input scheduled: {result:?}, verification: {verification:?}")
+    // Finite-only checks set the mode above. Unsupported requirement shapes
+    // must also be rejected under both capacity modes.
+    let modes: &[_] = match input.config.capacity_mode {
+        CapacityMode::Finite => &[CapacityMode::Finite],
+        CapacityMode::Infinite => &[CapacityMode::Infinite, CapacityMode::Finite],
+    };
+    for &mode in modes {
+        input.config.capacity_mode = mode;
+        match schedule(&input) {
+            Err(error) => assert!(error.is_unsupported_feature(), "{error}"),
+            Ok(result) => {
+                let verification = verify_schedule(&input, &result);
+                unreachable!(
+                    "unsupported input scheduled: {result:?}, verification: {verification:?}"
+                )
+            }
         }
     }
 }
 
 #[test]
-fn scenario_01_rejects_finite_capacity() {
-    unsupported(|s| s.config.capacity_mode = CapacityMode::Finite);
+fn scenario_01_accepts_finite_and_both_pins() -> Result<(), SchedError> {
+    use OperationScheduleStatus::{Pinned, Scheduled};
+    for (pin, status, start, booked_from, end, run) in [
+        (None, Scheduled, 0, 0, 3, 3),
+        (Some(in_progress(&key("saw"), -1, 1)), Pinned, -1, 0, 2, 2),
+        (
+            Some(frozen(&key("saw"), &[(BookingPhase::Run, 1, 4)])),
+            Pinned,
+            1,
+            1,
+            4,
+            3,
+        ),
+    ] {
+        for mode in [CapacityMode::Finite, CapacityMode::Infinite] {
+            let mut input = single();
+            input.config.capacity_mode = mode;
+            input.orders[0].operations[0].pin = pin.clone();
+            let result = checked(&input)?;
+            assert_eq!(windows(&result), [Some((start, end))]);
+            let op = &result.operations[0];
+            assert_eq!(
+                (op.status, op.tardiness_seconds, op.blocking_reason),
+                (status, 0, None)
+            );
+            assert_eq!((op.setup_seconds, op.run_seconds), (0, run));
+            assert!(result.exceptions.is_empty());
+            assert_eq!(
+                result.bookings,
+                [sched_core::ResourceBooking {
+                    op_key: op_key(&input.orders[0].order_ref, "cut"),
+                    req_line_number: 1,
+                    target: LoadTarget::Resource(key("saw")),
+                    phase: BookingPhase::Run,
+                    quantity: 1,
+                    start_s: SchedTime(booked_from),
+                    end_s: SchedTime(end)
+                }]
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]
-fn scenario_01_rejects_in_progress_pin() {
+fn scenario_01_rejects_backward_finite() {
     unsupported(|s| {
-        s.orders[0].operations[0].pin = Some(PinnedState::InProgress {
-            actual_started_at_s: SchedTime(-1),
-            setup_complete: true,
-            elapsed_setup_seconds: 0,
-            elapsed_run_seconds: 1,
-            assignments: vec![PinnedAssignment {
-                req_line_number: 1,
-                resource_id: key("saw"),
-            }],
-        });
+        s.config.capacity_mode = CapacityMode::Finite;
+        s.config.direction = Direction::Backward;
     });
 }
 
 #[test]
-fn scenario_01_rejects_frozen_pin() {
+fn scenario_01_rejects_setup_aware_finite() {
     unsupported(|s| {
-        s.orders[0].operations[0].pin = Some(PinnedState::FrozenSchedule {
-            start_s: SchedTime(1),
-            end_s: SchedTime(4),
-            bookings: vec![PinnedBooking {
-                req_line_number: 1,
-                resource_id: key("saw"),
-                phase: BookingPhase::Run,
-                quantity: 1,
-                start_s: SchedTime(1),
-                end_s: SchedTime(4),
-            }],
+        s.config.capacity_mode = CapacityMode::Finite;
+        s.config.dispatch_policy = DispatchPolicy::SetupAwareEdd {
+            lookahead_seconds: 5,
+        };
+    });
+}
+
+#[test]
+fn scenario_01_rejects_finite_matrix() {
+    unsupported(|s| {
+        s.config.capacity_mode = CapacityMode::Finite;
+        s.setup_matrix.push(SetupMatrixEntry {
+            resource_id: key("saw"),
+            from: SetupFrom::ColdStart,
+            to_family_id: key("blue"),
+            setup_seconds: 9,
         });
     });
 }

@@ -7,11 +7,12 @@
 use rust_decimal::Decimal;
 
 use crate::{
-    CapacityMode, Continuity, Direction, DispatchPolicy, EdgeLag, ExtKey, LoadBucketDef,
-    MaterialConstraintMode, MaterialStatus, OpKey, OrderRef, PreExpandedCalendar, PrecedenceEdge,
-    RequirementPhase, Resource, ResourceGroup, ResourceRequirement, ResourceSelector, ResourceType,
-    RunDuration, SchedError, SchedOperation, SchedOrder, SchedTime, ScheduleConfig,
-    SchedulingSnapshot, SiteDayTable, SiteWorkingDay, TimeInterval, error,
+    BookingPhase, CapacityMode, Continuity, Direction, DispatchPolicy, EdgeLag, ExtKey,
+    LoadBucketDef, MaterialConstraintMode, MaterialStatus, OpKey, OrderRef, PinnedAssignment,
+    PinnedBooking, PinnedState, PreExpandedCalendar, PrecedenceEdge, RequirementPhase, Resource,
+    ResourceGroup, ResourceRequirement, ResourceSelector, ResourceType, RunDuration, SchedError,
+    SchedOperation, SchedOrder, SchedTime, ScheduleConfig, SchedulingSnapshot, SiteDayTable,
+    SiteWorkingDay, TimeInterval, error,
 };
 
 fn key(name: &str) -> ExtKey {
@@ -52,6 +53,41 @@ pub fn operation(
             is_primary: true,
         }],
         pin: None,
+    }
+}
+
+/// Freezes the given primary bookings on one resource, in the supplied order.
+///
+/// An empty list gives a zero-length window for validation tests.
+pub fn frozen(resource: &ExtKey, segments: &[(BookingPhase, i64, i64)]) -> PinnedState {
+    PinnedState::FrozenSchedule {
+        start_s: SchedTime(segments.iter().map(|s| s.1).min().unwrap_or_default()),
+        end_s: SchedTime(segments.iter().map(|s| s.2).max().unwrap_or_default()),
+        bookings: segments
+            .iter()
+            .map(|&(phase, start, end)| PinnedBooking {
+                req_line_number: 1,
+                resource_id: resource.clone(),
+                phase,
+                quantity: 1,
+                start_s: SchedTime(start),
+                end_s: SchedTime(end),
+            })
+            .collect(),
+    }
+}
+
+/// Pins an operation with completed setup and the given elapsed run time.
+pub fn in_progress(resource: &ExtKey, start: i64, elapsed_run_seconds: u64) -> PinnedState {
+    PinnedState::InProgress {
+        actual_started_at_s: SchedTime(start),
+        setup_complete: true,
+        elapsed_setup_seconds: 0,
+        elapsed_run_seconds,
+        assignments: vec![PinnedAssignment {
+            req_line_number: 1,
+            resource_id: resource.clone(),
+        }],
     }
 }
 
@@ -107,6 +143,12 @@ impl SnapshotBuilder {
         self.snapshot.config.direction = direction;
         self.snapshot.config.material_mode = material_mode;
         self.snapshot.config.horizon_end_s = SchedTime(horizon_end_s);
+    }
+
+    /// Selects finite capacity and its dispatch policy.
+    pub fn finite(&mut self, policy: DispatchPolicy) {
+        self.snapshot.config.capacity_mode = CapacityMode::Finite;
+        self.snapshot.config.dispatch_policy = policy;
     }
 
     /// Adds half-open availability windows in the supplied order.
