@@ -108,7 +108,7 @@ into UTC [start_s, end_s) intervals      SchedError>                      explic
 
     * Inverse: `Some(succ_start_s - lag_s)` if `succ_start_s - lag_s >= 0`, else `None`.
 
-  * `EdgeLag::WorkingDays { site_day_table_id, days }` over sorted, non-overlapping half-open `SiteWorkingDay { day_start_s, day_end_s, cutoff_s }` entries:
+  * `EdgeLag::WorkingDays { site_day_table_id, days }` over sorted, non-overlapping half-open `SiteWorkingDay { day_start_s, day_end_s, cutoff_s }` entries. Each `SiteWorkingDay` satisfies `day_start_s <= cutoff_s <= day_end_s`.
 
     * **Forward `apply_working_days_lag(pred_end_s, days) -> Option<SchedTime>`:**
 
@@ -557,7 +557,7 @@ Canonical output ordering:
 
 ### 4.1 Validation & Precedence DAG
 
-1. Validate pre-expanded intervals (sorted, non-overlapping, `end_s > start_s`, within `[0, horizon_end_s]`), unique `load_buckets` `(start_s, end_s)` and `bucket_id`, `capacity_units >= 1`, `efficiency_factor > 0`, `RunDuration` positivity, **exactly one `is_primary = true` (`quantity == 1`) requirement per operation**, unique `req.line_number` per operation, `capacity_units == 1` for setup-bearing primary resources, `FrozenSchedule` (`!bookings.is_empty()`, `end_s > 0`, `start_s == min(bookings.start_s)`, `end_s == max(bookings.end_s)`), valid `PinnedAssignment`/`PinnedBooking` requirement references, unique `durable_key` / `ExtKey` identities across orders, ops, resources, groups, and capabilities, and milestone support checks (`SchedError::is_unsupported_feature`).
+1. Validate pre-expanded intervals (sorted, non-overlapping, `end_s > start_s`, within `[0, horizon_end_s]`), `day_start_s <= cutoff_s <= day_end_s` for every `SiteWorkingDay`, unique `load_buckets` `(start_s, end_s)` and `bucket_id`, `capacity_units >= 1`, `efficiency_factor > 0`, `RunDuration` positivity, **exactly one `is_primary = true` (`quantity == 1`) requirement per operation**, unique `req.line_number` per operation, `capacity_units == 1` for setup-bearing primary resources, `FrozenSchedule` (`!bookings.is_empty()`, `end_s > 0`, `start_s == min(bookings.start_s)`, `end_s == max(bookings.end_s)`), valid `PinnedAssignment`/`PinnedBooking` requirement references, unique `durable_key` / `ExtKey` identities across orders, ops, resources, groups, and capabilities, and milestone support checks (`SchedError::is_unsupported_feature`).
 
 2. Compile intra-order `line_number` chains (`lag = WallSeconds(pred.wait + pred.move + succ.queue)`) + inter-order `PrecedenceEdge`s into one DAG; reject cycles via Kahn's algorithm with a readable path (`SchedError::is_precedence_cycle`).
 
@@ -587,7 +587,7 @@ Canonical output ordering:
 
 3. **Backward Unconstrained Baseline (`latest_finish_s` & `latest_start_s`):** Walk reverse topological order across intra-order and inter-order edges. For each operation, compute `latest_finish_s = min(order.due_s, min_{s in scheduled_direct_succs} invert_lag(s.latest_start_s, edge.lag).unwrap_or(SchedTime(0)))` (always bounding by `order.due_s` even when scheduled successors exist), and place its duration backward from `latest_finish_s` on its primary calendar to obtain `latest_start_s` (clamped to `SchedTime(0)` if no backward placement fits at `>= 0`).
 
-4. **Pass 2 (`Direction::Backward` only — reverse topological pass):** Walk scheduled non-pinned operations in reverse topological order. Compute `target_end_s = min(order.due_s, min_{s in scheduled_direct_succs} invert_lag(s.start_s, edge.lag).unwrap_or(SchedTime(0)))`:
+4. **Pass 2 (`Direction::Backward` only — reverse topological pass):** Walk scheduled non-pinned operations in reverse topological order. Compute `target_end_s = min(latest_finish_s, horizon_end_s, min_{s in scheduled_direct_succs} invert_lag(s.start_s, edge.lag).unwrap_or(SchedTime(0)))`. The backward pass never unschedules an operation that the forward pass placed, and never ends an operation after its `latest_finish_s`:
 
    * If `ef_end_s <= target_end_s`, place backward ending at `<= target_end_s` (guaranteed `start_s >= ef_start_s`).
 
@@ -597,7 +597,7 @@ Canonical output ordering:
 
    * Set `tardiness_seconds = max(0, end_s - latest_finish_s)`.
 
-   * Emit `LateFinish` on terminal ops with `end_s > order.due_s`. For any scheduled op with `end_s > latest_finish_s`, emit: `InsufficientLeadTime` if `unconstrained_finish_s > latest_finish_s`, else `MaterialDelayed` if caused by this op's own `external_material_ready_s`, else `PredecessorDelayed`.
+   * Emit `LateFinish` on terminal ops with `end_s > order.due_s`. For any scheduled op with `end_s > latest_finish_s`, emit: `InsufficientLeadTime` if `unconstrained_finish_s > latest_finish_s`, else `MaterialDelayed` if caused by this op's own `external_material_ready_s`, else `PredecessorDelayed`. Root causes use the forward-pass finish times of predecessors. `status`, `tardiness_seconds` and `blocking_reason` of an operation are the same in `Forward` and `Backward`.
 
    * Aggregate booked seconds per `(LoadTarget, LoadBucketDef)` (scaling capacity by `capacity_units` for `Resource` and summing eligible member `capacity_units * avail_s` for `Pool`), emitting `ResourceLoadBucket` rows and `CapacityOverload` exceptions (with `target = Some(bucket.target)`) wherever `load_seconds > capacity_seconds`.
 
@@ -648,7 +648,7 @@ Canonical output ordering:
 | **1a. Sweep-Line Concurrency** | Skipped (overload allowed; verify `ResourceLoadBucket` sums & `CapacityOverload` iff `load > cap`). | Required for every `Resource` at $t \ge 0$: wherever `active_units > capacity_units`, assert `non_pinned_active_units == 0` and `PinnedOverlap` emitted. | 
 | **1b. Calendar & No-Idle** | Non-pinned `Specific` segments inside resource calendar, non-pinned `Pool` segments inside qualified union calendar, future `[max(start, 0), end)` of interruptible `InProgress` pins inside calendar; every calendar-open second in `[phase_start_s, phase_end_s)` is covered by the operation's own bookings (zero unforced idle time, calendar-gap-only splitting); single contiguous segment for non-interruptible phases. Exempts `FrozenSchedule`, `< 0` prefixes, and non-interruptible `InProgress` wall-clock remainders. | Same as Infinite (all Tier 2 bookings are `LoadTarget::Resource`). | 
 | **2. Capability & Continuity** | Non-pinned `Specific` / `Pool` segments covered by active `ResourceCapabilityWindow`s (`SameInstance` uses one `resource_id`). Pinned ops violating a capability window must emit `PinnedCapabilityViolation`. | Same as Infinite. | 
-| **3. Unified Precedence** | Non-pinned successors satisfy `succ.start_s >= apply_lag(pred.end_s, edge.lag)` and have no `Unscheduled` direct predecessor (else `Unscheduled(PredecessorUnscheduled)`). Violated pins emit `PinnedPrecedenceViolation`. | Same as Infinite. | 
+| **3. Unified Precedence** | Non-pinned successors satisfy `succ.start_s >= apply_lag(pred.end_s, edge.lag)` and have no `Unscheduled` direct predecessor (else `Unscheduled(PredecessorUnscheduled)`). Non-pinned scheduled operations satisfy `start_s >= max(0, order.earliest_start_s)`. Violated pins emit `PinnedPrecedenceViolation`. | Same as Infinite. | 
 | **4. Material Constraint** | Required when `MaterialConstraintMode::On`: non-pinned ops satisfy `start_s >= external_material_ready_s` and non-pinned `UnknownBlocked` ops are `Unscheduled(MaterialUnavailable)`. Violated pins emit `PinnedMaterialViolation`. | Same as Infinite. | 
 | **5. Setup & Duration** | Non-pinned ops: `setup_seconds == op.base_setup_seconds` (no matrix lookup); `run_seconds` equals single-round ceiling formula. (`FrozenSchedule` & `InProgress` exempt from `base_setup_seconds` check.) | Non-pinned ops & `InProgress(setup_complete = false)`: matrix-exact `setup_seconds` on `capacity_units == 1` primary resources; `run_seconds` equals single-round ceiling formula. (`FrozenSchedule` & `InProgress(setup_complete = true)` exempt while still updating trailing `setup_family`.) | 
 | **6. Pinned Integrity** | Every pinned op is `status == Pinned`; `FrozenSchedule` matches exact `(start_s, end_s, bookings)`; `InProgress` matches `(actual_started_at_s, assignments)`, `setup_seconds == 0` if `setup_complete`, and future duration matches the §3.2 remaining-work formula using `elapsed_setup_seconds` / `elapsed_run_seconds`. | Same as Infinite. | 
