@@ -46,8 +46,9 @@ pub(crate) struct Validated<'a> {
 /// resource constraints, rate and efficiency precision (C17), durations,
 /// unique routing lines and one unit primary.
 /// Compile adjacent lines in increasing order with wall lag equal to the
-/// predecessor's wait plus move plus the successor's queue. Include explicit
-/// inter-order edges and break topological ties with [op_sort_key].
+/// predecessor's wait plus move plus the successor's queue. Add explicit
+/// edges within and between orders, keeping each edge's own lag.
+/// Break topological ties with [op_sort_key].
 ///
 /// Check mode and horizon first, then identities, time ranges and resources.
 /// Check routing lines before individual operations in canonical order.

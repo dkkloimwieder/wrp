@@ -388,7 +388,7 @@ pub struct SchedulingSnapshot {
     pub config: ScheduleConfig,
     /// Pre-expanded resource calendars.
     pub calendars: Vec<PreExpandedCalendar>,
-    /// Working days for inter-order delays.
+    /// Working days for edge lags within and between orders.
     pub site_day_tables: Vec<SiteDayTable>,
     /// Intervals for reporting load and capacity.
     pub load_buckets: Vec<LoadBucketDef>,
@@ -406,6 +406,8 @@ pub struct SchedulingSnapshot {
     pub initial_setup_families: BTreeMap<ExtKey, ExtKey>,
     /// Orders and their routing steps.
     pub orders: Vec<SchedOrder>,
-    /// Explicit inter-order dependencies.
+    /// Explicit dependencies within and between orders.
+    ///
+    /// These edges supplement the routing chains. Each edge keeps its own lag.
     pub precedence_edges: Vec<PrecedenceEdge>,
 }

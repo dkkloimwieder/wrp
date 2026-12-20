@@ -227,7 +227,9 @@ impl SnapshotBuilder {
         order_ref
     }
 
-    /// Adds an explicit dependency between operations of different orders.
+    /// Adds a dependency between operations in the same order or different orders.
+    ///
+    /// The edge adds to the routing chain and keeps its own lag.
     pub fn edge(&mut self, predecessor: OpKey, successor: OpKey, lag: EdgeLag) {
         self.snapshot.precedence_edges.push(PrecedenceEdge {
             predecessor,
