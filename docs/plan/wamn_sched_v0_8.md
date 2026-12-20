@@ -143,7 +143,7 @@ into UTC [start_s, end_s) intervals      SchedError>                      explic
 
 * Operation run duration is `RunDuration::FixedSeconds(u64)` or `RunDuration::RatePerHour(Decimal)` (`> 0` whenever `remaining_qty > 0`).
 
-* Single-round checked ceiling run duration using the `efficiency_factor` of the operation's mandatory primary resource. For a Tier 1 `Pool` primary, this is the member that holds the operation (§4.3 step 2). For an unscheduled pool operation, it is the first member by `durable_key`, or efficiency `1` when the group has no member:
+* Single-round checked ceiling run duration using the `efficiency_factor` of the operation's mandatory primary resource. For a Tier 1 `Pool` primary, this is the member that holds the operation (§4.3 step 2). The baseline uses the `efficiency_factor` of each candidate member (§4.3 step 3). For an unscheduled pool operation, it is the first member by `durable_key`, or efficiency `1` when the group has no member:
   
 
   $$
@@ -622,11 +622,13 @@ Canonical output ordering:
 
      * Place the operation on each member's own calendar, with the run seconds of that member's `efficiency_factor`. Choose the member with the earliest end, then the earliest start, then the smallest `durable_key`.
 
-     * Steps 3 and 4 use the member that this pass chose. The parallel pass without material constraints chooses its own member in the same way.
+     * Step 4 uses the member that this pass chose. Step 3 uses every candidate member. The parallel pass without material constraints chooses its own member in the same way.
 
      * Use the order of the reasons above. If the group has no member, or every member calendar is empty, the reason is `NoQualifiedResource`. If members have open time but none can hold the operation, the reason is `UnschedulableWindow`.
 
 3. **Backward Unconstrained Baseline (`latest_finish_s` & `latest_start_s`):** Walk reverse topological order across intra-order and inter-order edges. For each operation, compute `latest_finish_s = min(order.due_s, min_{s in scheduled_direct_succs} invert_lag(s.latest_start_s, edge.lag).unwrap_or(SchedTime(0)))` (always bounding by `order.due_s` even when scheduled successors exist), and place its duration backward from `latest_finish_s` on its primary calendar to obtain `latest_start_s` (clamped to `SchedTime(0)` if no backward placement fits at `>= 0`).
+
+   * For a `Pool` primary, every qualified member with a calendar that is not empty is a candidate. Place the operation backward from `latest_finish_s` on each candidate, with the calendar and the run seconds of that candidate. `latest_start_s` is the latest start over all candidates. If no candidate fits, `latest_start_s` is `SchedTime(0)`.
 
 4. **Pass 2 (`Direction::Backward` only — reverse topological pass):** Walk scheduled non-pinned operations in reverse topological order. Compute `target_end_s = min(latest_finish_s, horizon_end_s, min_{s in scheduled_direct_succs} invert_lag(s.start_s, edge.lag).unwrap_or(SchedTime(0)))`. The backward pass never unschedules an operation that the forward pass placed:
 
