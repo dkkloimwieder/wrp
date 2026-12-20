@@ -4,7 +4,10 @@
 //! its sorted, disjoint working days. Missing references are caller errors.
 //! Wall lags ignore the slice, so callers may pass an empty slice.
 
-#![expect(dead_code, reason = "S3–S5 will consume the S2 duration primitives")]
+#![cfg_attr(
+    not(test),
+    expect(dead_code, reason = "S3–S5 will consume the S2 duration primitives")
+)]
 
 use rust_decimal::Decimal;
 
@@ -26,9 +29,69 @@ pub(crate) fn run_seconds(
     run_duration: &RunDuration,
     efficiency_factor: Decimal,
 ) -> Result<u64, SchedError> {
-    // PLACEHOLDER(step 0)
-    let _ = (remaining_qty, run_duration, efficiency_factor);
-    Err(error::unsupported_feature("run duration is pending S2"))
+    if remaining_qty < Decimal::ZERO {
+        return Err(error::invalid_duration("remaining quantity is negative"));
+    }
+    if efficiency_factor <= Decimal::ZERO {
+        return Err(error::invalid_duration("efficiency must be positive"));
+    }
+    let rate = match *run_duration {
+        RunDuration::FixedSeconds(seconds) => return Ok(seconds),
+        RunDuration::RatePerHour(_) if remaining_qty.is_zero() => return Ok(0),
+        RunDuration::RatePerHour(rate) => rate,
+    };
+    if rate <= Decimal::ZERO {
+        return Err(error::invalid_duration("run rate must be positive"));
+    }
+
+    let numerator = exact_product(remaining_qty, Decimal::from(3600))?;
+    let denominator = exact_product(rate, efficiency_factor)?;
+    ceil_ratio(numerator, denominator)
+        .ok_or_else(|| error::invalid_duration("run seconds exceed u64"))
+}
+
+// Decimal can reduce the scale even on a successful checked multiplication.
+// Every discarded place must be a trailing zero in the exact product.
+fn exact_product(lhs: Decimal, rhs: Decimal) -> Result<Decimal, SchedError> {
+    let overflow = || error::invalid_duration("run duration product exceeds Decimal precision");
+    let product = lhs.checked_mul(rhs).ok_or_else(overflow)?;
+    let mut left = lhs.mantissa();
+    let mut right = rhs.mantissa();
+    for _ in product.scale()..lhs.scale() + rhs.scale() {
+        for factor in [2, 5] {
+            if left % factor == 0 {
+                left /= factor;
+            } else if right % factor == 0 {
+                right /= factor;
+            } else {
+                return Err(overflow());
+            }
+        }
+    }
+    Ok(product)
+}
+
+// Long division keeps the remainder even when Decimal division would round
+// a positive fraction away at an integer boundary. Both inputs are positive.
+fn ceil_ratio(numerator: Decimal, denominator: Decimal) -> Option<u64> {
+    let n = numerator.mantissa().unsigned_abs();
+    let d = denominator.mantissa().unsigned_abs();
+    let mut whole = n.checked_div(d)?;
+    let mut remainder = n % d;
+    for _ in numerator.scale()..denominator.scale() {
+        remainder = remainder.checked_mul(10)?;
+        whole = whole.checked_mul(10)?.checked_add(remainder / d)?;
+        remainder %= d;
+    }
+    // Shifting right can discard whole digits even for an exact division.
+    let mut has_fraction = remainder != 0;
+    for _ in denominator.scale()..numerator.scale() {
+        has_fraction |= !whole.is_multiple_of(10);
+        whole /= 10;
+    }
+    u64::try_from(whole)
+        .ok()?
+        .checked_add(u64::from(has_fraction))
 }
 
 /// Returns the earliest successor start for a predecessor finish (C5–C6).
@@ -44,9 +107,20 @@ pub(crate) fn apply_lag(
     days: &[SiteWorkingDay],
     horizon_end_s: SchedTime,
 ) -> Option<SchedTime> {
-    // PLACEHOLDER(step 0)
-    let _ = (pred_end_s, lag, days, horizon_end_s);
-    unimplemented!("S2 forward lag")
+    let target = match *lag {
+        EdgeLag::WallSeconds(seconds) => {
+            let start = SchedTime(pred_end_s.0.checked_add_unsigned(seconds)?);
+            return (start <= horizon_end_s).then_some(start);
+        }
+        EdgeLag::WorkingDays { days: 0, .. } => {
+            days.partition_point(|day| day.day_end_s <= pred_end_s)
+        }
+        EdgeLag::WorkingDays { days: count, .. } => {
+            let first = days.partition_point(|day| day.day_start_s <= pred_end_s);
+            first.checked_add(usize::try_from(count - 1).ok()?)?
+        }
+    };
+    Some(pred_end_s.max(days.get(target)?.cutoff_s))
 }
 
 /// Returns the latest nonnegative finish allowed by a successor start (C7).
@@ -57,12 +131,246 @@ pub(crate) fn apply_lag(
 /// the start by that day's start minus one second. Return `None` for a
 /// missing cutoff or entry, or a negative answer, including underflow.
 /// The caller clamps absence to zero for both reverse passes.
+///
+/// For nondecreasing cutoffs, or wall lags with a successor inside the
+/// horizon, this is the greatest finish whose forward lag is defined and
+/// at most the successor start. Wall subtraction itself has no horizon.
 pub(crate) fn invert_lag(
     succ_start_s: SchedTime,
     lag: &EdgeLag,
     days: &[SiteWorkingDay],
 ) -> Option<SchedTime> {
-    // PLACEHOLDER(step 0)
-    let _ = (succ_start_s, lag, days);
-    unimplemented!("S2 inverse lag")
+    let finish = match *lag {
+        EdgeLag::WallSeconds(seconds) => succ_start_s.0.checked_sub_unsigned(seconds)?,
+        EdgeLag::WorkingDays { days: count, .. } => {
+            let last = days.iter().rposition(|day| day.cutoff_s <= succ_start_s)?;
+            let boundary = if count == 0 {
+                days[last].day_end_s
+            } else {
+                let next = last.checked_sub(usize::try_from(count - 1).ok()?)?;
+                days[next].day_start_s
+            };
+            succ_start_s.0.min(boundary.0.checked_sub(1)?)
+        }
+    };
+    (finish >= 0).then_some(SchedTime(finish))
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::{collection, prop_assert, proptest};
+    use rust_decimal::Decimal;
+
+    use super::{apply_lag, invert_lag, run_seconds};
+    use crate::{EdgeLag, ExtKey, RunDuration, SchedError, SchedTime, SiteWorkingDay};
+
+    const ONE: Decimal = Decimal::ONE;
+    const ZERO: Decimal = Decimal::ZERO;
+
+    #[test]
+    fn rate_rounds_once_after_efficiency() -> Result<(), SchedError> {
+        let rate = RunDuration::RatePerHour(Decimal::from(7));
+        assert_eq!(run_seconds(Decimal::from(7), &rate, ONE)?, 3600);
+        assert_eq!(run_seconds(ONE, &rate, ONE)?, 515);
+        // Rounding 3600 / 7 first would give 1030 at half speed.
+        assert_eq!(run_seconds(ONE, &rate, Decimal::new(5, 1))?, 1029);
+        assert_eq!(run_seconds(ONE, &rate, Decimal::new(15, 1))?, 343);
+        assert_eq!(run_seconds(Decimal::new(1, 3), &rate, ONE)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn tiny_remainders_still_cost_a_second() -> Result<(), SchedError> {
+        // 3600 / (3600 - 10^-25) rounds to 1 in Decimal.
+        let almost = Decimal::from(3600) - Decimal::new(1, 25);
+        assert_eq!(run_seconds(ONE, &RunDuration::RatePerHour(almost), ONE)?, 2);
+        let fast = RunDuration::RatePerHour(Decimal::MAX);
+        assert_eq!(run_seconds(Decimal::new(1, 28), &fast, ONE)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_quantity_skips_rate_but_preserves_fixed_work() -> Result<(), SchedError> {
+        assert_eq!(run_seconds(ZERO, &RunDuration::RatePerHour(ZERO), ONE)?, 0);
+        let fixed = RunDuration::FixedSeconds(17);
+        assert_eq!(run_seconds(ZERO, &fixed, Decimal::from(2))?, 17);
+        assert_eq!(run_seconds(ONE, &fixed, Decimal::new(5, 1))?, 17);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_duration_inputs_are_rejected() {
+        for bad in [ZERO, -ONE] {
+            assert!(
+                run_seconds(ONE, &RunDuration::RatePerHour(bad), ONE)
+                    .is_err_and(|e| e.is_invalid_duration())
+            );
+            assert!(
+                run_seconds(ONE, &RunDuration::RatePerHour(ONE), bad)
+                    .is_err_and(|e| e.is_invalid_duration())
+            );
+        }
+        assert!(
+            run_seconds(-ONE, &RunDuration::FixedSeconds(5), ONE)
+                .is_err_and(|e| e.is_invalid_duration())
+        );
+    }
+
+    #[test]
+    fn duration_rejects_product_and_seconds_overflow() -> Result<(), SchedError> {
+        let max_seconds = Decimal::from(u64::MAX);
+        let per_second = Decimal::from(3600);
+        assert_eq!(
+            run_seconds(max_seconds, &RunDuration::RatePerHour(per_second), ONE)?,
+            u64::MAX
+        );
+        for (qty, rate, factor) in [
+            (Decimal::MAX, ONE, ONE),
+            (ONE, Decimal::MAX, Decimal::from(2)),
+            (ONE, Decimal::new(1, 28), Decimal::new(5, 1)),
+            (max_seconds + Decimal::new(1, 1), per_second, ONE),
+        ] {
+            assert!(
+                run_seconds(qty, &RunDuration::RatePerHour(rate), factor)
+                    .is_err_and(|e| e.is_invalid_duration())
+            );
+        }
+        Ok(())
+    }
+
+    fn day(start: i64, end: i64, cutoff: i64) -> SiteWorkingDay {
+        SiteWorkingDay {
+            day_start_s: SchedTime(start),
+            day_end_s: SchedTime(end),
+            cutoff_s: SchedTime(cutoff),
+        }
+    }
+
+    // Origin Friday 00:00, receiving cutoff 08:00 on each working day.
+    fn weekdays() -> [SiteWorkingDay; 3] {
+        [
+            day(0, 86_400, 28_800),
+            day(259_200, 345_600, 288_000),
+            day(345_600, 432_000, 374_400),
+        ]
+    }
+
+    const HORIZON: SchedTime = SchedTime(432_000);
+
+    fn working(days: u32) -> EdgeLag {
+        EdgeLag::WorkingDays {
+            site_day_table_id: ExtKey("site".into()),
+            days,
+        }
+    }
+
+    #[test]
+    fn positive_lag_skips_weekend_and_exact_day_start() {
+        let table = weekdays();
+        let forward = |end, n| apply_lag(SchedTime(end), &working(n), &table, HORIZON);
+        assert_eq!(forward(60_000, 1), Some(SchedTime(288_000))); // Friday
+        assert_eq!(forward(120_000, 1), Some(SchedTime(288_000))); // Saturday
+        assert_eq!(forward(259_200, 1), Some(SchedTime(374_400))); // Monday 00:00
+        assert_eq!(forward(60_000, 2), Some(SchedTime(374_400)));
+    }
+
+    #[test]
+    fn saturday_overtime_counts_only_from_before_saturday() {
+        let [fri, mon, tue] = weekdays();
+        let table = [fri, day(86_400, 172_800, 115_200), mon, tue];
+        let forward = |end| apply_lag(SchedTime(end), &working(1), &table, HORIZON);
+        assert_eq!(forward(60_000), Some(SchedTime(115_200)));
+        assert_eq!(forward(120_000), Some(SchedTime(288_000)));
+        assert_eq!(
+            invert_lag(SchedTime(288_000), &working(2), &table),
+            Some(SchedTime(86_399))
+        );
+    }
+
+    #[test]
+    fn zero_days_uses_cutoff_until_the_exclusive_end() {
+        let forward = |end| apply_lag(SchedTime(end), &working(0), &weekdays(), HORIZON);
+        assert_eq!(forward(0), Some(SchedTime(28_800)));
+        assert_eq!(forward(60_000), Some(SchedTime(60_000)));
+        assert_eq!(forward(86_400), Some(SchedTime(288_000)));
+    }
+
+    #[test]
+    fn exhausted_table_blocks_forward_lag() {
+        for (end, n) in [(432_000, 0), (345_600, 1), (259_200, 2), (0, u32::MAX)] {
+            assert_eq!(
+                apply_lag(SchedTime(end), &working(n), &weekdays(), HORIZON),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn inverse_bounds_the_last_feasible_second() {
+        let inverse = |start, n| invert_lag(SchedTime(start), &working(n), &weekdays());
+        assert_eq!(inverse(60_000, 0), Some(SchedTime(60_000)));
+        assert_eq!(inverse(287_999, 0), Some(SchedTime(86_399)));
+        assert_eq!(inverse(288_000, 1), Some(SchedTime(259_199)));
+        assert_eq!(inverse(374_400, 1), Some(SchedTime(345_599)));
+        assert_eq!(inverse(374_400, 2), Some(SchedTime(259_199)));
+    }
+
+    #[test]
+    fn inverse_requires_a_cutoff_enough_days_and_a_nonnegative_finish() {
+        assert_eq!(invert_lag(HORIZON, &working(0), &[]), None);
+        let inverse = |start, n| invert_lag(SchedTime(start), &working(n), &weekdays());
+        assert_eq!(inverse(28_799, 0), None);
+        assert_eq!(inverse(28_800, 1), None); // Friday starts at zero.
+        assert_eq!(inverse(288_000, 3), None);
+        assert_eq!(inverse(374_400, u32::MAX), None);
+    }
+
+    #[test]
+    fn wall_lag_respects_horizon_origin_and_overflow() {
+        let lag = EdgeLag::WallSeconds(5);
+        let forward = |end| apply_lag(SchedTime(end), &lag, &[], SchedTime(10));
+        assert_eq!(forward(5), Some(SchedTime(10)));
+        assert_eq!(forward(6), None);
+        // The inverse only bounds by the successor, even beyond the horizon.
+        assert_eq!(invert_lag(SchedTime(11), &lag, &[]), Some(SchedTime(6)));
+        assert_eq!(forward(i64::MAX), None);
+        assert_eq!(invert_lag(SchedTime(10), &lag, &[]), Some(SchedTime(5)));
+        assert_eq!(invert_lag(SchedTime(5), &lag, &[]), Some(SchedTime(0)));
+        assert_eq!(invert_lag(SchedTime(4), &lag, &[]), None);
+        let huge = EdgeLag::WallSeconds(u64::MAX);
+        assert_eq!(invert_lag(HORIZON, &huge, &[]), None);
+        assert_eq!(apply_lag(SchedTime(0), &huge, &[], HORIZON), None);
+    }
+
+    proptest! {
+        #[test]
+        fn inverse_is_the_greatest_feasible_finish(
+            rows in collection::vec((0..5_i64, 0..8_i64, 1..8_i64), 0..12),
+            start in 0..150_i64,
+            count in 0..6_u32,
+        ) {
+            // Each row gives the gap, seconds before cutoff and seconds after
+            // it. In-day cutoffs ensure forward lag is monotone until exhaustion.
+            let mut end = 0;
+            let mut table = Vec::new();
+            for (gap, before, after) in rows {
+                let begin = end + gap;
+                let cutoff = begin + before;
+                end = cutoff + after;
+                table.push(day(begin, end, cutoff));
+            }
+            let succ = SchedTime(start);
+            for lag in [working(count), EdgeLag::WallSeconds(u64::from(count))] {
+                let feasible = |t| apply_lag(SchedTime(t), &lag, &table, HORIZON)
+                    .is_some_and(|earliest| earliest <= succ);
+                if let Some(SchedTime(t)) = invert_lag(succ, &lag, &table) {
+                    prop_assert!(t >= 0);
+                    prop_assert!(feasible(t));
+                    prop_assert!(!feasible(t + 1));
+                } else {
+                    prop_assert!(!feasible(0));
+                }
+            }
+        }
+    }
 }
