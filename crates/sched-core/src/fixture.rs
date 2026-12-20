@@ -113,7 +113,7 @@ impl Default for SnapshotBuilder {
                     capacity_mode: CapacityMode::Infinite,
                     direction: Direction::Forward,
                     material_mode: MaterialConstraintMode::Off,
-                    priority_policy: PriorityPolicy::Edd,
+                    priority_policy: PriorityPolicy::DueDate,
                     horizon_end_at: SchedTime(604_800),
                 },
                 calendars: vec![],

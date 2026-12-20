@@ -19,7 +19,7 @@ use sched_core::{
     MaterialStatus, OpKey,
     OperationScheduleStatus::{self, Locked, Scheduled, Unscheduled},
     OrderRef,
-    PriorityPolicy::{self, CriticalRatio, Edd, PriorityEdd},
+    PriorityPolicy::{self, CriticalRatio, DueDate, PriorityDueDate},
     ResourceBooking, ResourceLoadBucket, ResourceSelector, RunDuration, SchedError,
     SchedExceptionMessage, SchedOperation, SchedTime, SchedulingResult, SchedulingSnapshot,
     schedule, verify_schedule,
@@ -139,8 +139,8 @@ fn policies(policy: PriorityPolicy) -> SchedulingSnapshot {
 }
 
 #[test]
-fn edd_picks_the_earlier_due_date() -> Result<(), SchedError> {
-    let r = checked(&policies(Edd))?;
+fn due_date_schedules_the_earliest_deadline_first() -> Result<(), SchedError> {
+    let r = checked(&policies(DueDate))?;
     assert_plan(
         &r,
         &[
@@ -156,7 +156,7 @@ fn edd_picks_the_earlier_due_date() -> Result<(), SchedError> {
 #[test]
 fn priority_and_critical_ratio_delay_b_by_two_s() -> Result<(), SchedError> {
     // 5 < 9 and 10/6 < 8/4. B alone would finish at 4, before its due time of 8.
-    for policy in [PriorityEdd, CriticalRatio] {
+    for policy in [PriorityDueDate, CriticalRatio] {
         let r = checked(&policies(policy))?;
         assert_plan(
             &r,
@@ -240,7 +240,7 @@ fn critical_ratio_counts_setup_and_later_operations() -> Result<(), SchedError> 
 #[test]
 fn gap_before_a_lock_must_fit_the_whole_operation() -> Result<(), SchedError> {
     for (duration, split, start, end) in [(4, true, 0, 4), (6, false, 9, 15), (6, true, 9, 15)] {
-        let mut b = shop(Edd);
+        let mut b = shop(DueDate);
         let mut a = work("A", duration);
         a.run_interruptible = split;
         b.order("A", 20, [a]);
@@ -261,7 +261,7 @@ fn gap_before_a_lock_must_fit_the_whole_operation() -> Result<(), SchedError> {
 
 #[test]
 fn frozen_lock_holds_open_time_between_setup_and_run() -> Result<(), SchedError> {
-    let mut b = shop(Edd);
+    let mut b = shop(DueDate);
     let mut p = work("P", 3);
     p.lock = Some(frozen(&id("M"), &[(Setup, 0, 2), (Run, 5, 8)]));
     b.order("P", 20, [p]);
@@ -288,7 +288,7 @@ fn frozen_lock_holds_open_time_between_setup_and_run() -> Result<(), SchedError>
 
 #[test]
 fn zero_work_releases_urgent_successor_before_next_pick() -> Result<(), SchedError> {
-    let mut b = shop(Edd);
+    let mut b = shop(DueDate);
     b.order("B", 10, [work("B", 4)]);
     b.order("Z", 20, [work("Z", 0)]);
     b.order("A", 3, [work("A", 3)]);
@@ -309,7 +309,7 @@ fn zero_work_releases_urgent_successor_before_next_pick() -> Result<(), SchedErr
 }
 
 fn group_shop() -> (SnapshotBuilder, ResourceSelector) {
-    let mut b = shop(Edd);
+    let mut b = shop(DueDate);
     let n = b.resource("N", &id("open"));
     let group = b.group("pair", &[n, id("M")]);
     (b, group)
@@ -384,7 +384,7 @@ fn group_uses_the_chosen_members_efficiency_for_the_whole_job() -> Result<(), Sc
 #[test]
 fn setup_holds_open_shift_tail_until_run() -> Result<(), SchedError> {
     let mut b = SnapshotBuilder::default();
-    b.finite(Edd);
+    b.finite(DueDate);
     let cal = b.calendar("split", &[(0, 4), (7, 20)]);
     b.resource("M", &cal);
     let mut a = work("A", 5);
@@ -446,7 +446,7 @@ fn reject_without(s: &SchedulingSnapshot, r: &SchedulingResult, exception_type: 
 
 #[test]
 fn past_due_predecessor_and_unknown_material_cannot_move_a_lock() -> Result<(), SchedError> {
-    let mut b = shop(Edd);
+    let mut b = shop(DueDate);
     b.config(Direction::Forward, On, 20);
     let n = b.resource("N", &id("open"));
     let mut a = operation(
@@ -496,7 +496,7 @@ fn past_due_predecessor_and_unknown_material_cannot_move_a_lock() -> Result<(), 
 
 #[test]
 fn a_lock_stops_unscheduled_propagation() -> Result<(), SchedError> {
-    let mut b = shop(Edd);
+    let mut b = shop(DueDate);
     b.config(Direction::Forward, On, 20);
     let mut a = work("A", 3);
     a.material_status = MaterialStatus::UnknownBlocked;
@@ -529,7 +529,7 @@ fn a_lock_stops_unscheduled_propagation() -> Result<(), SchedError> {
 fn overlapping_locks_report_first_nonnegative_overlap_on_both_sides() -> Result<(), SchedError> {
     for mode in [Infinite, Finite] {
         for (start, overlap) in [(-2, 0), (2, 2)] {
-            let mut b = shop(Edd);
+            let mut b = shop(DueDate);
             b.order("A", 20, [lock("A", -4, 4)]);
             b.order("B", 20, [lock("B", start, 6)]);
             let mut s = b.build();
@@ -556,7 +556,7 @@ fn overlapping_locks_report_first_nonnegative_overlap_on_both_sides() -> Result<
 #[test]
 fn non_interruptible_remaining_work_crosses_shift_end() -> Result<(), SchedError> {
     let mut b = SnapshotBuilder::default();
-    b.finite(Edd);
+    b.finite(DueDate);
     let cal = b.calendar("split", &[(0, 3), (10, 20)]);
     let m = b.resource("M", &cal);
     let mut p = work("P", 5);
@@ -584,7 +584,7 @@ fn non_interruptible_remaining_work_crosses_shift_end() -> Result<(), SchedError
 
 #[test]
 fn interruptible_group_wip_uses_assigned_member_across_a_break() -> Result<(), SchedError> {
-    let mut b = shop(Edd);
+    let mut b = shop(DueDate);
     let cal = b.calendar("split", &[(0, 2), (5, 20)]);
     let n = b.resource("N", &cal);
     let group = b.group("pair", &[id("M"), n.clone()]);
@@ -612,7 +612,7 @@ fn interruptible_group_wip_uses_assigned_member_across_a_break() -> Result<(), S
 
 fn horizon_case(end: i64, lock: LockedState) -> SchedulingSnapshot {
     let mut b = SnapshotBuilder::default();
-    b.finite(Edd);
+    b.finite(DueDate);
     b.config(Direction::Forward, Off, end);
     let cal = b.calendar("open", &[(0, end)]);
     b.resource("M", &cal);
@@ -667,7 +667,7 @@ fn a_lock_one_second_beyond_the_horizon_is_rejected() {
 #[test]
 fn late_lock_delays_its_successor_in_both_modes() -> Result<(), SchedError> {
     for mode in [Infinite, Finite] {
-        let mut b = shop(Edd);
+        let mut b = shop(DueDate);
         b.order("P", 5, [lock("P", 3, 10)]);
         b.order("S", 11, [work("S", 2)]);
         b.edge(key("P"), key("S"), EdgeLag::WallSeconds(0));
@@ -704,7 +704,7 @@ fn late_lock_delays_its_successor_in_both_modes() -> Result<(), SchedError> {
 #[test]
 fn on_time_lock_cannot_fix_insufficient_lead_time() -> Result<(), SchedError> {
     for mode in [Infinite, Finite] {
-        let mut b = shop(Edd);
+        let mut b = shop(DueDate);
         b.order("P", 5, [lock("P", 3, 5)]);
         b.order("S", 11, [work("S", 2)]);
         b.edge(key("P"), key("S"), EdgeLag::WallSeconds(0));
@@ -737,7 +737,7 @@ fn on_time_lock_cannot_fix_insufficient_lead_time() -> Result<(), SchedError> {
 
 #[test]
 fn material_delay_is_attributed_to_the_waiting_job() -> Result<(), SchedError> {
-    let mut b = shop(Edd);
+    let mut b = shop(DueDate);
     b.config(Direction::Forward, On, 20);
     let mut a = work("A", 3);
     a.material_status = MaterialStatus::ReadyAt(SchedTime(5));
@@ -756,7 +756,7 @@ fn material_delay_is_attributed_to_the_waiting_job() -> Result<(), SchedError> {
 
 #[test]
 fn capacity_delay_propagates_without_a_second_wait() -> Result<(), SchedError> {
-    let mut b = shop(Edd);
+    let mut b = shop(DueDate);
     b.order("A", 4, [work("A", 4)]);
     b.order("B", 10, [work("B", 4)]);
     b.order("C", 8, [work("C", 2)]);
@@ -781,7 +781,7 @@ fn capacity_delay_propagates_without_a_second_wait() -> Result<(), SchedError> {
 
 #[test]
 fn unscheduled_reasons_follow_precedence_material_group_then_window() -> Result<(), SchedError> {
-    let mut b = shop(Edd);
+    let mut b = shop(DueDate);
     b.config(Direction::Forward, On, 20);
     let empty = b.group("empty", &[]);
     for name in ["A", "B", "C"] {
@@ -986,7 +986,7 @@ fn in_progress_requires_one_assignment_and_nonfuture_start() {
 
 #[test]
 fn verifier_rejects_overlapping_unlocked_jobs() -> Result<(), SchedError> {
-    let s = policies(Edd);
+    let s = policies(DueDate);
     let mut r = checked(&s)?;
     // A still runs six seconds and is on time, but collides with B over [3,4).
     r.operations[0].scheduled_start_at = Some(SchedTime(3));
@@ -999,7 +999,7 @@ fn verifier_rejects_overlapping_unlocked_jobs() -> Result<(), SchedError> {
 
 #[test]
 fn verifier_rejects_a_moved_lock_and_changed_frozen_segmentation() -> Result<(), SchedError> {
-    let mut b = shop(Edd);
+    let mut b = shop(DueDate);
     b.order("P", 20, [lock("P", 1, 5)]);
     let s = b.build();
     let mut r = checked(&s)?;
@@ -1019,7 +1019,7 @@ fn verifier_rejects_a_moved_lock_and_changed_frozen_segmentation() -> Result<(),
 
 #[test]
 fn verifier_rejects_spurious_lock_exceptions() -> Result<(), SchedError> {
-    let mut b = shop(Edd);
+    let mut b = shop(DueDate);
     b.config(Direction::Forward, On, 20);
     b.order("P", 20, [lock("P", 1, 5)]);
     let s = b.build();

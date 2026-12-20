@@ -15,7 +15,7 @@ fn options() -> ExtractOptions {
         capacity_mode: CapacityMode::Infinite,
         direction: Direction::Backward,
         material_mode: MaterialConstraintMode::On,
-        priority_policy: PriorityPolicy::PriorityEdd,
+        priority_policy: PriorityPolicy::PriorityDueDate,
         mrp_run_id: None,
     }
 }
@@ -42,7 +42,7 @@ async fn control_read_requires_both_transaction_settings(pool: PgPool) -> TestRe
     assert_eq!(config.capacity_mode, CapacityMode::Infinite);
     assert_eq!(config.direction, Direction::Backward);
     assert_eq!(config.material_mode, MaterialConstraintMode::On);
-    assert_eq!(config.priority_policy, PriorityPolicy::PriorityEdd);
+    assert_eq!(config.priority_policy, PriorityPolicy::PriorityDueDate);
     assert!(data.snapshot.orders.is_empty());
     assert!(data.work_order_inputs.is_empty());
     assert!(data.warnings.is_empty());

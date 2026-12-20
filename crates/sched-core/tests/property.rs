@@ -153,8 +153,8 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
         prop_oneof![
             Just((Direction::Forward, None)),
             Just((Direction::Backward, None)),
-            Just((Direction::Forward, Some(PriorityPolicy::Edd))),
-            Just((Direction::Forward, Some(PriorityPolicy::PriorityEdd))),
+            Just((Direction::Forward, Some(PriorityPolicy::DueDate))),
+            Just((Direction::Forward, Some(PriorityPolicy::PriorityDueDate))),
             Just((Direction::Forward, Some(PriorityPolicy::CriticalRatio))),
         ],
         prop_oneof![
@@ -447,10 +447,10 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
         }
         if s.config.capacity_mode == CapacityMode::Finite {
             hit(match s.config.priority_policy {
-                PriorityPolicy::Edd => "finite Edd",
-                PriorityPolicy::PriorityEdd => "finite PriorityEdd",
+                PriorityPolicy::DueDate => "finite DueDate",
+                PriorityPolicy::PriorityDueDate => "finite PriorityDueDate",
                 PriorityPolicy::CriticalRatio => "finite CriticalRatio",
-                PriorityPolicy::SetupAwareEdd { .. } => {
+                PriorityPolicy::SetupAwareDueDate { .. } => {
                     unreachable!("unsupported policy generated")
                 }
             });
@@ -561,8 +561,8 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
     }
     eprintln!("512 snapshots with seed 137: {counts:?}");
     for event in [
-        "finite Edd",
-        "finite PriorityEdd",
+        "finite DueDate",
+        "finite PriorityDueDate",
         "finite CriticalRatio",
         "frozen",
         "in progress",

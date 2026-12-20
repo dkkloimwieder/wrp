@@ -175,7 +175,7 @@ async fn business_view(
             capacity_mode,
             direction: Direction::Forward,
             material_mode: MaterialConstraintMode::On,
-            priority_policy: PriorityPolicy::Edd,
+            priority_policy: PriorityPolicy::DueDate,
             mrp_run_id: Some(mrp_run_id),
         },
     };

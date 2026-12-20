@@ -57,6 +57,42 @@ async fn authority(pool: &PgPool) -> sqlx::Result<Option<Uuid>> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn priority_policy_values_match_help_and_stored_codes(pool: PgPool) -> Result<()> {
+    let policies = [
+        "due_date",
+        "priority_due_date",
+        "critical_ratio",
+        "setup_aware_due_date",
+    ];
+    let help = success(&pool, &["run", "--help"])?;
+    assert!(
+        help.contains(&format!("[possible values: {}]", policies.join(", "))),
+        "{help}"
+    );
+    for policy in policies {
+        let mut args = vec![
+            "run",
+            "--simulation",
+            "--capacity-mode",
+            "infinite",
+            "--priority-policy",
+            policy,
+        ];
+        if policy == "setup_aware_due_date" {
+            args.extend(["--lookahead-s", "30"]);
+        }
+        let run_id = id(&success(&pool, &args)?)?;
+        let stored: String =
+            sqlx::query_scalar("SELECT priority_policy FROM sched_run WHERE id = $1")
+                .bind(run_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(stored, policy);
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn infinite_simulation_overloads_the_machine_and_finite_publication_serializes_work(
     pool: PgPool,
 ) -> Result<()> {
@@ -94,7 +130,7 @@ async fn infinite_simulation_overloads_the_machine_and_finite_publication_serial
     let runs: Vec<(Uuid, String, bool, String)> = sqlx::query_as(
         "SELECT id, status, simulation, capacity_mode FROM sched_run
          WHERE snapshot_at = $1 AND horizon_end_at = $2 AND direction = 'forward'
-           AND material_mode = 'on' AND priority_policy = 'edd' AND lookahead_s IS NULL
+           AND material_mode = 'on' AND priority_policy = 'due_date' AND lookahead_s IS NULL
            AND completed_at IS NOT NULL ORDER BY admission_seq",
     )
     .bind(at(0))
@@ -175,12 +211,12 @@ async fn invalid_options_and_unknown_mrp_run_are_refused_before_admission(
 ) -> Result<()> {
     assert!(failure(&pool, &["run", "--capacity-mode", "infinite"])?.contains("simulation"));
     for args in [
-        &["run", "--priority-policy", "setup_aware_edd"][..],
+        &["run", "--priority-policy", "setup_aware_due_date"][..],
         &["run", "--lookahead-s", "5"],
         &[
             "run",
             "--priority-policy",
-            "priority_edd",
+            "priority_due_date",
             "--lookahead-s",
             "0",
         ],
@@ -212,7 +248,7 @@ async fn setup_aware_policy_reaches_the_engine_and_failures_go_to_stderr(
     let setup = [
         "run",
         "--priority-policy",
-        "setup_aware_edd",
+        "setup_aware_due_date",
         "--lookahead-s",
         "30",
     ];
@@ -221,7 +257,7 @@ async fn setup_aware_policy_reaches_the_engine_and_failures_go_to_stderr(
     assert!(out.stdout.is_empty());
     let message: String = sqlx::query_scalar(
         "SELECT error_message FROM sched_run WHERE status = 'failed'
-         AND priority_policy = 'setup_aware_edd' AND lookahead_s = 30
+         AND priority_policy = 'setup_aware_due_date' AND lookahead_s = 30
          AND horizon_end_at - snapshot_at = interval '4320 hours' ORDER BY id",
     )
     .fetch_one(&pool)
@@ -246,7 +282,7 @@ async fn setup_aware_policy_reaches_the_engine_and_failures_go_to_stderr(
     )?;
     let stored: Uuid = sqlx::query_scalar(
         "SELECT id FROM sched_run WHERE status = 'completed' AND direction = 'backward'
-         AND material_mode = 'off' AND priority_policy = 'setup_aware_edd'
+         AND material_mode = 'off' AND priority_policy = 'setup_aware_due_date'
          AND lookahead_s = 30 ORDER BY id",
     )
     .fetch_one(&pool)

@@ -77,10 +77,10 @@ codes!(CapacityMode { Self::Infinite => "infinite", Self::Finite => "finite" });
 codes!(Direction { Self::Forward => "forward", Self::Backward => "backward" });
 codes!(MaterialConstraintMode { Self::Off => "off", Self::On => "on" });
 codes!(PriorityPolicy {
-    Self::Edd => "edd",
-    Self::PriorityEdd => "priority_edd",
+    Self::DueDate => "due_date",
+    Self::PriorityDueDate => "priority_due_date",
     Self::CriticalRatio => "critical_ratio",
-    Self::SetupAwareEdd { .. } => "setup_aware_edd",
+    Self::SetupAwareDueDate { .. } => "setup_aware_due_date",
 });
 codes!(ExceptionType {
     Self::PastDueStart => "past_due_start",
@@ -210,12 +210,12 @@ mod tests {
         assert_eq!(Direction::Backward.code(), "backward");
         assert_eq!(MaterialConstraintMode::Off.code(), "off");
         assert_eq!(MaterialConstraintMode::On.code(), "on");
-        assert_eq!(PriorityPolicy::Edd.code(), "edd");
-        assert_eq!(PriorityPolicy::PriorityEdd.code(), "priority_edd");
+        assert_eq!(PriorityPolicy::DueDate.code(), "due_date");
+        assert_eq!(PriorityPolicy::PriorityDueDate.code(), "priority_due_date");
         assert_eq!(PriorityPolicy::CriticalRatio.code(), "critical_ratio");
         assert_eq!(
-            PriorityPolicy::SetupAwareEdd { lookahead_s: 120 }.code(),
-            "setup_aware_edd"
+            PriorityPolicy::SetupAwareDueDate { lookahead_s: 120 }.code(),
+            "setup_aware_due_date"
         );
     }
 

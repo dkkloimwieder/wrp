@@ -147,15 +147,15 @@ fn pick_order<'v>(
         active_a
             .cmp(&active_b)
             .then_with(|| match policy {
-                PriorityPolicy::Edd => Ordering::Equal,
-                PriorityPolicy::PriorityEdd => left.priority.cmp(&right.priority),
+                PriorityPolicy::DueDate => Ordering::Equal,
+                PriorityPolicy::PriorityDueDate => left.priority.cmp(&right.priority),
                 PriorityPolicy::CriticalRatio if !active_a => Ordering::Equal,
                 PriorityPolicy::CriticalRatio => {
                     // Each product of an i64 due time and a u64 work total fits in i128.
                     (i128::from(left.due_at.0) * i128::from(work_b))
                         .cmp(&(i128::from(right.due_at.0) * i128::from(work_a)))
                 }
-                PriorityPolicy::SetupAwareEdd { .. } => {
+                PriorityPolicy::SetupAwareDueDate { .. } => {
                     unreachable!("validation rejects setup-aware selection")
                 }
             })
@@ -366,7 +366,7 @@ mod tests {
         let (mut b, m) = shop(&[(0, 20)]);
         b.order("A", 10, [job(&m, 6)]);
         let second = b.order("B", 8, [job(&m, 4)]);
-        let mut s = finite(b, PriorityPolicy::Edd);
+        let mut s = finite(b, PriorityPolicy::DueDate);
         s.orders[0].priority = 5;
         s.orders[1].priority = 9;
         let r = schedule(&s)?;
@@ -374,7 +374,10 @@ mod tests {
         assert!(r.exceptions.is_empty());
 
         // A has lower priority number and lower ratio (10/6 < 8/4).
-        for policy in [PriorityPolicy::PriorityEdd, PriorityPolicy::CriticalRatio] {
+        for policy in [
+            PriorityPolicy::PriorityDueDate,
+            PriorityPolicy::CriticalRatio,
+        ] {
             s.config.priority_policy = policy;
             let r = schedule(&s)?;
             assert_eq!(windows(&r), [Some((0, 6)), Some((6, 10))]);
@@ -514,8 +517,8 @@ mod tests {
         // All ratios are 2. B and C are due first, then A.
         for policy in [
             PriorityPolicy::CriticalRatio,
-            PriorityPolicy::PriorityEdd,
-            PriorityPolicy::Edd,
+            PriorityPolicy::PriorityDueDate,
+            PriorityPolicy::DueDate,
         ] {
             s.config.priority_policy = policy;
             let r = schedule(&s)?;
@@ -588,7 +591,7 @@ mod tests {
             short.run_interruptible = interruptible;
             b.order("B", 12, [short]);
             b.order("P", 20, [frozen(&m, &[(5, 9)])]);
-            let r = schedule(&finite(b, PriorityPolicy::Edd))?;
+            let r = schedule(&finite(b, PriorityPolicy::DueDate))?;
             assert_eq!(windows(&r), [Some((9, 15)), Some((0, 4)), Some((5, 9))]);
         }
         Ok(())
@@ -600,7 +603,7 @@ mod tests {
         b.order("A", 20, [job(&m, 6)]);
         b.order("P", 20, [frozen(&m, &[(5, 7)])]);
         // Without the lock the run would span [0,10), crossing [5,7).
-        let r = schedule(&finite(b, PriorityPolicy::Edd))?;
+        let r = schedule(&finite(b, PriorityPolicy::DueDate))?;
         assert_eq!(windows(&r), [Some((8, 14)), Some((5, 7))]);
         Ok(())
     }
@@ -615,7 +618,7 @@ mod tests {
         b.order("B", 12, [job(&m, 2)]);
         b.bucket("day", 0, 12);
         // Setup [0,2), run [6,11). Only one second is free after A.
-        let r = schedule(&finite(b, PriorityPolicy::Edd))?;
+        let r = schedule(&finite(b, PriorityPolicy::DueDate))?;
         assert_eq!(windows(&r), [Some((0, 11)), None]);
         assert_eq!(
             r.operations[1].status_reason,
@@ -631,7 +634,7 @@ mod tests {
         b.order("A", 10, [job(&m, 4)]);
         b.order("P", 20, [frozen(&m, &[(-3, 2), (6, 9)])]);
         b.order("Q", 20, [frozen(&m, &[(1, 2)])]);
-        let r = schedule(&finite(b, PriorityPolicy::Edd))?;
+        let r = schedule(&finite(b, PriorityPolicy::DueDate))?;
         // Q overlaps P's first booking. P still holds [2,6) until its run resumes.
         assert_eq!(windows(&r), [Some((9, 13)), Some((-3, 9)), Some((1, 2))]);
         Ok(())
@@ -643,7 +646,7 @@ mod tests {
         b.order("A", 20, [job(&m, 4)]);
         b.order("P", 20, [frozen(&m, &[(-3, -1), (6, 9)])]);
         b.order("Q", 20, [frozen(&m, &[(4, 5)])]);
-        let r = schedule(&finite(b, PriorityPolicy::Edd))?;
+        let r = schedule(&finite(b, PriorityPolicy::DueDate))?;
         assert_eq!(windows(&r), [Some((9, 13)), Some((-3, 9)), Some((4, 5))]);
         // Q is inside P's window but their bookings are disjoint.
         assert!(r.exceptions.is_empty());
@@ -658,7 +661,7 @@ mod tests {
         b.order("P", 20, [p]);
         b.order("A", 20, [job(&m, 3)]);
         // Five seconds remain, using [0,2) and [5,8). The break is closed to A too.
-        let r = schedule(&finite(b, PriorityPolicy::Edd))?;
+        let r = schedule(&finite(b, PriorityPolicy::DueDate))?;
         assert_eq!(windows(&r), [Some((8, 11)), Some((-1, 8))]);
         Ok(())
     }
@@ -670,7 +673,7 @@ mod tests {
         p.lock = Some(in_progress(&m, -2, 2));
         b.order("P", 20, [p]);
         b.order("A", 20, [job(&m, 3)]);
-        let r = schedule(&finite(b, PriorityPolicy::Edd))?;
+        let r = schedule(&finite(b, PriorityPolicy::DueDate))?;
         assert_eq!(windows(&r), [Some((0, 3)), Some((-2, 0))]);
         assert_eq!(r.bookings.len(), 1);
         Ok(())
@@ -696,7 +699,7 @@ mod tests {
                 )],
             );
         }
-        let mut s = finite(b, PriorityPolicy::Edd);
+        let mut s = finite(b, PriorityPolicy::DueDate);
         s.resources[0].durable_key = "a".into();
         s.resources[1].durable_key = "z".into();
         let r = schedule(&s)?;
@@ -742,7 +745,7 @@ mod tests {
             )],
         );
         b.order("P", 20, [frozen(&fast, &[(0, 3)])]);
-        let mut s = finite(b, PriorityPolicy::Edd);
+        let mut s = finite(b, PriorityPolicy::DueDate);
         s.resources[0].efficiency_factor = Decimal::from(2);
         s.resources[2].efficiency_factor = Decimal::from(10);
         // Slow [0,6) beats fast [3,6). The free choice was fast [0,3).
@@ -781,7 +784,7 @@ mod tests {
                 RunDuration::RatePerHour(Decimal::from(600)),
             )],
         );
-        let mut s = finite(b, PriorityPolicy::Edd);
+        let mut s = finite(b, PriorityPolicy::DueDate);
         s.resources[0].efficiency_factor = Decimal::from(2);
         // Open member needs 6 s. Closed member would need 3 s.
         let r = schedule(&s)?;
@@ -820,8 +823,8 @@ mod tests {
             EdgeLag::WallSeconds(0),
         );
         b.order("P", 20, [frozen(&m, &[(0, 3)])]);
-        let mut snapshot = finite(b, PriorityPolicy::Edd);
-        for policy in [PriorityPolicy::Edd, PriorityPolicy::CriticalRatio] {
+        let mut snapshot = finite(b, PriorityPolicy::DueDate);
+        for policy in [PriorityPolicy::DueDate, PriorityPolicy::CriticalRatio] {
             snapshot.config.priority_policy = policy;
             if policy == PriorityPolicy::CriticalRatio {
                 // A wins at 10/4 < 6/2. At 14/4 it must yield to the newly ready B.
@@ -863,7 +866,7 @@ mod tests {
         let (mut b, m) = shop(&[]);
         b.order("A", 20, [job(&m, 0)]);
         b.order("B", 21, [job(&m, 0)]);
-        let mut s = finite(b, PriorityPolicy::Edd);
+        let mut s = finite(b, PriorityPolicy::DueDate);
         s.orders[0].earliest_start_at = Some(SchedTime(20));
         s.orders[1].earliest_start_at = Some(SchedTime(21));
         let r = schedule(&s)?;
@@ -904,7 +907,7 @@ mod tests {
             op_key(&d, "work"),
             EdgeLag::WallSeconds(20),
         );
-        let mut snapshot = finite(b, PriorityPolicy::Edd);
+        let mut snapshot = finite(b, PriorityPolicy::DueDate);
         let r = schedule(&snapshot)?;
         assert_eq!(
             windows(&r),
@@ -949,7 +952,7 @@ mod tests {
         );
         next.material_status = MaterialStatus::UnknownBlocked;
         b.order("B", 20, [job(&m, 10), next]);
-        let r = schedule(&finite(b, PriorityPolicy::Edd))?;
+        let r = schedule(&finite(b, PriorityPolicy::DueDate))?;
         assert_eq!(windows(&r), [Some((0, 12)), None, None]);
         assert_eq!(
             r.operations[1].status_reason,
@@ -976,7 +979,7 @@ mod tests {
             );
         }
         // C is most urgent but cannot start before max(2+3, 6+4, 6+1).
-        let r = schedule(&finite(b, PriorityPolicy::Edd))?;
+        let r = schedule(&finite(b, PriorityPolicy::DueDate))?;
         assert_eq!(windows(&r), [Some((0, 2)), Some((2, 6)), Some((10, 11))]);
         Ok(())
     }
@@ -988,7 +991,7 @@ mod tests {
         op.material_status = MaterialStatus::ReadyAt(SchedTime(4));
         b.order("A", 2, [op.clone()]);
         b.order("B", 6, [op]);
-        let mut s = finite(b, PriorityPolicy::Edd);
+        let mut s = finite(b, PriorityPolicy::DueDate);
         // Both finish at 3 without material or bookings, at 7 with material alone.
         let r = schedule(&s)?;
         assert_eq!(windows(&r), [Some((4, 7)), Some((7, 10))]);
@@ -1019,7 +1022,7 @@ mod tests {
             EdgeLag::WallSeconds(0),
         );
         // Without A, C fits [2,4). From B's finite end 5, even idle C starts at 10.
-        let r = schedule(&finite(b, PriorityPolicy::Edd))?;
+        let r = schedule(&finite(b, PriorityPolicy::DueDate))?;
         assert_eq!(windows(&r), [Some((0, 3)), Some((3, 5)), Some((10, 12))]);
         assert_eq!(
             r.operations[1].status_reason,

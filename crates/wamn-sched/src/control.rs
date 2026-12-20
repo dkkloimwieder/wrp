@@ -72,7 +72,7 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
         return Err(error::horizon());
     }
     let lookahead = match extract.priority_policy {
-        PriorityPolicy::SetupAwareEdd { lookahead_s } => {
+        PriorityPolicy::SetupAwareDueDate { lookahead_s } => {
             Some(i32::try_from(lookahead_s).map_err(|_| {
                 error::invalid_result("sched_run.lookahead_s exceeds integer range")
             })?)

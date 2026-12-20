@@ -27,7 +27,7 @@ fn options() -> RunOptions {
             capacity_mode: CapacityMode::Infinite,
             direction: Direction::Forward,
             material_mode: MaterialConstraintMode::Off,
-            priority_policy: PriorityPolicy::Edd,
+            priority_policy: PriorityPolicy::DueDate,
             mrp_run_id: None,
         },
     }

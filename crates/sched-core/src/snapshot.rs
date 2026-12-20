@@ -41,13 +41,13 @@ pub enum MaterialConstraintMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PriorityPolicy {
     /// Earliest due date first.
-    Edd,
+    DueDate,
     /// Priority followed by earliest due date.
-    PriorityEdd,
+    PriorityDueDate,
     /// Rank by critical ratio.
     CriticalRatio,
     /// Consider setup changes among imminent candidates.
-    SetupAwareEdd {
+    SetupAwareDueDate {
         /// Length of the candidate window in seconds.
         lookahead_s: u64,
     },

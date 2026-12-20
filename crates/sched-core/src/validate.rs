@@ -282,7 +282,7 @@ fn check_finite(snapshot: &SchedulingSnapshot) -> Result<(), SchedError> {
     }
     if matches!(
         snapshot.config.priority_policy,
-        PriorityPolicy::SetupAwareEdd { .. }
+        PriorityPolicy::SetupAwareDueDate { .. }
     ) {
         return Err(error::unsupported_feature("setup-aware selection"));
     }
@@ -1150,8 +1150,8 @@ mod tests {
         let mut s = snapshot();
         s.config.capacity_mode = CapacityMode::Finite;
         for policy in [
-            PriorityPolicy::Edd,
-            PriorityPolicy::PriorityEdd,
+            PriorityPolicy::DueDate,
+            PriorityPolicy::PriorityDueDate,
             PriorityPolicy::CriticalRatio,
         ] {
             s.config.priority_policy = policy;
@@ -1163,7 +1163,7 @@ mod tests {
     fn unbuilt_finite_features() {
         let changes: [fn(&mut SchedulingSnapshot); 3] = [
             |s| s.config.direction = Direction::Backward,
-            |s| s.config.priority_policy = PriorityPolicy::SetupAwareEdd { lookahead_s: 0 },
+            |s| s.config.priority_policy = PriorityPolicy::SetupAwareDueDate { lookahead_s: 0 },
             |s| {
                 s.setup_matrix.push(SetupMatrixEntry {
                     resource_id: id("saw"),
@@ -1374,7 +1374,7 @@ mod tests {
             setup_s: 9,
         });
         s.initial_setup_families.insert(id("unused"), id("red"));
-        s.config.priority_policy = PriorityPolicy::SetupAwareEdd { lookahead_s: 5 };
+        s.config.priority_policy = PriorityPolicy::SetupAwareDueDate { lookahead_s: 5 };
         assert!(validate(&s).is_ok());
     }
 

@@ -20,7 +20,7 @@ fn options(run_type: RunType) -> RunOptions {
             capacity_mode: CapacityMode::Finite,
             direction: Direction::Forward,
             material_mode: MaterialConstraintMode::Off,
-            priority_policy: PriorityPolicy::PriorityEdd,
+            priority_policy: PriorityPolicy::PriorityDueDate,
             mrp_run_id: None,
         },
     }
@@ -117,7 +117,7 @@ async fn authoritative_run_never_locks_mrp_control(pool: PgPool) -> TestResult {
 #[sqlx::test(migrations = "../../migrations")]
 async fn core_failure_is_returned_and_recorded_without_publication(pool: PgPool) -> TestResult {
     let mut opts = options(RunType::Authoritative);
-    opts.extract.priority_policy = PriorityPolicy::SetupAwareEdd { lookahead_s: 30 };
+    opts.extract.priority_policy = PriorityPolicy::SetupAwareDueDate { lookahead_s: 30 };
     let error = run(&pool, &opts)
         .await
         .err()

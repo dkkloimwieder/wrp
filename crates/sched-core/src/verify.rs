@@ -65,7 +65,10 @@ pub(crate) fn verify_schedule(
         if config.direction == Direction::Backward {
             return Err(error::unsupported_feature("backward finite scheduling"));
         }
-        if matches!(config.priority_policy, PriorityPolicy::SetupAwareEdd { .. }) {
+        if matches!(
+            config.priority_policy,
+            PriorityPolicy::SetupAwareDueDate { .. }
+        ) {
             return Err(error::unsupported_feature("setup-aware selection"));
         }
         if !snapshot.setup_matrix.is_empty() {
@@ -3323,7 +3326,7 @@ mod tests {
         for change in [
             |s: &mut SchedulingSnapshot| s.config.direction = Direction::Backward,
             |s: &mut SchedulingSnapshot| {
-                s.config.priority_policy = PriorityPolicy::SetupAwareEdd { lookahead_s: 1 }
+                s.config.priority_policy = PriorityPolicy::SetupAwareDueDate { lookahead_s: 1 }
             },
             |s: &mut SchedulingSnapshot| {
                 s.setup_matrix.push(SetupMatrixEntry {

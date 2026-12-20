@@ -22,7 +22,7 @@ fn options(run_type: RunType) -> RunOptions {
             capacity_mode: CapacityMode::Finite,
             direction: Direction::Forward,
             material_mode: MaterialConstraintMode::On,
-            priority_policy: PriorityPolicy::Edd,
+            priority_policy: PriorityPolicy::DueDate,
             mrp_run_id: None,
         },
     }
@@ -36,13 +36,13 @@ async fn admission_records_options_and_failure_keeps_the_message(pool: PgPool) -
     let mut opts = options(RunType::Simulation);
     opts.extract.capacity_mode = CapacityMode::Infinite;
     opts.extract.direction = Direction::Backward;
-    opts.extract.priority_policy = PriorityPolicy::SetupAwareEdd { lookahead_s: 120 };
+    opts.extract.priority_policy = PriorityPolicy::SetupAwareDueDate { lookahead_s: 120 };
     let mut handle = admit(&pool, &opts).await?;
     assert_eq!(handle.admission_seq(), 0);
     let matches: bool = sqlx::query_scalar(
         "SELECT simulation AND admission_seq = 0 AND status = 'running'
             AND capacity_mode = 'infinite' AND direction = 'backward' AND material_mode = 'on'
-            AND priority_policy = 'setup_aware_edd' AND lookahead_s = 120
+            AND priority_policy = 'setup_aware_due_date' AND lookahead_s = 120
             AND NOT respect_frozen_time_fence AND snapshot_uri IS NULL AND mrp_run_id IS NULL
             AND planning_timezone = 'America/Chicago' AND engine_version = $2
             AND snapshot_at = $3 AND horizon_end_at = $4
@@ -84,7 +84,7 @@ async fn invalid_options_leave_no_run_or_admission_number(pool: PgPool) -> TestR
             .is_err_and(|e| e.is_invalid_run_mode())
     );
     opts.extract.capacity_mode = CapacityMode::Finite;
-    opts.extract.priority_policy = PriorityPolicy::SetupAwareEdd {
+    opts.extract.priority_policy = PriorityPolicy::SetupAwareDueDate {
         lookahead_s: 2_147_483_648,
     };
     assert!(
@@ -92,7 +92,7 @@ async fn invalid_options_leave_no_run_or_admission_number(pool: PgPool) -> TestR
             .await
             .is_err_and(|e| e.to_string().contains("lookahead_s"))
     );
-    opts.extract.priority_policy = PriorityPolicy::Edd;
+    opts.extract.priority_policy = PriorityPolicy::DueDate;
     for end in [at(-1), snapshot_at() + TimeDelta::milliseconds(999)] {
         opts.extract.horizon_end_at = end;
         assert!(

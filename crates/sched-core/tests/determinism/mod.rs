@@ -218,9 +218,9 @@ fn scenario_14_finite_ties_use_order_keys_with_shuffled_locks() -> Result<(), Sc
     use sched_core::{
         BookingPhase::{Run, Setup},
         OperationScheduleStatus::{Locked, Scheduled},
-        PriorityPolicy::{CriticalRatio, Edd, PriorityEdd},
+        PriorityPolicy::{CriticalRatio, DueDate, PriorityDueDate},
     };
-    for policy in [Edd, PriorityEdd, CriticalRatio] {
+    for policy in [DueDate, PriorityDueDate, CriticalRatio] {
         let mut b = SnapshotBuilder::default();
         b.finite(policy);
         let cal = b.calendar("open", &[(0, 20)]);

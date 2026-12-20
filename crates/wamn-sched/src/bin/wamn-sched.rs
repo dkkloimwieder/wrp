@@ -27,10 +27,10 @@ enum Command {
 #[derive(Clone, Copy, ValueEnum)]
 #[value(rename_all = "snake_case")]
 enum Policy {
-    Edd,
-    PriorityEdd,
+    DueDate,
+    PriorityDueDate,
     CriticalRatio,
-    SetupAwareEdd,
+    SetupAwareDueDate,
 }
 
 #[derive(Args)]
@@ -51,9 +51,9 @@ struct RunArgs {
     #[arg(long, default_value = "on", value_parser = ["on", "off"])]
     material: String,
     /// Priority policy for ready operations.
-    #[arg(long, value_enum, default_value = "edd")]
+    #[arg(long, value_enum, default_value = "due_date")]
     priority_policy: Policy,
-    /// Required only for setup_aware_edd.
+    /// Required only for setup_aware_due_date.
     #[arg(long)]
     lookahead_s: Option<u64>,
     /// MRP run supplying advisory orders and material pegs.
@@ -66,14 +66,16 @@ struct RunArgs {
 
 fn options(args: RunArgs) -> Result<RunOptions> {
     let priority_policy = match (args.priority_policy, args.lookahead_s) {
-        (Policy::Edd, None) => PriorityPolicy::Edd,
-        (Policy::PriorityEdd, None) => PriorityPolicy::PriorityEdd,
+        (Policy::DueDate, None) => PriorityPolicy::DueDate,
+        (Policy::PriorityDueDate, None) => PriorityPolicy::PriorityDueDate,
         (Policy::CriticalRatio, None) => PriorityPolicy::CriticalRatio,
-        (Policy::SetupAwareEdd, Some(lookahead_s)) => PriorityPolicy::SetupAwareEdd { lookahead_s },
-        (Policy::SetupAwareEdd, None) => {
-            bail!("--priority-policy setup_aware_edd requires --lookahead-s")
+        (Policy::SetupAwareDueDate, Some(lookahead_s)) => {
+            PriorityPolicy::SetupAwareDueDate { lookahead_s }
         }
-        (_, Some(_)) => bail!("--lookahead-s requires --priority-policy setup_aware_edd"),
+        (Policy::SetupAwareDueDate, None) => {
+            bail!("--priority-policy setup_aware_due_date requires --lookahead-s")
+        }
+        (_, Some(_)) => bail!("--lookahead-s requires --priority-policy setup_aware_due_date"),
     };
     let snapshot_at = args.snapshot_at.map_or_else(Utc::now, |t| t.to_utc());
     let horizon_end_at = TimeDelta::try_days(i64::from(args.horizon_days))

@@ -118,7 +118,7 @@ fn scenario_01_rejects_backward_finite() {
 fn scenario_01_rejects_setup_aware_finite() {
     unsupported(|s| {
         s.config.capacity_mode = CapacityMode::Finite;
-        s.config.priority_policy = PriorityPolicy::SetupAwareEdd { lookahead_s: 5 };
+        s.config.priority_policy = PriorityPolicy::SetupAwareDueDate { lookahead_s: 5 };
     });
 }
 
@@ -193,9 +193,9 @@ fn scenario_01_ignores_setup_families_matrix_and_priority_policy() -> Result<(),
         setup_s: 9,
     });
     for policy in [
-        PriorityPolicy::PriorityEdd,
+        PriorityPolicy::PriorityDueDate,
         PriorityPolicy::CriticalRatio,
-        PriorityPolicy::SetupAwareEdd { lookahead_s: 5 },
+        PriorityPolicy::SetupAwareDueDate { lookahead_s: 5 },
     ] {
         input.config.priority_policy = policy;
         assert_eq!(checked(&input)?, baseline);
