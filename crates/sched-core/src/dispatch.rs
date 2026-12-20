@@ -12,7 +12,7 @@ use crate::{
     TimeInterval, crp, intervals, pin,
 };
 
-/// Reserves pinned bookings, then dispatches ready work into free windows (K1–K8, K14).
+/// Reserves pinned windows from time zero, then dispatches ready work (K1–K8, K14).
 ///
 /// # Errors
 ///
@@ -25,14 +25,21 @@ pub(crate) fn schedule(
     let config = &snapshot.config;
     let mut placements = pin::placements(view, config.horizon_end_s)?;
     let mut occupied = Occupancy::new();
-    for booking in placements.values().flat_map(|p| &p.bookings) {
+    for (key, pin) in &placements {
+        let Ok((start, end)) = pin.window else {
+            unreachable!("a pinned operation must have a window for {key:?}");
+        };
+        // All bookings of a pin name the same resource.
+        let Some(booking) = pin.bookings.first() else {
+            continue;
+        };
         let LoadTarget::Resource(id) = &booking.target else {
             unreachable!("a pin must book an individual resource");
         };
-        if booking.end_s > SchedTime(0) {
+        if end > SchedTime(0) {
             occupied.entry(id.clone()).or_default().push(TimeInterval {
-                start_s: booking.start_s.max(SchedTime(0)),
-                end_s: booking.end_s,
+                start_s: start.max(SchedTime(0)),
+                end_s: end,
             });
         }
     }
@@ -158,7 +165,7 @@ fn pick_order<'v>(
     Ok(ranked.into_iter().map(|(key, _, _)| key).collect())
 }
 
-// Sorted, disjoint intervals. Pins contribute bookings, other work its entire window.
+// Sorted, disjoint intervals covering whole operation windows at or after zero.
 type Occupancy = BTreeMap<ExtKey, Vec<TimeInterval>>;
 
 fn unscheduled(
@@ -619,13 +626,53 @@ mod tests {
     }
 
     #[test]
-    fn only_booked_parts_of_a_frozen_window_are_reserved() -> Result<(), SchedError> {
+    fn overlapping_pins_hold_the_entire_frozen_window() -> Result<(), SchedError> {
         let (mut b, m) = shop(&[(0, 20)]);
         b.order("A", 10, [job(&m, 4)]);
         b.order("P", 20, [frozen(&m, &[(-3, 2), (6, 9)])]);
         b.order("Q", 20, [frozen(&m, &[(1, 2)])]);
         let r = schedule(&finite(b, DispatchPolicy::Edd))?;
-        assert_eq!(windows(&r), [Some((2, 6)), Some((-3, 9)), Some((1, 2))]);
+        // Q overlaps P's first booking. P still holds [2,6) until its run resumes.
+        assert_eq!(windows(&r), [Some((9, 13)), Some((-3, 9)), Some((1, 2))]);
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_gap_across_zero_is_reserved_from_zero() -> Result<(), SchedError> {
+        let (mut b, m) = shop(&[(0, 20)]);
+        b.order("A", 20, [job(&m, 4)]);
+        b.order("P", 20, [frozen(&m, &[(-3, -1), (6, 9)])]);
+        b.order("Q", 20, [frozen(&m, &[(4, 5)])]);
+        let r = schedule(&finite(b, DispatchPolicy::Edd))?;
+        assert_eq!(windows(&r), [Some((9, 13)), Some((-3, 9)), Some((4, 5))]);
+        // Q is inside P's window but their bookings are disjoint.
+        assert!(r.exceptions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn in_progress_run_holds_the_machine_across_a_break() -> Result<(), SchedError> {
+        let (mut b, m) = shop(&[(0, 2), (5, 20)]);
+        let mut p = job(&m, 6);
+        p.pin = Some(in_progress(&m, -1, 1));
+        b.order("P", 20, [p]);
+        b.order("A", 20, [job(&m, 3)]);
+        // Five seconds remain, using [0,2) and [5,8). The break is closed to A too.
+        let r = schedule(&finite(b, DispatchPolicy::Edd))?;
+        assert_eq!(windows(&r), [Some((8, 11)), Some((-1, 8))]);
+        Ok(())
+    }
+
+    #[test]
+    fn in_progress_pin_with_no_remaining_work_holds_nothing() -> Result<(), SchedError> {
+        let (mut b, m) = shop(&[(0, 20)]);
+        let mut p = job(&m, 2);
+        p.pin = Some(in_progress(&m, -2, 2));
+        b.order("P", 20, [p]);
+        b.order("A", 20, [job(&m, 3)]);
+        let r = schedule(&finite(b, DispatchPolicy::Edd))?;
+        assert_eq!(windows(&r), [Some((0, 3)), Some((-2, 0))]);
+        assert_eq!(r.bookings.len(), 1);
         Ok(())
     }
 

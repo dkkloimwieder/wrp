@@ -256,6 +256,33 @@ fn gap_before_a_pin_must_fit_the_whole_operation() -> Result<(), SchedError> {
 }
 
 #[test]
+fn frozen_pin_holds_open_time_between_setup_and_run() -> Result<(), SchedError> {
+    let mut b = shop(Edd);
+    let mut p = work("P", 3);
+    p.pin = Some(frozen(&id("M"), &[(Setup, 0, 2), (Run, 5, 8)]));
+    b.order("P", 20, [p]);
+    b.order("A", 20, [work("A", 3)]);
+    let r = checked(&b.build())?;
+    assert_plan(
+        &r,
+        &[
+            ("A", Scheduled, Some((8, 11)), 0, None),
+            ("P", Pinned, Some((0, 8)), 0, None),
+        ],
+        &[],
+    );
+    assert_bookings(
+        &r,
+        &[
+            ("A", "M", Run, 8, 11),
+            ("P", "M", Setup, 0, 2),
+            ("P", "M", Run, 5, 8),
+        ],
+    );
+    Ok(())
+}
+
+#[test]
 fn zero_work_releases_urgent_successor_before_next_pick() -> Result<(), SchedError> {
     let mut b = shop(Edd);
     b.order("B", 10, [work("B", 4)]);
