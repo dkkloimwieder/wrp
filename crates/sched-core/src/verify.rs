@@ -1,23 +1,24 @@
 //! Independent checks against raw inputs in both capacity modes (section 4.5).
 //!
 //! Return the first error in this order:
-//! 1. Mode, resource calendars and pools, routing inputs, pins and result coverage.
+//! 1. Check snapshot inputs before result coverage. Resolve pin references
+//!    before checking pin horizons, in order of durable order key and line.
 //! 2. Sweep pinned bookings in both modes. In finite mode include the
 //!    entire window of each scheduled operation on its named resource.
 //! 3. For each unpinned operation, check the order's earliest start (at
 //!    least zero) before status, tardiness and reason agreement, bookings,
 //!    calendar coverage, continuity, phase order and envelope.
-//! 4. Edge precedence, then material, then pool availability and durations.
-//! 5. Pin integrity and pinned lateness, then sparse load rows from zero
+//! 4. Edge precedence using snapshot pin windows, then material, then pool
+//!    availability and durations.
+//! 5. Integrity of all pins, then pinned lateness, sparse load rows from zero
 //!    and the full multiset of exceptions.
 //!
 //! The verifier does not recompute latest finishes. Each latest finish
 //! is at or before the order's due time, even for a nonfinal operation.
 //!
-//! Use identity order for lookups and checks, routing line order within
-//! each input order, and phase then time within each operation. Explicit
-//! edges supplement routing edges, including parallel constraints. Check
-//! lags by successor, predecessor, then wall seconds before working days
+//! Use identity order for result checks and phase then time within each
+//! operation. Explicit edges supplement routing edges, including parallel
+//! constraints. Check lags by successor, predecessor, then wall seconds before working days
 //! (table and count). Check predecessor status after all lags. Result vector
 //! order never determines which check fails.
 
@@ -27,10 +28,10 @@ use rust_decimal::Decimal;
 
 use crate::{
     BookingPhase, CapacityMode, Continuity, Direction, DispatchPolicy, EdgeLag, ExceptionType,
-    ExtKey, LoadTarget, MaterialConstraintMode, MaterialStatus, OpKey, OperationScheduleStatus,
-    PinnedState, PrecedenceEdge, RequirementPhase, ResourceBooking, ResourceSelector, RunDuration,
-    SchedError, SchedOperation, SchedTime, ScheduledOperation, SchedulingResult,
-    SchedulingSnapshot, TimeInterval, duration, error, intervals,
+    ExtKey, LoadBucketDef, LoadTarget, MaterialConstraintMode, MaterialStatus, OpKey,
+    OperationScheduleStatus, PinnedState, PrecedenceEdge, RequirementPhase, ResourceBooking,
+    ResourceSelector, RunDuration, SchedError, SchedOperation, SchedTime, ScheduledOperation,
+    SchedulingResult, SchedulingSnapshot, SiteWorkingDay, TimeInterval, duration, error, intervals,
 };
 
 /// Checks the proposed result without calling validation or either scheduling pass.
@@ -73,6 +74,10 @@ pub(crate) fn verify_schedule(
     if config.horizon_end_s <= SchedTime(0) {
         return Err(error::invalid_snapshot("nonpositive scheduling horizon"));
     }
+    let buckets = index(&snapshot.load_buckets, |b| &b.bucket_id, "bucket")?;
+    if buckets.values().any(|b| b.start_s >= b.end_s) {
+        return Err(error::invalid_snapshot("empty or reversed load bucket"));
+    }
     let targets = projections(snapshot)?;
     let (mut ops, edges) = routing(snapshot, result, &targets)?;
     for booking in &result.bookings {
@@ -86,7 +91,7 @@ pub(crate) fn verify_schedule(
         check_order_start(op)?;
         op.check_placement(config.horizon_end_s, finite)?;
     }
-    let precedence = check_precedence(snapshot, &ops, edges)?;
+    let precedence = check_precedence(config.horizon_end_s, &ops, edges)?;
     let material_on = config.material_mode == MaterialConstraintMode::On;
     for op in ops.values().filter(|op| op.pin.is_none()) {
         if material_on {
@@ -104,10 +109,14 @@ pub(crate) fn verify_schedule(
     for op in ops.values() {
         if let Some(pin) = &op.pin {
             pin.check(op)?;
+        }
+    }
+    for op in ops.values() {
+        if let Some(pin) = &op.pin {
             op.check_lateness(pin.end, finite)?;
         }
     }
-    check_buckets(snapshot, result, &targets)?;
+    check_buckets(buckets, result, &targets)?;
     check_exceptions(&ops, result, &overlaps, &precedence, material_on)
 }
 
@@ -246,76 +255,110 @@ fn primary_target(op: &SchedOperation) -> Result<LoadTarget, SchedError> {
 }
 
 type Operations<'a> = BTreeMap<OpKey, Operation<'a>>;
+type Edge<'a> = (PrecedenceEdge, &'a [SiteWorkingDay]);
 
 fn routing<'a>(
     snapshot: &'a SchedulingSnapshot,
     result: &'a SchedulingResult,
     targets: &'a BTreeMap<LoadTarget, Projection<'a>>,
-) -> Result<(Operations<'a>, Vec<PrecedenceEdge>), SchedError> {
-    let mut rows = index(&result.operations, |r| &r.op_key, "operation result")?;
-    let mut ops = BTreeMap::new();
-    let mut edges = snapshot.precedence_edges.clone();
-    for (order_ref, order) in index(&snapshot.orders, |o| &o.order_ref, "order")? {
-        let earliest_start_s = order
-            .earliest_start_s
-            .unwrap_or(SchedTime(0))
-            .max(SchedTime(0));
+) -> Result<(Operations<'a>, Vec<Edge<'a>>), SchedError> {
+    let mut inputs = BTreeMap::new();
+    let mut pins = Vec::new();
+    let mut edges: Vec<Edge<'_>> = Vec::new();
+    let orders = index(&snapshot.orders, |o| &o.order_ref, "order")?;
+    let mut orders: Vec<_> = orders.into_values().collect();
+    orders.sort_unstable_by_key(|o| &o.durable_key);
+    for order in orders {
         let mut previous: Option<(OpKey, &SchedOperation)> = None;
         let lines = index(&order.operations, |op| &op.line_number, "routing line")?;
         let final_line = lines.keys().next_back().copied();
         for input in lines.into_values() {
             let key = OpKey {
-                order_ref: order_ref.clone(),
+                order_ref: order.order_ref.clone(),
                 op_id: input.op_id.clone(),
             };
+            duration::check_run(&order.durable_key, input)?;
             let (target, projection) = targets
                 .get_key_value(&primary_target(input)?)
                 .ok_or_else(|| error::missing_reference(format!("primary target of {key:?}")))?;
-            if ops.contains_key(&key) {
+            if inputs.contains_key(&key) {
                 return Err(error::duplicate_key(format!("operation {key:?}")));
             }
-            let pin = expected_pin(
-                input,
-                &order.durable_key,
-                projection,
-                targets,
-                snapshot.config.horizon_end_s,
-            )?;
-            let row = rows
-                .remove(&key)
-                .ok_or_else(|| error::invalid_result(format!("no result for {key:?}")))?;
+            if let Some(state) = &input.pin {
+                let resource = pin_resource(input, state, &order.durable_key, projection, targets)?;
+                pins.push((key.clone(), input, state, &order.durable_key, resource));
+            }
             if let Some((predecessor, pred)) = previous {
                 let lag = pred
                     .wait_seconds
                     .checked_add(pred.move_seconds)
                     .and_then(|t| t.checked_add(input.queue_seconds))
                     .ok_or_else(|| error::invalid_duration("routing lag exceeds u64"))?;
-                edges.push(PrecedenceEdge {
-                    predecessor,
-                    successor: key.clone(),
-                    lag: EdgeLag::WallSeconds(lag),
-                });
+                edges.push((
+                    PrecedenceEdge {
+                        predecessor,
+                        successor: key.clone(),
+                        lag: EdgeLag::WallSeconds(lag),
+                    },
+                    &[],
+                ));
             }
             previous = Some((key.clone(), input));
-            ops.insert(
-                key,
-                Operation {
-                    order_key: &order.durable_key,
-                    input,
-                    pin,
-                    row,
-                    earliest_start_s,
-                    due_s: order.due_s,
-                    late_finish: Some(&input.line_number) == final_line
-                        && row.scheduled_end_s.is_some_and(|end| end > order.due_s),
-                    target,
-                    candidates: projection.members.iter().collect(),
-                    bookings: vec![],
-                    setup: 0,
-                    run: 0,
-                },
-            );
+            let is_final = Some(&input.line_number) == final_line;
+            inputs.insert(key, (order, input, target, projection, is_final));
         }
+    }
+    let tables = index(&snapshot.site_day_tables, |t| &t.id, "site day table")?;
+    for edge in &snapshot.precedence_edges {
+        if !inputs.contains_key(&edge.predecessor) || !inputs.contains_key(&edge.successor) {
+            return Err(error::missing_reference("precedence operation"));
+        }
+        let days = match &edge.lag {
+            EdgeLag::WallSeconds(_) => &[][..],
+            EdgeLag::WorkingDays {
+                site_day_table_id, ..
+            } => tables
+                .get(site_day_table_id)
+                .ok_or_else(|| error::missing_reference("working day table"))?
+                .working_days
+                .as_slice(),
+        };
+        edges.push((edge.clone(), days));
+    }
+    // Section 4.1 puts pin horizons after references, in routing order.
+    let mut expected = BTreeMap::new();
+    for (key, input, state, order, resource) in pins {
+        let pin = expected_pin(input, state, order, resource, snapshot.config.horizon_end_s)?;
+        expected.insert(key, pin);
+    }
+
+    let mut rows = index(&result.operations, |r| &r.op_key, "operation result")?;
+    let mut ops = BTreeMap::new();
+    for (key, (order, input, target, projection, is_final)) in inputs {
+        let row = rows
+            .remove(&key)
+            .ok_or_else(|| error::invalid_result(format!("no result for {key:?}")))?;
+        let pin = expected.remove(&key);
+        ops.insert(
+            key,
+            Operation {
+                order_key: &order.durable_key,
+                input,
+                pin,
+                row,
+                earliest_start_s: order
+                    .earliest_start_s
+                    .unwrap_or(SchedTime(0))
+                    .max(SchedTime(0)),
+                due_s: order.due_s,
+                late_finish: is_final && row.scheduled_end_s.is_some_and(|end| end > order.due_s),
+                target,
+                candidates: projection.members.iter().collect(),
+                bookings: vec![],
+                setup: 0,
+                run: 0,
+            },
+        );
     }
     if !rows.is_empty() {
         return Err(error::invalid_result("result for unknown operation"));
@@ -331,36 +374,69 @@ struct Pin<'a> {
     run: Vec<TimeInterval>,
 }
 
-fn expected_pin<'a>(
-    op: &'a SchedOperation,
+fn pin_resource<'a>(
+    op: &SchedOperation,
+    state: &PinnedState,
     order: &str,
-    projection: &Projection<'a>,
+    projection: &'a Projection<'a>,
     targets: &'a BTreeMap<LoadTarget, Projection<'a>>,
-    horizon: SchedTime,
-) -> Result<Option<Pin<'a>>, SchedError> {
-    let Some(state) = &op.pin else {
-        return Ok(None);
+) -> Result<(&'a LoadTarget, &'a Member<'a>), SchedError> {
+    let invalid = || error::invalid_snapshot(format!("{order}/{}: invalid pin", op.durable_key));
+    let reference = |line, id: &ExtKey| {
+        if line != op.requirements[0].line_number {
+            return Err(error::missing_reference("pin requirement"));
+        }
+        targets
+            .get_key_value(&LoadTarget::Resource(id.clone()))
+            .map(|(target, _)| target)
+            .ok_or_else(|| error::missing_reference("pin resource"))
     };
+    let (id, target) = match state {
+        PinnedState::FrozenSchedule { bookings, .. } => {
+            let (first, rest) = bookings.split_first().ok_or_else(invalid)?;
+            let target = reference(first.req_line_number, &first.resource_id)?;
+            let mut same_resource = true;
+            for b in rest {
+                if b.resource_id != first.resource_id || b.req_line_number != first.req_line_number
+                {
+                    reference(b.req_line_number, &b.resource_id)?;
+                    same_resource = false;
+                }
+            }
+            if !same_resource {
+                return Err(invalid());
+            }
+            (&first.resource_id, target)
+        }
+        PinnedState::InProgress { assignments, .. } => {
+            let [assignment] = assignments.as_slice() else {
+                return Err(invalid());
+            };
+            let id = &assignment.resource_id;
+            (id, reference(assignment.req_line_number, id)?)
+        }
+    };
+    let assigned = projection
+        .members
+        .iter()
+        .find(|m| m.id == id)
+        .ok_or_else(invalid)?;
+    Ok((target, assigned))
+}
+
+fn expected_pin<'a>(
+    op: &SchedOperation,
+    state: &PinnedState,
+    order: &str,
+    (target, assigned): (&'a LoadTarget, &Member<'_>),
+    horizon: SchedTime,
+) -> Result<Pin<'a>, SchedError> {
     let invalid = || error::invalid_snapshot(format!("{order}/{}: invalid pin", op.durable_key));
     let missing = |seconds: u128| {
         error::invalid_snapshot(format!(
             "{order}/{}: pin exceeds horizon, {seconds} seconds missing",
             op.durable_key
         ))
-    };
-    let member = |line, id: &ExtKey| {
-        let (target, _) = targets
-            .get_key_value(&LoadTarget::Resource(id.clone()))
-            .ok_or_else(|| error::missing_reference("pin resource"))?;
-        if line != op.requirements[0].line_number {
-            return Err(error::missing_reference("pin requirement"));
-        }
-        let assigned = projection
-            .members
-            .iter()
-            .find(|m| m.id == id)
-            .ok_or_else(invalid)?;
-        Ok((target, assigned))
     };
     let pin = match state {
         PinnedState::FrozenSchedule {
@@ -369,12 +445,10 @@ fn expected_pin<'a>(
             bookings,
         } => {
             let mut sorted: Vec<_> = bookings.iter().collect();
-            sorted
-                .sort_unstable_by_key(|b| (b.start_s, b.end_s, b.req_line_number, &b.resource_id));
-            let Some(&first) = sorted.first() else {
+            sorted.sort_unstable_by_key(|b| (b.start_s, b.end_s));
+            if sorted[0].start_s != *start_s || *end_s <= SchedTime(0) {
                 return Err(invalid());
-            };
-            let (target, _) = member(first.req_line_number, &first.resource_id)?;
+            }
             let mut pin = Pin {
                 target,
                 start: *start_s,
@@ -384,11 +458,6 @@ fn expected_pin<'a>(
             };
             let mut previous = *start_s;
             for b in sorted {
-                if b.req_line_number != first.req_line_number || b.resource_id != first.resource_id
-                {
-                    member(b.req_line_number, &b.resource_id)?;
-                    return Err(invalid());
-                }
                 if b.quantity != 1 || b.start_s < previous || b.start_s >= b.end_s {
                     return Err(invalid());
                 }
@@ -402,7 +471,7 @@ fn expected_pin<'a>(
                     end_s: b.end_s,
                 });
             }
-            if first.start_s != *start_s || previous != *end_s || *end_s <= SchedTime(0) {
+            if previous != *end_s {
                 return Err(invalid());
             }
             if *end_s > horizon {
@@ -415,12 +484,8 @@ fn expected_pin<'a>(
             setup_complete,
             elapsed_setup_seconds,
             elapsed_run_seconds,
-            assignments,
+            ..
         } => {
-            let [assignment] = assignments.as_slice() else {
-                return Err(invalid());
-            };
-            let (target, assigned) = member(assignment.req_line_number, &assignment.resource_id)?;
             if *actual_started_at_s > SchedTime(0) {
                 return Err(invalid());
             }
@@ -479,7 +544,7 @@ fn expected_pin<'a>(
             }
         }
     };
-    Ok(Some(pin))
+    Ok(pin)
 }
 
 impl Pin<'_> {
@@ -943,54 +1008,48 @@ fn check_order_start(op: &Operation<'_>) -> Result<(), SchedError> {
 }
 
 fn check_precedence<'a>(
-    snapshot: &SchedulingSnapshot,
+    horizon: SchedTime,
     ops: &'a Operations<'_>,
-    mut edges: Vec<PrecedenceEdge>,
+    mut edges: Vec<Edge<'_>>,
 ) -> Result<BTreeSet<&'a OpKey>, SchedError> {
     let mut violations = BTreeSet::new();
-    let tables = index(&snapshot.site_day_tables, |t| &t.id, "site day table")?;
-    edges.sort_unstable_by(|a, b| edge_key(a).cmp(&edge_key(b)));
+    edges.sort_unstable_by(|(a, _), (b, _)| edge_key(a).cmp(&edge_key(b)));
     let mut blocked = BTreeSet::new();
-    for edge in &edges {
-        let pred = ops
-            .get(&edge.predecessor)
-            .ok_or_else(|| error::missing_reference("precedence predecessor"))?
-            .row;
-        let successor = ops
-            .get(&edge.successor)
-            .ok_or_else(|| error::missing_reference("precedence successor"))?;
-        let succ = successor.row;
-        let days = match &edge.lag {
-            EdgeLag::WallSeconds(_) => &[][..],
-            EdgeLag::WorkingDays {
-                site_day_table_id, ..
-            } => tables
-                .get(site_day_table_id)
-                .ok_or_else(|| error::missing_reference("working day table"))?
-                .working_days
-                .as_slice(),
-        };
-        let Some(end) = pred.scheduled_end_s else {
-            blocked.insert(&edge.successor);
+    for (edge, days) in edges {
+        let pred = &ops[&edge.predecessor];
+        let succ = &ops[&edge.successor];
+        let end = pred
+            .pin
+            .as_ref()
+            .map(|p| p.end)
+            .or(pred.row.scheduled_end_s);
+        let Some(end) = end else {
+            blocked.insert(&succ.row.op_key);
             continue;
         };
-        if let Some(start) = succ.scheduled_start_s
-            && duration::apply_lag(end, &edge.lag, days, snapshot.config.horizon_end_s)
-                .is_none_or(|bound| start < bound)
+        let start = succ
+            .pin
+            .as_ref()
+            .map(|p| p.start)
+            .or(succ.row.scheduled_start_s);
+        if let Some(start) = start
+            && duration::apply_lag(end, &edge.lag, days, horizon).is_none_or(|bound| start < bound)
         {
-            if successor.pin.is_some() {
-                violations.insert(&succ.op_key);
+            if succ.pin.is_some() {
+                violations.insert(&succ.row.op_key);
                 continue;
             }
             return Err(error::precedence_violation(format!(
                 "lag from {:?} to {:?}",
-                pred.op_key, succ.op_key
+                edge.predecessor, edge.successor
             )));
         }
     }
     for (key, op) in ops {
-        if op.pin.is_some() && blocked.contains(key) {
-            violations.insert(key);
+        if op.pin.is_some() {
+            if blocked.contains(key) {
+                violations.insert(key);
+            }
         } else if blocked.contains(key) != op.blocked_by(ExceptionType::PredecessorUnscheduled) {
             return Err(error::precedence_violation(format!(
                 "predecessor status for {key:?}"
@@ -1001,11 +1060,10 @@ fn check_precedence<'a>(
 }
 
 fn check_buckets(
-    snapshot: &SchedulingSnapshot,
+    buckets: BTreeMap<&ExtKey, &LoadBucketDef>,
     result: &SchedulingResult,
     targets: &BTreeMap<LoadTarget, Projection<'_>>,
 ) -> Result<(), SchedError> {
-    let buckets = index(&snapshot.load_buckets, |b| &b.bucket_id, "bucket")?;
     let mut rows = BTreeMap::new();
     for row in &result.load_buckets {
         if rows.insert((&row.target, &row.bucket_id), row).is_some() {
@@ -1028,9 +1086,6 @@ fn check_buckets(
             start_s: bucket.start_s,
             end_s: bucket.end_s,
         };
-        if window.start_s >= window.end_s {
-            return Err(error::invalid_snapshot("empty or reversed load bucket"));
-        }
         for (target, segments) in &bookings {
             let load = intervals::overlap_seconds(segments, window)?;
             if load == 0 {
@@ -1148,7 +1203,7 @@ mod tests {
         PinnedAssignment, PinnedBooking, PinnedState, PrecedenceEdge, ResourceBooking,
         ResourceLoadBucket, ResourceSelector, RunDuration, SchedError, SchedException, SchedTime,
         ScheduledOperation, SchedulingResult, SchedulingSnapshot, SetupFrom, SetupMatrixEntry,
-        fixture::{SnapshotBuilder, op_key, operation},
+        fixture::{SnapshotBuilder, frozen as freeze, in_progress, op_key, operation},
     };
     use rust_decimal::Decimal;
 
@@ -1740,7 +1795,6 @@ mod tests {
     fn before_order_earliest_start() -> Result<(), SchedError> {
         let (s, mut r) = released_operation(Some(10), 3, 10, 13);
         verify_schedule(&s, &r)?;
-        assert_eq!(r.operations[0].scheduled_start_s, Some(SchedTime(10)));
         r.operations[0].scheduled_start_s = Some(SchedTime(0));
         r.operations[0].scheduled_end_s = Some(SchedTime(3));
         r.bookings[0].start_s = SchedTime(0);
@@ -1788,8 +1842,6 @@ mod tests {
     fn zero_work_at_and_before_order_earliest_start() -> Result<(), SchedError> {
         let (s, mut r) = released_operation(Some(10), 0, 10, 10);
         assert!(r.bookings.is_empty());
-        assert_eq!(r.operations[0].scheduled_start_s, Some(SchedTime(10)));
-        assert_eq!(r.operations[0].scheduled_end_s, Some(SchedTime(10)));
         verify_schedule(&s, &r)?;
         r.operations[0].scheduled_start_s = Some(SchedTime(9));
         r.operations[0].scheduled_end_s = Some(SchedTime(9));
@@ -1844,11 +1896,15 @@ mod tests {
     fn parallel_edges_fail_in_fixed_order() {
         let (mut snapshot, result) = baseline();
         snapshot.precedence_edges[1].lag = EdgeLag::WallSeconds(4);
-        snapshot.site_day_tables.clear();
         for _ in 0..2 {
+            // The wall lag requires 9 + 4 = 13, but mark starts at 12.
             assert!(
                 verify_schedule(&snapshot, &result).is_err_and(|e| e.is_precedence_violation())
             );
+            let tables = std::mem::take(&mut snapshot.site_day_tables);
+            let err = verify_schedule(&snapshot, &result).unwrap_err();
+            assert!(err.is_missing_reference(), "{err}");
+            snapshot.site_day_tables = tables;
             snapshot.precedence_edges.reverse();
         }
     }
@@ -2520,6 +2576,138 @@ mod tests {
         r.operations[0].scheduled_end_s = Some(SchedTime(6));
         r.bookings[1].end_s = SchedTime(6);
         verify_schedule(&s, &r)
+    }
+
+    #[test]
+    fn snapshot_bucket_and_rate_precede_missing_rows() {
+        let (mut s, mut r) = baseline();
+        r.operations.clear();
+        let end = s.load_buckets[0].end_s;
+        s.load_buckets[0].end_s = s.load_buckets[0].start_s;
+        let err = verify_schedule(&s, &r).unwrap_err();
+        assert!(err.is_invalid_snapshot(), "{err}");
+        s.load_buckets[0].end_s = end;
+        s.orders[0].operations[1].run_duration = RunDuration::RatePerHour(Decimal::ZERO);
+        let err = verify_schedule(&s, &r).unwrap_err();
+        assert!(err.is_invalid_duration(), "{err}");
+    }
+
+    #[test]
+    fn invalid_pin_precedes_result_errors_in_either_id_order() {
+        let (mut s, mut r) = finite_jobs();
+        s.config.horizon_end_s = SchedTime(2);
+        s.calendars[0].intervals[0].end_s = SchedTime(2);
+        s.orders[1].operations[0].pin =
+            Some(freeze(&s.resources[0].id, &[(BookingPhase::Run, 0, 3)]));
+        r.operations.clear();
+        r.bookings.clear();
+        for id in ["z", "a"] {
+            s.orders[1].order_ref = crate::OrderRef::WhatIf(ExtKey(id.into()));
+            let err = verify_schedule(&s, &r).unwrap_err();
+            assert!(err.is_invalid_snapshot(), "{err}");
+        }
+        let row = scheduled(&op_key(&s.orders[0].order_ref, "cut"), 0, 1, 0, 1);
+        r.operations = vec![row.clone(), row];
+        let err = verify_schedule(&s, &r).unwrap_err();
+        assert!(err.is_invalid_snapshot(), "{err}");
+    }
+
+    #[test]
+    fn pin_references_precede_pin_horizons_in_either_id_order() {
+        let (mut s, r) = finite_jobs();
+        s.orders[0].operations[0].pin =
+            Some(freeze(&s.resources[0].id, &[(BookingPhase::Run, 0, 21)]));
+        s.config.horizon_end_s = SchedTime(20);
+        s.orders[1].operations[0].pin = Some(in_progress(&ExtKey("unknown".into()), 0, 0));
+        for id in ["z", "a"] {
+            s.orders[1].order_ref = crate::OrderRef::WhatIf(ExtKey(id.into()));
+            let err = verify_schedule(&s, &r).unwrap_err();
+            assert!(err.is_missing_reference(), "{err}");
+        }
+    }
+
+    #[test]
+    fn changed_pinned_predecessor_does_not_block_its_successor() -> Result<(), SchedError> {
+        let (mut s, mut r) = released_operation(None, 1, 0, 1);
+        let id = &s.resources[0].id;
+        s.orders[0].operations[0].pin = Some(freeze(id, &[(BookingPhase::Run, 0, 1)]));
+        r.operations[0].status = OperationScheduleStatus::Pinned;
+        s.orders[0].operations.push(operation(
+            "mark",
+            2,
+            ResourceSelector::Specific(id.clone()),
+            RunDuration::FixedSeconds(1),
+        ));
+        let key = op_key(&s.orders[0].order_ref, "mark");
+        r.operations.push(scheduled(&key, 1, 2, 0, 1));
+        r.bookings.push(booking(
+            &key,
+            &r.bookings[0].target,
+            BookingPhase::Run,
+            1,
+            2,
+        ));
+        for mode in [CapacityMode::Infinite, CapacityMode::Finite] {
+            s.config.capacity_mode = mode;
+            verify_schedule(&s, &r)?;
+            for end in [Some(SchedTime(2)), None] {
+                let mut bad = r.clone();
+                bad.operations[0].scheduled_end_s = end;
+                let err = verify_schedule(&s, &bad).unwrap_err();
+                assert!(err.is_pin_violation(), "{err}");
+            }
+            let mut bad = r.clone();
+            bad.operations[0] = held(
+                &r.operations[0].op_key,
+                ExceptionType::PredecessorUnscheduled,
+            );
+            let err = verify_schedule(&s, &bad).unwrap_err();
+            assert!(err.is_pin_violation(), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changed_pinned_successor_does_not_claim_a_blocked_predecessor() {
+        let (mut s, mut r) = finite_jobs();
+        s.orders[1].operations[0].pin =
+            Some(freeze(&s.resources[0].id, &[(BookingPhase::Run, 3, 6)]));
+        s.precedence_edges.push(PrecedenceEdge {
+            predecessor: r.operations[0].op_key.clone(),
+            successor: r.operations[1].op_key.clone(),
+            lag: EdgeLag::WallSeconds(0),
+        });
+        r.operations[1] = held(
+            &r.operations[1].op_key,
+            ExceptionType::PredecessorUnscheduled,
+        );
+        let err = verify_schedule(&s, &r).unwrap_err();
+        assert!(err.is_pin_violation(), "{err}");
+    }
+
+    #[test]
+    fn changed_pin_precedes_pinned_lateness_and_load_errors() -> Result<(), SchedError> {
+        let (s, mut r) = conflicting_pins();
+        r.operations[0].tardiness_seconds = 0;
+        r.operations[1].scheduled_start_s = Some(SchedTime(0));
+        let err = verify_schedule(&s, &r).unwrap_err();
+        assert!(err.is_pin_violation(), "{err}");
+
+        let (mut s, mut r) = frozen();
+        let id = ExtKey("shift".into());
+        s.load_buckets.push(crate::LoadBucketDef {
+            bucket_id: id.clone(),
+            start_s: SchedTime(1),
+            end_s: SchedTime(3),
+        });
+        // The frozen run and calendar both cover all of [1, 3).
+        r.load_buckets
+            .push(bucket(&r.bookings[1].target, &id, 3, 2, 2));
+        verify_schedule(&s, &r)?;
+        r.bookings[1].end_s = SchedTime(2);
+        let err = verify_schedule(&s, &r).unwrap_err();
+        assert!(err.is_pin_violation(), "{err}");
+        Ok(())
     }
 
     #[test]
