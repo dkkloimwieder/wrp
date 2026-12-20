@@ -305,7 +305,10 @@ async fn only_open_unfinished_work_has_dates_and_baselines(pool: PgPool) -> Test
     .execute(&pool)
     .await?;
     let data = read(&f).await?;
-    assert_eq!(data.snapshot.orders[0].due_at, SchedTime(259_200));
+    assert_eq!(
+        data.snapshot.orders[0].due_at,
+        data.snapshot.config.horizon_end_at
+    );
     assert_eq!(
         data.snapshot.orders[0].operations[0].prior_planned_start_at,
         None

@@ -22,7 +22,7 @@ pub(super) async fn load(
     let rows = sqlx::query(
         "WITH steps AS (
              SELECT w.id AS work_order_id, w.number, w.item_id, w.site_location_id, w.quantity,
-                    coalesce(w.required_completion_at, w.planned_end_at) AS due_at,
+                    w.required_completion_at AS due_at,
                     w.built_quantity, w.uom_id AS order_unit, i.uom_type_id,
                     o.id AS work_operation_id, o.number AS operation_number, o.line_number,
                     o.work_center_id, c.number AS center_number, o.bom_operation_id,
