@@ -162,8 +162,22 @@ The scheduler books the rotor and pump operations.
 By default, `run` ejects an order with invalid order or route data and continues with the other orders.
 It records each operation that still needs scheduling as `unscheduled` and reports each fault as `invalid_data`.
 An ejected order adds no bookings or load.
+If a firm planned order or planned order has no active BOM operation, it gets an order row and one message per fault.
+It gets no operation row. The extractor skips a work order with no operations left to schedule.
+
+Execution units must belong to the item's quantity family.
+Each set of requirement lines the extractor selects must have exactly one primary line.
+The limit is 2,147,483,647 seconds for setup and for run time separately.
+The extractor rounds setup time up to whole seconds and checks run time on every candidate resource.
+See [§2, point 10 of the scheduling document](docs/plan/wamn_sched_v0_8.md#2-locked-policy-decisions) for all order failures.
+
+An operation message sets both `sched_order_id` and `operation_schedule_id`.
+An order message sets only `sched_order_id`, even for a header fault on an order with operations.
+A capacity overload names a resource or group and sets neither ID.
+
 With material checks on, a peg to an ejected supply order blocks the waiting operation.
-The `material_unavailable` message names the ejected order.
+If a direct predecessor is unscheduled, the engine reports `predecessor_unscheduled`.
+Otherwise, the `material_unavailable` message names each ejected supply order.
 
 Use `--fail-fast` to stop at the first order error. Configuration, database and engine errors always fail the run.
 

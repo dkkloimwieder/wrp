@@ -117,7 +117,11 @@ The repository separates planning, database access, and migrations.
 `wamn-sched run` publishes a finite schedule without changing work orders or their operations.
 Keep ejected orders outside the snapshot. Store their unscheduled operations and `invalid_data` messages with the result.
 They add no bookings or load.
-Name ejected supplies in the `material_unavailable` message for the waiting operation.
+Set both `sched_order_id` and `operation_schedule_id` for operation messages.
+Set only `sched_order_id` for order faults, including header faults and a BOM with no active operation.
+For a capacity overload, leave both IDs null and name the resource or group.
+If a direct predecessor is unscheduled, report `predecessor_unscheduled` for the waiting operation.
+When the engine reports `material_unavailable`, name the ejected supplies in the message.
 Use `--fail-fast` to fail on the first order error. Configuration errors always fail the run.
 
 ## Conventions & Patterns

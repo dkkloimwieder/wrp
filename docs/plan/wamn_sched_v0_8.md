@@ -102,21 +102,26 @@ into UTC [start_at, end_at) intervals      SchedError>
     | Order or route tables | Order failures |
     | --- | --- |
     | `work_order`, `work_order_operation` | The order or operation unit falls outside the quantity family of the item. The extractor cannot decode `work_order.required_completion_at` or `work_order_operation.planned_start_at`. |
-    | `mrp_firm_planned_order`, `mrp_planned_order` | `release_date`, `receipt_date` or `quantity` is not finite. The stored row then uses no earliest start, the horizon end or quantity 0. An order without operations gets a run warning instead of a message. Each advisory order inherits faults in its BOM route. |
-    | `bom_operation`, `work_order_operation` | Setup time is negative, nonfinite or outside the supported range. Without `fixed_run_s`, the run rate is missing, invalid or nonpositive after truncation to six decimal places. |
+    | `production_execution_operation` | `uom_id` falls outside the quantity family of the item. The extractor reports the fault on the operation and uses zero remaining quantity, as for an invalid operation unit. A null execution unit inherits the operation unit. |
+    | `mrp_firm_planned_order`, `mrp_planned_order` | `release_date`, `receipt_date` or `quantity` is not finite. The stored row then uses no earliest start, the horizon end or quantity 0. Each advisory order inherits faults in its BOM route. If its BOM revision has no active operation, the extractor reports a fault on the order and names the BOM. |
+    | `bom_operation`, `work_order_operation` | Setup time is negative, nonfinite or above the cap after the extractor rounds it up to whole seconds. Without `fixed_run_s`, the run rate is missing, invalid or nonpositive after truncation to six decimal places. The run time exceeds the cap or the engine cannot represent it for at least one candidate. |
     | `sched_bom_operation_policy`, `sched_work_order_operation_policy` | `fixed_run_s`, `queue_s`, `move_s` or `wait_s` is negative. |
-    | `sched_bom_operation_resource_req`, `sched_work_order_operation_resource_req` | A quantity falls outside the `u32` range, or a line specifies an unknown phase or assignment policy. |
+    | `sched_bom_operation_resource_req`, `sched_work_order_operation_resource_req` | The selected set of requirements has no primary line or more than one. A quantity falls outside the `u32` range, or a line specifies an unknown phase or assignment policy. |
     | `sched_bom_operation_req_capability`, `sched_work_order_operation_req_capability` | A requirement filters by capability but selects a specific resource. |
 
-    An invalid execution unit (`production_execution_operation.uom_id`), conversion rate (`unit_of_measure.conversion_rate`) or completed quantity (`production_execution_operation.completed_quantity`) counts as a configuration failure. A null execution unit inherits the operation unit. If the extractor cannot decode the remaining quantity, the run fails. If an unstarted operation lacks a primary requirement, `schedule()` rejects the snapshot. A work center without a resource or group fails the run when the extractor needs the fallback in point 2.
+    The columns `sched_operation_schedule.setup_s` and `run_s` each have a cap of 2,147,483,647 seconds. For a `Specific` primary, the extractor checks the selected resource. For a `Group` primary, it checks every active member. It calls `sched_core::run_s` with each candidate's efficiency. If the group has no active members, it uses efficiency 1.
+
+    The database checks `unit_of_measure.conversion_rate` and `production_execution_operation.completed_quantity`. Errors in these values count as configuration failures. If the extractor cannot decode the remaining quantity, the run fails. A work center without a resource or group fails the run when the extractor needs the fallback in point 2.
 
     `Extracted.ejected_orders` holds ejected orders outside the snapshot. None of their operations, precedence edges or material inputs reach `sched-core`. `Extracted.ejected_supplies` maps each waiting operation to the durable keys of its ejected supplies.
 
     `persist()` writes the ejected orders and engine results in one transaction. In each table, the ejected rows follow the engine results in order of `durable_key` then `line_number`. `PersistSummary` includes these rows in its counts.
 
-    * One `sched_order` row keeps the usual order values.
+    * One `sched_order` row keeps the usual order values. An advisory order with no active BOM operation gets this row and its `invalid_data` messages, but no operation row.
     * Each operation that otherwise qualifies for the snapshot gets a `sched_operation_schedule` row with `status = 'unscheduled'` and `status_reason = 'invalid_data'`. Both `scheduled_start_at` and `scheduled_end_at` are null. `setup_s`, `run_s` and `late_s` are zero. The order contributes no booking or load rows.
-    * Each independent fault gets a `sched_exception_message` row with `exception_type = 'invalid_data'` and null `occur_at`. Its `operation_schedule_id` points to the faulty operation. The extractor reports each header fault once, on the first open operation by `line_number` that qualifies for the snapshot. The reason names the table, column, original value and rule. It includes the line number for a requirement.
+    * Each independent fault gets a `sched_exception_message` row with `exception_type = 'invalid_data'` and null `occur_at`. For a bad input value, the reason names the table, column, original value and rule. For a fault on a requirement line, it includes the line number. If the number of primary lines differs from one, the reason names the requirement table and gives the count.
+
+    An operation message sets both `sched_order_id` and `operation_schedule_id`. An order message sets only `sched_order_id`. Each header fault gets one message on the order, even when the order has operations. A capacity overload sets neither ID. It names a resource or group.
 
 ## 3. Core Domain Model, Time Representation & Locked Rust Types
 
@@ -132,7 +137,7 @@ into UTC [start_at, end_at) intervals      SchedError>
 
     * **Fixed elapsed duration (8h/8h on DST nights):** `start_time` + `duration_s` (1 to 86400 seconds).
 
-  * `wamn-sched` expands `shift_calendar_window` + `shift_calendar_exception` (applying `downtime > overtime > base shift`) in `mrp_planning_control.planning_timezone` via PostgreSQL `AT TIME ZONE` into sorted, coalesced, non-overlapping UTC availability intervals `[start_at, end_at)` over `[0, horizon_end_at]`, plus pre-expanded `SiteDayTable` entries and local-day/week `LoadBucketDef` UTC intervals.
+  * `wamn-sched` expands `shift_calendar_window` + `shift_calendar_exception` (applying `downtime > overtime > base shift`) in `mrp_planning_control.planning_timezone` via PostgreSQL `AT TIME ZONE` into sorted, coalesced, non-overlapping UTC availability intervals `[start_at, end_at)` over `[0, horizon_end_at]`, plus pre-expanded `SiteDayTable` entries and `LoadBucketDef` UTC intervals for each local day. The extractor clips each daily bucket to the horizon.
 
 * **Self-Contained `apply_lag` & `invert_lag`:**
 
@@ -166,8 +171,10 @@ into UTC [start_at, end_at) intervals      SchedError>
   
 
   $$
-  \max\!\Big(0,\; \text{order.earliest\_start\_at},\; \text{op.external\_material\_ready\_at},\; \max_{p \in \text{preds}(op)} \text{apply\_lag}(p.\text{end\_at},\; \text{edge.lag})\Big)
+  \max\!\Big(0,\; \text{order.earliest\_start\_at},\; m,\; \max_{p \in \text{preds}(op)} \text{apply\_lag}(p.\text{end\_at},\; \text{edge.lag})\Big)
   $$
+
+  If `material_mode == MaterialConstraintMode::On` and `op.material_status` is `MaterialStatus::ReadyAt(t)`, use $m = t$. Otherwise, omit $m$. With material constraints on, `UnknownBlocked` blocks the operation (§2, point 4).
 
 ### 3.2 Durations & `SetupFrom` Lookup
 
@@ -558,7 +565,7 @@ Canonical output ordering:
 
 ### 4.1 Validation & Precedence DAG
 
-1. Validate pre-expanded intervals (sorted, non-overlapping, `end_at > start_at`, within `[0, horizon_end_at]`), `day_start_at <= cutoff_at <= day_end_at` for every `SiteWorkingDay`, unique `load_buckets` `(start_at, end_at)` and `bucket_id`, `efficiency_factor > 0`, `RunDuration` positivity, **exactly one `is_primary = true` (`quantity == 1`) requirement per operation**, unique `req.line_number` per operation, keys unique per type, and milestone support checks (`SchedError::is_unsupported_feature`).
+1. Validate pre-expanded intervals (sorted, non-overlapping, `end_at > start_at`, within `[0, horizon_end_at]`), `day_start_at <= cutoff_at <= day_end_at` for every `SiteWorkingDay`, unique `load_buckets` `(start_at, end_at)` and `bucket_id`, `efficiency_factor > 0`, the `RunDuration` rules in §3.2, **exactly one `is_primary = true` (`quantity == 1`) requirement per operation**, unique `req.line_number` per operation, keys unique per type, and milestone support checks (`SchedError::is_unsupported_feature`).
 
    * **Keys per type (`SchedError::is_duplicate_key`):** `order_ref` and `durable_key` are unique among orders. `op_id`, `durable_key` and `line_number` are unique inside their order. For resources, groups and capabilities, `id` and `durable_key` are unique inside their own collection. Two types can use the same key, and so can operations of two orders.
 
@@ -567,6 +574,8 @@ Canonical output ordering:
    * **Checks in Finite mode:** `Direction::Backward`, `PriorityPolicy::SetupAwareDueDate` and a `setup_matrix` with rows are `SchedError::is_unsupported_feature`. Infinite mode ignores the policy and the matrix.
 
    * **Order of the checks:** capacity mode, horizon, keys, time ranges, resources and groups, `line_number` of operations, operations in canonical order, references of explicit edges, routing lag arithmetic, cycles. Inside one operation: run duration, requirement structure, milestone support, the selector reference. The first failed check decides the error.
+
+   * `FixedSeconds(0)` is valid. A rate must be positive only when `remaining_qty > 0`. At zero quantity, a rate gives zero run seconds.
 
 2. Compile intra-order `line_number` chains (`lag = WallSeconds(pred.wait_s + pred.move_s + succ.queue_s)`) + inter-order `PrecedenceEdge`s into one DAG; reject cycles via Kahn's algorithm with a readable path (`SchedError::is_precedence_cycle`).
 
@@ -716,7 +725,7 @@ Rules for these checks:
 
 ## 5. `wamn_sched` PostgreSQL Schema (Milestone 3 — Headless Persistence)
 
-> **Base Schema Note:** Targets `wamn_schema_v0_101.md` + `0002_wamn_mrp.sql`. On `mrp-poc`, Milestone 3 adds a stand-in migration for `employee`, `equipment`, `production_execution`, and `production_execution_operation`. Closed engine enums use `text CHECK`; immutable `sched_run` outputs use restrictive FKs, a `BEFORE UPDATE` transition trigger on `sched_run`, and statement-level write-once guards. The extractor rounds `run_rate` down to 6 decimal places (§3.2).
+> **Base Schema Note:** Targets `wamn_schema_v0_101.md` + `0002_wamn_mrp.sql`. On `mrp-poc`, Milestone 3 adds a stand-in migration for `employee`, `equipment`, `production_execution`, and `production_execution_operation`. Closed engine enums use `text CHECK`. Restrictive foreign keys and a `BEFORE UPDATE` transition trigger on `sched_run` protect the results. Output guards run once per insert statement and once per row on updates and deletes. The extractor rounds `run_rate` down to 6 decimal places (§3.2).
 
 `sched_run.priority_policy` and `--priority-policy` use `due_date`, `priority_due_date`, `critical_ratio` and `setup_aware_due_date`. The command defaults to `due_date`. Only `setup_aware_due_date` accepts and requires `--lookahead-s`.
 
@@ -942,15 +951,19 @@ CREATE TABLE sched_planning_control (
 
 The extractor expands shift calendars from `snapshot_at`.
 
-The results transaction writes one `sched_order` row for each snapshot order, including orders without operations, and each ejected order. The row stores the source key and the values from extraction. The `qty` column holds `SchedOrder.quantity`. The same insert and row guards protect orders and the other results once the run finishes.
+The results transaction writes one `sched_order` row for each snapshot order and each ejected order. The row stores the source key and the values from extraction. The `qty` column holds `SchedOrder.quantity`. The same insert and row guards protect orders and the other results once the run finishes.
+
+An ejected advisory order without an active BOM operation gets an order row and one `invalid_data` message per fault. It gets no operation row. The extractor skips a work order with no operations left to schedule.
 
 For a work order, the extractor takes `due_at` from `required_completion_at` and leaves `earliest_start_at` null. A null `required_completion_at` gives `due_at = horizon_end_at`. If the extractor cannot decode `required_completion_at`, it reports an order failure and uses the same fallback for the ejected order. It ignores `planned_end_at`, which is a result of planning and not a requirement.
 
 For firm planned orders and planned orders, the extractor sets `earliest_start_at` to local midnight on `release_date` and `due_at` to local midnight on `receipt_date`. Both use the planning time zone. If the release precedes `snapshot_at`, the row keeps that release time. The engine starts the order no earlier than `snapshot_at`.
 
-Each operation points to an order of the same run and keeps its source line number. Work orders use `work_order_operation_id`. Both types of planned order use `bom_operation_id`. An exception about an operation points to its schedule in the same run. A capacity overload has no operation. Only `wamn-sched` writes `invalid_data`. The engine enum `ExceptionType` excludes it.
+Each operation points to an order of the same run and keeps its source line number. Work orders use `work_order_operation_id`. Both types of planned order use `bom_operation_id`.
 
-Persistence rejects any engine result that contains an operation outside the snapshot or a message that names an order without an operation. If a source row disappears before the transaction writes the results, the foreign key fails and the transaction rolls back.
+In `sched_exception_message`, an operation message sets both `sched_order_id` and `operation_schedule_id`. The operation must belong to that order in the same run. An order message sets only `sched_order_id`. This includes header faults even when the order has operations. A capacity overload sets neither ID and names a resource or group. Only `wamn-sched` writes `invalid_data`. The engine enum `ExceptionType` excludes it.
+
+Persistence rejects any engine result that contains an operation outside the snapshot. If a source row disappears before the transaction writes the results, the foreign key fails and the transaction rolls back.
 
 ```sql
 CREATE TABLE sched_order (
@@ -995,6 +1008,7 @@ CREATE TABLE sched_operation_schedule (
     status                  text NOT NULL CHECK (status IN ('scheduled', 'unscheduled')),
     status_reason           text,
     UNIQUE (sched_run_id, id),
+    UNIQUE (sched_run_id, sched_order_id, id),
     UNIQUE (sched_order_id, line_number),
     CONSTRAINT sched_operation_schedule_source CHECK (
         (work_order_operation_id IS NULL) <> (bom_operation_id IS NULL)
@@ -1048,20 +1062,24 @@ CREATE TABLE sched_exception_message (
     id                    uuid PRIMARY KEY,
     sched_run_id          uuid NOT NULL REFERENCES sched_run(id)
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    sched_order_id        uuid,
     operation_schedule_id uuid,
     resource_id           uuid REFERENCES sched_resource(id),
     group_id              uuid REFERENCES sched_resource_group(id),
     exception_type        text NOT NULL CHECK (exception_type IN (
                               'past_due_start', 'insufficient_lead_time', 'material_delayed',
                               'material_unavailable', 'predecessor_delayed', 'predecessor_unscheduled',
-                              'capacity_constrained',
-                              'no_qualified_resource', 'no_fit_in_horizon', 'capacity_overload',
-                              'late_finish', 'invalid_data'
+                              'capacity_constrained', 'no_qualified_resource', 'no_fit_in_horizon',
+                              'capacity_overload', 'late_finish', 'invalid_data'
                           )),
     reason                text NOT NULL,
     occur_at              timestamptz,
     CHECK (resource_id IS NULL OR group_id IS NULL),
-    FOREIGN KEY (sched_run_id, operation_schedule_id) REFERENCES sched_operation_schedule(sched_run_id, id)
+    CHECK (operation_schedule_id IS NULL OR sched_order_id IS NOT NULL),
+    FOREIGN KEY (sched_run_id, sched_order_id) REFERENCES sched_order(sched_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    FOREIGN KEY (sched_run_id, sched_order_id, operation_schedule_id)
+        REFERENCES sched_operation_schedule(sched_run_id, sched_order_id, id)
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE
 );
 CREATE INDEX sched_exception_message_run_idx ON sched_exception_message (sched_run_id, operation_schedule_id);
@@ -1117,7 +1135,7 @@ CREATE INDEX sched_exception_message_run_idx ON sched_exception_message (sched_r
 
   14. Input-shuffle & UUID-replacement determinism across orders, resources, groups, capabilities, and matrix rows verifying exact canonical sort orders.
 
-  15. Read back orders, operations, bookings, loads and messages for all three order sources. Compare the stored rows with the snapshot and `SchedulingResult`. Include an order with no operations. Check that the database rejects missing parents, links to another run, duplicate sources and lines and changes to finished runs. Reject a message that names an order without an operation.
+  15. Read back orders, operations, bookings, loads and messages for all three order sources. Compare the stored rows with the snapshot and `SchedulingResult`. Include an order with no operations. Check that the database rejects missing parents, links to another run, duplicate sources and lines and changes to finished runs. Accept a message that names only the order. Reject a message that names an operation without its order or with the wrong order.
 
   16. Run a valid work order alongside one with a missing run rate and a second fault. With `fail_fast = false`, check that the run publishes the valid schedule. For the ejected order, check the unscheduled rows, both `invalid_data` faults and the absence of bookings and load. Peg a third order to the ejected order with material constraints on. Check that the waiting operation reports `material_unavailable` and the stored reason names the ejected supply order. Repeat with `fail_fast = true` and check that the run fails without result rows.
 

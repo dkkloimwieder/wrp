@@ -174,6 +174,18 @@ Use `required_completion_at` for the due date. If it is missing, use the horizon
 Ignore `planned_end_at`, which is a result of planning and not a requirement.
 Read `sched_resource_booking` for individual shift segments.
 
+In `sched_exception_message`, use `sched_order_id` to find all messages for an order in a run.
+Operation messages also set `operation_schedule_id`. Order messages, including header faults, leave it null.
+A capacity overload leaves both IDs null and names a resource or group.
+
+By default, the extractor ejects an advisory order if its BOM revision has no active operation.
+It keeps the order and one `invalid_data` message per fault, with no operation row.
+An execution unit outside the item's quantity family also causes an order failure.
+Each set of requirement lines the extractor selects must have exactly one primary line.
+The extractor rounds setup time up to whole seconds and checks run time on every candidate resource.
+The limit for each of `setup_s` and `run_s` is 2,147,483,647 seconds.
+See [§2, point 10 of the scheduling document](plan/wamn_sched_v0_8.md#2-locked-policy-decisions) for all order failures.
+
 ## Run cleanup and retention
 
 The next authoritative admission or successful timezone change marks abandoned authoritative runs `failed`.
