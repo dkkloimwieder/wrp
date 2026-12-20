@@ -167,6 +167,32 @@ For transfers between subsidiaries, the proof of concept creates one transfer or
 planned order retains the intercompany flag.
 Both the stand-in and the catalog identify the two sites on `transfer_order` without a separate intercompany flag.
 
+## Apply and assign a schedule
+
+Publication updates `authoritative_run_id` and leaves `applied_run_id` alone.
+Only [apply_schedule](../crates/wamn-sched/src/apply.rs) replaces the applied run.
+It checks the work order status, ordered and built quantities, operation inputs and execution count.
+The stand-in lacks a row version. Planned dates do not count as input changes.
+Use `required_completion_at` for the due date. If it is missing, use the horizon end.
+Ignore `planned_end_at` because apply writes it.
+
+Both commands lock `sched_planning_control` first. Lock rows in ascending UUID order within each table.
+
+- Apply locks the published and previously applied `sched_run` rows, then `work_order`, then `work_order_operation`, including closed operations.
+- Assign locks the selected `work_order` rows, then candidate `work_order_operation` rows.
+  Finally, it locks existing `production_assignment` rows for those orders in the applied run.
+- Before a run saves its results, it locks the referenced `work_order` rows, then the `work_order_operation` rows, `FOR KEY SHARE`.
+
+The stand-in has no status column on `production_assignment`, so assignments from an earlier applied run stay in place.
+`sched_assignment_record` prevents duplicates only within one run.
+When you call [assign_schedule](../crates/wamn-sched/src/assign.rs), it reads the employee and equipment from `sched_resource`.
+Each resource must keep its identity after a run.
+The assignment stores the operation start and end. Read `sched_resource_booking` for individual shift segments.
+
+Apply leaves planned dates unchanged on ejected work orders and their operations.
+The schedule does not hold the resource of a running operation on an ejected order.
+Check the extra `invalid_data` message for the resource ID when the extractor can identify it.
+
 ## Run cleanup and retention
 
 The next authoritative admission or successful timezone change marks abandoned authoritative runs `failed`.

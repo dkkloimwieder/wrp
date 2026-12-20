@@ -7,7 +7,8 @@ Material requirements planning (MRP) determines what to buy, make or move and on
 ## Status
 
 This proof of concept (POC) implements Phase 1 and Phase 2 of the [MRP document](docs/plan/wamn_mrp_v2_3.md). Phase 3 and WASM fall outside its scope. PostgreSQL tables stand in for the [WAMN base catalog](docs/plan/wamn_schema_v0_101.md).
-The workspace contains 806 tests. The [regression suite](#regression-suite) covers 29 numbered scenarios and the fixes from the first external review and its follow-up.
+The MRP [regression suite](#regression-suite) covers 29 numbered scenarios and the fixes from the first external review and its follow-up.
+Milestone 3 adds [production scheduling](docs/plan/wamn_sched_v0_8.md) with PostgreSQL and the [wamn-sched command](#the-wamn-sched-command).
 
 ## Quick start
 
@@ -126,9 +127,74 @@ Run 01a28d94-0a75-76b7-baef-2e76c542d46a  status completed  admission 0
 Planned orders 4  Requirements 7  Pegs 9  Actions 5  Warnings 0
 ```
 
+## The wamn-sched command
+
+`wamn-sched` reads `DATABASE_URL` or accepts `--database-url`.
+`run` publishes a finite schedule and prints its run ID. Publication leaves work orders and the applied schedule unchanged.
+Use `--simulation` to save a schedule without publishing it.
+Use `--mrp-run ID` to include material pegs and advisory orders from MRP.
+
+### Schedule the demo
+
+Continue in the same shell after the [quick start](#quick-start). Use `psql` to update only the scratch database.
+The demo needs run rates, a daily shift and one resource per work center.
+
+```bash
+export DATABASE_URL="postgres://wamn:wamn@127.0.0.1:55432/${demo:?Run the quick start first}"
+cargo build -p wamn-sched
+psql "$DATABASE_URL" -X -1 -v ON_ERROR_STOP=1 \
+  -c "UPDATE work_order_operation SET run_rate = 10 WHERE run_rate IS NULL" \
+  -c "UPDATE bom_operation SET run_rate = 10 WHERE run_rate IS NULL" \
+  -c "INSERT INTO shift_calendar (id, code, name) VALUES (uuidv7(), 'DAY', 'Day shift')" \
+  -c "INSERT INTO shift_calendar_window (id, shift_calendar_id, weekday, start_time, end_time)
+      SELECT uuidv7(), id, generate_series(0, 6), '08:00', '16:00' FROM shift_calendar WHERE code = 'DAY'" \
+  -c "INSERT INTO sched_resource (id, site_location_id, resource_type, work_center_id, code, name, shift_calendar_id)
+      SELECT uuidv7(), w.site_location_id, 'work_center', w.id, w.number, w.name, c.id
+      FROM work_center w CROSS JOIN shift_calendar c WHERE c.code = 'DAY'"
+mrp_run=$(psql "$DATABASE_URL" -XAtc 'SELECT authoritative_run_id FROM mrp_planning_control')
+work_order=$(psql "$DATABASE_URL" -XAtc 'SELECT id FROM work_order')
+schedule=$(wamn-sched run --snapshot-at 2026-01-05T11:00:00Z --mrp-run "$mrp_run" \
+  --fail-fast --ignore-frozen-time-fence)
+echo "$schedule"
+run_id=$(echo "$schedule" | awk '$1 == "Run" {print $2}')
+wamn-sched apply "$run_id" --strict
+wamn-sched assign "$run_id" --work-order "$work_order"
+```
+
+The scheduler books the rotor and pump operations. Only the pump has a work order, so `assign` creates one assignment.
+
+### Run options and ejected orders
+
+By default, `run` ejects an order with invalid order or route data and continues with the other orders.
+It records each operation that still needs scheduling as `unscheduled` and reports each fault as `invalid_data`.
+An ejected order adds no bookings or load. Even a running operation on that order holds no resource in the schedule.
+With material checks on, a peg to an ejected supply order blocks the waiting operation unless it has a lock.
+The `material_unavailable` message names the ejected order.
+
+Use `--fail-fast` to stop at the first order error. Configuration, database and engine errors always fail the run.
+
+By default, the scheduler freezes eligible bookings for unstarted operations that start within the site time fence.
+The fence includes `snapshot_at` and excludes `snapshot_at + frozen_time_fence_s`.
+Both planned dates must match the applied schedule. The booked resource must remain active and meet the primary requirement.
+`--ignore-frozen-time-fence` disables this automatic freeze. Explicit locks and locks on running operations still apply.
+
+### Apply and assign
+
+`apply RUN_ID` accepts only the current published finite schedule.
+It writes planned start and end times to eligible work orders and their operations.
+It skips orders with changed inputs or any unscheduled operation. Ejected orders and their operations keep their dates.
+With `--strict`, any change to captured inputs rejects the entire apply. An unscheduled operation alone still causes a skip.
+A successful apply replaces the previous applied schedule.
+
+`assign RUN_ID` creates production assignments from the current applied schedule only.
+It groups scheduled or locked operations with remaining work into one assignment per work order.
+The order and operation must remain open, and both operation dates must match the schedule.
+Repeat `--work-order UUID` to select work orders or omit it for all orders in the run.
+Retries never duplicate an operation within the same run.
+
 ## Architecture
 
-### Three stages and two crates
+### MRP stages and crates
 
 1. Extract. [wamn-mrp](crates/wamn-mrp/) reads PostgreSQL in one `REPEATABLE READ READ ONLY`
    transaction. It builds an immutable `PlanningSnapshot` and captures the firming counter.
@@ -142,6 +208,13 @@ The public function `persist::load_run` only reads results.
 A sourcing graph links items to the parts and sites that supply them. The planner visits parents before children to calculate demand. Changing the input row order leaves the plan unchanged.
 A separate dependency graph follows actual assignments, including old jobs. It carries delays back to customers without repeating supply selection.
 
+### Scheduling stages and crates
+
+[wamn-sched](crates/wamn-sched/) reads a snapshot in one read-only transaction.
+[sched-core](crates/sched-core/) schedules the operations and verifies the result.
+`wamn-sched` saves the result and ejected orders together.
+See the [adaptation notes](docs/wamn-adaptation.md#apply-and-assign-a-schedule) for lock order and stand-in limits.
+
 ### Database migrations
 
 - [0001](migrations/0001_wamn_base_standin.sql) creates the base catalog stand-ins and lookup rows for MRP.
@@ -153,7 +226,7 @@ Migration 0002 requires planning records to reference sites, including both ends
 The frozen fields on planned orders and firm planned orders must match the order type.
 Purchases need a vendor, work orders need a manufacturing revision and transfers need a distinct origin site.
 A run cannot switch between simulation and authoritative mode.
-A finished run cannot reopen. A published run can only become `superseded`.
+A finished MRP run cannot reopen. A published MRP run can only become `superseded`.
 
 Each run stores one `mrp_supply` row for each supply that a requirement, peg or message names.
 A transfer line can supply two legs. Each leg has its own row.
@@ -485,7 +558,7 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 
 ## Known limits
 
-- The plan assumes unlimited capacity, fixed lead times and one effective route. It reports delays without repeating the planning pass.
+- MRP assumes unlimited capacity, fixed lead times and one effective route. It reports delays without repeating the planning pass.
 - Retention. The engine cannot prune a terminal run with output rows. The guards protect immutable output without a blanket `DELETE` exception.
 - Future work orders. Beyond the cutoff, extraction follows hard allocations from current demand and retains the inputs of eligible production and transfer receipts. Other future reservations still withhold supply. A cancelled allocation cannot hide a required input whose gross quantity rounds to zero.
 - Needs created during planning. A reserved pump needs a motor on D2. Extraction cannot predict the

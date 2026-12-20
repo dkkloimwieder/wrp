@@ -156,8 +156,9 @@ The specification lives in `docs/plan/`.
 
 `wamn_mrp_v2_3.md` defines the engine, the `wamn_mrp` tables, and the regression table.
 `wamn_schema_v0_101.md` defines the base catalog and the operational tables that the engine reads.
+`wamn_sched_v0_8.md` defines production scheduling and the scheduling tables.
 
-The engine has three stages with a strict boundary.
+The MRP engine has three stages with a strict boundary.
 
 1. Extract. `wamn-mrp` reads Postgres in one `REPEATABLE READ READ ONLY` transaction and builds a `PlanningSnapshot`.
 2. Plan. `mrp-core` computes `plan(&PlanningSnapshot) -> Result<PlanningResult, PlanError>`.
@@ -173,10 +174,29 @@ The repository separates planning, database access, and migrations.
 
 - `crates/mrp-core/` is the pure planning library. It has no database, no network, no clock, and no async code.
 - `crates/wamn-mrp/` is the Postgres layer and the `wamn-mrp` command.
+- `crates/sched-core/` schedules operations and verifies results in memory.
+- `crates/wamn-sched/` reads scheduling inputs, stores results and provides the `wamn-sched` command.
 - `migrations/0001_wamn_base_standin.sql` creates the base catalog stand-ins and lookup rows for MRP.
 - `migrations/0002_wamn_mrp.sql` creates the MRP tables and protects the output of finished runs.
 - `migrations/0003_sched_base_standin.sql` adds the base catalog stand-ins for scheduling, including employees, equipment, assignments and production records.
 - `migrations/0004_wamn_sched.sql` creates the scheduling tables for resources, calendars, runs and results. It protects the output of finished runs.
+
+### Scheduling milestone 3
+
+`wamn-sched run` publishes a finite schedule without changing work orders or replacing the applied schedule.
+Keep ejected orders outside the snapshot. Store their unscheduled operations and `invalid_data` messages with the result.
+They add no bookings or load, even for running operations.
+Name ejected supplies in the `material_unavailable` message for the waiting operation.
+Use `--fail-fast` to fail on the first order error. Configuration errors always fail the run.
+`--ignore-frozen-time-fence` disables only automatic locks inside the site fence.
+
+`wamn-sched apply RUN_ID` writes planned dates from the current published finite run.
+Skip changed orders and orders with unscheduled operations. Keep all dates on ejected orders and their operations.
+`--strict` rejects the whole apply if any captured input changes.
+
+`wamn-sched assign RUN_ID` uses the current applied run. Repeat `--work-order UUID` to limit the scope.
+Use `sched_assignment_record` to prevent duplicate assignments within a run.
+The stand-in keeps earlier assignments. Keep each resource identity stable through assignment.
 
 ## Conventions & Patterns
 
@@ -226,6 +246,11 @@ The rule ids refer to the Pragmatic Rust Guidelines.
 - Use sqlx with runtime queries. Do not use `sqlx::query!` or other macros that need a database at build time.
 - In the stand-in tables, keep the names, types, and lookup conventions of the base catalog.
 - Take row locks in one fixed order. An MRP coordination transaction (admission, publication, firming, conversion) locks `mrp_planning_control` first. The operational stand-in transactions in `ops.rs` do not take that lock.
+- Lock `sched_planning_control` first for authoritative scheduling admission, publication, apply and assign.
+- Apply next locks `sched_run`, then `work_order`, then `work_order_operation`.
+- Assign next locks `work_order`, then `work_order_operation`, then `production_assignment`.
+- Before a run saves its results, it locks the referenced `work_order` rows, then the `work_order_operation` rows, `FOR KEY SHARE`.
+- Lock rows within each table in ascending UUID order.
 - Convert each quantity to the family base unit during extraction, before aggregation.
 - Keep the foreign keys to demand sources, supply sources and converted order headers. If a source disappears after extraction, let persistence fail.
 - In `validate_result`, reject hard pegs on free stock and planned demand that disagrees with the order type.
