@@ -682,7 +682,7 @@ Canonical output ordering:
 
 2. **Unscheduled Propagation:** The reasons and their order are those of §4.3 step 2. When `MaterialConstraintMode::On`, mark any non-pinned `UnknownBlocked` op `Unscheduled(MaterialUnavailable)`. Whenever a direct predecessor is `Unscheduled`, mark non-pinned successors `Unscheduled(PredecessorUnscheduled)`, which is the first reason in the order. This stops at a pinned operation, and the successors of a pin stay schedulable.
 
-3. **Infinite-Capacity Forward & Backward Baselines (for Root-Cause Attribution):** These are the values of Tier 1 for the same snapshot, also for a `Pool` primary. A pinned operation keeps its pinned start and end (§4.3 steps 1 to 3).
+3. **Infinite-Capacity Forward & Backward Baselines (for Root-Cause Attribution):** These are the values of Tier 1 for the same snapshot, also for a `Pool` primary. A pinned operation keeps its pinned start and end, with the one exception of §4.3 step 2 for `unconstrained_finish_s`.
 
    * Forward unconstrained baseline (`unconstrained_finish_s`, no material constraint) and forward material-constrained baseline (`material_only_finish_s`).
 
@@ -698,7 +698,7 @@ Canonical output ordering:
 
      * `PriorityEdd`: `order.priority`, then `order.due_s`.
 
-     * `CriticalRatio`: `order.due_s` divided by the work left. The work left is the setup plus run seconds of this op and of all later ops of the same order. A `Pool` primary uses its first member by `durable_key` for this sum. The ratio is computed once before the first pick. Two ratios are compared by exact `i128` cross-multiplication.
+     * `CriticalRatio`: `order.due_s` divided by the work left. The work left is the setup plus run seconds of this op and of all later ops of the same order. A `Pool` primary uses its first member by `durable_key` for this sum. A pinned later op counts with its remaining work, and a `FrozenSchedule` with the seconds of its bookings. The sum stops at `u64::MAX`. The ratio is computed once before the first pick. Two ratios are compared by exact `i128` cross-multiplication.
 
      * Equal keys of every policy are decided by `order.due_s`, then by `op_sort_key`.
 
@@ -749,7 +749,7 @@ Canonical output ordering:
 
 Rules for these checks:
 
-* **Segmentation:** Every split of a phase into bookings with the same union is accepted. Two bookings of one operation and phase must not overlap.
+* **Segmentation:** Every split of a phase into bookings with the same union is accepted, except for a `FrozenSchedule`, whose bookings match exactly. Two bookings of one operation and phase must not overlap.
 
 * **Unscheduled operations:** `NoQualifiedResource` is valid only when the group has no member or every member calendar is empty. Each unscheduled operation has exactly one exception of the type of its `blocking_reason`. The verifier does not search for a placement, so it does not test that an `UnschedulableWindow` is true or that a start is the earliest possible.
 
@@ -1154,7 +1154,7 @@ crates/sched-core/
 * **Validation & Input:** `is_unsupported_feature`, `is_precedence_cycle`, `is_invalid_snapshot`, `is_duplicate_key`, `is_missing_reference`, `is_invalid_duration`.
 * **Verification (`verify_schedule`):** `is_concurrency_violation`, `is_calendar_violation`, `is_idle_time_violation`, `is_capability_violation`, `is_precedence_violation`, `is_material_violation`, `is_setup_violation`, `is_pin_violation`, `is_load_bucket_mismatch`, `is_missing_exception`, `is_invalid_result`.
 
-  * `is_concurrency_violation`: two operations that hold one resource at the same time in Finite mode, except two pins with their `PinnedOverlap` exceptions.
+  * `is_concurrency_violation`: in Finite mode, two operations that hold one resource at the same time, except two pins with their `PinnedOverlap` exceptions. Also two overlapping bookings of one non-pinned operation.
 
   * `is_pin_violation`: a pinned operation whose status, start, end, setup seconds, run seconds or bookings differ from its pin.
 
@@ -1164,7 +1164,7 @@ crates/sched-core/
 
   * `is_capability_violation`: also a wrong booking target.
 
-  * `is_setup_violation`: also a wrong setup or run duration, a wrong phase order, and overlapping bookings of one operation and phase.
+  * `is_setup_violation`: also a wrong setup or run duration, a wrong phase order, and, in Infinite mode, overlapping bookings of one operation and phase.
 
   * `is_load_bucket_mismatch`: a missing, surplus or wrong load row.
 
