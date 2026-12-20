@@ -358,6 +358,35 @@ fn scenario_02_overload_and_tardy_forward_fallback() -> Result<(), SchedError> {
 }
 
 #[test]
+fn scenario_07_rejects_cutoff_before_the_selected_day() {
+    let outcomes = [0, 1].map(|days| {
+        let (mut b, saw) = shop(50);
+        let table = b.site_day_table("receiving", &[(0, 10, 5), (20, 30, 15), (40, 50, 45)]);
+        let parts = b.order("a", 50, [fixed("cut", 1, &saw, 12)]);
+        let goods = b.order("b", 50, [fixed("pack", 1, &saw, 1)]);
+        b.edge(
+            op_key(&parts, "cut"),
+            op_key(&goods, "pack"),
+            EdgeLag::WorkingDays {
+                site_day_table_id: table,
+                days,
+            },
+        );
+        let input = b.build();
+        schedule(&input).map(|result| {
+            assert!(verify_schedule(&input, &result).is_ok());
+            windows(&result)
+        })
+    });
+    assert!(
+        outcomes
+            .iter()
+            .all(|r| matches!(r, Err(e) if e.is_invalid_snapshot())),
+        "days 0 and 1: {outcomes:?}"
+    );
+}
+
+#[test]
 fn scenario_07_saturday_overtime_to_monday_then_past_tuesday_holiday() -> Result<(), SchedError> {
     let (mut b, saw) = shop(60);
     // Ten seconds per model day. Friday, Monday and Wednesday receive goods.

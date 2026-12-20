@@ -234,10 +234,14 @@ fn check_times(view: &Validated<'_>, horizon: SchedTime) -> Result<(), SchedErro
                 "working days must be positive, ordered and disjoint",
             ));
         }
-        // Inverting a working-day lag requires feasible cutoffs to form a prefix.
-        if !table.working_days.is_sorted_by_key(|day| day.cutoff_s) {
+        // Ordered, disjoint days make in-range cutoffs nondecreasing.
+        if table
+            .working_days
+            .iter()
+            .any(|day| !(day.day_start_s..=day.day_end_s).contains(&day.cutoff_s))
+        {
             return Err(error::invalid_snapshot(
-                "working-day cutoffs must be nondecreasing",
+                "working-day cutoff must be within its day, including both endpoints",
             ));
         }
     }
@@ -694,9 +698,34 @@ mod tests {
     #[test]
     fn nonempty_days() {
         assert!(
-            reject(|s| s.site_day_tables[0].working_days[1].day_end_s = SchedTime(10))
-                .is_invalid_snapshot()
+            reject(|s| {
+                let day = &mut s.site_day_tables[0].working_days[1];
+                day.day_end_s = day.day_start_s;
+                day.cutoff_s = day.day_start_s;
+            })
+            .is_invalid_snapshot()
         );
+    }
+
+    #[test]
+    fn cutoff_before_day_start() {
+        let mut b = SnapshotBuilder::default();
+        b.site_day_table("days", &[(0, 10, 5), (20, 30, 15), (40, 50, 45)]);
+        assert!(validate(&b.build()).is_err_and(|e| e.is_invalid_snapshot()));
+    }
+
+    #[test]
+    fn cutoff_after_day_end() {
+        let mut b = SnapshotBuilder::default();
+        b.site_day_table("days", &[(0, 10, 5), (20, 30, 31), (40, 50, 45)]);
+        assert!(validate(&b.build()).is_err_and(|e| e.is_invalid_snapshot()));
+    }
+
+    #[test]
+    fn cutoff_at_either_day_boundary() {
+        let mut b = SnapshotBuilder::default();
+        b.site_day_table("days", &[(0, 10, 10), (10, 20, 10)]);
+        assert!(validate(&b.build()).is_ok());
     }
 
     #[test]
@@ -708,6 +737,11 @@ mod tests {
 
         // The repeated cutoff precedes the third day's start.
         s.site_day_tables[0].working_days[2].cutoff_s = SchedTime(18);
+        assert!(validate(&s).is_err_and(|e| e.is_invalid_snapshot()));
+
+        // Equal cutoffs are valid at the shared boundary.
+        s.site_day_tables[0].working_days[1].cutoff_s = SchedTime(20);
+        s.site_day_tables[0].working_days[2].cutoff_s = SchedTime(20);
         assert!(validate(&s).is_ok());
     }
 
