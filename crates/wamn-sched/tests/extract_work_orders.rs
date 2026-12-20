@@ -1,0 +1,376 @@
+mod common;
+
+use common::{Fixture, SchedFixture, at};
+use rust_decimal::Decimal;
+use sched_core::{
+    Continuity, ExtKey, MaterialStatus, OrderRef, RequirementPhase, ResourceSelector, RunDuration,
+    SchedTime, schedule,
+};
+use sqlx::{AssertSqlSafe, PgPool};
+use uuid::Uuid;
+use wamn_sched::{Extracted, extract};
+
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+async fn job(pool: &PgPool) -> sqlx::Result<(Fixture, Uuid, Uuid)> {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("part").await?;
+    let wo = f.work_order("WO", item, 36, 5, -1, 2).await?;
+    sqlx::query("UPDATE work_order_operation SET run_rate = 12.34567899, setup_time = 2.01")
+        .execute(pool)
+        .await?;
+    Ok((f, item, wo.operation))
+}
+
+async fn read(f: &Fixture) -> Result<Extracted, wamn_sched::Error> {
+    extract(&f.pool, &SchedFixture { base: f }.options()).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn default_policy_cuts_rate_and_prefers_group_over_resource(pool: PgPool) -> TestResult {
+    let (f, _, id) = job(&pool).await?;
+    let s = SchedFixture { base: &f };
+    let r = s
+        .resource(
+            "center",
+            s.calendar("shift").await?,
+            "work_center",
+            Some(f.site.work_center),
+        )
+        .await?;
+    sqlx::query("UPDATE sched_resource SET active = false")
+        .execute(&pool)
+        .await?;
+    let data = read(&f).await?;
+    assert_eq!(data.snapshot.orders.len(), 1);
+    let order = &data.snapshot.orders[0];
+    assert_eq!(order.durable_key, "work:test-WO");
+    assert_eq!(order.priority, 0);
+    assert_eq!(order.earliest_start_s, None);
+    let op = &order.operations[0];
+    assert_eq!(op.op_id.0, id.to_string());
+    assert_eq!(op.durable_key, "test-WO-10");
+    assert_eq!(op.base_setup_seconds, 3);
+    assert_eq!(
+        op.run_duration,
+        RunDuration::RatePerHour(Decimal::new(12_345_678, 6))
+    );
+    assert!(!op.setup_interruptible && op.run_interruptible);
+    assert_eq!(
+        (op.queue_seconds, op.move_seconds, op.wait_seconds),
+        (0, 0, 0)
+    );
+    assert_eq!(op.material_status, MaterialStatus::NotRequired);
+    assert_eq!(op.pin, None);
+    let req = &op.requirements[0];
+    assert!(req.is_primary);
+    assert_eq!(req.quantity, 1);
+    assert_eq!(req.phase, RequirementPhase::SetupAndRun);
+    assert_eq!(req.continuity, Continuity::SameInstance);
+    assert_eq!(
+        req.selector,
+        ResourceSelector::Specific(ExtKey(r.to_string()))
+    );
+    schedule(&data.snapshot)?;
+    // The fraction is smaller than Decimal can hold.
+    sqlx::query("UPDATE work_order_operation SET setup_time = 1.00000000000000000000000000001")
+        .execute(&pool)
+        .await?;
+    let g = s.group("pool", Some(f.site.work_center)).await?;
+    let data = read(&f).await?;
+    assert_eq!(data.snapshot.orders[0].operations[0].base_setup_seconds, 2);
+    assert_eq!(
+        data.snapshot.orders[0].operations[0].requirements[0].selector,
+        ResourceSelector::Pool {
+            group_id: ExtKey(g.to_string()),
+            required_capabilities: vec![]
+        }
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn work_order_replaces_the_whole_bom_policy_and_requirement_set(pool: PgPool) -> TestResult {
+    let (f, item, op) = job(&pool).await?;
+    let bom = f.bom("route", item).await?;
+    let s = SchedFixture { base: &f };
+    let group = s.group("crew", None).await?;
+    sqlx::query("UPDATE work_order_operation SET bom_operation_id = $1")
+        .bind(bom.operation)
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO sched_bom_operation_policy
+        (bom_operation_id, fixed_run_seconds, setup_interruptible, run_interruptible, queue_seconds, move_seconds, wait_seconds)
+        VALUES ($1, 0, true, false, 3, 4, 5)")
+        .bind(bom.operation).execute(&pool).await?;
+    sqlx::query(
+        "INSERT INTO sched_bom_operation_resource_req
+        (id, bom_operation_id, line_number, group_id, is_primary, phase, quantity, continuity)
+        VALUES (uuidv7(), $1, 7, $2, true, 'setup_and_run', 1, 'same_instance'),
+               (uuidv7(), $1, 9, $2, false, 'setup_only', 2, 'any_qualified_per_segment')",
+    )
+    .bind(bom.operation)
+    .bind(group)
+    .execute(&pool)
+    .await?;
+    let snap = read(&f).await?.snapshot;
+    assert_eq!(snap.orders.len(), 1);
+    let route = &snap.orders[0].operations[0];
+    assert_eq!(route.run_duration, RunDuration::FixedSeconds(0));
+    assert!(route.setup_interruptible && !route.run_interruptible);
+    assert_eq!(
+        (route.queue_seconds, route.move_seconds, route.wait_seconds),
+        (3, 4, 5)
+    );
+    assert_eq!(route.requirements.len(), 2);
+    let secondary = &route.requirements[1];
+    assert_eq!((secondary.line_number, secondary.quantity), (9, 2));
+    assert_eq!(secondary.phase, RequirementPhase::SetupOnly);
+    assert_eq!(secondary.continuity, Continuity::AnyQualifiedPerSegment);
+    assert!(schedule(&snap).is_err_and(|e| e.is_unsupported_feature()));
+
+    sqlx::query(
+        "INSERT INTO sched_work_order_operation_policy (work_order_operation_id, wait_seconds)
+                 VALUES ($1, 8)",
+    )
+    .bind(op)
+    .execute(&pool)
+    .await?;
+    let req: Uuid = sqlx::query_scalar(
+        "INSERT INTO sched_work_order_operation_resource_req
+        (id, work_order_operation_id, line_number, group_id, is_primary)
+        VALUES (uuidv7(), $1, 1, $2, true) RETURNING id",
+    )
+    .bind(op)
+    .bind(group)
+    .fetch_one(&pool)
+    .await?;
+    let cap: Uuid = sqlx::query_scalar(
+        "INSERT INTO sched_capability VALUES (uuidv7(), 'cut', 'Cut') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query("INSERT INTO sched_work_order_operation_req_capability VALUES ($1, $2)")
+        .bind(req)
+        .bind(cap)
+        .execute(&pool)
+        .await?;
+    let snap = read(&f).await?.snapshot;
+    let route = &snap.orders[0].operations[0];
+    assert_eq!(
+        route.run_duration,
+        RunDuration::RatePerHour(Decimal::new(12_345_678, 6))
+    );
+    assert!(!route.setup_interruptible && route.run_interruptible);
+    assert_eq!(
+        (route.queue_seconds, route.move_seconds, route.wait_seconds),
+        (0, 0, 8)
+    );
+    assert_eq!(route.requirements.len(), 1);
+    assert_eq!(
+        route.requirements[0].selector,
+        ResourceSelector::Pool {
+            group_id: ExtKey(group.to_string()),
+            required_capabilities: vec![ExtKey(cap.to_string())]
+        }
+    );
+    assert!(schedule(&snap).is_err_and(|e| e.is_unsupported_feature()));
+
+    // Specific has no place to store a capability filter.
+    let tool = s
+        .resource("tool", s.calendar("shift").await?, "tooling", None)
+        .await?;
+    sqlx::query(
+        "UPDATE sched_work_order_operation_resource_req
+                 SET group_id = NULL, resource_id = $1 WHERE id = $2",
+    )
+    .bind(tool)
+    .bind(req)
+    .execute(&pool)
+    .await?;
+    let err = read(&f).await.err().ok_or("lost a capability filter")?;
+    assert!(err.to_string().contains("test-WO-10"));
+    assert!(err.to_string().contains("capability"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn bad_duration_and_missing_resource_identify_operation(pool: PgPool) -> TestResult {
+    let (f, _, _) = job(&pool).await?;
+    let err = read(&f).await.err().ok_or("accepted missing resource")?;
+    assert!(err.is_missing_resource());
+    assert!(err.to_string().contains("test-WO-10"));
+    assert!(err.to_string().contains("test-site-center"));
+    SchedFixture { base: &f }
+        .group("pool", Some(f.site.work_center))
+        .await?;
+    for change in [
+        "run_rate = NULL",
+        "run_rate = 0.0000009",
+        "run_rate = 1, setup_time = -0.1",
+    ] {
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE work_order_operation SET {change}"
+        )))
+        .execute(&pool)
+        .await?;
+        let err = read(&f).await.err().ok_or("accepted invalid duration")?;
+        assert!(err.is_invalid_duration());
+        assert!(err.to_string().contains("work:test-WO"));
+        assert!(err.to_string().contains("test-WO-10"));
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn progress_is_measured_in_the_operation_unit(pool: PgPool) -> TestResult {
+    let (f, _, op) = job(&pool).await?;
+    SchedFixture { base: &f }
+        .group("pool", Some(f.site.work_center))
+        .await?;
+    sqlx::query("UPDATE work_order_operation SET uom_id = $1, quantity = NULL")
+        .bind(f.case)
+        .execute(&pool)
+        .await?;
+    let data = read(&f).await?;
+    assert_eq!(data.work_order_inputs.len(), 1);
+    // 36 each = 3 cases. Built 5 / 12 rounds up to 0.416667 cases.
+    assert_eq!(
+        data.snapshot.orders[0].operations[0].remaining_qty,
+        Decimal::new(2_583_333, 6)
+    );
+    sqlx::query(
+        "WITH e AS (INSERT INTO production_execution (number, site_location_id)
+                 VALUES ('run', $1) RETURNING id)
+                 INSERT INTO production_execution_operation
+                 (production_execution_id, line_number, number, work_order_operation_id,
+                  work_center_id, completed_quantity, uom_id)
+                 SELECT e.id, i, 'run-' || i, $2, $3, qty, unit FROM e CROSS JOIN
+                 (VALUES (1, 6, $4::uuid), (2, 1, NULL)) AS v(i,qty,unit) ORDER BY i",
+    )
+    .bind(f.site.id)
+    .bind(op)
+    .bind(f.site.work_center)
+    .bind(f.uom)
+    .execute(&pool)
+    .await?;
+    let data = read(&f).await?;
+    let baseline = &data.work_order_inputs[0];
+    let order = &data.snapshot.orders[0];
+    assert_eq!(
+        order.order_ref,
+        OrderRef::WorkOrder(ExtKey(baseline.work_order_id.to_string()))
+    );
+    assert_eq!(baseline.quantity, Decimal::from(36));
+    assert_eq!(baseline.built_quantity, Decimal::from(5));
+    assert_eq!(baseline.exec_count, 2);
+    // The 6 each and 1 case completed exceed the 5 each built.
+    assert_eq!(order.operations[0].remaining_qty, Decimal::new(15, 1));
+    let (wrong, _) = f.units("weight").await?;
+    sqlx::query("UPDATE production_execution_operation SET uom_id = $1")
+        .bind(wrong)
+        .execute(&pool)
+        .await?;
+    assert!(
+        read(&f)
+            .await
+            .is_err_and(|e| e.is_wrong_uom() && e.to_string().contains("test-WO-10"))
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_open_unfinished_work_has_dates_and_baselines(pool: PgPool) -> TestResult {
+    let (mut f, item, _) = job(&pool).await?;
+    SchedFixture { base: &f }
+        .group("pool", Some(f.site.work_center))
+        .await?;
+    f.work_order("done", item, 1, 2, 0, 2).await?;
+    f.operation_status = "closed";
+    f.work_order("closed", item, 1, 0, 0, 2).await?;
+    f.operation_status = "open";
+    f.order_status = "closed";
+    f.work_order("archived", item, 1, 0, 0, 2).await?;
+    sqlx::query("UPDATE work_order SET planned_end_at = $1")
+        .bind(at(3))
+        .execute(&pool)
+        .await?;
+    let data = read(&f).await?;
+    assert_eq!(data.work_order_inputs.len(), 1);
+    assert_eq!(data.snapshot.orders.len(), 1);
+    let order = &data.snapshot.orders[0];
+    assert_eq!(order.due_s, SchedTime(172_800));
+    assert_eq!(
+        order.operations[0].prior_planned_start_s,
+        Some(SchedTime(-86_400))
+    );
+    sqlx::raw_sql(
+        "UPDATE work_order SET required_completion_at = NULL;
+                   UPDATE work_order_operation SET planned_start_at = NULL;",
+    )
+    .execute(&pool)
+    .await?;
+    let data = read(&f).await?;
+    assert_eq!(data.snapshot.orders[0].due_s, SchedTime(259_200));
+    assert_eq!(
+        data.snapshot.orders[0].operations[0].prior_planned_start_s,
+        None
+    );
+    sqlx::query("UPDATE work_order SET planned_end_at = NULL")
+        .execute(&pool)
+        .await?;
+    assert_eq!(read(&f).await?.snapshot.orders[0].due_s, SchedTime(345_600));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn digest_tracks_closed_operations_but_ignores_planned_dates(pool: PgPool) -> TestResult {
+    let (f, item, _) = job(&pool).await?;
+    SchedFixture { base: &f }
+        .group("pool", Some(f.site.work_center))
+        .await?;
+    let bom = f.bom("route", item).await?;
+    sqlx::query(
+        "INSERT INTO work_order_operation
+        (work_order_id, line_number, number, type_id, status_id, work_center_id)
+        SELECT work_order_id, 20, 'old', type_id,
+        (SELECT id FROM work_order_operation_status WHERE code = 'closed'), work_center_id
+        FROM work_order_operation ORDER BY id",
+    )
+    .execute(&pool)
+    .await?;
+    let data = read(&f).await?;
+    assert_eq!(data.work_order_inputs.len(), 1);
+    assert_eq!(data.snapshot.orders[0].operations.len(), 1);
+    let mut hash = data.work_order_inputs[0].ops_hash.clone();
+    assert_eq!(hash.len(), 32);
+    let second = f.site("second", f.site.subsidiary, 127).await?;
+    for change in [
+        "id = uuidv7()".to_owned(),
+        "line_number = 21".into(),
+        "status_id = (SELECT id FROM work_order_operation_status WHERE code = 'bypassed')".into(),
+        format!("work_center_id = '{}'", second.work_center),
+        "quantity = 8".into(),
+        format!("uom_id = '{}'", f.case),
+        "setup_time = 9".into(),
+        "run_rate = 3".into(),
+        format!("bom_operation_id = '{}'", bom.operation),
+    ] {
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE work_order_operation SET {change} WHERE number = 'old'"
+        )))
+        .execute(&pool)
+        .await?;
+        let data = read(&f).await?;
+        let next = &data.work_order_inputs[0].ops_hash;
+        assert_ne!(&hash, next, "{change}");
+        hash.clone_from(next);
+    }
+    sqlx::query("UPDATE work_order_operation SET planned_start_at = $1, planned_end_at = $2")
+        .bind(at(1))
+        .bind(at(3))
+        .execute(&pool)
+        .await?;
+    assert_eq!(read(&f).await?.work_order_inputs[0].ops_hash, hash);
+    Ok(())
+}

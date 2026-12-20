@@ -96,20 +96,14 @@ pub(crate) fn unusable_mrp_run(id: Uuid, status: String) -> Error {
     capture(Kind::UnusableMrpRun(id, status))
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Used by the site and resource loaders.")
-)]
 pub(crate) fn missing_calendar(entity: &'static str, code: &str) -> Error {
     capture(Kind::MissingCalendar(entity, code.into()))
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "Used by the operation loader."))]
 pub(crate) fn missing_resource(operation: &str, work_center: &str) -> Error {
     capture(Kind::MissingResource(operation.into(), work_center.into()))
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "Used by the operation loader."))]
 pub(crate) fn invalid_duration(order: &str, operation: &str, reason: impl Into<String>) -> Error {
     capture(Kind::InvalidDuration(
         order.into(),
@@ -118,23 +112,14 @@ pub(crate) fn invalid_duration(order: &str, operation: &str, reason: impl Into<S
     ))
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Used by the work order loader.")
-)]
 pub(crate) fn wrong_uom(order: &str, operation: &str) -> Error {
     capture(Kind::WrongUom(order.into(), operation.into()))
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Used by the work order loader.")
-)]
 pub(crate) fn quantity(context: impl fmt::Display) -> Error {
     capture(Kind::Quantity(context.to_string()))
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "Used by catalog loaders."))]
 pub(crate) fn unknown(entity: &'static str, value: impl fmt::Display) -> Error {
     capture(Kind::Unknown(entity, value.to_string()))
 }

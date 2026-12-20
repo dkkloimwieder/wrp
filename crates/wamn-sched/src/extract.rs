@@ -7,7 +7,7 @@ mod operations;
 mod resources;
 mod running;
 mod sites;
-mod work_orders;
+pub(crate) mod work_orders;
 
 use std::collections::BTreeMap;
 
@@ -161,10 +161,11 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
         work_order_inputs: Vec::new(),
         warnings: Vec::new(),
     };
-    resources::load(&mut tx, clock, &mut data.snapshot).await?;
-    work_orders::load(&mut tx, clock, &mut orders, &mut data).await?;
+    let centers = resources::load(&mut tx, clock, &mut data.snapshot).await?;
+    let routes = operations::load(&mut tx, centers).await?;
+    work_orders::load(&mut tx, clock, &routes, &mut orders, &mut data).await?;
     if let Some(run) = options.mrp_run_id {
-        advisory::load(&mut tx, clock, run, &mut orders, &mut data).await?;
+        advisory::load(&mut tx, clock, run, &routes, &mut orders, &data).await?;
     }
     running::pin(&mut tx, clock, &mut orders, &mut data).await?;
     calendars::clip(&mut data.snapshot.calendars, horizon_end_s);

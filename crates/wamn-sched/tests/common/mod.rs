@@ -173,4 +173,17 @@ impl SchedFixture<'_> {
             .await?
             .snapshot)
     }
+
+    /// Schedules four days from midnight UTC.
+    pub fn options(&self) -> wamn_sched::ExtractOptions {
+        wamn_sched::ExtractOptions {
+            as_of_at: snapshot_at(),
+            horizon_end_at: at(4),
+            capacity_mode: sched_core::CapacityMode::Finite,
+            direction: sched_core::Direction::Forward,
+            material_mode: sched_core::MaterialConstraintMode::Off,
+            dispatch_policy: sched_core::DispatchPolicy::Edd,
+            mrp_run_id: None,
+        }
+    }
 }
