@@ -6,7 +6,7 @@
 //!    least zero) before checking status, tardiness and reason agreement,
 //!    bookings, calendar coverage, continuity, phase order and envelope.
 //! 3. Edge precedence, then material, then pool availability and durations.
-//! 4. Sparse load rows, then overloads and direct lateness reports.
+//! 4. Sparse load rows, then the full multiset of exceptions.
 //!
 //! Use identity order for lookups and checks, routing line order within
 //! each input order, and phase then time within each operation. Explicit
@@ -34,12 +34,13 @@ use crate::{
 /// phase unions, continuity, envelopes, durations and blocking constraints
 /// (C1–C5), accepting equivalent disjoint segments. One pool member must
 /// cover both phases, satisfy placement and match the reported run seconds.
-/// Recompute sparse bucket sums over all members and compare overloads by
-/// target and timestamp with multiplicity (C10–C13).
-/// Check late finishes, overdue starts and agreement between scheduled
-/// tardiness, blocking reason and root-cause exception (C6–C9). Match these
-/// exceptions by type, order and operation. Do not recompute latest finishes,
-/// tardiness amounts or root causes. Skip contention, pins and reason text.
+/// Reject material unavailability as a blocking reason when material
+/// constraints are off. Check scheduled tardiness against the reported
+/// root cause and recompute sparse bucket sums (C6–C11).
+/// Match late finishes, overdue starts, blocking reasons and overloads
+/// by type, order, operation, target, timestamp and count (C12–C13).
+/// Ignore reason text. Do not recompute latest finishes, tardiness amounts
+/// or root causes, or search for a feasible placement.
 ///
 /// # Errors
 ///
@@ -66,17 +67,21 @@ pub(crate) fn verify_schedule(
         op.check_placement(snapshot.config.horizon_end_s)?;
     }
     check_precedence(snapshot, &ops, edges)?;
-    if snapshot.config.material_mode == MaterialConstraintMode::On {
-        for op in ops.values() {
+    for op in ops.values() {
+        if snapshot.config.material_mode == MaterialConstraintMode::On {
             op.check_material()?;
+        } else if op.blocked_by(ExceptionType::MaterialUnavailable) {
+            return Err(error::invalid_result(format!(
+                "material unavailable with material constraints off for {:?}",
+                op.row.op_key
+            )));
         }
     }
     for op in ops.values() {
         op.check_work()?;
     }
     check_buckets(snapshot, result, &targets)?;
-    check_overloads(result)?;
-    check_lateness(&ops, result)
+    check_exceptions(&ops, result)
 }
 
 fn index<'a, T, K: Ord>(
@@ -663,67 +668,58 @@ fn check_buckets(
     Ok(())
 }
 
-fn check_overloads(result: &SchedulingResult) -> Result<(), SchedError> {
-    let mut expected: Vec<_> = result
-        .load_buckets
-        .iter()
-        .filter(|row| row.load_seconds > row.capacity_seconds)
-        .map(|row| (Some(&row.target), Some(row.bucket_start_s)))
-        .collect();
+fn check_exceptions(ops: &Operations<'_>, result: &SchedulingResult) -> Result<(), SchedError> {
+    use ExceptionType::{CapacityOverload, LateFinish, NoQualifiedResource, OverdueStart};
+
+    let mut expected = Vec::new();
+    for (key, op) in ops {
+        let mut report = |kind, target, time| {
+            expected.push((kind, Some(&key.order_ref), Some(key), target, time));
+        };
+        if op.late_finish {
+            report(LateFinish, None, op.row.scheduled_end_s);
+        }
+        // primary_target rejects pins before this check.
+        if let Some(start) = op.input.prior_planned_start_s
+            && start < SchedTime(0)
+        {
+            report(OverdueStart, None, Some(start));
+        }
+        if let Some(reason) = op.row.blocking_reason {
+            let target = (reason == NoQualifiedResource).then_some(op.target);
+            // Placement checked that unscheduled rows have no finish time.
+            report(reason, target, op.row.scheduled_end_s);
+        }
+    }
+    for row in &result.load_buckets {
+        if row.load_seconds > row.capacity_seconds {
+            expected.push((
+                CapacityOverload,
+                None,
+                None,
+                Some(&row.target),
+                Some(row.bucket_start_s),
+            ));
+        }
+    }
     let mut actual: Vec<_> = result
         .exceptions
         .iter()
-        .filter(|e| e.exception_type == ExceptionType::CapacityOverload)
-        .map(|e| (e.target.as_ref(), e.timestamp_s))
+        .map(|e| {
+            (
+                e.exception_type,
+                e.order_ref.as_ref(),
+                e.op_key.as_ref(),
+                e.target.as_ref(),
+                e.timestamp_s,
+            )
+        })
         .collect();
+    // Distinct overloaded buckets can share a target and start time.
     expected.sort_unstable();
     actual.sort_unstable();
     if expected != actual {
-        return Err(error::missing_exception(
-            "overloads differ by target, time or count",
-        ));
-    }
-    Ok(())
-}
-
-fn check_lateness(ops: &Operations<'_>, result: &SchedulingResult) -> Result<(), SchedError> {
-    use ExceptionType::{LateFinish, OverdueStart};
-
-    // Each expected triple occurs once. Removing it also detects extra copies.
-    let mut expected = BTreeSet::new();
-    for (key, op) in ops {
-        let mut report = |kind| expected.insert((kind, Some(&key.order_ref), Some(key)));
-        if op.late_finish {
-            report(LateFinish);
-        }
-        // primary_target rejects pins before this check.
-        if op
-            .input
-            .prior_planned_start_s
-            .is_some_and(|start| start < SchedTime(0))
-        {
-            report(OverdueStart);
-        }
-        if op.row.status == OperationScheduleStatus::Scheduled
-            && let Some(reason) = op.row.blocking_reason
-        {
-            report(reason);
-        }
-    }
-    for exception in &result.exceptions {
-        let kind = exception.exception_type;
-        if (matches!(kind, LateFinish | OverdueStart) || is_root_cause(kind))
-            && !expected.remove(&(
-                kind,
-                exception.order_ref.as_ref(),
-                exception.op_key.as_ref(),
-            ))
-        {
-            return Err(error::missing_exception("unexpected lateness exception"));
-        }
-    }
-    if !expected.is_empty() {
-        return Err(error::missing_exception("missing lateness exception"));
+        return Err(error::missing_exception("exception fields or count differ"));
     }
     Ok(())
 }
@@ -820,6 +816,13 @@ mod tests {
             target: None,
             timestamp_s: None,
             reason: String::new(),
+        }
+    }
+
+    fn timed(key: &OpKey, exception_type: ExceptionType, seconds: i64) -> SchedException {
+        SchedException {
+            timestamp_s: Some(SchedTime(seconds)),
+            ..blocked(key, exception_type)
         }
     }
 
@@ -1177,6 +1180,28 @@ mod tests {
     }
 
     #[test]
+    fn material_unavailable_requires_material_mode_on() -> Result<(), SchedError> {
+        for empty in [true, false] {
+            let (mut snapshot, mut result) = pool_run(&[(0, 6)], &[]);
+            if empty {
+                snapshot.resource_groups[0].member_resource_ids.clear();
+            }
+            snapshot.config.material_mode = MaterialConstraintMode::On;
+            snapshot.orders[0].operations[0].material_status = MaterialStatus::UnknownBlocked;
+            let key = &result.bookings[0].op_key;
+            let reason = ExceptionType::MaterialUnavailable;
+            result.operations[0] = held(key, reason);
+            result.operations[0].run_seconds = 6;
+            result.exceptions.push(blocked(key, reason));
+            result.bookings.clear();
+            verify_schedule(&snapshot, &result)?;
+            snapshot.config.material_mode = MaterialConstraintMode::Off;
+            assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_invalid_result()));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn material_off_ignores_unknown_and_ready_at() -> Result<(), SchedError> {
         let (mut snapshot, mut result) = baseline();
         snapshot.config.material_mode = MaterialConstraintMode::Off;
@@ -1491,11 +1516,110 @@ mod tests {
     }
 
     #[test]
+    fn empty_pool_requires_one_exception_with_its_target() -> Result<(), SchedError> {
+        let (mut snapshot, mut result) = pool_run(&[], &[]);
+        snapshot.resource_groups[0].member_resource_ids.clear();
+        let run = &result.bookings[0];
+        let reason = ExceptionType::NoQualifiedResource;
+        result.operations[0] = held(&run.op_key, reason);
+        result.operations[0].run_seconds = 6;
+        let mut exception = blocked(&run.op_key, reason);
+        exception.target = Some(run.target.clone());
+        result.bookings.clear();
+        result.exceptions.push(exception.clone());
+        verify_schedule(&snapshot, &result)?;
+        result.exceptions.clear();
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
+        result.exceptions.extend([exception.clone(), exception]);
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
+        result.exceptions.pop();
+        result.exceptions[0].target = None;
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_operation_rejects_material_unavailable_exception() {
+        let (snapshot, mut result) = baseline();
+        result.exceptions.push(blocked(
+            &result.operations[0].op_key,
+            ExceptionType::MaterialUnavailable,
+        ));
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
+    }
+
+    #[test]
+    fn late_finish_requires_timestamp() {
+        let (mut snapshot, mut result) = baseline();
+        snapshot.orders[0].due_s = SchedTime(8);
+        result.exceptions.push(blocked(
+            &result.operations[1].op_key,
+            ExceptionType::LateFinish,
+        ));
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
+    }
+
+    #[test]
+    fn late_finish_rejects_pool_target() {
+        let (mut snapshot, mut result) = pool_run(&[(0, 6)], &[]);
+        snapshot.orders[0].due_s = SchedTime(5);
+        let mut late = timed(&result.operations[0].op_key, ExceptionType::LateFinish, 6);
+        late.target = Some(result.bookings[0].target.clone());
+        result.exceptions.push(late);
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
+    }
+
+    #[test]
+    fn insufficient_lead_time_requires_timestamp() {
+        let (mut snapshot, mut result) = baseline();
+        snapshot.orders[2].due_s = SchedTime(1);
+        let trim = &mut result.operations[3];
+        trim.tardiness_seconds = 3;
+        trim.blocking_reason = Some(ExceptionType::InsufficientLeadTime);
+        result
+            .exceptions
+            .push(timed(&trim.op_key, ExceptionType::LateFinish, 4));
+        result
+            .exceptions
+            .push(blocked(&trim.op_key, ExceptionType::InsufficientLeadTime));
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
+    }
+
+    #[test]
+    fn overdue_start_requires_prior_start_timestamp() {
+        let (mut snapshot, mut result) = baseline();
+        snapshot.orders[0].operations[0].prior_planned_start_s = Some(SchedTime(-1));
+        result.exceptions.push(timed(
+            &result.operations[1].op_key,
+            ExceptionType::OverdueStart,
+            1,
+        ));
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
+    }
+
+    #[test]
+    fn overload_rejects_order_reference() {
+        let (snapshot, mut result) = baseline();
+        result.exceptions[2].order_ref = Some(snapshot.orders[0].order_ref.clone());
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
+    }
+
+    #[test]
+    fn unexpected_exception_type_is_surplus() {
+        let (snapshot, mut result) = baseline();
+        result.exceptions.push(blocked(
+            &result.operations[0].op_key,
+            ExceptionType::PinnedOverlap,
+        ));
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
+    }
+
+    #[test]
     fn late_finish_only_on_the_highest_line() -> Result<(), SchedError> {
         let (mut snapshot, mut result) = baseline();
         // Cut (line 10) ends at 9 and mark (line 20, first in the input) at 12.
         snapshot.orders[0].due_s = SchedTime(8);
-        let late = blocked(&result.operations[1].op_key, ExceptionType::LateFinish);
+        let late = timed(&result.operations[1].op_key, ExceptionType::LateFinish, 12);
         result.exceptions.push(late);
         verify_schedule(&snapshot, &result)?;
         result.exceptions.pop();
@@ -1507,9 +1631,10 @@ mod tests {
     fn late_finish_at_due_time_is_surplus() {
         let (mut snapshot, mut result) = baseline();
         snapshot.orders[0].due_s = SchedTime(12);
-        result.exceptions.push(blocked(
+        result.exceptions.push(timed(
             &result.operations[1].op_key,
             ExceptionType::LateFinish,
+            12,
         ));
         assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
     }
@@ -1520,10 +1645,11 @@ mod tests {
         snapshot.orders[0].operations[0].prior_planned_start_s = Some(SchedTime(-1));
         snapshot.orders[0].operations[1].prior_planned_start_s = Some(SchedTime(0));
         snapshot.orders[3].operations[0].prior_planned_start_s = Some(SchedTime(-2));
-        for index in [1, 4] {
-            result.exceptions.push(blocked(
+        for (index, prior) in [(1, -1), (4, -2)] {
+            result.exceptions.push(timed(
                 &result.operations[index].op_key,
                 ExceptionType::OverdueStart,
+                prior,
             ));
         }
         verify_schedule(&snapshot, &result)?;
@@ -1555,10 +1681,10 @@ mod tests {
         row.blocking_reason = Some(ExceptionType::InsufficientLeadTime);
         result
             .exceptions
-            .push(blocked(&row.op_key, ExceptionType::LateFinish));
+            .push(timed(&row.op_key, ExceptionType::LateFinish, 4));
         result
             .exceptions
-            .push(blocked(&row.op_key, ExceptionType::InsufficientLeadTime));
+            .push(timed(&row.op_key, ExceptionType::InsufficientLeadTime, 4));
         verify_schedule(&snapshot, &result)?;
         result.operations[3].tardiness_seconds = 0;
         assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_invalid_result()));
@@ -1583,7 +1709,7 @@ mod tests {
             let row = &mut result.operations[0];
             row.tardiness_seconds = 1;
             row.blocking_reason = Some(cause);
-            let exception = blocked(&row.op_key, cause);
+            let exception = timed(&row.op_key, cause, 9);
             result.exceptions.push(exception.clone());
             verify_schedule(&snapshot, &result)?;
             result.exceptions.pop();
@@ -1602,12 +1728,12 @@ mod tests {
 
     #[test]
     fn root_cause_without_scheduled_tardiness_is_surplus() {
-        for index in [0, 4] {
+        for (index, finish) in [(0, Some(SchedTime(9))), (4, None)] {
             let (snapshot, mut result) = baseline();
-            result.exceptions.push(blocked(
-                &result.operations[index].op_key,
-                ExceptionType::PredecessorDelayed,
-            ));
+            let row = &result.operations[index];
+            let mut exception = blocked(&row.op_key, ExceptionType::PredecessorDelayed);
+            exception.timestamp_s = finish;
+            result.exceptions.push(exception);
             assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
         }
     }
@@ -1625,7 +1751,7 @@ mod tests {
             (Some(&mill.order_ref), Some(mark)),
             (None, Some(mark)),
         ] {
-            let mut exception = blocked(mark, ExceptionType::LateFinish);
+            let mut exception = timed(mark, ExceptionType::LateFinish, 12);
             exception.order_ref = order.cloned();
             exception.op_key = key.cloned();
             result.exceptions.push(exception);
