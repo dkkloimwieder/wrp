@@ -365,12 +365,16 @@ fn check_pin(
     pin: &PinnedState,
 ) -> Result<(), SchedError> {
     let invalid = |problem: &str| Err(error::invalid_snapshot(format!("{label}: {problem}")));
-    let check_resource = |line: i32, id: &ExtKey| {
+    // Missing references take precedence over ineligible resources across the whole pin.
+    let check_reference = |line: i32, id: &ExtKey| {
         if line != primary.line_number || !view.resources.contains_key(id) {
             return Err(error::missing_reference(format!(
                 "requirement line or resource of the pin on {label}"
             )));
         }
+        Ok(())
+    };
+    let check_eligibility = |id: &ExtKey| {
         let eligible = match &primary.selector {
             ResourceSelector::Specific(required) => required == id,
             ResourceSelector::Pool { group_id, .. } => view.resource_groups[group_id]
@@ -390,7 +394,10 @@ fn check_pin(
             ..
         } => {
             for assignment in assignments {
-                check_resource(assignment.req_line_number, &assignment.resource_id)?;
+                check_reference(assignment.req_line_number, &assignment.resource_id)?;
+            }
+            for assignment in assignments {
+                check_eligibility(&assignment.resource_id)?;
             }
             if assignments.len() != 1 {
                 return invalid("work in progress needs exactly one assignment");
@@ -405,7 +412,10 @@ fn check_pin(
             bookings,
         } => {
             for booking in bookings {
-                check_resource(booking.req_line_number, &booking.resource_id)?;
+                check_reference(booking.req_line_number, &booking.resource_id)?;
+            }
+            for booking in bookings {
+                check_eligibility(&booking.resource_id)?;
             }
             if bookings.iter().any(|b| b.quantity != primary.quantity) {
                 return invalid("frozen bookings must use the required quantity");
@@ -1270,6 +1280,31 @@ mod tests {
             s.orders[1].operations[0].pin = frozen(0, 1, run());
         });
         assert!(err.is_invalid_snapshot());
+    }
+
+    #[test]
+    fn frozen_references_precede_eligibility_in_both_orders() {
+        let bench = booking("bench", BookingPhase::Run, 0, 1);
+        for (line, resource) in [(1, "missing"), (2, "saw")] {
+            let mut dangling = booking(resource, BookingPhase::Run, 1, 2);
+            dangling.req_line_number = line;
+            let mut bookings = vec![bench.clone(), dangling];
+            let first = reject(|s| cut(s).pin = frozen(0, 2, bookings.clone()));
+            bookings.reverse();
+            let reversed = reject(|s| cut(s).pin = frozen(0, 2, bookings));
+            assert!(first.is_missing_reference(), "{first}");
+            assert!(reversed.is_missing_reference(), "{reversed}");
+        }
+    }
+
+    #[test]
+    fn assignment_references_precede_eligibility_in_both_orders() {
+        for dangling in [(1, "missing"), (2, "saw")] {
+            for assignments in [[(1, "bench"), dangling], [dangling, (1, "bench")]] {
+                let err = reject(|s| cut(s).pin = in_progress(0, &assignments));
+                assert!(err.is_missing_reference(), "{err}");
+            }
+        }
     }
 
     #[test]

@@ -7,9 +7,9 @@ use crate::crp::{Placement, Projection, Window};
 use crate::validate::{Validated, op_sort_key};
 use crate::{
     BookingPhase, Direction, DispatchPolicy, ExceptionType, ExtKey, LoadTarget,
-    MaterialConstraintMode, MaterialStatus, OpKey, ResourceBooking, RunDuration, SchedError,
-    SchedTime, ScheduleConfig, SchedulingResult, SchedulingSnapshot, TimeInterval, crp, intervals,
-    pin,
+    MaterialConstraintMode, MaterialStatus, OpKey, PinnedState, ResourceBooking, ResourceSelector,
+    RunDuration, SchedError, SchedTime, ScheduleConfig, SchedulingResult, SchedulingSnapshot,
+    TimeInterval, crp, intervals, pin,
 };
 
 /// Reserves pinned bookings, then dispatches ready work into free windows (K1–K8, K14).
@@ -112,17 +112,17 @@ fn pick_order<'v>(
         let pin = pins.get(key);
         let mut work = 0;
         if policy == DispatchPolicy::CriticalRatio {
-            let (setup, run) = match pin {
-                Some(p) => (p.setup_seconds, p.run_seconds),
-                None => (
-                    op.base_setup_seconds,
-                    crp::unscheduled_run_seconds(view, key)?,
-                ),
+            let setup = pin.map_or(op.base_setup_seconds, |p| p.setup_seconds);
+            // For a pool run in progress, K7 uses the first member's efficiency.
+            let estimate_pool_run = matches!(op.pin, Some(PinnedState::InProgress { .. }))
+                && matches!(op.run_duration, RunDuration::RatePerHour(_))
+                && matches!(op.requirements[0].selector, ResourceSelector::Pool { .. });
+            let run = match pin {
+                Some(p) if !estimate_pool_run => p.run_seconds,
+                _ => crp::unscheduled_run_seconds(view, key)?,
             };
-            let total = totals.entry(&key.order_ref).or_insert(0_i64);
-            *total = total
-                .saturating_add_unsigned(setup)
-                .saturating_add_unsigned(run);
+            let total = totals.entry(&key.order_ref).or_insert(0_u64);
+            *total = total.saturating_add(setup).saturating_add(run);
             work = *total;
         }
         if pin.is_none() {
@@ -144,7 +144,7 @@ fn pick_order<'v>(
                 DispatchPolicy::PriorityEdd => left.priority.cmp(&right.priority),
                 DispatchPolicy::CriticalRatio if !active_a => Ordering::Equal,
                 DispatchPolicy::CriticalRatio => {
-                    // Each signed i64 product fits exactly in i128.
+                    // Each product of an i64 due time and a u64 work total fits in i128.
                     (i128::from(left.due_s.0) * i128::from(work_b))
                         .cmp(&(i128::from(right.due_s.0) * i128::from(work_a)))
                 }
@@ -290,7 +290,7 @@ fn avoid_collisions(
 mod tests {
     use rust_decimal::Decimal;
 
-    use crate::fixture::{SnapshotBuilder, op_key, operation};
+    use crate::fixture::{SnapshotBuilder, in_progress, op_key, operation};
     use crate::{
         BookingPhase, CapacityMode, Direction, DispatchPolicy, EdgeLag, ExceptionType, ExtKey,
         LoadTarget, MaterialConstraintMode, MaterialStatus, OperationScheduleStatus, PinnedBooking,
@@ -417,6 +417,57 @@ mod tests {
     }
 
     #[test]
+    fn ratio_uses_first_pool_member_for_rate_in_progress() -> Result<(), SchedError> {
+        let mut b = SnapshotBuilder::default();
+        let shifts = b.calendar("open", &[(0, 4)]);
+        let m = b.resource("M", &shifts);
+        let n = b.resource("N", &shifts);
+        let pool = b.pool("both", &[n.clone(), m.clone()]);
+        let mut finish = operation(
+            "finish",
+            2,
+            pool,
+            RunDuration::RatePerHour(Decimal::from(1800)),
+        );
+        finish.base_setup_seconds = 1;
+        finish.pin = Some(in_progress(&n, -1, 0));
+        b.order("A", 4, [job(&m, 1), finish]);
+        b.order("B", 3, [job(&m, 2)]);
+        let mut s = finite(b, DispatchPolicy::CriticalRatio);
+        s.resources[1].efficiency_factor = Decimal::from(2);
+
+        // M needs 2 s, so 4/(1+2) < 3/2. The actual pin on N needs only 1 s.
+        let r = schedule(&s)?;
+        assert_eq!(windows(&r), [Some((0, 1)), Some((-1, 1)), Some((1, 3))]);
+        assert_eq!(r.operations[1].status, OperationScheduleStatus::Pinned);
+        assert_eq!(r.bookings[1].target, LoadTarget::Resource(n));
+
+        // Completed setup adds nothing, so 5/(1+2) > 3/2.
+        s.orders[0].due_s = SchedTime(5);
+        assert_eq!(
+            windows(&schedule(&s)?),
+            [Some((2, 3)), Some((-1, 1)), Some((0, 2))]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ratio_counts_only_remaining_fixed_work_in_progress() -> Result<(), SchedError> {
+        let (mut b, m) = shop(&[(0, 4)]);
+        let shifts = b.calendar("other", &[(0, 4)]);
+        let n = b.resource("other", &shifts);
+        let pool = b.pool("both", &[m.clone(), n.clone()]);
+        let mut finish = operation("finish", 2, pool, RunDuration::FixedSeconds(3));
+        finish.pin = Some(in_progress(&n, -2, 2));
+        b.order("A", 4, [job(&m, 1), finish]);
+        b.order("B", 3, [job(&m, 2)]);
+        // A has one second left on the pin, so 4/(1+1) > 3/2.
+        let r = schedule(&finite(b, DispatchPolicy::CriticalRatio))?;
+        assert_eq!(windows(&r), [Some((2, 3)), Some((-2, 1)), Some((0, 2))]);
+        Ok(())
+    }
+
+    #[test]
     fn ratio_uses_later_pinned_work_instead_of_nominal_duration() -> Result<(), SchedError> {
         let (mut b, m) = shop(&[(0, 20)]);
         let mut first = job(&m, 2);
@@ -469,6 +520,30 @@ mod tests {
     }
 
     #[test]
+    fn ratio_distinguishes_work_one_second_above_i64_max() -> Result<(), SchedError> {
+        let (mut b, m) = shop(&[(0, i64::MAX)]);
+        b.config(Direction::Forward, MaterialConstraintMode::On, i64::MAX);
+        let seconds = i64::MAX.unsigned_abs();
+        let later = operation(
+            "later",
+            2,
+            ResourceSelector::Specific(m.clone()),
+            RunDuration::FixedSeconds(seconds),
+        );
+        b.order("A", 1, [job(&m, seconds)]);
+        b.order("B", 1, [job(&m, 1), later]);
+        // With M = i64::MAX, 1/(M+1) < 1/M. After B starts, neither M-second run fits.
+        let r = schedule(&finite(b, DispatchPolicy::CriticalRatio))?;
+        assert_eq!(windows(&r), [None, Some((0, 1)), None]);
+        assert_eq!(r.operations[0].status, OperationScheduleStatus::Unscheduled);
+        assert_eq!(
+            r.operations[0].blocking_reason,
+            Some(ExceptionType::UnschedulableWindow)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn huge_fixed_work_saturates_before_ratio_comparison() -> Result<(), SchedError> {
         let (mut b, m) = shop(&[(0, 20)]);
         let mut huge = operation(
@@ -481,7 +556,7 @@ mod tests {
         b.order("A", i64::MAX, [job(&m, 2), huge.clone()]);
         b.order("B", i64::MAX, [job(&m, 1), huge]);
         b.order("C", i64::MIN, [job(&m, 1)]);
-        // C first, then the two saturated ratios tie at 1.
+        // C first, then A and B tie because both totals exceed u64::MAX.
         let r = schedule(&finite(b, DispatchPolicy::CriticalRatio))?;
         assert_eq!(
             windows(&r),
