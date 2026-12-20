@@ -1065,6 +1065,7 @@ CREATE TABLE sched_exception (
                        'late_finish'
                    )),
     reason         text NOT NULL,
+    timestamp_at   timestamptz, -- timestamp_s of the exception (§3.3), NULL if it has none
     CHECK (resource_id IS NULL OR group_id IS NULL)
 );
 
