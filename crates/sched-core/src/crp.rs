@@ -8,8 +8,9 @@ use crate::validate::{Validated, op_sort_key, order_sort_key, target_sort_key};
 use crate::{
     BookingPhase, Direction, EdgeLag, ExceptionType, ExtKey, LoadTarget, MaterialConstraintMode,
     MaterialStatus, OpKey, OperationScheduleStatus, ResourceBooking, ResourceLoadBucket,
-    ResourceSelector, SchedError, SchedException, SchedOperation, SchedTime, ScheduledOperation,
-    SchedulingResult, SchedulingSnapshot, SiteWorkingDay, TimeInterval, duration, error, intervals,
+    ResourceSelector, SchedError, SchedException, SchedOperation, SchedTime, ScheduleConfig,
+    ScheduledOperation, SchedulingResult, SchedulingSnapshot, SiteWorkingDay, TimeInterval,
+    duration, error, intervals,
 };
 
 /// Projects the snapshot using the view validated for that same snapshot.
@@ -29,6 +30,7 @@ pub(crate) fn schedule(
     view: &Validated<'_>,
 ) -> Result<SchedulingResult, SchedError> {
     let config = &snapshot.config;
+    crate::pin::placements(view, config.horizon_end_s)?;
     let material = config.material_mode == MaterialConstraintMode::On;
     let mut plans = forward_pass(view, config.horizon_end_s, material)?;
     let latest = baseline(view, &plans);
@@ -40,6 +42,75 @@ pub(crate) fn schedule(
     aggregate_load(view, &mut result)?;
     canonicalize(view, &mut result);
     Ok(result)
+}
+
+/// One placed or held operation of either mode, before lateness is known.
+#[expect(dead_code, reason = "P0 fixes the type that P1 and P2 fill")]
+pub(crate) struct Placement {
+    /// Start and end, or the reason why the operation is unscheduled (C5, K8).
+    pub(crate) window: Result<(SchedTime, SchedTime), ExceptionType>,
+    /// Reported setup work (C5, K15).
+    pub(crate) setup_seconds: u64,
+    /// Reported production work (C5, K15).
+    pub(crate) run_seconds: u64,
+    /// Phase bookings, empty for zero work and for unscheduled operations.
+    pub(crate) bookings: Vec<ResourceBooking>,
+    /// Whether busy resources delayed the window, always false in infinite mode (K20).
+    pub(crate) waited: bool,
+}
+
+/// Deadline and infinite-capacity cause of one operation (K13, K20).
+#[expect(dead_code, reason = "P0 fixes the type that P1 and P2 fill")]
+pub(crate) struct Baseline {
+    /// Latest finish from section 4.3 step 3.
+    pub(crate) latest_finish_s: SchedTime,
+    /// Cause if the material-constrained infinite finish is late. A pin has none.
+    pub(crate) cause: Option<ExceptionType>,
+}
+
+/// Computes the Tier 1 deadlines and causes that finite mode also uses (K20).
+///
+/// Cover every pinned operation and every operation that the forward
+/// infinite pass places. Finite mode never places any other operation.
+///
+/// # Errors
+///
+/// Return an error for unrepresentable arithmetic.
+#[expect(
+    dead_code,
+    unused_variables,
+    reason = "P0 fixes the signature that P1 implements"
+)]
+pub(crate) fn baselines<'v>(
+    view: &'v Validated<'_>,
+    config: &ScheduleConfig,
+    pins: &BTreeMap<&OpKey, Placement>,
+) -> Result<BTreeMap<&'v OpKey, Baseline>, SchedError> {
+    Err(error::unsupported_feature("baselines arrive with P1"))
+}
+
+/// Builds the canonical result of either mode from its placements.
+///
+/// `placements` holds every operation, pinned ones included. Add status,
+/// tardiness, all operation exceptions, load rows and overloads. A late
+/// operation without a pin takes the cause of its baseline. If that has
+/// none, it is capacity constrained when it waited, else predecessor delayed.
+///
+/// # Errors
+///
+/// Return an error for unrepresentable arithmetic.
+#[expect(
+    dead_code,
+    unused_variables,
+    reason = "P0 fixes the signature that P1 implements"
+)]
+pub(crate) fn report(
+    view: &Validated<'_>,
+    config: &ScheduleConfig,
+    placements: BTreeMap<&OpKey, Placement>,
+    baselines: &BTreeMap<&OpKey, Baseline>,
+) -> Result<SchedulingResult, SchedError> {
+    Err(error::unsupported_feature("reporting arrives with P1"))
 }
 
 fn pool_members<'a>(view: &Validated<'a>, group: &ExtKey) -> Vec<&'a ExtKey> {

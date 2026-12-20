@@ -36,7 +36,7 @@ into UTC [start_s, end_s) intervals      SchedError>                      explic
 
 2. **Load Visibility (Tier 1 / Infinite CRP):** Projects required setup and run hours onto resource and pool shift calendars without shifting for contention, reporting load and capacity for each target and bucket with positive load, from which utilization can be calculated, and non-capacity lateness/root causes.
 
-3. **Explainability:** Every late, conflicted, or unscheduled operation reports its concrete blocking root cause (`overdue_start`, `insufficient_lead_time`, `material_delayed`, `material_unavailable`, `predecessor_delayed`, `predecessor_unscheduled`, `capacity_constrained`, `pinned_overlap`, `pinned_precedence_violation`, `pinned_material_violation`, `pinned_capability_violation`, `no_qualified_resource`, `unschedulable_window`, `capacity_overload`, `late_finish`).
+3. **Explainability:** Every late, conflicted, or unscheduled operation reports its concrete blocking root cause (`overdue_start`, `insufficient_lead_time`, `material_delayed`, `material_unavailable`, `predecessor_delayed`, `predecessor_unscheduled`, `capacity_constrained`, `pinned_overlap`, `pinned_precedence_violation`, `pinned_material_violation`, `pinned_capability_violation`, `pinned_late`, `no_qualified_resource`, `unschedulable_window`, `capacity_overload`, `late_finish`).
 
 ## 2. Locked Policy Decisions
 
@@ -66,7 +66,9 @@ into UTC [start_s, end_s) intervals      SchedError>                      explic
 
    * **Pins Always Win:** Any pinned operation (`InProgress` or `FrozenSchedule`) is **always** placed at its pinned schedule and never turned `Unscheduled`—even if an overdue predecessor shifts past it, a predecessor is `Unscheduled`, a required capability/cert has lapsed, or its `MaterialStatus` is `UnknownBlocked` / `ReadyAt(t) > pinned.start_s`. Violated constraints emit `PinnedPrecedenceViolation`, `PinnedMaterialViolation`, `PinnedCapabilityViolation`, or `PinnedOverlap`. Unscheduled propagation **stops at pinned operations** (successors after a pinned operation remain schedulable).
 
-   * **Non-Interruptible `InProgress` Work:** If an `InProgress` pin has `run_interruptible = false` (or `setup_interruptible = false` while `setup_complete = false`), book its remaining duration contiguously on wall-clock time from `max(actual_started_at_s, 0)`, exempting it from shift-calendar containment in Check 1b.
+   * **Non-Interruptible `InProgress` Work:** If an `InProgress` pin has `run_interruptible = false` (or `setup_interruptible = false` while `setup_complete = false`), book the remaining duration of that phase contiguously on wall-clock time from `0` (a run that follows setup starts at the end of setup), exempting it from shift-calendar containment in Check 1b.
+
+   * **A Pin Must Finish Inside the Horizon:** If the remaining work of an `InProgress` pin does not fit by `horizon_end_s`, or a `FrozenSchedule` ends after `horizon_end_s`, `schedule()` returns `SchedError::is_invalid_snapshot`. The message names the order and the operation by `durable_key` and gives the missing seconds. The engine never shortens the work. Example: an interruptible `InProgress` pin has 11 seconds of work left. With calendar `[0, 10)` and horizon 10, it is rejected with 1 second missing. With calendar `[0, 11)` and horizon 11, it is `Pinned` and ends at 11.
 
    * **Auto-Freeze Provenance:** Auto-freeze applies **only** to unstarted operations whose `work_order_operation.(planned_start_at, planned_end_at)` match `sched_planning_control.applied_run_id`'s `sched_operation_schedule` row (so skipped drifted work orders are never auto-frozen; carrying exact `PinnedBooking`s from `sched_resource_booking`) and whose start lies inside `as_of_at <= planned_start_at < as_of_at + freeze_window_seconds` (with `planned_end_at > as_of_at`). Unverified day-level MRP conversion dates are never auto-frozen.
 
@@ -85,6 +87,8 @@ into UTC [start_s, end_s) intervals      SchedError>                      explic
 7. **Unsupported-Feature Rejection (Per Milestone):** `sched-core` locks its generalized snapshot/result types in Milestone 1 and explicitly rejects snapshots requesting features not yet implemented in the current milestone via `SchedError::is_unsupported_feature()` (see Milestone Support Matrix in §6).
 
 8. **One Operation per Resource:** Every resource runs one operation at a time. Capacity above one is modelled as several resources in a `ResourceGroup`.
+
+9. **Priority Direction:** A lower `SchedOrder.priority` number is more urgent, as in `mrp-core`.
 
 ## 3. Core Domain Model, Time Representation & Locked Rust Types
 
@@ -143,7 +147,7 @@ into UTC [start_s, end_s) intervals      SchedError>                      explic
 
 * Operation run duration is `RunDuration::FixedSeconds(u64)` or `RunDuration::RatePerHour(Decimal)` (`> 0` whenever `remaining_qty > 0`).
 
-* Single-round checked ceiling run duration using the `efficiency_factor` of the operation's mandatory primary resource. For a Tier 1 `Pool` primary, this is the member that holds the operation (§4.3 step 2). The baseline uses the `efficiency_factor` of each candidate member (§4.3 step 3). For an unscheduled pool operation, it is the first member by `durable_key`, or efficiency `1` when the group has no member:
+* Single-round checked ceiling run duration using the `efficiency_factor` of the operation's mandatory primary resource. For a `Pool` primary, this is the member that holds the operation (§4.3 step 2, §4.4 step 4). The baseline uses the `efficiency_factor` of each candidate member (§4.3 step 3). For an unscheduled pool operation, it is the first member by `durable_key`, or efficiency `1` when the group has no member:
   
 
   $$
@@ -158,7 +162,9 @@ into UTC [start_s, end_s) intervals      SchedError>                      explic
 
     * `rem_setup = if setup_complete { 0 } else { base_setup_seconds.saturating_sub(elapsed_setup_seconds) }`.
 
-    * `rem_run`: for `FixedSeconds(total_s)` $\to$ `total_s.saturating_sub(elapsed_run_seconds)`; for `RatePerHour(rate)` $\to$ single-round ceiling over `remaining_qty` (already `max(0, qty - completed_qty)` from the snapshot; full `qty` when `completed_qty == 0`).
+    * `rem_run`: for `FixedSeconds(total_s)` $\to$ `total_s.saturating_sub(elapsed_run_seconds)`; for `RatePerHour(rate)` $\to$ single-round ceiling over `remaining_qty` (already `max(0, qty - completed_qty)` from the snapshot; full `qty` when `completed_qty == 0`). The efficiency is the `efficiency_factor` of the assigned resource.
+
+  * An `InProgress` row reports `setup_seconds = rem_setup` and `run_seconds = rem_run`. A `FrozenSchedule` row reports the sums of the seconds of its `Setup` bookings and of its `Run` bookings, with the part before `0`.
 
 * **Flattened Per-Resource `SetupMatrix` & `SetupFrom` Lookup Order:**
 
@@ -474,6 +480,7 @@ pub enum ExceptionType {
     PinnedPrecedenceViolation,
     PinnedMaterialViolation,
     PinnedCapabilityViolation,
+    PinnedLate,
     NoQualifiedResource,
     UnschedulableWindow,
     CapacityOverload,
@@ -542,7 +549,12 @@ Fields that each `ExceptionType` fills in `SchedException` (`reason` is always a
 | `NoQualifiedResource` | order | operation | `Pool` target of the primary requirement | `None` |
 | `LateFinish` | order | final operation of the order | `None` | `scheduled_end_s` |
 | `CapacityOverload` | `None` | `None` | target of the load row | `bucket_start_s` |
-| `CapacityConstrained`, `PinnedOverlap`, `PinnedPrecedenceViolation`, `PinnedMaterialViolation`, `PinnedCapabilityViolation` | Milestone 2 defines these | | | |
+| `CapacityConstrained` | order | operation | `None` | `scheduled_end_s` |
+| `PinnedOverlap` | order | pinned operation | `Resource` target on which the bookings overlap | start of the first overlap at or after `0` |
+| `PinnedPrecedenceViolation` | order | pinned operation | `None` | `scheduled_start_s` |
+| `PinnedMaterialViolation` | order | pinned operation | `None` | `scheduled_start_s` |
+| `PinnedLate` | order | pinned operation | `None` | `scheduled_end_s` |
+| `PinnedCapabilityViolation` | Milestone 5 defines this | | | |
 
 ### 3.4 UUID-Independent Canonical Result Sort Orders
 
@@ -578,13 +590,19 @@ Canonical output ordering:
 
    * A `ResourceGroup` that lists one member twice is rejected (`SchedError::is_duplicate_key`).
 
-   * **Order of the checks:** capacity mode, horizon, keys, time ranges, resources and groups, `line_number` of operations, operations in canonical order, references of explicit edges, routing lag arithmetic, then cycles. Inside one operation: pin, run duration, requirement structure, milestone support, then the selector reference. The first failed check decides the error.
+   * **Checks on a pin:** A pinned booking or assignment names the requirement line of the primary and a known resource, else `SchedError::is_missing_reference`. The pinned resource is the `Specific` resource or a member of the `Pool`, else `SchedError::is_invalid_snapshot`. An `InProgress` pin has exactly one assignment and `actual_started_at_s <= 0`. The bookings of a `FrozenSchedule` have `quantity == 1`, use one resource, have `end_s > start_s`, and do not overlap each other. A fault in these points is `SchedError::is_invalid_snapshot`.
+
+   * **Horizon of a pin:** A pin that does not finish by `horizon_end_s` is `SchedError::is_invalid_snapshot` (§2 decision 5). This check needs the remaining work, so it runs after all other checks, in canonical order of the operations.
+
+   * **Checks in Finite mode:** `Direction::Backward`, `DispatchPolicy::SetupAwareEdd` and a `setup_matrix` with rows are `SchedError::is_unsupported_feature`. Infinite mode ignores the policy and the matrix.
+
+   * **Order of the checks:** capacity mode, horizon, keys, time ranges, resources and groups, `line_number` of operations, operations in canonical order, references of explicit edges, routing lag arithmetic, cycles, then the horizon of the pins. Inside one operation: run duration, requirement structure, milestone support, the selector reference, then the pin. The first failed check decides the error.
 
 2. Compile intra-order `line_number` chains (`lag = WallSeconds(pred.wait + pred.move + succ.queue)`) + inter-order `PrecedenceEdge`s into one DAG; reject cycles via Kahn's algorithm with a readable path (`SchedError::is_precedence_cycle`).
 
    * Duplicate `PrecedenceEdge`s are kept, each with its lag. An explicit edge between two operations of one order adds a constraint to the routing chain. An edge from an operation to itself is a cycle.
 
-3. Detect pinned-vs-pinned overlaps (two bookings overlap on one resource at any $t \ge 0$), emitting `PinnedOverlap` exceptions.
+3. Detect pinned-vs-pinned overlaps (two bookings of two pinned operations overlap on one resource at any $t \ge 0$) in both capacity modes. Emit one `PinnedOverlap` for each pinned operation and each resource on which it overlaps another one.
 
 ### 4.2 Intra-Operation Placement (Setup $\to$ Run)
 
@@ -608,9 +626,19 @@ Canonical output ordering:
 
 ### 4.3 Tier 1 — Infinite-Capacity CRP (`CapacityMode::Infinite`)
 
-1. Place `PinnedState` operations at their fixed schedules (using wall-clock remainder for non-interruptible `InProgress` pins; emitting `PinnedPrecedenceViolation`, `PinnedMaterialViolation`, or `PinnedCapabilityViolation` if violated).
+1. Place `PinnedState` operations at their fixed schedules, in both capacity modes. Their `status` is `Pinned`:
 
-2. **Pass 1 (Forward topological pass — always executed):** Compute each non-pinned operation's earliest feasible window `[ef_start_s, ef_end_s)` using `base_setup_seconds` (never setup matrices) and `earliest_allowed_start(op)`. When `MaterialConstraintMode::On`, also compute a parallel unconstrained forward finish `unconstrained_finish_s` (ignoring `external_material_ready_s` and `UnknownBlocked`) so step 5 can separate `InsufficientLeadTime` from `MaterialDelayed`. When `MaterialConstraintMode::Off`, `unconstrained_finish_s` equals `ef_end_s`:
+   * **`FrozenSchedule`:** Start, end and bookings are exactly as given.
+
+   * **`InProgress`:** `scheduled_start_s = actual_started_at_s`. Place the remaining setup from `0` and then the remaining run from the end of setup (§3.2). An interruptible phase uses the calendar of the assigned resource. A phase that cannot be interrupted uses wall-clock time. `scheduled_end_s` is the end of the last booking, or `0` if no work remains.
+
+   * Every pinned booking has `target = LoadTarget::Resource(resource_id)`, also when the primary is a `Pool`.
+
+   * In every baseline, a pinned operation keeps its pinned start and end. Step 2 gives the one exception.
+
+   * Emit `PinnedPrecedenceViolation` if the pin starts before `apply_lag` of a direct predecessor, if `apply_lag` returns `None`, or if a direct predecessor is `Unscheduled`. When `MaterialConstraintMode::On`, emit `PinnedMaterialViolation` if the status is `UnknownBlocked` or `ReadyAt(t)` with `t > scheduled_start_s`. A pin gets at most one exception of each of these two types. `PinnedCapabilityViolation` arrives in Milestone 5.
+
+2. **Pass 1 (Forward topological pass — always executed):** Compute each non-pinned operation's earliest feasible window `[ef_start_s, ef_end_s)` using `base_setup_seconds` (never setup matrices) and `earliest_allowed_start(op)`. When `MaterialConstraintMode::On`, also compute a parallel unconstrained forward finish `unconstrained_finish_s` (ignoring `external_material_ready_s` and `UnknownBlocked`) so step 5 can separate `InsufficientLeadTime` from `MaterialDelayed`. When `MaterialConstraintMode::Off` and the snapshot has no pin, `unconstrained_finish_s` equals `ef_end_s`. In this parallel pass, a pinned operation counts with the earlier of its pinned end and its `latest_finish_s` (step 3), so that a late pin does not turn the delay of its successors into `InsufficientLeadTime`:
 
    * Emit exactly one `OverdueStart` for each unpinned op with `prior_planned_start_s < 0`, scheduled or not.
 
@@ -630,6 +658,8 @@ Canonical output ordering:
 
    * For a `Pool` primary, every qualified member with a calendar that is not empty is a candidate. Place the operation backward from `latest_finish_s` on each candidate, with the calendar and the run seconds of that candidate. `latest_start_s` is the latest start over all candidates. If no candidate fits, `latest_start_s` is `SchedTime(0)`.
 
+   * A pinned operation gets `latest_finish_s` from the same formula. Its `latest_start_s` is its pinned start. A pinned successor counts in the minimum like a scheduled one.
+
 4. **Pass 2 (`Direction::Backward` only — reverse topological pass):** Walk scheduled non-pinned operations in reverse topological order. Compute `target_end_s = min(latest_finish_s, horizon_end_s, min_{s in scheduled_direct_succs} invert_lag(s.start_s, edge.lag).unwrap_or(SchedTime(0)))`. The backward pass never unschedules an operation that the forward pass placed:
 
    * If `ef_end_s <= target_end_s`, place backward ending at `<= target_end_s` (§4.2). If the backward placement does not fit, starts before `ef_start_s`, or breaks the forward lag toward a scheduled direct successor, retain the Pass 1 forward window.
@@ -642,15 +672,17 @@ Canonical output ordering:
 
    * The final operation of an order is the one with the highest `line_number`. When it has an end time (status `Scheduled` or `Pinned`) and `end_s > order.due_s`, emit exactly one `LateFinish` for it. For any scheduled op with `end_s > latest_finish_s`, emit: `InsufficientLeadTime` if `unconstrained_finish_s > latest_finish_s`, else `MaterialDelayed` if caused by this op's own `external_material_ready_s`, else `PredecessorDelayed`. If the parallel pass without material constraints cannot place the op, the `InsufficientLeadTime` test is false. The op's own `external_material_ready_s` is the cause if it is later than every other term of `earliest_allowed_start(op)`. Root causes use the forward-pass finish times of predecessors. `status`, `tardiness_seconds` and `blocking_reason` of an operation are the same in `Forward` and `Backward`.
 
-   * Aggregate booked seconds per `(LoadTarget, LoadBucketDef)` (capacity is the open seconds of the resource for `Resource` and the sum of the open seconds of the eligible members for `Pool`), emitting `ResourceLoadBucket` rows and `CapacityOverload` exceptions (with `target = Some(bucket.target)`) wherever `load_seconds > capacity_seconds`. An overload is reported when the booked seconds of one target in one bucket exceed its capacity. Overlap inside a bucket is not reported. The rows of a resource and the rows of a pool that contains it are separate totals.
+   * For a pinned op with `end_s > latest_finish_s`, set `blocking_reason` to `PinnedLate` and emit one `PinnedLate`. A pinned op has no other `blocking_reason`. It never gets `OverdueStart`.
+
+   * Aggregate booked seconds per `(LoadTarget, LoadBucketDef)` (a booking counts only from `0`, and capacity is the open seconds of the resource for `Resource` and the sum of the open seconds of the eligible members for `Pool`), emitting `ResourceLoadBucket` rows and `CapacityOverload` exceptions (with `target = Some(bucket.target)`) wherever `load_seconds > capacity_seconds`. An overload is reported when the booked seconds of one target in one bucket exceed its capacity. Overlap inside a bucket is not reported. The rows of a resource and the rows of a pool that contains it are separate totals.
 
 ### 4.4 Tier 2 — Finite-Capacity Heuristic Scheduling (`CapacityMode::Finite`)
 
-1. **Reserve Pinned WIP & Freeze Window:** Book `PinnedState` operations over `[max(start_s, 0), end_s)` (wall-clock remainder for non-interruptible `InProgress`), updating `last_setup_family` on primary resources. Pinned ops are never unscheduled.
+1. **Reserve Pinned WIP & Freeze Window:** Each resource holds one booking at a time for $t \ge 0$. Place `PinnedState` operations first (§4.3 step 1). Each pinned booking occupies its resource over `[max(start_s, 0), end_s)`. Pinned ops are never unscheduled. Milestone 4 also updates `last_setup_family` on primary resources.
 
-2. **Unscheduled Propagation:** When `MaterialConstraintMode::On`, mark any non-pinned `UnknownBlocked` op `Unscheduled(MaterialUnavailable)`. Whenever a direct predecessor is `Unscheduled`, mark non-pinned successors `Unscheduled(PredecessorUnscheduled)` (stopping at pinned operations).
+2. **Unscheduled Propagation:** The reasons and their order are those of §4.3 step 2. When `MaterialConstraintMode::On`, mark any non-pinned `UnknownBlocked` op `Unscheduled(MaterialUnavailable)`. Whenever a direct predecessor is `Unscheduled`, mark non-pinned successors `Unscheduled(PredecessorUnscheduled)`, which is the first reason in the order. This stops at a pinned operation, and the successors of a pin stay schedulable.
 
-3. **Infinite-Capacity Forward & Backward Baselines (for Root-Cause Attribution):**
+3. **Infinite-Capacity Forward & Backward Baselines (for Root-Cause Attribution):** These are the values of Tier 1 for the same snapshot, also for a `Pool` primary. A pinned operation keeps its pinned start and end (§4.3 steps 1 to 3).
 
    * Forward unconstrained baseline (`unconstrained_finish_s`, no material constraint) and forward material-constrained baseline (`material_only_finish_s`).
 
@@ -658,17 +690,35 @@ Canonical output ordering:
 
 4. **Forward Dispatching (`Direction::Forward`):**
 
-   * Select next ready non-pinned op via `DispatchPolicy`: `Edd`, `PriorityEdd`, `CriticalRatio` (static at `as_of_at` via exact `i128` cross-multiplication), or `SetupAwareEdd { lookahead_seconds }`.
+   * **Ready list:** An op is ready when it has no pin, is not marked `Unscheduled`, and every direct predecessor has an end time. One list holds the ready ops of all orders. Pick one, place it, then add the successors that became ready. A ready op with zero setup and zero run is placed at once at `earliest_allowed_start(op)`, with no booking, before the next pick.
 
-   * Starting at `earliest_allowed_start(op)`, intersect free intervals across primary + secondary requirements (`SetupOnly`, `RunOnly`, `SetupAndRun`, `setup_interruptible`, `run_interruptible`, calendar-gap-only splitting, `SameInstance` vs. `AnyQualifiedPerSegment`, capability windows). If `apply_lag` exceeds `SiteDayTable` or no window fits before `horizon_end_s`, mark `Unscheduled(UnschedulableWindow | NoQualifiedResource)` and propagate `PredecessorUnscheduled` to non-pinned successors.
+   * **Pick order by `DispatchPolicy` (the lowest key is first):**
 
-   * **Per-Operation Tardiness & Root-Cause Attribution:** Set `tardiness_seconds = max(0, end_s - latest_finish_s)`. Emit `OverdueStart` when `pin.is_none()` and `prior_planned_start_s < 0`. For any op with `end_s > latest_finish_s`:
+     * `Edd`: `order.due_s`.
+
+     * `PriorityEdd`: `order.priority`, then `order.due_s`.
+
+     * `CriticalRatio`: `order.due_s` divided by the work left. The work left is the setup plus run seconds of this op and of all later ops of the same order. A `Pool` primary uses its first member by `durable_key` for this sum. The ratio is computed once before the first pick. Two ratios are compared by exact `i128` cross-multiplication.
+
+     * Equal keys of every policy are decided by `order.due_s`, then by `op_sort_key`.
+
+     * `SetupAwareEdd { lookahead_seconds }` arrives in Milestone 4.
+
+   * **Placement on one resource:** Find the earliest `t >= earliest_allowed_start(op)` for which the forward placement of §4.2 from `t`, on the calendar of the resource, gives a window that ends by `horizon_end_s` and overlaps no existing booking of that resource. A free gap before an existing booking is usable. A phase pauses only at a calendar gap, never around another booking. A placed op holds its resource from its start to its end, also in open time between its setup and its run. A pin holds only its bookings.
+
+   * **`Pool` primary:** Try each member whose calendar is not empty. Choose the earliest end, then the earliest start, then the smallest `durable_key`. The bookings name the member: `target = LoadTarget::Resource(member)`. `run_seconds` uses the efficiency of that member. If the group has no member, or every member calendar is empty, the reason is `NoQualifiedResource`. If no member fits, the reason is `UnschedulableWindow`.
+
+   * **Milestone 5:** Starting at `earliest_allowed_start(op)`, intersect free intervals across primary + secondary requirements (`SetupOnly`, `RunOnly`, `SetupAndRun`, `setup_interruptible`, `run_interruptible`, calendar-gap-only splitting, `SameInstance` vs. `AnyQualifiedPerSegment`, capability windows). If `apply_lag` exceeds `SiteDayTable` or no window fits before `horizon_end_s`, mark `Unscheduled(UnschedulableWindow | NoQualifiedResource)` and propagate `PredecessorUnscheduled` to non-pinned successors.
+
+   * **Per-Operation Tardiness & Root-Cause Attribution:** Set `tardiness_seconds = max(0, end_s - latest_finish_s)`. Emit `OverdueStart` when `pin.is_none()` and `prior_planned_start_s < 0`. For a pinned op with `end_s > latest_finish_s`, emit `PinnedLate` (§4.3 step 5). For any non-pinned op with `end_s > latest_finish_s`:
 
      1. `unconstrained_finish_s > latest_finish_s` $\to$ `InsufficientLeadTime`.
 
      2. `material_only_finish_s > latest_finish_s` $\to$ `MaterialDelayed` (if caused by this op's own `external_material_ready_s`) else `PredecessorDelayed`.
 
-     3. Finite `end_s > latest_finish_s` while `material_only_finish_s <= latest_finish_s` $\to$ `CapacityConstrained` (if this op waited on its own busy resources past its finite `ready_s`) else `PredecessorDelayed`. Also emit `LateFinish` on the order's final operation whenever `end_s > due_s`.
+     3. Finite `end_s > latest_finish_s` while `material_only_finish_s <= latest_finish_s` $\to$ `CapacityConstrained` (if this op waited on its own busy resources past its finite `ready_s`) else `PredecessorDelayed`. The finite `ready_s` is `earliest_allowed_start(op)` in the finite schedule. The op waited if its window differs from the window that it gets from `ready_s` with no booking on any candidate. Also emit `LateFinish` on the order's final operation, pinned or not, whenever `end_s > due_s`.
+
+   * Load rows and `CapacityOverload` use the sums of §4.3 step 5, by the target of each booking.
 
 5. **Two-Pass Backward Finite Scheduling (`Direction::Backward`):**
 
@@ -688,14 +738,14 @@ Canonical output ordering:
 
 | Check | `CapacityMode::Infinite` (Tier 1) | `CapacityMode::Finite` (Tier 2) | 
 | ----- | ----- | ----- | 
-| **1a. Sweep-Line Concurrency** | Skipped (overload allowed; verify `ResourceLoadBucket` sums & `CapacityOverload` iff `load > cap`). | Required for every `Resource` at $t \ge 0$: wherever two bookings overlap on one resource, assert that both are pinned and `PinnedOverlap` emitted. | 
-| **1b. Calendar & No-Idle** | Non-pinned `Specific` segments inside resource calendar, non-pinned `Pool` operations whole on one qualified member, future `[max(start, 0), end)` of interruptible `InProgress` pins inside calendar; every calendar-open second in `[phase_start_s, phase_end_s)` is covered by the operation's own bookings (zero unforced idle time, calendar-gap-only splitting); single contiguous segment for non-interruptible phases; run starts at the earliest feasible instant after setup (§4.2). A scheduled pool operation passes if one member satisfies three conditions together. Every booking lies in that member's calendar. The placement checks of §4.2 hold on that calendar. `run_seconds` equals the formula with that member's efficiency. Exempts `FrozenSchedule`, `< 0` prefixes, and non-interruptible `InProgress` wall-clock remainders. | Same as Infinite (all Tier 2 bookings are `LoadTarget::Resource`). | 
+| **1a. Sweep-Line Concurrency** | Skipped (overload allowed; verify `ResourceLoadBucket` sums & `CapacityOverload` iff `load > cap`). | Required for every `Resource` at $t \ge 0$: wherever two bookings of two operations overlap on one resource, assert that both are pinned and that each has `PinnedOverlap` for that resource. No booking of another operation lies inside `[scheduled_start_s, scheduled_end_s)` of a scheduled non-pinned operation on its resource. | 
+| **1b. Calendar & No-Idle** | Non-pinned `Specific` segments inside resource calendar, non-pinned `Pool` operations whole on one qualified member, future `[max(start, 0), end)` of interruptible `InProgress` pins inside calendar; every calendar-open second in `[phase_start_s, phase_end_s)` is covered by the operation's own bookings (zero unforced idle time, calendar-gap-only splitting); single contiguous segment for non-interruptible phases; run starts at the earliest feasible instant after setup (§4.2). A scheduled pool operation passes if one member satisfies three conditions together. Every booking lies in that member's calendar. The placement checks of §4.2 hold on that calendar. `run_seconds` equals the formula with that member's efficiency. Exempts `FrozenSchedule`, `< 0` prefixes, and non-interruptible `InProgress` wall-clock remainders. | Same as Infinite, but all Tier 2 bookings are `LoadTarget::Resource`. Every booking of a pool operation names one resource, and that resource is a member of the pool. The three conditions hold for that member. | 
 | **2. Capability & Continuity** | Non-pinned `Specific` / `Pool` segments covered by active `ResourceCapabilityWindow`s (`SameInstance` uses one `resource_id`). Pinned ops violating a capability window must emit `PinnedCapabilityViolation`. | Same as Infinite. | 
 | **3. Unified Precedence** | Non-pinned successors satisfy `succ.start_s >= apply_lag(pred.end_s, edge.lag)` and have no `Unscheduled` direct predecessor (else `Unscheduled(PredecessorUnscheduled)`). Non-pinned scheduled operations satisfy `start_s >= max(0, order.earliest_start_s)`. Violated pins emit `PinnedPrecedenceViolation`. | Same as Infinite. | 
 | **4. Material Constraint** | Required when `MaterialConstraintMode::On`: non-pinned ops satisfy `start_s >= external_material_ready_s` and non-pinned `UnknownBlocked` ops are `Unscheduled(MaterialUnavailable)`, or `Unscheduled(PredecessorUnscheduled)` if a direct predecessor is `Unscheduled`. With `Off`, no op is `Unscheduled(MaterialUnavailable)`. Violated pins emit `PinnedMaterialViolation`. | Same as Infinite. | 
-| **5. Setup & Duration** | Non-pinned ops: `setup_seconds == op.base_setup_seconds` (no matrix lookup); `run_seconds` equals single-round ceiling formula. An unscheduled operation reports both values too (§3.2 gives the efficiency of an unscheduled pool operation). (`FrozenSchedule` & `InProgress` exempt from `base_setup_seconds` check.) | Non-pinned ops & `InProgress(setup_complete = false)`: matrix-exact `setup_seconds` on primary resources; `run_seconds` equals single-round ceiling formula. (`FrozenSchedule` & `InProgress(setup_complete = true)` exempt while still updating trailing `setup_family`.) | 
-| **6. Pinned Integrity** | Every pinned op is `status == Pinned`; `FrozenSchedule` matches exact `(start_s, end_s, bookings)`; `InProgress` matches `(actual_started_at_s, assignments)`, `setup_seconds == 0` if `setup_complete`, and future duration matches the §3.2 remaining-work formula using `elapsed_setup_seconds` / `elapsed_run_seconds`. | Same as Infinite. | 
-| **7. Lateness Reports** | `LateFinish`: exactly one for the final operation of an order (highest `line_number`) when it has an end time (status `Scheduled` or `Pinned`) and `scheduled_end_s > order.due_s`, none otherwise. `OverdueStart`: exactly one for each operation without a pin whose `prior_planned_start_s < 0`, scheduled or not, none otherwise. For a scheduled operation, `tardiness_seconds > 0`, a `blocking_reason` of `InsufficientLeadTime`, `MaterialDelayed` or `PredecessorDelayed`, and exactly one exception of that type occur together or not at all. A scheduled operation has no other `blocking_reason`. If a scheduled operation ends after `order.due_s`, its `tardiness_seconds` is at least `scheduled_end_s - order.due_s`, because `latest_finish_s` is never later than `order.due_s`. The verifier does not recompute `latest_finish_s`, the tardiness value, or which root cause applies. | Same as Infinite, and `CapacityConstrained` is also a valid root cause (§4.4 step 4). | 
+| **5. Setup & Duration** | Non-pinned ops: `setup_seconds == op.base_setup_seconds` (no matrix lookup); `run_seconds` equals single-round ceiling formula. An unscheduled operation reports both values too (§3.2 gives the efficiency of an unscheduled pool operation). (`FrozenSchedule` & `InProgress` exempt from `base_setup_seconds` check.) | Before Milestone 4, same as Infinite. From Milestone 4, non-pinned ops & `InProgress(setup_complete = false)`: matrix-exact `setup_seconds` on primary resources; `run_seconds` equals single-round ceiling formula. (`FrozenSchedule` & `InProgress(setup_complete = true)` exempt while still updating trailing `setup_family`.) | 
+| **6. Pinned Integrity** | Every pinned op is `status == Pinned`; `FrozenSchedule` matches exact `(start_s, end_s, bookings)`; `InProgress` matches `(actual_started_at_s, assignments)`, `setup_seconds == 0` if `setup_complete`, and future duration matches the §3.2 remaining-work formula using `elapsed_setup_seconds` / `elapsed_run_seconds`. Each difference is `is_pin_violation`. A pin that does not finish inside the horizon is `is_invalid_snapshot`. | Same as Infinite. | 
+| **7. Lateness Reports** | `LateFinish`: exactly one for the final operation of an order (highest `line_number`) when it has an end time (status `Scheduled` or `Pinned`) and `scheduled_end_s > order.due_s`, none otherwise. `OverdueStart`: exactly one for each operation without a pin whose `prior_planned_start_s < 0`, scheduled or not, none otherwise. For a scheduled operation, `tardiness_seconds > 0`, a `blocking_reason` of `InsufficientLeadTime`, `MaterialDelayed` or `PredecessorDelayed`, and exactly one exception of that type occur together or not at all. A scheduled operation has no other `blocking_reason`. For a pinned operation, `tardiness_seconds > 0`, the `blocking_reason` `PinnedLate` and exactly one `PinnedLate` occur together or not at all. A pinned operation has no other `blocking_reason`. If a scheduled or pinned operation ends after `order.due_s`, its `tardiness_seconds` is at least `scheduled_end_s - order.due_s`, because `latest_finish_s` is never later than `order.due_s`. The verifier does not recompute `latest_finish_s`, the tardiness value, or which root cause applies. | Same as Infinite, and `CapacityConstrained` is also a valid root cause of a non-pinned operation (§4.4 step 4). In Infinite mode it is `is_invalid_result`. | 
 
 Rules for these checks:
 
@@ -703,7 +753,11 @@ Rules for these checks:
 
 * **Unscheduled operations:** `NoQualifiedResource` is valid only when the group has no member or every member calendar is empty. Each unscheduled operation has exactly one exception of the type of its `blocking_reason`. The verifier does not search for a placement, so it does not test that an `UnschedulableWindow` is true or that a start is the earliest possible.
 
-* **Load rows:** A `ResourceLoadBucket` row exists only for a `(target, bucket)` pair with `load_seconds > 0`. A booking that crosses a bucket edge counts in each bucket only for the seconds inside that bucket. Seconds outside every bucket count nowhere. Buckets can overlap, and each bucket counts on its own.
+* **Pinned exceptions:** The verifier derives `PinnedOverlap`, `PinnedPrecedenceViolation` and `PinnedMaterialViolation` from the snapshot and the reported rows. Each one that is missing, surplus or wrong is `is_missing_exception`. In Finite mode, two pins that overlap without both `PinnedOverlap` exceptions are `is_concurrency_violation`.
+
+* **No test of the dispatch:** The verifier does not test the pick order or whether an operation waited.
+
+* **Load rows:** A `ResourceLoadBucket` row exists only for a `(target, bucket)` pair with `load_seconds > 0`. Only the part of a booking at or after `0` counts. A booking that crosses a bucket edge counts in each bucket only for the seconds inside that bucket. Seconds outside every bucket count nowhere. Buckets can overlap, and each bucket counts on its own.
 
 * **Overloads:** Each row with `load_seconds > capacity_seconds` has exactly one `CapacityOverload`. Other rows have none.
 
@@ -1006,7 +1060,7 @@ CREATE TABLE sched_exception (
                        'overdue_start', 'insufficient_lead_time', 'material_delayed',
                        'material_unavailable', 'predecessor_delayed', 'predecessor_unscheduled',
                        'capacity_constrained', 'pinned_overlap', 'pinned_precedence_violation',
-                       'pinned_material_violation', 'pinned_capability_violation',
+                       'pinned_material_violation', 'pinned_capability_violation', 'pinned_late',
                        'no_qualified_resource', 'unschedulable_window', 'capacity_overload',
                        'late_finish'
                    )),
@@ -1031,10 +1085,10 @@ CREATE TABLE sched_dispatch_record (
 | ----- | ----- | ----- | 
 | Pre-expanded UTC intervals, single-round durations, unified precedence DAG (`WallSeconds` + `WorkingDays` forward & inverse), `OverdueStart`, `PredecessorUnscheduled`, `setup_interruptible` (`true`/`false`), `run_interruptible` (`true`/`false`), `MaterialConstraintMode::{Off, On}` | Infinite | **Milestone 1** | 
 | `CapacityMode::Infinite` (Forward & Two-Pass Backward CRP, `latest_finish_s`, `tardiness_seconds`, `Specific` & `Pool` load buckets with empty capabilities, `verify_schedule` Infinite checks) | Infinite | **Milestone 1** | 
-| `CapacityMode::Finite` (Forward, 1 `Specific` primary resource/op, calendar-gap-only splitting, `Edd` / `PriorityEdd` / `CriticalRatio`, `PinnedState` in both Infinite & Finite, `MaterialConstraintMode::{Off, On}` in Finite, baseline root-cause attribution, `verify_schedule` Finite checks) | Infinite & Finite | **Milestone 2** | 
+| `CapacityMode::Finite` (Forward, 1 primary requirement/op: `Specific`, or `Pool` with `required_capabilities.is_empty()`, calendar-gap-only splitting, `Edd` / `PriorityEdd` / `CriticalRatio`, `PinnedState` in both Infinite & Finite, `MaterialConstraintMode::{Off, On}` in Finite, baseline root-cause attribution, `verify_schedule` Finite checks) | Infinite & Finite | **Milestone 2** | 
 | PostgreSQL persistence, PG `AT TIME ZONE` shift/DST extractor, `apply_schedule`, `dispatch_schedule` | Infinite & Finite | **Milestone 3** | 
 | `SetupMatrix` (`SetupFrom::{Family, ColdStart, Any}`), `initial_setup_families`, `SetupAwareEdd` | Finite | **Milestone 4** | 
-| Secondary requirements (`reqs.len() > 1`, `SetupOnly` / `RunOnly` / `SetupAndRun`), `ResourceGroup` / `Pool` selectors in Finite, `Capability` + `ResourceCapabilityWindow`s (`!required_capabilities.is_empty()`), `AnyQualifiedPerSegment` | Infinite & Finite | **Milestone 5** | 
+| Secondary requirements (`reqs.len() > 1`, `SetupOnly` / `RunOnly` / `SetupAndRun`), `Capability` + `ResourceCapabilityWindow`s (`!required_capabilities.is_empty()`), `AnyQualifiedPerSegment` | Infinite & Finite | **Milestone 5** | 
 | `Direction::Backward` under `CapacityMode::Finite` (Pass 1 upper-bound + forward flip, Pass 2a tardy left-shift $\to$ Pass 2b on-time right-shift) | Finite | **Milestone 6** | 
 
 ### Mandatory Regression & Property Suite
@@ -1087,17 +1141,22 @@ crates/sched-core/
     ├── validate.rs       # Master-data validation, mandatory is_primary, DAG cycle check, milestone support checks
     ├── intervals.rs      # Sorted half-open [start_s, end_s) interval union, intersection, and working-duration projection
     ├── duration.rs       # Single-round ceiling run_seconds, InProgress remaining work, SetupFrom matrix lookup
+    ├── pin.rs            # Rows, bookings, horizon check and exceptions of pinned operations (both modes)
     ├── crp.rs            # Tier 1 infinite-capacity forward & two-pass backward projection & ResourceLoadBucket aggregation
-    ├── dispatch.rs       # Tier 2 finite forward dispatcher (M2: 1 resource/op; M4: setup; M5: secondary/pools)
+    ├── dispatch.rs       # Tier 2 finite forward dispatcher (M2: 1 primary requirement/op, pools; M4: setup; M5: secondary requirements, capabilities)
     ├── backward.rs       # Tier 2 finite two-pass backward scheduler (M6: Pass 1 + Phase 2a left-shift + Phase 2b right-shift)
-    ├── verify.rs         # Independent schedule verifier (Checks 1a/1b–6 across Infinite & Finite modes)
+    ├── verify.rs         # Independent schedule verifier (Checks 1a/1b–7 across Infinite & Finite modes)
     └── tests/            # Synthetic fixture builder, negative verifier tests, proptest, and milestone regression suite
 ```
 
 ### `SchedError` Predicates (`error.rs`, opaque struct with `Backtrace`)
 
 * **Validation & Input:** `is_unsupported_feature`, `is_precedence_cycle`, `is_invalid_snapshot`, `is_duplicate_key`, `is_missing_reference`, `is_invalid_duration`.
-* **Verification (`verify_schedule`):** `is_concurrency_violation`, `is_calendar_violation`, `is_idle_time_violation`, `is_capability_violation`, `is_precedence_violation`, `is_material_violation`, `is_setup_violation`, `is_pin_violation`, `is_load_bucket_mismatch`, `is_missing_exception`, `is_invalid_result`. The predicates `is_concurrency_violation` and `is_pin_violation` arrive with Milestone 2.
+* **Verification (`verify_schedule`):** `is_concurrency_violation`, `is_calendar_violation`, `is_idle_time_violation`, `is_capability_violation`, `is_precedence_violation`, `is_material_violation`, `is_setup_violation`, `is_pin_violation`, `is_load_bucket_mismatch`, `is_missing_exception`, `is_invalid_result`.
+
+  * `is_concurrency_violation`: two operations that hold one resource at the same time in Finite mode, except two pins with their `PinnedOverlap` exceptions.
+
+  * `is_pin_violation`: a pinned operation whose status, start, end, setup seconds, run seconds or bookings differ from its pin.
 
   * `is_invalid_result`: a malformed result or a wrong status. Examples are a missing or surplus operation row, a wrong start or end, a wrong booking line or quantity, a wrong `blocking_reason`, and a tardiness value that disagrees with it. `is_invalid_snapshot` reports only a fault of the snapshot.
 

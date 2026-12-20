@@ -15,6 +15,8 @@ use std::fmt;
 /// [Self::is_capability_violation] includes booking a different resource or
 /// pool from the one required, even with no capability filters (C1, C3).
 /// [Self::is_setup_violation] includes both setup and run mismatches (C5).
+/// [Self::is_pin_violation] covers every difference between a pinned row or
+/// its bookings and the pin, including its status (K21).
 /// [Self::is_missing_exception] covers either direction of a mismatch,
 /// including excess copies or an exception without cause (C12–C13).
 /// An incorrect bucket itself uses [Self::is_load_bucket_mismatch] (C10–C11).
@@ -56,6 +58,10 @@ enum Kind {
     LoadBucketMismatch(String),
     #[error("exception mismatch: {0}")]
     MissingException(String),
+    #[error("concurrency violation: {0}")]
+    ConcurrencyViolation(String),
+    #[error("pin violation: {0}")]
+    PinViolation(String),
 }
 
 fn capture(kind: Kind) -> SchedError {
@@ -140,6 +146,16 @@ pub(crate) fn missing_exception(message: impl Into<String>) -> SchedError {
     capture(Kind::MissingException(message.into()))
 }
 
+/// Reports two operations that hold one resource at the same time.
+pub(crate) fn concurrency_violation(message: impl Into<String>) -> SchedError {
+    capture(Kind::ConcurrencyViolation(message.into()))
+}
+
+/// Reports a pinned operation whose row or bookings differ from its pin.
+pub(crate) fn pin_violation(message: impl Into<String>) -> SchedError {
+    capture(Kind::PinViolation(message.into()))
+}
+
 impl SchedError {
     /// Whether the failure reports an unsupported feature.
     pub fn is_unsupported_feature(&self) -> bool {
@@ -216,6 +232,16 @@ impl SchedError {
         matches!(self.kind, Kind::MissingException(_))
     }
 
+    /// Whether the failure reports two operations that hold one resource at the same time.
+    pub fn is_concurrency_violation(&self) -> bool {
+        matches!(self.kind, Kind::ConcurrencyViolation(_))
+    }
+
+    /// Whether the failure reports a pinned operation whose row or bookings differ from its pin.
+    pub fn is_pin_violation(&self) -> bool {
+        matches!(self.kind, Kind::PinViolation(_))
+    }
+
     /// Returns the backtrace captured at the failure site, if enabled.
     pub fn backtrace(&self) -> &Backtrace {
         &self.backtrace
@@ -235,7 +261,7 @@ impl fmt::Display for SchedError {
 impl std::error::Error for SchedError {}
 
 // Keep the shared constructor contract checked even before the consumers land.
-const _: [fn(String) -> SchedError; 15] = [
+const _: [fn(String) -> SchedError; 17] = [
     unsupported_feature,
     precedence_cycle,
     invalid_snapshot,
@@ -251,4 +277,6 @@ const _: [fn(String) -> SchedError; 15] = [
     setup_violation,
     load_bucket_mismatch,
     missing_exception,
+    concurrency_violation,
+    pin_violation,
 ];

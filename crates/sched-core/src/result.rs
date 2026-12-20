@@ -40,6 +40,8 @@ pub enum ExceptionType {
     PinnedMaterialViolation,
     /// A pin lacks required qualifications.
     PinnedCapabilityViolation,
+    /// Pinned work ends after its latest finish.
+    PinnedLate,
     /// No eligible resource offers availability.
     NoQualifiedResource,
     /// Work cannot fit in the available window.

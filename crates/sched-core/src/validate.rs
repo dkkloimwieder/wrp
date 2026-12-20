@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    Capability, CapacityMode, Continuity, EdgeLag, ExtKey, LoadBucketDef, LoadTarget, OpKey,
-    OrderRef, PreExpandedCalendar, PrecedenceEdge, RequirementPhase, Resource, ResourceGroup,
-    ResourceSelector, SchedError, SchedOperation, SchedOrder, SchedTime, SchedulingSnapshot,
-    SiteDayTable, duration, error,
+    Capability, CapacityMode, Continuity, Direction, DispatchPolicy, EdgeLag, ExtKey,
+    LoadBucketDef, LoadTarget, OpKey, OrderRef, PinnedState, PreExpandedCalendar, PrecedenceEdge,
+    RequirementPhase, Resource, ResourceGroup, ResourceRequirement, ResourceSelector, SchedError,
+    SchedOperation, SchedOrder, SchedTime, SchedulingSnapshot, SiteDayTable, duration, error,
 };
 
 /// Borrowed snapshot rows and the complete directed graph for CRP (C8, C14).
@@ -39,7 +39,7 @@ pub(crate) struct Validated<'a> {
     pub(crate) topological_order: Vec<OpKey>,
 }
 
-/// Checks milestone 1 inputs and builds the view used by CRP (C1, C8, C10, C14).
+/// Checks supported inputs and builds the view used by both modes (C1, C8, C10, C14).
 ///
 /// Check identities per collection and per order for operations (C16).
 /// Check section 4.1 references, intervals, bucket uniqueness,
@@ -56,14 +56,17 @@ pub(crate) struct Validated<'a> {
 ///
 /// # Errors
 ///
-/// Reject finite mode, pins, secondary lines, partial phases, per-segment
-/// continuity and capability filters as unsupported. Ignore setup families,
-/// matrices, initial families and dispatch policy in infinite mode.
+/// Reject secondary lines, partial phases, per-segment continuity and
+/// capability filters as unsupported. Finite mode also rejects backward
+/// direction, setup-aware dispatch and matrix rows. Infinite mode ignores
+/// the policy and the matrix. Both modes ignore setup families (K17).
+/// Check a pin after the other fields of its operation (K16). Its horizon
+/// check needs remaining work and belongs to the pin module (K10).
 /// Report duplicate keys, missing references, invalid durations (including
 /// lag sum overflow), other invalid input or a cycle with a readable path.
 pub(crate) fn validate(snapshot: &SchedulingSnapshot) -> Result<Validated<'_>, SchedError> {
     if snapshot.config.capacity_mode == CapacityMode::Finite {
-        return Err(error::unsupported_feature("finite capacity"));
+        check_finite(snapshot)?;
     }
     if snapshot.config.horizon_end_s.0 <= 0 {
         return Err(error::invalid_snapshot("horizon_end_s must be positive"));
@@ -271,12 +274,27 @@ fn check_resources(snapshot: &SchedulingSnapshot, view: &Validated<'_>) -> Resul
     Ok(())
 }
 
+fn check_finite(snapshot: &SchedulingSnapshot) -> Result<(), SchedError> {
+    if snapshot.config.direction == Direction::Backward {
+        return Err(error::unsupported_feature(
+            "backward direction in finite mode",
+        ));
+    }
+    if matches!(
+        snapshot.config.dispatch_policy,
+        DispatchPolicy::SetupAwareEdd { .. }
+    ) {
+        return Err(error::unsupported_feature("setup-aware dispatch"));
+    }
+    if !snapshot.setup_matrix.is_empty() {
+        return Err(error::unsupported_feature("setup matrix in finite mode"));
+    }
+    Ok(())
+}
+
 fn check_operation(view: &Validated<'_>, key: &OpKey) -> Result<(), SchedError> {
     let op = view.operations[key];
     let name = &op.durable_key;
-    if op.pin.is_some() {
-        return Err(error::unsupported_feature(format!("pin on {name}")));
-    }
     duration::check_run(order_sort_key(view, &key.order_ref), op)?;
 
     if op.requirements.len() > 1 {
@@ -330,6 +348,86 @@ fn check_operation(view: &Validated<'_>, key: &OpKey) -> Result<(), SchedError> 
             }
             if !view.resource_groups.contains_key(group_id) {
                 return Err(error::missing_reference(format!("pool for {name}")));
+            }
+        }
+    }
+    if let Some(pin) = &op.pin {
+        let label = format!("{}/{name}", order_sort_key(view, &key.order_ref));
+        check_pin(view, &label, primary, pin)?;
+    }
+    Ok(())
+}
+
+fn check_pin(
+    view: &Validated<'_>,
+    label: &str,
+    primary: &ResourceRequirement,
+    pin: &PinnedState,
+) -> Result<(), SchedError> {
+    let invalid = |problem: &str| Err(error::invalid_snapshot(format!("{label}: {problem}")));
+    let check_resource = |line: i32, id: &ExtKey| {
+        if line != primary.line_number || !view.resources.contains_key(id) {
+            return Err(error::missing_reference(format!(
+                "requirement line or resource of the pin on {label}"
+            )));
+        }
+        let eligible = match &primary.selector {
+            ResourceSelector::Specific(required) => required == id,
+            ResourceSelector::Pool { group_id, .. } => view.resource_groups[group_id]
+                .member_resource_ids
+                .contains(id),
+        };
+        if eligible {
+            Ok(())
+        } else {
+            invalid("the requirement does not allow the pinned resource")
+        }
+    };
+    match pin {
+        PinnedState::InProgress {
+            actual_started_at_s,
+            assignments,
+            ..
+        } => {
+            for assignment in assignments {
+                check_resource(assignment.req_line_number, &assignment.resource_id)?;
+            }
+            if assignments.len() != 1 {
+                return invalid("work in progress needs exactly one assignment");
+            }
+            if actual_started_at_s.0 > 0 {
+                return invalid("work in progress cannot start after the scheduling origin");
+            }
+        }
+        PinnedState::FrozenSchedule {
+            start_s,
+            end_s,
+            bookings,
+        } => {
+            for booking in bookings {
+                check_resource(booking.req_line_number, &booking.resource_id)?;
+            }
+            if bookings.iter().any(|b| b.quantity != primary.quantity) {
+                return invalid("frozen bookings must use the required quantity");
+            }
+            if bookings
+                .array_windows()
+                .any(|[a, b]| a.resource_id != b.resource_id)
+            {
+                return invalid("frozen bookings must stay on one resource");
+            }
+            let mut spans: Vec<_> = bookings.iter().map(|b| (b.start_s, b.end_s)).collect();
+            spans.sort_unstable();
+            if !disjoint_in_order(spans.iter().copied()) {
+                return invalid("frozen bookings must be positive and disjoint");
+            }
+            // Disjoint spans in start order are also in end order.
+            let envelope = spans.first().zip(spans.last()).map(|(a, b)| (a.0, b.1));
+            if envelope != Some((*start_s, *end_s)) {
+                return invalid("a frozen schedule must span exactly its bookings");
+            }
+            if end_s.0 <= 0 {
+                return invalid("a frozen schedule must end after the scheduling origin");
             }
         }
     }
@@ -503,8 +601,8 @@ mod tests {
     use super::*;
     use crate::fixture::{SnapshotBuilder, op_key, operation};
     use crate::{
-        Direction, DispatchPolicy, MaterialConstraintMode, PinnedState, ResourceCapabilityWindow,
-        RunDuration, SetupFrom, SetupMatrixEntry,
+        BookingPhase, MaterialConstraintMode, PinnedAssignment, PinnedBooking,
+        ResourceCapabilityWindow, RunDuration, SetupFrom, SetupMatrixEntry,
     };
 
     fn id(name: &str) -> ExtKey {
@@ -1032,30 +1130,160 @@ mod tests {
     }
 
     #[test]
-    fn finite_mode() {
-        assert!(reject(|s| s.config.capacity_mode = CapacityMode::Finite).is_unsupported_feature());
+    fn finite_forward() {
+        let mut s = snapshot();
+        s.config.capacity_mode = CapacityMode::Finite;
+        for policy in [
+            DispatchPolicy::Edd,
+            DispatchPolicy::PriorityEdd,
+            DispatchPolicy::CriticalRatio,
+        ] {
+            s.config.dispatch_policy = policy;
+            assert!(validate(&s).is_ok());
+        }
     }
 
     #[test]
-    fn pins() {
+    fn unbuilt_finite_features() {
+        let changes: [fn(&mut SchedulingSnapshot); 3] = [
+            |s| s.config.direction = Direction::Backward,
+            |s| {
+                s.config.dispatch_policy = DispatchPolicy::SetupAwareEdd {
+                    lookahead_seconds: 0,
+                }
+            },
+            |s| {
+                s.setup_matrix.push(SetupMatrixEntry {
+                    resource_id: id("saw"),
+                    from: SetupFrom::Any,
+                    to_family_id: id("blue"),
+                    setup_seconds: 1,
+                })
+            },
+        ];
+        for change in changes {
+            let mut s = snapshot();
+            change(&mut s);
+            assert!(validate(&s).is_ok());
+            s.config.capacity_mode = CapacityMode::Finite;
+            assert!(validate(&s).unwrap_err().is_unsupported_feature());
+        }
+    }
+
+    fn booking(resource: &str, phase: BookingPhase, start: i64, end: i64) -> PinnedBooking {
+        PinnedBooking {
+            req_line_number: 1,
+            resource_id: id(resource),
+            phase,
+            quantity: 1,
+            start_s: SchedTime(start),
+            end_s: SchedTime(end),
+        }
+    }
+
+    fn frozen(start: i64, end: i64, bookings: Vec<PinnedBooking>) -> Option<PinnedState> {
+        Some(PinnedState::FrozenSchedule {
+            start_s: SchedTime(start),
+            end_s: SchedTime(end),
+            bookings,
+        })
+    }
+
+    fn in_progress(start: i64, assignments: &[(i32, &str)]) -> Option<PinnedState> {
+        Some(PinnedState::InProgress {
+            actual_started_at_s: SchedTime(start),
+            setup_complete: true,
+            elapsed_setup_seconds: 0,
+            elapsed_run_seconds: 0,
+            assignments: assignments
+                .iter()
+                .map(|&(req_line_number, resource)| PinnedAssignment {
+                    req_line_number,
+                    resource_id: id(resource),
+                })
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn valid_pins() {
+        let mut s = snapshot();
+        let setup = booking("saw", BookingPhase::Setup, -3, -1);
+        let run = booking("saw", BookingPhase::Run, 1, 2);
+        cut(&mut s).pin = frozen(-3, 2, vec![run, setup]);
+        // The pool holds both resources, so either one can carry its pin.
+        s.orders[1].operations[0].pin = in_progress(0, &[(1, "bench")]);
+        assert!(validate(&s).is_ok());
+        s.config.capacity_mode = CapacityMode::Finite;
+        assert!(validate(&s).is_ok());
+    }
+
+    #[test]
+    fn malformed_frozen_schedule() {
+        let run = |start, end| booking("saw", BookingPhase::Run, start, end);
+        let mut double = run(0, 2);
+        double.quantity = 2;
+        for pin in [
+            frozen(0, 1, vec![]),
+            frozen(-2, 0, vec![run(-2, 0)]),
+            frozen(0, 2, vec![run(1, 2)]),
+            frozen(1, 3, vec![run(1, 2)]),
+            frozen(1, 2, vec![run(1, 2), run(2, 2)]),
+            frozen(0, 2, vec![double]),
+            frozen(0, 3, vec![run(0, 2), run(1, 3)]),
+        ] {
+            let err = reject(|s| cut(s).pin = pin);
+            assert!(err.is_invalid_snapshot(), "{err}");
+            assert!(err.to_string().contains("A/cut"), "{err}");
+        }
+    }
+
+    #[test]
+    fn frozen_schedule_uses_one_resource() {
+        let bookings = vec![
+            booking("saw", BookingPhase::Setup, 0, 1),
+            booking("bench", BookingPhase::Run, 1, 2),
+        ];
+        let err = reject(|s| s.orders[1].operations[0].pin = frozen(0, 2, bookings));
+        assert!(err.is_invalid_snapshot());
+    }
+
+    #[test]
+    fn malformed_in_progress() {
+        for pin in [
+            in_progress(1, &[(1, "saw")]),
+            in_progress(0, &[]),
+            in_progress(0, &[(1, "saw"), (1, "saw")]),
+        ] {
+            assert!(reject(|s| cut(s).pin = pin).is_invalid_snapshot());
+        }
+    }
+
+    #[test]
+    fn pinned_resource_outside_the_requirement() {
+        let run = || vec![booking("bench", BookingPhase::Run, 0, 1)];
+        for pin in [frozen(0, 1, run()), in_progress(0, &[(1, "bench")])] {
+            assert!(reject(|s| cut(s).pin = pin).is_invalid_snapshot());
+        }
         let err = reject(|s| {
-            cut(s).pin = Some(PinnedState::FrozenSchedule {
-                start_s: SchedTime(0),
-                end_s: SchedTime(1),
-                bookings: vec![],
-            })
+            s.resource_groups[0].member_resource_ids = vec![id("saw")];
+            s.orders[1].operations[0].pin = frozen(0, 1, run());
         });
-        assert!(err.is_unsupported_feature());
-        let err = reject(|s| {
-            cut(s).pin = Some(PinnedState::InProgress {
-                actual_started_at_s: SchedTime(-1),
-                setup_complete: true,
-                elapsed_setup_seconds: 0,
-                elapsed_run_seconds: 0,
-                assignments: vec![],
-            })
-        });
-        assert!(err.is_unsupported_feature());
+        assert!(err.is_invalid_snapshot());
+    }
+
+    #[test]
+    fn dangling_pin_references() {
+        let mut other_line = booking("saw", BookingPhase::Run, 0, 1);
+        other_line.req_line_number = 2;
+        for pin in [
+            in_progress(0, &[(2, "saw")]),
+            in_progress(0, &[(1, "missing")]),
+            frozen(0, 1, vec![other_line]),
+            frozen(0, 1, vec![booking("missing", BookingPhase::Run, 0, 1)]),
+        ] {
+            assert!(reject(|s| cut(s).pin = pin).is_missing_reference());
+        }
     }
 
     #[test]

@@ -5,7 +5,8 @@
 //! All times are elapsed seconds from the caller's origin. Calendar expansion,
 //! database access and application of the schedule belong to the caller.
 //!
-//! Milestone 1 covers infinite capacity with a single primary requirement.
+//! Milestone 2 covers infinite capacity in both directions and finite forward
+//! dispatch, with pinned work and a single primary requirement.
 
 #![warn(missing_docs)]
 
@@ -18,6 +19,7 @@ mod error;
 pub mod fixture;
 mod ids;
 mod intervals;
+mod pin;
 mod result;
 mod snapshot;
 mod validate;
@@ -44,7 +46,7 @@ pub use snapshot::{
     SchedulingSnapshot, SetupMatrixEntry, SiteDayTable, SiteWorkingDay,
 };
 
-/// Validates a snapshot and computes its canonical infinite-capacity schedule.
+/// Validates a snapshot and computes its canonical schedule in either mode.
 ///
 /// # Errors
 ///
@@ -52,15 +54,19 @@ pub use snapshot::{
 /// failed arithmetic. Infeasible placements become unscheduled outcomes.
 pub fn schedule(snapshot: &SchedulingSnapshot) -> Result<SchedulingResult, SchedError> {
     let view = validate::validate(snapshot)?;
-    crp::schedule(snapshot, &view)
+    match snapshot.config.capacity_mode {
+        CapacityMode::Infinite => crp::schedule(snapshot, &view),
+        CapacityMode::Finite => dispatch::schedule(snapshot, &view),
+    }
 }
 
 /// Checks feasibility against raw snapshot data independently of scheduling.
 ///
 /// # Errors
 ///
-/// Returns [SchedError] for unsupported inputs or a failed infinite-capacity
-/// check in section 4.5. Overload is allowed when correctly reported.
+/// Returns [SchedError] for unsupported inputs or a failed check of section
+/// 4.5 for the capacity mode of the snapshot. Infinite mode allows overload
+/// when the result reports it correctly.
 pub fn verify_schedule(
     snapshot: &SchedulingSnapshot,
     result: &SchedulingResult,
