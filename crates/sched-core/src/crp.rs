@@ -46,14 +46,9 @@ pub(crate) fn schedule(
 
     let material = config.material_mode == MaterialConstraintMode::On;
     let mut plans = forward_pass(view, &work, config.horizon_end_s, material);
-    let mut latest = baseline(view, &work, &plans);
+    let latest = baseline(view, &work, &plans);
     if config.direction == Direction::Backward {
-        let scheduled_set_changed = backward_pass(view, &work, &mut plans, config.horizon_end_s);
-        // A zero-work target beyond the horizon can remove a previously
-        // scheduled successor from the baseline (C4, C7).
-        if scheduled_set_changed {
-            latest = baseline(view, &work, &plans);
-        }
+        backward_pass(view, &work, &mut plans, config.horizon_end_s);
     }
 
     let mut result = classify(view, &work, &plans, &latest, config.horizon_end_s, material);
@@ -292,7 +287,7 @@ struct Latest {
     finish: SchedTime,
 }
 
-// The two reverse passes differ only in which successor starts constrain the target.
+// The baseline uses latest successor starts. Pass 2 uses actual starts.
 fn target_end(
     view: &Validated<'_>,
     key: &OpKey,
@@ -326,26 +321,29 @@ fn baseline<'a>(
     latest
 }
 
-// Returns whether the set of scheduled operations changed.
 fn backward_pass(
     view: &Validated<'_>,
     work: &BTreeMap<&OpKey, Projection<'_>>,
     plans: &mut BTreeMap<&OpKey, Plan>,
     horizon: SchedTime,
-) -> bool {
-    let mut changed = false;
+) {
     for key in view.topological_order.iter().rev() {
         let Ok(forward) = &plans[key].window else {
             continue;
         };
         let successor_start = |succ: &OpKey| plans[succ].window.as_ref().ok().map(|w| w.start);
-        let target = target_end(view, key, successor_start);
+        // Zero work lands exactly at the target, even beyond the last open shift.
+        let target = target_end(view, key, successor_start).min(horizon);
         if forward.end > target {
             continue;
         }
         let Some(candidate) = work[key].place(Direction::Backward, target) else {
             continue;
         };
+        assert!(
+            candidate.end <= horizon,
+            "backward placement exceeded the horizon for {key:?}"
+        );
         // The forward start is the first feasible instant. Keep that window
         // if the inverse constraint does not survive forward evaluation.
         if candidate.start < forward.start
@@ -361,15 +359,8 @@ fn backward_pass(
         let Some(plan) = plans.get_mut(key) else {
             unreachable!("forward pass visits every operation")
         };
-        plan.window = if candidate.end > horizon {
-            // Only zero-duration work can land beyond the last calendar interval.
-            changed = true;
-            Err(ExceptionType::UnschedulableWindow)
-        } else {
-            Ok(candidate)
-        };
+        plan.window = Ok(candidate);
     }
-    changed
 }
 
 fn classify(
@@ -400,15 +391,6 @@ fn classify(
             status: OperationScheduleStatus::Unscheduled,
             blocking_reason: plan.window.as_ref().err().copied(),
         };
-        // A zero-work predecessor can become unscheduled in the backward
-        // pass only if all its successors were already blocked (C4–C5).
-        if window.is_none()
-            && view.predecessors[key]
-                .iter()
-                .any(|(pred, _)| plans[pred].window.is_err())
-        {
-            outcome.blocking_reason = Some(ExceptionType::PredecessorUnscheduled);
-        }
         if let Some(prior) = job.op.prior_planned_start_s.filter(|t| t.0 < 0) {
             result.exceptions.push(op_exception(
                 key,
@@ -1053,6 +1035,29 @@ mod tests {
     }
 
     #[test]
+    fn backward_keeps_zero_work_at_horizon_when_due_later() -> Result<(), SchedError> {
+        let (mut b, machine) = shop(&[(0, 10)]);
+        b.config(Direction::Backward, MaterialConstraintMode::Off, 10);
+        b.order(
+            "parts",
+            20,
+            [
+                fixed("cut", 1, &machine, 3),
+                fixed("inspect", 2, &machine, 0),
+            ],
+        );
+        let s = b.build();
+        let r = schedule(&s)?;
+        crate::verify_schedule(&s, &r)?;
+        assert_eq!(times(&r), [(Some(7), Some(10)), (Some(10), Some(10))]);
+        assert_eq!(r.operations[1].status, OperationScheduleStatus::Scheduled);
+        assert_eq!(r.bookings.len(), 1);
+        assert_eq!(r.bookings[0].op_key, r.operations[0].op_key);
+        assert!(r.exceptions.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn zero_work_keeps_exact_bounds_without_bookings() -> Result<(), SchedError> {
         let (mut b, machine) = shop(&[]);
         b.config(Direction::Forward, MaterialConstraintMode::Off, 10);
@@ -1078,10 +1083,7 @@ mod tests {
         s.config.direction = Direction::Backward;
         assert_eq!(schedule(&s)?, expected(10));
         s.orders[0].due_s = SchedTime(11);
-        assert_eq!(
-            causes(&schedule(&s)?),
-            [Some(ExceptionType::UnschedulableWindow)]
-        );
+        assert_eq!(schedule(&s)?, expected(10));
         s.config.direction = Direction::Forward;
         s.orders[0].earliest_start_s = Some(SchedTime(11));
         assert_eq!(
@@ -1092,7 +1094,7 @@ mod tests {
     }
 
     #[test]
-    fn backward_zero_work_overflow_updates_both_neighbors() -> Result<(), SchedError> {
+    fn backward_zero_work_at_horizon_preserves_lag_and_material_block() -> Result<(), SchedError> {
         let (mut b, machine) = shop(&[(0, 10)]);
         b.config(Direction::Backward, MaterialConstraintMode::On, 10);
         let parts = b.order("parts", 10, [fixed("cut", 1, &machine, 2)]);
@@ -1104,17 +1106,19 @@ mod tests {
             op_key(&sale, "check"),
             EdgeLag::WallSeconds(8),
         );
-        let r = schedule(&b.build())?;
-        // Check fits at 10 forward, but its backward target is 12. Cut can
-        // then finish at its own due time without the eight-second lag.
-        assert_eq!(times(&r), [(Some(8), Some(10)), (None, None), (None, None)]);
+        let s = b.build();
+        let r = schedule(&s)?;
+        crate::verify_schedule(&s, &r)?;
+        // Check stays at 10, so the eight-second lag requires cut to finish at 2.
         assert_eq!(
-            exceptions(&r),
-            [
-                (ExceptionType::PredecessorUnscheduled, None),
-                (ExceptionType::UnschedulableWindow, None),
-            ]
+            times(&r),
+            [(Some(0), Some(2)), (Some(10), Some(10)), (None, None)]
         );
+        assert_eq!(
+            causes(&r),
+            [None, None, Some(ExceptionType::MaterialUnavailable)]
+        );
+        assert_eq!(exceptions(&r), [(ExceptionType::MaterialUnavailable, None)]);
         assert_eq!(r.exceptions[0].op_key, Some(op_key(&sale, "pack")));
         assert_eq!(r.operations[0].tardiness_seconds, 0);
         Ok(())

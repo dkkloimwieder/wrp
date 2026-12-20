@@ -290,6 +290,41 @@ fn scenario_02_missing_inverse_clamps_baseline_but_actual_start_allows_slack()
     Ok(())
 }
 
+fn cut_and_inspect(wait_seconds: u64) -> SchedulingSnapshot {
+    let (mut b, saw) = shop(10);
+    let mut cut = fixed("cut", 1, &saw, 3);
+    cut.wait_seconds = wait_seconds;
+    b.order("parts", 20, [cut, fixed("inspect", 2, &saw, 0)]);
+    b.build()
+}
+
+#[test]
+fn scenario_02_backward_keeps_zero_work_at_the_horizon() -> Result<(), SchedError> {
+    let mut input = cut_and_inspect(0);
+    assert_eq!(windows(&checked(&input)?), [Some((0, 3)), Some((3, 3))]);
+    input.config.direction = Direction::Backward;
+    let result = checked(&input)?;
+    assert_eq!(windows(&result), [Some((7, 10)), Some((10, 10))]);
+    assert_eq!(
+        result.operations[1].status,
+        OperationScheduleStatus::Scheduled
+    );
+    assert!(result.exceptions.is_empty());
+    Ok(())
+}
+
+#[test]
+fn scenario_07_wall_lag_is_inverted_from_inspection_at_the_horizon() -> Result<(), SchedError> {
+    let mut input = cut_and_inspect(2);
+    assert_eq!(windows(&checked(&input)?), [Some((0, 3)), Some((5, 5))]);
+    input.config.direction = Direction::Backward;
+    let result = checked(&input)?;
+    // Inspect at 10 leaves two seconds of passive wait after cut finishes at 8.
+    assert_eq!(windows(&result), [Some((5, 8)), Some((10, 10))]);
+    assert!(result.exceptions.is_empty());
+    Ok(())
+}
+
 #[test]
 fn scenario_02_multi_unit_member_allows_pool_setup_and_specific_run() -> Result<(), SchedError> {
     let (mut b, saw) = shop(4);
