@@ -130,7 +130,7 @@ Planned orders 4  Requirements 7  Pegs 9  Actions 5  Warnings 0
 ## The wamn-sched command
 
 `wamn-sched` reads `DATABASE_URL` or accepts `--database-url`.
-`run` publishes a finite schedule and prints its run ID. Publication leaves work orders and the applied schedule unchanged.
+`run` publishes a finite schedule and prints its run ID. Publication leaves work orders and their operations unchanged.
 Use `--simulation` to save a schedule without publishing it.
 Use `--mrp-run ID` to include material pegs and advisory orders from MRP.
 
@@ -152,45 +152,20 @@ psql "$DATABASE_URL" -X -1 -v ON_ERROR_STOP=1 \
       SELECT uuidv7(), w.site_location_id, 'work_center', w.id, w.number, w.name, c.id
       FROM work_center w CROSS JOIN shift_calendar c WHERE c.code = 'DAY'"
 mrp_run=$(psql "$DATABASE_URL" -XAtc 'SELECT authoritative_run_id FROM mrp_planning_control')
-work_order=$(psql "$DATABASE_URL" -XAtc 'SELECT id FROM work_order')
-schedule=$(wamn-sched run --snapshot-at 2026-01-05T11:00:00Z --mrp-run "$mrp_run" \
-  --fail-fast --ignore-frozen-time-fence)
-echo "$schedule"
-run_id=$(echo "$schedule" | awk '$1 == "Run" {print $2}')
-wamn-sched apply "$run_id" --strict
-wamn-sched assign "$run_id" --work-order "$work_order"
+wamn-sched run --snapshot-at 2026-01-05T11:00:00Z --mrp-run "$mrp_run" --fail-fast
 ```
 
-The scheduler books the rotor and pump operations. Only the pump has a work order, so `assign` creates one assignment.
+The scheduler books the rotor and pump operations.
 
 ### Run options and ejected orders
 
 By default, `run` ejects an order with invalid order or route data and continues with the other orders.
 It records each operation that still needs scheduling as `unscheduled` and reports each fault as `invalid_data`.
-An ejected order adds no bookings or load. Even a running operation on that order holds no resource in the schedule.
-With material checks on, a peg to an ejected supply order blocks the waiting operation unless it has a lock.
+An ejected order adds no bookings or load.
+With material checks on, a peg to an ejected supply order blocks the waiting operation.
 The `material_unavailable` message names the ejected order.
 
 Use `--fail-fast` to stop at the first order error. Configuration, database and engine errors always fail the run.
-
-By default, the scheduler freezes eligible bookings for unstarted operations that start within the site time fence.
-The fence includes `snapshot_at` and excludes `snapshot_at + frozen_time_fence_s`.
-Both planned dates must match the applied schedule. The booked resource must remain active and meet the primary requirement.
-`--ignore-frozen-time-fence` disables this automatic freeze. Explicit locks and locks on running operations still apply.
-
-### Apply and assign
-
-`apply RUN_ID` accepts only the current published finite schedule.
-It writes planned start and end times to eligible work orders and their operations.
-It skips orders with changed inputs or any unscheduled operation. Ejected orders and their operations keep their dates.
-With `--strict`, any change to captured inputs rejects the entire apply. An unscheduled operation alone still causes a skip.
-A successful apply replaces the previous applied schedule.
-
-`assign RUN_ID` creates production assignments from the current applied schedule only.
-It groups scheduled or locked operations with remaining work into one assignment per work order.
-The order and operation must remain open, and both operation dates must match the schedule.
-Repeat `--work-order UUID` to select work orders or omit it for all orders in the run.
-Retries never duplicate an operation within the same run.
 
 ## Architecture
 
@@ -213,13 +188,13 @@ A separate dependency graph follows actual assignments, including old jobs. It c
 [wamn-sched](crates/wamn-sched/) reads a snapshot in one read-only transaction.
 [sched-core](crates/sched-core/) schedules the operations and verifies the result.
 `wamn-sched` saves the result and ejected orders together.
-See the [adaptation notes](docs/wamn-adaptation.md#apply-and-assign-a-schedule) for lock order and stand-in limits.
+See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for work order dates and shift segments.
 
 ### Database migrations
 
 - [0001](migrations/0001_wamn_base_standin.sql) creates the base catalog stand-ins and lookup rows for MRP.
 - [0002](migrations/0002_wamn_mrp.sql) creates the MRP tables and protects the output of finished runs.
-- [0003](migrations/0003_sched_base_standin.sql) adds the base catalog stand-ins for scheduling, including employees, equipment, assignments and production records.
+- [0003](migrations/0003_sched_base_standin.sql) adds the base catalog stand-ins for employees, equipment and production executions.
 - [0004](migrations/0004_wamn_sched.sql) creates the scheduling tables for resources, calendars, runs and results. It protects the output of finished runs.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
