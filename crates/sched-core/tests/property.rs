@@ -1,4 +1,4 @@
-//! Every generated milestone 1 schedule must verify and survive an input shuffle.
+//! Generated schedules must verify, survive a shuffle and fail after an early-start mutation.
 
 mod common;
 
@@ -17,7 +17,7 @@ use sched_core::fixture::{SnapshotBuilder, op_key, operation};
 use sched_core::{
     Direction, EdgeLag, ExceptionType, ExtKey, LoadTarget, MaterialConstraintMode, MaterialStatus,
     OpKey, OperationScheduleStatus, PrecedenceEdge, ResourceSelector, RunDuration, SchedOperation,
-    SchedTime, SchedulingSnapshot,
+    SchedTime, SchedulingResult, SchedulingSnapshot, verify_schedule,
 };
 
 fn operations() -> impl Strategy<Value = SchedOperation> {
@@ -103,7 +103,11 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
     ];
     let order = (
         vec(operations(), 1..=4),
-        proptest::option::of((-3..=20i64).prop_map(SchedTime)),
+        prop_oneof![
+            3 => Just(None),
+            1 => (-3..=0i64).prop_map(|t| Some(SchedTime(t))),
+            4 => (1..=20i64).prop_map(|t| Some(SchedTime(t))),
+        ],
         -3..=60i64,
         vec((any::<Index>(), any::<Index>(), lag), 0..=2),
     );
@@ -217,6 +221,60 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
         )
 }
 
+// Prefer a one-second shift across a positive release. If no such operation
+// exists, move any scheduled operation to one second before its lower bound.
+fn check_early_start_mutation(s: &SchedulingSnapshot, result: &SchedulingResult) -> bool {
+    let candidate = result
+        .operations
+        .iter()
+        .enumerate()
+        .filter_map(|(index, op)| {
+            let start = op.scheduled_start_s?;
+            let order = s
+                .orders
+                .iter()
+                .find(|o| o.order_ref == op.op_key.order_ref)?;
+            let bound = order
+                .earliest_start_s
+                .unwrap_or(SchedTime(0))
+                .max(SchedTime(0));
+            Some((index, start, bound))
+        })
+        .max_by_key(|(_, start, bound)| (bound.0 > 0, start == bound));
+    let Some((index, start, bound)) = candidate else {
+        return false;
+    };
+    let mut changed = result.clone();
+    let op = &mut changed.operations[index];
+    let shift = start
+        .0
+        .checked_sub(bound.0)
+        .and_then(|d| d.checked_add(1))
+        .unwrap_or_else(|| unreachable!("generated start and bound are within the small horizon"));
+    let earlier = |t: SchedTime| {
+        SchedTime(
+            t.0.checked_sub(shift)
+                .unwrap_or_else(|| unreachable!("shifted times are at least -1")),
+        )
+    };
+    op.scheduled_start_s = Some(earlier(start));
+    op.scheduled_end_s = op.scheduled_end_s.map(earlier);
+    for booking in &mut changed.bookings {
+        if booking.op_key == op.op_key {
+            booking.start_s = earlier(booking.start_s);
+            booking.end_s = earlier(booking.end_s);
+        }
+    }
+    // Placement and bucket checks may also fail, but order precedence is checked first.
+    let check = verify_schedule(s, &changed);
+    assert!(
+        matches!(&check, Err(e) if e.is_precedence_violation()),
+        "{:?}: {check:?}",
+        result.operations[index].op_key
+    );
+    true
+}
+
 #[test]
 fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
     let mut runner = TestRunner::new(Config {
@@ -237,6 +295,27 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|e| e.to_string())?
             .current();
         let result = common::checked(&s)?;
+        if check_early_start_mutation(&s, &result) {
+            hit("early start mutation");
+        }
+        // Equality alone could be a coincidence, e.g. the calendar opens at release.
+        for (i, order) in s.orders.iter().enumerate() {
+            let Some(release) = order.earliest_start_s.filter(|t| t.0 > 0) else {
+                continue;
+            };
+            let mut relaxed = s.clone();
+            relaxed.orders[i].earliest_start_s = None;
+            let earlier = common::checked(&relaxed)?;
+            for (op, alternative) in result.operations.iter().zip(&earlier.operations) {
+                if op.op_key.order_ref == order.order_ref
+                    && op.scheduled_start_s == Some(release)
+                    && alternative.scheduled_start_s.is_some_and(|t| t < release)
+                {
+                    assert_eq!(op.op_key, alternative.op_key);
+                    hit("held by order release");
+                }
+            }
+        }
         for op in &result.operations {
             if op.status != OperationScheduleStatus::Unscheduled {
                 continue;
@@ -293,6 +372,8 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
         "pool overload",
         "working days",
         "moved backward",
+        "held by order release",
+        "early start mutation",
     ] {
         assert!(
             counts.get(event).copied().unwrap_or_default() >= 2,
@@ -317,6 +398,7 @@ fn schedules_verify_and_are_shuffle_invariant() -> Result<(), Box<dyn std::error
     runner.run(&(snapshots(), any::<[u8; 32]>()), |(mut snapshot, seed)| {
         // By construction all generated inputs are valid, even if work cannot fit.
         let result = common::checked(&snapshot)?;
+        check_early_start_mutation(&snapshot, &result);
         successes.set(
             successes
                 .get()

@@ -2,9 +2,10 @@
 //!
 //! Return the first error in this order:
 //! 1. Mode, resource calendars and pools, routing inputs and result coverage.
-//! 2. Status and booking structure, calendar coverage, continuity, phase
-//!    order and envelope, one operation at a time (setup before run).
-//! 3. Direct precedence, then material, then blocking reasons and durations.
+//! 2. For each scheduled operation, check the order's earliest start (at
+//!    least zero) before checking status, bookings, calendar coverage,
+//!    continuity, phase order and envelope (setup before run).
+//! 3. Edge precedence, then material, then blocking reasons and durations.
 //! 4. Sparse load rows, then the multiset of overloads.
 //!
 //! Use identity order for lookups and checks, routing line order within
@@ -57,6 +58,7 @@ pub(crate) fn verify_schedule(
         op.bookings.push(booking);
     }
     for op in ops.values_mut() {
+        check_order_start(op)?;
         op.check_placement(snapshot.config.horizon_end_s)?;
     }
     check_precedence(snapshot, &ops, edges)?;
@@ -173,6 +175,7 @@ fn projections(
 struct Operation<'a> {
     input: &'a SchedOperation,
     row: &'a ScheduledOperation,
+    earliest_start_s: SchedTime,
     target: &'a LoadTarget,
     projection: &'a Projection<'a>,
     bookings: Vec<&'a ResourceBooking>,
@@ -219,6 +222,10 @@ fn routing<'a>(
     let mut ops = BTreeMap::new();
     let mut edges = snapshot.precedence_edges.clone();
     for (order_ref, order) in index(&snapshot.orders, |o| &o.order_ref, "order")? {
+        let earliest_start_s = order
+            .earliest_start_s
+            .unwrap_or(SchedTime(0))
+            .max(SchedTime(0));
         let mut previous: Option<(OpKey, &SchedOperation)> = None;
         for input in index(&order.operations, |op| &op.line_number, "routing line")?.into_values() {
             let key = OpKey {
@@ -252,6 +259,7 @@ fn routing<'a>(
                 Operation {
                     input,
                     row,
+                    earliest_start_s,
                     target,
                     projection,
                     bookings: vec![],
@@ -483,6 +491,20 @@ fn edge_key(edge: &PrecedenceEdge) -> (&OpKey, &OpKey, Option<&ExtKey>, u64) {
         } => (Some(site_day_table_id), u64::from(*days)),
     };
     (&edge.successor, &edge.predecessor, table, delay)
+}
+
+// Use the operation envelope even for zero work, which has no bookings.
+fn check_order_start(op: &Operation<'_>) -> Result<(), SchedError> {
+    if op.row.status == OperationScheduleStatus::Scheduled
+        && let Some(start) = op.row.scheduled_start_s
+        && start < op.earliest_start_s
+    {
+        return Err(error::precedence_violation(format!(
+            "start before the order's earliest start for {:?}",
+            op.row.op_key
+        )));
+    }
+    Ok(())
 }
 
 fn check_precedence(
@@ -1003,6 +1025,75 @@ mod tests {
         let (mut snapshot, result) = baseline();
         snapshot.orders[0].operations[1].run_interruptible = false;
         assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_idle_time_violation()));
+    }
+
+    #[test]
+    fn before_order_earliest_start() -> Result<(), SchedError> {
+        let s = released_operation(Some(10), 3);
+        let mut r = crate::schedule(&s)?;
+        verify_schedule(&s, &r)?;
+        assert_eq!(r.operations[0].scheduled_start_s, Some(SchedTime(10)));
+        r.operations[0].scheduled_start_s = Some(SchedTime(0));
+        r.operations[0].scheduled_end_s = Some(SchedTime(3));
+        r.bookings[0].start_s = SchedTime(0);
+        r.bookings[0].end_s = SchedTime(3);
+        let check = verify_schedule(&s, &r);
+        assert!(
+            matches!(&check, Err(e) if e.is_precedence_violation()),
+            "{check:?}"
+        );
+        Ok(())
+    }
+
+    fn released_operation(earliest: Option<i64>, seconds: u64) -> SchedulingSnapshot {
+        let mut b = SnapshotBuilder::default();
+        let calendar = b.calendar("open", &[(0, 20)]);
+        let saw = ResourceSelector::Specific(b.resource("saw", &calendar));
+        b.order(
+            "parts",
+            20,
+            [operation("cut", 1, saw, RunDuration::FixedSeconds(seconds))],
+        );
+        let mut s = b.build();
+        s.orders[0].earliest_start_s = earliest.map(SchedTime);
+        s
+    }
+
+    #[test]
+    fn zero_work_at_and_before_order_earliest_start() -> Result<(), SchedError> {
+        let s = released_operation(Some(10), 0);
+        let mut r = crate::schedule(&s)?;
+        assert!(r.bookings.is_empty());
+        assert_eq!(r.operations[0].scheduled_start_s, Some(SchedTime(10)));
+        assert_eq!(r.operations[0].scheduled_end_s, Some(SchedTime(10)));
+        verify_schedule(&s, &r)?;
+        r.operations[0].scheduled_start_s = Some(SchedTime(9));
+        r.operations[0].scheduled_end_s = Some(SchedTime(9));
+        let check = verify_schedule(&s, &r);
+        assert!(
+            matches!(&check, Err(e) if e.is_precedence_violation()),
+            "{check:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn start_before_zero_with_negative_or_missing_order_release() -> Result<(), SchedError> {
+        for earliest in [Some(-5), None] {
+            let s = released_operation(earliest, 3);
+            let mut r = crate::schedule(&s)?;
+            verify_schedule(&s, &r)?;
+            r.operations[0].scheduled_start_s = Some(SchedTime(-1));
+            r.operations[0].scheduled_end_s = Some(SchedTime(2));
+            r.bookings[0].start_s = SchedTime(-1);
+            r.bookings[0].end_s = SchedTime(2);
+            let check = verify_schedule(&s, &r);
+            assert!(
+                matches!(&check, Err(e) if e.is_precedence_violation()),
+                "{check:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
