@@ -182,8 +182,120 @@ fn exceptions(result: &SchedulingResult) -> Vec<(ExceptionType, Option<i64>)> {
         .collect()
 }
 
+fn pool_run(first: (i64, i64), second: (i64, i64), run: RunDuration) -> SchedulingSnapshot {
+    let mut b = SnapshotBuilder::default();
+    b.config(Direction::Forward, MaterialConstraintMode::Off, 10);
+    let early = b.calendar("early", &[first]);
+    let late = b.calendar("late", &[second]);
+    let a = b.resource("a", &early);
+    let z = b.resource("z", &late);
+    let pool = b.pool("shop", &[a, z]);
+    b.order("parts", 10, [operation("cut", 1, pool, run)]);
+    b.bucket("all", 0, 10);
+    b.build()
+}
+
 #[test]
-fn scenario_02_inverse_working_day_bounds_specific_before_pool_union() -> Result<(), SchedError> {
+fn scenario_02_touching_pool_shifts_cannot_share_a_run() -> Result<(), SchedError> {
+    let mut input = pool_run((0, 4), (4, 8), RunDuration::FixedSeconds(6));
+    for interruptible in [false, true] {
+        input.orders[0].operations[0].run_interruptible = interruptible;
+        let result = checked(&input)?;
+        let op = &result.operations[0];
+        assert_eq!(op.status, OperationScheduleStatus::Unscheduled);
+        assert_eq!(op.blocking_reason, Some(ExceptionType::UnschedulableWindow));
+        assert_eq!(op.run_seconds, 6);
+        assert_eq!(windows(&result), [None]);
+        assert!(result.bookings.is_empty());
+        assert!(result.load_buckets.is_empty());
+        assert_eq!(
+            exceptions(&result),
+            [(ExceptionType::UnschedulableWindow, None)]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn scenario_02_pool_uses_the_member_that_can_fit_six_seconds() -> Result<(), SchedError> {
+    let input = pool_run((0, 4), (0, 10), RunDuration::FixedSeconds(6));
+    let result = checked(&input)?;
+    assert_eq!(windows(&result), [Some((0, 6))]);
+    assert_eq!(result.bookings.len(), 1);
+    let run = &result.bookings[0];
+    assert_eq!(
+        (run.phase, run.start_s.0, run.end_s.0),
+        (BookingPhase::Run, 0, 6)
+    );
+    assert_eq!(
+        run.target,
+        LoadTarget::Pool {
+            group_id: key("shop"),
+            required_capabilities: vec![],
+        }
+    );
+    assert_eq!(result.load_buckets.len(), 1);
+    let row = &result.load_buckets[0];
+    assert_eq!(row.target, run.target);
+    assert_eq!((row.load_seconds, row.capacity_seconds), (6, 14));
+    assert!(result.exceptions.is_empty());
+    Ok(())
+}
+
+#[test]
+fn scenario_02_pool_keeps_the_earliest_finishing_member_in_backward_mode() -> Result<(), SchedError>
+{
+    let mut input = pool_run(
+        (0, 10),
+        (1, 8),
+        RunDuration::RatePerHour(Decimal::from(600)),
+    );
+    input.resources[1].efficiency_factor = Decimal::from(2);
+    // At 600 per hour a needs six seconds. At 1200 z needs three and
+    // finishes at 4 despite opening later. Its last open second ends at 8.
+    for (direction, expected) in [(Direction::Forward, (1, 4)), (Direction::Backward, (5, 8))] {
+        input.config.direction = direction;
+        let result = checked(&input)?;
+        assert_eq!(windows(&result), [Some(expected)]);
+        assert_eq!(result.operations[0].run_seconds, 3);
+        assert_eq!(result.bookings.len(), 1);
+        assert_eq!(result.load_buckets.len(), 1);
+        let row = &result.load_buckets[0];
+        assert_eq!(
+            row.target,
+            LoadTarget::Pool {
+                group_id: key("shop"),
+                required_capabilities: vec![],
+            }
+        );
+        assert_eq!(result.bookings[0].target, row.target);
+        assert_eq!((row.load_seconds, row.capacity_seconds), (3, 17));
+        assert!(result.exceptions.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn scenario_02_verifier_rejects_a_run_split_between_pool_members() -> Result<(), SchedError> {
+    let input = pool_run((0, 4), (4, 10), RunDuration::FixedSeconds(6));
+    let mut result = checked(&input)?;
+    assert_eq!(windows(&result), [Some((4, 10))]);
+    assert_eq!(result.bookings.len(), 1);
+    // Keep the duration and bucket load. Each piece fits a different member.
+    result.operations[0].scheduled_start_s = Some(SchedTime(0));
+    result.operations[0].scheduled_end_s = Some(SchedTime(6));
+    let mut first = result.bookings[0].clone();
+    first.start_s = SchedTime(0);
+    first.end_s = SchedTime(4);
+    result.bookings[0].end_s = SchedTime(6);
+    result.bookings.insert(0, first);
+    let err = verify_schedule(&input, &result).expect_err("no member covers both pieces");
+    assert!(err.is_calendar_violation(), "{err}");
+    Ok(())
+}
+
+#[test]
+fn scenario_02_inverse_working_day_bounds_specific_before_pool_member() -> Result<(), SchedError> {
     let mut b = SnapshotBuilder::default();
     b.config(Direction::Forward, MaterialConstraintMode::Off, 20);
     let early = b.calendar("early", &[(0, 10), (12, 16)]);
@@ -219,11 +331,11 @@ fn scenario_02_inverse_working_day_bounds_specific_before_pool_union() -> Result
     );
     let mut input = b.build();
     input.resources[0].efficiency_factor = Decimal::new(15, 1);
-    // Specific takes 3600 / (1200 * 1.5) = 2. Pool takes 6 at nominal
-    // efficiency, spanning both calendars. The inverse cutoff bounds cut at 9.
+    // On a, cut takes 3600 / (1200 * 1.5) = 2 and pack takes 3600 / (600 * 1.5) = 4.
+    // Only a can fit pack after the cutoff at 12. The inverse lag bounds cut at 9.
     for (direction, expected) in [
-        (Direction::Forward, [(0, 2), (12, 18)]),
-        (Direction::Backward, [(7, 9), (14, 20)]),
+        (Direction::Forward, [(0, 2), (12, 16)]),
+        (Direction::Backward, [(7, 9), (12, 16)]),
     ] {
         input.config.direction = direction;
         let result = checked(&input)?;
@@ -246,7 +358,7 @@ fn scenario_02_inverse_working_day_bounds_specific_before_pool_union() -> Result
             .iter()
             .map(|r| (&r.target, r.load_seconds, r.capacity_seconds))
             .collect();
-        assert_eq!(loads, [(&resource, 2, 14), (&pool, 6, 33)]);
+        assert_eq!(loads, [(&resource, 2, 14), (&pool, 4, 33)]);
     }
     Ok(())
 }

@@ -74,23 +74,34 @@ fn operations() -> impl Strategy<Value = SchedOperation> {
         )
 }
 
-// Two independent orders can each fill the entire shift in infinite mode.
+// Two independent orders fill the same shift and overload their target.
 fn concurrent_orders(b: &mut SnapshotBuilder, pooled: bool, seconds: u32) {
-    let end = i64::from(seconds);
-    let cal = b.calendar("short", &[(0, end)]);
+    let split = i64::from(seconds);
+    let cal = b.calendar("short", &[(0, split)]);
     let resource = b.resource("bench", &cal);
-    let selector = if pooled {
-        b.pool("small", &[resource])
+    let (selector, due, duration) = if pooled {
+        // Bench [0,n) sorts before lathe [n,3n). The merged calendar could
+        // hold 3n seconds. Only lathe can hold 2n, and two such jobs overload 3n.
+        let end = seconds
+            .checked_mul(3)
+            .unwrap_or_else(|| unreachable!("generated shifts end by second 18"));
+        let late = b.calendar("late", &[(split, i64::from(end))]);
+        let lathe = b.resource("lathe", &late);
+        let pool = b.pool("small", &[lathe, resource]);
+        let whole = RunDuration::FixedSeconds(u64::from(end));
+        b.order(
+            "whole-shift",
+            i64::from(end),
+            [operation("both-shifts", 1, pool.clone(), whole)],
+        );
+        (pool, i64::from(end), end.abs_diff(seconds))
     } else {
-        ResourceSelector::Specific(resource)
+        (ResourceSelector::Specific(resource), split, seconds)
     };
     for name in ["left", "right"] {
-        let run = RunDuration::FixedSeconds(u64::from(seconds));
-        b.order(
-            name,
-            end,
-            [operation(&format!("job-{name}"), 1, selector.clone(), run)],
-        );
+        let run = RunDuration::FixedSeconds(u64::from(duration));
+        let job = if pooled { "late-only" } else { "bench-only" };
+        b.order(name, due, [operation(job, 1, selector.clone(), run)]);
     }
 }
 
@@ -346,19 +357,31 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         for op in &result.operations {
+            // These independent fixed runs have no material or release delay.
+            // A start at n proves the 2n run used lathe, second by durable key.
+            if op.op_key.op_id.0 == "late-only" && op.status == OperationScheduleStatus::Scheduled {
+                let split = SchedTime(i64::try_from(op.run_seconds / 2)?);
+                assert_eq!(op.scheduled_start_s, Some(split));
+                hit("pool chose second member by durable key");
+            }
             if op.status != OperationScheduleStatus::Unscheduled {
                 continue;
             }
             match op.blocking_reason {
                 Some(ExceptionType::MaterialUnavailable) => hit("material"),
                 Some(ExceptionType::PredecessorUnscheduled) => hit("predecessor"),
-                Some(ExceptionType::UnschedulableWindow) => hit("window"),
+                Some(ExceptionType::UnschedulableWindow) => {
+                    hit("window");
+                    if op.op_key.op_id.0 == "both-shifts" {
+                        hit("merged calendar fits but no single member does");
+                    }
+                }
                 Some(ExceptionType::NoQualifiedResource) => {
                     // Only the randomly populated pool can have no availability.
                     if s.resource_groups[0].member_resource_ids.is_empty() {
                         hit("empty pool");
                     } else {
-                        hit("empty union");
+                        hit("every member closed");
                     }
                 }
                 reason => unreachable!("unexpected unscheduled reason {reason:?}"),
@@ -398,7 +421,9 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
         "predecessor",
         "window",
         "empty pool",
-        "empty union",
+        "every member closed",
+        "merged calendar fits but no single member does",
+        "pool chose second member by durable key",
         "resource overload",
         "pool overload",
         "parallel pool capacity",
