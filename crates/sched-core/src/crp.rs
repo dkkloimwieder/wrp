@@ -30,22 +30,57 @@ pub(crate) fn schedule(
     view: &Validated<'_>,
 ) -> Result<SchedulingResult, SchedError> {
     let config = &snapshot.config;
-    crate::pin::placements(view, config.horizon_end_s)?;
-    let material = config.material_mode == MaterialConstraintMode::On;
-    let mut plans = forward_pass(view, config.horizon_end_s, material)?;
-    let latest = baseline(view, &plans);
+    let mut placements = crate::pin::placements(view, config.horizon_end_s)?;
+    let mut plans = forward_pass(view, config, &placements)?;
+    let deadlines = baseline(view, config, &plans, &placements);
     if config.direction == Direction::Backward {
-        backward_pass(view, &mut plans, &latest, config.horizon_end_s);
+        backward_pass(
+            view,
+            &mut plans,
+            &placements,
+            &deadlines,
+            config.horizon_end_s,
+        );
     }
-
-    let mut result = classify(view, &plans, &latest, config.horizon_end_s, material);
-    aggregate_load(view, &mut result)?;
-    canonicalize(view, &mut result);
-    Ok(result)
+    for (key, plan) in plans {
+        let op = view.operations[key];
+        let mut bookings = Vec::new();
+        let (window, run_seconds) = match plan.choice {
+            Ok((winner, w)) => {
+                let target = primary_target(op);
+                for (phase, segments) in
+                    [(BookingPhase::Setup, w.setup), (BookingPhase::Run, w.run)]
+                {
+                    bookings.extend(segments.into_iter().map(|segment| ResourceBooking {
+                        op_key: key.clone(),
+                        req_line_number: op.requirements[0].line_number,
+                        target: target.clone(),
+                        phase,
+                        quantity: op.requirements[0].quantity,
+                        start_s: segment.start_s,
+                        end_s: segment.end_s,
+                    }));
+                }
+                (Ok((w.start, w.end)), winner.run_seconds)
+            }
+            Err((reason, seconds)) => (Err(reason), seconds),
+        };
+        placements.insert(
+            key,
+            Placement {
+                window,
+                setup_seconds: op.base_setup_seconds,
+                run_seconds,
+                bookings,
+                waited: false,
+            },
+        );
+    }
+    report(view, config, placements, &deadlines)
 }
 
 /// One placed or held operation of either mode, before lateness is known.
-#[expect(dead_code, reason = "P0 fixes the type that P1 and P2 fill")]
+#[derive(Debug)]
 pub(crate) struct Placement {
     /// Start and end, or the reason why the operation is unscheduled (C5, K8).
     pub(crate) window: Result<(SchedTime, SchedTime), ExceptionType>,
@@ -60,7 +95,7 @@ pub(crate) struct Placement {
 }
 
 /// Deadline and infinite-capacity cause of one operation (K13, K20).
-#[expect(dead_code, reason = "P0 fixes the type that P1 and P2 fill")]
+#[derive(Debug)]
 pub(crate) struct Baseline {
     /// Latest finish from section 4.3 step 3.
     pub(crate) latest_finish_s: SchedTime,
@@ -76,17 +111,17 @@ pub(crate) struct Baseline {
 /// # Errors
 ///
 /// Return an error for unrepresentable arithmetic.
-#[expect(
-    dead_code,
-    unused_variables,
-    reason = "P0 fixes the signature that P1 implements"
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "finite dispatch calls baselines in P2")
 )]
 pub(crate) fn baselines<'v>(
     view: &'v Validated<'_>,
     config: &ScheduleConfig,
     pins: &BTreeMap<&OpKey, Placement>,
 ) -> Result<BTreeMap<&'v OpKey, Baseline>, SchedError> {
-    Err(error::unsupported_feature("baselines arrive with P1"))
+    let plans = forward_pass(view, config, pins)?;
+    Ok(baseline(view, config, &plans, pins))
 }
 
 /// Builds the canonical result of either mode from its placements.
@@ -99,18 +134,99 @@ pub(crate) fn baselines<'v>(
 /// # Errors
 ///
 /// Return an error for unrepresentable arithmetic.
-#[expect(
-    dead_code,
-    unused_variables,
-    reason = "P0 fixes the signature that P1 implements"
-)]
 pub(crate) fn report(
     view: &Validated<'_>,
     config: &ScheduleConfig,
     placements: BTreeMap<&OpKey, Placement>,
     baselines: &BTreeMap<&OpKey, Baseline>,
 ) -> Result<SchedulingResult, SchedError> {
-    Err(error::unsupported_feature("reporting arrives with P1"))
+    let mut result = SchedulingResult {
+        operations: Vec::with_capacity(placements.len()),
+        bookings: Vec::new(),
+        load_buckets: Vec::new(),
+        exceptions: crate::pin::exceptions(view, config, &placements),
+    };
+    for (key, placement) in placements {
+        let op = view.operations[key];
+        let pinned = op.pin.is_some();
+        let mut outcome = ScheduledOperation {
+            op_key: key.clone(),
+            scheduled_start_s: None,
+            scheduled_end_s: None,
+            setup_seconds: placement.setup_seconds,
+            run_seconds: placement.run_seconds,
+            tardiness_seconds: 0,
+            status: OperationScheduleStatus::Unscheduled,
+            blocking_reason: placement.window.err(),
+        };
+        if !pinned && let Some(prior) = op.prior_planned_start_s.filter(|t| t.0 < 0) {
+            result.exceptions.push(op_exception(
+                key,
+                ExceptionType::OverdueStart,
+                Some(prior),
+                None,
+            ));
+        }
+        if let Ok((start, end)) = placement.window {
+            outcome.status = if pinned {
+                OperationScheduleStatus::Pinned
+            } else {
+                OperationScheduleStatus::Scheduled
+            };
+            outcome.scheduled_start_s = Some(start);
+            outcome.scheduled_end_s = Some(end);
+            let baseline = &baselines[key];
+            if end > baseline.latest_finish_s {
+                outcome.tardiness_seconds = end.0.abs_diff(baseline.latest_finish_s.0);
+                outcome.blocking_reason = Some(if pinned {
+                    ExceptionType::PinnedLate
+                } else if let Some(cause) = baseline.cause {
+                    cause
+                } else if placement.waited {
+                    ExceptionType::CapacityConstrained
+                } else {
+                    ExceptionType::PredecessorDelayed
+                });
+            }
+            // Validation chains every adjacent pair of routing lines.
+            if end > view.orders[&key.order_ref].due_s
+                && !view.successors[key]
+                    .iter()
+                    .any(|(succ, _)| succ.order_ref == key.order_ref)
+            {
+                result.exceptions.push(op_exception(
+                    key,
+                    ExceptionType::LateFinish,
+                    Some(end),
+                    None,
+                ));
+            }
+        }
+        if let Some(reason) = outcome.blocking_reason {
+            let target = (reason == ExceptionType::NoQualifiedResource).then(|| primary_target(op));
+            result
+                .exceptions
+                .push(op_exception(key, reason, outcome.scheduled_end_s, target));
+        }
+        result.operations.push(outcome);
+        result.bookings.extend(placement.bookings);
+    }
+    aggregate_load(view, &mut result)?;
+    canonicalize(view, &mut result);
+    Ok(result)
+}
+
+fn primary_target(op: &SchedOperation) -> LoadTarget {
+    match &op.requirements[0].selector {
+        ResourceSelector::Specific(id) => LoadTarget::Resource(id.clone()),
+        ResourceSelector::Pool {
+            group_id,
+            required_capabilities,
+        } => LoadTarget::Pool {
+            group_id: group_id.clone(),
+            required_capabilities: required_capabilities.clone(),
+        },
+    }
 }
 
 fn pool_members<'a>(view: &Validated<'a>, group: &ExtKey) -> Vec<&'a ExtKey> {
@@ -123,63 +239,92 @@ fn pool_members<'a>(view: &Validated<'a>, group: &ExtKey) -> Vec<&'a ExtKey> {
     ids
 }
 
-#[derive(Clone, Copy)]
-struct Projection<'a> {
+/// A primary resource and its calendar and run duration for one operation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Projection<'a> {
     op: &'a SchedOperation,
-    calendar: &'a [TimeInterval],
-    run_seconds: u64,
+    /// The actual member for a pool, or the specified resource.
+    pub(crate) resource_id: &'a ExtKey,
+    /// Availability of this resource alone.
+    pub(crate) calendar: &'a [TimeInterval],
+    /// Run duration at this resource's efficiency.
+    pub(crate) run_seconds: u64,
 }
 
-fn projections<'a>(
+/// Computes reported run work using the first pool member by durable key even if closed (C5).
+///
+/// An empty pool uses nominal efficiency. A specific resource uses its own.
+///
+/// # Errors
+///
+/// Returns an invalid duration if the run cannot be represented.
+pub(crate) fn unscheduled_run_seconds(
+    view: &Validated<'_>,
+    key: &OpKey,
+) -> Result<u64, SchedError> {
+    let op = view.operations[key];
+    let resource = match &op.requirements[0].selector {
+        ResourceSelector::Specific(id) => Some(view.resources[id]),
+        ResourceSelector::Pool { group_id, .. } => view.resource_groups[group_id]
+            .member_resource_ids
+            .iter()
+            .map(|id| view.resources[id])
+            .min_by_key(|r| &r.durable_key),
+    };
+    let efficiency = resource.map_or(Decimal::ONE, |r| r.efficiency_factor);
+    duration::run_seconds(order_sort_key(view, &key.order_ref), op, efficiency)
+}
+
+/// Returns candidates in durable-key order, skipping closed pool members (C1).
+///
+/// # Errors
+///
+/// Returns an invalid duration if a candidate's run cannot be represented.
+pub(crate) fn projections<'a>(
     view: &Validated<'a>,
     key: &OpKey,
-) -> Result<(LoadTarget, Vec<Projection<'a>>, Decimal), SchedError> {
+) -> Result<Vec<Projection<'a>>, SchedError> {
     let op = view.operations[key];
-    // Validation guarantees exactly one primary, covering both phases.
-    let (target, members) = match &op.requirements[0].selector {
-        ResourceSelector::Specific(id) => (LoadTarget::Resource(id.clone()), vec![id]),
-        ResourceSelector::Pool {
-            group_id,
-            required_capabilities,
-        } => (
-            LoadTarget::Pool {
-                group_id: group_id.clone(),
-                required_capabilities: required_capabilities.clone(),
-            },
-            pool_members(view, group_id),
-        ),
+    let selector = &op.requirements[0].selector;
+    let members = match selector {
+        ResourceSelector::Specific(id) => vec![id],
+        ResourceSelector::Pool { group_id, .. } => pool_members(view, group_id),
     };
     let order = order_sort_key(view, &key.order_ref);
-    // C5 reports the first member by durable key even if its calendar is empty.
-    let unscheduled_efficiency = members
-        .first()
-        .map_or(Decimal::ONE, |id| view.resources[*id].efficiency_factor);
     let mut candidates = Vec::with_capacity(members.len());
     for id in members {
         let resource = view.resources[id];
         let calendar = &view.calendars[&resource.calendar_id].intervals;
         // Even zero work needs a pool member with open time.
-        if matches!(target, LoadTarget::Pool { .. }) && calendar.is_empty() {
+        if matches!(selector, ResourceSelector::Pool { .. }) && calendar.is_empty() {
             continue;
         }
         candidates.push(Projection {
+            resource_id: id,
             op,
             calendar,
             run_seconds: duration::run_seconds(order, op, resource.efficiency_factor)?,
         });
     }
-    Ok((target, candidates, unscheduled_efficiency))
+    Ok(candidates)
 }
 
-struct Window {
-    start: SchedTime,
-    end: SchedTime,
-    setup: Vec<TimeInterval>,
-    run: Vec<TimeInterval>,
+/// Operation envelope and phase segments on a single candidate.
+#[derive(Debug)]
+pub(crate) struct Window {
+    /// First occupied instant or the requested bound for zero work.
+    pub(crate) start: SchedTime,
+    /// Exclusive finish, equal to start for zero work.
+    pub(crate) end: SchedTime,
+    /// Setup segments in chronological order.
+    pub(crate) setup: Vec<TimeInterval>,
+    /// Run segments in chronological order.
+    pub(crate) run: Vec<TimeInterval>,
 }
 
 impl Projection<'_> {
-    fn place(&self, direction: Direction, bound: SchedTime) -> Option<Window> {
+    /// Projects from a lower start bound or back from an upper finish bound (C2).
+    pub(crate) fn place(&self, direction: Direction, bound: SchedTime) -> Option<Window> {
         let op = self.op;
         let cal = self.calendar;
         let (setup, run) = match direction {
@@ -231,18 +376,15 @@ impl Projection<'_> {
     }
 }
 
+// Only non-pinned operations need a projection. Pass 2 keeps the forward winner.
 struct Plan<'a> {
-    target: LoadTarget,
-    // The baseline considers every candidate. Pass 2 keeps the forward winner.
     candidates: Vec<Projection<'a>>,
-    projection: Projection<'a>,
-    window: Result<Window, ExceptionType>,
-    // Preserve the material-constrained forward finish when pass 2 moves the window.
-    ef_end_s: Option<SchedTime>,
-    unconstrained_finish: Option<SchedTime>,
+    // An unscheduled operation still reports its run seconds (C5).
+    choice: Result<(Projection<'a>, Window), (ExceptionType, u64)>,
 }
 
-fn days<'a>(view: &Validated<'a>, lag: &EdgeLag) -> &'a [SiteWorkingDay] {
+/// Resolves the working days used by a validated edge, empty for wall time.
+pub(crate) fn days<'a>(view: &Validated<'a>, lag: &EdgeLag) -> &'a [SiteWorkingDay] {
     match lag {
         EdgeLag::WallSeconds(_) => &[],
         EdgeLag::WorkingDays {
@@ -253,63 +395,50 @@ fn days<'a>(view: &Validated<'a>, lag: &EdgeLag) -> &'a [SiteWorkingDay] {
 
 fn forward_pass<'a>(
     view: &'a Validated<'_>,
-    horizon: SchedTime,
-    material: bool,
+    config: &ScheduleConfig,
+    pins: &BTreeMap<&OpKey, Placement>,
 ) -> Result<BTreeMap<&'a OpKey, Plan<'a>>, SchedError> {
     let mut plans = BTreeMap::new();
     for key in &view.topological_order {
-        let (target, candidates, unscheduled_efficiency) = projections(view, key)?;
-        let place = |material| forward_window(view, key, &candidates, &plans, horizon, material);
-        let (projection, window) = match place(material) {
-            Ok((winner, window)) => (winner, Ok(window)),
-            Err(reason) => {
-                let op = view.operations[key];
-                let order = order_sort_key(view, &key.order_ref);
-                let unscheduled = Projection {
-                    op,
-                    calendar: &[],
-                    run_seconds: duration::run_seconds(order, op, unscheduled_efficiency)?,
-                };
-                (unscheduled, Err(reason))
-            }
-        };
-        let ef_end_s = window.as_ref().ok().map(|w| w.end);
-        let unconstrained_finish = if material {
-            place(false).ok().map(|(_, w)| w.end)
-        } else {
-            ef_end_s
-        };
-        plans.insert(
+        if pins.contains_key(key) {
+            continue;
+        }
+        let candidates = projections(view, key)?;
+        let choice = match forward_window(
+            view,
             key,
-            Plan {
-                target,
-                candidates,
-                projection,
-                window,
-                ef_end_s,
-                unconstrained_finish,
-            },
-        );
+            &candidates,
+            config.horizon_end_s,
+            config.material_mode == MaterialConstraintMode::On,
+            |pred| finish(&plans, pins, pred),
+        ) {
+            Ok(placed) => Ok(placed),
+            Err(reason) => Err((reason, unscheduled_run_seconds(view, key)?)),
+        };
+        plans.insert(key, Plan { candidates, choice });
     }
     Ok(plans)
+}
+
+fn finish(
+    plans: &BTreeMap<&OpKey, Plan>,
+    pins: &BTreeMap<&OpKey, Placement>,
+    key: &OpKey,
+) -> Option<SchedTime> {
+    if let Some(pin) = pins.get(key) {
+        return pin.window.ok().map(|(_, end)| end);
+    }
+    plans[key].choice.as_ref().ok().map(|(_, w)| w.end)
 }
 
 fn forward_window<'a>(
     view: &Validated<'_>,
     key: &OpKey,
     candidates: &[Projection<'a>],
-    plans: &BTreeMap<&OpKey, Plan>,
     horizon: SchedTime,
     material: bool,
+    finish: impl Fn(&OpKey) -> Option<SchedTime>,
 ) -> Result<(Projection<'a>, Window), ExceptionType> {
-    let finish = |pred: &OpKey| {
-        let plan = &plans[pred];
-        if material {
-            plan.ef_end_s
-        } else {
-            plan.unconstrained_finish
-        }
-    };
     // Check every predecessor before testing any lag or local constraint.
     if view.predecessors[key]
         .iter()
@@ -332,15 +461,15 @@ fn forward_window<'a>(
     if start > horizon {
         return Err(ExceptionType::UnschedulableWindow);
     }
-    // min_by_key keeps the first tie, and pool_members is in durable-key order.
     candidates
         .iter()
         .filter_map(|&p| p.place(Direction::Forward, start).map(|w| (p, w)))
-        .min_by_key(|(_, w)| (w.end, w.start))
+        .min_by_key(|(p, w)| (w.end, w.start, &view.resources[p.resource_id].durable_key))
         .ok_or(ExceptionType::UnschedulableWindow)
 }
 
-fn earliest_without_material(
+/// Combines zero, order release and incoming lags, returning None for a missing finish or lag.
+pub(crate) fn earliest_without_material(
     view: &Validated<'_>,
     key: &OpKey,
     horizon: SchedTime,
@@ -361,11 +490,6 @@ fn earliest_without_material(
     Some(start)
 }
 
-struct Latest {
-    start: SchedTime,
-    finish: SchedTime,
-}
-
 // The baseline uses latest successor starts. Pass 2 uses actual starts.
 fn target_end(
     view: &Validated<'_>,
@@ -383,45 +507,113 @@ fn target_end(
 
 fn baseline<'a>(
     view: &'a Validated<'_>,
+    config: &ScheduleConfig,
     plans: &BTreeMap<&OpKey, Plan>,
-) -> BTreeMap<&'a OpKey, Latest> {
-    let mut latest: BTreeMap<&OpKey, Latest> = BTreeMap::new();
+    pins: &BTreeMap<&OpKey, Placement>,
+) -> BTreeMap<&'a OpKey, Baseline> {
+    let mut starts = BTreeMap::new();
+    let mut baselines = BTreeMap::new();
     for key in view.topological_order.iter().rev() {
-        if plans[key].window.is_err() {
+        if finish(plans, pins, key).is_none() {
             continue;
         }
         let due = view.orders[&key.order_ref].due_s;
-        let finish = target_end(view, key, due, |succ| latest.get(succ).map(|l| l.start));
-        let start = plans[key]
-            .candidates
-            .iter()
-            .filter_map(|p| p.place(Direction::Backward, finish))
-            .map(|w| w.start)
-            .max()
-            .unwrap_or(SchedTime(0));
-        latest.insert(key, Latest { start, finish });
+        let latest_finish_s = target_end(view, key, due, |succ| starts.get(succ).copied());
+        let start = if let Some(pin) = pins.get(key) {
+            let Ok((start, _)) = pin.window else {
+                unreachable!("a pin must have a window for {key:?}");
+            };
+            start
+        } else {
+            plans[key]
+                .candidates
+                .iter()
+                .filter_map(|p| p.place(Direction::Backward, latest_finish_s))
+                .map(|w| w.start)
+                .max()
+                .unwrap_or(SchedTime(0))
+        };
+        starts.insert(key, start);
+        baselines.insert(
+            key,
+            Baseline {
+                latest_finish_s,
+                cause: None,
+            },
+        );
     }
-    latest
+
+    // Only the lead-time test uses a pin's deadline in place of a late finish (K13).
+    let material = config.material_mode == MaterialConstraintMode::On;
+    let horizon = config.horizon_end_s;
+    let mut unconstrained = BTreeMap::new();
+    for key in &view.topological_order {
+        let actual = finish(plans, pins, key);
+        if pins.contains_key(key) {
+            if let Some(end) = actual {
+                unconstrained.insert(key, end.min(baselines[key].latest_finish_s));
+            }
+            continue;
+        }
+        let free = if material || !pins.is_empty() {
+            let end = forward_window(view, key, &plans[key].candidates, horizon, false, |pred| {
+                unconstrained.get(pred).copied()
+            })
+            .ok()
+            .map(|(_, w)| w.end);
+            if let Some(t) = end {
+                unconstrained.insert(key, t);
+            }
+            end
+        } else {
+            actual
+        };
+        let Some(baseline) = baselines.get_mut(key) else {
+            continue;
+        };
+        let deadline = baseline.latest_finish_s;
+        if actual.is_some_and(|end| end > deadline) {
+            baseline.cause = Some(if free.is_some_and(|end| end > deadline) {
+                ExceptionType::InsufficientLeadTime
+            } else if material
+                && let MaterialStatus::ReadyAt(ready) = view.operations[key].material_status
+                && earliest_without_material(view, key, horizon, |pred| finish(plans, pins, pred))
+                    .is_some_and(|t| ready > t)
+            {
+                ExceptionType::MaterialDelayed
+            } else {
+                ExceptionType::PredecessorDelayed
+            });
+        }
+    }
+    baselines
 }
 
 fn backward_pass(
     view: &Validated<'_>,
     plans: &mut BTreeMap<&OpKey, Plan>,
-    latest: &BTreeMap<&OpKey, Latest>,
+    pins: &BTreeMap<&OpKey, Placement>,
+    latest: &BTreeMap<&OpKey, Baseline>,
     horizon: SchedTime,
 ) {
     for key in view.topological_order.iter().rev() {
-        let Ok(forward) = &plans[key].window else {
+        let Some(plan) = plans.get(key) else { continue };
+        let Ok((projection, forward)) = &plan.choice else {
             continue;
         };
-        let successor_start = |succ: &OpKey| plans[succ].window.as_ref().ok().map(|w| w.start);
+        let successor_start = |succ: &OpKey| {
+            if let Some(pin) = pins.get(succ) {
+                return pin.window.ok().map(|(start, _)| start);
+            }
+            plans[succ].choice.as_ref().ok().map(|(_, w)| w.start)
+        };
         // A late successor cannot extend the predecessor's baseline deadline.
-        let bound = latest[key].finish.min(horizon);
+        let bound = latest[key].latest_finish_s.min(horizon);
         let target = target_end(view, key, bound, successor_start);
         if forward.end > target {
             continue;
         }
-        let Some(candidate) = plans[key].projection.place(Direction::Backward, target) else {
+        let Some(candidate) = projection.place(Direction::Backward, target) else {
             continue;
         };
         assert!(
@@ -440,137 +632,20 @@ fn backward_pass(
         {
             continue;
         }
+        let winner = *projection;
         let Some(plan) = plans.get_mut(key) else {
-            unreachable!("forward pass visits every operation")
+            unreachable!("forward pass visits every unpinned operation")
         };
-        plan.window = Ok(candidate);
+        plan.choice = Ok((winner, candidate));
     }
 }
 
-fn classify(
-    view: &Validated<'_>,
-    plans: &BTreeMap<&OpKey, Plan>,
-    latest: &BTreeMap<&OpKey, Latest>,
-    horizon: SchedTime,
-    material: bool,
-) -> SchedulingResult {
-    let mut result = SchedulingResult {
-        operations: Vec::with_capacity(plans.len()),
-        bookings: Vec::new(),
-        load_buckets: Vec::new(),
-        exceptions: Vec::new(),
-    };
-    for key in &view.topological_order {
-        let plan = &plans[key];
-        let job = &plan.projection;
-        let window = plan.window.as_ref().ok();
-        let mut outcome = ScheduledOperation {
-            op_key: key.clone(),
-            scheduled_start_s: window.map(|w| w.start),
-            scheduled_end_s: window.map(|w| w.end),
-            setup_seconds: job.op.base_setup_seconds,
-            run_seconds: job.run_seconds,
-            tardiness_seconds: 0,
-            status: OperationScheduleStatus::Unscheduled,
-            blocking_reason: plan.window.as_ref().err().copied(),
-        };
-        if let Some(prior) = job.op.prior_planned_start_s.filter(|t| t.0 < 0) {
-            result.exceptions.push(op_exception(
-                key,
-                ExceptionType::OverdueStart,
-                Some(prior),
-                &plan.target,
-            ));
-        }
-        if let Some(w) = window {
-            outcome.status = OperationScheduleStatus::Scheduled;
-            append_bookings(&mut result.bookings, key, plan, w);
-            let finish = latest[key].finish;
-            if w.end > finish {
-                outcome.tardiness_seconds = w.end.0.abs_diff(finish.0);
-                outcome.blocking_reason =
-                    Some(root_cause(view, key, plans, finish, horizon, material));
-            }
-            let order = view.orders[&key.order_ref];
-            // Validation chains every adjacent pair of routing lines.
-            if w.end > order.due_s
-                && !view.successors[key]
-                    .iter()
-                    .any(|(succ, _)| succ.order_ref == key.order_ref)
-            {
-                result.exceptions.push(op_exception(
-                    key,
-                    ExceptionType::LateFinish,
-                    Some(w.end),
-                    &plan.target,
-                ));
-            }
-        }
-        if let Some(reason) = outcome.blocking_reason {
-            result.exceptions.push(op_exception(
-                key,
-                reason,
-                outcome.scheduled_end_s,
-                &plan.target,
-            ));
-        }
-        result.operations.push(outcome);
-    }
-    result
-}
-
-fn root_cause(
-    view: &Validated<'_>,
-    key: &OpKey,
-    plans: &BTreeMap<&OpKey, Plan>,
-    latest_finish: SchedTime,
-    horizon: SchedTime,
-    material: bool,
-) -> ExceptionType {
-    if plans[key]
-        .unconstrained_finish
-        .is_some_and(|t| t > latest_finish)
-    {
-        return ExceptionType::InsufficientLeadTime;
-    }
-    if material
-        && let MaterialStatus::ReadyAt(ready) = view.operations[key].material_status
-        && earliest_without_material(view, key, horizon, |pred| plans[pred].ef_end_s)
-            .is_some_and(|t| ready > t)
-    {
-        return ExceptionType::MaterialDelayed;
-    }
-    ExceptionType::PredecessorDelayed
-}
-
-fn append_bookings(
-    bookings: &mut Vec<ResourceBooking>,
-    key: &OpKey,
-    plan: &Plan<'_>,
-    window: &Window,
-) {
-    let req = &plan.projection.op.requirements[0];
-    for (phase, segments) in [
-        (BookingPhase::Setup, &window.setup),
-        (BookingPhase::Run, &window.run),
-    ] {
-        bookings.extend(segments.iter().map(|segment| ResourceBooking {
-            op_key: key.clone(),
-            req_line_number: req.line_number,
-            target: plan.target.clone(),
-            phase,
-            quantity: req.quantity,
-            start_s: segment.start_s,
-            end_s: segment.end_s,
-        }));
-    }
-}
-
-fn op_exception(
+/// Builds an operation exception with its stable, identifier-independent reason.
+pub(crate) fn op_exception(
     key: &OpKey,
     exception_type: ExceptionType,
     timestamp_s: Option<SchedTime>,
-    target: &LoadTarget,
+    target: Option<LoadTarget>,
 ) -> SchedException {
     let reason = match exception_type {
         ExceptionType::OverdueStart => {
@@ -585,18 +660,25 @@ fn op_exception(
             "An upstream delay caused the operation to finish late."
         }
         ExceptionType::PredecessorUnscheduled => "A predecessor could not be scheduled.",
+        ExceptionType::PinnedOverlap => "Pinned bookings overlap on this resource.",
+        ExceptionType::PinnedPrecedenceViolation => "A predecessor cannot meet the pinned start.",
+        ExceptionType::PinnedMaterialViolation => {
+            "Required material is unavailable at the pinned start."
+        }
+        ExceptionType::PinnedLate => "The pinned operation finishes after its latest finish.",
+        ExceptionType::CapacityConstrained => "Waiting for capacity delayed the operation.",
         ExceptionType::NoQualifiedResource => "The pool has no available resource.",
         ExceptionType::UnschedulableWindow => {
             "The operation cannot fit within the scheduling window."
         }
         ExceptionType::LateFinish => "The final operation finishes after the order is due.",
-        _ => unreachable!("unexpected infinite-capacity operation exception {exception_type:?}"),
+        _ => unreachable!("unexpected operation exception {exception_type:?}"),
     };
     SchedException {
         exception_type,
         order_ref: Some(key.order_ref.clone()),
         op_key: Some(key.clone()),
-        target: (exception_type == ExceptionType::NoQualifiedResource).then(|| target.clone()),
+        target,
         timestamp_s,
         reason: reason.to_owned(),
     }
@@ -616,8 +698,11 @@ fn aggregate_load(view: &Validated<'_>, result: &mut SchedulingResult) -> Result
             LoadTarget::Pool { group_id, .. } => pool_members(view, group_id),
         };
         for bucket in view.load_buckets.values() {
+            if bucket.end_s.0 <= 0 {
+                continue;
+            }
             let span = TimeInterval {
-                start_s: bucket.start_s,
+                start_s: bucket.start_s.max(SchedTime(0)),
                 end_s: bucket.end_s,
             };
             let mut load_seconds = 0_u64;
@@ -1666,5 +1751,294 @@ mod tests {
         s.orders[0].operations[0].requirements[0].selector = pool;
         assert!(matches!(schedule(&s),Err(e) if e.is_invalid_duration()));
         Ok(())
+    }
+
+    fn frozen(start: i64, end: i64) -> SchedOperation {
+        let id = ExtKey("machine".into());
+        let mut op = fixed("pin", 2, &ResourceSelector::Specific(id.clone()), 1);
+        op.pin = Some(crate::PinnedState::FrozenSchedule {
+            start_s: SchedTime(start),
+            end_s: SchedTime(end),
+            bookings: vec![crate::PinnedBooking {
+                req_line_number: 1,
+                resource_id: id,
+                phase: Run,
+                quantity: 1,
+                start_s: SchedTime(start),
+                end_s: SchedTime(end),
+            }],
+        });
+        op
+    }
+
+    #[test]
+    fn late_final_pin_delays_successor_in_both_directions() -> Result<(), SchedError> {
+        let (mut b, machine) = shop(&[(0, 20)]);
+        let mut pin = frozen(1, 10);
+        pin.prior_planned_start_s = Some(SchedTime(-1));
+        let p = b.order("P", 5, [pin]);
+        let s = b.order("S", 11, [fixed("pack", 1, &machine, 2)]);
+        b.edge(
+            op_key(&p, "pin"),
+            op_key(&s, "pack"),
+            EdgeLag::WallSeconds(0),
+        );
+        let mut snapshot = b.build();
+        for direction in [Direction::Forward, Direction::Backward] {
+            snapshot.config.direction = direction;
+            let r = schedule(&snapshot)?;
+            assert_eq!(times(&r), [(Some(1), Some(10)), (Some(10), Some(12))]);
+            // P's deadline is min(5, 11 - 2). Without its delay S would finish at 7.
+            let outcomes: Vec<_> = r
+                .operations
+                .iter()
+                .map(|op| (op.status, op.tardiness_seconds, op.blocking_reason))
+                .collect();
+            assert_eq!(
+                outcomes,
+                [
+                    (
+                        OperationScheduleStatus::Pinned,
+                        5,
+                        Some(ExceptionType::PinnedLate)
+                    ),
+                    (
+                        OperationScheduleStatus::Scheduled,
+                        1,
+                        Some(ExceptionType::PredecessorDelayed)
+                    ),
+                ]
+            );
+            assert_eq!(
+                exceptions(&r),
+                [
+                    (ExceptionType::PredecessorDelayed, Some(12)),
+                    (ExceptionType::PinnedLate, Some(10)),
+                    (ExceptionType::LateFinish, Some(10)),
+                    (ExceptionType::LateFinish, Some(12)),
+                ]
+            );
+            for e in &r.exceptions[1..3] {
+                assert_eq!(e.op_key, Some(op_key(&p, "pin")));
+                assert_eq!(e.order_ref.as_ref(), Some(&p));
+                assert_eq!(e.target, None);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn successor_late_even_with_on_time_pin() -> Result<(), SchedError> {
+        let (mut b, machine) = shop(&[(0, 20)]);
+        let p = b.order("P", 5, [frozen(1, 5)]);
+        let s = b.order("S", 11, [fixed("pack", 1, &machine, 2)]);
+        b.edge(
+            op_key(&p, "pin"),
+            op_key(&s, "pack"),
+            EdgeLag::WallSeconds(0),
+        );
+        let mut snapshot = b.build();
+        snapshot.orders[1].earliest_start_s = Some(SchedTime(10));
+        let r = schedule(&snapshot)?;
+        assert_eq!(times(&r), [(Some(1), Some(5)), (Some(10), Some(12))]);
+        assert_eq!(
+            causes(&r),
+            [None, Some(ExceptionType::InsufficientLeadTime)]
+        );
+        assert_eq!(r.operations[1].tardiness_seconds, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_start_bounds_predecessor_without_moving_pin() -> Result<(), SchedError> {
+        let (mut b, machine) = shop(&[(0, 20)]);
+        b.order("parts", 20, [fixed("cut", 1, &machine, 5), frozen(3, 7)]);
+        let mut s = b.build();
+        for direction in [Direction::Forward, Direction::Backward] {
+            s.config.direction = direction;
+            let r = schedule(&s)?;
+            assert_eq!(times(&r), [(Some(0), Some(5)), (Some(3), Some(7))]);
+            assert_eq!(r.operations[0].tardiness_seconds, 2);
+            assert_eq!(
+                causes(&r),
+                [Some(ExceptionType::InsufficientLeadTime), None]
+            );
+            assert_eq!(
+                exceptions(&r),
+                [
+                    (ExceptionType::InsufficientLeadTime, Some(5)),
+                    (ExceptionType::PinnedPrecedenceViolation, Some(3)),
+                ]
+            );
+        }
+        s.orders[0].operations[0].run_duration = RunDuration::FixedSeconds(2);
+        let r = schedule(&s)?;
+        assert_eq!(times(&r), [(Some(1), Some(3)), (Some(3), Some(7))]);
+        assert!(r.exceptions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn unscheduled_chain_stops_at_pin() -> Result<(), SchedError> {
+        let (mut b, machine) = shop(&[(0, 20)]);
+        b.config(Direction::Forward, MaterialConstraintMode::On, 20);
+        let mut cut = fixed("cut", 1, &machine, 2);
+        cut.material_status = MaterialStatus::UnknownBlocked;
+        b.order(
+            "parts",
+            20,
+            [cut, frozen(3, 7), fixed("pack", 3, &machine, 3)],
+        );
+        let mut s = b.build();
+        for (direction, start, end) in [(Direction::Forward, 7, 10), (Direction::Backward, 17, 20)]
+        {
+            s.config.direction = direction;
+            let r = schedule(&s)?;
+            assert_eq!(
+                times(&r),
+                [(None, None), (Some(3), Some(7)), (Some(start), Some(end))]
+            );
+            assert_eq!(
+                causes(&r),
+                [Some(ExceptionType::MaterialUnavailable), None, None]
+            );
+            assert_eq!(
+                exceptions(&r),
+                [
+                    (ExceptionType::MaterialUnavailable, None),
+                    (ExceptionType::PinnedPrecedenceViolation, Some(3)),
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_pool_load_counts_only_future_member_seconds() -> Result<(), SchedError> {
+        let mut b = SnapshotBuilder::default();
+        let cal = b.calendar("shift", &[(1, 8)]);
+        let machine = b.resource("machine", &cal);
+        let spare = b.resource("spare", &cal);
+        let mut pin = frozen(-4, 5);
+        pin.requirements[0].selector = b.pool("shop", &[spare, machine.clone()]);
+        b.order("parts", 10, [pin]);
+        b.bucket("past", -8, 0);
+        let bucket_id = b.bucket("both", -3, 4);
+        let r = schedule(&b.build())?;
+        let target = LoadTarget::Resource(machine);
+        assert_eq!(r.bookings[0].target, target);
+        assert_eq!(r.bookings[0].start_s, SchedTime(-4));
+        assert_eq!(r.operations[0].run_seconds, 9);
+        assert_eq!(
+            r.load_buckets,
+            [ResourceLoadBucket {
+                target: target.clone(),
+                bucket_id,
+                bucket_start_s: SchedTime(-3),
+                bucket_end_s: SchedTime(4),
+                capacity_seconds: 3,
+                load_seconds: 4,
+            }]
+        );
+        assert_eq!(
+            exceptions(&r),
+            [(ExceptionType::CapacityOverload, Some(-3))]
+        );
+        assert_eq!(r.exceptions[0].target, Some(target));
+        Ok(())
+    }
+
+    #[test]
+    fn finite_report_attributes_wait_and_inherited_delay() -> Result<(), SchedError> {
+        let (mut b, machine) = shop(&[(0, 20)]);
+        b.order(
+            "parts",
+            9,
+            [
+                frozen(0, 5),
+                fixed("cut", 3, &machine, 2),
+                fixed("pack", 4, &machine, 2),
+            ],
+        );
+        let mut s = b.build();
+        s.config.capacity_mode = crate::CapacityMode::Finite;
+        let view = crate::validate::validate(&s)?;
+        let mut placements = crate::pin::placements(&view, s.config.horizon_end_s)?;
+        let baselines = super::baselines(&view, &s.config, &placements)?;
+        // Without contention the chain finishes at 5, 7 and 9.
+        for (key, finish) in view.topological_order.iter().zip([5, 7, 9]) {
+            assert_eq!(baselines[key].latest_finish_s, SchedTime(finish));
+            assert_eq!(baselines[key].cause, None);
+        }
+        for (key, (start, end, waited)) in view.topological_order[1..]
+            .iter()
+            .zip([(6, 8, true), (8, 10, false)])
+        {
+            placements.insert(
+                key,
+                super::Placement {
+                    window: Ok((SchedTime(start), SchedTime(end))),
+                    setup_seconds: 0,
+                    run_seconds: 2,
+                    waited,
+                    bookings: vec![ResourceBooking {
+                        op_key: key.clone(),
+                        req_line_number: 1,
+                        target: LoadTarget::Resource(ExtKey("machine".into())),
+                        phase: Run,
+                        quantity: 1,
+                        start_s: SchedTime(start),
+                        end_s: SchedTime(end),
+                    }],
+                },
+            );
+        }
+        let r = super::report(&view, &s.config, placements, &baselines)?;
+        assert_eq!(
+            causes(&r),
+            [
+                None,
+                Some(ExceptionType::CapacityConstrained),
+                Some(ExceptionType::PredecessorDelayed)
+            ]
+        );
+        assert_eq!(
+            exceptions(&r),
+            [
+                (ExceptionType::PredecessorDelayed, Some(10)),
+                (ExceptionType::CapacityConstrained, Some(8)),
+                (ExceptionType::LateFinish, Some(10)),
+            ]
+        );
+        assert_eq!(r.exceptions[1].target, None);
+        Ok(())
+    }
+
+    #[test]
+    fn unscheduled_duration_error_follows_forward_order() {
+        let mut b = SnapshotBuilder::default();
+        let closed = b.calendar("closed", &[]);
+        let mill = b.resource("mill", &closed);
+        let pool = b.pool("shop", &[mill]);
+        for name in ["a", "z"] {
+            let op = operation(
+                "cut",
+                1,
+                pool.clone(),
+                RunDuration::RatePerHour(Decimal::from(2)),
+            );
+            b.order(name, 10, [op]);
+        }
+        let mut s = b.build();
+        s.orders[0].durable_key = "second".into();
+        s.orders[1].durable_key = "first".into();
+        // The rate times efficiency overflows for both closed-pool reports.
+        s.resources[0].efficiency_factor = Decimal::MAX;
+        let err = schedule(&s).expect_err("the first unscheduled duration should overflow");
+        assert!(err.is_invalid_duration());
+        assert_eq!(
+            err.to_string(),
+            "invalid duration: first/cut: run duration product exceeds Decimal precision"
+        );
     }
 }
