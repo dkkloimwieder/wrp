@@ -1,6 +1,30 @@
 //! Independent checks against raw inputs (section 4.5, Infinite column).
+//!
+//! Return the first error in this order:
+//! 1. Mode, resource calendars and pools, routing inputs and result coverage.
+//! 2. Status and booking structure, calendar coverage, continuity, phase
+//!    order and envelope, one operation at a time (setup before run).
+//! 3. Direct precedence, then material, then blocking reasons and durations.
+//! 4. Sparse load rows, then the multiset of overloads.
+//!
+//! Use identity order for lookups and checks, routing line order within
+//! each input order, and phase then time within each operation. Explicit
+//! edges supplement routing edges, including parallel constraints. Check
+//! lags by successor, predecessor, then wall seconds before working days
+//! (table and count). Check predecessor status after all lags. Result vector
+//! order never determines which check fails.
 
-use crate::{SchedError, SchedulingResult, SchedulingSnapshot, error};
+use std::collections::{BTreeMap, BTreeSet};
+
+use rust_decimal::Decimal;
+
+use crate::{
+    BookingPhase, CapacityMode, Continuity, EdgeLag, ExceptionType, ExtKey, LoadTarget,
+    MaterialConstraintMode, MaterialStatus, OpKey, OperationScheduleStatus, PrecedenceEdge,
+    RequirementPhase, ResourceBooking, ResourceSelector, SchedError, SchedOperation, SchedTime,
+    ScheduledOperation, SchedulingResult, SchedulingSnapshot, TimeInterval, duration, error,
+    intervals,
+};
 
 /// Checks the proposed result without calling validation or either scheduling pass.
 ///
@@ -21,7 +45,987 @@ pub(crate) fn verify_schedule(
     snapshot: &SchedulingSnapshot,
     result: &SchedulingResult,
 ) -> Result<(), SchedError> {
-    // PLACEHOLDER(step 0)
-    let _ = (snapshot, result);
-    Err(error::unsupported_feature("verification is pending S4"))
+    if snapshot.config.capacity_mode != CapacityMode::Infinite {
+        return Err(error::unsupported_feature("finite capacity"));
+    }
+    let targets = projections(snapshot)?;
+    let (mut ops, edges) = routing(snapshot, result, &targets)?;
+    for booking in &result.bookings {
+        let op = ops
+            .get_mut(&booking.op_key)
+            .ok_or_else(|| error::missing_reference("booking for unknown operation"))?;
+        op.bookings.push(booking);
+    }
+    for op in ops.values_mut() {
+        op.check_placement(snapshot.config.horizon_end_s)?;
+    }
+    check_precedence(snapshot, &ops, edges)?;
+    if snapshot.config.material_mode == MaterialConstraintMode::On {
+        for op in ops.values() {
+            op.check_material()?;
+        }
+    }
+    for op in ops.values() {
+        op.check_work()?;
+    }
+    check_buckets(snapshot, result, &targets)?;
+    check_overloads(result)
+}
+
+fn index<'a, T, K: Ord>(
+    rows: &'a [T],
+    key: impl Fn(&'a T) -> &'a K,
+    name: &str,
+) -> Result<BTreeMap<&'a K, &'a T>, SchedError> {
+    let map: BTreeMap<_, _> = rows.iter().map(|row| (key(row), row)).collect();
+    if map.len() != rows.len() {
+        return Err(error::duplicate_key(name));
+    }
+    Ok(map)
+}
+
+// Keep the individual windows for capacity even when projection merges them.
+#[derive(Clone, Copy)]
+struct Member<'a> {
+    units: u32,
+    windows: &'a [TimeInterval],
+}
+
+struct Projection<'a> {
+    calendar: Vec<TimeInterval>,
+    members: Vec<Member<'a>>,
+    efficiency: Decimal,
+}
+
+impl Projection<'_> {
+    fn capacity(&self, bucket: TimeInterval) -> Result<u64, SchedError> {
+        self.members.iter().try_fold(0_u64, |sum, member| {
+            intervals::open_seconds(member.windows, bucket)
+                .checked_mul(u64::from(member.units))
+                .and_then(|seconds| sum.checked_add(seconds))
+                .ok_or_else(|| error::invalid_duration("bucket capacity exceeds u64"))
+        })
+    }
+}
+
+fn projections(
+    snapshot: &SchedulingSnapshot,
+) -> Result<BTreeMap<LoadTarget, Projection<'_>>, SchedError> {
+    let calendars = index(&snapshot.calendars, |c| &c.calendar_id, "calendar")?;
+    for calendar in calendars.values() {
+        let mut end = SchedTime(0);
+        for window in &calendar.intervals {
+            if window.start_s < end
+                || window.end_s <= window.start_s
+                || window.end_s > snapshot.config.horizon_end_s
+            {
+                return Err(error::invalid_snapshot("invalid availability intervals"));
+            }
+            end = window.end_s;
+        }
+    }
+    let mut targets = BTreeMap::new();
+    let mut members = BTreeMap::new();
+    for (id, resource) in index(&snapshot.resources, |r| &r.id, "resource")? {
+        let calendar = calendars
+            .get(&resource.calendar_id)
+            .ok_or_else(|| error::missing_reference("resource calendar"))?;
+        let member = Member {
+            units: resource.capacity_units,
+            windows: &calendar.intervals,
+        };
+        members.insert(id, member);
+        targets.insert(
+            LoadTarget::Resource(id.clone()),
+            Projection {
+                calendar: intervals::union(member.windows, &[]),
+                members: vec![member],
+                efficiency: resource.efficiency_factor,
+            },
+        );
+    }
+    for (id, group) in index(&snapshot.resource_groups, |g| &g.id, "group")? {
+        let mut pool = Vec::new();
+        let mut windows = Vec::new();
+        for member_id in &group.member_resource_ids {
+            let member = members
+                .get(member_id)
+                .ok_or_else(|| error::missing_reference("pool member"))?;
+            pool.push(*member);
+            windows.extend_from_slice(member.windows);
+        }
+        windows.sort_unstable();
+        targets.insert(
+            LoadTarget::Pool {
+                group_id: id.clone(),
+                required_capabilities: vec![],
+            },
+            Projection {
+                calendar: intervals::union(&windows, &[]),
+                members: pool,
+                efficiency: Decimal::ONE,
+            },
+        );
+    }
+    Ok(targets)
+}
+
+struct Operation<'a> {
+    input: &'a SchedOperation,
+    row: &'a ScheduledOperation,
+    target: &'a LoadTarget,
+    projection: &'a Projection<'a>,
+    bookings: Vec<&'a ResourceBooking>,
+    setup: u64,
+    run: u64,
+}
+
+fn primary_target(op: &SchedOperation) -> Result<LoadTarget, SchedError> {
+    if op.pin.is_some() || op.requirements.len() > 1 {
+        return Err(error::unsupported_feature("pins or secondary requirements"));
+    }
+    let Some(req) = op.requirements.first() else {
+        return Err(error::invalid_snapshot("missing primary requirement"));
+    };
+    if req.phase != RequirementPhase::SetupAndRun || req.continuity != Continuity::SameInstance {
+        return Err(error::unsupported_feature(
+            "requirement phase or continuity",
+        ));
+    }
+    if !req.is_primary || req.quantity != 1 {
+        return Err(error::invalid_snapshot("expected one primary unit"));
+    }
+    match &req.selector {
+        ResourceSelector::Specific(id) => Ok(LoadTarget::Resource(id.clone())),
+        ResourceSelector::Pool {
+            group_id,
+            required_capabilities,
+        } if required_capabilities.is_empty() => Ok(LoadTarget::Pool {
+            group_id: group_id.clone(),
+            required_capabilities: vec![],
+        }),
+        ResourceSelector::Pool { .. } => Err(error::unsupported_feature("required capabilities")),
+    }
+}
+
+type Operations<'a> = BTreeMap<OpKey, Operation<'a>>;
+
+fn routing<'a>(
+    snapshot: &'a SchedulingSnapshot,
+    result: &'a SchedulingResult,
+    targets: &'a BTreeMap<LoadTarget, Projection<'a>>,
+) -> Result<(Operations<'a>, Vec<PrecedenceEdge>), SchedError> {
+    let mut rows = index(&result.operations, |r| &r.op_key, "operation result")?;
+    let mut ops = BTreeMap::new();
+    let mut edges = snapshot.precedence_edges.clone();
+    for (order_ref, order) in index(&snapshot.orders, |o| &o.order_ref, "order")? {
+        let mut previous: Option<(OpKey, &SchedOperation)> = None;
+        for input in index(&order.operations, |op| &op.line_number, "routing line")?.into_values() {
+            let key = OpKey {
+                order_ref: order_ref.clone(),
+                op_id: input.op_id.clone(),
+            };
+            let (target, projection) = targets
+                .get_key_value(&primary_target(input)?)
+                .ok_or_else(|| error::missing_reference(format!("primary target of {key:?}")))?;
+            if ops.contains_key(&key) {
+                return Err(error::duplicate_key(format!("operation {key:?}")));
+            }
+            let row = rows
+                .remove(&key)
+                .ok_or_else(|| error::invalid_snapshot(format!("no result for {key:?}")))?;
+            if let Some((predecessor, pred)) = previous {
+                let lag = pred
+                    .wait_seconds
+                    .checked_add(pred.move_seconds)
+                    .and_then(|t| t.checked_add(input.queue_seconds))
+                    .ok_or_else(|| error::invalid_duration("routing lag exceeds u64"))?;
+                edges.push(PrecedenceEdge {
+                    predecessor,
+                    successor: key.clone(),
+                    lag: EdgeLag::WallSeconds(lag),
+                });
+            }
+            previous = Some((key.clone(), input));
+            ops.insert(
+                key,
+                Operation {
+                    input,
+                    row,
+                    target,
+                    projection,
+                    bookings: vec![],
+                    setup: 0,
+                    run: 0,
+                },
+            );
+        }
+    }
+    if !rows.is_empty() {
+        return Err(error::invalid_snapshot("result for unknown operation"));
+    }
+    Ok((ops, edges))
+}
+
+impl Operation<'_> {
+    // A scheduled row can carry a root cause, which is outside section 4.5.
+    fn blocked_by(&self, reason: ExceptionType) -> bool {
+        self.row.status == OperationScheduleStatus::Unscheduled
+            && self.row.blocking_reason == Some(reason)
+    }
+
+    fn check_placement(&mut self, horizon: SchedTime) -> Result<(), SchedError> {
+        let row = self.row;
+        let invalid = || error::invalid_snapshot(format!("status or envelope of {:?}", row.op_key));
+        let (start, end) = match (row.status, row.scheduled_start_s, row.scheduled_end_s) {
+            (OperationScheduleStatus::Scheduled, Some(s), Some(e)) if s <= e => (s, e),
+            (OperationScheduleStatus::Unscheduled, None, None)
+                if self.bookings.is_empty()
+                    && matches!(
+                        row.blocking_reason,
+                        Some(
+                            ExceptionType::PredecessorUnscheduled
+                                | ExceptionType::MaterialUnavailable
+                                | ExceptionType::NoQualifiedResource
+                                | ExceptionType::UnschedulableWindow
+                        )
+                    ) =>
+            {
+                return Ok(());
+            }
+            _ => return Err(invalid()),
+        };
+
+        self.bookings.sort_unstable_by_key(|b| {
+            (
+                b.phase,
+                b.start_s,
+                b.end_s,
+                b.req_line_number,
+                b.quantity,
+                &b.target,
+            )
+        });
+        let mut setup = Vec::new();
+        let mut run = Vec::new();
+        for b in &self.bookings {
+            if b.start_s >= b.end_s {
+                return Err(error::calendar_violation(format!(
+                    "empty or reversed segment for {:?}",
+                    row.op_key
+                )));
+            }
+            let req = &self.input.requirements[0]; // Established by primary_target.
+            if b.req_line_number != req.line_number || b.quantity != req.quantity {
+                return Err(error::invalid_snapshot(format!(
+                    "booking line or quantity for {:?}",
+                    row.op_key
+                )));
+            }
+            if &b.target != self.target {
+                return Err(error::capability_violation(format!(
+                    "wrong target for {:?}",
+                    row.op_key
+                )));
+            }
+            let segment = TimeInterval {
+                start_s: b.start_s,
+                end_s: b.end_s,
+            };
+            match b.phase {
+                BookingPhase::Setup => setup.push(segment),
+                BookingPhase::Run => run.push(segment),
+            }
+        }
+
+        let setup = intervals::union(&setup, &[]);
+        let run = intervals::union(&run, &[]);
+        self.setup = self.check_phase(&setup, self.input.setup_interruptible)?;
+        self.run = self.check_phase(&run, self.input.run_interruptible)?;
+        if let (Some(last), Some(first)) = (setup.last(), run.first())
+            && last.end_s > first.start_s
+        {
+            return Err(error::setup_violation(format!(
+                "setup ends after run starts for {:?}",
+                row.op_key
+            )));
+        }
+        match (setup.first().or(run.first()), run.last().or(setup.last())) {
+            (Some(first), Some(last)) if first.start_s == start && last.end_s == end => {}
+            (None, None) if start == end && (SchedTime(0)..=horizon).contains(&start) => {}
+            _ => return Err(invalid()),
+        }
+        Ok(())
+    }
+
+    fn check_phase(
+        &self,
+        segments: &[TimeInterval],
+        interruptible: bool,
+    ) -> Result<u64, SchedError> {
+        let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
+            return Ok(0);
+        };
+        let calendar = &self.projection.calendar;
+        let span = TimeInterval {
+            start_s: first.start_s,
+            end_s: last.end_s,
+        };
+        let booked = intervals::overlap_seconds(segments, span)?;
+        // Once the union is contained, equal lengths prove full open-time coverage.
+        if segments.iter().any(|w| {
+            let i = calendar.partition_point(|open| open.end_s <= w.start_s);
+            calendar
+                .get(i)
+                .is_none_or(|open| open.start_s > w.start_s || open.end_s < w.end_s)
+        }) {
+            return Err(error::calendar_violation(format!(
+                "outside calendar for {:?}",
+                self.row.op_key
+            )));
+        }
+        if (!interruptible && segments.len() != 1)
+            || booked != intervals::open_seconds(calendar, span)
+        {
+            return Err(error::idle_time_violation(format!(
+                "gap in phase for {:?}",
+                self.row.op_key
+            )));
+        }
+        Ok(booked)
+    }
+
+    fn check_material(&self) -> Result<(), SchedError> {
+        let row = self.row;
+        if self.blocked_by(ExceptionType::PredecessorUnscheduled) {
+            return Ok(());
+        }
+        let blocked = self.input.material_status == MaterialStatus::UnknownBlocked;
+        let reported = self.blocked_by(ExceptionType::MaterialUnavailable);
+        if blocked != reported
+            || matches!(
+                (self.input.material_status, row.scheduled_start_s),
+                (MaterialStatus::ReadyAt(ready), Some(start)) if start < ready
+            )
+        {
+            return Err(error::material_violation(format!(
+                "material readiness for {:?}",
+                row.op_key
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_work(&self) -> Result<(), SchedError> {
+        let row = self.row;
+        let empty_pool =
+            matches!(self.target, LoadTarget::Pool { .. }) && self.projection.calendar.is_empty();
+        if !self.blocked_by(ExceptionType::PredecessorUnscheduled)
+            && !self.blocked_by(ExceptionType::MaterialUnavailable)
+            && empty_pool != self.blocked_by(ExceptionType::NoQualifiedResource)
+        {
+            return Err(error::invalid_snapshot(format!(
+                "pool availability for {:?}",
+                row.op_key
+            )));
+        }
+        let run = duration::run_seconds(
+            self.input.remaining_qty,
+            &self.input.run_duration,
+            self.projection.efficiency,
+        )?;
+        if row.setup_seconds != self.input.base_setup_seconds
+            || row.run_seconds != run
+            || (row.status == OperationScheduleStatus::Scheduled
+                && (self.setup != row.setup_seconds || self.run != row.run_seconds))
+        {
+            return Err(error::setup_violation(format!(
+                "setup or run duration for {:?}",
+                row.op_key
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn edge_key(edge: &PrecedenceEdge) -> (&OpKey, &OpKey, Option<&ExtKey>, u64) {
+    let (table, delay) = match &edge.lag {
+        EdgeLag::WallSeconds(seconds) => (None, *seconds),
+        EdgeLag::WorkingDays {
+            site_day_table_id,
+            days,
+        } => (Some(site_day_table_id), u64::from(*days)),
+    };
+    (&edge.successor, &edge.predecessor, table, delay)
+}
+
+fn check_precedence(
+    snapshot: &SchedulingSnapshot,
+    ops: &Operations<'_>,
+    mut edges: Vec<PrecedenceEdge>,
+) -> Result<(), SchedError> {
+    let tables = index(&snapshot.site_day_tables, |t| &t.id, "site day table")?;
+    edges.sort_unstable_by(|a, b| edge_key(a).cmp(&edge_key(b)));
+    let mut blocked = BTreeSet::new();
+    for edge in &edges {
+        let pred = ops
+            .get(&edge.predecessor)
+            .ok_or_else(|| error::missing_reference("precedence predecessor"))?
+            .row;
+        let succ = ops
+            .get(&edge.successor)
+            .ok_or_else(|| error::missing_reference("precedence successor"))?
+            .row;
+        let days = match &edge.lag {
+            EdgeLag::WallSeconds(_) => &[][..],
+            EdgeLag::WorkingDays {
+                site_day_table_id, ..
+            } => tables
+                .get(site_day_table_id)
+                .ok_or_else(|| error::missing_reference("working day table"))?
+                .working_days
+                .as_slice(),
+        };
+        let Some(end) = pred.scheduled_end_s else {
+            blocked.insert(&edge.successor);
+            continue;
+        };
+        if let Some(start) = succ.scheduled_start_s
+            && duration::apply_lag(end, &edge.lag, days, snapshot.config.horizon_end_s)
+                .is_none_or(|bound| start < bound)
+        {
+            return Err(error::precedence_violation(format!(
+                "lag from {:?} to {:?}",
+                pred.op_key, succ.op_key
+            )));
+        }
+    }
+    for (key, op) in ops {
+        if blocked.contains(key) != op.blocked_by(ExceptionType::PredecessorUnscheduled) {
+            return Err(error::precedence_violation(format!(
+                "predecessor status for {key:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_buckets(
+    snapshot: &SchedulingSnapshot,
+    result: &SchedulingResult,
+    targets: &BTreeMap<LoadTarget, Projection<'_>>,
+) -> Result<(), SchedError> {
+    let buckets = index(&snapshot.load_buckets, |b| &b.bucket_id, "bucket")?;
+    let mut rows = BTreeMap::new();
+    for row in &result.load_buckets {
+        if rows.insert((&row.target, &row.bucket_id), row).is_some() {
+            return Err(error::load_bucket_mismatch("duplicate load row"));
+        }
+    }
+    // C3 guarantees unit quantity. Keep coincident bookings separate for C11.
+    let mut bookings = BTreeMap::<_, Vec<_>>::new();
+    for b in &result.bookings {
+        bookings.entry(&b.target).or_default().push(TimeInterval {
+            start_s: b.start_s,
+            end_s: b.end_s,
+        });
+    }
+    for bucket in buckets.values() {
+        let window = TimeInterval {
+            start_s: bucket.start_s,
+            end_s: bucket.end_s,
+        };
+        if window.start_s >= window.end_s {
+            return Err(error::invalid_snapshot("empty or reversed load bucket"));
+        }
+        for (target, segments) in &bookings {
+            let load = intervals::overlap_seconds(segments, window)?;
+            if load == 0 {
+                continue;
+            }
+            let capacity = targets[*target].capacity(window)?;
+            let mismatch =
+                || error::load_bucket_mismatch(format!("{target:?} in {:?}", bucket.bucket_id));
+            let row = rows
+                .remove(&(*target, &bucket.bucket_id))
+                .ok_or_else(mismatch)?;
+            if row.bucket_start_s != window.start_s
+                || row.bucket_end_s != window.end_s
+                || row.load_seconds != load
+                || row.capacity_seconds != capacity
+            {
+                return Err(mismatch());
+            }
+        }
+    }
+    if !rows.is_empty() {
+        return Err(error::load_bucket_mismatch("unexpected load row"));
+    }
+    Ok(())
+}
+
+fn check_overloads(result: &SchedulingResult) -> Result<(), SchedError> {
+    let mut expected: Vec<_> = result
+        .load_buckets
+        .iter()
+        .filter(|row| row.load_seconds > row.capacity_seconds)
+        .map(|row| (Some(&row.target), Some(row.bucket_start_s)))
+        .collect();
+    let mut actual: Vec<_> = result
+        .exceptions
+        .iter()
+        .filter(|e| e.exception_type == ExceptionType::CapacityOverload)
+        .map(|e| (e.target.as_ref(), e.timestamp_s))
+        .collect();
+    expected.sort_unstable();
+    actual.sort_unstable();
+    if expected != actual {
+        return Err(error::missing_exception(
+            "overloads differ by target, time or count",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_schedule;
+    use crate::{
+        BookingPhase, Direction, EdgeLag, ExceptionType, ExtKey, LoadTarget,
+        MaterialConstraintMode, MaterialStatus, OpKey, OperationScheduleStatus, PrecedenceEdge,
+        ResourceBooking, ResourceLoadBucket, ResourceSelector, RunDuration, SchedError,
+        SchedException, SchedTime, ScheduledOperation, SchedulingResult, SchedulingSnapshot,
+        fixture::{SnapshotBuilder, op_key, operation},
+    };
+    use rust_decimal::Decimal;
+
+    fn scheduled(key: &OpKey, start: i64, end: i64, setup: u64, run: u64) -> ScheduledOperation {
+        ScheduledOperation {
+            op_key: key.clone(),
+            scheduled_start_s: Some(SchedTime(start)),
+            scheduled_end_s: Some(SchedTime(end)),
+            setup_seconds: setup,
+            run_seconds: run,
+            tardiness_seconds: 0,
+            status: OperationScheduleStatus::Scheduled,
+            blocking_reason: None,
+        }
+    }
+
+    fn held(key: &OpKey, reason: ExceptionType) -> ScheduledOperation {
+        ScheduledOperation {
+            op_key: key.clone(),
+            scheduled_start_s: None,
+            scheduled_end_s: None,
+            setup_seconds: 0,
+            run_seconds: 1,
+            tardiness_seconds: 0,
+            status: OperationScheduleStatus::Unscheduled,
+            blocking_reason: Some(reason),
+        }
+    }
+
+    fn booking(
+        key: &OpKey,
+        target: &LoadTarget,
+        phase: BookingPhase,
+        start: i64,
+        end: i64,
+    ) -> ResourceBooking {
+        ResourceBooking {
+            op_key: key.clone(),
+            req_line_number: 1,
+            target: target.clone(),
+            phase,
+            quantity: 1,
+            start_s: SchedTime(start),
+            end_s: SchedTime(end),
+        }
+    }
+
+    fn bucket(
+        target: &LoadTarget,
+        id: &ExtKey,
+        end: i64,
+        load: u64,
+        capacity: u64,
+    ) -> ResourceLoadBucket {
+        ResourceLoadBucket {
+            target: target.clone(),
+            bucket_id: id.clone(),
+            bucket_start_s: SchedTime(1),
+            bucket_end_s: SchedTime(end),
+            load_seconds: load,
+            capacity_seconds: capacity,
+        }
+    }
+
+    fn overload(target: &LoadTarget) -> SchedException {
+        SchedException {
+            exception_type: ExceptionType::CapacityOverload,
+            order_ref: None,
+            op_key: None,
+            target: Some(target.clone()),
+            timestamp_s: Some(SchedTime(1)),
+            reason: String::new(),
+        }
+    }
+
+    fn blocked(key: &OpKey, exception_type: ExceptionType) -> SchedException {
+        SchedException {
+            exception_type,
+            order_ref: Some(key.order_ref.clone()),
+            op_key: Some(key.clone()),
+            target: None,
+            timestamp_s: None,
+            reason: String::new(),
+        }
+    }
+
+    fn baseline() -> (SchedulingSnapshot, SchedulingResult) {
+        use BookingPhase::{Run, Setup};
+        use ExceptionType::{MaterialUnavailable, PredecessorUnscheduled};
+        let mut builder = SnapshotBuilder::default();
+        builder.config(Direction::Forward, MaterialConstraintMode::On, 20);
+        let shifts = builder.calendar("shifts", &[(0, 4), (6, 10)]);
+        let bridge = builder.calendar("bridge", &[(3, 7)]);
+        let saw = builder.resource("saw", &shifts);
+        let spare = builder.resource("spare", &bridge);
+        let pool = builder.pool("shop", &[saw.clone(), spare]);
+        let specific = ResourceSelector::Specific(saw.clone());
+        let machine = LoadTarget::Resource(saw);
+        let shop = LoadTarget::Pool {
+            group_id: ExtKey("shop".into()),
+            required_capabilities: vec![],
+        };
+        let short = builder.bucket("short", 1, 4);
+        let long = builder.bucket("long", 1, 7);
+        builder.bucket("unused", 10, 12);
+
+        // At half speed the saw needs ceil(3600 / 800) = 5 seconds.
+        let mut cut = operation(
+            "cut",
+            10,
+            specific.clone(),
+            RunDuration::RatePerHour(1600.into()),
+        );
+        cut.base_setup_seconds = 2;
+        cut.wait_seconds = 1;
+        cut.move_seconds = 1;
+        let mut mark = operation("mark", 20, specific.clone(), RunDuration::FixedSeconds(0));
+        mark.queue_seconds = 1;
+        let order = builder.order("parts", 20, [mark, cut]);
+        let cut = op_key(&order, "cut");
+        let mark = op_key(&order, "mark");
+        let table = builder.site_day_table("days", &[(0, 10, 1), (10, 20, 12)]);
+        builder.edge(
+            cut.clone(),
+            mark.clone(),
+            EdgeLag::WorkingDays {
+                site_day_table_id: table,
+                days: 1,
+            },
+        );
+        builder.edge(cut.clone(), mark.clone(), EdgeLag::WallSeconds(1));
+
+        let mut mill = operation("mill", 1, pool, RunDuration::RatePerHour(550.into()));
+        mill.material_status = MaterialStatus::ReadyAt(SchedTime(1));
+        mill.run_interruptible = false;
+        let mill = op_key(&builder.order("pooled", 20, [mill]), "mill");
+        let trim = operation("trim", 1, specific.clone(), RunDuration::FixedSeconds(4));
+        let trim = op_key(&builder.order("other", 20, [trim]), "trim");
+        let mut hold = operation("hold", 1, specific.clone(), RunDuration::FixedSeconds(1));
+        hold.material_status = MaterialStatus::UnknownBlocked;
+        let mut wait = operation("wait", 2, specific, RunDuration::FixedSeconds(1));
+        wait.material_status = MaterialStatus::UnknownBlocked;
+        let chain = builder.order("blocked", 20, [hold, wait]);
+        let hold = op_key(&chain, "hold");
+        let wait = op_key(&chain, "wait");
+
+        let mut snapshot = builder.build();
+        snapshot.resources[0].efficiency_factor = Decimal::new(5, 1);
+        snapshot.resources[1].capacity_units = 2;
+        let result = SchedulingResult {
+            operations: vec![
+                scheduled(&cut, 0, 9, 2, 5),
+                scheduled(&mark, 12, 12, 0, 0),
+                scheduled(&mill, 1, 8, 0, 7),
+                scheduled(&trim, 0, 4, 0, 4),
+                held(&hold, MaterialUnavailable),
+                held(&wait, PredecessorUnscheduled),
+            ],
+            bookings: vec![
+                booking(&cut, &machine, Setup, 0, 2),
+                booking(&cut, &machine, Run, 2, 4),
+                booking(&cut, &machine, Run, 6, 9),
+                booking(&mill, &shop, Run, 1, 8),
+                booking(&trim, &machine, Run, 0, 4),
+            ],
+            // Saw and trim overlap for three seconds inside both buckets.
+            // Spare adds two units for one second in short and four in long.
+            load_buckets: vec![
+                bucket(&machine, &short, 4, 6, 3),
+                bucket(&machine, &long, 7, 7, 4),
+                bucket(&shop, &short, 4, 3, 5),
+                bucket(&shop, &long, 7, 6, 12),
+            ],
+            exceptions: vec![
+                blocked(&hold, MaterialUnavailable),
+                blocked(&wait, PredecessorUnscheduled),
+                overload(&machine),
+                overload(&machine),
+            ],
+        };
+        (snapshot, result)
+    }
+
+    #[test]
+    fn specific_setup_and_run_across_shifts() -> Result<(), SchedError> {
+        let (snapshot, result) = baseline();
+        verify_schedule(&snapshot, &result)
+    }
+
+    #[test]
+    fn pool_accepts_touching_pieces_in_any_order() -> Result<(), SchedError> {
+        let (snapshot, mut result) = baseline();
+        let mut tail = result.bookings[3].clone();
+        tail.start_s = SchedTime(5);
+        result.bookings[3].end_s = SchedTime(5);
+        result.bookings.push(tail);
+        result.bookings.reverse();
+        result.operations.reverse();
+        result.load_buckets.reverse();
+        verify_schedule(&snapshot, &result)
+    }
+
+    #[test]
+    fn zero_work_at_closed_horizon() -> Result<(), SchedError> {
+        let (mut snapshot, mut result) = baseline();
+        snapshot.orders[0].operations[0].queue_seconds = 9;
+        result.operations[1].scheduled_start_s = Some(SchedTime(20));
+        result.operations[1].scheduled_end_s = Some(SchedTime(20));
+        verify_schedule(&snapshot, &result)
+    }
+
+    #[test]
+    fn unscheduled_chain_overrides_material() -> Result<(), SchedError> {
+        let (mut snapshot, result) = baseline();
+        snapshot.orders[3].operations.reverse();
+        verify_schedule(&snapshot, &result)
+    }
+
+    #[test]
+    fn material_off_ignores_unknown_and_ready_at() -> Result<(), SchedError> {
+        let (mut snapshot, mut result) = baseline();
+        snapshot.config.material_mode = MaterialConstraintMode::Off;
+        snapshot.orders.pop();
+        result.operations.truncate(4);
+        result.exceptions.drain(..2);
+        snapshot.orders[1].operations[0].material_status = MaterialStatus::UnknownBlocked;
+        snapshot.orders[2].operations[0].material_status = MaterialStatus::ReadyAt(SchedTime(9));
+        verify_schedule(&snapshot, &result)
+    }
+
+    #[test]
+    fn duplicate_operation() {
+        let (snapshot, mut result) = baseline();
+        result.operations.push(result.operations[0].clone());
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_duplicate_key()));
+    }
+
+    #[test]
+    fn missing_operation() {
+        let (snapshot, mut result) = baseline();
+        result.operations.pop();
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_invalid_snapshot()));
+    }
+
+    #[test]
+    fn wrong_envelope() {
+        let (snapshot, mut result) = baseline();
+        result.operations[0].scheduled_end_s = Some(SchedTime(10));
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_invalid_snapshot()));
+    }
+
+    #[test]
+    fn wrong_pool_target() {
+        let (snapshot, mut result) = baseline();
+        result.bookings[3].target = result.bookings[0].target.clone();
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_capability_violation()));
+    }
+
+    #[test]
+    fn missing_pool_member() {
+        let (mut snapshot, result) = baseline();
+        snapshot.resources.pop();
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_reference()));
+    }
+
+    #[test]
+    fn outside_calendar() {
+        let (mut snapshot, result) = baseline();
+        snapshot.calendars[0].intervals[1].start_s = SchedTime(7);
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_calendar_violation()));
+    }
+
+    #[test]
+    fn outside_pool_union() {
+        let (mut snapshot, result) = baseline();
+        snapshot.calendars[1].intervals[0].start_s = SchedTime(5);
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_calendar_violation()));
+    }
+
+    #[test]
+    fn idle_open_second() {
+        let (mut snapshot, result) = baseline();
+        snapshot.calendars[0].intervals[1].start_s = SchedTime(5);
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_idle_time_violation()));
+    }
+
+    #[test]
+    fn split_non_interruptible_run() {
+        let (mut snapshot, result) = baseline();
+        snapshot.orders[0].operations[1].run_interruptible = false;
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_idle_time_violation()));
+    }
+
+    #[test]
+    fn broken_wall_lag() {
+        let (mut snapshot, result) = baseline();
+        snapshot.orders[0].operations[0].queue_seconds = 2;
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_precedence_violation()));
+    }
+
+    #[test]
+    fn broken_working_days_lag() {
+        let (mut snapshot, result) = baseline();
+        snapshot.site_day_tables[0].working_days[1].cutoff_s = SchedTime(13);
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_precedence_violation()));
+    }
+
+    #[test]
+    fn exhausted_working_days() {
+        let (mut snapshot, result) = baseline();
+        snapshot.site_day_tables[0].working_days.pop();
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_precedence_violation()));
+    }
+
+    #[test]
+    fn parallel_edges_fail_in_fixed_order() {
+        let (mut snapshot, result) = baseline();
+        snapshot.precedence_edges[1].lag = EdgeLag::WallSeconds(4);
+        snapshot.site_day_tables.clear();
+        for _ in 0..2 {
+            assert!(
+                verify_schedule(&snapshot, &result).is_err_and(|e| e.is_precedence_violation())
+            );
+            snapshot.precedence_edges.reverse();
+        }
+    }
+
+    #[test]
+    fn routing_lag_overflow() {
+        let (mut snapshot, result) = baseline();
+        snapshot.orders[0].operations[1].move_seconds = u64::MAX;
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_invalid_duration()));
+    }
+
+    #[test]
+    fn before_material_ready() {
+        let (mut snapshot, result) = baseline();
+        snapshot.orders[1].operations[0].material_status = MaterialStatus::ReadyAt(SchedTime(2));
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_material_violation()));
+    }
+
+    #[test]
+    fn scheduled_unknown_material() {
+        let (mut snapshot, result) = baseline();
+        snapshot.orders[1].operations[0].material_status = MaterialStatus::UnknownBlocked;
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_material_violation()));
+    }
+
+    #[test]
+    fn scheduled_successor_of_unscheduled_predecessor() {
+        let (mut snapshot, result) = baseline();
+        snapshot.precedence_edges.push(PrecedenceEdge {
+            predecessor: result.operations[4].op_key.clone(),
+            successor: result.operations[2].op_key.clone(),
+            lag: EdgeLag::WallSeconds(0),
+        });
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_precedence_violation()));
+    }
+
+    #[test]
+    fn wrong_setup_seconds() {
+        let (snapshot, mut result) = baseline();
+        result.operations[0].setup_seconds = 3;
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_setup_violation()));
+    }
+
+    #[test]
+    fn wrong_run_seconds() {
+        let (snapshot, mut result) = baseline();
+        result.operations[0].run_seconds = 4;
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_setup_violation()));
+    }
+
+    #[test]
+    fn wrong_unscheduled_duration() {
+        let (snapshot, mut result) = baseline();
+        result.operations[4].run_seconds = 0;
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_setup_violation()));
+    }
+
+    #[test]
+    fn wrong_phase_totals() {
+        let (snapshot, mut result) = baseline();
+        result.bookings[0].end_s = SchedTime(1);
+        result.bookings[1].start_s = SchedTime(1);
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_setup_violation()));
+    }
+
+    #[test]
+    fn duplicate_load_row() {
+        let (snapshot, mut result) = baseline();
+        result.load_buckets.push(result.load_buckets[0].clone());
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_load_bucket_mismatch()));
+    }
+
+    #[test]
+    fn load_sum_mismatch() {
+        let (snapshot, mut result) = baseline();
+        result.load_buckets[1].load_seconds = 8;
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_load_bucket_mismatch()));
+    }
+
+    #[test]
+    fn missing_load_row() {
+        let (snapshot, mut result) = baseline();
+        result.load_buckets.pop();
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_load_bucket_mismatch()));
+    }
+
+    #[test]
+    fn extra_load_row() {
+        let (snapshot, mut result) = baseline();
+        let target = &result.bookings[0].target;
+        let mut extra = bucket(target, &snapshot.load_buckets[2].bucket_id, 12, 0, 0);
+        extra.bucket_start_s = SchedTime(10);
+        result.load_buckets.push(extra);
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_load_bucket_mismatch()));
+    }
+
+    #[test]
+    fn missing_overload() {
+        let (snapshot, mut result) = baseline();
+        result.exceptions.pop();
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
+    }
+
+    #[test]
+    fn overload_without_cause() {
+        let (snapshot, mut result) = baseline();
+        result.exceptions.push(overload(&result.bookings[3].target));
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
+    }
 }
