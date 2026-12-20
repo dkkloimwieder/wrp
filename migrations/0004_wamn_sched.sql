@@ -236,23 +236,9 @@ CREATE TABLE sched_order (
     priority                integer NOT NULL,
     due_at                  timestamptz NOT NULL,
     earliest_start_at       timestamptz,
-    captured_updated_at     timestamptz, -- nullable on 0001 stand-in
-    captured_status_id      integer,
-    captured_quantity       numeric(18, 6),
-    captured_built_quantity numeric(18, 6),
-    captured_ops_hash       text,
-    captured_exec_count     integer,
     FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
     CONSTRAINT sched_order_source CHECK (
         num_nonnulls(work_order_id, firm_planned_order_id, planned_order_id) = 1
-    ),
-    CONSTRAINT sched_order_capture CHECK (
-        (work_order_id IS NOT NULL AND captured_status_id IS NOT NULL
-            AND captured_quantity IS NOT NULL AND captured_built_quantity IS NOT NULL
-            AND captured_ops_hash IS NOT NULL AND captured_exec_count IS NOT NULL)
-        OR (work_order_id IS NULL AND captured_updated_at IS NULL AND captured_status_id IS NULL
-            AND captured_quantity IS NULL AND captured_built_quantity IS NULL
-            AND captured_ops_hash IS NULL AND captured_exec_count IS NULL)
     ),
     UNIQUE (sched_run_id, id),
     UNIQUE (sched_run_id, work_order_id),

@@ -160,7 +160,6 @@ async fn firmed_and_unclaimed_work_use_their_frozen_routes(pool: PgPool) -> Test
     assert!(extract(&pool, &opts).await?.snapshot.orders.is_empty());
     opts.mrp_run_id = Some(run);
     let data = extract(&pool, &opts).await?;
-    assert!(data.work_order_inputs.is_empty());
     let orders = &data.snapshot.orders;
     assert_eq!(orders.len(), 3);
     for order in orders {

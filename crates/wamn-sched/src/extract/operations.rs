@@ -199,14 +199,6 @@ fn seconds(
 }
 
 impl Routes {
-    pub(super) fn requirement_table(&self, step: Uuid) -> &'static str {
-        if self.requirements.contains_key(&Source::Work(step)) {
-            "sched_work_order_operation_resource_req"
-        } else {
-            "sched_bom_operation_resource_req"
-        }
-    }
-
     pub(super) fn operation(
         &self,
         row: &PgRow,
@@ -330,7 +322,6 @@ impl Routes {
                     }]
                 }
             },
-            lock: None,
         };
         if let Some(p) = policy {
             op.setup_family_id = p.try_get::<Option<Uuid>, _>("setup_family_id")?.map(key);

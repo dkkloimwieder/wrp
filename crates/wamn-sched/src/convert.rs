@@ -90,11 +90,6 @@ codes!(ExceptionType {
     Self::PredecessorDelayed => "predecessor_delayed",
     Self::PredecessorUnscheduled => "predecessor_unscheduled",
     Self::CapacityConstrained => "capacity_constrained",
-    Self::LockedOverlap => "locked_overlap",
-    Self::LockedPrecedenceViolation => "locked_precedence_violation",
-    Self::LockedMaterialViolation => "locked_material_violation",
-    Self::LockedCapabilityViolation => "locked_capability_violation",
-    Self::LockedLate => "locked_late",
     Self::NoQualifiedResource => "no_qualified_resource",
     Self::NoFitInHorizon => "no_fit_in_horizon",
     Self::CapacityOverload => "capacity_overload",
@@ -102,7 +97,6 @@ codes!(ExceptionType {
 });
 codes!(OperationScheduleStatus {
     Self::Scheduled => "scheduled",
-    Self::Locked => "locked",
     Self::Unscheduled => "unscheduled",
 });
 codes!(BookingPhase { Self::Setup => "setup", Self::Run => "run" });
@@ -222,7 +216,6 @@ mod tests {
     #[test]
     fn operation_and_booking_codes() {
         assert_eq!(OperationScheduleStatus::Scheduled.code(), "scheduled");
-        assert_eq!(OperationScheduleStatus::Locked.code(), "locked");
         assert_eq!(OperationScheduleStatus::Unscheduled.code(), "unscheduled");
         assert_eq!(BookingPhase::Setup.code(), "setup");
         assert_eq!(BookingPhase::Run.code(), "run");
@@ -239,11 +232,6 @@ mod tests {
             (E::PredecessorDelayed, "predecessor_delayed"),
             (E::PredecessorUnscheduled, "predecessor_unscheduled"),
             (E::CapacityConstrained, "capacity_constrained"),
-            (E::LockedOverlap, "locked_overlap"),
-            (E::LockedPrecedenceViolation, "locked_precedence_violation"),
-            (E::LockedMaterialViolation, "locked_material_violation"),
-            (E::LockedCapabilityViolation, "locked_capability_violation"),
-            (E::LockedLate, "locked_late"),
             (E::NoQualifiedResource, "no_qualified_resource"),
             (E::NoFitInHorizon, "no_fit_in_horizon"),
             (E::CapacityOverload, "capacity_overload"),

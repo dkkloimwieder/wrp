@@ -131,8 +131,8 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
         "INSERT INTO sched_run
             (id, mrp_run_id, admission_seq, simulation, status, engine_version, planning_timezone,
              capacity_mode, direction, material_mode, priority_policy, lookahead_s, fail_fast,
-             respect_frozen_time_fence, snapshot_at, horizon_end_at)
-         SELECT $1, $2, $3, $4, 'running', $5, planning_timezone, $6, $7, $8, $9, $10, $11, $12, $13, $14
+             snapshot_at, horizon_end_at)
+         SELECT $1, $2, $3, $4, 'running', $5, planning_timezone, $6, $7, $8, $9, $10, $11, $12, $13
          FROM mrp_planning_control WHERE singleton_key ORDER BY singleton_key RETURNING id",
     )
     .bind(run_id)
@@ -146,7 +146,6 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
     .bind(extract.priority_policy.code())
     .bind(lookahead)
     .bind(extract.fail_fast)
-    .bind(extract.respect_frozen_time_fence)
     .bind(clock.snapshot_at)
     .bind(clock.to_utc(horizon)?)
     .fetch_one(&mut *tx)
@@ -170,7 +169,7 @@ async fn lock_running(db: &mut PgConnection, run: &RunHandle) -> Result<(), Erro
     .await?
     .ok_or_else(|| error::unknown_run(run.run_id))?;
     if status != "running" {
-        return Err(error::wrong_run_status(run.run_id, status, "running"));
+        return Err(error::wrong_run_status(run.run_id, status));
     }
     if simulation != (run.options.run_type == RunType::Simulation) {
         return Err(error::wrong_run_type(run.run_id, run.options.run_type));

@@ -89,11 +89,6 @@ async fn seed(pool: &PgPool) -> Result<Uuid> {
             (id, work_order_operation_id, line_number, resource_id, is_primary)
          SELECT fixture_id(n), fixture_id(op), 1, fixture_id(12), true
          FROM (VALUES (36, 34), (37, 35)) r(n, op) ORDER BY 1;
-         INSERT INTO production_execution (id, number, site_location_id, started_at)
-         VALUES (fixture_id(38), 'EX', fixture_id(2), '2026-01-04 23:50Z');
-         INSERT INTO production_execution_operation
-            (id, production_execution_id, line_number, number, work_order_operation_id, work_center_id, started_at)
-         VALUES (fixture_id(39), fixture_id(38), 10, 'EX-10', fixture_id(34), fixture_id(6), '2026-01-04 23:50Z');
 
          INSERT INTO mrp_run
             (id, admission_seq, base_firming_seq, status, engine_version,
@@ -177,18 +172,17 @@ async fn business_view(
             material_mode: MaterialConstraintMode::On,
             priority_policy: PriorityPolicy::DueDate,
             fail_fast: false,
-            respect_frozen_time_fence: true,
             mrp_run_id: Some(mrp_run_id),
         },
     };
     let result = wamn_sched::run(pool, &options).await?;
     assert_eq!(result.counts.orders, 6);
-    let captured: i64 =
+    let work_orders: i64 =
         sqlx::query_scalar("SELECT count(work_order_id) FROM sched_order WHERE sched_run_id = $1")
             .bind(result.run_id)
             .fetch_one(pool)
             .await?;
-    assert_eq!(captured, 4);
+    assert_eq!(work_orders, 4);
     assert_eq!(result.counts.operations, 6);
     if capacity_mode == CapacityMode::Finite {
         assert_eq!(result.counts.bookings, 5);
@@ -268,7 +262,7 @@ async fn business_view(
          FROM sched_exception_message e LEFT JOIN operations o ON o.id = e.operation_schedule_id
          WHERE e.sched_run_id = $1
          UNION ALL
-         SELECT NULL, 'order ' || i.durable_key || (to_jsonb(i) - 'id' - 'sched_run_id' - 'captured_ops_hash')::text
+         SELECT NULL, 'order ' || i.durable_key || (to_jsonb(i) - 'id' - 'sched_run_id')::text
          FROM sched_order i
          WHERE i.sched_run_id = $1
          ) SELECT data FROM outputs ORDER BY sequence_id, data",

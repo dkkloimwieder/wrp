@@ -22,15 +22,14 @@ fn options(run_type: RunType) -> RunOptions {
             material_mode: MaterialConstraintMode::Off,
             priority_policy: PriorityPolicy::PriorityDueDate,
             fail_fast: false,
-            respect_frozen_time_fence: true,
             mrp_run_id: None,
         },
     }
 }
 
-async fn control(pool: &PgPool) -> sqlx::Result<(Option<Uuid>, Option<Uuid>, i64, i64)> {
+async fn control(pool: &PgPool) -> sqlx::Result<(Option<Uuid>, i64, i64)> {
     sqlx::query_as(
-        "SELECT authoritative_run_id, applied_run_id, published_admission_seq, next_admission_seq
+        "SELECT authoritative_run_id, published_admission_seq, next_admission_seq
          FROM sched_planning_control ORDER BY singleton_key",
     )
     .fetch_one(pool)
@@ -57,44 +56,27 @@ async fn simulation_completes_without_publishing(pool: PgPool) -> TestResult {
     assert_eq!(outcome.counts, PersistSummary::default());
     assert!(outcome.warnings.is_empty());
     assert_eq!(status(&pool, outcome.run_id).await?, "completed");
-    assert_eq!(control(&pool).await?, (None, None, 0, 0));
+    assert_eq!(control(&pool).await?, (None, 0, 0));
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn publishing_preserves_applied_and_supersedes_only_published(pool: PgPool) -> TestResult {
+async fn publishing_supersedes_the_previous_run(pool: PgPool) -> TestResult {
     let opts = options(RunType::Authoritative);
     let first = run(&pool, &opts).await?;
     assert_eq!(first.status, RunStatus::Published);
     assert_eq!(first.admission_seq, 1);
     assert_eq!(status(&pool, first.run_id).await?, "published");
-    assert_eq!(control(&pool).await?, (Some(first.run_id), None, 1, 1));
-
-    let mut tx = pool.begin().await?;
-    sqlx::query("UPDATE sched_planning_control SET applied_run_id = $1")
-        .bind(first.run_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("UPDATE sched_run SET status = 'applied' WHERE id = $1")
-        .bind(first.run_id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
+    assert_eq!(control(&pool).await?, (Some(first.run_id), 1, 1));
 
     let second = run(&pool, &opts).await?;
-    assert_eq!(
-        control(&pool).await?,
-        (Some(second.run_id), Some(first.run_id), 2, 2)
-    );
-    assert_eq!(status(&pool, first.run_id).await?, "applied");
+    assert_eq!(control(&pool).await?, (Some(second.run_id), 2, 2));
+    assert_eq!(status(&pool, first.run_id).await?, "superseded");
     assert_eq!(status(&pool, second.run_id).await?, "published");
 
     let third = run(&pool, &opts).await?;
-    assert_eq!(
-        control(&pool).await?,
-        (Some(third.run_id), Some(first.run_id), 3, 3)
-    );
-    assert_eq!(status(&pool, first.run_id).await?, "applied");
+    assert_eq!(control(&pool).await?, (Some(third.run_id), 3, 3));
+    assert_eq!(status(&pool, first.run_id).await?, "superseded");
     assert_eq!(status(&pool, second.run_id).await?, "superseded");
     assert_eq!(status(&pool, third.run_id).await?, "published");
     Ok(())
@@ -133,7 +115,7 @@ async fn core_failure_is_returned_and_recorded_without_publication(pool: PgPool)
     .await?;
     assert!(message.contains("unsupported feature: setup-aware selection"));
     assert_eq!(message, error.to_string());
-    assert_eq!(control(&pool).await?, (None, None, 0, 1));
+    assert_eq!(control(&pool).await?, (None, 0, 1));
     Ok(())
 }
 

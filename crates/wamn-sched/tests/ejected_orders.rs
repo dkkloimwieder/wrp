@@ -67,7 +67,6 @@ async fn publishes_valid_work_without_booking_or_loading_ejected_work(pool: PgPo
     let data = extract(&pool, &opts.extract).await?;
     assert_eq!(data.snapshot.orders.len(), 1);
     assert_eq!(data.snapshot.orders[0].durable_key, "work:test-good");
-    assert_eq!(data.work_order_inputs.len(), 2);
     let outcome = run(&pool, &opts).await?;
     assert_eq!(outcome.status, RunStatus::Published);
     assert_eq!(
@@ -97,9 +96,7 @@ async fn publishes_valid_work_without_booking_or_loading_ejected_work(pool: PgPo
          JOIN work_order_operation op ON op.id = s.work_order_operation_id
          JOIN sched_exception_message m ON (m.sched_run_id, m.operation_schedule_id) = (s.sched_run_id, s.id)
          WHERE o.durable_key = 'work:test-bad' AND o.qty = 3 AND o.due_at = w.required_completion_at
-           AND o.earliest_start_at IS NULL AND o.captured_status_id = w.status_id
-           AND o.captured_quantity = 3 AND o.captured_built_quantity = 1
-           AND o.captured_exec_count = 0 AND length(o.captured_ops_hash) = 32
+           AND o.earliest_start_at IS NULL
            AND op.work_order_id = w.id AND s.line_number = 10 AND s.status = 'unscheduled'
            AND s.status_reason = 'invalid_data' AND s.scheduled_start_at IS NULL
            AND s.scheduled_end_at IS NULL AND s.setup_s = 0 AND s.run_s = 0 AND s.late_s = 0
@@ -170,6 +167,16 @@ async fn header_fault_is_reported_once_on_first_open_step(pool: PgPool) -> Resul
         .fetch_one(&pool)
         .await?;
     assert_eq!(due, at(4));
+
+    let op = sqlx::query_scalar("SELECT id FROM work_order_operation WHERE line_number = 10")
+        .fetch_one(&pool)
+        .await?;
+    SchedFixture { base: &f }
+        .execution(op, "started", at(0))
+        .await?;
+    let outcome = run(&pool, &options(&f)).await?;
+    let remaining = messages(&pool, outcome.run_id).await?;
+    assert_eq!(remaining, [(20, rows[0].1.clone(), None)]);
     Ok(())
 }
 
@@ -208,7 +215,7 @@ async fn configuration_errors_still_fail_the_run_even_with_a_bad_rate(pool: PgPo
     SchedFixture { base: &f }
         .execution(job.operation, "started", at(0))
         .await?;
-    sqlx::query("UPDATE production_execution_operation SET uom_id = $1")
+    sqlx::query("UPDATE production_execution_operation SET uom_id = $1, ended_at = started_at")
         .bind(f.units("weight").await?.0)
         .execute(&pool)
         .await?;
@@ -304,8 +311,7 @@ async fn undecodable_remaining_quantity_fails_the_run_with_fail_fast_off(
 #[sqlx::test(migrations = "../../migrations")]
 async fn each_order_fault_ejects_the_order(pool: PgPool) -> Result<()> {
     let f = Fixture::new(pool.clone()).await?;
-    let job = f
-        .work_order("job", f.item("part").await?, 1, 0, 0, 2)
+    f.work_order("job", f.item("part").await?, 1, 0, 0, 2)
         .await?;
     machine(&f).await?;
     f.units("weight").await?;
@@ -375,7 +381,6 @@ async fn each_order_fault_ejects_the_order(pool: PgPool) -> Result<()> {
             "filter",
             "capability_id is cut, saw",
         ),
-        (req, "is_primary = false", "is_primary is false"),
     ];
     for (table, change, fault) in cases {
         sqlx::raw_sql(
@@ -389,11 +394,6 @@ async fn each_order_fault_ejects_the_order(pool: PgPool) -> Result<()> {
                  uom_id = (SELECT id FROM unit_of_measure WHERE code = 'test-units-each'),
                  planned_start_at = NULL, quantity = NULL;",
         ).execute(&pool).await?;
-        if change == "is_primary = false" {
-            SchedFixture { base: &f }
-                .execution(job.operation, "start", at(0))
-                .await?;
-        }
         if change == "filter" {
             sqlx::query("INSERT INTO sched_work_order_operation_req_capability
                          SELECT r.id, c.id FROM sched_work_order_operation_resource_req r CROSS JOIN sched_capability c")
@@ -407,11 +407,7 @@ async fn each_order_fault_ejects_the_order(pool: PgPool) -> Result<()> {
             .await
             .with_context(|| format!("{table}: {change}"))?;
         let rows = messages(&pool, outcome.run_id).await?;
-        assert_eq!(
-            rows.len(),
-            if change == "is_primary = false" { 2 } else { 1 },
-            "{change}: {rows:?}"
-        );
+        assert_eq!(rows.len(), 1, "{change}: {rows:?}");
         let reason = &rows[0].1;
         assert!(
             reason.starts_with(&format!("{table}.{fault}.")),
@@ -420,62 +416,6 @@ async fn each_order_fault_ejects_the_order(pool: PgPool) -> Result<()> {
         if table.contains("_req") {
             assert!(reason.contains("line 7"), "{reason}");
         }
-    }
-    Ok(())
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn running_steps_report_actual_default_or_unknown_resource_without_a_lock(
-    pool: PgPool,
-) -> Result<()> {
-    let f = two_steps(&pool).await?;
-    let s = SchedFixture { base: &f };
-    let op = sqlx::query_scalar("SELECT id FROM work_order_operation WHERE line_number = 20")
-        .fetch_one(&pool)
-        .await?;
-    s.execution(op, "started", at(0)).await?;
-    sqlx::query("UPDATE work_order_operation SET run_rate = 1 WHERE line_number = 20")
-        .execute(&pool)
-        .await?;
-    let resource = sqlx::query_scalar("SELECT id FROM sched_resource")
-        .fetch_one(&pool)
-        .await?;
-    for (source, id, reason) in [
-        (
-            "actual",
-            Some(resource),
-            "The operation is running on test-site/lathe. This schedule does not hold the resource.",
-        ),
-        (
-            "default",
-            Some(resource),
-            "The operation is running, but its execution names no resource. The default resource is test-site/lathe. This schedule does not hold the resource.",
-        ),
-        (
-            "unknown",
-            None,
-            "The operation is running, and no resource is known for it. This schedule does not hold a resource.",
-        ),
-    ] {
-        if source == "default" {
-            let group = s.group("crew", Some(f.site.work_center)).await?;
-            s.member(group, resource).await?;
-            sqlx::query("UPDATE sched_resource SET resource_type = 'other', work_center_id = NULL")
-                .execute(&pool)
-                .await?;
-        }
-        if source == "unknown" {
-            sqlx::query("DELETE FROM sched_resource_group_member")
-                .execute(&pool)
-                .await?;
-        }
-        let outcome = run(&pool, &options(&f)).await?;
-        assert!(outcome.warnings.is_empty());
-        assert_eq!(outcome.counts.bookings, 0);
-        assert_eq!(outcome.counts.load_rows, 0);
-        let rows = messages(&pool, outcome.run_id).await?;
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1], (20, reason.into(), id));
     }
     Ok(())
 }
@@ -518,5 +458,55 @@ async fn independent_faults_and_ejected_rows_repeat_in_durable_order(pool: PgPoo
         results.push(rows);
     }
     assert_eq!(results[0], results[1]);
+    Ok(())
+}
+
+async fn order_rows(pool: &PgPool) -> sqlx::Result<(String, String)> {
+    sqlx::query_as(
+        "SELECT (SELECT jsonb_agg(w ORDER BY w.id)::text FROM work_order w),
+                (SELECT jsonb_agg(o ORDER BY o.id)::text FROM work_order_operation o)",
+    )
+    .fetch_one(pool)
+    .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn publication_preserves_all_work_orders_and_operations(pool: PgPool) -> Result<()> {
+    let f = pair(&pool).await?;
+    let before = order_rows(&pool).await?;
+    let outcome = run(&pool, &options(&f)).await?;
+    assert_eq!(outcome.status, RunStatus::Published);
+    assert_eq!(outcome.counts.orders, 2);
+    assert_eq!(order_rows(&pool).await?, before);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ejected_order_reports_only_the_unstarted_step(pool: PgPool) -> Result<()> {
+    let f = two_steps(&pool).await?;
+    let op = sqlx::query_scalar("SELECT id FROM work_order_operation WHERE line_number = 10")
+        .fetch_one(&pool)
+        .await?;
+    SchedFixture { base: &f }
+        .execution(op, "started", at(0))
+        .await?;
+    let outcome = run(&pool, &options(&f)).await?;
+    assert!(outcome.warnings.is_empty());
+    assert_eq!(outcome.counts.bookings, 0);
+    assert_eq!(outcome.counts.load_rows, 0);
+    let lines: Vec<i32> =
+        sqlx::query_scalar("SELECT line_number FROM sched_operation_schedule ORDER BY line_number")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(lines, [20]);
+    assert_eq!(outcome.counts.exceptions, 1);
+    assert_eq!(
+        messages(&pool, outcome.run_id).await?,
+        [(
+            20,
+            "work_order_operation.run_rate is missing. The operation has no fixed_run_s.".into(),
+            None
+        )]
+    );
     Ok(())
 }

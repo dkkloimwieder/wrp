@@ -304,73 +304,23 @@ async fn fail_fast_is_opt_in_and_saved_at_admission(pool: PgPool) -> Result<()> 
     Ok(())
 }
 
-#[sqlx::test(migrations = "../../migrations")]
-async fn apply_reports_skips_and_honors_strict(pool: PgPool) -> Result<()> {
-    let f = Fixture::new(pool.clone()).await?;
-    let s = SchedFixture { base: &f };
-    let calendar = s.calendar("day").await?;
-    s.exception(calendar, at(0), at(1), true).await?;
-    s.resource("R", calendar, "work_center", Some(f.site.work_center))
-        .await?;
-    let item = f.item("part").await?;
-    for label in ["A", "B", "C"] {
-        f.work_order(label, item, 1, 0, 0, 2).await?;
+#[test]
+fn rejects_removed_commands_and_option() -> Result<()> {
+    for (args, expected) in [
+        (&["apply"][..], "unrecognized subcommand 'apply'"),
+        (&["assign"], "unrecognized subcommand 'assign'"),
+        (
+            &["run", "--ignore-frozen-time-fence"],
+            "unexpected argument '--ignore-frozen-time-fence'",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_wamn-sched"))
+            .env_remove("DATABASE_URL")
+            .args(args)
+            .output()?;
+        assert_eq!(out.status.code(), Some(2));
+        let error = String::from_utf8(out.stderr)?;
+        assert!(error.contains(expected), "{error}");
     }
-    sqlx::query("UPDATE work_order_operation SET run_rate = 1 WHERE number <> 'test-C-10'")
-        .execute(&pool)
-        .await?;
-    let run = id(&success(&pool, RUN)?)?.to_string();
-    sqlx::query("UPDATE work_order SET quantity = 2 WHERE number = 'test-B'")
-        .execute(&pool)
-        .await?;
-    assert!(failure(&pool, &["apply", &run, "--strict"])?.contains("work:test-B"));
-    let output = success(&pool, &["apply", &run])?;
-    assert_eq!(
-        output.lines().collect::<Vec<_>>(),
-        [
-            "Applied orders 1  Operations 1  Skipped orders 2",
-            "Skipped  work:test-B  changed",
-            "Skipped  work:test-C  unscheduled",
-        ]
-    );
-    Ok(())
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn assign_accepts_repeated_work_orders_then_all(pool: PgPool) -> Result<()> {
-    let f = Fixture::new(pool.clone()).await?;
-    let s = SchedFixture { base: &f };
-    let calendar = s.calendar("day").await?;
-    s.exception(calendar, at(0), at(1), true).await?;
-    s.resource("R", calendar, "work_center", Some(f.site.work_center))
-        .await?;
-    let item = f.item("part").await?;
-    let a = f.work_order("A", item, 1, 0, 2, 3).await?;
-    let b = f.work_order("B", item, 1, 0, 2, 3).await?;
-    f.work_order("C", item, 1, 0, 2, 3).await?;
-    sqlx::query("UPDATE work_order_operation SET run_rate = 1")
-        .execute(&pool)
-        .await?;
-    let run = id(&success(&pool, RUN)?)?.to_string();
-    success(&pool, &["apply", &run])?;
-    let output = success(
-        &pool,
-        &[
-            "assign",
-            &run,
-            "--work-order",
-            &a.id.to_string(),
-            "--work-order",
-            &b.id.to_string(),
-        ],
-    )?;
-    assert_eq!(
-        output.trim(),
-        "Assignments 2  Operations 2  Skipped operations 0"
-    );
-    assert_eq!(
-        success(&pool, &["assign", &run])?.trim(),
-        "Assignments 1  Operations 1  Skipped operations 0"
-    );
     Ok(())
 }

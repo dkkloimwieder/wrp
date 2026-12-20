@@ -195,7 +195,6 @@ impl SchedFixture<'_> {
             material_mode: MaterialConstraintMode::Off,
             priority_policy: PriorityPolicy::DueDate,
             fail_fast: false,
-            respect_frozen_time_fence: true,
             mrp_run_id: None,
         };
         Ok(wamn_sched::extract(&self.base.pool, &options)
@@ -213,7 +212,6 @@ impl SchedFixture<'_> {
             material_mode: sched_core::MaterialConstraintMode::Off,
             priority_policy: sched_core::PriorityPolicy::DueDate,
             fail_fast: false,
-            respect_frozen_time_fence: true,
             mrp_run_id: None,
         }
     }
@@ -224,8 +222,8 @@ impl SchedFixture<'_> {
         operation: Uuid,
         number: &str,
         start: DateTime<Utc>,
-    ) -> Result<Uuid> {
-        sqlx::query_scalar(
+    ) -> Result<()> {
+        sqlx::query(
             "WITH header AS (
                  INSERT INTO production_execution (number, site_location_id, started_at)
                  VALUES ($1, $2, $3) RETURNING id
@@ -233,14 +231,15 @@ impl SchedFixture<'_> {
              INSERT INTO production_execution_operation
                  (production_execution_id, line_number, number, work_order_operation_id,
                   work_center_id, started_at)
-             SELECT id, 1, $1, $4, $5, $3 FROM header ORDER BY id RETURNING id",
+             SELECT id, 1, $1, $4, $5, $3 FROM header",
         )
         .bind(number)
         .bind(self.base.site.id)
         .bind(start)
         .bind(operation)
         .bind(self.base.site.work_center)
-        .fetch_one(&self.base.pool)
-        .await
+        .execute(&self.base.pool)
+        .await?;
+        Ok(())
     }
 }

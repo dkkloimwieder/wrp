@@ -1,7 +1,5 @@
 mod common;
 
-use std::time::Duration;
-
 use chrono::TimeDelta;
 use common::{Fixture, SchedFixture, at, snapshot_at};
 use rust_decimal::Decimal;
@@ -12,12 +10,9 @@ use sched_core::{
     SchedulingResult, schedule,
 };
 use sqlx::PgPool;
-use tokio::time::timeout;
 use uuid::Uuid;
 use wamn_sched::test_util::{admit, complete};
-use wamn_sched::{
-    ExtractOptions, Extracted, PersistSummary, RunOptions, RunStatus, RunType, WorkOrderInput,
-};
+use wamn_sched::{ExtractOptions, Extracted, PersistSummary, RunOptions, RunStatus, RunType};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -32,7 +27,6 @@ fn options() -> RunOptions {
             material_mode: MaterialConstraintMode::Off,
             priority_policy: PriorityPolicy::DueDate,
             fail_fast: false,
-            respect_frozen_time_fence: true,
             mrp_run_id: None,
         },
     }
@@ -77,19 +71,6 @@ async fn fixture(pool: &PgPool) -> TestResult<Case> {
     let mut extracted = wamn_sched::extract(pool, &options().extract).await?;
     extracted.planning_timezone = "America/Chicago".into();
     extracted.warnings.push("check WO-A".into());
-    let input = extracted
-        .work_order_inputs
-        .iter_mut()
-        .find(|i| i.work_order_id == work.id)
-        .ok_or("missing A")?;
-    *input = WorkOrderInput {
-        work_order_id: work.id,
-        status_id: 2,
-        quantity: Decimal::from(12),
-        built_quantity: Decimal::from(3),
-        ops_hash: "ops-A".into(),
-        exec_count: 4,
-    };
     let op = OpKey {
         order_ref: OrderRef::WorkOrder(key(work.id)),
         op_id: key(work.operation),
@@ -112,7 +93,7 @@ async fn fixture(pool: &PgPool) -> TestResult<Case> {
                 setup_s: 12,
                 run_s: 50,
                 late_s: 7,
-                status: OperationScheduleStatus::Locked,
+                status: OperationScheduleStatus::Scheduled,
                 status_reason: None,
             },
             ScheduledOperation {
@@ -167,7 +148,7 @@ async fn fixture(pool: &PgPool) -> TestResult<Case> {
         ],
         exceptions: vec![
             SchedExceptionMessage {
-                exception_type: ExceptionType::LockedLate,
+                exception_type: ExceptionType::LateFinish,
                 order_ref: None,
                 op_key: Some(op),
                 target: Some(specific),
@@ -206,60 +187,6 @@ async fn fixture(pool: &PgPool) -> TestResult<Case> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn simulation_locks_work_orders_in_apply_order(pool: PgPool) -> TestResult {
-    let mut c = fixture(&pool).await?;
-    c.extracted
-        .snapshot
-        .orders
-        .sort_by(|a, b| b.order_ref.cmp(&a.order_ref));
-    check_lock_order(
-        &pool,
-        &c,
-        "SELECT id FROM work_order ORDER BY id LIMIT $1 FOR UPDATE",
-    )
-    .await
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn simulation_locks_operations_in_apply_order(pool: PgPool) -> TestResult {
-    let mut c = fixture(&pool).await?;
-    c.result
-        .operations
-        .sort_by(|a, b| b.op_key.op_id.cmp(&a.op_key.op_id));
-    check_lock_order(
-        &pool,
-        &c,
-        "SELECT id FROM work_order_operation ORDER BY id LIMIT $1 FOR UPDATE",
-    )
-    .await
-}
-
-async fn check_lock_order(pool: &PgPool, c: &Case, sql: &'static str) -> TestResult {
-    let mut handle = admit(pool, &options()).await?;
-    let mut tx = pool.begin().await?;
-    sqlx::query(sql).bind(1_i64).fetch_one(&mut *tx).await?;
-    // Follow apply's lock order once the simulation is waiting on the lower UUID.
-    let writer = async move {
-        while !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
-             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
-        )
-        .fetch_one(&mut *tx)
-        .await?
-        {}
-        sqlx::query(sql).bind(2_i64).execute(&mut *tx).await?;
-        tx.commit().await
-    };
-    let (locked, completed) = timeout(Duration::from_secs(5), async {
-        tokio::join!(writer, complete(pool, &mut handle, &c.extracted, &c.result))
-    })
-    .await?;
-    locked?;
-    completed?;
-    Ok(())
-}
-
-#[sqlx::test(migrations = "../../migrations")]
 async fn all_ledger_fields_and_links_survive_completion(pool: PgPool) -> TestResult {
     let c = fixture(&pool).await?;
     let mut handle = admit(&pool, &options()).await?;
@@ -279,11 +206,8 @@ async fn all_ledger_fields_and_links_survive_completion(pool: PgPool) -> TestRes
         }
     );
 
-    let baseline: bool = sqlx::query_scalar(
+    let completed: bool = sqlx::query_scalar(
         "SELECT r.planning_timezone = 'America/Chicago' AND r.status = 'completed'
-            AND captured_updated_at IS NULL AND captured_status_id = 2
-            AND captured_quantity = 12 AND captured_built_quantity = 3
-            AND captured_ops_hash = 'ops-A' AND captured_exec_count = 4
          FROM sched_run r JOIN sched_order w ON w.sched_run_id = r.id
          WHERE r.id = $1 AND w.work_order_id = $2 ORDER BY w.work_order_id",
     )
@@ -291,10 +215,10 @@ async fn all_ledger_fields_and_links_survive_completion(pool: PgPool) -> TestRes
     .bind(c.work)
     .fetch_one(&pool)
     .await?;
-    assert!(baseline);
+    assert!(completed);
     let operations: Vec<bool> = sqlx::query_scalar(
         "SELECT w.work_order_id IS NOT NULL AND CASE status
-           WHEN 'locked' THEN w.work_order_id = $2 AND work_order_operation_id = $3 AND status_reason IS NULL
+           WHEN 'scheduled' THEN w.work_order_id = $2 AND work_order_operation_id = $3 AND status_reason IS NULL
              AND scheduled_start_at = '2026-01-04 23:59:58Z' AND scheduled_end_at = '2026-01-05 00:01Z'
              AND setup_s = 12 AND run_s = 50 AND late_s = 7
            WHEN 'unscheduled' THEN w.work_order_id = $4 AND work_order_operation_id = $5
@@ -336,7 +260,7 @@ async fn all_ledger_fields_and_links_survive_completion(pool: PgPool) -> TestRes
     assert_eq!(loads, [(3600, 10, true), (90, 100, true)]);
     let exceptions: Vec<(String, bool)> = sqlx::query_as(
         "SELECT reason, CASE reason
-           WHEN 'late' THEN exception_type = 'locked_late'
+           WHEN 'late' THEN exception_type = 'late_finish'
              AND w.work_order_id = $2 AND work_order_operation_id = $3 AND resource_id = $4 AND group_id IS NULL
              AND occur_at = '2026-01-05 00:01Z'
            WHEN 'missing' THEN exception_type = 'material_unavailable'
@@ -434,7 +358,7 @@ async fn late_insert_failure_rolls_back_every_ledger_and_timezone(pool: PgPool) 
 #[sqlx::test(migrations = "../../migrations")]
 async fn values_must_fit_their_columns_exactly(pool: PgPool) -> TestResult {
     let c = fixture(&pool).await?;
-    for column in [
+    for case in [
         "setup_s",
         "run_s",
         "late_s",
@@ -442,12 +366,11 @@ async fn values_must_fit_their_columns_exactly(pool: PgPool) -> TestResult {
         "capacity_s",
         "load_s",
         "qty",
-        "captured_quantity",
-        "captured_built_quantity",
+        "large qty",
     ] {
         let mut result = c.result.clone();
         let mut data = c.extracted.clone();
-        match column {
+        match case {
             "setup_s" => result.operations[0].setup_s = 2_147_483_648,
             "run_s" => result.operations[0].run_s = u64::MAX,
             "late_s" => result.operations[0].late_s = u64::MAX,
@@ -455,12 +378,10 @@ async fn values_must_fit_their_columns_exactly(pool: PgPool) -> TestResult {
             "capacity_s" => result.load_buckets[0].capacity_s = u64::MAX,
             "load_s" => result.load_buckets[0].load_s = u64::MAX,
             "qty" => data.snapshot.orders[0].quantity = Decimal::new(1, 7),
-            "captured_quantity" => data.work_order_inputs[0].quantity = Decimal::new(1, 7),
-            "captured_built_quantity" => {
-                data.work_order_inputs[0].built_quantity = Decimal::from(1_000_000_000_000_i64)
-            }
+            "large qty" => data.snapshot.orders[0].quantity = Decimal::from(1_000_000_000_000_i64),
             _ => unreachable!("unknown test column"),
         }
+        let column = if case == "large qty" { "qty" } else { case };
         let mut handle = admit(&pool, &options()).await?;
         let error = complete(&pool, &mut handle, &data, &result)
             .await
@@ -478,9 +399,6 @@ async fn values_must_fit_their_columns_exactly(pool: PgPool) -> TestResult {
 async fn invalid_links_reject_completion(pool: PgPool) -> TestResult {
     let c = fixture(&pool).await?;
     for case in [
-        "missing capture",
-        "orphan capture",
-        "duplicate capture",
         "missing operation",
         "duplicate snapshot operation",
         "duplicate operation",
@@ -491,15 +409,6 @@ async fn invalid_links_reject_completion(pool: PgPool) -> TestResult {
         let mut data = c.extracted.clone();
         let mut result = c.result.clone();
         match case {
-            "missing capture" => data.work_order_inputs.clear(),
-            "orphan capture" => {
-                let mut extra = data.work_order_inputs[0].clone();
-                extra.work_order_id = Uuid::now_v7();
-                data.work_order_inputs.push(extra);
-            }
-            "duplicate capture" => data
-                .work_order_inputs
-                .push(data.work_order_inputs[0].clone()),
             "duplicate snapshot operation" => {
                 let steps = &mut data.snapshot.orders[0].operations;
                 steps.push(steps[0].clone());
@@ -524,27 +433,6 @@ async fn invalid_links_reject_completion(pool: PgPool) -> TestResult {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn orders_without_operations_still_keep_their_inputs(pool: PgPool) -> TestResult {
-    let mut c = fixture(&pool).await?;
-    for order in &mut c.extracted.snapshot.orders {
-        order.operations.clear();
-    }
-    c.extracted.work_order_inputs.reverse();
-    let mut handle = admit(&pool, &options()).await?;
-    let result = schedule(&c.extracted.snapshot)?;
-    let outcome = complete(&pool, &mut handle, &c.extracted, &result).await?;
-    assert_eq!(outcome.counts.orders, 2);
-    assert_eq!(outcome.counts.operations, 0);
-    let hash: String =
-        sqlx::query_scalar("SELECT captured_ops_hash FROM sched_order WHERE work_order_id = $1")
-            .bind(c.work)
-            .fetch_one(&pool)
-            .await?;
-    assert_eq!(hash, "ops-A");
-    Ok(())
-}
-
-#[sqlx::test(migrations = "../../migrations")]
 async fn stored_schedule_matches_snapshot_and_result_for_all_sources(pool: PgPool) -> TestResult {
     let base = Fixture::new(pool.clone()).await?;
     let f = SchedFixture { base: &base };
@@ -564,7 +452,7 @@ async fn stored_schedule_matches_snapshot_and_result_for_all_sources(pool: PgPoo
     .await?;
     let mut handle = admit(&pool, &opts).await?;
     let mut data = wamn_sched::extract(&pool, &opts.extract).await?;
-    // Distinguish scheduler inputs from live catalog values and captured work quantities.
+    // Distinguish scheduler inputs from live catalog values.
     for (n, order) in data.snapshot.orders.iter_mut().enumerate() {
         order.priority = i32::try_from(n)? + 1;
         order.quantity += Decimal::new(123456, 6);
@@ -580,7 +468,6 @@ async fn stored_schedule_matches_snapshot_and_result_for_all_sources(pool: PgPoo
     assert_eq!(result.operations.len(), 3);
     assert_eq!(result.bookings.len(), 3);
     assert_eq!(result.exceptions.len(), 6);
-    assert_eq!(data.work_order_inputs.len(), 1);
     assert!(
         data.snapshot
             .orders
@@ -612,34 +499,12 @@ async fn stored_schedule_matches_snapshot_and_result_for_all_sources(pool: PgPoo
         let stored: Uuid = sqlx::query_scalar(
             "SELECT id FROM sched_order WHERE sched_run_id = $1 AND durable_key = $2
              AND item_id::text = $3 AND site_location_id::text = $4 AND qty = $5 AND priority = $6
-             AND due_at = $7 AND earliest_start_at = $8 AND captured_updated_at IS NULL
+             AND due_at = $7 AND earliest_start_at = $8
              AND work_order_id::text IS NOT DISTINCT FROM $9 AND firm_planned_order_id::text IS NOT DISTINCT FROM $10
              AND planned_order_id::text IS NOT DISTINCT FROM $11"
         ).bind(run).bind(&order.durable_key).bind(&order.item_id.0).bind(&order.site_location_id.0)
         .bind(order.quantity).bind(order.priority).bind(utc(order.due_at)).bind(order.earliest_start_at.map(utc))
         .bind(work).bind(firm).bind(planned).fetch_one(&pool).await?;
-        let capture = work.map(|_| &data.work_order_inputs[0]);
-        type Captured = (
-            Option<i32>,
-            Option<Decimal>,
-            Option<Decimal>,
-            Option<String>,
-            Option<i32>,
-        );
-        let fields: Captured = sqlx::query_as(
-            "SELECT captured_status_id, captured_quantity, captured_built_quantity, captured_ops_hash,
-                    captured_exec_count FROM sched_order WHERE id = $1"
-        ).bind(stored).fetch_one(&pool).await?;
-        assert_eq!(
-            fields,
-            (
-                capture.map(|i| i.status_id),
-                capture.map(|i| i.quantity),
-                capture.map(|i| i.built_quantity),
-                capture.map(|i| i.ops_hash.clone()),
-                capture.map(|i| i.exec_count)
-            )
-        );
         let step = &order.operations[0];
         let op = result
             .operations

@@ -6,7 +6,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use sched_core::{CapacityMode, Direction, MaterialConstraintMode, PriorityPolicy};
 use sqlx::PgPool;
 use uuid::Uuid;
-use wamn_sched::{AssignScope, ExtractOptions, RunOptions, RunType, SkipReason};
+use wamn_sched::{ExtractOptions, RunOptions, RunType};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -22,20 +22,6 @@ struct Cli {
 enum Command {
     /// Schedule production and publish the result unless simulating.
     Run(RunArgs),
-    /// Write a published schedule's planned dates to eligible work orders.
-    Apply {
-        run_id: Uuid,
-        /// Reject the entire apply if any work order has changed.
-        #[arg(long)]
-        strict: bool,
-    },
-    /// Create production assignments from the applied schedule.
-    Assign {
-        run_id: Uuid,
-        /// Limit assignments to these work orders. Repeat for each order.
-        #[arg(long = "work-order")]
-        work_orders: Vec<Uuid>,
-    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -73,9 +59,6 @@ struct RunArgs {
     /// Fail the run on the first order error.
     #[arg(long)]
     fail_fast: bool,
-    /// Skip automatic freezing inside site time fences.
-    #[arg(long)]
-    ignore_frozen_time_fence: bool,
     /// MRP run supplying advisory orders and material pegs.
     #[arg(long)]
     mrp_run: Option<Uuid>,
@@ -127,7 +110,6 @@ fn options(args: RunArgs) -> Result<RunOptions> {
             },
             priority_policy,
             fail_fast: args.fail_fast,
-            respect_frozen_time_fence: !args.ignore_frozen_time_fence,
             mrp_run_id: args.mrp_run,
         },
     })
@@ -136,59 +118,15 @@ fn options(args: RunArgs) -> Result<RunOptions> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    match cli.command {
-        Command::Run(args) => {
-            let options = options(args)?;
-            let pool = connect(cli.database_url).await?;
-            run(&pool, &options).await
-        }
-        Command::Apply { run_id, strict } => {
-            let pool = connect(cli.database_url).await?;
-            let summary = wamn_sched::apply_schedule(&pool, run_id, strict).await?;
-            println!(
-                "Applied orders {}  Operations {}  Skipped orders {}",
-                summary.applied_orders,
-                summary.applied_operations,
-                summary.skipped.len()
-            );
-            for order in summary.skipped {
-                let reason = match order.reason {
-                    SkipReason::Changed => "changed",
-                    SkipReason::Unscheduled => "unscheduled",
-                };
-                println!("Skipped  {}  {reason}", order.durable_key);
-            }
-            Ok(())
-        }
-        Command::Assign {
-            run_id,
-            work_orders,
-        } => {
-            let pool = connect(cli.database_url).await?;
-            let scope = if work_orders.is_empty() {
-                AssignScope::All
-            } else {
-                AssignScope::WorkOrders(work_orders)
-            };
-            let summary = wamn_sched::assign_schedule(&pool, run_id, &scope).await?;
-            println!(
-                "Assignments {}  Operations {}  Skipped operations {}",
-                summary.assignments, summary.operations, summary.skipped_operations
-            );
-            Ok(())
-        }
-    }
-}
-
-async fn connect(database_url: Option<String>) -> Result<PgPool> {
-    let url = database_url.context("Set DATABASE_URL or pass --database-url")?;
-    PgPool::connect(&url)
+    let Command::Run(args) = cli.command;
+    let options = options(args)?;
+    let url = cli
+        .database_url
+        .context("Set DATABASE_URL or pass --database-url")?;
+    let pool = PgPool::connect(&url)
         .await
-        .context("Could not connect to PostgreSQL")
-}
-
-async fn run(pool: &PgPool, options: &RunOptions) -> Result<()> {
-    let result = wamn_sched::run(pool, options).await?;
+        .context("Could not connect to PostgreSQL")?;
+    let result = wamn_sched::run(&pool, &options).await?;
     let status = format!("{:?}", result.status).to_ascii_lowercase();
     println!(
         "Run {}  status {status}  admission {}",

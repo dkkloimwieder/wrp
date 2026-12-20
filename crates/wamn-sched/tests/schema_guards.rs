@@ -162,9 +162,9 @@ const OUTPUTS: [(&str, &str, &str); 6] = [
     ("sched_order", "sched_run_id",
      "INSERT INTO sched_order
         (id, sched_run_id, work_order_id, durable_key, item_id, site_location_id, qty, priority,
-         due_at, captured_status_id, captured_quantity, captured_built_quantity, captured_ops_hash, captured_exec_count)
+         due_at)
       SELECT uuidv7(), r.id, w.id, w.number, w.item_id, w.site_location_id, w.quantity, 0,
-             r.horizon_end_at, w.status_id, w.quantity, w.built_quantity, 'hash', 0
+             r.horizon_end_at
       FROM sched_run r CROSS JOIN work_order w WHERE w.number = 'test-A'"),
     ("sched_operation_schedule", "sched_run_id",
      "INSERT INTO sched_operation_schedule (id, sched_run_id, sched_order_id, line_number, work_order_operation_id, status)

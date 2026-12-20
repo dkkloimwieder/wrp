@@ -25,14 +25,12 @@ enum ErrorType {
     Horizon,
     #[error("an authoritative scheduling run is already in progress")]
     RunInProgress,
-    #[error("infinite capacity is for simulation only and cannot be applied")]
+    #[error("infinite capacity is for simulation only")]
     InvalidRunMode,
     #[error("unknown scheduling run {0}")]
     UnknownRun(Uuid),
-    #[error("scheduling run {0} is {1}, expected {2}")]
-    WrongRunStatus(Uuid, String, &'static str),
-    #[error("work orders changed since extraction: {0}")]
-    ChangedOrders(String),
+    #[error("scheduling run {0} is {1}, expected running")]
+    WrongRunStatus(Uuid, String),
     #[error("scheduling run {0} must be {1}")]
     RunTypeMismatch(Uuid, &'static str),
     #[error("cannot schedule from MRP run {0} with status {1}")]
@@ -82,12 +80,8 @@ pub(crate) fn unknown_run(id: Uuid) -> Error {
     capture(ErrorType::UnknownRun(id))
 }
 
-pub(crate) fn wrong_run_status(id: Uuid, status: String, expected: &'static str) -> Error {
-    capture(ErrorType::WrongRunStatus(id, status, expected))
-}
-
-pub(crate) fn changed_orders(keys: &[&str]) -> Error {
-    capture(ErrorType::ChangedOrders(keys.join(", ")))
+pub(crate) fn wrong_run_status(id: Uuid, status: String) -> Error {
+    capture(ErrorType::WrongRunStatus(id, status))
 }
 
 pub(crate) fn wrong_run_type(id: Uuid, expected: RunType) -> Error {
@@ -138,11 +132,6 @@ pub(crate) fn invalid_result(detail: impl Into<String>) -> Error {
 }
 
 impl Error {
-    /// Returns whether changed work orders prevented a strict apply.
-    pub fn is_changed_orders(&self) -> bool {
-        matches!(self.error_type, ErrorType::ChangedOrders(_))
-    }
-
     /// Returns whether the database driver reported a failure.
     pub fn is_database(&self) -> bool {
         matches!(self.error_type, ErrorType::Database(_))
@@ -163,7 +152,7 @@ impl Error {
         matches!(self.error_type, ErrorType::RunInProgress)
     }
 
-    /// Returns whether infinite capacity prevents publication or application.
+    /// Returns whether infinite capacity prevents publication.
     pub fn is_invalid_run_mode(&self) -> bool {
         matches!(self.error_type, ErrorType::InvalidRunMode)
     }
@@ -298,7 +287,7 @@ mod tests {
         assert!(super::run_in_progress().is_run_in_progress());
         assert!(super::invalid_run_mode().is_invalid_run_mode());
         assert!(super::unknown_run(id).is_unknown_run());
-        assert!(super::wrong_run_status(id, "failed".into(), "running").is_wrong_run_status());
+        assert!(super::wrong_run_status(id, "failed".into()).is_wrong_run_status());
         assert!(super::wrong_run_type(id, crate::RunType::Simulation).is_wrong_run_type());
         let error = super::unusable_mrp_run(id, "failed".into());
         assert!(error.is_unusable_mrp_run());

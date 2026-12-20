@@ -1,13 +1,11 @@
-//! Open work and the baselines checked by apply_schedule.
-
-use std::collections::BTreeMap;
+//! Open steps with remaining work and no open execution.
 
 use rust_decimal::Decimal;
 use sched_core::{OrderRef, SchedOrder, SchedTime};
 use sqlx::{PgConnection, Row, postgres::PgRow};
 use uuid::Uuid;
 
-use super::{Clock, Extracted, Faults, Orders, WorkOrderInput, operations::Routes};
+use super::{Clock, Extracted, Faults, operations::Routes};
 use crate::{Error, convert::key, error};
 
 fn timestamp(
@@ -35,10 +33,7 @@ fn timestamp(
     }
 }
 
-pub(crate) async fn open_steps(
-    db: &mut PgConnection,
-    operations: Option<&[Uuid]>,
-) -> sqlx::Result<Vec<PgRow>> {
+async fn open_steps(db: &mut PgConnection, clock: Clock) -> sqlx::Result<Vec<PgRow>> {
     // Subtract in base units. Divide only the balance in millionths so
     // even a tiny remainder rounds up without rounding each completion.
     sqlx::query(
@@ -63,7 +58,12 @@ pub(crate) async fn open_steps(
              JOIN unit_of_measure wu ON wu.id = w.uom_id
              LEFT JOIN unit_of_measure ou ON ou.id = o.uom_id
              JOIN work_center c ON c.id = o.work_center_id
-             WHERE ws.open AND os.open AND ($1::uuid[] IS NULL OR o.id = ANY($1))
+             WHERE ws.open AND os.open AND NOT EXISTS (
+                 SELECT FROM production_execution_operation e
+                 JOIN production_execution h ON h.id = e.production_execution_id
+                 WHERE e.work_order_operation_id = o.id
+                   AND h.ended_at IS NULL AND e.ended_at IS NULL AND e.started_at <= $1
+             )
          ), amounts AS (
              SELECT s.work_operation_id, a.quantity_type, a.qty, a.source
              FROM steps s CROSS JOIN LATERAL (VALUES
@@ -96,7 +96,7 @@ pub(crate) async fn open_steps(
          CROSS JOIN LATERAL (SELECT p.remaining * 1000000 AS n) scaled
          ORDER BY s.work_order_id, s.line_number",
     )
-    .bind(operations)
+    .bind(clock.snapshot_at)
     .fetch_all(db)
     .await
 }
@@ -105,43 +105,37 @@ pub(super) async fn load(
     db: &mut PgConnection,
     clock: Clock,
     routes: &Routes,
-    orders: &mut Orders,
+    fail_fast: bool,
     data: &mut Extracted,
 ) -> Result<(), Error> {
-    let rows = open_steps(db, None).await?;
-    let mut jobs = BTreeMap::new();
+    let rows = open_steps(db, clock).await?;
+    let mut current: Option<SchedOrder> = None;
+    let mut faults = Faults::default();
     for row in rows {
         let id: Uuid = row.try_get("work_order_id")?;
-        let step: Uuid = row.try_get("work_operation_id")?;
         let number: &str = row.try_get("number")?;
         let op: &str = row.try_get("operation_number")?;
         if !row.try_get::<bool, _>("valid_execution")? {
             return Err(error::wrong_uom(number, op));
         }
-        let running = orders.running.contains_key(&step);
         let bad_order_unit: Option<&str> = row.try_get("bad_order_unit")?;
         let bad_op_unit: Option<&str> = row.try_get("bad_op_unit")?;
         let remaining = if bad_order_unit.is_some() || bad_op_unit.is_some() {
             Decimal::ZERO
         } else {
             let remaining: Decimal = row.try_get("remaining").map_err(|_| error::quantity(op))?;
-            if remaining.is_zero() && !running {
+            if remaining.is_zero() {
                 continue;
             }
             remaining
         };
-        let line_number = row.try_get("line_number")?;
-        let (order, faults) = jobs.entry(id).or_insert_with(|| {
-            (
-                None,
-                Faults {
-                    fail_fast: orders.fail_fast,
-                    ..Faults::default()
-                },
-            )
-        });
-        faults.line_number = line_number;
-        if order.is_none()
+        let order_ref = OrderRef::WorkOrder(key(id));
+        if let Some(order) = current.take_if(|order| order.order_ref != order_ref) {
+            data.push(order, std::mem::take(&mut faults))?;
+        }
+        faults.fail_fast = fail_fast;
+        faults.line_number = row.try_get("line_number")?;
+        if current.is_none()
             && let Some(code) = bad_order_unit
         {
             faults.report(
@@ -157,12 +151,12 @@ pub(super) async fn load(
                 format!("work_order_operation.uom_id is {code}. It must belong to the item's quantity family."),
             )?;
         }
-        let order = match order {
+        let order = match &mut current {
             Some(order) => order,
             None => {
-                let due_at = timestamp(&row, clock, "due_at", faults)?;
-                order.insert(SchedOrder {
-                    order_ref: OrderRef::WorkOrder(key(id)),
+                let due_at = timestamp(&row, clock, "due_at", &mut faults)?;
+                current.insert(SchedOrder {
+                    order_ref,
                     durable_key: format!("work:{number}"),
                     site_location_id: key(row.try_get("site_location_id")?),
                     item_id: key(row.try_get("item_id")?),
@@ -174,74 +168,13 @@ pub(super) async fn load(
                 })
             }
         };
-        let start = timestamp(&row, clock, "planned_start_at", faults)?;
-        let operation = routes.operation(&row, &order.durable_key, remaining, start, faults)?;
-        if running && !orders.fail_fast && !operation.requirements.iter().any(|r| r.is_primary) {
-            let table = routes.requirement_table(step);
-            let lines = operation
-                .requirements
-                .iter()
-                .map(|r| format!("line {}", r.line_number))
-                .collect::<Vec<_>>()
-                .join(", ");
-            faults.report(
-                error::unknown("primary requirement for operation", op),
-                format!("{table}.is_primary is false. A running operation needs a primary requirement among {lines}."),
-            )?;
-        }
+        let start = timestamp(&row, clock, "planned_start_at", &mut faults)?;
+        let operation =
+            routes.operation(&row, &order.durable_key, remaining, start, &mut faults)?;
         order.operations.push(operation);
     }
-    let ids: Vec<_> = jobs.keys().copied().collect();
-    data.work_order_inputs = inputs(db, &ids).await?;
-    for (order, faults) in jobs.into_values() {
-        if let Some(order) = order {
-            orders.push(order, faults, data)?;
-        }
+    if let Some(order) = current {
+        data.push(order, faults)?;
     }
     Ok(())
-}
-
-/// Read all operation inputs for the selected orders, including closed steps.
-/// Planned dates are outputs of apply_schedule and do not count as drift.
-pub(crate) async fn inputs(
-    db: &mut PgConnection,
-    ids: &[Uuid],
-) -> Result<Vec<WorkOrderInput>, Error> {
-    let rows = sqlx::query(
-        "WITH operations AS (
-             SELECT work_order_id,
-                    md5(jsonb_agg(jsonb_build_array(id, line_number, status_id, work_center_id,
-                        quantity, uom_id, setup_time, run_rate, bom_operation_id)
-                        ORDER BY line_number, id)::text) AS ops_hash
-             FROM work_order_operation WHERE work_order_id = ANY($1) GROUP BY work_order_id
-         ), executions AS (
-             SELECT o.work_order_id, count(*) AS exec_count
-             FROM work_order_operation o JOIN production_execution_operation e
-               ON e.work_order_operation_id = o.id
-             WHERE o.work_order_id = ANY($1) GROUP BY o.work_order_id
-         )
-         SELECT w.id, w.number, w.status_id, w.quantity, w.built_quantity,
-                coalesce(o.ops_hash, md5('[]')) AS ops_hash, coalesce(e.exec_count, 0) AS exec_count
-         FROM work_order w
-         LEFT JOIN operations o ON o.work_order_id = w.id
-         LEFT JOIN executions e ON e.work_order_id = w.id
-         WHERE w.id = ANY($1) ORDER BY w.id",
-    )
-    .bind(ids)
-    .fetch_all(db)
-    .await?;
-    let mut inputs = Vec::with_capacity(rows.len());
-    for row in rows {
-        let count: i64 = row.try_get("exec_count")?;
-        let number: &str = row.try_get("number")?;
-        inputs.push(WorkOrderInput {
-            work_order_id: row.try_get("id")?,
-            status_id: row.try_get("status_id")?,
-            quantity: row.try_get("quantity")?,
-            built_quantity: row.try_get("built_quantity")?,
-            ops_hash: row.try_get("ops_hash")?,
-            exec_count: i32::try_from(count).map_err(|_| error::quantity(number))?,
-        });
-    }
-    Ok(inputs)
 }

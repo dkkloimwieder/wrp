@@ -340,13 +340,11 @@ const INSERT_RUN: &str =
 
 const INSERT_WORK: &str =
     "INSERT INTO sched_order (id, sched_run_id, work_order_id, durable_key, item_id, site_location_id,
-         qty, priority, due_at, captured_status_id, captured_quantity, captured_built_quantity,
-         captured_ops_hash, captured_exec_count)
-     SELECT uuidv7(), r.id, w.id, w.number, w.item_id, w.site_location_id, 0, 1, r.horizon_end_at,
-            w.status_id, w.quantity, w.built_quantity, 'hash', 0 FROM work_order w CROSS JOIN sched_run r";
+         qty, priority, due_at)
+     SELECT uuidv7(), r.id, w.id, w.number, w.item_id, w.site_location_id, 0, 1, r.horizon_end_at FROM work_order w CROSS JOIN sched_run r";
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn order_sources_and_captured_inputs_are_exclusive(pool: PgPool) -> anyhow::Result<()> {
+async fn order_sources_are_exclusive(pool: PgPool) -> anyhow::Result<()> {
     let f = Fixture::new(pool.clone()).await?;
     SchedFixture { base: &f }.advisory_run().await?;
     f.work_order("A", f.item("part").await?, 1, 0, 0, 1).await?;
@@ -378,20 +376,6 @@ async fn order_sources_and_captured_inputs_are_exclusive(pool: PgPool) -> anyhow
         )
         .await;
     }
-    for column in [
-        "captured_status_id",
-        "captured_quantity",
-        "captured_built_quantity",
-        "captured_ops_hash",
-        "captured_exec_count",
-    ] {
-        rejects(
-            &pool,
-            CHECK,
-            &format!("UPDATE sched_order SET {column} = NULL"),
-        )
-        .await;
-    }
     invalid_updates(
         &pool,
         "sched_order",
@@ -416,9 +400,6 @@ async fn order_sources_and_captured_inputs_are_exclusive(pool: PgPool) -> anyhow
         &format!("UPDATE sched_order SET site_location_id = '{}'", f.site.bin),
     )
     .await;
-    sqlx::query("UPDATE sched_order SET captured_updated_at = now()")
-        .execute(&pool)
-        .await?;
     for (column, table) in [
         ("firm_planned_order_id", "mrp_firm_planned_order"),
         ("planned_order_id", "mrp_planned_order"),
@@ -436,16 +417,6 @@ async fn order_sources_and_captured_inputs_are_exclusive(pool: PgPool) -> anyhow
             |change: &str| format!("UPDATE sched_order SET {change} WHERE {column} IS NOT NULL");
         rejects(&pool, FOREIGN_KEY, &update(&format!("{column} = uuidv7()"))).await;
         rejects(&pool, CHECK, &update(&format!("{column} = NULL"))).await;
-        for change in [
-            "captured_status_id = 1",
-            "captured_quantity = 1",
-            "captured_built_quantity = 0",
-            "captured_ops_hash = 'x'",
-            "captured_exec_count = 1",
-            "captured_updated_at = now()",
-        ] {
-            rejects(&pool, CHECK, &update(change)).await;
-        }
     }
     rejects(&pool, CHECK, "UPDATE sched_order SET planned_order_id = uuidv7() WHERE firm_planned_order_id IS NOT NULL").await;
     Ok(())
@@ -526,7 +497,7 @@ async fn results_require_valid_types_quantities_intervals_and_run_links(
     ]).await;
     rejects(&pool, UNIQUE,
         "INSERT INTO sched_operation_schedule (id, sched_run_id, sched_order_id, line_number, bom_operation_id, status)
-         SELECT uuidv7(), sched_run_id, sched_order_id, line_number, (SELECT id FROM bom_operation), 'locked'
+         SELECT uuidv7(), sched_run_id, sched_order_id, line_number, (SELECT id FROM bom_operation), 'scheduled'
          FROM sched_operation_schedule"
     ).await;
     duplicate_rows(

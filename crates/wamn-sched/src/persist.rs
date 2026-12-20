@@ -1,4 +1,4 @@
-//! Scheduling results and work order baselines written at completion.
+//! Scheduling results written at completion.
 
 use std::collections::BTreeMap;
 
@@ -80,11 +80,6 @@ ledger!(Order, "sched_order", {
     priority: i32,
     due_at: DateTime<Utc>,
     earliest_start_at: Option<DateTime<Utc>>,
-    captured_status_id: Option<i32>,
-    captured_quantity: Option<Decimal>,
-    captured_built_quantity: Option<Decimal>,
-    captured_ops_hash: Option<String>,
-    captured_exec_count: Option<i32>,
 });
 
 struct Step {
@@ -156,11 +151,11 @@ fn target_ids(target: &LoadTarget) -> Result<(Option<Uuid>, Option<Uuid>), Error
     }
 }
 
-fn quantity(column: &str, value: Decimal) -> Result<Decimal, Error> {
+fn quantity(value: Decimal) -> Result<Decimal, Error> {
     // PostgreSQL silently rounds excess fractional digits on assignment.
     if value.normalize().scale() > 6 || value.abs() >= Decimal::from(1_000_000_000_000_i64) {
         return Err(error::invalid_result(format!(
-            "order {column} value {value} does not fit numeric(18, 6) exactly"
+            "order qty value {value} does not fit numeric(18, 6) exactly"
         )));
     }
     Ok(value)
@@ -178,12 +173,6 @@ fn prepare_orders(
     clock: Clock,
     extracted: &Extracted,
 ) -> Result<PreparedOrders, Error> {
-    let mut inputs = BTreeMap::new();
-    for input in &extracted.work_order_inputs {
-        if inputs.insert(input.work_order_id, input).is_some() {
-            return Err(error::invalid_result("duplicate work order input"));
-        }
-    }
     let mut steps = BTreeMap::new();
     let mut orders =
         Vec::with_capacity(extracted.snapshot.orders.len() + extracted.ejected_orders.len());
@@ -197,13 +186,6 @@ fn prepare_orders(
             OrderRef::FirmPlannedOrder(key) => (None, Some(uuid(key)?), None),
             OrderRef::PlannedOrder(key) => (None, None, Some(uuid(key)?)),
         };
-        let input = work_order_id
-            .map(|work| {
-                inputs.remove(&work).ok_or_else(|| {
-                    error::invalid_result(format!("missing input for work order {work}"))
-                })
-            })
-            .transpose()?;
         if ejected {
             ejected_ids.push(id);
         }
@@ -216,22 +198,13 @@ fn prepare_orders(
             durable_key: order.durable_key.clone(),
             item_id: uuid(&order.item_id)?,
             site_location_id: uuid(&order.site_location_id)?,
-            qty: quantity("qty", order.quantity)?,
+            qty: quantity(order.quantity)?,
             priority: order.priority,
             due_at: clock.to_utc(order.due_at)?,
             earliest_start_at: order
                 .earliest_start_at
                 .map(|t| clock.to_utc(t))
                 .transpose()?,
-            captured_status_id: input.map(|i| i.status_id),
-            captured_quantity: input
-                .map(|i| quantity("captured_quantity", i.quantity))
-                .transpose()?,
-            captured_built_quantity: input
-                .map(|i| quantity("captured_built_quantity", i.built_quantity))
-                .transpose()?,
-            captured_ops_hash: input.map(|i| i.ops_hash.clone()),
-            captured_exec_count: input.map(|i| i.exec_count),
         });
         for op in &order.operations {
             let key = OpKey {
@@ -247,11 +220,6 @@ fn prepare_orders(
                 return Err(error::invalid_result("duplicate snapshot operation"));
             }
         }
-    }
-    if let Some(work) = inputs.keys().next() {
-        return Err(error::invalid_result(format!(
-            "input for unknown work order {work}"
-        )));
     }
     Ok((orders, steps, ejected_ids))
 }
@@ -328,20 +296,6 @@ pub(crate) async fn persist(
             notices.extend(op.messages.iter().map(|message| (id, message)));
         }
     }
-    // Take foreign key locks in the same order as apply and assign, independent of result order.
-    let work_ids: Vec<_> = orders.iter().filter_map(|o| o.work_order_id).collect();
-    sqlx::query("SELECT id FROM work_order WHERE id = ANY($1) ORDER BY id FOR KEY SHARE")
-        .bind(work_ids)
-        .execute(&mut *db)
-        .await?;
-    let operation_ids: Vec<_> = operations
-        .iter()
-        .filter_map(|op| op.work_order_operation_id)
-        .collect();
-    sqlx::query("SELECT id FROM work_order_operation WHERE id = ANY($1) ORDER BY id FOR KEY SHARE")
-        .bind(operation_ids)
-        .execute(&mut *db)
-        .await?;
     let orders = Order::insert(db, orders).await?;
     let operations = Operation::insert(db, operations).await?;
 
@@ -442,10 +396,10 @@ pub(crate) async fn persist(
             id: Uuid::now_v7(),
             sched_run_id,
             operation_schedule_id: Some(id),
-            resource_id: message.resource_id,
+            resource_id: None,
             group_id: None,
             exception_type: INVALID_DATA,
-            reason: message.reason.clone(),
+            reason: message.clone(),
             occur_at: None,
         });
     }

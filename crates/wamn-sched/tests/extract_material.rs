@@ -215,9 +215,6 @@ async fn ejected_supply_blocks_assembly_only_with_material_on(pool: PgPool) -> T
         .bind(supply.operation)
         .execute(&pool)
         .await?;
-    SchedFixture { base: &job.f }
-        .execution(supply.operation, "running", at(0))
-        .await?;
     let good = job.f.work_order("good", job.part, 1, 0, 0, 4).await?;
     sqlx::query("UPDATE work_order_operation SET run_rate = 1 WHERE id = $1")
         .bind(good.operation)
@@ -244,25 +241,16 @@ async fn ejected_supply_blocks_assembly_only_with_material_on(pool: PgPool) -> T
         job.blocked_reason().await?,
         "Required material has no known arrival. It waits for work:test-supply, which has invalid data."
     );
-    let faults: Vec<(String, bool)> = sqlx::query_as(
-        "SELECT m.reason, m.resource_id IS NOT NULL
+    let faults: Vec<String> = sqlx::query_scalar(
+        "SELECT m.reason
          FROM sched_operation_schedule s
          JOIN sched_exception_message m ON (m.sched_run_id, m.operation_schedule_id) = (s.sched_run_id, s.id)
          WHERE s.work_order_operation_id = $1 AND s.status = 'unscheduled'
            AND s.status_reason = 'invalid_data' AND m.exception_type = 'invalid_data'",
     ).bind(supply.operation).fetch_all(&pool).await?;
-    assert_eq!(faults.len(), 3);
-    assert!(
-        faults
-            .iter()
-            .any(|(reason, _)| reason.contains("setup_time"))
-    );
-    assert!(faults.iter().any(|(reason, _)| reason.contains("run_rate")));
-    assert!(
-        faults
-            .iter()
-            .any(|(reason, resource)| reason.contains("running") && *resource)
-    );
+    assert_eq!(faults.len(), 2);
+    assert!(faults.iter().any(|reason| reason.contains("setup_time")));
+    assert!(faults.iter().any(|reason| reason.contains("run_rate")));
     let bookings: Vec<(Uuid, DateTime<Utc>, i64)> = sqlx::query_as(
         "SELECT s.work_order_operation_id, b.segment_start_at, l.load_s
          FROM sched_resource_booking b
@@ -348,12 +336,16 @@ async fn completed_supply_keeps_the_mrp_date_until_reopened_with_bad_data(
         .bind(supply.id)
         .execute(&pool)
         .await?;
-    let snap = job.read().await?.snapshot;
-    assert!(snap.precedence_edges.is_empty());
+    let reopened = job.read().await?.snapshot;
+    assert!(reopened.precedence_edges.is_empty());
     assert_eq!(
-        snap.orders[0].operations[0].material_status,
+        reopened.orders[0].operations[0].material_status,
         MaterialStatus::UnknownBlocked
     );
+    SchedFixture { base: &job.f }
+        .execution(supply.operation, "started", at(0))
+        .await?;
+    assert_eq!(job.read().await?.snapshot, snap);
     Ok(())
 }
 
@@ -475,9 +467,7 @@ async fn uncovered_input_only_blocks_its_operation_until_started(pool: PgPool) -
         .execution(job.op, "started", at(-1))
         .await?;
     let data = job.read().await?;
-    let running = &data.snapshot.orders[0].operations[1];
-    assert!(running.lock.is_some());
-    assert_eq!(running.material_status, MaterialStatus::NotRequired);
+    assert_eq!(data.snapshot.orders[0].operations, ops[..1]);
     assert!(data.warnings.is_empty());
     Ok(())
 }

@@ -8,7 +8,7 @@ use sched_core::{OrderRef, SchedOrder};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::{Clock, Extracted, Faults, InvalidDataMessage, Orders, operations::Routes};
+use super::{Clock, Extracted, Faults, operations::Routes};
 use crate::{Error, convert::key};
 
 #[derive(sqlx::FromRow)]
@@ -37,7 +37,7 @@ pub(super) async fn load(
     clock: Clock,
     mrp_run_id: Uuid,
     routes: &Routes,
-    orders: &mut Orders,
+    fail_fast: bool,
     data: &mut Extracted,
 ) -> Result<(), Error> {
     // Rank splits separately so fail_fast still decodes headers in the original order.
@@ -78,7 +78,7 @@ pub(super) async fn load(
     )
     .bind(mrp_run_id)
     .bind(&data.planning_timezone)
-    .bind(orders.fail_fast)
+    .bind(fail_fast)
     .fetch_all(&mut *db)
     .await?;
 
@@ -116,10 +116,9 @@ pub(super) async fn load(
         };
         let mut messages = Vec::new();
         let mut invalid = |column: &str, raw: String, value_type: &str| {
-            messages.push(InvalidDataMessage {
-                reason: format!("{table}.{column} is {raw}. It must be a finite {value_type}."),
-                resource_id: None,
-            });
+            messages.push(format!(
+                "{table}.{column} is {raw}. It must be a finite {value_type}."
+            ));
             raw
         };
         let release_date = row
@@ -142,7 +141,7 @@ pub(super) async fn load(
             durable_key = format!("{durable_key}#{}", row.occurrence);
         }
         let mut faults = Faults {
-            fail_fast: orders.fail_fast,
+            fail_fast,
             ..Faults::default()
         };
         let steps = by_revision
@@ -154,8 +153,7 @@ pub(super) async fn load(
                 faults.line_number = first.try_get("line_number")?;
             } else {
                 for message in &messages {
-                    data.warnings
-                        .push(format!("{durable_key}: {}", message.reason));
+                    data.warnings.push(format!("{durable_key}: {message}"));
                 }
             }
             faults.messages.insert(faults.line_number, messages);
@@ -184,7 +182,7 @@ pub(super) async fn load(
                 .unwrap_or(data.snapshot.config.horizon_end_at),
             operations,
         };
-        orders.push(order, faults, data)?;
+        data.push(order, faults)?;
     }
     Ok(())
 }

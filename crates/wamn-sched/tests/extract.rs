@@ -17,7 +17,6 @@ fn options() -> ExtractOptions {
         material_mode: MaterialConstraintMode::On,
         priority_policy: PriorityPolicy::PriorityDueDate,
         fail_fast: false,
-        respect_frozen_time_fence: true,
         mrp_run_id: None,
     }
 }
@@ -46,7 +45,6 @@ async fn control_read_requires_both_transaction_settings(pool: PgPool) -> TestRe
     assert_eq!(config.material_mode, MaterialConstraintMode::On);
     assert_eq!(config.priority_policy, PriorityPolicy::PriorityDueDate);
     assert!(data.snapshot.orders.is_empty());
-    assert!(data.work_order_inputs.is_empty());
     assert!(data.warnings.is_empty());
     Ok(())
 }

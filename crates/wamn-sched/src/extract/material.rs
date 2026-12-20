@@ -3,11 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
-use sched_core::{EdgeLag, LockedState, MaterialStatus, OpKey, OrderRef, PrecedenceEdge};
+use sched_core::{EdgeLag, MaterialStatus, OpKey, OrderRef, PrecedenceEdge, SchedOrder};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::{Clock, Extracted, Orders};
+use super::{Clock, Extracted};
 use crate::{
     Error,
     convert::{key, uuid},
@@ -125,18 +125,15 @@ pub(super) async fn load(
     db: &mut PgConnection,
     clock: Clock,
     mrp_run_id: Uuid,
-    orders: &mut Orders,
     data: &mut Extracted,
 ) -> Result<(), Error> {
     let mut steps = BTreeMap::new();
     let mut last = BTreeMap::new();
     let mut work_steps = Vec::new();
-    for order in &mut orders.rows {
+    for order in &mut data.snapshot.orders {
         if matches!(order.order_ref, OrderRef::WorkOrder(_)) {
             for op in &order.operations {
-                if !matches!(op.lock, Some(LockedState::InProgress { .. })) {
-                    work_steps.push(uuid(&op.op_id)?);
-                }
+                work_steps.push(uuid(&op.op_id)?);
             }
         }
         if let Some(op) = order.operations.last() {
@@ -214,7 +211,7 @@ pub(super) async fn load(
     }
     if !edges.is_empty() {
         let supplies = edges.iter().map(|(pred, _)| &pred.order_ref).collect();
-        let lags = lags(db, orders, &supplies).await?;
+        let lags = lags(db, &data.snapshot.orders, &supplies).await?;
         for (predecessor, successor) in edges {
             data.snapshot.precedence_edges.push(PrecedenceEdge {
                 lag: lags[&predecessor.order_ref].clone(),
@@ -227,17 +224,16 @@ pub(super) async fn load(
 }
 
 /// Count working days after the first open day on or after receipt.
-/// Frozen dates can lie outside the scheduling horizon.
 async fn lags(
     db: &mut PgConnection,
-    orders: &Orders,
+    orders: &[SchedOrder],
     supplies: &BTreeSet<&OrderRef>,
 ) -> Result<BTreeMap<OrderRef, EdgeLag>, Error> {
     let mut items = Vec::new();
     let mut sites = Vec::new();
     let mut firm_planned_orders = Vec::new();
     let mut refs = Vec::new();
-    for order in &orders.rows {
+    for order in orders {
         if supplies.contains(&order.order_ref) {
             items.push(uuid(&order.item_id)?);
             sites.push(uuid(&order.site_location_id)?);

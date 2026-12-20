@@ -58,7 +58,6 @@ async fn default_policy_cuts_rate_and_prefers_group_over_resource(pool: PgPool) 
     assert!(!op.setup_interruptible && op.run_interruptible);
     assert_eq!((op.queue_s, op.move_s, op.wait_s), (0, 0, 0));
     assert_eq!(op.material_status, MaterialStatus::NotRequired);
-    assert_eq!(op.lock, None);
     let req = &op.requirements[0];
     assert!(req.is_primary);
     assert_eq!(req.quantity, 1);
@@ -271,7 +270,6 @@ async fn progress_is_measured_in_the_operation_unit(pool: PgPool) -> TestResult 
         .execute(&pool)
         .await?;
     let data = read(&f).await?;
-    assert_eq!(data.work_order_inputs.len(), 1);
     // The balance of 31 each rounds up to 2.583334 cases.
     assert_eq!(
         data.snapshot.orders[0].operations[0].remaining_qty,
@@ -293,15 +291,17 @@ async fn progress_is_measured_in_the_operation_unit(pool: PgPool) -> TestResult 
     .execute(&pool)
     .await?;
     let data = read(&f).await?;
-    let baseline = &data.work_order_inputs[0];
+    let work_order: Uuid =
+        sqlx::query_scalar("SELECT work_order_id FROM work_order_operation WHERE id = $1")
+            .bind(op)
+            .fetch_one(&pool)
+            .await?;
     let order = &data.snapshot.orders[0];
     assert_eq!(
         order.order_ref,
-        OrderRef::WorkOrder(ExtKey(baseline.work_order_id.to_string()))
+        OrderRef::WorkOrder(ExtKey(work_order.to_string()))
     );
-    assert_eq!(baseline.quantity, Decimal::from(36));
-    assert_eq!(baseline.built_quantity, Decimal::from(5));
-    assert_eq!(baseline.exec_count, 2);
+    assert_eq!(order.quantity, Decimal::from(36));
     // The 6 each and 1 case completed exceed the 5 each built.
     assert_eq!(order.operations[0].remaining_qty, Decimal::new(15, 1));
     let (wrong, _) = f.units("weight").await?;
@@ -318,7 +318,7 @@ async fn progress_is_measured_in_the_operation_unit(pool: PgPool) -> TestResult 
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn only_open_unfinished_work_has_dates_and_baselines(pool: PgPool) -> TestResult {
+async fn only_open_unfinished_work_has_dates(pool: PgPool) -> TestResult {
     let (mut f, item, _) = job(&pool).await?;
     SchedFixture { base: &f }
         .group("group", Some(f.site.work_center))
@@ -334,7 +334,6 @@ async fn only_open_unfinished_work_has_dates_and_baselines(pool: PgPool) -> Test
         .execute(&pool)
         .await?;
     let data = read(&f).await?;
-    assert_eq!(data.work_order_inputs.len(), 1);
     assert_eq!(data.snapshot.orders.len(), 1);
     let order = &data.snapshot.orders[0];
     assert_eq!(order.due_at, SchedTime(172_800));
@@ -368,12 +367,11 @@ async fn only_open_unfinished_work_has_dates_and_baselines(pool: PgPool) -> Test
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn digest_tracks_closed_operations_but_ignores_planned_dates(pool: PgPool) -> TestResult {
-    let (f, item, _) = job(&pool).await?;
+async fn closed_steps_are_skipped_on_an_open_order(pool: PgPool) -> TestResult {
+    let (f, _, _) = job(&pool).await?;
     SchedFixture { base: &f }
         .group("group", Some(f.site.work_center))
         .await?;
-    let bom = f.bom("route", item).await?;
     sqlx::query(
         "INSERT INTO work_order_operation
         (work_order_id, line_number, number, type_id, status_id, work_center_id)
@@ -384,37 +382,6 @@ async fn digest_tracks_closed_operations_but_ignores_planned_dates(pool: PgPool)
     .execute(&pool)
     .await?;
     let data = read(&f).await?;
-    assert_eq!(data.work_order_inputs.len(), 1);
     assert_eq!(data.snapshot.orders[0].operations.len(), 1);
-    let mut hash = data.work_order_inputs[0].ops_hash.clone();
-    assert_eq!(hash.len(), 32);
-    let second = f.site("second", f.site.subsidiary, 127).await?;
-    for change in [
-        "id = uuidv7()".to_owned(),
-        "line_number = 21".into(),
-        "status_id = (SELECT id FROM work_order_operation_status WHERE code = 'bypassed')".into(),
-        format!("work_center_id = '{}'", second.work_center),
-        "quantity = 8".into(),
-        format!("uom_id = '{}'", f.case),
-        "setup_time = 9".into(),
-        "run_rate = 3".into(),
-        format!("bom_operation_id = '{}'", bom.operation),
-    ] {
-        sqlx::query(AssertSqlSafe(format!(
-            "UPDATE work_order_operation SET {change} WHERE number = 'old'"
-        )))
-        .execute(&pool)
-        .await?;
-        let data = read(&f).await?;
-        let next = &data.work_order_inputs[0].ops_hash;
-        assert_ne!(&hash, next, "{change}");
-        hash.clone_from(next);
-    }
-    sqlx::query("UPDATE work_order_operation SET planned_start_at = $1, planned_end_at = $2")
-        .bind(at(1))
-        .bind(at(3))
-        .execute(&pool)
-        .await?;
-    assert_eq!(read(&f).await?.work_order_inputs[0].ops_hash, hash);
     Ok(())
 }

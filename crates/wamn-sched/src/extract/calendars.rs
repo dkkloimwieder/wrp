@@ -3,19 +3,18 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use sched_core::{PreExpandedCalendar, SchedTime};
+use sched_core::PreExpandedCalendar;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use super::Clock;
 use crate::{Error, convert::key};
 
-/// Expand shifts and exceptions back to the earliest running start (S1–S3, S23).
+/// Expand shifts and exceptions over the scheduling horizon.
 pub(super) async fn load(
     db: &mut PgConnection,
     clock: Clock,
     timezone: &str,
-    start: DateTime<Utc>,
     end: DateTime<Utc>,
 ) -> Result<Vec<PreExpandedCalendar>, Error> {
     // A 24-hour shift can cross two midnights when the next day is short.
@@ -54,7 +53,7 @@ pub(super) async fn load(
          LEFT JOIN LATERAL unnest(h.open_intervals * tstzmultirange(tstzrange($1, $2))) r ON true
          WHERE c.active ORDER BY c.id, lower(r), upper(r)",
     )
-    .bind(start)
+    .bind(clock.snapshot_at)
     .bind(end)
     .bind(timezone)
     .fetch_all(db)
@@ -80,15 +79,4 @@ pub(super) async fn load(
         }
     }
     Ok(calendars.into_values().collect())
-}
-
-/// Discard history once running operations have counted their open seconds.
-pub(super) fn clip(calendars: &mut [PreExpandedCalendar], horizon_end_at: SchedTime) {
-    for calendar in calendars {
-        calendar.intervals.retain_mut(|span| {
-            span.start_at = span.start_at.max(SchedTime(0));
-            span.end_at = span.end_at.min(horizon_end_at);
-            span.start_at < span.end_at
-        });
-    }
 }
