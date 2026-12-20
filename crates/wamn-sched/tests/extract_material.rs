@@ -1,5 +1,6 @@
 mod common;
 
+use chrono::{DateTime, Utc};
 use common::{Fixture, SchedFixture, at};
 use sched_core::{
     EdgeLag, ExtKey, MaterialConstraintMode, MaterialStatus, OrderRef, SchedTime, schedule,
@@ -210,6 +211,18 @@ impl Job {
 async fn ejected_supply_blocks_assembly_only_with_material_on(pool: PgPool) -> TestResult {
     let job = Job::new(&pool).await?;
     let supply = job.f.work_order("supply", job.part, 2, 0, 0, 1).await?;
+    sqlx::query("UPDATE work_order_operation SET setup_time = -1 WHERE id = $1")
+        .bind(supply.operation)
+        .execute(&pool)
+        .await?;
+    SchedFixture { base: &job.f }
+        .execution(supply.operation, "running", at(0))
+        .await?;
+    let good = job.f.work_order("good", job.part, 1, 0, 0, 4).await?;
+    sqlx::query("UPDATE work_order_operation SET run_rate = 1 WHERE id = $1")
+        .bind(good.operation)
+        .execute(&pool)
+        .await?;
     let need = job.requirement(0).await?;
     for day in [1, 2] {
         job.peg(need, "work_order", Some(supply.id), Some(day), false)
@@ -220,14 +233,63 @@ async fn ejected_supply_blocks_assembly_only_with_material_on(pool: PgPool) -> T
     let mut opts = job.options();
     opts.material_mode = MaterialConstraintMode::Off;
     let snap = extract(&pool, &opts).await?.snapshot;
-    assert_eq!(
-        schedule(&snap)?.operations[0].scheduled_start_at,
-        Some(SchedTime(0))
-    );
+    let result = schedule(&snap)?;
+    let assembly = result
+        .operations
+        .iter()
+        .find(|op| op.op_key.op_id.0 == job.op.to_string())
+        .ok_or("missing assembly")?;
+    assert_eq!(assembly.scheduled_start_at, Some(SchedTime(0)));
     assert_eq!(
         job.blocked_reason().await?,
         "Required material has no known arrival. It waits for work:test-supply, which has invalid data."
     );
+    let faults: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT m.reason, m.resource_id IS NOT NULL
+         FROM sched_operation_schedule s
+         JOIN sched_exception_message m ON (m.sched_run_id, m.operation_schedule_id) = (s.sched_run_id, s.id)
+         WHERE s.work_order_operation_id = $1 AND s.status = 'unscheduled'
+           AND s.status_reason = 'invalid_data' AND m.exception_type = 'invalid_data'",
+    ).bind(supply.operation).fetch_all(&pool).await?;
+    assert_eq!(faults.len(), 3);
+    assert!(
+        faults
+            .iter()
+            .any(|(reason, _)| reason.contains("setup_time"))
+    );
+    assert!(faults.iter().any(|(reason, _)| reason.contains("run_rate")));
+    assert!(
+        faults
+            .iter()
+            .any(|(reason, resource)| reason.contains("running") && *resource)
+    );
+    let bookings: Vec<(Uuid, DateTime<Utc>, i64)> = sqlx::query_as(
+        "SELECT s.work_order_operation_id, b.segment_start_at, l.load_s
+         FROM sched_resource_booking b
+         JOIN sched_operation_schedule s ON (s.sched_run_id, s.id) = (b.sched_run_id, b.operation_schedule_id)
+         JOIN sched_capacity_load l ON l.sched_run_id = b.sched_run_id AND l.resource_id = b.resource_id
+         JOIN sched_run r ON r.id = b.sched_run_id WHERE r.status = 'published'",
+    ).fetch_all(&pool).await?;
+    assert_eq!(bookings, [(good.operation, at(0), 3600)]);
+
+    let mut fail_fast = RunOptions {
+        extract: job.options(),
+        run_type: RunType::Authoritative,
+    };
+    fail_fast.extract.fail_fast = true;
+    assert!(
+        run(&pool, &fail_fast)
+            .await
+            .is_err_and(|e| e.is_invalid_duration())
+    );
+    sqlx::query(
+        "SELECT id FROM sched_run r WHERE status = 'failed' AND fail_fast
+           AND NOT EXISTS (SELECT FROM sched_order WHERE sched_run_id = r.id)
+           AND NOT EXISTS (SELECT FROM sched_capacity_load WHERE sched_run_id = r.id)
+           AND NOT EXISTS (SELECT FROM sched_exception_message WHERE sched_run_id = r.id)",
+    )
+    .fetch_one(&pool)
+    .await?;
     Ok(())
 }
 
