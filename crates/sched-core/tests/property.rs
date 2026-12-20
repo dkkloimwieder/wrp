@@ -1,4 +1,4 @@
-//! Generated schedules must verify, survive a shuffle and fail after an early-start mutation.
+//! Check generated schedules across directions, input shuffles and early-start mutations.
 
 mod common;
 
@@ -16,8 +16,9 @@ use rust_decimal::Decimal;
 use sched_core::fixture::{SnapshotBuilder, op_key, operation};
 use sched_core::{
     Direction, EdgeLag, ExceptionType, ExtKey, LoadTarget, MaterialConstraintMode, MaterialStatus,
-    OpKey, OperationScheduleStatus, PrecedenceEdge, ResourceSelector, RunDuration, SchedOperation,
-    SchedTime, SchedulingResult, SchedulingSnapshot, verify_schedule,
+    OpKey, OperationScheduleStatus, PrecedenceEdge, ResourceSelector, RunDuration, SchedError,
+    SchedException, SchedOperation, SchedTime, SchedulingResult, SchedulingSnapshot,
+    verify_schedule,
 };
 
 fn operations() -> impl Strategy<Value = SchedOperation> {
@@ -221,6 +222,44 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
         )
 }
 
+fn non_overload_exceptions(result: &SchedulingResult) -> Vec<&SchedException> {
+    result
+        .exceptions
+        .iter()
+        .filter(|e| e.exception_type != ExceptionType::CapacityOverload)
+        .collect()
+}
+
+// Return the generated direction first so the mutation and shuffle still use it.
+fn checked_both_directions(
+    snapshot: &SchedulingSnapshot,
+) -> Result<(SchedulingResult, SchedulingResult), SchedError> {
+    let result = common::checked(snapshot)?;
+    let mut opposite = snapshot.clone();
+    opposite.config.direction = match snapshot.config.direction {
+        Direction::Forward => Direction::Backward,
+        Direction::Backward => Direction::Forward,
+    };
+    let other = common::checked(&opposite)?;
+    assert_eq!(result.operations.len(), other.operations.len());
+    for (a, b) in result.operations.iter().zip(&other.operations) {
+        assert_eq!(a.op_key, b.op_key);
+        assert_eq!(
+            (a.status, a.tardiness_seconds, a.blocking_reason),
+            (b.status, b.tardiness_seconds, b.blocking_reason),
+            "direction changed the outcome for {:?}",
+            a.op_key
+        );
+    }
+    // Canonical order lets us compare every field and preserve multiplicity.
+    // Each verifier checks overloads against its own direction's bucket rows.
+    assert_eq!(
+        non_overload_exceptions(&result),
+        non_overload_exceptions(&other)
+    );
+    Ok((result, other))
+}
+
 // Prefer a one-second shift across a positive release. If no such operation
 // exists, move any scheduled operation to one second before its lower bound.
 fn check_early_start_mutation(s: &SchedulingSnapshot, result: &SchedulingResult) -> bool {
@@ -290,11 +329,11 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|| unreachable!("bounded sample count overflow"));
     };
     for _ in 0..512 {
-        let mut s = strategy
+        let s = strategy
             .new_tree(&mut runner)
             .map_err(|e| e.to_string())?
             .current();
-        let result = common::checked(&s)?;
+        let (result, other) = checked_both_directions(&s)?;
         if check_early_start_mutation(&s, &result) {
             hit("early start mutation");
         }
@@ -349,10 +388,7 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if s.config.direction == Direction::Backward {
-            s.config.direction = Direction::Forward;
-            let forward = common::checked(&s)?;
-            for (later, earlier) in result.operations.iter().zip(&forward.operations) {
-                assert_eq!(later.op_key, earlier.op_key);
+            for (later, earlier) in result.operations.iter().zip(&other.operations) {
                 if let (Some(b), Some(f)) = (later.scheduled_start_s, earlier.scheduled_start_s)
                     && b > f
                 {
@@ -397,7 +433,7 @@ fn schedules_verify_and_are_shuffle_invariant() -> Result<(), Box<dyn std::error
     let mut runner = TestRunner::new(config);
     runner.run(&(snapshots(), any::<[u8; 32]>()), |(mut snapshot, seed)| {
         // By construction all generated inputs are valid, even if work cannot fit.
-        let result = common::checked(&snapshot)?;
+        let (result, _) = checked_both_directions(&snapshot)?;
         check_early_start_mutation(&snapshot, &result);
         successes.set(
             successes

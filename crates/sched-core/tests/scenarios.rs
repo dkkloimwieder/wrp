@@ -252,8 +252,7 @@ fn scenario_02_inverse_working_day_bounds_specific_before_pool_union() -> Result
 }
 
 #[test]
-fn scenario_02_missing_inverse_clamps_baseline_but_actual_start_allows_slack()
--> Result<(), SchedError> {
+fn scenario_02_missing_inverse_keeps_the_tardy_forward_window() -> Result<(), SchedError> {
     let (mut b, saw) = shop(20);
     let table = b.site_day_table("receiving", &[(0, 10, 2), (10, 20, 12)]);
     let a = b.order("components", 20, [fixed("cut", 1, &saw, 3)]);
@@ -267,21 +266,18 @@ fn scenario_02_missing_inverse_clamps_baseline_but_actual_start_allows_slack()
         },
     );
     let mut input = b.build();
-    // Pack needs to start at 11. There is no nonnegative finish for cut
-    // that can make that cutoff. Its actual start of 12 allows cut until 9.
-    for (direction, cut, tardiness) in [
-        (Direction::Forward, (0, 3), 3),
-        (Direction::Backward, (6, 9), 9),
-    ] {
+    // Pack needs to start at 11. No nonnegative finish for cut makes that
+    // cutoff, so its latest finish is zero, even though pack starts at 12.
+    for direction in [Direction::Forward, Direction::Backward] {
         input.config.direction = direction;
         let result = checked(&input)?;
-        assert_eq!(windows(&result), [Some(cut), Some((12, 14))]);
-        assert_eq!(result.operations[0].tardiness_seconds, tardiness);
+        assert_eq!(windows(&result), [Some((0, 3)), Some((12, 14))]);
+        assert_eq!(result.operations[0].tardiness_seconds, 3);
         assert_eq!(result.operations[1].tardiness_seconds, 1);
         assert_eq!(
             exceptions(&result),
             [
-                (ExceptionType::InsufficientLeadTime, Some(cut.1)),
+                (ExceptionType::InsufficientLeadTime, Some(3)),
                 (ExceptionType::InsufficientLeadTime, Some(14)),
                 (ExceptionType::LateFinish, Some(14)),
             ]
@@ -322,6 +318,40 @@ fn scenario_07_wall_lag_is_inverted_from_inspection_at_the_horizon() -> Result<(
     // Inspect at 10 leaves two seconds of passive wait after cut finishes at 8.
     assert_eq!(windows(&result), [Some((5, 8)), Some((10, 10))]);
     assert!(result.exceptions.is_empty());
+    Ok(())
+}
+
+#[test]
+fn scenario_02_backward_keeps_material_delay_on_the_waiting_operation() -> Result<(), SchedError> {
+    let (mut builder, saw) = shop(13);
+    let mut b = fixed("b", 2, &saw, 5);
+    b.material_status = MaterialStatus::ReadyAt(SchedTime(8));
+    let order = builder.order("parts", 10, [fixed("a", 1, &saw, 2), b]);
+    let mut input = builder.build();
+    input.config.material_mode = MaterialConstraintMode::On;
+    // Five seconds of work on b leave a until second 5, even though b waits until 8.
+    for (direction, first) in [(Direction::Forward, (0, 2)), (Direction::Backward, (3, 5))] {
+        input.config.direction = direction;
+        let result = checked(&input)?;
+        assert_eq!(windows(&result), [Some(first), Some((8, 13))]);
+        assert_eq!(result.operations[0].tardiness_seconds, 0);
+        assert_eq!(result.operations[0].blocking_reason, None);
+        assert_eq!(result.operations[1].tardiness_seconds, 3);
+        assert_eq!(
+            result.operations[1].blocking_reason,
+            Some(ExceptionType::MaterialDelayed)
+        );
+        assert_eq!(
+            exceptions(&result),
+            [
+                (ExceptionType::MaterialDelayed, Some(13)),
+                (ExceptionType::LateFinish, Some(13)),
+            ]
+        );
+        for e in &result.exceptions {
+            assert_eq!(e.op_key, Some(op_key(&order, "b")));
+        }
+    }
     Ok(())
 }
 

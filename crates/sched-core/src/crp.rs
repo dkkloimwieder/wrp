@@ -48,7 +48,7 @@ pub(crate) fn schedule(
     let mut plans = forward_pass(view, &work, config.horizon_end_s, material);
     let latest = baseline(view, &work, &plans);
     if config.direction == Direction::Backward {
-        backward_pass(view, &work, &mut plans, config.horizon_end_s);
+        backward_pass(view, &work, &mut plans, &latest, config.horizon_end_s);
     }
 
     let mut result = classify(view, &work, &plans, &latest, config.horizon_end_s, material);
@@ -181,6 +181,8 @@ impl Projection<'_> {
 
 struct Plan {
     window: Result<Window, ExceptionType>,
+    // Preserve the material-constrained forward finish when pass 2 moves the window.
+    ef_end_s: Option<SchedTime>,
     unconstrained_finish: Option<SchedTime>,
 }
 
@@ -202,17 +204,19 @@ fn forward_pass<'a>(
     let mut plans = BTreeMap::new();
     for key in &view.topological_order {
         let window = forward_window(view, key, &work[key], &plans, horizon, material);
+        let ef_end_s = window.as_ref().ok().map(|w| w.end);
         let unconstrained_finish = if material {
             forward_window(view, key, &work[key], &plans, horizon, false)
                 .ok()
                 .map(|w| w.end)
         } else {
-            window.as_ref().ok().map(|w| w.end)
+            ef_end_s
         };
         plans.insert(
             key,
             Plan {
                 window,
+                ef_end_s,
                 unconstrained_finish,
             },
         );
@@ -231,7 +235,7 @@ fn forward_window(
     let finish = |pred: &OpKey| {
         let plan = &plans[pred];
         if material {
-            plan.window.as_ref().ok().map(|w| w.end)
+            plan.ef_end_s
         } else {
             plan.unconstrained_finish
         }
@@ -291,9 +295,9 @@ struct Latest {
 fn target_end(
     view: &Validated<'_>,
     key: &OpKey,
+    mut end: SchedTime,
     start: impl Fn(&OpKey) -> Option<SchedTime>,
 ) -> SchedTime {
-    let mut end = view.orders[&key.order_ref].due_s;
     for (succ, lag) in &view.successors[key] {
         if let Some(t) = start(succ) {
             end = end.min(duration::invert_lag(t, lag, days(view, lag)).unwrap_or(SchedTime(0)));
@@ -312,7 +316,8 @@ fn baseline<'a>(
         if plans[key].window.is_err() {
             continue;
         }
-        let finish = target_end(view, key, |succ| latest.get(succ).map(|l| l.start));
+        let due = view.orders[&key.order_ref].due_s;
+        let finish = target_end(view, key, due, |succ| latest.get(succ).map(|l| l.start));
         let start = work[key]
             .place(Direction::Backward, finish)
             .map_or(SchedTime(0), |w| w.start);
@@ -325,6 +330,7 @@ fn backward_pass(
     view: &Validated<'_>,
     work: &BTreeMap<&OpKey, Projection<'_>>,
     plans: &mut BTreeMap<&OpKey, Plan>,
+    latest: &BTreeMap<&OpKey, Latest>,
     horizon: SchedTime,
 ) {
     for key in view.topological_order.iter().rev() {
@@ -332,8 +338,9 @@ fn backward_pass(
             continue;
         };
         let successor_start = |succ: &OpKey| plans[succ].window.as_ref().ok().map(|w| w.start);
-        // Zero work lands exactly at the target, even beyond the last open shift.
-        let target = target_end(view, key, successor_start).min(horizon);
+        // A late successor cannot extend the predecessor's baseline deadline.
+        let bound = latest[key].finish.min(horizon);
+        let target = target_end(view, key, bound, successor_start);
         if forward.end > target {
             continue;
         }
@@ -341,8 +348,8 @@ fn backward_pass(
             continue;
         };
         assert!(
-            candidate.end <= horizon,
-            "backward placement exceeded the horizon for {key:?}"
+            candidate.end <= target,
+            "backward placement exceeded its target for {key:?}"
         );
         // The forward start is the first feasible instant. Keep that window
         // if the inverse constraint does not survive forward evaluation.
@@ -452,10 +459,8 @@ fn root_cause(
     }
     if material
         && let MaterialStatus::ReadyAt(ready) = view.operations[key].material_status
-        && earliest_without_material(view, key, horizon, |pred| {
-            plans[pred].window.as_ref().ok().map(|w| w.end)
-        })
-        .is_some_and(|t| ready > t)
+        && earliest_without_material(view, key, horizon, |pred| plans[pred].ef_end_s)
+            .is_some_and(|t| ready > t)
     {
         return ExceptionType::MaterialDelayed;
     }
@@ -945,7 +950,55 @@ mod tests {
     }
 
     #[test]
-    fn backward_material_cause_uses_final_predecessor_end() -> Result<(), SchedError> {
+    fn backward_move_preserves_on_time_predecessor_and_material_delay() -> Result<(), SchedError> {
+        let (mut builder, machine) = shop(&[(0, 13)]);
+        builder.config(Direction::Forward, MaterialConstraintMode::On, 13);
+        let mut b = fixed("b", 2, &machine, 5);
+        b.material_status = MaterialStatus::ReadyAt(SchedTime(8));
+        let order = builder.order("parts", 10, [fixed("a", 1, &machine, 2), b]);
+        let mut s = builder.build();
+        for (direction, first) in [(Direction::Forward, (0, 2)), (Direction::Backward, (3, 5))] {
+            s.config.direction = direction;
+            let r = schedule(&s)?;
+            crate::verify_schedule(&s, &r)?;
+            let outcomes: Vec<_> = r
+                .operations
+                .iter()
+                .map(|op| {
+                    (
+                        op.scheduled_start_s
+                            .zip(op.scheduled_end_s)
+                            .map(|(start, end)| (start.0, end.0)),
+                        op.tardiness_seconds,
+                        op.blocking_reason,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                outcomes,
+                [
+                    (Some(first), 0, None),
+                    (Some((8, 13)), 3, Some(ExceptionType::MaterialDelayed)),
+                ]
+            );
+            assert_eq!(
+                exceptions(&r),
+                [
+                    (ExceptionType::MaterialDelayed, Some(13)),
+                    (ExceptionType::LateFinish, Some(13)),
+                ]
+            );
+            for e in &r.exceptions {
+                assert_eq!(e.op_key, Some(op_key(&order, "b")));
+                assert_eq!(e.order_ref.as_ref(), Some(&order));
+                assert_eq!(e.target, None);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn backward_material_cause_uses_forward_predecessor_end() -> Result<(), SchedError> {
         let (mut b, machine) = shop(&[(0, 20)]);
         b.config(Direction::Backward, MaterialConstraintMode::On, 20);
         let mut pack = fixed("pack", 1, &machine, 3);
@@ -958,12 +1011,16 @@ mod tests {
             EdgeLag::WallSeconds(1),
         );
         let r = schedule(&b.build())?;
-        assert_eq!(times(&r), [(Some(5), Some(7)), (Some(8), Some(11))]);
+        // Pack's latest start is 4, so cut must finish by 3 after inverting the lag.
+        assert_eq!(times(&r), [(Some(1), Some(3)), (Some(8), Some(11))]);
+        assert_eq!(causes(&r), [None, Some(ExceptionType::MaterialDelayed)]);
+        assert_eq!(r.operations[0].tardiness_seconds, 0);
+        assert_eq!(r.operations[1].tardiness_seconds, 4);
         assert_eq!(
-            causes(&r),
+            exceptions(&r),
             [
-                Some(ExceptionType::PredecessorDelayed),
-                Some(ExceptionType::PredecessorDelayed)
+                (ExceptionType::MaterialDelayed, Some(11)),
+                (ExceptionType::LateFinish, Some(11))
             ]
         );
         Ok(())
