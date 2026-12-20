@@ -53,8 +53,7 @@ async fn only_documented_status_changes_are_allowed(pool: PgPool) -> Result<()> 
     for (simulation, from, allowed) in [
         (false, "running", &["failed", "published"][..]),
         (true, "running", &["failed", "completed"]),
-        (false, "published", &["applied", "superseded"]),
-        (false, "applied", &["superseded"]),
+        (false, "published", &["superseded"]),
         (false, "stale", &[]),
         (false, "superseded", &[]),
         (false, "failed", &[]),
@@ -110,7 +109,6 @@ async fn completion_preserves_inputs_and_publication_freezes_metadata(pool: PgPo
             "material_mode = 'on'",
             "priority_policy = 'other'",
             "lookahead_s = 1",
-            "respect_frozen_time_fence = false",
             "snapshot_at = snapshot_at - interval '1 hour'",
             "horizon_end_at = horizon_end_at + interval '1 hour'",
             "snapshot_uri = 'new'",
@@ -133,26 +131,19 @@ async fn completion_preserves_inputs_and_publication_freezes_metadata(pool: PgPo
         .await;
         sqlx::query("DELETE FROM sched_run").execute(&pool).await?;
     }
-    for (from, to) in [
-        ("published", "applied"),
-        ("published", "superseded"),
-        ("applied", "superseded"),
+    run(&pool, false, "published").await?;
+    for change in [
+        "planning_timezone = 'EST'",
+        "completed_at = now()",
+        "error_message = 'new'",
+        "admission_seq = 1",
     ] {
-        run(&pool, false, from).await?;
-        for change in [
-            "planning_timezone = 'EST'",
-            "completed_at = now()",
-            "error_message = 'new'",
-            "admission_seq = 1",
-        ] {
-            rejects(
-                &pool,
-                TRANSITION,
-                &format!("UPDATE sched_run SET status = '{to}', {change}"),
-            )
-            .await;
-        }
-        sqlx::query("DELETE FROM sched_run").execute(&pool).await?;
+        rejects(
+            &pool,
+            TRANSITION,
+            &format!("UPDATE sched_run SET status = 'superseded', {change}"),
+        )
+        .await;
     }
     Ok(())
 }
@@ -318,7 +309,7 @@ async fn result_references_are_immediate_and_restrict_parent_changes(pool: PgPoo
          WHERE contype = 'f' AND conrelid IN (
              'sched_order'::regclass, 'sched_operation_schedule'::regclass,
              'sched_resource_booking'::regclass, 'sched_capacity_load'::regclass,
-             'sched_capacity_load_capability'::regclass, 'sched_exception_message'::regclass, 'sched_assignment_record'::regclass)
+             'sched_capacity_load_capability'::regclass, 'sched_exception_message'::regclass)
          AND (condeferrable OR (confrelid IN ('sched_run'::regclass, 'sched_order'::regclass, 'sched_operation_schedule'::regclass,
                                                'sched_capacity_load'::regclass, 'mrp_planned_order'::regclass,
                                                'mrp_firm_planned_order'::regclass)
@@ -326,26 +317,6 @@ async fn result_references_are_immediate_and_restrict_parent_changes(pool: PgPoo
          ORDER BY conname"
     ).fetch_all(&pool).await?;
     assert_eq!(violations, Vec::<String>::new());
-    Ok(())
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn assignment_can_record_an_applied_operation_once(pool: PgPool) -> Result<()> {
-    let f = Fixture::new(pool.clone()).await?;
-    f.work_order("WO", f.item("part").await?, 1, 0, 0, 1)
-        .await?;
-    run(&pool, false, "applied").await?;
-    sqlx::raw_sql(
-        "INSERT INTO production_assignment (number, site_location_id) SELECT 'A', id FROM location WHERE site;
-         INSERT INTO production_assignment_operation
-             (production_assignment_id, line_number, number, work_order_operation_id, quantity, uom_id)
-         SELECT a.id, 1, 'A-1', o.id, 1, o.uom_id FROM production_assignment a CROSS JOIN work_order_operation o;"
-    ).execute(&pool).await?;
-    let insert = "INSERT INTO sched_assignment_record
-                  SELECT r.id, a.work_order_operation_id, a.production_assignment_id, a.id
-                  FROM sched_run r CROSS JOIN production_assignment_operation a";
-    assert_eq!(sqlx::query(insert).execute(&pool).await?.rows_affected(), 1);
-    rejects(&pool, "23505", insert).await;
     Ok(())
 }
 

@@ -1,7 +1,6 @@
 CREATE TABLE sched_site_policy (
     site_location_id      uuid PRIMARY KEY,
     receiving_cutoff_time time NOT NULL DEFAULT '00:00:00',
-    frozen_time_fence_s   integer NOT NULL DEFAULT 0 CHECK (frozen_time_fence_s >= 0),
     FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
 );
 
@@ -152,8 +151,7 @@ CREATE TABLE sched_work_order_operation_policy (
     run_interruptible       boolean NOT NULL DEFAULT true,
     queue_s                 integer NOT NULL DEFAULT 0 CHECK (queue_s >= 0),
     move_s                  integer NOT NULL DEFAULT 0 CHECK (move_s >= 0),
-    wait_s                  integer NOT NULL DEFAULT 0 CHECK (wait_s >= 0),
-    locked                  boolean NOT NULL DEFAULT false
+    wait_s                  integer NOT NULL DEFAULT 0 CHECK (wait_s >= 0)
 );
 
 CREATE TABLE sched_work_order_operation_resource_req (
@@ -187,7 +185,7 @@ CREATE TABLE sched_run (
     status                    text NOT NULL CHECK (
                                   status IN ('running', 'failed')
                                   OR (simulation AND status = 'completed')
-                                  OR (NOT simulation AND status IN ('published', 'applied', 'stale', 'superseded'))
+                                  OR (NOT simulation AND status IN ('published', 'stale', 'superseded'))
                               ),
     engine_version            text NOT NULL,
     planning_timezone         text NOT NULL,
@@ -197,7 +195,6 @@ CREATE TABLE sched_run (
     priority_policy           text NOT NULL,
     lookahead_s               integer CHECK (lookahead_s IS NULL OR lookahead_s >= 0),
     fail_fast                 boolean NOT NULL DEFAULT false,
-    respect_frozen_time_fence boolean NOT NULL DEFAULT true,
     snapshot_at               timestamptz NOT NULL,
     horizon_end_at            timestamptz NOT NULL,
     snapshot_uri              text,
@@ -211,12 +208,9 @@ CREATE TABLE sched_run (
 CREATE TABLE sched_planning_control (
     singleton_key           boolean PRIMARY KEY DEFAULT true CHECK (singleton_key),
     authoritative_run_id    uuid,
-    applied_run_id          uuid,
     next_admission_seq      bigint NOT NULL DEFAULT 0,
     published_admission_seq bigint NOT NULL DEFAULT 0,
-    CONSTRAINT sched_control_auth_run_fk    FOREIGN KEY (authoritative_run_id) REFERENCES sched_run(id)
-        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
-    CONSTRAINT sched_control_applied_run_fk FOREIGN KEY (applied_run_id)       REFERENCES sched_run(id)
+    CONSTRAINT sched_control_auth_run_fk FOREIGN KEY (authoritative_run_id) REFERENCES sched_run(id)
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE
 );
 
@@ -259,7 +253,7 @@ CREATE TABLE sched_operation_schedule (
     setup_s                 integer NOT NULL DEFAULT 0 CHECK (setup_s >= 0),
     run_s                   integer NOT NULL DEFAULT 0 CHECK (run_s >= 0),
     late_s                  bigint NOT NULL DEFAULT 0 CHECK (late_s >= 0),
-    status                  text NOT NULL CHECK (status IN ('scheduled', 'locked', 'unscheduled')),
+    status                  text NOT NULL CHECK (status IN ('scheduled', 'unscheduled')),
     status_reason           text,
     UNIQUE (sched_run_id, id),
     UNIQUE (sched_order_id, line_number),
@@ -321,10 +315,8 @@ CREATE TABLE sched_exception_message (
     exception_type        text NOT NULL CHECK (exception_type IN (
                               'past_due_start', 'insufficient_lead_time', 'material_delayed',
                               'material_unavailable', 'predecessor_delayed', 'predecessor_unscheduled',
-                              'capacity_constrained', 'locked_overlap', 'locked_precedence_violation',
-                              'locked_material_violation', 'locked_capability_violation', 'locked_late',
-                              'no_qualified_resource', 'no_fit_in_horizon', 'capacity_overload',
-                              'late_finish', 'invalid_data'
+                              'capacity_constrained', 'no_qualified_resource', 'no_fit_in_horizon',
+                              'capacity_overload', 'late_finish', 'invalid_data'
                           )),
     reason                text NOT NULL,
     occur_at              timestamptz,
@@ -334,19 +326,10 @@ CREATE TABLE sched_exception_message (
 );
 CREATE INDEX sched_exception_message_run_idx ON sched_exception_message (sched_run_id, operation_schedule_id);
 
-CREATE TABLE sched_assignment_record (
-    sched_run_id                       uuid NOT NULL REFERENCES sched_run(id)
-        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
-    work_order_operation_id            uuid NOT NULL REFERENCES work_order_operation(id),
-    production_assignment_id           uuid NOT NULL REFERENCES production_assignment(id),
-    production_assignment_operation_id uuid NOT NULL REFERENCES production_assignment_operation(id),
-    PRIMARY KEY (sched_run_id, work_order_operation_id)
-);
-
 INSERT INTO sched_planning_control DEFAULT VALUES;
 
--- Completion can record the snapshot timezone and outcome. After publication
--- only the status can change. Stale has no incoming transition.
+-- Completion can record the snapshot timezone and outcome.
+-- Published runs can only be superseded. Stale has no incoming transition.
 CREATE FUNCTION guard_sched_run_update() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
@@ -363,8 +346,7 @@ BEGIN
             permitted.completed_at := NEW.completed_at;
             permitted.error_message := NEW.error_message;
         END IF;
-    ELSIF (OLD.status = 'published' AND NEW.status IN ('applied', 'superseded'))
-       OR (OLD.status = 'applied' AND NEW.status = 'superseded') THEN
+    ELSIF OLD.status = 'published' AND NEW.status = 'superseded' THEN
         permitted.status := NEW.status;
     END IF;
 

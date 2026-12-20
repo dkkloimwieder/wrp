@@ -42,9 +42,42 @@ async fn invalid_updates(pool: &PgPool, table: &str, changes: &[&str]) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn write_back_and_operation_locks_are_absent(pool: PgPool) -> Result<()> {
+    let remaining: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables
+         WHERE table_schema = current_schema() AND table_name IN (
+             'sched_assignment_record', 'production_assignment', 'production_assignment_operation',
+             'production_assignment_operation_employee', 'production_assignment_operation_equipment',
+             'production_execution_event_type', 'production_execution_event',
+             'production_execution_operation_employee', 'production_execution_operation_equipment')
+         UNION ALL
+         SELECT table_name || '.' || column_name FROM information_schema.columns
+         WHERE table_schema = current_schema() AND (table_name, column_name) IN (
+             ('sched_planning_control', 'applied_run_id'),
+             ('sched_run', 'respect_frozen_time_fence'),
+             ('sched_site_policy', 'frozen_time_fence_s'),
+             ('sched_work_order_operation_policy', 'locked'),
+             ('sched_order', 'captured_updated_at'), ('sched_order', 'captured_status_id'),
+             ('sched_order', 'captured_quantity'), ('sched_order', 'captured_built_quantity'),
+             ('sched_order', 'captured_ops_hash'), ('sched_order', 'captured_exec_count'))
+         UNION ALL
+         SELECT conname::text FROM pg_constraint
+         WHERE (conrelid = 'sched_order'::regclass AND conname = 'sched_order_capture')
+            OR (conrelid = 'sched_planning_control'::regclass AND conname = 'sched_control_applied_run_fk')",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert!(
+        remaining.is_empty(),
+        "unexpected schema objects: {remaining:?}"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn control_starts_with_one_empty_row(pool: PgPool) -> Result<()> {
     let rows: Vec<bool> = sqlx::query_scalar(
-        "SELECT singleton_key AND authoritative_run_id IS NULL AND applied_run_id IS NULL
+        "SELECT singleton_key AND authoritative_run_id IS NULL
                 AND next_admission_seq = 0 AND published_admission_seq = 0
          FROM sched_planning_control ORDER BY singleton_key",
     )
@@ -157,7 +190,6 @@ async fn resources_require_sites_and_unique_business_keys(pool: PgPool) -> Resul
         )
         .await;
     }
-    invalid_updates(&pool, "sched_site_policy", &["frozen_time_fence_s = -1"]).await;
     invalid_updates(
         &pool,
         "sched_resource",
@@ -303,6 +335,7 @@ async fn operation_policies_and_requirements_obey_the_same_limits(pool: PgPool) 
 async fn run_options_and_outcomes_match_the_run_type(pool: PgPool) -> Result<()> {
     for (simulation, status) in [
         (false, "completed"),
+        (false, "applied"),
         (false, "unknown"),
         (true, "published"),
         (true, "applied"),
@@ -463,6 +496,7 @@ async fn results_require_valid_types_quantities_intervals_and_run_links(
             "setup_s = -1",
             "run_s = -1",
             "late_s = -1",
+            "status = 'locked'",
             "status = 'unknown'",
         ],
     )
@@ -493,6 +527,11 @@ async fn results_require_valid_types_quantities_intervals_and_run_links(
     .await;
     invalid_updates(&pool, "sched_exception_message", &[
         "exception_type = 'unknown'",
+        "exception_type = 'locked_overlap'",
+        "exception_type = 'locked_precedence_violation'",
+        "exception_type = 'locked_material_violation'",
+        "exception_type = 'locked_capability_violation'",
+        "exception_type = 'locked_late'",
         "resource_id = (SELECT id FROM sched_resource), group_id = (SELECT id FROM sched_resource_group)",
     ]).await;
     rejects(&pool, UNIQUE,
