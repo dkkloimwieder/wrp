@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use mrp_core::{
     DemandOccurrence, DemandRef, EnabledSupply, ExtKey, HardAllocation, PlanningSnapshot,
-    PoolNodeKey, SupplyKind, SupplyRef, qty,
+    PoolNodeKey, SupplyRef, SupplyType, qty,
 };
 use rust_decimal::Decimal;
 use sqlx::PgConnection;
@@ -51,8 +51,11 @@ struct Line {
     demand_transfer_order_line_id: Option<Uuid>,
 }
 
-fn external(kind: SupplyKind, id: Uuid) -> SupplyRef {
-    SupplyRef::External { kind, id: key(id) }
+fn external(supply_type: SupplyType, id: Uuid) -> SupplyRef {
+    SupplyRef::External {
+        supply_type,
+        id: key(id),
+    }
 }
 
 impl Line {
@@ -62,13 +65,13 @@ impl Line {
                 inventory_id: ExtKey(id.clone()),
             })
         } else if let Some(id) = self.lock.supply_purchase_order_line_release_id {
-            Ok(external(SupplyKind::PurchaseOrderLineRelease, id))
+            Ok(external(SupplyType::PurchaseOrderLineRelease, id))
         } else if let Some(id) = self.supply_purchase_order_line_id {
-            Ok(external(SupplyKind::PurchaseOrderLine, id))
+            Ok(external(SupplyType::PurchaseOrderLine, id))
         } else if let Some(id) = self.supply_work_order_id {
-            Ok(external(SupplyKind::WorkOrder, id))
+            Ok(external(SupplyType::WorkOrder, id))
         } else if let Some(id) = self.supply_transfer_order_line_id {
-            Ok(external(SupplyKind::TransferInTransit, id))
+            Ok(external(SupplyType::TransferInTransit, id))
         } else {
             Err(error::unknown("allocation supply", self.lock.id))
         }
@@ -262,14 +265,14 @@ impl Reservations<'_> {
                 continue;
             }
             let id = SupplyRef::External {
-                kind: row.kind,
+                supply_type: row.supply_type,
                 id: row.id.clone(),
             };
             if let Some(date) = row.available_date
                 && date > snapshot.calc_horizon_date
                 && row
                     .fixed_receipt_date
-                    .is_some_and(|d| d >= snapshot.as_of_date)
+                    .is_some_and(|d| d >= snapshot.snapshot_date)
                 && supplies
                     .balances
                     .get(&id)
@@ -381,7 +384,7 @@ pub(super) async fn load(
     for row in &data.snapshot.supplies {
         supplies.insert(
             SupplyRef::External {
-                kind: row.kind,
+                supply_type: row.supply_type,
                 id: row.id.clone(),
             },
             &row.node,
@@ -403,12 +406,12 @@ pub(super) async fn load(
             && let Some(id) = row.supply_purchase_order_line_id
             && let Some(parts) = releases.purchases.remove(&id)
         {
-            let parent = external(SupplyKind::PurchaseOrderLine, id);
+            let parent = external(SupplyType::PurchaseOrderLine, id);
             supplies.schedule(
                 parent.clone(),
                 parts
                     .into_iter()
-                    .map(|r| external(SupplyKind::PurchaseOrderLineRelease, r))
+                    .map(|r| external(SupplyType::PurchaseOrderLineRelease, r))
                     .chain([parent]),
             );
         }
@@ -426,8 +429,8 @@ pub(super) async fn load(
             );
         }
         if let Some(id) = row.supply_transfer_order_line_id {
-            let transit = external(SupplyKind::TransferInTransit, id);
-            let awaiting = external(SupplyKind::TransferAwaitingDispatch, id);
+            let transit = external(SupplyType::TransferInTransit, id);
+            let awaiting = external(SupplyType::TransferAwaitingDispatch, id);
             supplies.schedule(transit.clone(), [transit, awaiting].into_iter());
         }
     }
@@ -502,7 +505,7 @@ pub(super) async fn load(
     }
     for row in &mut data.snapshot.supplies {
         let id = SupplyRef::External {
-            kind: row.kind,
+            supply_type: row.supply_type,
             id: row.id.clone(),
         };
         if let Some(&reserved) = future_receipts.get(&id) {

@@ -4,7 +4,7 @@ use common::planning::Policy;
 use common::{Fixture, at, snapshot_at};
 use mrp_core::fixture::day;
 use mrp_core::{
-    DemandRef, EnabledSupply, ExtKey, OrderType, PoolNodeKey, SupplyKind, SupplyRef, plan,
+    DemandRef, EnabledSupply, ExtKey, OrderType, PoolNodeKey, SupplyRef, SupplyType, plan,
 };
 use rust_decimal::Decimal;
 use sqlx::PgPool;
@@ -75,18 +75,18 @@ async fn closed_releases_absorb_first_then_open_releases_then_residual(pool: PgP
         s.supplies.iter().map(|r| r.remaining_qty).sum::<Decimal>(),
         Decimal::from(70)
     );
-    for (row, (kind, id, qty, due, usable)) in s.supplies.iter().zip([
-        (SupplyKind::PurchaseOrderLineRelease, p2, 30, 4, 7),
-        (SupplyKind::PurchaseOrderLineRelease, p3, 30, 7, 8),
-        (SupplyKind::PurchaseOrderLine, purchase, 10, 10, 11),
+    for (row, (supply_type, id, qty, due, usable)) in s.supplies.iter().zip([
+        (SupplyType::PurchaseOrderLineRelease, p2, 30, 4, 7),
+        (SupplyType::PurchaseOrderLineRelease, p3, 30, 7, 8),
+        (SupplyType::PurchaseOrderLine, purchase, 10, 10, 11),
     ]) {
-        assert_eq!(row.kind, kind);
+        assert_eq!(row.supply_type, supply_type);
         assert_eq!(row.id, key(id));
         assert_eq!(row.node, node(&f, item));
         assert_eq!(row.remaining_qty, qty.into());
         assert_eq!(row.fixed_receipt_date, Some(day(due)));
         assert_eq!(row.available_date, Some(day(usable)));
-        assert_eq!(row.revised_eta, None);
+        assert_eq!(row.revised_eta_date, None);
     }
     assert_eq!(s.demands.len(), 3);
     for (row, (reference, qty, due)) in s.demands.iter().zip([
@@ -138,7 +138,10 @@ async fn same_day_releases_absorb_receipts_in_timestamp_order(pool: PgPool) -> T
 
     let s = extract(&pool, &options()).await?.snapshot;
     assert_eq!(s.supplies.len(), 1);
-    assert_eq!(s.supplies[0].kind, SupplyKind::PurchaseOrderLineRelease);
+    assert_eq!(
+        s.supplies[0].supply_type,
+        SupplyType::PurchaseOrderLineRelease
+    );
     assert_eq!(s.supplies[0].id, key(afternoon));
     assert_eq!(s.supplies[0].remaining_qty, 5.into());
     Ok(())
@@ -234,8 +237,8 @@ async fn custom_open_purchase_release_can_be_planned_and_received(pool: PgPool) 
     let before = extract(&pool, &options()).await?.snapshot;
     assert_eq!(before.supplies.len(), 1);
     assert_eq!(
-        before.supplies[0].kind,
-        SupplyKind::PurchaseOrderLineRelease
+        before.supplies[0].supply_type,
+        SupplyType::PurchaseOrderLineRelease
     );
     assert_eq!(before.supplies[0].id, key(release));
     assert_eq!(before.supplies[0].remaining_qty, 5.into());
@@ -341,7 +344,7 @@ async fn row_01_wait_for_the_earlier_receipt(pool: PgPool) -> TestResult {
     assert_eq!(
         peg.supply,
         SupplyRef::External {
-            kind: SupplyKind::PurchaseOrderLine,
+            supply_type: SupplyType::PurchaseOrderLine,
             id: key(purchase)
         }
     );
@@ -377,7 +380,7 @@ async fn delivery_before_dispatch_warns_and_leaves_duration_unknown(pool: PgPool
     let result = extract(&pool, &options()).await?;
     assert_eq!(result.snapshot.supplies.len(), 1);
     let leg = &result.snapshot.supplies[0];
-    assert_eq!(leg.kind, SupplyKind::TransferAwaitingDispatch);
+    assert_eq!(leg.supply_type, SupplyType::TransferAwaitingDispatch);
     assert_eq!(leg.id, key(line));
     assert_eq!(leg.remaining_run_days, None);
     assert_eq!(result.warnings.len(), 1);
@@ -407,12 +410,12 @@ async fn row_12_only_undispatched_stock_needs_origin_supply(pool: PgPool) -> Tes
         assert_eq!(leg.available_date, Some(day(8)));
     }
     let transit = &s.supplies[0];
-    assert_eq!(transit.kind, SupplyKind::TransferInTransit);
+    assert_eq!(transit.supply_type, SupplyType::TransferInTransit);
     assert_eq!(transit.remaining_qty, 35.into());
     assert_eq!(transit.start_date, None);
     assert_eq!(transit.remaining_run_days, None);
     let awaiting = &s.supplies[1];
-    assert_eq!(awaiting.kind, SupplyKind::TransferAwaitingDispatch);
+    assert_eq!(awaiting.supply_type, SupplyType::TransferAwaitingDispatch);
     assert_eq!(awaiting.remaining_qty, 40.into());
     assert_eq!(awaiting.start_date, Some(day(4)));
     assert_eq!(awaiting.remaining_run_days, Some(3));
@@ -446,7 +449,7 @@ async fn partial_transfer_receipts_missing_dates_and_dispatch_horizon(pool: PgPo
     assert_eq!(s.supplies.len(), 3);
     let mut legs = s.supplies.iter().filter(|r| r.id == key(line));
     let transit = legs.next().ok_or("missing transit")?;
-    assert_eq!(transit.kind, SupplyKind::TransferInTransit);
+    assert_eq!(transit.supply_type, SupplyType::TransferInTransit);
     assert_eq!(transit.remaining_qty, 12.into());
     let awaiting = legs.next().ok_or("missing dispatch")?;
     assert_eq!(awaiting.remaining_qty, 24.into());
@@ -461,10 +464,10 @@ async fn partial_transfer_receipts_missing_dates_and_dispatch_horizon(pool: PgPo
 }
 
 // Seed a frozen Friday-to-Tuesday order with one day of processing.
-async fn commitment(f: &Fixture, source: Uuid, status: &str) -> sqlx::Result<Uuid> {
+async fn firm_planned_order(f: &Fixture, source: Uuid, status: &str) -> sqlx::Result<Uuid> {
     sqlx::query_scalar(
-        "INSERT INTO mrp_commitment
-             (id, origin_run_id, origin_proposal_id, item_id, site_location_id, demand_pool_id,
+        "INSERT INTO mrp_firm_planned_order
+             (id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
               item_source_id, order_type, vendor_id, src_site_location_id, bom_id, bom_revision_id,
               quantity, release_date, receipt_date, available_date, status, converted_order_id)
          SELECT uuidv7(), uuidv7(), uuidv7(), item_id, site_location_id, $2, id,
@@ -486,8 +489,9 @@ async fn frozen_line(
     need: i32,
 ) -> sqlx::Result<Uuid> {
     sqlx::query_scalar(
-        "INSERT INTO mrp_commitment_line
-             (id, commitment_id, line_number, line_kind, item_id, site_location_id, demand_pool_id,
+        "INSERT INTO mrp_firm_planned_order_line
+             (id, firm_planned_order_id, line_number, line_type, item_id,
+              site_location_id, demand_pool_id,
               bom_operation_line_id, quantity, need_date)
          VALUES (uuidv7(), $1, $2, $3, $4, $5, $6, $7, 5, $8) RETURNING id",
     )
@@ -528,9 +532,9 @@ async fn only_firmed_orders_and_their_frozen_inputs_survive(pool: PgPool) -> Tes
     .fetch_one(&pool)
     .await?;
 
-    let work = commitment(&dest, make, "firmed").await?;
-    let purchase = commitment(&dest, buy, "firmed").await?;
-    let movement = commitment(&dest, transfer, "firmed").await?;
+    let work = firm_planned_order(&dest, make, "firmed").await?;
+    let purchase = firm_planned_order(&dest, buy, "firmed").await?;
+    let movement = firm_planned_order(&dest, transfer, "firmed").await?;
     let mut expected = Vec::new();
     for n in [1, 2] {
         let input = frozen_line(&dest, work, n, motor, Some(component), 4).await?;
@@ -540,13 +544,13 @@ async fn only_firmed_orders_and_their_frozen_inputs_survive(pool: PgPool) -> Tes
     }
     frozen_line(&dest, work, 3, motor, Some(component), 300).await?;
     for status in ["converted", "cancelled"] {
-        let retired = commitment(&dest, make, status).await?;
+        let retired = firm_planned_order(&dest, make, status).await?;
         frozen_line(&dest, retired, 1, motor, Some(component), 4).await?;
     }
 
     let s = extract(&pool, &options()).await?.snapshot;
     assert_eq!(s.supplies.len(), 3);
-    for (id, item, kind, days, origin) in [
+    for (id, item, order_type, days, origin) in [
         (work, assembly, OrderType::Work, Some(2), None),
         (
             movement,
@@ -561,10 +565,10 @@ async fn only_firmed_orders_and_their_frozen_inputs_survive(pool: PgPool) -> Tes
             .supplies
             .iter()
             .find(|r| r.id == key(id))
-            .ok_or("missing commitment")?;
-        assert_eq!(row.kind, SupplyKind::Commitment);
+            .ok_or("missing firm planned order")?;
+        assert_eq!(row.supply_type, SupplyType::FirmPlannedOrder);
         assert_eq!(row.node, node(&dest, item));
-        assert_eq!(row.commitment_order_type, Some(kind));
+        assert_eq!(row.firm_planned_order_type, Some(order_type));
         assert_eq!(row.src_site_location_id, origin);
         assert_eq!(row.remaining_qty, 10.into());
         assert_eq!(row.start_date, Some(day(4)));
@@ -578,7 +582,7 @@ async fn only_firmed_orders_and_their_frozen_inputs_survive(pool: PgPool) -> Tes
         let row = s
             .demands
             .iter()
-            .find(|r| r.demand == DemandRef::CommitmentLine(key(id)))
+            .find(|r| r.demand == DemandRef::FirmPlannedOrderLine(key(id)))
             .ok_or("missing frozen input")?;
         assert_eq!(row.node, node);
         assert_eq!(row.need_date, day(4));
@@ -586,7 +590,7 @@ async fn only_firmed_orders_and_their_frozen_inputs_survive(pool: PgPool) -> Tes
         assert_eq!(row.bom_operation_line_id, lineage);
         assert_eq!(
             row.enables_supply,
-            Some(EnabledSupply::Commitment(key(parent)))
+            Some(EnabledSupply::FirmPlannedOrder(key(parent)))
         );
     }
     plan(&s)?;
@@ -594,7 +598,9 @@ async fn only_firmed_orders_and_their_frozen_inputs_survive(pool: PgPool) -> Tes
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn first_commitment_line_gets_the_motor_for_both_uuid_orders(pool: PgPool) -> TestResult {
+async fn first_firm_planned_order_line_gets_the_motor_for_both_uuid_orders(
+    pool: PgPool,
+) -> TestResult {
     let f = Fixture::new(pool.clone()).await?;
     let assembly = f.item("assembly").await?;
     let motor = f.item("motor").await?;
@@ -603,13 +609,13 @@ async fn first_commitment_line_gets_the_motor_for_both_uuid_orders(pool: PgPool)
     let bom = f.bom("bom", assembly).await?;
     let component = f.component(bom, 1, motor, 1, 0).await?;
     let make = f.make(assembly, bom, 4).await?;
-    let work = commitment(&f, make, "firmed").await?;
+    let work = firm_planned_order(&f, make, "firmed").await?;
     let low = Uuid::from_u128(1);
     let high = Uuid::from_u128(2);
     for (first, second) in [(low, high), (high, low)] {
         sqlx::query(
-            "INSERT INTO mrp_commitment_line
-                 (id, commitment_id, line_number, line_kind, item_id, site_location_id,
+            "INSERT INTO mrp_firm_planned_order_line
+                 (id, firm_planned_order_id, line_number, line_type, item_id, site_location_id,
                   demand_pool_id, bom_operation_line_id, quantity, need_date)
              VALUES ($1, $3, 1, 'component', $4, $5, $6, $7, 1, $8),
                     ($2, $3, 2, 'component', $4, $5, $6, $7, 1, $8)",
@@ -640,11 +646,11 @@ async fn first_commitment_line_gets_the_motor_for_both_uuid_orders(pool: PgPool)
             .ok_or("missing pegged requirement")?;
         assert_eq!(
             requirement.demand,
-            DemandRef::CommitmentLine(key(first)),
+            DemandRef::FirmPlannedOrderLine(key(first)),
             "line 1 must get the motor"
         );
 
-        sqlx::query("DELETE FROM mrp_commitment_line WHERE commitment_id = $1")
+        sqlx::query("DELETE FROM mrp_firm_planned_order_line WHERE firm_planned_order_id = $1")
             .bind(work)
             .execute(&pool)
             .await?;

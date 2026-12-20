@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use mrp_core::{
     DemandRef, ExtKey, LotSizingRule, PlanningMethod, PlanningSnapshot, SafetyStockPolicy,
-    SourceType, SupplyKind,
+    SourceType, SupplyType,
     fixture::{SnapshotBuilder, day},
     plan,
 };
@@ -178,7 +178,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let jobs = s
         .supplies
         .iter()
-        .filter(|r| r.kind == SupplyKind::WorkOrder)
+        .filter(|r| r.supply_type == SupplyType::WorkOrder)
         .count();
     println!(
         "policies={} BOMs={} transfer_routes={transfers}",

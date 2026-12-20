@@ -2,7 +2,7 @@ use rust_decimal::Decimal;
 
 use super::{assert_coverage, project, requirement};
 use crate::{
-    Action, OrderType, PlanError, PlanningMethod, PlanningResult, PlanningSnapshot, SupplyRef,
+    ActionType, OrderType, PlanError, PlanningMethod, PlanningResult, PlanningSnapshot, SupplyRef,
     fixture::{SnapshotBuilder, day},
     graph, net, propagate, qty,
     schedule::CalendarIndex,
@@ -40,7 +40,7 @@ fn row_07_unavailable_job_leaves_its_six_pegged_units_uncovered() -> Result<(), 
 }
 
 #[test]
-fn row_08_blocked_reservation_prevents_replacement() -> Result<(), PlanError> {
+fn row_08_blocked_allocation_prevents_replacement() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("part");
     b.buy(&item, 5);
@@ -52,7 +52,9 @@ fn row_08_blocked_reservation_prevents_replacement() -> Result<(), PlanError> {
     let result = project(&b.build())?;
     assert!(result.planned_orders.is_empty());
     assert_eq!(
-        result.actions_by_kind(Action::BlockedReservation).count(),
+        result
+            .actions_by_type(ActionType::BlockedAllocation)
+            .count(),
         1
     );
     assert_coverage(requirement(&result, &sale), [4, 0, 6], None, true);
@@ -73,7 +75,7 @@ fn row_08_overdue_unreserved_purchase_is_replaced_on_day_five() -> Result<(), Pl
     assert_eq!(result.planned_orders[0].quantity, 6.into());
     assert_eq!(
         result
-            .actions_by_kind(Action::ReviewDisplacedReceipt)
+            .actions_by_type(ActionType::ReviewDisplacedReceipt)
             .count(),
         1
     );
@@ -91,13 +93,16 @@ fn row_15_engineering_hold_keeps_the_unassigned_four_at_risk() -> Result<(), Pla
     snapshot.policies[0].requires_engineering_def = true;
 
     let result = project(&snapshot)?;
-    assert_eq!(result.actions_by_kind(Action::EngineeringHold).count(), 1);
+    assert_eq!(
+        result.actions_by_type(ActionType::EngineeringHold).count(),
+        1
+    );
     assert_coverage(requirement(&result, &sale), [6, 0, 4], None, true);
     Ok(())
 }
 
 #[test]
-fn reserved_and_split_free_stock_cover_the_sale_as_of_today() -> Result<(), PlanError> {
+fn reserved_and_split_free_stock_cover_the_sale_on_the_snapshot_date() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("part");
     b.buy(&item, 4);
@@ -247,7 +252,7 @@ impl Generator {
         }
         let job = b.work_order(&machine, 1 + self.below(3), 0, 2, Some(2));
         b.work_order_input(&job, &wire, 1 + self.below(6), 0);
-        b.commitment(
+        b.firm_planned_order(
             &motor,
             1 + self.below(4),
             i32::from(self.below(7)),
@@ -367,10 +372,10 @@ fn check_supply_bounds(
                         .find(|row| &row.inventory_id == inventory_id)
                         .map(|row| row.quantity)
                 }),
-            SupplyRef::External { kind, id } => snapshot
+            SupplyRef::External { supply_type, id } => snapshot
                 .supplies
                 .iter()
-                .find(|row| row.kind == *kind && &row.id == id)
+                .find(|row| row.supply_type == *supply_type && &row.id == id)
                 .map(|row| row.remaining_qty),
             SupplyRef::Planned(id) => result
                 .planned_orders

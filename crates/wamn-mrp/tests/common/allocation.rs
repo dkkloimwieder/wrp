@@ -30,7 +30,7 @@ pub enum Demand {
 }
 
 impl Fixture {
-    /// Creates an active order commitment at the current site.
+    /// Creates an active allocation with type `order_commit` at the current site.
     pub async fn allocation(&self, label: &str) -> Result<Uuid> {
         sqlx::query_scalar(
             "INSERT INTO allocation (number, site_location_id, type_id, status_id, created_at)

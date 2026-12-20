@@ -6,9 +6,9 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use crate::{
-    Action, ActionMessage, ActionTarget, EnabledSupply, ItemSource, OrderType, Pegging, PlanError,
-    PlannedOrder, PlanningResult, PlanningSnapshot, PoolNodeKey, ReqId, Requirement, SourceType,
-    SupplyKind, SupplyOccurrence, SupplyRef, net, qty,
+    ActionMessage, ActionTarget, ActionType, EnabledSupply, ItemSource, OrderType, Pegging,
+    PlanError, PlannedOrder, PlanningResult, PlanningSnapshot, PoolNodeKey, ReqId, Requirement,
+    SourceType, SupplyOccurrence, SupplyRef, SupplyType, net, qty,
     schedule::{CalendarIndex, add_gr_days, add_run_days},
 };
 
@@ -78,14 +78,14 @@ struct Supply<'a> {
 }
 
 fn enabled_key(enabled: &EnabledSupply) -> SupplyRef {
-    let (kind, id) = match enabled {
-        EnabledSupply::WorkOrder(id) => (SupplyKind::WorkOrder, id),
-        EnabledSupply::TransferAwaitingDispatch(id) => (SupplyKind::TransferAwaitingDispatch, id),
-        EnabledSupply::Commitment(id) => (SupplyKind::Commitment, id),
+    let (supply_type, id) = match enabled {
+        EnabledSupply::WorkOrder(id) => (SupplyType::WorkOrder, id),
+        EnabledSupply::TransferAwaitingDispatch(id) => (SupplyType::TransferAwaitingDispatch, id),
+        EnabledSupply::FirmPlannedOrder(id) => (SupplyType::FirmPlannedOrder, id),
         EnabledSupply::PlannedOrder(id) => return SupplyRef::Planned(*id),
     };
     SupplyRef::External {
-        kind,
+        supply_type,
         id: id.clone(),
     }
 }
@@ -122,7 +122,7 @@ fn index<'a>(
     for receipt in &snapshot.supplies {
         if sites.contains(&receipt.node.site_location_id) {
             let key = SupplyRef::External {
-                kind: receipt.kind,
+                supply_type: receipt.supply_type,
                 id: receipt.id.clone(),
             };
             supplies.insert(
@@ -203,7 +203,7 @@ pub(crate) fn run(
     let (dates, actions) = walk(
         &dependencies,
         &result.peggings,
-        snapshot.as_of_date,
+        snapshot.snapshot_date,
         calendars,
     )?;
     let assignments = dependencies.assignments;
@@ -228,7 +228,7 @@ pub(crate) fn run(
             let projected = peg_date(peg, &dates);
             peg.effective_avail_date = projected.date();
             peg.supply_uncertain = projected == Projected::Unknown;
-            peg.is_late = projected.date().is_some_and(|d| d > row.need_date);
+            peg.late = projected.date().is_some_and(|d| d > row.need_date);
         }
     }
     reconcile::run(snapshot, result, &assignments)?;
@@ -247,7 +247,7 @@ pub(crate) fn run(
 fn walk(
     dependencies: &Dependencies<'_>,
     pegs: &[Pegging],
-    as_of: NaiveDate,
+    snapshot_date: NaiveDate,
     calendars: &CalendarIndex<'_>,
 ) -> Result<(Dates, Vec<ActionMessage>), PlanError> {
     enum Step<'a> {
@@ -311,7 +311,7 @@ fn walk(
                         .inputs
                         .iter()
                         .map(|row| (row.need_date, assignments[&row.id].coverage(pegs, &dates)));
-                    let projected = supply.timing.project(inputs, as_of, calendars)?;
+                    let projected = supply.timing.project(inputs, snapshot_date, calendars)?;
                     // Only dependent supplies can have a late component.
                     if !supply.inputs.is_empty() && supply.timing.late_or_unknown(projected) {
                         delayed.insert(key);
@@ -327,7 +327,7 @@ fn walk(
         let timing = &supplies[key].timing;
         let item = &timing.node().item_id.0;
         actions.push(timing.message(
-            Action::DependencyCycle,
+            ActionType::DependencyCycle,
             None,
             format!("A dependency cycle through item {via} blocks item {item}."),
         ));
@@ -339,7 +339,7 @@ fn walk(
         let reason = match (date, timing) {
             (Some(day), _) => format!("Item {item} is projected to be available late on {day}."),
             (None, Timing::Existing(receipt))
-                if net::receipt_timing(receipt, as_of, calendars)?.1 =>
+                if net::receipt_timing(receipt, snapshot_date, calendars)?.1 =>
             {
                 let key = if receipt.durable_key.is_empty() {
                     &receipt.id.0
@@ -350,7 +350,7 @@ fn walk(
             }
             (None, _) => format!("An input prevents a reliable availability date for item {item}."),
         };
-        actions.push(timing.message(Action::LateComponent, date, reason));
+        actions.push(timing.message(ActionType::LateComponent, date, reason));
     }
     Ok((dates, actions))
 }
@@ -380,7 +380,7 @@ impl Timing<'_> {
 
     fn message(
         &self,
-        action: Action,
+        action_type: ActionType,
         suggested_date: Option<NaiveDate>,
         reason: String,
     ) -> ActionMessage {
@@ -391,7 +391,7 @@ impl Timing<'_> {
         ActionMessage {
             node: self.node().clone(),
             target,
-            action,
+            action_type,
             scheduled_date: self.nominal_date(),
             suggested_date,
             scheduled_qty: Some(quantity),
@@ -403,7 +403,7 @@ impl Timing<'_> {
     fn project(
         &self,
         inputs: impl ExactSizeIterator<Item = (NaiveDate, Projected)>,
-        as_of: NaiveDate,
+        snapshot_date: NaiveDate,
         calendars: &CalendarIndex<'_>,
     ) -> Result<Projected, PlanError> {
         match self {
@@ -426,21 +426,21 @@ impl Timing<'_> {
                 ))
             }
             Self::Existing(receipt) => {
-                let (date, uncertain) = net::receipt_timing(receipt, as_of, calendars)?;
+                let (date, uncertain) = net::receipt_timing(receipt, snapshot_date, calendars)?;
                 if uncertain {
                     return Ok(Projected::Unknown);
                 }
                 // Work needs production time even without materials, before and after conversion.
-                let work = receipt.kind == SupplyKind::WorkOrder
-                    || (receipt.kind == SupplyKind::Commitment
-                        && receipt.commitment_order_type == Some(OrderType::Work));
+                let work = receipt.supply_type == SupplyType::WorkOrder
+                    || (receipt.supply_type == SupplyType::FirmPlannedOrder
+                        && receipt.firm_planned_order_type == Some(OrderType::Work));
                 if inputs.len() == 0 && (!work || receipt.remaining_run_days.is_none()) {
                     return Ok(date.map_or(Projected::Unknown, Projected::On));
                 }
                 // Keep the original floor and honor a later revised ETA so propagation
                 // never promises availability earlier than netting did.
                 let floor = receipt.available_date.max(date);
-                existing(receipt, floor, inputs, as_of, calendars)
+                existing(receipt, floor, inputs, snapshot_date, calendars)
             }
         }
     }
@@ -450,22 +450,24 @@ fn existing(
     receipt: &SupplyOccurrence,
     floor: Option<NaiveDate>,
     inputs: impl Iterator<Item = (NaiveDate, Projected)>,
-    as_of: NaiveDate,
+    snapshot_date: NaiveDate,
     calendars: &CalendarIndex<'_>,
 ) -> Result<Projected, PlanError> {
-    let order_type = match receipt.kind {
-        SupplyKind::WorkOrder => OrderType::Work,
-        SupplyKind::TransferAwaitingDispatch => OrderType::Transfer,
-        SupplyKind::Commitment => {
-            let Some(kind) = receipt.commitment_order_type else {
+    let order_type = match receipt.supply_type {
+        SupplyType::WorkOrder => OrderType::Work,
+        SupplyType::TransferAwaitingDispatch => OrderType::Transfer,
+        SupplyType::FirmPlannedOrder => {
+            let Some(order_type) = receipt.firm_planned_order_type else {
                 return Ok(Projected::Unknown);
             };
-            kind
+            order_type
         }
-        _ => unreachable!("only jobs, dispatches and commitments can have inputs: {receipt:?}"),
+        _ => unreachable!(
+            "only jobs, dispatches and firm planned orders can have inputs: {receipt:?}"
+        ),
     };
     let dest = &receipt.node.site_location_id;
-    let (kind, origin) = match order_type {
+    let (source_type, origin) = match order_type {
         OrderType::Work => (SourceType::Make, dest),
         OrderType::Purchase => (SourceType::Buy, dest),
         OrderType::Transfer => {
@@ -476,17 +478,22 @@ fn existing(
         }
     };
     let release = calendars.site(origin)?;
-    let start = release.next_working_day(receipt.start_date.unwrap_or(as_of).max(as_of))?;
+    let start = release.next_working_day(
+        receipt
+            .start_date
+            .unwrap_or(snapshot_date)
+            .max(snapshot_date),
+    )?;
     let mut ready = start;
     let mut delay = 0;
     for (need, coverage) in inputs {
         let available = match coverage {
             Projected::Unknown => return Ok(Projected::Unknown),
             // Stock pegs stay undated, but their projected coverage starts on Day 0.
-            Projected::Immediate => as_of,
+            Projected::Immediate => snapshot_date,
             Projected::On(date) => date,
         };
-        if receipt.kind != SupplyKind::WorkOrder {
+        if receipt.supply_type != SupplyType::WorkOrder {
             ready = ready.max(available);
         } else if available > need {
             // An operation can start partway through the job. Count only
@@ -507,7 +514,7 @@ fn existing(
             .map_or(Projected::Unknown, Projected::On));
     };
     let destination = calendars.site(dest)?;
-    let mut arrival = add_run_days(kind, &release, &destination, ready, days)?;
+    let mut arrival = add_run_days(source_type, &release, &destination, ready, days)?;
     if delay > 0 {
         // The attainable start may already account for some of the delay.
         let scheduled = receipt.fixed_receipt_date.unwrap_or(arrival);

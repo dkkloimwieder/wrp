@@ -8,8 +8,8 @@ use rust_decimal::Decimal;
 
 use crate::{
     BomComponentLine, DemandRef, EnabledSupply, ExtKey, ItemPlanningPolicy, ItemSource, PlanError,
-    PlanningMethod, PlanningResult, PlanningSnapshot, PoolNodeKey, ProposalId, ReqId, Requirement,
-    SafetyStockPolicy, SupplyOccurrence, SupplyRef,
+    PlannedOrderId, PlanningMethod, PlanningResult, PlanningSnapshot, PoolNodeKey, ReqId,
+    Requirement, SafetyStockPolicy, SupplyOccurrence, SupplyRef,
     graph::{self, SourcingGraph},
     schedule::CalendarIndex,
 };
@@ -29,14 +29,14 @@ pub(crate) use state::receipt_timing;
 /// Run-local output and the pools still waiting for their parents to finish.
 #[derive(Debug)]
 struct PlanState<'a> {
-    as_of_date: NaiveDate,
+    snapshot_date: NaiveDate,
     calc_horizon_date: NaiveDate,
     pending: state::PendingNodes<'a>,
     retained_orders: BTreeSet<EnabledSupply>,
     result: PlanningResult,
     requirement_keys: BTreeMap<ReqId, String>,
     next_requirement: ReqId,
-    next_proposal: ProposalId,
+    next_planned_order: PlannedOrderId,
 }
 
 /// Item and site lookups shared by netting and explosion.
@@ -233,7 +233,7 @@ pub(crate) fn run<'a>(
 }
 
 // Until snapshot links are resolved at the end of the run, only phantom children
-// have a parent ID. Proposal references are never valid snapshot demand keys.
+// have a parent ID. Planned order references are never valid snapshot demand keys.
 fn is_snapshot_requirement(row: &Requirement) -> bool {
     row.parent_requirement_id.is_none()
         && !matches!(
@@ -250,7 +250,7 @@ impl<'a> PlanState<'a> {
     ) -> Result<Self, PlanError> {
         let (pending, retained_orders) = state::group(snapshot, graph, calendars)?;
         Ok(Self {
-            as_of_date: snapshot.as_of_date,
+            snapshot_date: snapshot.snapshot_date,
             calc_horizon_date: snapshot.calc_horizon_date,
             pending,
             retained_orders,
@@ -262,7 +262,7 @@ impl<'a> PlanState<'a> {
                 actions: Vec::new(),
             },
             next_requirement: ReqId(1),
-            next_proposal: ProposalId(1),
+            next_planned_order: PlannedOrderId(1),
         })
     }
 
@@ -275,7 +275,7 @@ impl<'a> PlanState<'a> {
         pool.sort_demands();
         forecast::consume(&mut pool.demands, policy)?;
         let first_bucket = self
-            .as_of_date
+            .snapshot_date
             .checked_sub_days(Days::new(policy.forecast_consume_back_days.into()))
             .unwrap_or(NaiveDate::MIN);
         let forecast_window = first_bucket..=self.calc_horizon_date;
@@ -387,8 +387,8 @@ mod tests {
 
     use super::{run, state};
     use crate::{
-        Action, DemandRef, ExtKey, NodeKey, OpeningStock, PlanError, PlanningResult,
-        PlanningSnapshot, PoolNodeKey, ProposalId, ReqId, SafetyStockPolicy, TriggerKind,
+        ActionType, DemandRef, ExtKey, NodeKey, OpeningStock, PlanError, PlannedOrderId,
+        PlanningResult, PlanningSnapshot, PoolNodeKey, ReqId, SafetyStockPolicy, TriggerType,
         fixture::{SnapshotBuilder, day},
         graph, qty,
         schedule::CalendarIndex,
@@ -472,18 +472,18 @@ mod tests {
             );
         }
         let refills: Vec<_> = result
-            .proposals(&motor)
-            .map(|lot| (lot.trigger_kind, lot.available_date, lot.quantity))
+            .planned_orders_for_node(&motor)
+            .map(|lot| (lot.trigger_type, lot.available_date, lot.quantity))
             .collect();
         assert_eq!(
             refills,
             [(
-                TriggerKind::SafetyStockRefill,
+                TriggerType::SafetyStockRefill,
                 day(ordinary_day),
                 Decimal::ONE
             )]
         );
-        assert_eq!(result.actions_by_kind(Action::Shortage).count(), 0);
+        assert_eq!(result.actions_by_type(ActionType::Shortage).count(), 0);
         Ok(())
     }
 
@@ -562,7 +562,7 @@ mod tests {
         let assignments: Vec<_> = result
             .peggings
             .iter()
-            .filter(|p| p.allocation_kind == crate::AllocationKind::Hard)
+            .filter(|p| p.pegging_type == crate::PeggingType::Hard)
             .map(|p| (p.requirement_id, &p.supply))
             .collect();
         assert_eq!(
@@ -572,14 +572,18 @@ mod tests {
         assert_eq!(result.planned_orders.len(), 1);
         assert_eq!(result.planned_orders[0].node, child);
         assert_eq!(
-            result.actions.iter().map(|a| a.action).collect::<Vec<_>>(),
+            result
+                .actions
+                .iter()
+                .map(|a| a.action_type)
+                .collect::<Vec<_>>(),
             [
-                Action::BlockedReservation,
-                Action::ExcessWithinHorizon,
-                Action::BlockedReservation,
-                Action::ExcessWithinHorizon,
-                Action::PastDueRelease,
-                Action::Defer,
+                ActionType::BlockedAllocation,
+                ActionType::ExcessWithinHorizon,
+                ActionType::BlockedAllocation,
+                ActionType::ExcessWithinHorizon,
+                ActionType::PastDueRelease,
+                ActionType::RescheduleOut,
             ]
         );
         Ok(())
@@ -632,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_orders_free_stock_then_date_kind_and_key() -> Result<(), PlanError> {
+    fn queue_orders_free_stock_then_date_type_and_key() -> Result<(), PlanError> {
         let mut b = SnapshotBuilder::default();
         let item = b.item("part");
         b.buy(&item, 1);
@@ -654,7 +658,7 @@ mod tests {
     }
 
     #[test]
-    fn past_revised_eta_keeps_a_po_out_of_the_reorder_position() -> Result<(), PlanError> {
+    fn past_revised_eta_date_keeps_a_po_out_of_the_reorder_position() -> Result<(), PlanError> {
         let mut b = SnapshotBuilder::default();
         let item = b.item("gear");
         b.buy(&item, 1);
@@ -665,7 +669,7 @@ mod tests {
         policy.reorder_point_qty = Some(5.into());
         policy.lot_sizing_rule = crate::LotSizingRule::MinMax;
         policy.max_stock_qty = Some(12.into());
-        snapshot.supplies[0].revised_eta = Some(day(-1));
+        snapshot.supplies[0].revised_eta_date = Some(day(-1));
 
         let result = crate::plan(&snapshot)?;
         assert_eq!(result.planned_orders.len(), 1);
@@ -673,7 +677,7 @@ mod tests {
         assert!(pool(&grouped(&snapshot)?, &item).supplies[&po].uncertain);
 
         for eta in [0, 1] {
-            snapshot.supplies[0].revised_eta = Some(day(eta));
+            snapshot.supplies[0].revised_eta_date = Some(day(eta));
             assert!(!pool(&grouped(&snapshot)?, &item).supplies[&po].uncertain);
             assert!(crate::plan(&snapshot)?.planned_orders.is_empty());
         }
@@ -681,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_revised_eta_restores_an_overdue_po_to_the_queue() -> Result<(), PlanError> {
+    fn only_a_revised_eta_date_restores_an_overdue_po_to_the_queue() -> Result<(), PlanError> {
         let mut b = SnapshotBuilder::default();
         let weekdays = b.calendar(0b001_1111);
         let site = b.site(&weekdays);
@@ -692,7 +696,7 @@ mod tests {
         let undated = b.po(&item, 4, 1);
         let mut snapshot = b.build();
         snapshot.supplies[0].available_date = Some(day(1));
-        snapshot.supplies[1].revised_eta = Some(day(4)); // Friday
+        snapshot.supplies[1].revised_eta_date = Some(day(4)); // Friday
         snapshot.supplies[1].gr_processing_days = 1;
         snapshot.supplies[2].available_date = None;
 
@@ -793,7 +797,7 @@ mod tests {
         b.sale(&item, 2, 2);
         let mut pool = state::PoolState::default();
         for (mut demand, line) in b.build().demands.into_iter().zip(["b", "a"]) {
-            demand.demand = DemandRef::PlannedWorkOrder(ProposalId(1));
+            demand.demand = DemandRef::PlannedWorkOrder(PlannedOrderId(1));
             demand.bom_operation_line_id = Some(ExtKey(line.into()));
             pool.demands.push(demand.into());
         }

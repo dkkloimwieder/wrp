@@ -16,16 +16,17 @@ use wamn_mrp::test_util::{
     PublishOutcome, RunHandle, admit, complete_simulation, extract_for_run, fail, persist, publish,
 };
 use wamn_mrp::{
-    Error, ExtractOptions, PersistSummary, RunKind, RunOptions, RunStatus, accept_proposal,
-    convert_commitment, extract, run, set_planning_timezone, snapshot_file,
+    Error, ExtractOptions, PersistSummary, RunOptions, RunStatus, RunType,
+    convert_firm_planned_order, extract, firm_planned_order, run, set_planning_timezone,
+    snapshot_file,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-fn options(kind: RunKind) -> RunOptions {
+fn options(run_type: RunType) -> RunOptions {
     RunOptions {
         extract: ExtractOptions::new(snapshot_at()),
-        kind,
+        run_type,
         snapshot_uri: None,
     }
 }
@@ -44,8 +45,8 @@ async fn fixture(pool: &PgPool) -> sqlx::Result<()> {
     Ok(())
 }
 
-async fn ready(pool: &PgPool, kind: RunKind) -> TestResult<RunHandle> {
-    let handle = admit(pool, &options(kind)).await?;
+async fn ready(pool: &PgPool, run_type: RunType) -> TestResult<RunHandle> {
+    let handle = admit(pool, &options(run_type)).await?;
     let data = extract_for_run(pool, &handle).await?;
     persist(pool, &handle, &plan(&data.snapshot)?).await?;
     Ok(handle)
@@ -56,7 +57,7 @@ struct Control {
     authoritative_run_id: Option<Uuid>,
     published_admission_seq: i64,
     next_admission_seq: i64,
-    last_acceptance_seq: i64,
+    last_firming_seq: i64,
 }
 
 async fn control(pool: &PgPool) -> sqlx::Result<Control> {
@@ -87,17 +88,17 @@ fn assert_completed(row: &State, expected: &str) {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn timezone_change_after_admission_cannot_move_the_snapshot_day(pool: PgPool) -> TestResult {
-    let mut candidate = admit(&pool, &options(RunKind::Authoritative)).await?;
+    let mut candidate = admit(&pool, &options(RunType::Authoritative)).await?;
     let change = set_planning_timezone(&pool, "America/New_York").await;
     let data = extract_for_run(&pool, &candidate).await?;
-    assert_eq!(data.snapshot.as_of_date, day(0));
+    assert_eq!(data.snapshot.snapshot_date, day(0));
     assert!(change.is_err_and(|e| e.is_run_in_progress()));
     fail(&pool, &mut candidate, "cancelled").await?;
 
-    let simulation = admit(&pool, &options(RunKind::Simulation)).await?;
+    let simulation = admit(&pool, &options(RunType::Simulation)).await?;
     set_planning_timezone(&pool, "America/New_York").await?;
     let data = extract_for_run(&pool, &simulation).await?;
-    assert_eq!(data.snapshot.as_of_date, day(-1));
+    assert_eq!(data.snapshot.snapshot_date, day(-1));
     Ok(())
 }
 
@@ -110,7 +111,7 @@ async fn timezone_change_after_extraction_cannot_split_sale_and_receipt_dates(
     f.buy(item, 1).await?;
     f.sales_line(f.sales_order("sale").await?, 1, item, 1, 0, 1)
         .await?;
-    let opts = options(RunKind::Authoritative);
+    let opts = options(RunType::Authoritative);
     let mut candidate = admit(&pool, &opts).await?;
     let data = extract_for_run(&pool, &candidate).await?;
     let change = set_planning_timezone(&pool, "America/New_York").await;
@@ -120,13 +121,14 @@ async fn timezone_change_after_extraction_cannot_split_sale_and_receipt_dates(
         PublishOutcome::Published
     );
 
-    let proposal = sqlx::query_scalar("SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1")
-        .bind(candidate.run_id())
-        .fetch_one(&pool)
-        .await?;
-    let commitment = accept_proposal(&pool, proposal).await?;
-    assert_eq!(commitment.receipt_date, day(1));
-    convert_commitment(&pool, commitment.id).await?;
+    let planned_order =
+        sqlx::query_scalar("SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1")
+            .bind(candidate.run_id())
+            .fetch_one(&pool)
+            .await?;
+    let firm_planned_order = firm_planned_order(&pool, planned_order).await?;
+    assert_eq!(firm_planned_order.receipt_date, day(1));
+    convert_firm_planned_order(&pool, firm_planned_order.id).await?;
     let next = extract(&pool, &opts.extract).await?.snapshot;
     assert_eq!(
         (
@@ -144,7 +146,7 @@ async fn timezone_change_after_extraction_cannot_split_sale_and_receipt_dates(
 async fn first_publication_releases_the_lock_and_rejects_a_second_publish(
     pool: PgPool,
 ) -> TestResult {
-    let mut first = ready(&pool, RunKind::Authoritative).await?;
+    let mut first = ready(&pool, RunType::Authoritative).await?;
     assert_eq!(publish(&pool, &mut first).await?, PublishOutcome::Published);
     let after = control(&pool).await?;
     assert_eq!(after.authoritative_run_id, Some(first.run_id()));
@@ -159,7 +161,7 @@ async fn first_publication_releases_the_lock_and_rejects_a_second_publish(
     );
     assert_eq!(control(&pool).await?, after);
     assert_eq!(state(&pool, first.run_id()).await?, published);
-    let second = admit(&pool, &options(RunKind::Authoritative)).await?;
+    let second = admit(&pool, &options(RunType::Authoritative)).await?;
     assert_eq!(second.admission_seq(), 2);
     Ok(())
 }
@@ -169,7 +171,7 @@ async fn pipelines_supersede_without_changing_prior_output(pool: PgPool) -> Test
     fixture(&pool).await?;
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("first.json");
-    let mut opts = options(RunKind::Authoritative);
+    let mut opts = options(RunType::Authoritative);
     opts.snapshot_uri = Some(path.display().to_string());
     let first = run(&pool, &opts).await?;
     assert_eq!(first.status, RunStatus::Published);
@@ -207,13 +209,13 @@ async fn pipelines_supersede_without_changing_prior_output(pool: PgPool) -> Test
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn acceptance_after_extraction_keeps_the_prior_plan(pool: PgPool) -> TestResult {
+async fn firming_after_extraction_keeps_the_prior_plan(pool: PgPool) -> TestResult {
     fixture(&pool).await?;
-    let opts = options(RunKind::Authoritative);
+    let opts = options(RunType::Authoritative);
     let prior = run(&pool, &opts).await?;
     let mut candidate = admit(&pool, &opts).await?;
     let data = extract_for_run(&pool, &candidate).await?;
-    sqlx::query("UPDATE mrp_planning_control SET last_acceptance_seq = last_acceptance_seq + 1")
+    sqlx::query("UPDATE mrp_planning_control SET last_firming_seq = last_firming_seq + 1")
         .execute(&pool)
         .await?;
     persist(&pool, &candidate, &plan(&data.snapshot)?).await?;
@@ -229,24 +231,24 @@ async fn acceptance_after_extraction_keeps_the_prior_plan(pool: PgPool) -> TestR
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn publication_waits_for_acceptance_to_commit(pool: PgPool) -> TestResult {
-    let prior = run(&pool, &options(RunKind::Authoritative)).await?;
+async fn publication_waits_for_firming_to_commit(pool: PgPool) -> TestResult {
+    let prior = run(&pool, &options(RunType::Authoritative)).await?;
     let published = state(&pool, prior.run_id).await?;
     assert_completed(&published, "published");
-    let mut candidate = ready(&pool, RunKind::Authoritative).await?;
+    let mut candidate = ready(&pool, RunType::Authoritative).await?;
     let id = candidate.run_id();
 
-    let mut acceptance = pool.begin().await?;
+    let mut firming = pool.begin().await?;
     sqlx::query("SELECT * FROM mrp_planning_control WHERE singleton_key FOR UPDATE")
-        .execute(&mut *acceptance)
+        .execute(&mut *firming)
         .await?;
-    let accepted: Control = sqlx::query_as(
-        "UPDATE mrp_planning_control SET last_acceptance_seq = last_acceptance_seq + 1
+    let firmed: Control = sqlx::query_as(
+        "UPDATE mrp_planning_control SET last_firming_seq = last_firming_seq + 1
          WHERE singleton_key RETURNING *",
     )
-    .fetch_one(&mut *acceptance)
+    .fetch_one(&mut *firming)
     .await?;
-    assert_eq!(accepted.authoritative_run_id, Some(prior.run_id));
+    assert_eq!(firmed.authoritative_run_id, Some(prior.run_id));
 
     let publisher = pool.clone();
     let mut task = tokio::spawn(async move { publish(&publisher, &mut candidate).await });
@@ -258,14 +260,14 @@ async fn publication_waits_for_acceptance_to_commit(pool: PgPool) -> TestResult 
                  WHERE relation = 'mrp_planning_control'::regclass
                    AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
             )
-            .fetch_one(&mut *acceptance)
+            .fetch_one(&mut *firming)
             .await?;
             if blocked {
                 return Ok::<(), sqlx::Error>(());
             }
             assert!(
                 !task.is_finished(),
-                "publication finished before acceptance committed"
+                "publication finished before firming committed"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -276,19 +278,19 @@ async fn publication_waits_for_acceptance_to_commit(pool: PgPool) -> TestResult 
             .await
             .is_err()
     );
-    acceptance.commit().await?;
+    firming.commit().await?;
 
     let outcome = timeout(Duration::from_secs(10), task).await??;
     assert_eq!(outcome?, PublishOutcome::Stale);
     assert_completed(&state(&pool, id).await?, "stale");
-    assert_eq!(control(&pool).await?, accepted);
+    assert_eq!(control(&pool).await?, firmed);
     assert_eq!(state(&pool, prior.run_id).await?, published);
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn earlier_admission_cannot_supersede_a_later_publication(pool: PgPool) -> TestResult {
-    let mut earlier = ready(&pool, RunKind::Authoritative).await?;
+    let mut earlier = ready(&pool, RunType::Authoritative).await?;
     assert_eq!(earlier.admission_seq(), 1);
     let later = common::seed_later_publication(&pool, earlier.run_id()).await?;
     let before = control(&pool).await?;
@@ -306,7 +308,7 @@ async fn earlier_admission_cannot_supersede_a_later_publication(pool: PgPool) ->
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn equal_admission_number_is_stale(pool: PgPool) -> TestResult {
-    let mut candidate = ready(&pool, RunKind::Authoritative).await?;
+    let mut candidate = ready(&pool, RunType::Authoritative).await?;
     sqlx::query("UPDATE mrp_planning_control SET published_admission_seq = $1")
         .bind(candidate.admission_seq())
         .execute(&pool)
@@ -320,7 +322,7 @@ async fn equal_admission_number_is_stale(pool: PgPool) -> TestResult {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn incomplete_or_failed_run_cannot_publish(pool: PgPool) -> TestResult {
-    let opts = options(RunKind::Authoritative);
+    let opts = options(RunType::Authoritative);
     let mut handle = admit(&pool, &opts).await?;
     let before = control(&pool).await?;
     let running = state(&pool, handle.run_id()).await?;
@@ -355,15 +357,15 @@ async fn incomplete_or_failed_run_cannot_publish(pool: PgPool) -> TestResult {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn completion_checks_kind_and_requires_persisted_simulation(pool: PgPool) -> TestResult {
-    let mut active = ready(&pool, RunKind::Authoritative).await?;
+async fn completion_checks_type_and_requires_persisted_simulation(pool: PgPool) -> TestResult {
+    let mut active = ready(&pool, RunType::Authoritative).await?;
     let before = control(&pool).await?;
     assert!(
         complete_simulation(&pool, &mut active)
             .await
-            .is_err_and(|e| e.is_wrong_run_kind())
+            .is_err_and(|e| e.is_wrong_run_type())
     );
-    let mut sim = admit(&pool, &options(RunKind::Simulation)).await?;
+    let mut sim = admit(&pool, &options(RunType::Simulation)).await?;
     let running = state(&pool, sim.run_id()).await?;
     assert!(
         complete_simulation(&pool, &mut sim)
@@ -375,7 +377,7 @@ async fn completion_checks_kind_and_requires_persisted_simulation(pool: PgPool) 
     assert!(
         publish(&pool, &mut sim)
             .await
-            .is_err_and(|e| e.is_wrong_run_kind())
+            .is_err_and(|e| e.is_wrong_run_type())
     );
     assert_eq!(state(&pool, sim.run_id()).await?, running);
     complete_simulation(&pool, &mut sim).await?;
@@ -396,7 +398,7 @@ async fn completion_checks_kind_and_requires_persisted_simulation(pool: PgPool) 
 #[sqlx::test(migrations = "../../migrations")]
 async fn simulation_pipeline_finishes_while_control_is_locked(pool: PgPool) -> TestResult {
     fixture(&pool).await?;
-    let published = run(&pool, &options(RunKind::Authoritative)).await?;
+    let published = run(&pool, &options(RunType::Authoritative)).await?;
     let before = control(&pool).await?;
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT * FROM mrp_planning_control FOR UPDATE")
@@ -404,7 +406,7 @@ async fn simulation_pipeline_finishes_while_control_is_locked(pool: PgPool) -> T
         .await?;
     let sim = timeout(
         Duration::from_secs(10),
-        run(&pool, &options(RunKind::Simulation)),
+        run(&pool, &options(RunType::Simulation)),
     )
     .await??;
     tx.rollback().await?;
@@ -419,9 +421,9 @@ async fn simulation_pipeline_finishes_while_control_is_locked(pool: PgPool) -> T
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn failed_supersession_rolls_back_the_entire_publication(pool: PgPool) -> TestResult {
-    let opts = options(RunKind::Authoritative);
+    let opts = options(RunType::Authoritative);
     let prior = run(&pool, &opts).await?;
-    let mut candidate = ready(&pool, RunKind::Authoritative).await?;
+    let mut candidate = ready(&pool, RunType::Authoritative).await?;
     let before = control(&pool).await?;
     let published = state(&pool, prior.run_id).await?;
     let running = state(&pool, candidate.run_id()).await?;
@@ -475,7 +477,7 @@ async fn terminate_lock_session(pool: &PgPool) -> TestResult {
 async fn timezone_change_after_session_loss_prevents_obsolete_publication(
     pool: PgPool,
 ) -> TestResult {
-    let mut candidate = ready(&pool, RunKind::Authoritative).await?;
+    let mut candidate = ready(&pool, RunType::Authoritative).await?;
     terminate_lock_session(&pool).await?;
     set_planning_timezone(&pool, "America/New_York").await?;
     let outcome = publish(&pool, &mut candidate).await;
@@ -489,7 +491,7 @@ async fn timezone_change_after_session_loss_prevents_obsolete_publication(
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn lost_lock_session_does_not_mask_committed_publication(pool: PgPool) -> TestResult {
-    let mut candidate = ready(&pool, RunKind::Authoritative).await?;
+    let mut candidate = ready(&pool, RunType::Authoritative).await?;
     terminate_lock_session(&pool).await?;
     assert_eq!(
         publish(&pool, &mut candidate).await?,
@@ -504,7 +506,7 @@ async fn lost_lock_session_does_not_mask_committed_publication(pool: PgPool) -> 
 }
 
 async fn failed_pipeline(pool: &PgPool) -> TestResult<Error> {
-    let opts = options(RunKind::Authoritative);
+    let opts = options(RunType::Authoritative);
     let err = run(pool, &opts)
         .await
         .err()
@@ -539,7 +541,7 @@ async fn extraction_error_is_recorded_and_returned(pool: PgPool) -> TestResult {
 async fn hard_safety_stock_persists_a_node_shortage_and_firms_one_refill(
     pool: PgPool,
 ) -> TestResult {
-    use mrp_core::{Action, ActionTarget, TriggerKind, fixture::day};
+    use mrp_core::{ActionTarget, ActionType, TriggerType, fixture::day};
 
     let f = Fixture::new(pool.clone()).await?;
     let item = f.item("gear").await?;
@@ -554,30 +556,31 @@ async fn hard_safety_stock_persists_a_node_shortage_and_firms_one_refill(
     .bind(item)
     .execute(&pool)
     .await?;
-    let opts = options(RunKind::Authoritative);
+    let opts = options(RunType::Authoritative);
     let first = run(&pool, &opts).await?.run_id;
     let loaded = load_run(&pool, first).await?;
     assert_eq!(loaded.planned_orders.len(), 1);
     let refill = &loaded.planned_orders[0];
-    assert_eq!(refill.trigger_kind, TriggerKind::SafetyStockRefill);
+    assert_eq!(refill.trigger_type, TriggerType::SafetyStockRefill);
     assert_eq!(refill.quantity, 3.into());
     assert_eq!(refill.available_date, day(2));
     assert_eq!(loaded.actions.len(), 1);
     let breach = &loaded.actions[0];
     assert_eq!(breach.target, ActionTarget::Node);
     assert_eq!(breach.node, refill.node);
-    assert_eq!(breach.action, Action::Shortage);
+    assert_eq!(breach.action_type, ActionType::Shortage);
     assert_eq!(breach.scheduled_qty, Some(3.into()));
     assert_eq!(breach.scheduled_date, Some(day(0)));
     assert_eq!(breach.suggested_date, Some(day(2)));
 
     let id: Uuid = sqlx::query_scalar(
-        "SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1 AND trigger_kind = 'safety_stock_refill'",
+        "SELECT id FROM mrp_planned_order
+         WHERE mrp_run_id = $1 AND trigger_type = 'safety_stock_refill'",
     )
     .bind(first)
     .fetch_one(&pool)
     .await?;
-    wamn_mrp::accept_proposal(&pool, id).await?;
+    wamn_mrp::firm_planned_order(&pool, id).await?;
     let next = run(&pool, &opts).await?.run_id;
     let rerun = load_run(&pool, next).await?;
     assert!(rerun.planned_orders.is_empty());
@@ -587,7 +590,7 @@ async fn hard_safety_stock_persists_a_node_shortage_and_firms_one_refill(
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn forecast_and_safety_stock_publish_in_base_units(pool: PgPool) -> TestResult {
-    use mrp_core::{DemandRef, ExtKey, SupplyRef, TriggerKind, fixture::day};
+    use mrp_core::{DemandRef, ExtKey, SupplyRef, TriggerType, fixture::day};
 
     let mut f = Fixture::new(pool.clone()).await?;
     let item = f.item("gear").await?;
@@ -599,7 +602,7 @@ async fn forecast_and_safety_stock_publish_in_base_units(pool: PgPool) -> TestRe
     f.stock("floor", item, 2).await?;
     f.uom = f.case;
     let bucket = f.forecast(item, "baseline", 1, 5).await?;
-    let outcome = run(&pool, &options(RunKind::Authoritative)).await?;
+    let outcome = run(&pool, &options(RunType::Authoritative)).await?;
     assert_eq!(outcome.status, RunStatus::Published);
     assert_eq!(
         control(&pool).await?.authoritative_run_id,
@@ -616,14 +619,14 @@ async fn forecast_and_safety_stock_publish_in_base_units(pool: PgPool) -> TestRe
     let refill = result
         .planned_orders
         .iter()
-        .find(|o| o.trigger_kind == TriggerKind::SafetyStockRefill)
+        .find(|o| o.trigger_type == TriggerType::SafetyStockRefill)
         .ok_or("missing refill")?;
     assert_eq!(refill.quantity, 2.into());
     let order = result
         .planned_orders
         .iter()
-        .find(|o| o.trigger_kind == TriggerKind::MrpShortage)
-        .ok_or("missing forecast proposal")?;
+        .find(|o| o.trigger_type == TriggerType::MrpShortage)
+        .ok_or("missing planned order for the forecast")?;
     assert_eq!(order.quantity, 10.into());
     assert_eq!(result.pegs(forecast.id).count(), 2);
     for (supply, qty) in [
@@ -675,7 +678,7 @@ async fn pipeline_preserves_extraction_warnings(pool: PgPool) -> TestResult {
     dest.transfer(item, origin.site.id, 8).await?;
     let order = dest.transfer_order("to", origin.site.id, 7, 4).await?;
     let line = dest.transfer_line(order, 1, item, 10, 0, 0).await?;
-    let outcome = run(&pool, &options(RunKind::Authoritative)).await?;
+    let outcome = run(&pool, &options(RunType::Authoritative)).await?;
     assert_eq!(outcome.warnings.len(), 1);
     assert!(outcome.warnings[0].contains(&line.to_string()));
     Ok(())

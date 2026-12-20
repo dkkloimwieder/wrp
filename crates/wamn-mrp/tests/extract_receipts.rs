@@ -2,7 +2,7 @@ mod common;
 
 use common::{Fixture, snapshot_at};
 use mrp_core::fixture::day;
-use mrp_core::{DemandRef, ExtKey, SupplyKind, SupplyRef, plan};
+use mrp_core::{DemandRef, ExtKey, SupplyRef, SupplyType, plan};
 use rust_decimal::Decimal;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -61,7 +61,7 @@ async fn check_schedule(pool: &PgPool, expected: &[(Uuid, i32, i32)]) -> TestRes
     let supplies = data.snapshot.supplies;
     assert_eq!(supplies.len(), expected.len());
     for (row, &(id, due, qty)) in supplies.iter().zip(expected) {
-        assert_eq!(row.kind, SupplyKind::PurchaseOrderLineRelease);
+        assert_eq!(row.supply_type, SupplyType::PurchaseOrderLineRelease);
         assert_eq!(row.fixed_receipt_date, Some(day(due)));
         assert_eq!(row.id, key(id));
         assert_eq!(row.remaining_qty, qty.into());
@@ -94,7 +94,7 @@ async fn earlier_release_covers_day_two_demand_on_time(pool: PgPool) -> TestResu
     assert_eq!(
         peg.supply,
         SupplyRef::External {
-            kind: SupplyKind::PurchaseOrderLineRelease,
+            supply_type: SupplyType::PurchaseOrderLineRelease,
             id: key(s.early),
         }
     );

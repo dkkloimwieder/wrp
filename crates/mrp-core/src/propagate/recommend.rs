@@ -7,8 +7,8 @@ use rust_decimal::Decimal;
 
 use super::{Assignments, Dates, Projected, Timing, peg_date};
 use crate::{
-    Action, ActionMessage, AllocationKind, ExtKey, PlanError, PlanningResult, PlanningSnapshot,
-    PoolNodeKey, ReqId, SupplyKind, SupplyOccurrence, SupplyRef, net, qty,
+    ActionMessage, ActionType, ExtKey, PeggingType, PlanError, PlanningResult, PlanningSnapshot,
+    PoolNodeKey, ReqId, SupplyOccurrence, SupplyRef, SupplyType, net, qty,
     schedule::{CalendarIndex, add_gr_days, receipt_by},
 };
 
@@ -17,7 +17,7 @@ struct PoolDemand {
     review_uncertain: bool,
     late_pegs: Vec<(Projected, Decimal)>,
     alternatives: BTreeMap<SupplyRef, Decimal>,
-    deferred: BTreeMap<SupplyRef, NaiveDate>,
+    rescheduled_out: BTreeMap<SupplyRef, NaiveDate>,
 }
 
 /// Assess unused balances and the earliest assigned need from the same final pegs.
@@ -49,17 +49,19 @@ pub(super) fn run(
             delayed.insert(SupplyRef::Planned(order.id));
         }
     }
-    // Input delays can persist through acceptance and conversion.
+    // Input delays can persist through firming and conversion.
     for receipt in &snapshot.supplies {
         if !matches!(
-            receipt.kind,
-            SupplyKind::Commitment | SupplyKind::WorkOrder | SupplyKind::TransferAwaitingDispatch
+            receipt.supply_type,
+            SupplyType::FirmPlannedOrder
+                | SupplyType::WorkOrder
+                | SupplyType::TransferAwaitingDispatch
         ) || !pools.contains_key(&receipt.node)
         {
             continue;
         }
         let key = SupplyRef::External {
-            kind: receipt.kind,
+            supply_type: receipt.supply_type,
             id: receipt.id.clone(),
         };
         if Timing::Existing(receipt).late_or_unknown(dates[&key]) {
@@ -79,8 +81,8 @@ pub(super) fn run(
         for &i in &input.pegs {
             let peg = &result.peggings[i];
             let projected = peg_date(peg, dates);
-            if peg.allocation_kind == AllocationKind::Soft
-                && (peg.is_late || projected == Projected::Unknown)
+            if peg.pegging_type == PeggingType::Soft
+                && (peg.late || projected == Projected::Unknown)
                 && delayed.contains(&peg.supply)
             {
                 pools
@@ -90,22 +92,22 @@ pub(super) fn run(
                     .push((projected, peg.pegged_qty));
             }
             // An alternative does not cancel advice on the assigned receipt.
-            if let (SupplyRef::External { kind, id }, Projected::On(available)) =
+            if let (SupplyRef::External { supply_type, id }, Projected::On(available)) =
                 (&peg.supply, projected)
             {
-                let (need, _, reserved) = earliest.entry((*kind, id)).or_insert((
+                let (need, _, reserved) = earliest.entry((*supply_type, id)).or_insert((
                     row.need_date,
                     available,
                     Decimal::ZERO,
                 ));
                 *need = (*need).min(row.need_date);
-                if peg.allocation_kind == AllocationKind::Hard {
+                if peg.pegging_type == PeggingType::Hard {
                     *reserved = qty::checked_add(*reserved, peg.pegged_qty)?;
                 }
             }
         }
     }
-    // Decide which receipts must stay early before any defer consumes floor margin.
+    // Decide which receipts must stay early before moving any receipts later.
     for group in unassigned.chunk_by(|a, b| a.receipt.node == b.receipt.node) {
         if let Some(pool) = pools.get_mut(&group[0].receipt.node)
             && !pool.late_pegs.is_empty()
@@ -132,7 +134,7 @@ pub(super) fn run(
 fn reschedule(
     snapshot: &PlanningSnapshot,
     calendars: &CalendarIndex<'_>,
-    earliest: BTreeMap<(SupplyKind, &ExtKey), (NaiveDate, NaiveDate, Decimal)>,
+    earliest: BTreeMap<(SupplyType, &ExtKey), (NaiveDate, NaiveDate, Decimal)>,
     margins: &mut BTreeMap<&PoolNodeKey, BTreeMap<NaiveDate, Decimal>>,
     pools: &mut BTreeMap<&PoolNodeKey, PoolDemand>,
     actions: &mut Vec<ActionMessage>,
@@ -143,78 +145,80 @@ fn reschedule(
         .map(|p| ((&p.item_id, &p.site_location_id), p))
         .collect();
     let mut receipts: Vec<_> = snapshot.supplies.iter().collect();
-    receipts.sort_unstable_by_key(|s| (&s.durable_key, s.kind, &s.id));
+    receipts.sort_unstable_by_key(|s| (&s.durable_key, s.supply_type, &s.id));
     for receipt in receipts {
-        // Commitments are frozen. Only the undispatched leg of a transfer can move.
+        // Firm planned orders are frozen. Only the undispatched leg of a transfer can move.
         if !matches!(
-            receipt.kind,
-            SupplyKind::PurchaseOrderLine
-                | SupplyKind::PurchaseOrderLineRelease
-                | SupplyKind::WorkOrder
-                | SupplyKind::TransferAwaitingDispatch
+            receipt.supply_type,
+            SupplyType::PurchaseOrderLine
+                | SupplyType::PurchaseOrderLineRelease
+                | SupplyType::WorkOrder
+                | SupplyType::TransferAwaitingDispatch
         ) {
             continue;
         }
-        let Some(&(need, available, reserved)) = earliest.get(&(receipt.kind, &receipt.id)) else {
+        let Some(&(need, available, reserved)) = earliest.get(&(receipt.supply_type, &receipt.id))
+        else {
             continue;
         };
         if available == need {
             continue;
         }
         let Some((scheduled, suggested, netting_date)) =
-            receipt_dates(receipt, snapshot.as_of_date, calendars, available, need)
+            receipt_dates(receipt, snapshot.snapshot_date, calendars, available, need)
         else {
             continue;
         };
         let node = &receipt.node;
         let policy = policies[&(&node.item_id, &node.site_location_id)];
         let shift = (suggested - scheduled).num_days();
-        let action = if available > need && shift < -i64::from(policy.reschedule_in_dampener_days) {
-            Action::Expedite
-        } else if available < need && shift > i64::from(policy.reschedule_out_dampener_days) {
-            let key = SupplyRef::External {
-                kind: receipt.kind,
-                id: receipt.id.clone(),
-            };
-            if pools
-                .get(node)
-                .is_some_and(|pool| pool.alternatives.contains_key(&key))
-            {
-                continue;
-            }
-            // Only unreserved units in the ordinary queue support the floor.
-            // A later projection does not change which receipts entered it.
-            if let Some(margin) = margins.get_mut(node)
-                && netting_date <= snapshot.calc_horizon_date
-                && receipt.remaining_qty > reserved
-            {
-                // The deferred units can support the floor as soon as processing ends.
-                let Ok(suggested_available) = calendars
-                    .site(&node.site_location_id)
-                    .and_then(|site| add_gr_days(&site, suggested, receipt.gr_processing_days))
-                else {
-                    continue;
+        let action_type =
+            if available > need && shift < -i64::from(policy.reschedule_in_dampener_days) {
+                ActionType::RescheduleIn
+            } else if available < need && shift > i64::from(policy.reschedule_out_dampener_days) {
+                let key = SupplyRef::External {
+                    supply_type: receipt.supply_type,
+                    id: receipt.id.clone(),
                 };
-                let gap = available..suggested_available.max(available);
-                let free = qty::checked_sub(receipt.remaining_qty, reserved)?;
-                if margin.range(gap.clone()).any(|(_, &qty)| qty < free) {
+                if pools
+                    .get(node)
+                    .is_some_and(|pool| pool.alternatives.contains_key(&key))
+                {
                     continue;
                 }
-                for (_, qty) in margin.range_mut(gap) {
-                    *qty = qty::checked_sub(*qty, free)?;
+                // Only unreserved units in the ordinary queue support the floor.
+                // A later projection does not change which receipts entered it.
+                if let Some(margin) = margins.get_mut(node)
+                    && netting_date <= snapshot.calc_horizon_date
+                    && receipt.remaining_qty > reserved
+                {
+                    // The rescheduled units can support the floor as soon as processing ends.
+                    let Ok(suggested_available) = calendars
+                        .site(&node.site_location_id)
+                        .and_then(|site| add_gr_days(&site, suggested, receipt.gr_processing_days))
+                    else {
+                        continue;
+                    };
+                    let gap = available..suggested_available.max(available);
+                    let free = qty::checked_sub(receipt.remaining_qty, reserved)?;
+                    if margin.range(gap.clone()).any(|(_, &qty)| qty < free) {
+                        continue;
+                    }
+                    for (_, qty) in margin.range_mut(gap) {
+                        *qty = qty::checked_sub(*qty, free)?;
+                    }
+                    if let Some(pool) = pools.get_mut(node) {
+                        pool.rescheduled_out.insert(key, suggested_available);
+                    }
                 }
-                if let Some(pool) = pools.get_mut(node) {
-                    pool.deferred.insert(key, suggested_available);
-                }
-            }
-            Action::Defer
-        } else {
-            continue;
-        };
+                ActionType::RescheduleOut
+            } else {
+                continue;
+            };
         actions.push(ActionMessage {
             node: node.clone(),
             target: net::receipt_target(receipt),
-            action,
+            action_type,
             scheduled_date: Some(scheduled),
             suggested_date: Some(suggested),
             scheduled_qty: Some(receipt.remaining_qty),
@@ -246,9 +250,9 @@ fn classify(
         for (balance, (amount, excess)) in group.iter().zip(quantities) {
             let receipt = balance.receipt;
             let item = &receipt.node.item_id.0;
-            let (action, quantity, reason) = if !amount.is_zero() {
+            let (action_type, quantity, reason) = if !amount.is_zero() {
                 (
-                    Action::ReviewDisplacedReceipt,
+                    ActionType::ReviewDisplacedReceipt,
                     amount,
                     format!(
                         "Review the receipt for item {item} as an alternative for {amount} units of late or uncertain supply."
@@ -256,13 +260,13 @@ fn classify(
                 )
             } else if balance.uncertain && pool.review_uncertain {
                 (
-                    Action::ReviewDisplacedReceipt,
+                    ActionType::ReviewDisplacedReceipt,
                     balance.quantity,
                     format!("The uncertain receipt for item {item} could not cover demand."),
                 )
             } else if !excess.is_zero() {
                 (
-                    Action::ExcessWithinHorizon,
+                    ActionType::ExcessWithinHorizon,
                     excess,
                     if excess < balance.quantity {
                         format!(
@@ -278,14 +282,14 @@ fn classify(
             let message = ActionMessage {
                 node: receipt.node.clone(),
                 target: net::receipt_target(receipt),
-                action,
+                action_type,
                 scheduled_date: balance.scheduled_date,
                 suggested_date: None,
                 scheduled_qty: Some(quantity),
                 suggested_qty: None,
                 reason,
             };
-            if action == Action::ReviewDisplacedReceipt {
+            if action_type == ActionType::ReviewDisplacedReceipt {
                 reviews.push(message);
             } else {
                 actions.push(message);
@@ -305,7 +309,7 @@ fn dated_receipt(
         return None;
     }
     let key = SupplyRef::External {
-        kind: balance.receipt.kind,
+        supply_type: balance.receipt.supply_type,
         id: balance.receipt.id.clone(),
     };
     let date = dates[&key].date()?;
@@ -370,7 +374,7 @@ fn receipt_quantities(
         if let Some(&amount) = pool.alternatives.get(&key) {
             quantities[index].0 = amount;
         } else if margin.is_some() {
-            let start = pool.deferred.get(&key).copied().unwrap_or(date);
+            let start = pool.rescheduled_out.get(&key).copied().unwrap_or(date);
             candidates.push((start, &balance.receipt.durable_key, index));
         }
     }
@@ -393,22 +397,22 @@ fn receipt_quantities(
 /// A bounded calendar search can fail without invalidating settled coverage.
 fn receipt_dates(
     receipt: &SupplyOccurrence,
-    as_of: NaiveDate,
+    snapshot_date: NaiveDate,
     calendars: &CalendarIndex<'_>,
     available: NaiveDate,
     need: NaiveDate,
 ) -> Option<(NaiveDate, NaiveDate, NaiveDate)> {
-    let physical = receipt.revised_eta.or(receipt.fixed_receipt_date)?;
+    let physical = receipt.revised_eta_date.or(receipt.fixed_receipt_date)?;
     let site = calendars.site(&receipt.node.site_location_id).ok()?;
     let processing = receipt.gr_processing_days;
     // A delayed input can move the projected receipt past its original date.
-    let (nominal, _) = net::receipt_timing(receipt, as_of, calendars).ok()?;
+    let (nominal, _) = net::receipt_timing(receipt, snapshot_date, calendars).ok()?;
     let scheduled = if nominal == Some(available) {
         physical
     } else {
         receipt_by(&site, available, processing).ok()?
     };
-    let suggested = if receipt.kind == SupplyKind::TransferAwaitingDispatch {
+    let suggested = if receipt.supply_type == SupplyType::TransferAwaitingDispatch {
         let origin = receipt.src_site_location_id.as_ref()?;
         let route = calendars
             .transfer(origin, site, receipt.remaining_run_days?)
@@ -417,7 +421,7 @@ fn receipt_dates(
         (order.available_date <= need).then_some(order.receipt_date)?
     } else {
         let deadline = receipt_by(&site, need, processing).ok()?;
-        site.next_working_day(deadline.max(as_of)).ok()?
+        site.next_working_day(deadline.max(snapshot_date)).ok()?
     };
     Some((scheduled, suggested, nominal?))
 }

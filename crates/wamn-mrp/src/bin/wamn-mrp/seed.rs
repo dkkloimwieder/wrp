@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use chrono::NaiveDate;
 use sqlx::PgPool;
 
-pub(super) async fn load(pool: &PgPool, as_of: NaiveDate) -> Result<()> {
+pub(super) async fn load(pool: &PgPool, snapshot_date: NaiveDate) -> Result<()> {
     let mut tx = pool.begin().await?;
     sqlx::query("LOCK TABLE item IN SHARE ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
@@ -19,7 +19,7 @@ pub(super) async fn load(pool: &PgPool, as_of: NaiveDate) -> Result<()> {
 
     // Pass the date to the SQL block as a bound, transaction-local value.
     sqlx::query("SELECT set_config('wamn.demo_date', $1::date::text, true)")
-        .bind(as_of)
+        .bind(snapshot_date)
         .execute(&mut *tx)
         .await?;
     sqlx::raw_sql(include_str!("seed.sql"))

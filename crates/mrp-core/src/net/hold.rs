@@ -3,9 +3,9 @@
 use std::ops::Range;
 
 use super::{PlanState, soft, state::PoolState};
-use crate::{Action, ActionMessage, ActionTarget, PlanError};
+use crate::{ActionMessage, ActionTarget, ActionType, PlanError};
 
-/// Hold the open part of each requirement without proposing or exploding new supply.
+/// Hold the open part of each requirement without planning or exploding new supply.
 pub(super) fn run(
     plan: &mut PlanState<'_>,
     pool: &mut PoolState<'_>,
@@ -25,7 +25,7 @@ pub(super) fn run(
         plan.result.actions.push(ActionMessage {
             node: row.node.clone(),
             target: ActionTarget::Requirement(row.id),
-            action: Action::EngineeringHold,
+            action_type: ActionType::EngineeringHold,
             scheduled_date: Some(row.need_date),
             suggested_date: None,
             scheduled_qty: Some(open),
@@ -44,23 +44,23 @@ mod tests {
     use rust_decimal::Decimal;
 
     use crate::{
-        Action, ActionMessage, ActionTarget, AllocationKind, EnabledSupply, LotSizingRule,
-        OrderType, PlanError, PlanningMethod, Requirement,
+        ActionMessage, ActionTarget, ActionType, EnabledSupply, LotSizingRule, OrderType,
+        PeggingType, PlanError, PlanningMethod, Requirement,
         fixture::{SnapshotBuilder, day},
         net::tests::net,
     };
 
-    fn assert_hold(action: &ActionMessage, row: &Requirement, open: i32) {
+    fn assert_hold(message: &ActionMessage, row: &Requirement, open: i32) {
         assert!(row.at_risk);
         assert_eq!(row.projected_coverage_date, None);
-        assert_eq!(action.action, Action::EngineeringHold);
-        assert_eq!(action.node, row.node);
-        assert_eq!(action.target, ActionTarget::Requirement(row.id));
-        assert_eq!(action.scheduled_qty, Some(Decimal::from(open)));
-        assert_eq!(action.scheduled_date, Some(row.need_date));
-        assert_eq!(action.suggested_qty, None);
-        assert_eq!(action.suggested_date, None);
-        assert!(action.reason.contains(&row.node.item_id.0));
+        assert_eq!(message.action_type, ActionType::EngineeringHold);
+        assert_eq!(message.node, row.node);
+        assert_eq!(message.target, ActionTarget::Requirement(row.id));
+        assert_eq!(message.scheduled_qty, Some(Decimal::from(open)));
+        assert_eq!(message.scheduled_date, Some(row.need_date));
+        assert_eq!(message.suggested_qty, None);
+        assert_eq!(message.suggested_date, None);
+        assert!(message.reason.contains(&row.node.item_id.0));
     }
 
     #[test]
@@ -87,11 +87,11 @@ mod tests {
         assert_eq!(result.peggings.len(), 1);
         let peg = &result.peggings[0];
         assert_eq!(peg.requirement_id, row.id);
-        assert_eq!(peg.allocation_kind, AllocationKind::Soft);
+        assert_eq!(peg.pegging_type, PeggingType::Soft);
         assert_eq!(peg.supply, job);
         assert_eq!(peg.pegged_qty, Decimal::from(6));
         assert_eq!(peg.effective_avail_date, Some(day(3)));
-        assert!(!peg.is_late);
+        assert!(!peg.late);
         assert_eq!(result.actions.len(), 1);
         assert_hold(&result.actions[0], row, 4);
         // Reconciliation will derive coverage from the pegs.
@@ -115,11 +115,11 @@ mod tests {
         let result = net(&snapshot)?;
         assert_eq!(result.peggings.len(), 2);
         let hard = &result.peggings[0];
-        assert_eq!(hard.allocation_kind, AllocationKind::Hard);
+        assert_eq!(hard.pegging_type, PeggingType::Hard);
         assert_eq!(hard.supply, reserved);
         assert_eq!(hard.pegged_qty, Decimal::from(6));
         let soft = &result.peggings[1];
-        assert_eq!(soft.allocation_kind, AllocationKind::Soft);
+        assert_eq!(soft.pegging_type, PeggingType::Soft);
         assert_eq!(soft.supply, free);
         assert_eq!(soft.pegged_qty, Decimal::from(4));
         assert!(result.actions.is_empty());
@@ -129,7 +129,7 @@ mod tests {
     }
 
     #[test]
-    fn row_08_blocked_reservation_needs_no_engineering_hold() -> Result<(), PlanError> {
+    fn row_08_blocked_allocation_needs_no_engineering_hold() -> Result<(), PlanError> {
         let mut b = SnapshotBuilder::default();
         let item = b.item("custom-frame");
         let sale = b.sale(&item, 10, 2);
@@ -144,18 +144,18 @@ mod tests {
         assert_eq!(result.peggings.len(), 2);
         let hard = &result.peggings[0];
         assert_eq!(hard.requirement_id, id);
-        assert_eq!(hard.allocation_kind, AllocationKind::Hard);
+        assert_eq!(hard.pegging_type, PeggingType::Hard);
         assert_eq!(hard.supply, blocked);
         assert_eq!(hard.pegged_qty, Decimal::from(6));
         assert!(hard.supply_uncertain);
         let soft = &result.peggings[1];
         assert_eq!(soft.requirement_id, id);
-        assert_eq!(soft.allocation_kind, AllocationKind::Soft);
+        assert_eq!(soft.pegging_type, PeggingType::Soft);
         assert_eq!(soft.supply, free);
         assert_eq!(soft.pegged_qty, Decimal::from(4));
         assert!(!soft.supply_uncertain);
         assert_eq!(result.actions.len(), 1);
-        assert_eq!(result.actions[0].action, Action::BlockedReservation);
+        assert_eq!(result.actions[0].action_type, ActionType::BlockedAllocation);
         assert_eq!(result.actions[0].target, ActionTarget::Requirement(id));
         assert!(result.planned_orders.is_empty());
         Ok(())
@@ -226,7 +226,7 @@ mod tests {
         let item = b.item("custom-pump");
         let second = b.sale(&item, 6, 4);
         let first = b.sale(&item, 4, 3);
-        let firm = b.commitment(&item, 7, 2, OrderType::Work);
+        let firm = b.firm_planned_order(&item, 7, 2, OrderType::Work);
         let mut snapshot = b.build();
         snapshot.policies[0].requires_engineering_def = true;
 
@@ -260,7 +260,7 @@ mod tests {
         assert_eq!(peg.supply, receipt);
         assert_eq!(peg.pegged_qty, Decimal::from(8));
         assert_eq!(peg.effective_avail_date, Some(day(180)));
-        assert!(peg.is_late);
+        assert!(peg.late);
         assert!(result.actions.is_empty());
         assert!(result.planned_orders.is_empty());
         Ok(())

@@ -1,6 +1,11 @@
 # Materials Requirements Planning (MRP) Engine — Specification & Implementation Plan
 
-**Status:** Draft v2.3 — Ready for `mrp-core` implementation; resolves all v2.2 review blockers (component need dates, batch completion formula, uncertain-peg reconciliation, work-order extraction, simplified idempotent acceptance), drops mandatory in-process serialization, and scaffolds the initial pure native Rust `mrp-core` crate design. Aligned to WAMN Operational Base Schema v0.101.  
+**Status:** Draft v2.3 — Ready for `mrp-core` implementation; resolves all v2.2 review blockers
+(component need dates, batch completion formula, uncertain-peg reconciliation, work-order
+extraction, simplified idempotent firming), drops mandatory in-process serialization, and scaffolds
+the initial pure native Rust `mrp-core` crate design. Aligned to WAMN Operational Base Schema
+v0.101.
+
 **Scope:** Phase 1–2 functional contract, 3-stage decoupled architecture (`wamn_mrp` extraction/persistence + pure `mrp-core`), `wamn_mrp` PostgreSQL schema, scheduling/netting/propagation algorithms, mandatory regression suite, and `mrp-core` Rust crate scaffold.
 
 ---
@@ -20,23 +25,46 @@ Build in-memory PlanningSnapshot     -> Result<PlanningResult,            Assign
 
 ### Snapshot & Determinism Guarantees
 * **Zero DB Coupling & Zero Mandatory In-Process Serialization:** In a single process, `wamn_mrp` passes `&PlanningSnapshot` directly to `mrp-core` in memory. `PlanningSnapshot` derives `serde::{Serialize, Deserialize}` so developers and operators can optionally serialize/retain snapshots for synthetic test fixtures, benchmarking, method comparison, and incident replay.
-* **Deterministic Business-Result Equivalence:** Given equivalent normalized inputs (regardless of input row ordering or database UUIDs where durable business keys exist), `mrp-core` produces identical business quantities, dates, pegs, proposals, and exceptions using deterministic run-local IDs; database UUIDs are assigned only during persistence. Use durable business keys wherever available. For a commitment without a business number, use its UUID as the final tie-breaker and order frozen lines by line number within that commitment.
+* **Deterministic Business-Result Equivalence:** Given equivalent normalized inputs (regardless of
+  input row ordering or database UUIDs where durable business keys exist), `mrp-core` produces
+  identical business quantities, dates, pegs, planned orders, and exceptions using deterministic
+  run-local IDs; database UUIDs are assigned only during persistence. Use durable business keys
+  wherever available. For a firm planned order without a business number, use its UUID as the final
+  tie-breaker and order frozen lines by line number within that order.
 
 ### What an Authoritative Run Promises (Infinite Capacity, Fixed Lead Times)
 1. **Need:** How much is needed, by whom, in which `demand_pool`, and on which date?
-2. **Coverage:** How much is covered on time vs. late by hard allocations, existing supply, `mrp_commitment`s, or new proposals—and how much remains uncovered (unassigned or assigned to uncertain supply)?
+2. **Coverage:** How much is covered on time vs. late by hard allocations, existing supply, firm
+   planned orders, or new planned orders—and how much remains uncovered (unassigned or assigned to
+   uncertain supply)?
 3. **Risk Propagation:** Which shortages or late components put a parent assembly or customer order at risk, and what is its **projected full coverage date** under current supply assignments?
-4. **Regeneration Continuity:** When a planner firms a proposal into `mrp_commitment` (with frozen `mrp_commitment_line`s), converts it to an operational order, posts a partial receipt/consumption, and reruns MRP, every quantity reconciles with zero duplicate supply or lost component demand.
+4. **Regeneration Continuity:** When a planner firms a planned order and freezes its lines, converts
+   it to an operational order, posts a partial receipt/consumption, and reruns MRP, every quantity
+   reconciles with zero duplicate supply or lost component demand.
 
 ---
 
 ## 2. Locked Policy Decisions
 
-1. **Firming & Conversion (`mrp_commitment` + `mrp_commitment_line`):** Sole acceptance path, separating planning lifecycle from operational transaction lifecycle. Accepting any `mrp_planned_order` is an intentional planner action (no parent-first restriction and no live-demand revalidation): it claims `origin_proposal_id` idempotently under the control lock and copies frozen `mrp_commitment_line`s from the run's derived `mrp_requirement`s (freezing phantom leaves once; never re-exploding live BOMs). Converting a `firmed` commitment locks the commitment row, creates the operational PO/WO/TO once, and transitions `firmed` $\to$ `converted`.
+1. **Firming & Conversion (`mrp_firm_planned_order` + `mrp_firm_planned_order_line`)**. A planner
+   can firm any `mrp_planned_order` without first firming its parent or rechecking live demand.
+   Firming keeps the planning and operational records separate. Under the control lock, the engine
+   claims `origin_planned_order_id` once and copies the run's derived `mrp_requirement` rows into
+   frozen lines. It copies only the leaves of a phantom and never expands the live BOM again.
+   Conversion locks the firm planned order, creates the operational PO, WO or TO once and changes
+   the status from `firmed` to `converted`.
 2. **Stock Ownership & Hard Allocation (`demand_pool` + `allocation_line`):** Every individual `inventory` row, `inv_trx_line` (`src_demand_pool_id?` / `dst_demand_pool_id?`), and order line carries `demand_pool_id` (single seeded `'common'` pool in POC). Active, unexpired `allocation_line` rows are pre-matched before soft netting. Posting must preserve active reservations.
 3. **Scrap Convention (Allowance):** $\text{gross} = \text{net} \times (1 + \text{scrap\_allowance\_rate})$, where `scrap_allowance_rate >= 0`.
 4. **Safety Stock (Phase 2 — `soft` | `hard`, default `soft`):** Evaluated against **unreserved (free) balance** in the `'common'` pool (never applied independently per project pool; never double-ordered alongside ROP). Under `soft`, a dip below `safety_stock_qty` flags no customer/work order as short and schedules a refill due at $\max(t, \text{Day 0} + LT)$; under `hard`, it is treated as a dated shortage on day $t$.
-5. **Extended Calculation Horizon (Working-Calendar Aware):** Extend `calc_horizon_date` beyond `display_horizon_date` by the maximum cumulative working-day lead time using actual site/vendor calendars. Calculate the longest supply path including receipt handoffs, processing and release fences. Propagate schedules from the display boundary and the following day through every route. At each POQ node, extend both bounds by `W - 1` calendar days for a window of `W` days. Include the first delivery bound and all dates strictly before the second delivery bound. Retain distant open receipts for inspection and honor reservations and required dependencies. Suppress excess advice for unused balances beyond `calc_horizon_date`. Unpegged open supply defaults to `excess_within_horizon`; automatic `cancel` recommendations are deferred.
+5. **Extended Calculation Horizon (Working-Calendar Aware):** Extend `calc_horizon_date` beyond
+   `display_horizon_date` by the maximum cumulative working-day lead time using actual site/vendor
+   calendars. Calculate the longest supply path including receipt handoffs, processing and release
+   fences. Propagate schedules from the display boundary and the following day through every route.
+   At each POQ node, extend both bounds by `W - 1` calendar days for a window of `W` days. Include
+   the first delivery bound and all dates strictly before the second delivery bound. Retain distant
+   open receipts for inspection and honor reservations and required dependencies. Suppress excess
+   advice for unused balances beyond `calc_horizon_date`. Unpegged open supply defaults to
+   `excess_within_horizon`; automatic `cancel` recommendations are left for a later phase.
 
 ---
 
@@ -148,60 +176,63 @@ CREATE TABLE demand_forecast (
 );
 ```
 
-### 3.2 Publication Control & Durable Firmed Commitments
+### 3.2 Publication Control & Durable Firm Planned Orders
 
 ```sql
--- Singleton row (seeded on install) coordinating authoritative run admission, publication, and acceptance.
+-- Singleton row (seeded on install) coordinating authoritative run admission, publication, and firming.
 CREATE TABLE mrp_planning_control (
     singleton_key           boolean PRIMARY KEY DEFAULT true CHECK (singleton_key),
     authoritative_run_id    uuid,
     next_admission_seq      bigint NOT NULL DEFAULT 0,
     published_admission_seq bigint NOT NULL DEFAULT 0,
-    last_acceptance_seq     bigint NOT NULL DEFAULT 0
+    last_firming_seq        bigint NOT NULL DEFAULT 0
 );
 
--- Durable firmed planned order (sole acceptance path; survives run retention).
-CREATE TABLE mrp_commitment (
-    id                   uuid PRIMARY KEY,
-    origin_run_id        uuid NOT NULL,
-    origin_proposal_id   uuid NOT NULL UNIQUE, -- claims proposal once (idempotency guard)
-    item_id              uuid NOT NULL REFERENCES item(id),
-    site_location_id     uuid NOT NULL REFERENCES location(id),
-    demand_pool_id       uuid NOT NULL REFERENCES demand_pool(id),
-    item_source_id       uuid NOT NULL REFERENCES item_source(id),
-    order_type           text NOT NULL CHECK (order_type IN ('purchase', 'work', 'transfer')),
-    intercompany         boolean NOT NULL DEFAULT false,
-    vendor_id            uuid REFERENCES vendor(id),
-    src_site_location_id uuid REFERENCES location(id),
-    bom_id               uuid REFERENCES bom(id),
-    bom_revision_id      uuid REFERENCES bom_revision(id),
-    quantity             numeric(18, 6) NOT NULL CHECK (quantity > 0), -- UOM family base unit
-    release_date         date NOT NULL,
-    receipt_date         date NOT NULL,
-    available_date       date NOT NULL,
-    status               text NOT NULL DEFAULT 'firmed' CHECK (status IN ('firmed', 'converted', 'cancelled')),
-    converted_order_id   uuid,
+-- A firm planned order survives deletion of the original run.
+CREATE TABLE mrp_firm_planned_order (
+    id                      uuid PRIMARY KEY,
+    origin_run_id           uuid NOT NULL,
+    origin_planned_order_id uuid NOT NULL UNIQUE, -- one claim per planned order
+    item_id                 uuid NOT NULL REFERENCES item(id),
+    site_location_id        uuid NOT NULL REFERENCES location(id),
+    demand_pool_id          uuid NOT NULL REFERENCES demand_pool(id),
+    item_source_id          uuid NOT NULL REFERENCES item_source(id),
+    order_type              text NOT NULL CHECK (order_type IN ('purchase', 'work', 'transfer')),
+    intercompany            boolean NOT NULL DEFAULT false,
+    vendor_id               uuid REFERENCES vendor(id),
+    src_site_location_id    uuid REFERENCES location(id),
+    bom_id                  uuid REFERENCES bom(id),
+    bom_revision_id         uuid REFERENCES bom_revision(id),
+    quantity                numeric(18, 6) NOT NULL CHECK (quantity > 0), -- UOM family base unit
+    release_date            date NOT NULL,
+    receipt_date            date NOT NULL,
+    available_date          date NOT NULL,
+    status                  text NOT NULL DEFAULT 'firmed'
+                             CHECK (status IN ('firmed', 'converted', 'cancelled')),
+    converted_order_id      uuid,
     CHECK (available_date >= receipt_date AND receipt_date >= release_date),
     CHECK ((status = 'converted') = (converted_order_id IS NOT NULL))
 );
-CREATE INDEX mrp_commitment_active_idx ON mrp_commitment (item_id, site_location_id, demand_pool_id)
+CREATE INDEX mrp_firm_planned_order_active_idx
+    ON mrp_firm_planned_order (item_id, site_location_id, demand_pool_id)
     WHERE status = 'firmed';
 
--- Frozen dependent requirements copied from the run's derived mrp_requirements when firming.
-CREATE TABLE mrp_commitment_line (
+-- Firming freezes the dependent requirements from mrp_requirement.
+CREATE TABLE mrp_firm_planned_order_line (
     id                    uuid PRIMARY KEY,
-    commitment_id         uuid NOT NULL REFERENCES mrp_commitment(id) ON DELETE CASCADE,
+    firm_planned_order_id uuid NOT NULL REFERENCES mrp_firm_planned_order(id) ON DELETE CASCADE,
     line_number           integer NOT NULL,
-    line_kind             text NOT NULL CHECK (line_kind IN ('component', 'transfer_dispatch')),
+    line_type             text NOT NULL CHECK (line_type IN ('component', 'transfer_dispatch')),
     item_id               uuid NOT NULL REFERENCES item(id),
     site_location_id      uuid NOT NULL REFERENCES location(id),
     demand_pool_id        uuid NOT NULL REFERENCES demand_pool(id),
     bom_operation_line_id uuid,
     quantity              numeric(18, 6) NOT NULL CHECK (quantity > 0), -- UOM family base unit
     need_date             date NOT NULL,
-    UNIQUE (commitment_id, line_number)
+    UNIQUE (firm_planned_order_id, line_number)
 );
-CREATE INDEX mrp_commitment_line_node_idx ON mrp_commitment_line (item_id, site_location_id, demand_pool_id, need_date);
+CREATE INDEX mrp_firm_planned_order_line_node_idx
+    ON mrp_firm_planned_order_line (item_id, site_location_id, demand_pool_id, need_date);
 ```
 
 ### 3.3 Immutable Run & Output Ledger (`audit_log.retention = "none"`, write-once after publication)
@@ -211,7 +242,7 @@ CREATE TABLE mrp_run (
     id                    uuid PRIMARY KEY,
     subsidiary_id         uuid REFERENCES subsidiary(id), -- NULL = consolidated scope
     admission_seq         bigint NOT NULL,                -- monotonically assigned at admission (0 for simulations)
-    base_acceptance_seq   bigint NOT NULL,                -- captured in snapshot tx
+    base_firming_seq      bigint NOT NULL,                -- captured in snapshot tx
     status                text NOT NULL CHECK (status IN ('running', 'published', 'stale', 'failed', 'superseded')),
     engine_version        text NOT NULL,
     snapshot_at           timestamptz NOT NULL,           -- single instant mapped to planning dates
@@ -247,7 +278,7 @@ CREATE TABLE mrp_planned_order (
     available_date           date NOT NULL,
     projected_available_date date,          -- settled by actual-dependency delay walk (NULL = Unknown)
     past_due                 boolean NOT NULL DEFAULT false,
-    trigger_kind             text NOT NULL CHECK (trigger_kind IN ('mrp_shortage', 'safety_stock_refill', 'rop_trigger')),
+    trigger_type             text NOT NULL CHECK (trigger_type IN ('mrp_shortage', 'safety_stock_refill', 'rop_trigger')),
     UNIQUE (mrp_run_id, id),
     CHECK (available_date >= receipt_date AND receipt_date >= release_date)
 );
@@ -262,13 +293,15 @@ CREATE TABLE mrp_requirement (
     demand_type             text NOT NULL CHECK (demand_type IN (
                                 'sales_order_line', 'sales_order_line_release', 'forecast',
                                 'work_order_operation_line', 'transfer_order_line',
-                                'commitment_line', 'planned_work_order', 'planned_transfer_order'
+                                'firm_planned_order_line', 'planned_work_order',
+                                'planned_transfer_order'
                             )),
     demand_id               uuid NOT NULL,
     bom_operation_line_id   uuid,
     -- Supply occurrence enabled by this requirement (many-to-many actual-dependency propagation)
     enables_supply_type     text CHECK (enables_supply_type IN (
-                                'work_order', 'transfer_awaiting_dispatch', 'commitment', 'planned_order'
+                                'work_order', 'transfer_awaiting_dispatch',
+                                'firm_planned_order', 'planned_order'
                             )),
     enables_supply_id       uuid,
     parent_requirement_id   uuid,
@@ -292,24 +325,24 @@ CREATE TABLE mrp_pegging (
     id                    uuid PRIMARY KEY,
     mrp_run_id            uuid NOT NULL REFERENCES mrp_run(id),
     requirement_id        uuid NOT NULL,
-    allocation_kind       text NOT NULL CHECK (allocation_kind IN ('hard', 'soft')),
+    pegging_type          text NOT NULL CHECK (pegging_type IN ('hard', 'soft')),
     allocation_line_id    uuid REFERENCES allocation_line(id),
     supply_type           text NOT NULL CHECK (supply_type IN (
                               'inventory', 'purchase_order_line', 'purchase_order_line_release',
                               'work_order', 'transfer_in_transit', 'transfer_awaiting_dispatch',
-                              'commitment', 'planned_order'
+                              'firm_planned_order', 'planned_order'
                           )),
     supply_id             uuid,            -- non-null for all non-inventory supply types
     supply_inventory_id   text,            -- permanent text inventory.id for hard stock pegs; NULL for aggregated free stock
     effective_avail_date  date,            -- settled effective availability date (NULL = immediately usable on-hand OR uncertain)
     supply_uncertain      boolean NOT NULL DEFAULT false,
     pegged_qty            numeric(18, 6) NOT NULL CHECK (pegged_qty > 0),
-    is_late               boolean NOT NULL DEFAULT false,
+    late                  boolean NOT NULL DEFAULT false,
     FOREIGN KEY (mrp_run_id, requirement_id) REFERENCES mrp_requirement (mrp_run_id, id),
-    CHECK ((allocation_kind = 'hard') = (allocation_line_id IS NOT NULL)),
+    CHECK ((pegging_type = 'hard') = (allocation_line_id IS NOT NULL)),
     CHECK ((supply_type = 'inventory') = (supply_id IS NULL)),
     CHECK (supply_type = 'inventory' OR supply_inventory_id IS NULL),
-    CHECK (NOT (supply_type = 'inventory' AND allocation_kind = 'hard') OR supply_inventory_id IS NOT NULL)
+    CHECK (NOT (supply_type = 'inventory' AND pegging_type = 'hard') OR supply_inventory_id IS NOT NULL)
 );
 CREATE INDEX mrp_pegging_req_idx ON mrp_pegging (mrp_run_id, requirement_id);
 CREATE INDEX mrp_pegging_supply_idx ON mrp_pegging (mrp_run_id, supply_type, supply_id);
@@ -322,12 +355,14 @@ CREATE TABLE mrp_action_message (
     demand_pool_id    uuid NOT NULL REFERENCES demand_pool(id),
     target_type       text NOT NULL CHECK (target_type IN (
                           'node', 'requirement', 'purchase_order_line', 'purchase_order_line_release',
-                          'work_order', 'transfer_order_line', 'commitment', 'planned_order'
+                          'work_order', 'transfer_order_line',
+                          'firm_planned_order', 'planned_order'
                       )),
     target_id         uuid,
-    action            text NOT NULL CHECK (action IN (
+    action_type       text NOT NULL CHECK (action_type IN (
                           'shortage', 'late_component', 'past_due_release', 'engineering_hold',
-                          'blocked_reservation', 'dependency_cycle', 'expedite', 'defer',
+                          'blocked_allocation', 'dependency_cycle',
+                          'reschedule_in', 'reschedule_out',
                           'excess_within_horizon', 'review_displaced_receipt'
                       )),
     scheduled_date    date,
@@ -337,7 +372,8 @@ CREATE TABLE mrp_action_message (
     reason            text NOT NULL,
     CHECK ((target_type = 'node') = (target_id IS NULL))
 );
-CREATE INDEX mrp_action_run_idx ON mrp_action_message (mrp_run_id, action, item_id, site_location_id);
+CREATE INDEX mrp_action_run_idx
+    ON mrp_action_message (mrp_run_id, action_type, item_id, site_location_id);
 ```
 
 ---
@@ -345,7 +381,9 @@ CREATE INDEX mrp_action_run_idx ON mrp_action_message (mrp_run_id, action, item_
 ## 4. Functional Semantics & Engine Pipeline
 
 ### 4.1 Scheduling, Calendars & Precision Contract
-* **Single Planning Timezone (POC):** Derive `Day 0` (`as_of_date`) from `mrp_run.snapshot_at` in one declared planning timezone for POC so dates across sites compare cleanly without timezone ambiguity.
+* **Single Planning Timezone (POC):** Derive `Day 0` (`snapshot_date`) from `mrp_run.snapshot_at` in
+  one declared planning timezone for POC so dates across sites compare cleanly without timezone
+  ambiguity.
 * **Calendar Precedence & Bounded Search:**
   * `buy`: Vendor calendar (if assigned, else destination site calendar) for procurement `lead_time_days`; destination site calendar for `gr_processing_days`.
   * `make`: Producing site calendar for both `lead_time_days` and `gr_processing_days`.
@@ -353,9 +391,13 @@ CREATE INDEX mrp_action_run_idx ON mrp_action_message (mrp_run_id, action, item_
 * **Backward Scheduling, Forward Recovery & Child Need Dates:**
   * Work backward from `need_date` through `gr_processing_days` $\to$ `receipt_date`, then `lead_time_days` $\to$ `required_release_date`.
   * Define `next_working_day(d)` as **inclusive** when `d` is open.
-  * If `required_release_date < as_of_date`, flag `past_due = true`, emit `past_due_release`, and forward-schedule from `release_date = next_working_day(as_of_date)` to compute `receipt_date` and `available_date`.
+  * If `required_release_date < snapshot_date`, flag `past_due = true`, emit `past_due_release`, and
+    forward-schedule from `release_date = next_working_day(snapshot_date)` to compute `receipt_date`
+    and `available_date`.
   * **Child requirement need dates:** Always **`release_date`** (the attainable production start or transfer dispatch day)—*never* the finished-item `available_date`. Existing work-order inputs use their scheduled operation need date for both netting and delay propagation; downstream consumers use post-processing availability.
-* **Overdue Supply:** An open receipt with `scheduled_date < as_of_date` and no revised ETA is marked `supply_uncertain = true` (`effective_avail_date = NULL` / `Unknown`); it never enters the dated on-time queue.
+* **Overdue Supply:** An open receipt with `scheduled_date < snapshot_date` and no revised ETA is
+  marked `supply_uncertain = true` (`effective_avail_date = NULL` / `Unknown`); it never enters the
+  dated on-time queue.
 * **Positive-Feasibility Lot Sizing & Precision:**
   * Validate every active `item_source` before netting. When `order_multiple` ($\mu$) is set, compute positive lower bound $L_+ = \max(\mu, \lceil \text{min}/\mu \rceil \mu)$ and upper bound $U = \lfloor \text{max}/\mu \rfloor \mu$ (when `max` is set); reject $U = 0$ or $L_+ > U$.
   * Four `(max, multiple)` branches: (1) neither: 1 order of $\max(S, \text{min})$; (2) multiple only: 1 order of $\max(L_+, \lceil S / \mu \rceil \mu)$; (3) max only: $k = \max(1, \lceil S / \text{max} \rceil)$, $T = \max(k \cdot \text{min}, S)$; (4) both: $k = \max(1, \lceil S / U \rceil)$, $T = \max(k L_+, \lceil S / \mu \rceil \mu)$, starting each at $L_+$ and distributing $T - k L_+$ up to $U$.
@@ -366,20 +408,26 @@ CREATE INDEX mrp_action_run_idx ON mrp_action_message (mrp_run_id, action, item_
 
 ### 4.2 Normative Snapshot Extraction (`wamn_mrp` $\to$ `PlanningSnapshot`)
 Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** quantities (inventory, releases, WO lines, allocations, forecasts) to each item's UOM family base unit before aggregation:
-1. **Control Counter:** Capture `base_acceptance_seq` from `mrp_planning_control`.
-2. **Nettable Opening Stock & Blocked Inspection Stock:** Select individual `inventory` (`composite = false`, `inventory_status.active = true`, `location_type.nettable = true`), keeping hard-allocated `supply_inventory_id` quantities separate from aggregated free stock per `(item_id, site_location_id, demand_pool_id)`. Separately load any **hard-allocated non-nettable/inspection inventory** as undated locked supply (blocks substitution and duplicate buying, counted as uncovered for dated coverage with `blocked_reservation`).
+1. **Control Counter:** Read `mrp_planning_control.last_firming_seq` into `base_firming_seq`.
+2. **Nettable Opening Stock & Blocked Inspection Stock:** Select individual `inventory`
+   (`composite = false`, `inventory_status.active = true`, `location_type.nettable = true`), keeping
+   hard-allocated `supply_inventory_id` quantities separate from aggregated free stock per
+   `(item_id, site_location_id, demand_pool_id)`. Separately load any **hard-allocated
+   non-nettable/inspection inventory** as undated locked supply (blocks substitution and duplicate
+   buying, counted as uncovered for dated coverage with `blocked_allocation`).
 3. **Open Work Orders (Output & Remaining Inputs):** Extract each open `work_order`'s remaining good output `GREATEST(0, wo.quantity - wo.built_quantity)`, fixed dates, and remaining duration (if known). Extract every open `work_order_operation_line` input, including manually added ETO lines, linked directly to `enables_supply = ('work_order', wo.id)`. Never re-explode a BOM for an existing work order.
    * For both manual and converted work orders, zero built quantity and no consumed material mean unstarted. Preserve the full known production interval for an unstarted order. After recorded progress, count remaining working days from the later of planned start and Day 0 to planned end. Preserve unknown durations.
    * In the line unit, compute `remaining = max(0, expected * (1 + scrap) - consumed)`. Apply `scrap_allowance_rate` once to `expected_quantity` before subtracting actual `consumed_quantity`. Convert the balance to base units, then round half-up once to 6 decimal places.
    * Material can be issued in advance. Once all gross input is issued, remaining input is zero even with unfinished output. If the original gross requirement rounds to a positive base quantity and the remaining balance rounds to zero, treat the input as exhausted. Never infer consumption from remaining output. Record additional requirements explicitly.
    * Reject incompatible units on every retained outstanding input, including required future dependency chains. Identify the work order, operation and input line.
-4. **Orders, Releases, Transfers & Commitments:**
+4. **Orders, Releases, Transfers & Firm Planned Orders:**
    * Reconcile PO/SO releases across the full schedule (closed, cancelled, open, and residual) so $\sum \text{open\_releases} + \text{residual} = \text{line\_open\_qty}$.
    * For a quantity-bearing purchase or sales line, `line_open_qty = max(0, ordered_quantity - cumulative_received_or_fulfilled_quantity)`.
    * Apply named receipts to their releases first. Attribute unnamed receipts to remaining closed-release balances before open releases, in `(scheduled_at, release_number, id)` order within each group. If a posting strands another release's reservation, reject the entire posting.
    * Attribute cumulative sales fulfillment once to closed releases first, then open releases, in schedule order within each group, then to the line remainder.
    * Split open transfers into `transfer_in_transit` (`fulfilled_quantity - received_quantity`, no origin dependency) and `transfer_awaiting_dispatch` (`quantity - fulfilled_quantity`, linked to the origin dispatch requirement at `src_site` via `enables_supply = ('transfer_awaiting_dispatch', tol.id)`).
-   * Load `mrp_commitment(status = 'firmed')` as fixed supply and its frozen `mrp_commitment_line`s as demands with `enables_supply = ('commitment', commitment.id)`.
+   * Load each `mrp_firm_planned_order` with `status = 'firmed'` as fixed supply and its frozen
+     lines as demands with `enables_supply = ('firm_planned_order', firm_planned_order.id)`.
    * Load active, unexpired `allocation_line`s (active header + active line, `quantity > consumed_quantity`, `expires_at IS NULL OR expires_at > snapshot_at`). Apply explicit `*_release_id` allocations to their named releases first, then distribute parent-line (`*_release_id IS NULL`) allocations deterministically FIFO across remaining unreserved release quantities `(scheduled_at, release_number, id)`. For `transfer_order_line` allocations, apply **transit-first** splitting (`transfer_in_transit` before `transfer_awaiting_dispatch`).
 5. **Route & Policy Validation:** Require one unambiguous effective route and BOM revision per auto-planned node over the calculation interval (distinguishing `none` items and `requires_engineering_def` holds from missing master data). Validate selected BOM revisions against item and site. Effective and expiration dates are inclusive. Sources sharing even one eligible planning date overlap.
 
@@ -387,31 +435,64 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
 Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing the selected `subsidiary_id` scope become external leaves—a consolidated `simulation` matches an authoritative run identically) and process nodes in Kahn's topological order, partitioned by `(item_id, site_location_id, demand_pool_id)`:
 
 1. **Phantom Expansion (Pre-Netting):** Expand `phantom = true` nonstock nodes into leaf child requirements at `need_date`, retaining `parent_requirement_id` and `enables_supply`. Retain the intermediary requirement without independent supply assignments. Derive its reported coverage and risk from its children, preserve inherited links and freeze only its leaf requirements when firming.
-2. **Pre-Match Hard Allocations:** Deduct `open_qty` from both supply and demand; emit `mrp_pegging(allocation_kind = 'hard')`. Never substitute a late or inspection-blocked hard allocation without explicit release.
+2. **Pre-Match Hard Allocations:** Deduct `open_qty` from both supply and demand; emit
+   `mrp_pegging(pegging_type = 'hard')`. Never substitute a late or inspection-blocked hard
+   allocation without explicit release.
 3. **Engineering-Hold Gate:** If `requires_engineering_def = true`, after matching valid committed supply and hard allocations, place only remaining unassigned demand on `engineering_hold` (`projected_coverage_date = NULL`, `at_risk = true`) without resolving a generic BOM. Uncertain hard assignments remain uncovered without a duplicate engineering hold.
 4. **Iterative Chronological Netting & Late-Supply Reconciliation:**
-   Maintain one deterministically sorted queue of eligible remaining free dated supplies (existing receipts **and** previously minted proposal surplus, tagged with provenance and stable source keys). Proposal surplus remains reusable on its attainable date beyond the ordinary calculation cutoff. Hard allocations from demand inside the horizon retain work order inputs and transfer dispatches. Include their planned descendants. For each retained need, first assign dependable unreserved receipts after the cutoff and available by its need date. Then draw from the ordinary queue, including free stock. Eligible receipts include purchases, purchase commitments and goods in transit. Work commitments, transfer commitments, open work orders and transfers awaiting dispatch qualify only after extraction loads all their outstanding inputs. Work order input lines, commitment lines and dispatch requirements at the origin site become retained needs. Apply the same rule to those needs at each level. At a node with no retained need, the planner excludes these receipts after the cutoff. Exclude these later receipts from ordinary matching, safety stock and ROP. Sort remaining open demands by `(need_date ASC, priority ASC, durable_input_key ASC)`:
+   Maintain one deterministically sorted queue of eligible remaining free dated supplies (existing
+   receipts **and** surplus from earlier planned orders, tagged with provenance and stable source
+   keys). Planned order surplus remains reusable on its attainable date beyond the ordinary
+   calculation cutoff. Hard allocations from demand inside the horizon retain work order inputs and
+   transfer dispatches. Include their planned descendants. For each retained need, first assign
+   dependable unreserved receipts after the cutoff and available by its need date. Then draw from
+   the ordinary queue, including free stock. Eligible receipts include purchase receipts, firm
+   planned purchase orders and goods in transit. Firm planned orders for production or transfer,
+   open work orders and transfers awaiting dispatch qualify only after extraction loads all their
+   outstanding inputs. Work order input lines, firm planned order lines and dispatch requirements at
+   the origin site become retained needs. Apply the same rule to those needs at each level. At a
+   node with no retained need, the planner excludes these receipts after the cutoff. Exclude these
+   later receipts from ordinary matching, safety stock and ROP. Sort remaining open demands by
+   `(need_date ASC, priority ASC, durable_input_key ASC)`:
    * Consume on-time supplies (`supply.day <= need_date` and `!supply_uncertain`) in stable order until `remaining == 0`.
    * While `remaining > 0`:
-     * Compute `attainable_day` for a new proposal (`+∞` for `none`/`rop`).
+     * Compute `attainable_day` for a new planned order (`+∞` for `none`/`rop`).
      * Peek at the earliest remaining dated future supply `s` (`s.day > need_date` and `!supply_uncertain`).
      * **If `s.day <= attainable_day`:** Match `take = min(remaining, s.qty)` as late coverage, decrement both, and repeat.
      * **Else:** Break; if `planning_method = 'mrp'`, compute target quantity (Phase 1: `l4l`; Phase 2: `foq` repetitions of the complete legal split of the fixed quantity until the actual cumulative quantity covers the shortage or `poq` peak cumulative deficit $\max_{k \in [t, t+W)} \max(0, \text{Floor}_k + \sum_{j=t}^k D_j - \text{Open}_t - \sum_{j=t}^k R_j)$ counting each receipt once), apply legal lot splitting, match `remaining` against the new lot(s), and push any lot-sizing surplus back into the ordered supply queue at `attainable_day`.
    * **Phase 2 Safety Stock, Forecast Consumption & ROP (`'common'` pool only):**
-     * *Forecast consumption:* Match each eligible actual with date `s` (retained through the consumption window even if shipped early) against forecast buckets within `[s - back, s + fwd]`, backward from `s` first, then forward. Retain sufficient prior history and include sales and buckets through `calc_horizon_date + forecast_consume_back_days` for stable matching. Only positive residual common-pool buckets from `as_of_date - forecast_consume_back_days` through `calc_horizon_date` enter planning. Keep their original need dates and ordinary late reporting. Matching-only history, zero residuals and fulfilled sales create no requirements.
+     * *Forecast consumption:* Match each eligible actual with date `s` (retained through the
+       consumption window even if shipped early) against forecast buckets within
+       `[s - back, s + fwd]`, backward from `s` first, then forward. Retain sufficient prior history
+       and include sales and buckets through `calc_horizon_date + forecast_consume_back_days` for
+       stable matching. Only positive residual common-pool buckets from
+       `snapshot_date - forecast_consume_back_days` through `calc_horizon_date` enter planning. Keep
+       their original need dates and ordinary late reporting. Matching-only history, zero residuals
+       and fulfilled sales create no requirements.
      * *ROP:* Evaluate **once** from balances after hard matches and *before* any soft assignment: $IP = \text{FreeOnHand} + \text{FreeOpenSupply} - \text{RemainingDueDemand} \le ROP$, sizing via `foq` or `min_max` (`max_stock_qty - IP`) through the lot splitter. Use free opening stock plus dependable eligible unreserved receipts through `calc_horizon_date` less remaining demand due through Day 0. Exclude uncertain, undated and out-of-window receipts. Do not create a separate safety-stock order.
      * *Safety stock:* Evaluate on free `'common'` balance (never double-ordering alongside ROP; netting pending refills once). Count dependable free receipts once through the attainable refill date. Method `none` is exempt from floor reports.
 5. **Explosion:**
    * Before explosion, each split lot serving regular demand inherits the priority and rank of its first actual regular peg. Pure reserve lots rank last at equal date and priority.
-   * **`make` proposals:** Explode child requirements from the final lot-sized quantity at **`release_date`** with `enables_supply = ('planned_order', proposal.id)` (dropping `demand_pool_id` to `'common'` when `child.pool_isolated = false`).
-   * **`transfer` proposals:** Emit one origin dispatch requirement (`planned_transfer_order`) at `src_site_location_id` on **`release_date`**, preserving `demand_pool_id` and setting `enables_supply = ('planned_order', proposal.id)`.
+   * **`make` planned orders:** Explode child requirements from the final lot-sized quantity at
+     **`release_date`** with `enables_supply = ('planned_order', planned_order.id)` (dropping
+     `demand_pool_id` to `'common'` when `child.pool_isolated = false`).
+   * **`transfer` planned orders:** Emit one origin dispatch requirement (`planned_transfer_order`)
+     at `src_site_location_id` on **`release_date`**, preserving `demand_pool_id` and setting
+     `enables_supply = ('planned_order', planned_order.id)`.
 
 ### 4.4 Actual-Dependency Delay Propagation & Uncertain-Peg Reconciliation (`mrp-core`)
-1. **Memoized DFS Over Actual Edges:** For every supply occurrence (`work_order`, `transfer_awaiting_dispatch`, `commitment`, `planned_order`), compute `projected_available_date` by traversing its actual enabling `mrp_requirement`s and their `mrp_pegging`s—completely independent of the current sourcing DAG.
+1. **Memoized DFS Over Actual Edges:** For every supply occurrence (`work_order`,
+   `transfer_awaiting_dispatch`, `firm_planned_order`, `planned_order`), compute
+   `projected_available_date` by traversing its actual enabling `mrp_requirement` rows and their
+   `mrp_pegging`s—completely independent of the current sourcing DAG.
    For an existing work order, input lateness is `max(0, projected coverage date - scheduled operation need date)` on the producing site's working calendar. An input available on or before its need date adds no delay. Treat opening stock as available on Day 0 for operation delay and leave its peg undated. Take the later of attainable completion and original scheduled completion shifted by the largest working-day input delay. Apply receiving time once. For all dependent supply, retain the original and any later revised availability floors. Respect the attainable start, remaining duration and fixed receipt floor. Unknown input coverage gives unknown completion. With unknown remaining duration, a demonstrated input delay also makes completion unknown. If the remaining duration is unknown but all inputs are on time or no inputs are required, preserve the dependable scheduled floor.
-   For proposed orders, commitments and transfers awaiting dispatch, use the latest input date in the following formula.
+   For planned orders, firm planned orders and transfers awaiting dispatch, use the latest input
+   date in the following formula.
    $$\text{projected\_available} = \max\!\Big(\text{fixed\_receipt\_floor},\; \text{add\_gr\_days}\!\big(\text{add\_run\_days}(\max(\text{attainable\_start},\; \max_{i} \text{input}_i.\text{projected\_coverage}),\; \text{remaining\_run\_days}),\; \text{gr\_days}\big)\Big)$$
-   Use each step's calendar and frozen/extracted timing for historic jobs and commitments. Even without material inputs, work orders and work commitments must allow the known remaining production interval from the attainable start. Purchases, on-hand stock, and `transfer_in_transit` anchor directly.
+   Use each step's calendar and frozen/extracted timing for historic jobs and firm planned orders.
+   Even without material inputs, work orders and firm planned work orders must allow the known
+   remaining production interval from the attainable start. Purchases, on-hand stock, and
+   `transfer_in_transit` anchor directly.
 2. **Cycle Detection & Strict `Unknown` Propagation:** Maintain an active `visiting` stack; on a cycle in actual assignments, break it, return `Unknown` (`NULL`), and emit `dependency_cycle`. If *any* unit of a requirement is uncovered (`uncovered_qty > 0`), its `projected_coverage_date` is `NULL` (`Unknown`), never `max(known_dates)`.
 3. **Final Reconciliation Pass (Post-Propagation):** Classify every peg into three mutually exclusive buckets:
    * `known_on_time`: `!supply_uncertain` and (on-hand `effective_avail_date IS NULL` OR `effective_avail_date <= need_date`).
@@ -423,32 +504,64 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
    * `uncovered_qty == required_qty - covered_on_time_qty - covered_late_qty == unassigned_qty + sum(uncertain pegs)`
    * `sum(all pegs for requirement) <= required_qty`, and `sum(all pegs for supply) <= supply.available_qty`.
    * Emit `late_component` for dependent supply projected late or unknown. A `dependency_cycle` message can replace the duplicate component warning for the same supply.
-   * If the pool generates proposals or has unassigned demand, flag unused uncertain supply for `review_displaced_receipt`. Otherwise apply ordinary excess treatment subject to hard-floor protection.
-   * For late or uncertain soft pegs on delayed or unknown supply, flag strictly earlier dependable alternatives for `review_displaced_receipt`. Apply this rule through proposal, firm commitment and operational conversion. Equal dates do not displace supply. Never substitute a hard allocation. Preserve independently valid expedite advice.
+   * If the pool generates planned orders or has unassigned demand, flag unused uncertain supply for
+     `review_displaced_receipt`. Otherwise apply ordinary excess treatment subject to hard-floor
+     protection.
+   * For late or uncertain soft pegs on delayed or unknown supply, flag strictly earlier dependable
+     alternatives for `review_displaced_receipt`. Apply this rule before firming, after firming and
+     after conversion. Equal dates do not displace supply. Never substitute a hard allocation.
+     Preserve independently valid `reschedule_in` advice.
    * A pure delayed safety refill needs no customer peg. Exclude quantities needed to restore or protect the hard floor from excess advice.
-   * For `expedite` and `defer`, include reserved needs in the earliest assigned date and report eligible outstanding quantity excluding supply withheld for out-of-horizon reservations. Expedite dates cannot precede Day 0. Without a working receipt date on or after Day 0, omit the recommendation. For purchases and work orders, expedite advice asks planners to shorten supply time. Lead time and remaining production duration do not limit these requests. For a transfer awaiting dispatch, the route calendars must allow dispatch, transit and receiving to finish by the need date. Otherwise the planner omits expedite advice.
-   * Protect the hard floor cumulatively across all suggested deferrals using only free quantities from original availability through the day before deferred availability. Preserve actual assignments and netting dates.
+   * For `reschedule_in` and `reschedule_out`, include reserved needs in the earliest assigned date
+     and report eligible outstanding quantity excluding supply withheld for out-of-horizon
+     reservations. Dates suggested by `reschedule_in` cannot precede Day 0. Without a working
+     receipt date on or after Day 0, omit the recommendation. For purchases and work orders,
+     `reschedule_in` advice asks planners to shorten supply time. Lead time and remaining production
+     duration do not limit these requests. For a transfer awaiting dispatch, the route calendars
+     must allow dispatch, transit and receiving to finish by the need date. Otherwise the planner
+     omits `reschedule_in` advice.
+   * Protect the hard floor cumulatively across all suggested moves to later dates using only free
+     quantities from original availability through the day before the new availability date.
+     Preserve actual assignments and netting dates.
 
-### 4.5 Persistence, Serialized Publication & Idempotent Acceptance (`wamn_mrp`)
+### 4.5 Persistence, Serialized Publication & Idempotent Firming (`wamn_mrp`)
 * **Serialized Authoritative Runs (Phase 1):** Only one authoritative run executes at a time (`mrp_planning_control`), while `simulation = true` runs execute concurrently. Each authoritative run receives a monotonically increasing `admission_seq` (`next_admission_seq += 1`) at admission.
-* **Atomic Publication:** Lock `mrp_planning_control FOR UPDATE`. Publish iff `run.admission_seq > control.published_admission_seq` AND `run.base_acceptance_seq = control.last_acceptance_seq`; update `authoritative_run_id`, `published_admission_seq`, new run `status = 'published'`, and prior authoritative run `status = 'superseded'` in one transaction; otherwise mark `run.status = 'stale'`.
-* **Idempotent Proposal Acceptance (`mrp_planned_order` $\to$ `mrp_commitment`):**
+* **Atomic Publication:** Lock `mrp_planning_control FOR UPDATE`. Publish iff
+  `run.admission_seq > control.published_admission_seq` AND
+  `run.base_firming_seq = control.last_firming_seq`; update `authoritative_run_id`,
+  `published_admission_seq`, new run `status = 'published'`, and prior authoritative run
+  `status = 'superseded'` in one transaction; otherwise mark `run.status = 'stale'`.
+* **Idempotent Firming of Planned Orders (`mrp_planned_order` $\to$ `mrp_firm_planned_order`):**
   1. Acquire `mrp_planning_control FOR UPDATE`.
-  2. Look up `mrp_commitment` by `origin_proposal_id = planned_order_id` **under the lock**; if found, return it immediately (handling concurrent retries and post-supersession retries without error; independent of run retention).
-  3. Verify `proposal.mrp_run_id = control.authoritative_run_id`, insert `mrp_commitment` + frozen `mrp_commitment_line`s copied from the run's derived `mrp_requirement`s (phantom leaves only), and increment `last_acceptance_seq`.
-* **Guarded Commitment Conversion (`mrp_commitment` $\to$ Operational PO/WO/TO):**
-  1. Lock `mrp_commitment FOR UPDATE` (and `mrp_planning_control FOR UPDATE`).
+  2. Look up `mrp_firm_planned_order` by `origin_planned_order_id = planned_order_id` **under the
+     lock**; if found, return it immediately (handling concurrent retries and post-supersession
+     retries without error; independent of run retention).
+  3. Verify `planned_order.mrp_run_id = control.authoritative_run_id`, insert
+     `mrp_firm_planned_order` + frozen `mrp_firm_planned_order_line` rows copied from the run's
+     derived `mrp_requirement` rows (phantom leaves only), and increment `last_firming_seq`.
+* **Guarded Conversion of Firm Planned Orders (`mrp_firm_planned_order` $\to$ Operational PO/WO/TO):**
+  1. Lock `mrp_firm_planned_order FOR UPDATE` (and `mrp_planning_control FOR UPDATE`).
   2. If `status = 'converted'`, return `converted_order_id` immediately; if `status = 'cancelled'`, reject.
-  3. Create the operational PO, WO (with materialized `work_order_operation_line`s from `mrp_commitment_line`), or TO, set `status = 'converted'` and `converted_order_id`, and increment `last_acceptance_seq`.
-     * Assign unmatched frozen inputs, including phantom leaves, to the first active operation. Retain traceability to the frozen commitment line and disclose the fallback assignment. At adoption, WAMN must enforce work-center site membership.
+  3. Create the operational PO, WO (with materialized `work_order_operation_line`s from
+     `mrp_firm_planned_order_line`), or TO, set `status = 'converted'` and `converted_order_id`, and
+     increment `last_firming_seq`.
+     * Assign unmatched frozen inputs, including phantom leaves, to the first active operation.
+       Retain traceability to the frozen firm planned order line and disclose the fallback
+       assignment. At adoption, WAMN must enforce work-center site membership.
      * Preserve frozen receiving time where available. If operational processing changes availability at conversion, report the frozen and new availability dates to the planner.
 
 ---
 
 ## 5. Phased Delivery Sequence & Mandatory Regression Suite
 
-1. **Phase 1 — Core Material Planning (Correctness Gate):** Pure `mrp-core` crate (`l4l` + positive-feasibility lot splitting, calendars, `buy`/`make`/`transfer` with two-leg discrimination, existing WOs/TOs, `demand_pool`, `allocation_line` pre-matching, `mrp_commitment` + frozen lines, actual-dependency delay propagation, uncertain-peg reconciliation) + `wamn_mrp` extraction/persistence/acceptance.
-2. **Phase 2 — Repetitive Manufacturing:** Forecast consumption, `soft`/`hard` safety stock on free `'common'` stock, `rop` (`foq`/`min_max` pre-soft-assignment), `foq`/`poq` (peak-deficit into lot splitter), and stable excess/defer actions.
+1. **Phase 1 — Core Material Planning (Correctness Gate):** Pure `mrp-core` crate (`l4l` +
+   positive-feasibility lot splitting, calendars, `buy`/`make`/`transfer` with two-leg
+   discrimination, existing WOs/TOs, `demand_pool`, `allocation_line` pre-matching,
+   `mrp_firm_planned_order` + frozen lines, actual-dependency delay propagation, uncertain-peg
+   reconciliation) + `wamn_mrp` extraction/persistence/firming.
+2. **Phase 2 — Repetitive Manufacturing:** Forecast consumption, `soft`/`hard` safety stock on free
+   `'common'` stock, `rop` (`foq`/`min_max` pre-soft-assignment), `foq`/`poq` (peak-deficit into lot
+   splitter), and stable excess and `reschedule_out` messages.
 3. **Phase 3 — Separate Future Initiatives:** DDMRP, multi-sourcing, revision-sensitive inventory, FEFO lot netting, and finite capacity scheduling.
 
 | Regression Scenario | Required Result |
@@ -456,11 +569,11 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
 | 10 needed Day 2, existing PO 10 Day 4, earliest new PO Day 5 | 10 late, **0 new purchase**, projected coverage Day 4. |
 | 10 needed Day 2, existing PO 4 Day 4 + PO 6 Day 30, new buy Day 5 | Use 4 from Day-4 PO, **buy 6** for Day 5, full coverage Day 5, Day-30 PO stays free. |
 | Needs 4 (Day 1) and 6 (Day 2), `min = 10`, earliest arrival Day 5 | One order of 10, two late pegs, zero duplicate explosion (surplus reused). |
-| 10 needed Day 2, existing PO 10 Day 30, earliest new PO Day 2 | Propose 10 on Day 2, Day-30 PO surfaces as `excess_within_horizon`. |
+| 10 needed Day 2, existing PO 10 Day 30, earliest new PO Day 2 | Plan 10 on Day 2, Day-30 PO surfaces as `excess_within_horizon`. |
 | Shortage 12 with `min = 6, max = 10, mult = 2`; then `min = 0, max = 1, mult = 2` | Splits `6 + 6`; impossible `max = 1, mult = 2` rejected before netting. |
 | Day 0 open; 5-day WO requested Day 2; component arrives Day 3 | `required_release = Day -3`, `release = Day 0`, component need `Day 0`, nominal avail `Day 5`, projected completion `Day 8` (restores Day 5 when delay removed). |
 | 10 needed: 4 on-hand + 6 pegged to WO that turns uncertain during propagation | `covered_on_time = 4`, `covered_late = 0`, `uncovered = 6`, total pegs = 10 (`6` marked `supply_uncertain = true`), `projected_coverage_date = NULL`. |
-| 10 needed: 4 on-hand + 6 unreserved overdue PO (no ETA) vs. 6 hard-locked inspection stock | Unreserved overdue PO excluded from dated queue (buys 6 fresh + review alert); hard-locked inspection blocks substitution (6 uncertain + `blocked_reservation`). |
+| 10 needed: 4 on-hand + 6 unreserved overdue PO (no ETA) vs. 6 hard-locked inspection stock | Unreserved overdue PO excluded from dated queue (buys 6 fresh + review alert); hard-locked inspection blocks substitution (6 uncertain + `blocked_allocation`). |
 | Firm 10 assemblies (2 motors each) $\to$ convert to WO $\to$ build 3 & consume 6 motors $\to$ rerun twice | Exactly **7** remaining WO receipts and **14** remaining motor requirements; original 20 absent; conversion retry returns same WO ID. |
 | Historical A $\to$ B $\to$ C jobs while current A and B are purchased | Delay reaches both jobs and customers for every node ordering; cycle returns `Unknown` + `dependency_cycle`. |
 | Two SOs (4 & 6) share one delayed WO batch of 10; third SO uses unrelated stock | Only the two batch SOs inherit `at_risk = true` and `projected_coverage_date`; zero duplicated component demand. |
@@ -469,7 +582,7 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
 | Explicit release lock + generic parent-line lock competing for two releases | Explicit lock wins its release; generic lock uses residual FIFO regardless of load order. |
 | ETO job (`requires_engineering_def = true`) with 6 covered by committed job, 4 missing | 6 covered, 4 placed on `engineering_hold` (`Unknown`), no generic BOM explosion. |
 | Shuffled input rows + different persistence IDs (ties, split lot, phantom, 2 customers) | Identical normalized business quantities, dates, pegs, and exceptions. |
-| Two simultaneous `accept_proposal` calls on the same `planned_order_id`; concurrent admissions | Both accept calls return the single `mrp_commitment`; ordered `admission_seq` prevents stale supersession. |
+| Two simultaneous `firm_planned_order` calls on the same `planned_order_id`; concurrent admissions | Both calls return the same `mrp_firm_planned_order` row; ordered `admission_seq` prevents stale supersession. |
 | 18. FOQ. Fixed lot 10. Demand 13 on D3 and 7 on D4. | Order two lots of 10 on D3. Use 13 on D3 and the remaining 7 on D4. No third order. |
 | 19. POQ. Three-day window starting D1. Demand 8 on D1, 6 on D2 and 4 on D4. Receipt 10 on D3. | Order 14 on D1 to cover the peak cumulative deficit. Use 4 from the D3 receipt on D4. |
 | 20. Forecast consumption. Forecast 5 on D2, 4 on D4 and 6 on D6. Sale 10 on D5. Look back 3 days and forward 1 day. | Consume 4 from D4, 5 from D2 and 1 from D6. Forecast 5 remains on D6. |
@@ -478,8 +591,8 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
 | 23. ROP with min/max. Receipt 10 on D3. Demand 3 on D0 and 25 on D1. IP 7, reorder point 10, maximum 25 and safety stock 9. Lead time 4 days. | Order 18 for D4 with no separate safety stock refill. The D0 demand stays late until D3. The D1 demand gets 7 on D3 and 18 on D4. |
 | 24. Soft safety stock. Free stock 10, customer demand 8 on D0, safety stock 5 and lead time 2 days. | Cover all 8 on D0 without a shortage. Refill 3 on D2. A pending refill prevents a duplicate. |
 | 25. Hard safety stock. Free stock 10, customer demand 8 on D0, safety stock 5 and lead time 2 days. | Cover all 8 on D0 first. Report a separate floor shortfall of 3 on D0 and recovery on D2. Refill 3 once. No extra customer demand. |
-| 26. Expedite. Demand 10 on D3. Existing PO 10 available D6. Earliest replacement D8. | With a 2-day in-dampener, recommend `expedite` to D3. A 3-day dampener suppresses it. Both runs keep the PO peg for 10 and show 3 days of lateness. |
-| 27. Defer. PO 10 arrives D2. Peg 4 to D6 and 6 to D9. Repeat with 1 day of receiving time. | With a 3-day out-dampener, recommend `defer` once to D6. A 4-day dampener suppresses it. With receiving time, recommend D5 at 2 days and suppress the message at 3 days. |
+| 26. Reschedule in. Demand 10 on D3. Existing PO 10 available D6. Earliest replacement D8. | With a 2-day in-dampener, recommend `reschedule_in` to D3. A 3-day dampener suppresses it. Both runs keep the PO peg for 10 and show 3 days of lateness. |
+| 27. Reschedule out. PO 10 arrives D2. Peg 4 to D6 and 6 to D9. Repeat with 1 day of receiving time. | With a 3-day out-dampener, recommend `reschedule_out` once to D6. A 4-day dampener suppresses it. With receiving time, recommend D5 at 2 days and suppress the message at 3 days. |
 | 28. Time fence. Demand 1 on D3. Make lead time 2 days, one component per unit and a 3-day fence. | Required release D1. Release and component need D3. Availability D5, 2 days late. A zero fence and a 1-day fence both allow D1 release and D3 availability. With a 3-day fence and D3 closed, release on D4 for D6. |
 | 29. Time fence with existing supply. Demand 1 on D3. Make lead time 2 days and a 3-day fence. Existing PO 1 available D4. | Use the PO on D4, 1 day late. No replacement make order or component demand. On regeneration, a firm order released D1 for D2 stays unchanged inside the fence. |
 
@@ -526,7 +639,7 @@ pub struct ExtKey(pub String);
 pub struct ReqId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct ProposalId(pub u64);
+pub struct PlannedOrderId(pub u64);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct NodeKey {
@@ -542,14 +655,14 @@ pub struct PoolNodeKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum SupplyKind {
+pub enum SupplyType {
     Inventory,
     PurchaseOrderLine,
     PurchaseOrderLineRelease,
     WorkOrder,
     TransferInTransit,
     TransferAwaitingDispatch,
-    Commitment,
+    FirmPlannedOrder,
     PlannedOrder,
 }
 
@@ -557,13 +670,13 @@ pub enum SupplyKind {
 pub enum SupplyRef {
     AggregatedInventory(PoolNodeKey),
     HardInventory { inventory_id: ExtKey },
-    External { kind: SupplyKind, id: ExtKey },
-    Planned(ProposalId),
+    External { supply_type: SupplyType, id: ExtKey },
+    Planned(PlannedOrderId),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanningSnapshot {
-    pub as_of_date: NaiveDate,
+    pub snapshot_date: NaiveDate,
     pub display_horizon_date: NaiveDate,
     pub calc_horizon_date: NaiveDate,
     pub common_pool_id: ExtKey,

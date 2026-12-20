@@ -16,9 +16,9 @@ pub struct ReqId(
     pub u64,
 );
 
-/// Sequential proposal identifier mapped to a UUID during persistence.
+/// Sequential planned order identifier mapped to a UUID during persistence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct ProposalId(
+pub struct PlannedOrderId(
     /// Sequence number within the run.
     pub u64,
 );
@@ -46,7 +46,7 @@ pub struct PoolNodeKey {
 /// Supply types accepted by the pegging ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SupplyKind {
+pub enum SupplyType {
     /// Free or individually reserved on-hand stock.
     Inventory,
     /// Open purchase line balance outside specific releases.
@@ -59,16 +59,16 @@ pub enum SupplyKind {
     TransferInTransit,
     /// Transfer quantity still dependent on origin stock.
     TransferAwaitingDispatch,
-    /// Firmed proposal awaiting conversion.
-    Commitment,
-    /// Proposal generated in this run.
+    /// Firm planned order awaiting conversion.
+    FirmPlannedOrder,
+    /// Planned order generated in this run.
     PlannedOrder,
 }
 
 /// Identifies the supply behind a reservation or peg.
 ///
 /// Encodes the ledger's supply type, supply ID and inventory ID together.
-/// The two legs of a transfer share an external ID and differ by kind.
+/// The two legs of a transfer share an external ID and differ by type.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SupplyRef {
@@ -79,15 +79,15 @@ pub enum SupplyRef {
         /// Permanent text key of the inventory row.
         inventory_id: ExtKey,
     },
-    /// Existing order, release, transfer leg or commitment.
+    /// Existing order, release, transfer leg or firm planned order.
     External {
         /// Occurrence type, excluding inventory and planned orders.
-        kind: SupplyKind,
+        supply_type: SupplyType,
         /// Durable key of the supplying row.
         id: ExtKey,
     },
     /// Supply created by this run.
-    Planned(ProposalId),
+    Planned(PlannedOrderId),
 }
 
 /// Demand type and row identifier, also used to break ties between equal business keys.
@@ -107,12 +107,12 @@ pub enum DemandRef {
     WorkOrderOperationLine(ExtKey),
     /// Origin dispatch for an existing transfer.
     TransferOrderLine(ExtKey),
-    /// Frozen component or dispatch line of a firmed commitment.
-    CommitmentLine(ExtKey),
-    /// Component of a proposed work order.
-    PlannedWorkOrder(ProposalId),
-    /// Origin dispatch for a proposed transfer.
-    PlannedTransferOrder(ProposalId),
+    /// Frozen component or dispatch line of a firm planned order.
+    FirmPlannedOrderLine(ExtKey),
+    /// Component of a planned work order.
+    PlannedWorkOrder(PlannedOrderId),
+    /// Origin dispatch for a planned transfer.
+    PlannedTransferOrder(PlannedOrderId),
 }
 
 /// Supply whose availability depends on the coverage of a requirement.
@@ -127,8 +127,8 @@ pub enum EnabledSupply {
     WorkOrder(ExtKey),
     /// Undispatched leg dependent on origin availability.
     TransferAwaitingDispatch(ExtKey),
-    /// Firmed order dependent on a frozen line.
-    Commitment(ExtKey),
-    /// Proposal dependent on a component or origin dispatch.
-    PlannedOrder(ProposalId),
+    /// Firm planned order dependent on a frozen line.
+    FirmPlannedOrder(ExtKey),
+    /// Planned order dependent on a component or origin dispatch.
+    PlannedOrder(PlannedOrderId),
 }

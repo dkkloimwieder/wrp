@@ -1,7 +1,7 @@
-//! Idempotent acceptance of planned orders under the publication lock.
+//! Idempotent firming of planned orders under the publication lock.
 //!
 //! A published plan represents one consistent snapshot. A planner explicitly
-//! firms a proposal from that snapshot without rechecking live demand.
+//! firms a planned order from that snapshot without rechecking live demand.
 //! Regeneration in the next run reflects operational changes after publication.
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -11,17 +11,17 @@ use uuid::Uuid;
 
 use crate::{Error, error};
 
-/// The durable commitment and the outcome of this acceptance attempt.
+/// A firm planned order and the outcome of the call that returned it.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
-pub struct Commitment {
-    /// Durable commitment identifier.
+pub struct FirmPlannedOrder {
+    /// Durable firm planned order identifier.
     pub id: Uuid,
-    /// Run that proposed this lot.
+    /// Run that planned this lot.
     pub origin_run_id: Uuid,
     /// Snapshot instant of the originating run, absent if the run was removed.
     pub origin_snapshot_at: Option<DateTime<Utc>>,
-    /// Planned order claimed by this commitment.
-    pub origin_proposal_id: Uuid,
+    /// Original planned order ID.
+    pub origin_planned_order_id: Uuid,
     /// Item to receive.
     pub item_id: Uuid,
     /// Receiving site.
@@ -50,29 +50,32 @@ pub struct Commitment {
     pub receipt_date: NaiveDate,
     /// Nominal availability after receipt processing.
     pub available_date: NaiveDate,
-    /// Current commitment status (`firmed`, `converted` or `cancelled`).
+    /// Current firm planned order status (`firmed`, `converted` or `cancelled`).
     pub status: String,
     /// Operational order recorded on conversion.
     pub converted_order_id: Option<Uuid>,
-    /// True only for the call that claimed the proposal.
+    /// True only for the call that claimed the planned order.
     pub created: bool,
 }
 
-/// Firms one proposal or returns its existing commitment in any status.
+/// Firms a planned order or returns the result of an earlier call in any status.
 ///
-/// The planner chooses a proposal from the authoritative plan's consistent
-/// snapshot. Acceptance freezes its quantities without reading live demand
-/// or requiring a parent proposal to be firmed first. The next run regenerates
+/// The planner chooses a planned order from the authoritative plan's consistent
+/// snapshot. Firming freezes its quantities without reading live demand
+/// or requiring a parent planned order to be firmed first. The next run regenerates
 /// the plan to reflect operational changes since publication.
 ///
-/// Retries return the original commitment even after the run is superseded
+/// Retries return the original firm planned order even after the run is superseded
 /// or removed. Only the snapshot timestamp depends on retaining that run.
 ///
 /// # Errors
 ///
 /// A first claim can fail with [an unknown ID](Error::is_unknown_id) or
-/// [a stale proposal](Error::is_stale_proposal). Database failures also propagate.
-pub async fn accept_proposal(pool: &PgPool, proposal_id: Uuid) -> Result<Commitment, Error> {
+/// [a stale planned order](Error::is_stale_planned_order). Database failures also propagate.
+pub async fn firm_planned_order(
+    pool: &PgPool,
+    planned_order_id: Uuid,
+) -> Result<FirmPlannedOrder, Error> {
     // A waiter must see the previous holder's claim in its next statement.
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
@@ -84,10 +87,10 @@ pub async fn accept_proposal(pool: &PgPool, proposal_id: Uuid) -> Result<Commitm
     .await?;
     if let Some(existing) = sqlx::query_as(
         "SELECT c.*, r.snapshot_at AS origin_snapshot_at, false AS created
-         FROM mrp_commitment c LEFT JOIN mrp_run r ON r.id = c.origin_run_id
-         WHERE c.origin_proposal_id = $1",
+         FROM mrp_firm_planned_order c LEFT JOIN mrp_run r ON r.id = c.origin_run_id
+         WHERE c.origin_planned_order_id = $1",
     )
-    .bind(proposal_id)
+    .bind(planned_order_id)
     .fetch_optional(&mut *tx)
     .await?
     {
@@ -96,17 +99,17 @@ pub async fn accept_proposal(pool: &PgPool, proposal_id: Uuid) -> Result<Commitm
     }
 
     let run_id: Uuid = sqlx::query_scalar("SELECT mrp_run_id FROM mrp_planned_order WHERE id = $1")
-        .bind(proposal_id)
+        .bind(planned_order_id)
         .fetch_optional(&mut *tx)
         .await?
-        .ok_or_else(|| error::unknown("proposal", proposal_id))?;
+        .ok_or_else(|| error::unknown("planned order", planned_order_id))?;
     if authority != Some(run_id) {
-        return Err(error::stale_proposal(proposal_id));
+        return Err(error::stale_planned_order(planned_order_id));
     }
 
-    let commitment = sqlx::query_as::<_, Commitment>(
-        "INSERT INTO mrp_commitment (
-             id, origin_run_id, origin_proposal_id, item_id, site_location_id, demand_pool_id,
+    let firm_planned_order = sqlx::query_as::<_, FirmPlannedOrder>(
+        "INSERT INTO mrp_firm_planned_order (
+             id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
              item_source_id, order_type, intercompany, vendor_id, src_site_location_id,
              bom_id, bom_revision_id, quantity, release_date, receipt_date, available_date)
          SELECT uuidv7(), mrp_run_id, id, item_id, site_location_id, demand_pool_id,
@@ -116,22 +119,25 @@ pub async fn accept_proposal(pool: &PgPool, proposal_id: Uuid) -> Result<Commitm
          RETURNING *, (SELECT snapshot_at FROM mrp_run WHERE id = $2) AS origin_snapshot_at,
                    true AS created",
     )
-    .bind(proposal_id)
+    .bind(planned_order_id)
     .bind(run_id)
     .fetch_one(&mut *tx)
     .await?;
-    freeze_lines(&mut tx, &commitment).await?;
+    freeze_lines(&mut tx, &firm_planned_order).await?;
     sqlx::query(
-        "UPDATE mrp_planning_control SET last_acceptance_seq = last_acceptance_seq + 1
-         WHERE singleton_key RETURNING last_acceptance_seq",
+        "UPDATE mrp_planning_control SET last_firming_seq = last_firming_seq + 1
+         WHERE singleton_key RETURNING last_firming_seq",
     )
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(commitment)
+    Ok(firm_planned_order)
 }
 
-async fn freeze_lines(db: &mut PgConnection, commitment: &Commitment) -> Result<(), Error> {
+async fn freeze_lines(
+    db: &mut PgConnection,
+    firm_planned_order: &FirmPlannedOrder,
+) -> Result<(), Error> {
     // Phantom expansion preserves the enabled lot at every depth. Exclude
     // intermediaries using only that lot's lineage, even if the BOM has changed.
     // An empty expansion has no children, no pegs and zero uncovered_qty.
@@ -142,8 +148,8 @@ async fn freeze_lines(db: &mut PgConnection, commitment: &Commitment) -> Result<
              WHERE mrp_run_id = $1 AND enables_supply_type = 'planned_order'
                AND enables_supply_id = $2
          )
-         INSERT INTO mrp_commitment_line (
-             id, commitment_id, line_number, line_kind, item_id, site_location_id,
+         INSERT INTO mrp_firm_planned_order_line (
+             id, firm_planned_order_id, line_number, line_type, item_id, site_location_id,
              demand_pool_id, bom_operation_line_id, quantity, need_date)
          SELECT uuidv7(), $3, row_number() OVER (ORDER BY r.id),
                 CASE r.demand_type
@@ -159,9 +165,9 @@ async fn freeze_lines(db: &mut PgConnection, commitment: &Commitment) -> Result<
                WHERE p.mrp_run_id = r.mrp_run_id AND p.requirement_id = r.id
            ))",
     )
-    .bind(commitment.origin_run_id)
-    .bind(commitment.origin_proposal_id)
-    .bind(commitment.id)
+    .bind(firm_planned_order.origin_run_id)
+    .bind(firm_planned_order.origin_planned_order_id)
+    .bind(firm_planned_order.id)
     .execute(db)
     .await?;
     Ok(())

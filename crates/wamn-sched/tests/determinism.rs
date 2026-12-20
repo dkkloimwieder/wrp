@@ -96,7 +96,8 @@ async fn seed(pool: &PgPool) -> Result<Uuid> {
          VALUES (fixture_id(39), fixture_id(38), 10, 'EX-10', fixture_id(34), fixture_id(6), '2026-01-04 23:50Z');
 
          INSERT INTO mrp_run
-            (id, admission_seq, base_acceptance_seq, status, engine_version, snapshot_at, calc_horizon_date)
+            (id, admission_seq, base_firming_seq, status, engine_version,
+             snapshot_at, calc_horizon_date)
          VALUES (fixture_id(40), 1, 0, 'running', 'test', '2026-01-05 00:00Z', '2026-01-07');
          INSERT INTO bom (id, number, type_id, status_id)
          SELECT fixture_id(n), code, (SELECT id FROM bom_type WHERE code = 'standard'),
@@ -131,7 +132,7 @@ async fn seed(pool: &PgPool) -> Result<Uuid> {
          INSERT INTO mrp_planned_order
             (id, mrp_run_id, item_id, site_location_id, demand_pool_id, item_source_id,
              order_type, bom_id, bom_revision_id, quantity, required_release_date,
-             release_date, receipt_date, available_date, trigger_kind)
+             release_date, receipt_date, available_date, trigger_type)
          SELECT fixture_id(n), fixture_id(40), s.item_id, s.site_location_id, default_demand_pool_id(),
                 s.id, 'work', s.bom_id, s.bom_revision_id, 1, '2026-01-05', '2026-01-05',
                 '2026-01-07', '2026-01-07', 'mrp_shortage'
@@ -145,8 +146,8 @@ async fn seed(pool: &PgPool) -> Result<Uuid> {
                  'planned_work_order', fixture_id(51), fixture_id(48), 'planned_order', fixture_id(51),
                  '2026-01-05', 1, 1, '2026-01-07');
          INSERT INTO mrp_pegging
-            (id, mrp_run_id, requirement_id, allocation_kind, supply_type, supply_id,
-             effective_avail_date, pegged_qty, is_late)
+            (id, mrp_run_id, requirement_id, pegging_type, supply_type, supply_id,
+             effective_avail_date, pegged_qty, late)
          VALUES (fixture_id(54), fixture_id(40), fixture_id(53), 'soft', 'planned_order',
                  fixture_id(52), '2026-01-07', 1, true);",
     )

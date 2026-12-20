@@ -1,20 +1,22 @@
 //! Snapshot extraction and result persistence for WAMN material requirements planning.
 
-pub mod accept;
 mod control;
 pub mod convert;
 mod error;
 pub mod extract;
+pub mod firm;
 pub mod ops;
 pub mod persist;
 mod run;
 pub mod snapshot_file;
 
-pub use accept::{Commitment, accept_proposal};
-pub use control::{RunKind, RunOptions, set_planning_timezone};
-pub use convert::{AvailabilityChange, ConvertedOrder, FallbackAssignment, convert_commitment};
+pub use control::{RunOptions, RunType, set_planning_timezone};
+pub use convert::{
+    AvailabilityChange, ConvertedOrder, FallbackAssignment, convert_firm_planned_order,
+};
 pub use error::Error;
 pub use extract::{ExtractOptions, Extracted, extract};
+pub use firm::{FirmPlannedOrder, firm_planned_order};
 pub use mrp_core::RunStatus;
 pub use persist::PersistSummary;
 pub use run::{RunOutcome, run};

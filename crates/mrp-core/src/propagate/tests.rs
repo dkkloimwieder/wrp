@@ -1,6 +1,7 @@
 use crate::{
-    Action, ActionMessage, ActionTarget, DemandRef, OrderType, Pegging, PlanError, PlanningMethod,
-    PlanningResult, PlanningSnapshot, PoolNodeKey, Requirement, SupplyKind, SupplyRef,
+    ActionMessage, ActionTarget, ActionType, DemandRef, OrderType, Pegging, PlanError,
+    PlanningMethod, PlanningResult, PlanningSnapshot, PoolNodeKey, Requirement, SupplyRef,
+    SupplyType,
     fixture::{SnapshotBuilder, day},
     graph, net,
     schedule::CalendarIndex,
@@ -38,7 +39,7 @@ fn assert_dated(result: &PlanningResult, demand: &DemandRef, date: i32, late: bo
     let peg = only_peg(result, demand);
     assert_eq!(peg.effective_avail_date, Some(day(date)));
     assert!(!peg.supply_uncertain);
-    assert_eq!(peg.is_late, late);
+    assert_eq!(peg.late, late);
     assert_eq!(
         requirement(result, demand).projected_coverage_date,
         Some(day(date))
@@ -49,7 +50,7 @@ fn assert_unknown(result: &PlanningResult, demand: &DemandRef) {
     let peg = only_peg(result, demand);
     assert!(peg.supply_uncertain);
     assert_eq!(peg.effective_avail_date, None);
-    assert!(!peg.is_late);
+    assert!(!peg.late);
     assert_eq!(requirement(result, demand).projected_coverage_date, None);
 }
 
@@ -68,7 +69,7 @@ fn assert_coverage(
 
 fn work_target(job: &SupplyRef) -> ActionTarget {
     let SupplyRef::External {
-        kind: SupplyKind::WorkOrder,
+        supply_type: SupplyType::WorkOrder,
         id,
     } = job
     else {
@@ -85,7 +86,7 @@ fn assert_late_component(
     suggested: Option<i32>,
     quantity: i32,
 ) {
-    assert_eq!(message.action, Action::LateComponent);
+    assert_eq!(message.action_type, ActionType::LateComponent);
     assert_eq!(message.target, target);
     assert_eq!(&message.node, node);
     assert_eq!(message.scheduled_date, Some(day(scheduled)));
@@ -95,7 +96,7 @@ fn assert_late_component(
 }
 
 fn assert_cycle(message: &ActionMessage, target: ActionTarget, node: &PoolNodeKey) {
-    assert_eq!(message.action, Action::DependencyCycle);
+    assert_eq!(message.action_type, ActionType::DependencyCycle);
     assert_eq!(message.target, target);
     assert_eq!(&message.node, node);
     assert!(message.reason.contains(&node.item_id.0));
@@ -119,7 +120,7 @@ fn row_06_delayed_component_moves_completion_but_not_release() -> Result<(), Pla
         snapshot.supplies[0].available_date = Some(day(arrival));
         let result = project(&snapshot)?;
         let [job] = result.planned_orders.as_slice() else {
-            unreachable!("expected only the assembly proposal");
+            unreachable!("expected only the planned assembly order");
         };
         assert_eq!(job.required_release_date, day(-3));
         assert_eq!(job.release_date, day(0));
@@ -128,10 +129,10 @@ fn row_06_delayed_component_moves_completion_but_not_release() -> Result<(), Pla
         assert_eq!(job.available_date, day(5));
         assert_eq!(job.projected_available_date, Some(day(completion)));
         assert_dated(&result, &sale, completion, true);
-        assert_eq!(result.actions[0].action, Action::PastDueRelease);
+        assert_eq!(result.actions[0].action_type, ActionType::PastDueRelease);
         if arrival == 3 {
             assert_eq!(result.actions.len(), 3);
-            assert_eq!(result.actions_by_kind(Action::Expedite).count(), 1);
+            assert_eq!(result.actions_by_type(ActionType::RescheduleIn).count(), 1);
             assert_late_component(
                 &result.actions[1],
                 ActionTarget::PlannedOrder(job.id),
@@ -176,7 +177,7 @@ fn row_11_shared_batch_delays_only_its_two_customers() -> Result<(), PlanError> 
     }
     let stock = only_peg(&result, &third);
     assert_eq!(stock.effective_avail_date, None);
-    assert!(!stock.supply_uncertain && !stock.is_late);
+    assert!(!stock.supply_uncertain && !stock.late);
     assert_coverage(requirement(&result, &third), [1, 0, 0], Some(0), false);
     Ok(())
 }
@@ -230,11 +231,11 @@ fn row_12_one_hard_reservation_spans_both_transfer_legs() -> Result<(), PlanErro
         let Some(peg) = result.pegs(row.id).find(|peg| peg.supply == leg) else {
             unreachable!("expected a reservation on transfer leg {leg:?}");
         };
-        assert_eq!(peg.allocation_kind, crate::AllocationKind::Hard);
+        assert_eq!(peg.pegging_type, crate::PeggingType::Hard);
         assert_eq!(peg.allocation_line_id.as_ref(), Some(&allocation));
         assert_eq!(peg.pegged_qty, qty.into());
         assert_eq!(peg.effective_avail_date, Some(day(date)));
-        assert_eq!(peg.is_late, late);
+        assert_eq!(peg.late, late);
     }
     assert_coverage(row, [35, 15, 0], Some(9), true);
     Ok(())
@@ -288,8 +289,8 @@ fn planned_transfer_uses_elapsed_transit_and_destination_processing() -> Result<
     assert_eq!(order.projected_available_date, Some(day(8)));
     assert_dated(&result, &sale, 8, true);
     assert_eq!(result.actions.len(), 3);
-    assert_eq!(result.actions_by_kind(Action::Expedite).count(), 1);
-    assert_eq!(result.actions[0].action, Action::PastDueRelease);
+    assert_eq!(result.actions_by_type(ActionType::RescheduleIn).count(), 1);
+    assert_eq!(result.actions[0].action_type, ActionType::PastDueRelease);
     assert_late_component(
         &result.actions[1],
         ActionTarget::PlannedOrder(order.id),
@@ -325,16 +326,16 @@ fn work_starts_no_earlier_than_day_zero_and_waits_for_every_input() -> Result<()
         Some(day(0))
     );
     assert_dated(&result, &sale, 4, true);
-    let messages: Vec<_> = result.actions_by_kind(Action::LateComponent).collect();
+    let messages: Vec<_> = result.actions_by_type(ActionType::LateComponent).collect();
     assert_eq!(messages.len(), 1);
     assert_late_component(messages[0], work_target(&job), &product, 1, Some(4), 1);
 
     snapshot.opening_stock.retain(|stock| stock.node != case);
     assert_dated(&project(&snapshot)?, &sale, 9, true);
-    snapshot.supplies[0].revised_eta = Some(day(12));
+    snapshot.supplies[0].revised_eta_date = Some(day(12));
     let revised = project(&snapshot)?;
     assert_dated(&revised, &sale, 12, true);
-    let messages: Vec<_> = revised.actions_by_kind(Action::LateComponent).collect();
+    let messages: Vec<_> = revised.actions_by_type(ActionType::LateComponent).collect();
     assert_eq!(messages.len(), 1);
     assert_late_component(messages[0], work_target(&job), &product, 1, Some(12), 1);
     Ok(())
@@ -446,7 +447,7 @@ fn later_on_time_input_does_not_hide_a_delayed_work_order() -> Result<(), PlanEr
     assert_dated(&result, &second, 3, false);
     assert_dated(&result, &sale, 6, true);
     assert_eq!(result.actions.len(), 3);
-    assert_eq!(result.actions_by_kind(Action::Expedite).count(), 2);
+    assert_eq!(result.actions_by_type(ActionType::RescheduleIn).count(), 2);
     assert_late_component(
         &result.actions[0],
         work_target(&job),
@@ -480,23 +481,23 @@ fn unknown_duration_keeps_floor_only_through_attainable_start() -> Result<(), Pl
 }
 
 #[test]
-fn commitments_use_frozen_floors_and_original_durations() -> Result<(), PlanError> {
-    for kind in [OrderType::Purchase, OrderType::Work, OrderType::Transfer] {
+fn firm_planned_orders_use_frozen_floors_and_original_durations() -> Result<(), PlanError> {
+    for order_type in [OrderType::Purchase, OrderType::Work, OrderType::Transfer] {
         let mut b = SnapshotBuilder::default();
         let weekdays = b.calendar(0b001_1111);
         let site = b.site(&weekdays);
         let dest = b.item("part");
-        let input = if kind == OrderType::Transfer {
+        let input = if order_type == OrderType::Transfer {
             b.item_at("part", &site)
         } else {
             b.item("component")
         };
         b.buy(&dest, 30);
         b.buy(&input, 30);
-        let firm = b.commitment(&dest, 1, 5, kind);
+        let firm = b.firm_planned_order(&dest, 1, 5, order_type);
         let sale = b.sale(&dest, 1, 6);
-        if kind != OrderType::Purchase {
-            b.commitment_line(&firm, &input, 1, 1);
+        if order_type != OrderType::Purchase {
+            b.firm_planned_order_line(&firm, &input, 1, 1);
             b.po(&input, 1, 0);
         }
         let mut snapshot = b.build();
@@ -505,35 +506,41 @@ fn commitments_use_frozen_floors_and_original_durations() -> Result<(), PlanErro
         receipt.start_date = Some(day(1));
         receipt.remaining_run_days = Some(2);
         receipt.gr_processing_days = 1;
-        if kind == OrderType::Transfer {
+        if order_type == OrderType::Transfer {
             receipt.src_site_location_id = Some(site);
         }
         let result = project(&snapshot)?;
         assert_eq!(only_peg(&result, &sale).supply, firm);
         assert_dated(&result, &sale, 6, false);
-        assert_eq!(result.actions_by_kind(Action::LateComponent).count(), 0);
+        assert_eq!(result.actions_by_type(ActionType::LateComponent).count(), 0);
 
-        if kind != OrderType::Purchase {
+        if order_type != OrderType::Purchase {
             // A one-day input delay still leaves room before the frozen floor.
             snapshot.supplies[1].fixed_receipt_date = Some(day(2));
             snapshot.supplies[1].available_date = Some(day(2));
             let within_floor = project(&snapshot)?;
             assert_dated(&within_floor, &sale, 6, false);
             assert_eq!(
-                within_floor.actions_by_kind(Action::LateComponent).count(),
+                within_floor
+                    .actions_by_type(ActionType::LateComponent)
+                    .count(),
                 0
             );
             snapshot.supplies[1].fixed_receipt_date = Some(day(5));
             snapshot.supplies[1].available_date = Some(day(5));
             // Work can start Saturday. Dispatch must wait until Monday.
-            let completion = if kind == OrderType::Transfer { 10 } else { 8 };
+            let completion = if order_type == OrderType::Transfer {
+                10
+            } else {
+                8
+            };
             let delayed = project(&snapshot)?;
             assert_dated(&delayed, &sale, completion, true);
             assert_eq!(delayed.actions.len(), 2);
-            assert_eq!(delayed.actions_by_kind(Action::Expedite).count(), 1);
+            assert_eq!(delayed.actions_by_type(ActionType::RescheduleIn).count(), 1);
             assert_late_component(
                 &delayed.actions[0],
-                ActionTarget::Commitment(snapshot.supplies[0].id.clone()),
+                ActionTarget::FirmPlannedOrder(snapshot.supplies[0].id.clone()),
                 &dest,
                 6,
                 Some(completion),
@@ -578,12 +585,12 @@ fn overdue_work_order_with_stocked_input_keeps_its_reservation_undated() -> Resu
 }
 
 #[test]
-fn work_commitment_without_inputs_keeps_its_production_day() -> Result<(), PlanError> {
+fn firm_planned_work_order_without_inputs_keeps_its_production_day() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("pump");
     let bom = b.bom(&item);
     b.make(&item, &bom, 1);
-    let firm = b.commitment(&item, 1, 0, OrderType::Work);
+    let firm = b.firm_planned_order(&item, 1, 0, OrderType::Work);
     let sale = b.sale(&item, 1, 0);
     let mut snapshot = b.build();
     snapshot.supplies[0].start_date = Some(day(-1));
@@ -592,7 +599,7 @@ fn work_commitment_without_inputs_keeps_its_production_day() -> Result<(), PlanE
     let result = project(&snapshot)?;
     assert_eq!(only_peg(&result, &sale).supply, firm);
     assert_dated(&result, &sale, 1, true);
-    assert_eq!(result.actions_by_kind(Action::LateComponent).count(), 0);
+    assert_eq!(result.actions_by_type(ActionType::LateComponent).count(), 0);
     Ok(())
 }
 
@@ -607,13 +614,13 @@ fn work_without_inputs_respects_known_duration() -> Result<(), PlanError> {
     let second = b.sale(&item, 1, 2);
     let mut snapshot = b.build();
     snapshot.calendars[0].workday_mask = 0b001_1111;
-    snapshot.supplies[1].revised_eta = Some(day(4));
+    snapshot.supplies[1].revised_eta_date = Some(day(4));
     snapshot.supplies[1].gr_processing_days = 1;
     let result = project(&snapshot)?;
     // Ten working days from Monday D0 finish on Monday D14.
     assert_dated(&result, &first, 14, true);
     assert_dated(&result, &second, 7, true);
-    assert_eq!(result.actions_by_kind(Action::LateComponent).count(), 0);
+    assert_eq!(result.actions_by_type(ActionType::LateComponent).count(), 0);
 
     snapshot.supplies[0].remaining_run_days = None;
     assert_dated(&project(&snapshot)?, &first, 1, false);
@@ -643,7 +650,7 @@ fn one_missing_unit_makes_planned_job_and_its_peg_unknown() -> Result<(), PlanEr
     assert_eq!(requirement(&result, &input).projected_coverage_date, None);
     assert_eq!(job.projected_available_date, None);
     assert_unknown(&result, &sale);
-    let messages: Vec<_> = result.actions_by_kind(Action::LateComponent).collect();
+    let messages: Vec<_> = result.actions_by_type(ActionType::LateComponent).collect();
     assert_eq!(messages.len(), 1);
     assert_late_component(
         messages[0],
@@ -684,7 +691,7 @@ fn one_uncertain_hard_unit_invalidates_otherwise_dated_coverage() -> Result<(), 
         assert_eq!(pegs[1].effective_avail_date, Some(day(3)));
         assert_eq!(row.projected_coverage_date, None);
         assert_unknown(&result, &sale);
-        let messages: Vec<_> = result.actions_by_kind(Action::LateComponent).collect();
+        let messages: Vec<_> = result.actions_by_type(ActionType::LateComponent).collect();
         assert_eq!(messages.len(), 1);
         assert_late_component(messages[0], work_target(&job), &parent, 2, None, 1);
     }
@@ -797,7 +804,7 @@ fn row_10_both_historical_jobs_and_customers_follow_c_in_all_node_orders() -> Re
         assert_dated(&result, &sale_a, 9, true);
         // Supply key order is the reverse of the order in which the jobs finish DFS.
         assert_eq!(result.actions.len(), 5);
-        assert_eq!(result.actions_by_kind(Action::Expedite).count(), 3);
+        assert_eq!(result.actions_by_type(ActionType::RescheduleIn).count(), 3);
         assert_late_component(&result.actions[0], work_target(&top), &a, 5, Some(9), 3);
         assert_late_component(&result.actions[1], work_target(&middle), &b, 2, Some(6), 7);
 
@@ -921,7 +928,8 @@ fn three_job_cycle_reached_through_a_downstream_job_reports_once() -> Result<(),
 }
 
 #[test]
-fn independent_transfer_and_commitment_cycles_report_in_supply_order() -> Result<(), PlanError> {
+fn independent_transfer_and_firm_planned_order_cycles_report_in_supply_order()
+-> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let daily = b.calendar(127);
     let site = b.site(&daily);
@@ -932,10 +940,10 @@ fn independent_transfer_and_commitment_cycles_report_in_supply_order() -> Result
     for node in [&here, &there, &motor, &rotor] {
         b.buy(node, 20);
     }
-    let first = b.commitment(&motor, 1, 2, OrderType::Work);
-    let second = b.commitment(&rotor, 1, 3, OrderType::Work);
-    b.commitment_line(&first, &rotor, 1, 0);
-    b.commitment_line(&second, &motor, 1, 0);
+    let first = b.firm_planned_order(&motor, 1, 2, OrderType::Work);
+    let second = b.firm_planned_order(&rotor, 1, 3, OrderType::Work);
+    b.firm_planned_order_line(&first, &rotor, 1, 0);
+    b.firm_planned_order_line(&second, &motor, 1, 0);
     b.transfer_awaiting_dispatch("in", &here, &site, 1, 0, 2);
     b.transfer_awaiting_dispatch("out", &there, &here.site_location_id, 1, 0, 3);
     let mut snapshot = b.build();
@@ -951,7 +959,7 @@ fn independent_transfer_and_commitment_cycles_report_in_supply_order() -> Result
     );
     assert_cycle(
         &result.actions[1],
-        ActionTarget::Commitment(snapshot.supplies[0].id.clone()),
+        ActionTarget::FirmPlannedOrder(snapshot.supplies[0].id.clone()),
         &motor,
     );
     assert_late_component(
@@ -964,7 +972,7 @@ fn independent_transfer_and_commitment_cycles_report_in_supply_order() -> Result
     );
     assert_late_component(
         &result.actions[3],
-        ActionTarget::Commitment(snapshot.supplies[1].id.clone()),
+        ActionTarget::FirmPlannedOrder(snapshot.supplies[1].id.clone()),
         &rotor,
         3,
         None,
@@ -1005,7 +1013,7 @@ fn planned_lot_in_a_cycle_makes_mixed_customer_coverage_unknown() -> Result<(), 
     };
     assert_eq!(lot.projected_available_date, None);
     assert_eq!(result.actions.len(), 4);
-    assert_eq!(result.actions_by_kind(Action::Defer).count(), 1);
+    assert_eq!(result.actions_by_type(ActionType::RescheduleOut).count(), 1);
     assert_cycle(
         &result.actions[0],
         ActionTarget::PlannedOrder(lot.id),

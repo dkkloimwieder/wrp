@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 
 use mrp_core::{
-    Action, ActionMessage, ActionTarget, AllocationKind, DemandRef, EnabledSupply, ExtKey,
-    OrderType, Pegging, PlannedOrder, PlanningResult, ProposalId, ReqId, Requirement, SupplyKind,
-    SupplyRef, TriggerKind,
+    ActionMessage, ActionTarget, ActionType, DemandRef, EnabledSupply, ExtKey, OrderType, Pegging,
+    PeggingType, PlannedOrder, PlannedOrderId, PlanningResult, ReqId, Requirement, SupplyRef,
+    SupplyType, TriggerType,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -17,7 +17,7 @@ use crate::{
 };
 
 struct LocalIds {
-    orders: BTreeMap<Uuid, ProposalId>,
+    orders: BTreeMap<Uuid, PlannedOrderId>,
     needs: BTreeMap<Uuid, ReqId>,
 }
 
@@ -42,7 +42,7 @@ impl LocalIds {
             available_date: r.available_date,
             projected_available_date: r.projected_available_date,
             past_due: r.past_due,
-            trigger_kind: TriggerKind::parse(&r.trigger_kind)?,
+            trigger_type: TriggerType::parse(&r.trigger_type)?,
         })
     }
 
@@ -54,7 +54,7 @@ impl LocalIds {
             "forecast" => DemandRef::Forecast(key(id)),
             "work_order_operation_line" => DemandRef::WorkOrderOperationLine(key(id)),
             "transfer_order_line" => DemandRef::TransferOrderLine(key(id)),
-            "commitment_line" => DemandRef::CommitmentLine(key(id)),
+            "firm_planned_order_line" => DemandRef::FirmPlannedOrderLine(key(id)),
             "planned_work_order" => DemandRef::PlannedWorkOrder(lookup(&self.orders, id)?),
             "planned_transfer_order" => DemandRef::PlannedTransferOrder(lookup(&self.orders, id)?),
             other => return Err(error::unknown("demand type", other)),
@@ -65,7 +65,9 @@ impl LocalIds {
             (Some("transfer_awaiting_dispatch"), Some(id)) => {
                 Some(EnabledSupply::TransferAwaitingDispatch(key(id)))
             }
-            (Some("commitment"), Some(id)) => Some(EnabledSupply::Commitment(key(id))),
+            (Some("firm_planned_order"), Some(id)) => {
+                Some(EnabledSupply::FirmPlannedOrder(key(id)))
+            }
             (Some("planned_order"), Some(id)) => {
                 Some(EnabledSupply::PlannedOrder(lookup(&self.orders, id)?))
             }
@@ -96,31 +98,34 @@ impl LocalIds {
             .get(&r.requirement_id)
             .ok_or_else(|| error::invalid_result("missing pegged requirement"))?;
         let supply = match (
-            SupplyKind::parse(&r.supply_type)?,
+            SupplyType::parse(&r.supply_type)?,
             r.supply_id,
             r.supply_inventory_id,
         ) {
-            (SupplyKind::Inventory, None, None) => {
+            (SupplyType::Inventory, None, None) => {
                 SupplyRef::AggregatedInventory(requirement.node.clone())
             }
-            (SupplyKind::Inventory, None, Some(id)) => SupplyRef::HardInventory {
+            (SupplyType::Inventory, None, Some(id)) => SupplyRef::HardInventory {
                 inventory_id: ExtKey(id),
             },
-            (SupplyKind::PlannedOrder, Some(id), None) => {
+            (SupplyType::PlannedOrder, Some(id), None) => {
                 SupplyRef::Planned(lookup(&self.orders, id)?)
             }
-            (kind, Some(id), None) => SupplyRef::External { kind, id: key(id) },
+            (supply_type, Some(id), None) => SupplyRef::External {
+                supply_type,
+                id: key(id),
+            },
             _ => return Err(error::invalid_result("invalid peg supply reference")),
         };
         Ok(Pegging {
             requirement_id: requirement.id,
-            allocation_kind: AllocationKind::parse(&r.allocation_kind)?,
+            pegging_type: PeggingType::parse(&r.pegging_type)?,
             allocation_line_id: r.allocation_line_id.map(key),
             supply,
             effective_avail_date: r.effective_avail_date,
             supply_uncertain: r.supply_uncertain,
             pegged_qty: r.pegged_qty,
-            is_late: r.is_late,
+            late: r.late,
         })
     }
 
@@ -134,14 +139,14 @@ impl LocalIds {
             }
             ("work_order", Some(id)) => ActionTarget::WorkOrder(key(id)),
             ("transfer_order_line", Some(id)) => ActionTarget::TransferOrderLine(key(id)),
-            ("commitment", Some(id)) => ActionTarget::Commitment(key(id)),
+            ("firm_planned_order", Some(id)) => ActionTarget::FirmPlannedOrder(key(id)),
             ("planned_order", Some(id)) => ActionTarget::PlannedOrder(lookup(&self.orders, id)?),
             _ => return Err(error::invalid_result("invalid action target")),
         };
         Ok(ActionMessage {
             node: node(r.item_id, r.site_location_id, r.demand_pool_id),
             target,
-            action: Action::parse(&r.action)?,
+            action_type: ActionType::parse(&r.action_type)?,
             scheduled_date: r.scheduled_date,
             suggested_date: r.suggested_date,
             scheduled_qty: r.scheduled_qty,
@@ -154,7 +159,7 @@ impl LocalIds {
 /// Reads a run in deterministic engine order with no output UUIDs.
 ///
 /// [Uuid::now_v7] preserves creation order within the writer process. Ordering
-/// each ledger by its ID therefore recovers the engine's one-based proposal and
+/// each ledger by its ID therefore recovers the engine's one-based planned order and
 /// requirement numbers and the original peg and action sequence. External keys
 /// retain their original values.
 ///
@@ -183,7 +188,7 @@ pub async fn load_run(pool: &PgPool, run: Uuid) -> Result<PlanningResult, Error>
         orders: orders
             .iter()
             .zip(1..)
-            .map(|(r, n)| (r.id, ProposalId(n)))
+            .map(|(r, n)| (r.id, PlannedOrderId(n)))
             .collect(),
         needs: needs
             .iter()

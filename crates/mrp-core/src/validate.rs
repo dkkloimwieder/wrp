@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 use crate::{
     BomRevisionDef, DemandRef, EnabledSupply, ExtKey, ItemPlanningPolicy, ItemSource,
     LotSizingRule, NodeKey, OrderType, PlanError, PlanningMethod, PlanningSnapshot, PoolNodeKey,
-    SourceType, SupplyKind, SupplyRef, error, graph, lot_sizing, qty, schedule::CalendarIndex,
+    SourceType, SupplyRef, SupplyType, error, graph, lot_sizing, qty, schedule::CalendarIndex,
 };
 
 /// Validates a snapshot and checks its sourcing graph for cycles.
@@ -24,12 +24,13 @@ pub fn validate(snapshot: &PlanningSnapshot) -> Result<(), PlanError> {
 pub(super) fn prepare(
     snapshot: &PlanningSnapshot,
 ) -> Result<(CalendarIndex<'_>, graph::SourcingGraph), PlanError> {
-    if !(snapshot.as_of_date..=snapshot.calc_horizon_date).contains(&snapshot.display_horizon_date)
+    if !(snapshot.snapshot_date..=snapshot.calc_horizon_date)
+        .contains(&snapshot.display_horizon_date)
     {
         return Err(error::invalid_snapshot(
             "planning horizon",
             (
-                snapshot.as_of_date,
+                snapshot.snapshot_date,
                 snapshot.display_horizon_date,
                 snapshot.calc_horizon_date,
             ),
@@ -43,7 +44,7 @@ pub(super) fn prepare(
     Ok((calendars, graph))
 }
 
-// Defer reporting until every key has been seen so that multiple duplicates
+// Wait to report errors until every key has been seen so that multiple duplicates
 // cannot change which error is returned when extraction order changes.
 fn unique<K: Ord + Clone, V>(
     rows: impl Iterator<Item = (K, V)>,
@@ -180,7 +181,7 @@ fn select_route<'a>(
     if phantom && source.source_type != SourceType::Make {
         return Err(error::missing_route(key.clone()));
     }
-    route_dates(source, snapshot.as_of_date, snapshot.calc_horizon_date)?;
+    route_dates(source, snapshot.snapshot_date, snapshot.calc_horizon_date)?;
     Ok(source)
 }
 
@@ -190,8 +191,8 @@ pub(super) fn route_dates(
     first: NaiveDate,
     last: NaiveDate,
 ) -> Result<(), PlanError> {
-    if source.effective_at.is_some_and(|start| start > first)
-        || source.expiration_at.is_some_and(|end| end < last)
+    if source.effective_date.is_some_and(|start| start > first)
+        || source.expiration_date.is_some_and(|end| end < last)
     {
         return Err(error::missing_route(node(
             &source.item_id,
@@ -240,11 +241,11 @@ fn validate_policy(key: &NodeKey, p: &ItemPlanningPolicy) -> Result<(), PlanErro
 }
 
 fn validate_source(s: &ItemSource, calendars: &CalendarIndex<'_>) -> Result<(), PlanError> {
-    if s.expiration_at
-        .zip(s.effective_at)
+    if s.expiration_date
+        .zip(s.effective_date)
         .is_some_and(|(end, start)| end < start)
     {
-        return Err(error::invalid_snapshot("expiration_at", &s.id));
+        return Err(error::invalid_snapshot("expiration_date", &s.id));
     }
     let no_bom = s.bom_id.is_none() && s.bom_revision_id.is_none();
     let valid = match s.source_type {
@@ -341,9 +342,9 @@ fn validate_enabled_supply(
     supplies: &BTreeMap<SupplyRef, Balance<'_>>,
 ) -> Result<(), PlanError> {
     let required = match demand {
-        DemandRef::WorkOrderOperationLine(_) => Some(SupplyKind::WorkOrder),
-        DemandRef::TransferOrderLine(_) => Some(SupplyKind::TransferAwaitingDispatch),
-        DemandRef::CommitmentLine(_) => Some(SupplyKind::Commitment),
+        DemandRef::WorkOrderOperationLine(_) => Some(SupplyType::WorkOrder),
+        DemandRef::TransferOrderLine(_) => Some(SupplyType::TransferAwaitingDispatch),
+        DemandRef::FirmPlannedOrderLine(_) => Some(SupplyType::FirmPlannedOrder),
         DemandRef::PlannedWorkOrder(_) | DemandRef::PlannedTransferOrder(_) => {
             return Err(error::invalid_snapshot("demand type", demand));
         }
@@ -352,18 +353,18 @@ fn validate_enabled_supply(
         | DemandRef::Forecast(_) => None,
     };
     let invalid = || error::invalid_snapshot("enables_supply", demand);
-    let (kind, id) = match enabled {
-        Some(EnabledSupply::WorkOrder(id)) => (SupplyKind::WorkOrder, id),
+    let (supply_type, id) = match enabled {
+        Some(EnabledSupply::WorkOrder(id)) => (SupplyType::WorkOrder, id),
         Some(EnabledSupply::TransferAwaitingDispatch(id)) => {
-            (SupplyKind::TransferAwaitingDispatch, id)
+            (SupplyType::TransferAwaitingDispatch, id)
         }
-        Some(EnabledSupply::Commitment(id)) => (SupplyKind::Commitment, id),
+        Some(EnabledSupply::FirmPlannedOrder(id)) => (SupplyType::FirmPlannedOrder, id),
         None if required.is_none() => return Ok(()),
         None | Some(EnabledSupply::PlannedOrder(_)) => return Err(invalid()),
     };
-    if required != Some(kind)
+    if required != Some(supply_type)
         || !supplies.contains_key(&SupplyRef::External {
-            kind,
+            supply_type,
             id: id.clone(),
         })
     {
@@ -377,7 +378,10 @@ fn supply_balances<'a>(
     calendars: &CalendarIndex<'_>,
 ) -> Result<BTreeMap<SupplyRef, Balance<'a>>, PlanError> {
     let receipts = unique(
-        snapshot.supplies.iter().map(|s| ((s.kind, &s.id), s)),
+        snapshot
+            .supplies
+            .iter()
+            .map(|s| ((s.supply_type, &s.id), s)),
         |key| error::duplicate_key("supply", &ExtKey(format!("{key:?}"))),
     )?;
     // Both reserved stock classes use one permanent inventory ID namespace.
@@ -424,15 +428,18 @@ fn supply_balances<'a>(
         .filter_map(|d| Some((d.enables_supply.as_ref()?, &d.node.site_location_id)))
         .filter(|(order, _)| snapshot.retained_orders.contains(*order))
         .collect();
-    for ((kind, id), receipt) in receipts {
-        if matches!(kind, SupplyKind::Inventory | SupplyKind::PlannedOrder) {
-            return Err(error::invalid_snapshot("supply kind", id));
+    for ((supply_type, id), receipt) in receipts {
+        if matches!(
+            supply_type,
+            SupplyType::Inventory | SupplyType::PlannedOrder
+        ) {
+            return Err(error::invalid_snapshot("supply type", id));
         }
         let transfer = matches!(
-            kind,
-            SupplyKind::TransferInTransit | SupplyKind::TransferAwaitingDispatch
-        ) || (kind == SupplyKind::Commitment
-            && receipt.commitment_order_type == Some(OrderType::Transfer));
+            supply_type,
+            SupplyType::TransferInTransit | SupplyType::TransferAwaitingDispatch
+        ) || (supply_type == SupplyType::FirmPlannedOrder
+            && receipt.firm_planned_order_type == Some(OrderType::Transfer));
         if let Some(origin) = &receipt.src_site_location_id {
             calendars.site(origin)?;
             // A retained job can have no inputs. A transfer still needs dispatch.
@@ -449,7 +456,7 @@ fn supply_balances<'a>(
         nonnegative("remaining_qty", receipt.remaining_qty)?;
         balances.insert(
             SupplyRef::External {
-                kind,
+                supply_type,
                 id: id.clone(),
             },
             (&receipt.node, receipt.remaining_qty),

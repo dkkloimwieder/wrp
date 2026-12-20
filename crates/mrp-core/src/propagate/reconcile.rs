@@ -19,7 +19,7 @@ pub(super) fn run(
     let mut phantoms = BTreeMap::new();
     for (index, row) in result.requirements.iter_mut().enumerate() {
         if let Some(input) = assignments.get(&row.id) {
-            settle(row, input, &result.peggings, snapshot.as_of_date)?;
+            settle(row, input, &result.peggings, snapshot.snapshot_date)?;
         } else {
             // Only expanded phantoms are absent from the assignment index.
             phantoms.insert(
@@ -32,7 +32,7 @@ pub(super) fn run(
             );
         }
     }
-    roll_up(&mut result.requirements, phantoms, snapshot.as_of_date);
+    roll_up(&mut result.requirements, phantoms, snapshot.snapshot_date);
     for row in &result.requirements {
         if let Some(input) = assignments.get(&row.id) {
             check_requirement(row, input, &result.peggings)?;
@@ -45,7 +45,7 @@ fn settle(
     row: &mut Requirement,
     input: &Assignments,
     pegs: &[Pegging],
-    as_of: NaiveDate,
+    snapshot_date: NaiveDate,
 ) -> Result<(), PlanError> {
     let mut on_time = Decimal::ZERO;
     let mut late = Decimal::ZERO;
@@ -55,7 +55,7 @@ fn settle(
         let peg = &pegs[index];
         let bucket = if peg.supply_uncertain {
             &mut uncovered
-        } else if peg.is_late {
+        } else if peg.late {
             &mut late
         } else {
             &mut on_time
@@ -66,7 +66,9 @@ fn settle(
     row.covered_on_time_qty = on_time;
     row.covered_late_qty = late;
     row.uncovered_qty = uncovered;
-    row.projected_coverage_date = uncovered.is_zero().then_some(latest.unwrap_or(as_of));
+    row.projected_coverage_date = uncovered
+        .is_zero()
+        .then_some(latest.unwrap_or(snapshot_date));
     // Netting already marked outstanding engineering holds.
     row.at_risk |= uncovered > Decimal::ZERO || late > Decimal::ZERO;
     Ok(())
@@ -78,7 +80,11 @@ struct Phantom {
     pending: usize,
 }
 
-fn roll_up(rows: &mut [Requirement], mut phantoms: BTreeMap<ReqId, Phantom>, as_of: NaiveDate) {
+fn roll_up(
+    rows: &mut [Requirement],
+    mut phantoms: BTreeMap<ReqId, Phantom>,
+    snapshot_date: NaiveDate,
+) {
     if phantoms.is_empty() {
         return;
     }
@@ -123,7 +129,7 @@ fn roll_up(rows: &mut [Requirement], mut phantoms: BTreeMap<ReqId, Phantom>, as_
         } else {
             (full, zero, zero)
         };
-        row.projected_coverage_date = (!uncovered).then_some(latest.unwrap_or(as_of));
+        row.projected_coverage_date = (!uncovered).then_some(latest.unwrap_or(snapshot_date));
         row.at_risk = uncovered || late;
         if let Some(parent) = row
             .parent_requirement_id
@@ -147,7 +153,7 @@ fn check_requirement(
     input: &Assignments,
     pegs: &[Pegging],
 ) -> Result<(), PlanError> {
-    // Recompute from the dates independently of the is_late flags used to settle.
+    // Recompute from the dates independently of the late flags used to settle.
     let mut total = Decimal::ZERO;
     let mut on_time = Decimal::ZERO;
     let mut late = Decimal::ZERO;
@@ -232,7 +238,7 @@ fn check_supplies(snapshot: &PlanningSnapshot, result: &PlanningResult) -> Resul
     }
     for receipt in &snapshot.supplies {
         if let Some(balance) = balances.get_mut(&SupplyRef::External {
-            kind: receipt.kind,
+            supply_type: receipt.supply_type,
             id: receipt.id.clone(),
         }) {
             balance.available = receipt.remaining_qty;

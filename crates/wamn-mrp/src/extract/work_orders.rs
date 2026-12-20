@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use chrono::NaiveDate;
-use mrp_core::{DemandOccurrence, DemandRef, EnabledSupply, PoolNodeKey, SupplyKind};
+use mrp_core::{DemandOccurrence, DemandRef, EnabledSupply, PoolNodeKey, SupplyType};
 use rust_decimal::Decimal;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -42,9 +42,9 @@ struct Output {
     uom_id: Uuid,
     conversion_rate: Option<Decimal>,
     unstarted: bool,
-    planned_start: Option<NaiveDate>,
-    planned_end: Option<NaiveDate>,
-    required_completion: Option<NaiveDate>,
+    planned_start_date: Option<NaiveDate>,
+    planned_end_date: Option<NaiveDate>,
+    required_completion_date: Option<NaiveDate>,
 }
 
 pub(super) async fn load(
@@ -63,9 +63,9 @@ pub(super) async fn load(
                     JOIN work_order_operation_line_type t ON t.id = l.type_id
                     WHERE o.work_order_id = w.id AND t.code = 'input' AND l.consumed_quantity > 0
                 ) AS unstarted,
-                (w.planned_start_at AT TIME ZONE $1::text)::date AS planned_start,
-                (w.planned_end_at AT TIME ZONE $1::text)::date AS planned_end,
-                (w.required_completion_at AT TIME ZONE $1::text)::date AS required_completion
+                (w.planned_start_at AT TIME ZONE $1::text)::date AS planned_start_date,
+                (w.planned_end_at AT TIME ZONE $1::text)::date AS planned_end_date,
+                (w.required_completion_at AT TIME ZONE $1::text)::date AS required_completion_date
          FROM work_order w
          JOIN work_order_status s ON s.id = w.status_id
          JOIN item i ON i.id = w.item_id
@@ -86,15 +86,15 @@ pub(super) async fn load(
             .conversion_rate
             .ok_or_else(|| error::wrong_work_order_uom(&row.number, None, Some(row.uom_id)))?;
         let mut supply = out.receipt(
-            SupplyKind::WorkOrder,
+            SupplyType::WorkOrder,
             row.id,
             format!("work:{}", row.number),
             node(row.item_id, row.site_location_id, row.demand_pool_id),
             base_quantity(row.remaining, rate)?,
-            row.planned_end.or(row.required_completion),
+            row.planned_end_date.or(row.required_completion_date),
         )?;
-        supply.start_date = row.planned_start;
-        if let Some((start, end)) = row.planned_start.zip(row.planned_end) {
+        supply.start_date = row.planned_start_date;
+        if let Some((start, end)) = row.planned_start_date.zip(row.planned_end_date) {
             let calendar = out
                 .calendars
                 .site(&supply.node.site_location_id)
@@ -104,7 +104,7 @@ pub(super) async fn load(
             let run_start = if row.unstarted {
                 start
             } else {
-                start.max(out.snapshot.as_of_date)
+                start.max(out.snapshot.snapshot_date)
             };
             supply.remaining_run_days = Some(working_days(&calendar, run_start, end)?);
         }
@@ -154,7 +154,7 @@ async fn load_inputs(
          ORDER BY id",
     )
     .bind(timezone)
-    .bind(out.snapshot.as_of_date)
+    .bind(out.snapshot.snapshot_date)
     .fetch_all(db)
     .await?;
 

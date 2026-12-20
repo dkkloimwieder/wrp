@@ -11,18 +11,18 @@ use crate::{Error, error};
 // can still require a release in the display window until the second delivery.
 #[derive(Clone, Copy)]
 struct Dates {
-    at_boundary: NaiveDate,
+    at_boundary_date: NaiveDate,
     // None means the hypothetical later start has no known delivery bound.
-    after_boundary: Option<NaiveDate>,
+    after_boundary_date: Option<NaiveDate>,
 }
 
 impl Dates {
     fn latest(self, other: Self) -> Self {
         Self {
-            at_boundary: self.at_boundary.max(other.at_boundary),
-            after_boundary: self
-                .after_boundary
-                .zip(other.after_boundary)
+            at_boundary_date: self.at_boundary_date.max(other.at_boundary_date),
+            after_boundary_date: self
+                .after_boundary_date
+                .zip(other.after_boundary_date)
                 .map(|(a, b)| a.max(b)),
         }
     }
@@ -46,8 +46,8 @@ pub(super) fn calculate(snapshot: &PlanningSnapshot) -> Result<NaiveDate, Error>
     }
 
     let boundary = Dates {
-        at_boundary: snapshot.display_horizon_date,
-        after_boundary: Some(
+        at_boundary_date: snapshot.display_horizon_date,
+        after_boundary_date: Some(
             snapshot
                 .display_horizon_date
                 .succ_opt()
@@ -74,14 +74,14 @@ pub(super) fn calculate(snapshot: &PlanningSnapshot) -> Result<NaiveDate, Error>
                 let route = calendars.for_source(source).map_err(error::scheduling)?;
                 let order = route
                     .schedule_release(
-                        start.at_boundary,
+                        start.at_boundary_date,
                         processing,
                         policy.planning_time_fence_days,
                     )
                     .map_err(error::scheduling)?;
                 end = end.latest(Dates {
-                    at_boundary: order.available_date,
-                    after_boundary: start.after_boundary.and_then(|date| {
+                    at_boundary_date: order.available_date,
+                    after_boundary_date: start.after_boundary_date.and_then(|date| {
                         route.demand_limit(date.max(order.release_date), processing)
                     }),
                 });
@@ -92,12 +92,12 @@ pub(super) fn calculate(snapshot: &PlanningSnapshot) -> Result<NaiveDate, Error>
                 && let Some(days) = policy.period_order_days
             {
                 let extra = Days::new(days.saturating_sub(1).into());
-                end.at_boundary = end
-                    .at_boundary
+                end.at_boundary_date = end
+                    .at_boundary_date
                     .checked_add_days(extra)
                     .ok_or_else(error::horizon)?;
-                end.after_boundary = end
-                    .after_boundary
+                end.after_boundary_date = end
+                    .after_boundary_date
                     .and_then(|date| date.checked_add_days(extra));
             }
         }
@@ -107,8 +107,8 @@ pub(super) fn calculate(snapshot: &PlanningSnapshot) -> Result<NaiveDate, Error>
     // Apply the inclusive cutoff only once. Passing a weekend deadline to
     // the next route as a start would move it to the next working week.
     let last_need = latest
-        .after_boundary
+        .after_boundary_date
         .and_then(|date| date.pred_opt())
         .unwrap_or(NaiveDate::MAX);
-    Ok(latest.at_boundary.max(last_need))
+    Ok(latest.at_boundary_date.max(last_need))
 }

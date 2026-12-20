@@ -7,12 +7,12 @@ use rust_decimal::Decimal;
 
 use super::{Assignments, Dates};
 use crate::{
-    Action, ActionMessage, ActionTarget, AllocationKind, PlanError, PlanningResult,
+    ActionMessage, ActionTarget, ActionType, PeggingType, PlanError, PlanningResult,
     PlanningSnapshot, ReqId, SupplyRef, net::HardFloor, qty,
 };
 
 /// Recover only when dependable free stock reaches the floor after the day's needs.
-/// Return the margin above the floor at each balance change for defer advice.
+/// Return the margin above the floor at each balance change for reschedule-out advice.
 pub(super) fn report(
     floor: &HardFloor,
     snapshot: &PlanningSnapshot,
@@ -20,12 +20,12 @@ pub(super) fn report(
     assignments: &BTreeMap<ReqId, Assignments>,
     result: &mut PlanningResult,
 ) -> Result<BTreeMap<NaiveDate, Decimal>, PlanError> {
-    let as_of = snapshot.as_of_date;
-    let mut changes = BTreeMap::from([(as_of, Decimal::ZERO)]);
+    let snapshot_date = snapshot.snapshot_date;
+    let mut changes = BTreeMap::from([(snapshot_date, Decimal::ZERO)]);
     let available = |key: &SupplyRef| match key {
-        SupplyRef::AggregatedInventory(_) => Some(as_of),
+        SupplyRef::AggregatedInventory(_) => Some(snapshot_date),
         SupplyRef::HardInventory { .. } => None,
-        _ => dates[key].date().map(|date| date.max(as_of)),
+        _ => dates[key].date().map(|date| date.max(snapshot_date)),
     };
     for (key, amount) in &floor.unassigned {
         let Some(date) = available(key) else { continue };
@@ -37,7 +37,7 @@ pub(super) fn report(
     for row in &result.requirements[floor.requirements.clone()] {
         for &i in &assignments[&row.id].pegs {
             let peg = &result.peggings[i];
-            if peg.allocation_kind == AllocationKind::Hard || peg.supply_uncertain {
+            if peg.pegging_type == PeggingType::Hard || peg.supply_uncertain {
                 continue;
             }
             // Receipts admitted only for retained needs never entered free stock.
@@ -61,16 +61,16 @@ pub(super) fn report(
     for (&date, change) in &mut changes {
         free = qty::checked_add(free, *change)?;
         if free >= floor.quantity {
-            for action in &mut result.actions[pending..] {
-                action.suggested_date = Some(date);
+            for message in &mut result.actions[pending..] {
+                message.suggested_date = Some(date);
             }
             pending = result.actions.len();
-        } else if date == as_of || *change < Decimal::ZERO {
+        } else if date == snapshot_date || *change < Decimal::ZERO {
             let gap = qty::checked_sub(floor.quantity, free)?;
             result.actions.push(ActionMessage {
                 node: floor.node.clone(),
                 target: ActionTarget::Node,
-                action: Action::Shortage,
+                action_type: ActionType::Shortage,
                 scheduled_date: Some(date),
                 suggested_date: None,
                 scheduled_qty: Some(gap),

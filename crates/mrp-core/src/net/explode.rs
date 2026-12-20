@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     DemandOccurrence, DemandRef, EnabledSupply, NodeKey, OrderType, PlanError, PlannedOrder,
-    PoolNodeKey, ReqId, SupplyRef, TriggerKind, graph::Dependencies, qty,
+    PoolNodeKey, ReqId, SupplyRef, TriggerType, graph::Dependencies, qty,
 };
 
 /// Expand only orders created by this pool, once per lot regardless of peg count.
@@ -26,9 +26,9 @@ pub(super) fn run(
     for order in &plan.result.planned_orders[new_orders] {
         let key = &pool.supplies[&SupplyRef::Planned(order.id)].durable_key;
         // A POQ split can leave an entire lot for the floor without a peg.
-        let priority = match pool.proposal_priority.get(&order.id) {
+        let priority = match pool.planned_order_priority.get(&order.id) {
             Some(&priority) => priority,
-            None if order.trigger_kind == TriggerKind::RopTrigger => (0, DemandRank::Regular),
+            None if order.trigger_type == TriggerType::RopTrigger => (0, DemandRank::Regular),
             None => (0, DemandRank::SafetyStockRefill),
         };
         match order.order_type {
@@ -143,7 +143,10 @@ fn dispatch(
     (priority, rank): Priority,
 ) {
     let Some(origin) = &order.src_site_location_id else {
-        unreachable!("transfer proposal {:?} requires an origin site", order.id);
+        unreachable!(
+            "planned transfer order {:?} requires an origin site",
+            order.id
+        );
     };
     enqueue(
         pending,
@@ -201,7 +204,8 @@ mod tests {
     use rust_decimal::Decimal;
 
     use crate::{
-        DemandRef, EnabledSupply, ExtKey, OrderType, PlanError, PoolNodeKey, ProposalId, SupplyRef,
+        DemandRef, EnabledSupply, ExtKey, OrderType, PlanError, PlannedOrderId, PoolNodeKey,
+        SupplyRef,
         fixture::{SnapshotBuilder, day},
         net::tests::net,
     };
@@ -279,7 +283,7 @@ mod tests {
         let mut snapshot = b.build();
         snapshot.sources[0].min_order_qty = Decimal::TEN;
         let result = net(&snapshot)?;
-        assert_eq!(result.proposals(&pump).count(), 1);
+        assert_eq!(result.planned_orders_for_node(&pump).count(), 1);
         let work = &result.planned_orders[0];
         assert_eq!(work.quantity, Decimal::TEN);
         assert_eq!(result.peggings[0].supply, SupplyRef::Planned(work.id));
@@ -303,7 +307,7 @@ mod tests {
         source.order_multiple = Some(Decimal::TWO);
         let result = net(&snapshot)?;
         // Round 13 up to 14. Reserve 6 per lot and put the extra 2 on the first.
-        assert_eq!(result.proposals(&pump).count(), 2);
+        assert_eq!(result.planned_orders_for_node(&pump).count(), 2);
         assert_eq!(result.requirements.len(), 3);
         for (i, (lot, motors)) in [(8, 16), (6, 12)].into_iter().enumerate() {
             let order = &result.planned_orders[i];
@@ -377,8 +381,8 @@ mod tests {
         snapshot.policies[1].pool_isolated = true;
         let result = net(&snapshot)?;
 
-        assert_eq!(result.proposals(&motor).count(), 0);
-        assert_eq!(result.proposals(&project_motor).count(), 1);
+        assert_eq!(result.planned_orders_for_node(&motor).count(), 0);
+        assert_eq!(result.planned_orders_for_node(&project_motor).count(), 1);
         assert_eq!(result.planned_orders[2].node, project_motor);
         assert_eq!(result.planned_orders[2].quantity, Decimal::from(4));
         let seals: Vec<_> = result
@@ -388,7 +392,7 @@ mod tests {
             .map(|r| r.required_qty)
             .collect();
         assert_eq!(seals, [Decimal::ONE, Decimal::TWO]);
-        assert_eq!(result.proposals_for_item(&seal.item_id).count(), 0);
+        assert_eq!(result.planned_orders_for_item(&seal.item_id).count(), 0);
         Ok(())
     }
 
@@ -452,7 +456,7 @@ mod tests {
         let dispatch = &result.requirements[1];
         assert_eq!(
             dispatch.demand,
-            DemandRef::PlannedTransferOrder(ProposalId(1))
+            DemandRef::PlannedTransferOrder(PlannedOrderId(1))
         );
         assert_eq!(result.requirements[2].demand, local);
         assert_eq!(result.peggings[1].requirement_id, dispatch.id);
@@ -504,9 +508,9 @@ mod tests {
     #[test]
     fn firmed_work_uses_frozen_lines_instead_of_the_current_bom() -> Result<(), PlanError> {
         let (mut b, pump, motor, _) = pump(3);
-        let commitment = b.commitment(&pump, 10, 4, OrderType::Work);
+        let firm_planned_order = b.firm_planned_order(&pump, 10, 4, OrderType::Work);
         b.sale(&pump, 10, 4);
-        let frozen = b.commitment_line(&commitment, &motor, 12, 2);
+        let frozen = b.firm_planned_order_line(&firm_planned_order, &motor, 12, 2);
         let result = net(&b.build())?;
         assert_eq!(result.requirements.len(), 2);
         assert_eq!(result.requirements[1].demand, frozen);
@@ -597,9 +601,15 @@ mod tests {
                 .iter()
                 .all(|r| r.node == child && r.need_date == day(6))
         );
-        assert_eq!(needs[0].demand, DemandRef::PlannedWorkOrder(ProposalId(2)));
+        assert_eq!(
+            needs[0].demand,
+            DemandRef::PlannedWorkOrder(PlannedOrderId(2))
+        );
         assert_eq!(needs[1].demand, direct);
-        assert_eq!(needs[2].demand, DemandRef::PlannedWorkOrder(ProposalId(1)));
+        assert_eq!(
+            needs[2].demand,
+            DemandRef::PlannedWorkOrder(PlannedOrderId(1))
+        );
         assert_eq!(needs[2].bom_operation_line_id, Some(line_one));
         assert_eq!(needs[3].bom_operation_line_id, Some(line_two));
         assert_eq!(result.peggings[2].requirement_id, needs[0].id);

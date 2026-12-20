@@ -40,7 +40,7 @@ mod tests {
     use rust_decimal::Decimal;
 
     use crate::{
-        Action, ActionTarget, AllocationKind, DemandRef, EnabledSupply, ExtKey, PlanError,
+        ActionTarget, ActionType, DemandRef, EnabledSupply, ExtKey, PeggingType, PlanError,
         PlanningSnapshot, PoolNodeKey, SupplyRef,
         fixture::{SnapshotBuilder, day},
         net::tests::net,
@@ -105,7 +105,7 @@ mod tests {
         assert_eq!(parent.projected_coverage_date, None);
         assert!(!parent.at_risk);
         assert_eq!(result.pegs(parent.id).count(), 0);
-        assert_eq!(result.proposals(&f.kit).count(), 0);
+        assert_eq!(result.planned_orders_for_node(&f.kit).count(), 0);
 
         for (leaf, node, line, quantity) in [
             (&result.requirements[1], &f.bolt, f.bolt_line, 20),
@@ -129,7 +129,8 @@ mod tests {
     }
 
     #[test]
-    fn phantom_below_make_retains_the_work_proposal_and_release_date() -> Result<(), PlanError> {
+    fn phantom_below_make_retains_the_planned_work_order_and_release_date() -> Result<(), PlanError>
+    {
         let mut f = kit();
         let parent = f.b.item("machine");
         let bom = f.b.bom(&parent);
@@ -321,7 +322,7 @@ mod tests {
         assert_eq!(rows[3].demand, direct);
         assert_eq!(rows[3].parent_requirement_id, Some(rows[0].id));
         let peg = &result.peggings[0];
-        assert_eq!(peg.allocation_kind, AllocationKind::Hard);
+        assert_eq!(peg.pegging_type, PeggingType::Hard);
         assert_eq!(peg.requirement_id, rows[3].id);
         assert_eq!(peg.supply, hard);
         snapshot.demands.reverse();
@@ -403,11 +404,11 @@ mod tests {
         assert!(kit.at_risk);
         assert_eq!(kit.projected_coverage_date, None);
         assert_eq!(result.actions.len(), 1);
-        let action = &result.actions[0];
-        assert_eq!(action.action, Action::EngineeringHold);
-        assert_eq!(action.target, ActionTarget::Requirement(kit.id));
-        assert_eq!(action.scheduled_qty, Some(Decimal::from(2)));
-        assert_eq!(action.scheduled_date, Some(day(5)));
+        let message = &result.actions[0];
+        assert_eq!(message.action_type, ActionType::EngineeringHold);
+        assert_eq!(message.target, ActionTarget::Requirement(kit.id));
+        assert_eq!(message.scheduled_qty, Some(Decimal::from(2)));
+        assert_eq!(message.scheduled_date, Some(day(5)));
         assert!(result.peggings.is_empty());
         assert!(result.planned_orders.is_empty());
         Ok(())

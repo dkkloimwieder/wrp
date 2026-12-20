@@ -1,9 +1,9 @@
 //! End-to-end planning through the public snapshot and result types.
 
 use mrp_core::{
-    Action, ActionTarget, AllocationKind, DemandRef, EnabledSupply, ExtKey, LotSizingRule, NodeKey,
-    OrderType, PlanError, PlanningMethod, PlanningSnapshot, PoolNodeKey, ProposalId, ReqId,
-    SafetyStockPolicy, SupplyRef, TriggerKind,
+    ActionTarget, ActionType, DemandRef, EnabledSupply, ExtKey, LotSizingRule, NodeKey, OrderType,
+    PeggingType, PlanError, PlannedOrderId, PlanningMethod, PlanningSnapshot, PoolNodeKey, ReqId,
+    SafetyStockPolicy, SupplyRef, TriggerType,
     fixture::{SnapshotBuilder, day},
     plan,
 };
@@ -63,7 +63,7 @@ fn feasible_two_site_plan_covers_every_level_without_actions() -> Result<(), Pla
             6,
             10,
             13,
-            DemandRef::PlannedWorkOrder(ProposalId(1)),
+            DemandRef::PlannedWorkOrder(PlannedOrderId(1)),
         ),
         (
             3,
@@ -71,7 +71,7 @@ fn feasible_two_site_plan_covers_every_level_without_actions() -> Result<(), Pla
             24,
             8,
             10,
-            DemandRef::PlannedWorkOrder(ProposalId(2)),
+            DemandRef::PlannedWorkOrder(PlannedOrderId(2)),
         ),
         (
             4,
@@ -79,7 +79,7 @@ fn feasible_two_site_plan_covers_every_level_without_actions() -> Result<(), Pla
             24,
             4,
             8,
-            DemandRef::PlannedTransferOrder(ProposalId(3)),
+            DemandRef::PlannedTransferOrder(PlannedOrderId(3)),
         ),
         (
             5,
@@ -87,14 +87,14 @@ fn feasible_two_site_plan_covers_every_level_without_actions() -> Result<(), Pla
             9,
             12,
             13,
-            DemandRef::PlannedWorkOrder(ProposalId(1)),
+            DemandRef::PlannedWorkOrder(PlannedOrderId(1)),
         ),
     ];
-    for (i, (id, kind, quantity, start, finish, demand)) in expected.into_iter().enumerate() {
+    for (i, (id, order_type, quantity, start, finish, demand)) in expected.into_iter().enumerate() {
         let order = &result.planned_orders[i];
-        assert_eq!(order.id, ProposalId(id));
+        assert_eq!(order.id, PlannedOrderId(id));
         assert_eq!(order.node, nodes[i]);
-        assert_eq!(order.order_type, kind);
+        assert_eq!(order.order_type, order_type);
         assert_eq!(order.quantity, Decimal::from(quantity));
         assert_eq!(order.required_release_date, day(start));
         assert_eq!(order.release_date, day(start));
@@ -126,10 +126,10 @@ fn feasible_two_site_plan_covers_every_level_without_actions() -> Result<(), Pla
         let peg = &result.peggings[i];
         assert_eq!(peg.requirement_id, row.id);
         assert_eq!(peg.supply, SupplyRef::Planned(order.id));
-        assert_eq!(peg.allocation_kind, AllocationKind::Soft);
+        assert_eq!(peg.pegging_type, PeggingType::Soft);
         assert_eq!(peg.pegged_qty, Decimal::from(quantity));
         assert_eq!(peg.effective_avail_date, Some(day(finish)));
-        assert!(!peg.supply_uncertain && !peg.is_late);
+        assert!(!peg.supply_uncertain && !peg.late);
     }
     assert_eq!(
         result.planned_orders[2].src_site_location_id.as_ref(),
@@ -165,39 +165,39 @@ fn past_due_rotor_purchase_delays_the_customer_through_both_sites() -> Result<()
     assert_eq!(sale.uncovered_qty, Decimal::ZERO);
     assert_eq!(sale.projected_coverage_date, Some(day(11)));
     assert!(sale.at_risk);
-    assert!(result.peggings[0].is_late);
+    assert!(result.peggings[0].late);
     assert_eq!(result.peggings[0].effective_avail_date, Some(day(11)));
 
     // Netting messages precede propagation messages in supply key order.
     let actions: Vec<_> = result
         .actions
         .iter()
-        .map(|a| (a.action, &a.target, a.scheduled_date, a.suggested_date))
+        .map(|a| (a.action_type, &a.target, a.scheduled_date, a.suggested_date))
         .collect();
-    let target = |id| ActionTarget::PlannedOrder(ProposalId(id));
+    let target = |id| ActionTarget::PlannedOrder(PlannedOrderId(id));
     assert_eq!(
         actions,
         [
             (
-                Action::PastDueRelease,
+                ActionType::PastDueRelease,
                 &target(4),
                 Some(day(-3)),
                 Some(day(0))
             ),
             (
-                Action::LateComponent,
+                ActionType::LateComponent,
                 &target(1),
                 Some(day(8)),
                 Some(day(11))
             ),
             (
-                Action::LateComponent,
+                ActionType::LateComponent,
                 &target(2),
                 Some(day(6)),
                 Some(day(9))
             ),
             (
-                Action::LateComponent,
+                ActionType::LateComponent,
                 &target(3),
                 Some(day(3)),
                 Some(day(6))
@@ -235,24 +235,24 @@ fn hard_pegs_follow_allocation_order_before_soft_pegs_in_need_order() -> Result<
     let pegs: Vec<_> = result
         .peggings
         .iter()
-        .map(|p| (p.requirement_id, p.allocation_kind, &p.supply))
+        .map(|p| (p.requirement_id, p.pegging_type, &p.supply))
         .collect();
     assert_eq!(
         pegs,
         [
-            (ReqId(2), AllocationKind::Hard, &blocked),
-            (ReqId(1), AllocationKind::Hard, &reserved),
-            (ReqId(1), AllocationKind::Soft, &free),
-            (ReqId(1), AllocationKind::Soft, &receipt),
+            (ReqId(2), PeggingType::Hard, &blocked),
+            (ReqId(1), PeggingType::Hard, &reserved),
+            (ReqId(1), PeggingType::Soft, &free),
+            (ReqId(1), PeggingType::Soft, &receipt),
             (
                 ReqId(1),
-                AllocationKind::Soft,
-                &SupplyRef::Planned(ProposalId(1))
+                PeggingType::Soft,
+                &SupplyRef::Planned(PlannedOrderId(1))
             ),
             (
                 ReqId(2),
-                AllocationKind::Soft,
-                &SupplyRef::Planned(ProposalId(2))
+                PeggingType::Soft,
+                &SupplyRef::Planned(PlannedOrderId(2))
             ),
         ]
     );
@@ -423,12 +423,12 @@ fn f9_future_production_is_only_for_retained_inputs() -> Result<(), PlanError> {
         );
     }
     let lots: Vec<_> = result
-        .proposals(&motor)
+        .planned_orders_for_node(&motor)
         .map(|lot| (lot.available_date, lot.quantity))
         .collect();
     assert_eq!(lots, [(day(4), Decimal::ONE)]);
     let breaches: Vec<_> = result
-        .actions_by_kind(Action::Shortage)
+        .actions_by_type(ActionType::Shortage)
         .filter(|a| a.node == motor)
         .map(|a| (a.scheduled_date, a.suggested_date))
         .collect();
@@ -439,7 +439,7 @@ fn f9_future_production_is_only_for_retained_inputs() -> Result<(), PlanError> {
     policy.reorder_point_qty = Some(Decimal::ONE);
     policy.fixed_order_qty = Some(Decimal::ONE);
     policy.period_order_days = None;
-    assert_eq!(plan(&s)?.proposals(&motor).count(), 1);
+    assert_eq!(plan(&s)?.planned_orders_for_node(&motor).count(), 1);
 
     // A stale physical receipt remains uncertain even with a future availability date.
     s.supplies[1].fixed_receipt_date = Some(day(-1));
@@ -453,8 +453,8 @@ fn f9_r5_future_orders_without_retained_needs_do_not_cover_sales_or_stock() -> R
     let mut b = SnapshotBuilder::default();
     let origin = b.site(&ExtKey("daily".into()));
     let items = [
-        b.item("work commitment"),
-        b.item("transfer commitment"),
+        b.item("firm planned work order"),
+        b.item("firm planned transfer order"),
         b.item("work order"),
         b.item("awaiting dispatch"),
     ];
@@ -463,8 +463,8 @@ fn f9_r5_future_orders_without_retained_needs_do_not_cover_sales_or_stock() -> R
         b.buy(item, 3);
         b.sale(item, 1, 1);
     }
-    b.commitment(&items[0], 1, 2, OrderType::Work);
-    b.commitment(&items[1], 1, 2, OrderType::Transfer);
+    b.firm_planned_order(&items[0], 1, 2, OrderType::Work);
+    b.firm_planned_order(&items[1], 1, 2, OrderType::Transfer);
     b.work_order(&items[2], 1, 2, 2, Some(0));
     b.transfer_awaiting_dispatch("line", &items[3], &origin, 1, 2, 2);
     let mut s = b.build();
@@ -479,8 +479,8 @@ fn f9_r5_future_orders_without_retained_needs_do_not_cover_sales_or_stock() -> R
         let result = plan(snapshot)?;
         for item in &items {
             let lots: Vec<_> = result
-                .proposals(item)
-                .map(|lot| (lot.trigger_kind, lot.quantity, lot.available_date))
+                .planned_orders_for_node(item)
+                .map(|lot| (lot.trigger_type, lot.quantity, lot.available_date))
                 .collect();
             assert_eq!(lots, [(trigger, Decimal::ONE, day(3))], "{item:?}");
         }
@@ -493,14 +493,14 @@ fn f9_r5_future_orders_without_retained_needs_do_not_cover_sales_or_stock() -> R
         );
         Ok(())
     };
-    check(&s, TriggerKind::MrpShortage)?;
+    check(&s, TriggerType::MrpShortage)?;
 
     // Evaluate each stock policy without sales.
     s.demands.clear();
     for policy in &mut s.policies {
         policy.safety_stock_qty = Decimal::ONE;
     }
-    check(&s, TriggerKind::SafetyStockRefill)?;
+    check(&s, TriggerType::SafetyStockRefill)?;
 
     for policy in &mut s.policies {
         policy.safety_stock_qty = Decimal::ZERO;
@@ -509,7 +509,7 @@ fn f9_r5_future_orders_without_retained_needs_do_not_cover_sales_or_stock() -> R
         policy.reorder_point_qty = Some(Decimal::ZERO);
         policy.fixed_order_qty = Some(Decimal::ONE);
     }
-    check(&s, TriggerKind::RopTrigger)
+    check(&s, TriggerType::RopTrigger)
 }
 
 #[test]
@@ -605,17 +605,17 @@ fn t3_motor_purchase_restores_the_floor_after_the_reserved_job() -> Result<(), P
             !result
                 .actions
                 .iter()
-                .any(|a| a.node == motor && a.action == Action::Shortage)
+                .any(|a| a.node == motor && a.action_type == ActionType::Shortage)
         );
     }
     // A lock for a later sale alone cannot extend receipt eligibility.
     s.demands[0].need_date = day(3);
     let unrelated = plan(&s)?;
     let refills: Vec<_> = unrelated
-        .proposals(&motor)
-        .map(|lot| (lot.trigger_kind, lot.quantity))
+        .planned_orders_for_node(&motor)
+        .map(|lot| (lot.trigger_type, lot.quantity))
         .collect();
-    assert_eq!(refills, [(TriggerKind::SafetyStockRefill, Decimal::ONE)]);
+    assert_eq!(refills, [(TriggerType::SafetyStockRefill, Decimal::ONE)]);
     Ok(())
 }
 
@@ -678,7 +678,7 @@ fn v1_later_purchase_cannot_replace_an_ordinary_refill() -> Result<(), PlanError
 
     let result = plan(&s)?;
     let refills: Vec<_> = result
-        .proposals(&motor)
+        .planned_orders_for_node(&motor)
         .map(|lot| (lot.available_date, lot.quantity))
         .collect();
     assert_eq!(refills, [(day(2), Decimal::ONE), (day(3), Decimal::ONE)]);
@@ -686,7 +686,7 @@ fn v1_later_purchase_cannot_replace_an_ordinary_refill() -> Result<(), PlanError
         result
             .planned_orders
             .iter()
-            .all(|lot| lot.trigger_kind == TriggerKind::SafetyStockRefill)
+            .all(|lot| lot.trigger_type == TriggerType::SafetyStockRefill)
     );
     let row = result.requirement(&last).expect("D4 retained input");
     assert_eq!(result.pegs(row.id).next().expect("D3 receipt").supply, po);
@@ -717,7 +717,7 @@ fn v2_one_day_poq_replaces_only_the_stock_used_by_the_ordinary_job() -> Result<(
 
     let result = plan(&s)?;
     let lots: Vec<_> = result
-        .proposals(&motor)
+        .planned_orders_for_node(&motor)
         .map(|lot| (lot.available_date, lot.quantity))
         .collect();
     assert_eq!(lots, [(day(3), Decimal::ONE)]);
@@ -762,7 +762,7 @@ fn check_retained_purchase_breach(stock: i32) -> Result<(), PlanError> {
 
     let result = plan(&s)?;
     let breaches: Vec<_> = result
-        .actions_by_kind(Action::Shortage)
+        .actions_by_type(ActionType::Shortage)
         .filter(|a| a.node == motor)
         .map(|a| (a.scheduled_date, a.suggested_date, a.scheduled_qty))
         .collect();
@@ -898,7 +898,7 @@ fn rop_excludes_overdue_undated_and_beyond_horizon_supply() -> Result<(), PlanEr
     assert_eq!(result.planned_orders[0].quantity, Decimal::from(5));
     assert!(result.requirements.is_empty());
     assert!(result.peggings.is_empty());
-    snapshot.supplies[0].revised_eta = Some(day(5));
+    snapshot.supplies[0].revised_eta_date = Some(day(5));
     assert!(plan(&snapshot)?.planned_orders.is_empty());
     Ok(())
 }
@@ -937,7 +937,7 @@ fn rop_min_max_splits_the_deficit_after_hard_matches() -> Result<(), PlanError> 
         result
             .planned_orders
             .iter()
-            .all(|o| o.trigger_kind == TriggerKind::RopTrigger)
+            .all(|o| o.trigger_type == TriggerType::RopTrigger)
     );
     assert_eq!(
         result.peggings[2].supply,
@@ -972,10 +972,10 @@ fn empty_common_pool_reorders_on_the_next_open_day_and_explodes_each_lot() -> Re
     policy.gr_processing_days = 1;
     snapshot.sources[0].max_order_qty = Some(3.into());
     let result = plan(&snapshot)?;
-    let lots: Vec<_> = result.proposals(&kit).collect();
+    let lots: Vec<_> = result.planned_orders_for_node(&kit).collect();
     assert_eq!(lots.len(), 2);
     for (order, qty) in lots.into_iter().zip([3, 2]) {
-        assert_eq!(order.trigger_kind, TriggerKind::RopTrigger);
+        assert_eq!(order.trigger_type, TriggerType::RopTrigger);
         assert_eq!(order.quantity, Decimal::from(qty));
         assert_eq!(order.release_date, day(1));
         assert_eq!(order.available_date, day(4));
@@ -987,8 +987,8 @@ fn empty_common_pool_reorders_on_the_next_open_day_and_explodes_each_lot() -> Re
         assert_eq!(input.need_date, day(1));
         assert_eq!(input.required_qty, Decimal::from(qty * 2));
     }
-    assert_eq!(result.proposals(&project).count(), 0);
-    let shortages: Vec<_> = result.actions_by_kind(Action::Shortage).collect();
+    assert_eq!(result.planned_orders_for_node(&project).count(), 0);
+    let shortages: Vec<_> = result.actions_by_type(ActionType::Shortage).collect();
     assert_eq!(shortages.len(), 1);
     assert_eq!(shortages[0].node, project);
     assert_eq!(shortages[0].scheduled_qty, Some(3.into()));
@@ -1017,7 +1017,7 @@ fn rop_orders_one_fixed_lot_and_leaves_the_remaining_component_shortage_visible(
     let result = plan(&snapshot)?;
     assert_eq!(result.planned_orders.len(), 2);
     let refill = &result.planned_orders[1];
-    assert_eq!(refill.trigger_kind, TriggerKind::RopTrigger);
+    assert_eq!(refill.trigger_type, TriggerType::RopTrigger);
     assert_eq!(refill.quantity, Decimal::from(5));
     let input = &result.requirements[1];
     assert_eq!(input.node, part);
@@ -1027,7 +1027,7 @@ fn rop_orders_one_fixed_lot_and_leaves_the_remaining_component_shortage_visible(
     assert_eq!(pegs, [&SupplyRef::Planned(refill.id), &receipt]);
     assert!(
         result
-            .actions_by_kind(Action::Shortage)
+            .actions_by_type(ActionType::Shortage)
             .any(|a| a.target == ActionTarget::Requirement(input.id)
                 && a.scheduled_qty == Some(4.into()))
     );
@@ -1058,8 +1058,8 @@ fn customer_make_order_gets_scarce_components_before_safety_stock() -> Result<()
         assert_eq!(result.planned_orders.len(), 2);
         let work = &result.planned_orders[0];
         let refill = &result.planned_orders[1];
-        assert_eq!(work.trigger_kind, TriggerKind::MrpShortage);
-        assert_eq!(refill.trigger_kind, TriggerKind::SafetyStockRefill);
+        assert_eq!(work.trigger_type, TriggerType::MrpShortage);
+        assert_eq!(refill.trigger_type, TriggerType::SafetyStockRefill);
         assert_eq!(work.projected_available_date, Some(day(2)));
         assert_eq!(refill.projected_available_date, None);
         let Some(customer) = result.requirement(&sale) else {
@@ -1109,10 +1109,10 @@ fn refill_pegged_to_a_sale_inherits_its_priority_before_explosion() -> Result<()
         let Some(customer) = result.requirement(&sale) else {
             unreachable!("the sale must be present");
         };
-        let Some(work) = result.proposals(&a).next() else {
+        let Some(work) = result.planned_orders_for_node(&a).next() else {
             unreachable!("A needs an opening refill");
         };
-        assert_eq!(work.trigger_kind, TriggerKind::SafetyStockRefill);
+        assert_eq!(work.trigger_type, TriggerType::SafetyStockRefill);
         assert_eq!(work.quantity, Decimal::from(lot));
         assert_eq!(
             result.pegs(customer.id).next().map(|p| &p.supply),
@@ -1126,7 +1126,7 @@ fn refill_pegged_to_a_sale_inherits_its_priority_before_explosion() -> Result<()
             work.projected_available_date,
             customer_wins.then_some(day(1))
         );
-        let Some(other) = result.proposals(&reserve).next() else {
+        let Some(other) = result.planned_orders_for_node(&reserve).next() else {
             unreachable!("B needs a reserve refill");
         };
         assert_eq!(
@@ -1208,7 +1208,7 @@ fn poq_keeps_a_parent_refill_behind_customer_demand_for_components() -> Result<(
     s.policies[2].safety_stock_qty = Decimal::ONE;
 
     let result = plan(&s)?;
-    assert_eq!(result.proposals(&item).count(), 3);
+    assert_eq!(result.planned_orders_for_node(&item).count(), 3);
     for (sale, qty) in [(part_sale, 1), (assembly_sale, 2)] {
         let Some(customer) = result.requirement(&sale) else {
             unreachable!("the sale must be present");
@@ -1242,9 +1242,12 @@ fn poq_split_ranks_the_parent_refill_between_two_sales_by_its_actual_peg() -> Re
     s.policies[2].planning_method = PlanningMethod::None;
 
     let result = plan(&s)?;
-    let refill = result.proposals(&parent).next().expect("missing P refill");
-    assert_eq!(refill.trigger_kind, TriggerKind::SafetyStockRefill);
-    let lots: Vec<_> = result.proposals(&item).collect();
+    let refill = result
+        .planned_orders_for_node(&parent)
+        .next()
+        .expect("missing P refill");
+    assert_eq!(refill.trigger_type, TriggerType::SafetyStockRefill);
+    let lots: Vec<_> = result.planned_orders_for_node(&item).collect();
     assert_eq!(lots.len(), 3);
     let reserve = DemandRef::PlannedWorkOrder(refill.id);
     for (lot, demand) in lots.iter().zip([&first, &reserve, &second]) {
@@ -1340,10 +1343,10 @@ fn safety_stock_rank_follows_dispatch_through_make_and_phantom_needs() -> Result
     for (priority, customer_wins) in [(0, true), (1, false)] {
         s.demands[0].priority = priority;
         let result = plan(&s)?;
-        let transfers: Vec<_> = result.proposals(&item).collect();
+        let transfers: Vec<_> = result.planned_orders_for_node(&item).collect();
         assert_eq!(transfers.len(), 2);
-        assert_eq!(transfers[0].trigger_kind, TriggerKind::MrpShortage);
-        assert_eq!(transfers[1].trigger_kind, TriggerKind::SafetyStockRefill);
+        assert_eq!(transfers[0].trigger_type, TriggerType::MrpShortage);
+        assert_eq!(transfers[1].trigger_type, TriggerType::SafetyStockRefill);
         assert_eq!(
             transfers[0].projected_available_date,
             customer_wins.then_some(day(2))
@@ -1363,7 +1366,8 @@ fn firm_refill_after_the_attainable_date_is_excess_within_horizon() -> Result<()
     b.buy(&item, 2);
     b.free_stock(&item, 10);
     b.sale(&item, 8, 0);
-    let SupplyRef::External { id, .. } = b.commitment(&item, 3, 5, OrderType::Purchase) else {
+    let SupplyRef::External { id, .. } = b.firm_planned_order(&item, 3, 5, OrderType::Purchase)
+    else {
         unreachable!("a firm refill is an external receipt");
     };
     let mut s = b.build();
@@ -1371,13 +1375,13 @@ fn firm_refill_after_the_attainable_date_is_excess_within_horizon() -> Result<()
     let result = plan(&s)?;
     assert_eq!(result.planned_orders.len(), 1);
     let refill = &result.planned_orders[0];
-    assert_eq!(refill.trigger_kind, TriggerKind::SafetyStockRefill);
+    assert_eq!(refill.trigger_type, TriggerType::SafetyStockRefill);
     assert_eq!(refill.quantity, 3.into());
     assert_eq!(refill.available_date, day(2));
     assert_eq!(result.actions.len(), 1);
     let excess = &result.actions[0];
-    assert_eq!(excess.target, ActionTarget::Commitment(id));
-    assert_eq!(excess.action, Action::ExcessWithinHorizon);
+    assert_eq!(excess.target, ActionTarget::FirmPlannedOrder(id));
+    assert_eq!(excess.action_type, ActionType::ExcessWithinHorizon);
     assert_eq!(excess.scheduled_date, Some(day(5)));
     assert_eq!(excess.scheduled_qty, Some(3.into()));
     Ok(())
@@ -1403,7 +1407,7 @@ fn engineering_hold_reports_a_hard_floor_breach_after_customer_coverage() -> Res
     let breach = &result.actions[0];
     assert_eq!(breach.node, item);
     assert_eq!(breach.target, ActionTarget::Node);
-    assert_eq!(breach.action, Action::Shortage);
+    assert_eq!(breach.action_type, ActionType::Shortage);
     assert_eq!(breach.scheduled_date, Some(day(0)));
     assert_eq!(breach.scheduled_qty, Some(3.into()));
     assert_eq!(breach.suggested_date, None);
@@ -1415,7 +1419,7 @@ fn engineering_hold_reports_a_hard_floor_breach_after_customer_coverage() -> Res
     assert!(empty.requirements.is_empty());
     assert!(empty.planned_orders.is_empty());
     assert_eq!(empty.actions.len(), 1);
-    assert_eq!(empty.actions[0].action, Action::Shortage);
+    assert_eq!(empty.actions[0].action_type, ActionType::Shortage);
     assert_eq!(empty.actions[0].scheduled_qty, Some(5.into()));
     Ok(())
 }
@@ -1433,13 +1437,13 @@ fn hard_safety_stock_reports_a_rop_breach_without_a_second_order() -> Result<(),
     let result = plan(&s)?;
     assert_eq!(result.planned_orders.len(), 1);
     assert_eq!(
-        result.planned_orders[0].trigger_kind,
-        TriggerKind::RopTrigger
+        result.planned_orders[0].trigger_type,
+        TriggerType::RopTrigger
     );
     assert_eq!(result.planned_orders[0].quantity, Decimal::from(25));
     assert_eq!(result.actions.len(), 1);
     let a = &result.actions[0];
-    assert_eq!(a.action, Action::Shortage);
+    assert_eq!(a.action_type, ActionType::Shortage);
     assert_eq!(a.target, ActionTarget::Node);
     assert_eq!(a.scheduled_qty, Some(9.into()));
     assert_eq!(a.scheduled_date, Some(day(0)));
@@ -1473,7 +1477,7 @@ fn safety_stock_nets_only_the_free_common_balance() -> Result<(), PlanError> {
     assert_eq!(refill.node, item);
     assert_eq!(refill.quantity, Decimal::from(3));
     assert_eq!(refill.available_date, day(2));
-    assert_eq!(refill.trigger_kind, TriggerKind::SafetyStockRefill);
+    assert_eq!(refill.trigger_type, TriggerType::SafetyStockRefill);
     assert!(result.requirements.iter().all(|r| !r.at_risk));
     Ok(())
 }
@@ -1526,11 +1530,11 @@ fn poq_includes_the_floor_and_counts_pending_supply_once() -> Result<(), PlanErr
     assert_eq!(result.planned_orders.len(), 1);
     assert_eq!(result.planned_orders[0].quantity, Decimal::TEN);
     assert_eq!(
-        result.planned_orders[0].trigger_kind,
-        TriggerKind::SafetyStockRefill
+        result.planned_orders[0].trigger_type,
+        TriggerType::SafetyStockRefill
     );
     assert_eq!(result.actions.len(), 1);
-    assert_eq!(result.actions[0].action, Action::Defer);
+    assert_eq!(result.actions[0].action_type, ActionType::RescheduleOut);
     Ok(())
 }
 
@@ -1552,11 +1556,11 @@ fn poq_demand_includes_the_common_floor_in_the_peak() -> Result<(), PlanError> {
     let result = plan(&s)?;
     assert_eq!(result.planned_orders.len(), 1);
     let order = &result.planned_orders[0];
-    assert_eq!(order.trigger_kind, TriggerKind::MrpShortage);
+    assert_eq!(order.trigger_type, TriggerType::MrpShortage);
     assert_eq!(order.quantity, Decimal::TEN);
     assert_eq!(order.available_date, day(2));
     assert!(result.requirements.iter().all(|r| !r.at_risk));
-    assert_eq!(result.actions_by_kind(Action::Shortage).count(), 0);
+    assert_eq!(result.actions_by_type(ActionType::Shortage).count(), 0);
     Ok(())
 }
 
@@ -1578,7 +1582,7 @@ fn hard_floor_recovery_accounts_for_later_sales_using_pending_supply() -> Result
     assert_eq!(order.quantity, Decimal::from(3));
     assert_eq!(order.available_date, day(3));
     assert!(result.requirements.iter().all(|r| !r.at_risk));
-    let breaches: Vec<_> = result.actions_by_kind(Action::Shortage).collect();
+    let breaches: Vec<_> = result.actions_by_type(ActionType::Shortage).collect();
     assert_eq!(breaches.len(), 1);
     let breach = breaches[0];
     assert_eq!(breach.scheduled_qty, Some(3.into()));
@@ -1606,7 +1610,7 @@ fn hard_safety_stock_recovery_follows_actual_component_availability() -> Result<
         result.planned_orders[0].projected_available_date,
         Some(day(4))
     );
-    let breaches: Vec<_> = result.actions_by_kind(Action::Shortage).collect();
+    let breaches: Vec<_> = result.actions_by_type(ActionType::Shortage).collect();
     assert_eq!(breaches.len(), 1);
     assert_eq!(breaches[0].scheduled_date, Some(day(0)));
     assert_eq!(breaches[0].suggested_date, Some(day(4)));
@@ -1615,7 +1619,7 @@ fn hard_safety_stock_recovery_follows_actual_component_availability() -> Result<
     s.sources.pop();
     let result = plan(&s)?;
     let breaches: Vec<_> = result
-        .actions_by_kind(Action::Shortage)
+        .actions_by_type(ActionType::Shortage)
         .filter(|a| a.node == item)
         .collect();
     assert_eq!(breaches.len(), 1);
@@ -1668,7 +1672,7 @@ fn partial_release_consumes_same_day_then_nearest_prior_forecast() -> Result<(),
         needs,
         [(day(2), 4.into()), (day(3), 1.into()), (day(4), 1.into())]
     );
-    assert_eq!(result.peggings[0].allocation_kind, AllocationKind::Hard);
+    assert_eq!(result.peggings[0].pegging_type, PeggingType::Hard);
     assert_eq!(result.peggings[0].supply, stock);
     Ok(())
 }
@@ -1765,7 +1769,7 @@ fn phantom_components_keep_their_own_forecast_after_explosion() -> Result<(), Pl
     snapshot.policies[0].phantom = true;
     let result = plan(&snapshot)?;
     let lots: Vec<_> = result
-        .proposals(&bolt)
+        .planned_orders_for_node(&bolt)
         .map(|o| (o.available_date, o.quantity))
         .collect();
     assert_eq!(
@@ -1889,7 +1893,7 @@ fn fenced_transfer_preserves_past_due_and_uses_dispatch_and_receiving_calendars(
     assert_eq!(dispatch.need_date, day(7));
     assert_eq!(dispatch.covered_on_time_qty, 4.into());
     assert_eq!(result.actions.len(), 1);
-    assert_eq!(result.actions[0].action, Action::PastDueRelease);
+    assert_eq!(result.actions[0].action_type, ActionType::PastDueRelease);
     assert_eq!(result.actions[0].suggested_date, Some(day(7)));
     Ok(())
 }
@@ -1920,7 +1924,7 @@ fn fence_applies_to_rop_and_safety_stock_and_waits_for_pending_supply() -> Resul
         assert_eq!(order.release_date, day(7));
         assert_eq!(order.available_date, day(9));
         let mut firm = SnapshotBuilder::default();
-        firm.commitment(&item, 5, 9, OrderType::Purchase);
+        firm.firm_planned_order(&item, 5, 9, OrderType::Purchase);
         let mut pending = s.clone();
         pending.supplies = firm.build().supplies;
         assert!(plan(&pending)?.planned_orders.is_empty());
@@ -1958,7 +1962,7 @@ fn no_reschedule_for_in_transit_uncertain_frozen_or_unpegged_receipts() -> Resul
     let item = b.item("gear");
     b.buy(&item, 10);
     b.transfer_in_transit("shipped", &item, &site, 1, 3);
-    b.commitment(&item, 1, 4, OrderType::Purchase);
+    b.firm_planned_order(&item, 1, 4, OrderType::Purchase);
     let stale = b.po(&item, 1, -1);
     let sale = b.sale(&item, 3, 1);
     b.hard_allocation(&stale, &sale, 1);
@@ -1967,13 +1971,17 @@ fn no_reschedule_for_in_transit_uncertain_frozen_or_unpegged_receipts() -> Resul
     assert_eq!(result.requirements[0].covered_late_qty, 2.into());
     assert_eq!(result.requirements[0].uncovered_qty, 1.into());
     assert_eq!(result.actions.len(), 1);
-    assert_eq!(result.actions[0].action, Action::ExcessWithinHorizon);
+    assert_eq!(
+        result.actions[0].action_type,
+        ActionType::ExcessWithinHorizon
+    );
     assert_eq!(result.actions[0].scheduled_date, Some(day(12)));
     Ok(())
 }
 
 #[test]
-fn expedite_uses_the_first_receiving_day_before_testing_the_dampener() -> Result<(), PlanError> {
+fn reschedule_in_uses_the_first_receiving_day_before_testing_the_dampener() -> Result<(), PlanError>
+{
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     b.buy(&item, 6);
@@ -1991,7 +1999,7 @@ fn expedite_uses_the_first_receiving_day_before_testing_the_dampener() -> Result
     assert_eq!(result.peggings[0].effective_avail_date, Some(day(6)));
     assert_eq!(result.actions.len(), 1);
     let advice = &result.actions[0];
-    assert_eq!(advice.action, Action::Expedite);
+    assert_eq!(advice.action_type, ActionType::RescheduleIn);
     assert_eq!(advice.scheduled_date, Some(day(4)));
     assert_eq!(advice.suggested_date, Some(day(0)));
 
@@ -2003,7 +2011,7 @@ fn expedite_uses_the_first_receiving_day_before_testing_the_dampener() -> Result
 }
 
 #[test]
-fn revised_eta_and_physical_receipt_use_calendar_day_dampeners() -> Result<(), PlanError> {
+fn revised_eta_date_and_physical_receipt_use_calendar_day_dampeners() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     b.buy(&item, 12);
@@ -2011,14 +2019,14 @@ fn revised_eta_and_physical_receipt_use_calendar_day_dampeners() -> Result<(), P
     b.sale(&item, 2, 7);
     let mut s = b.build();
     s.calendars[0].workday_mask = 0b001_1111;
-    s.supplies[0].revised_eta = Some(day(8));
+    s.supplies[0].revised_eta_date = Some(day(8));
     s.supplies[0].gr_processing_days = 1;
     // Monday's demand needs a Friday receipt, four calendar days before Tuesday.
     s.policies[0].reschedule_in_dampener_days = 3;
     let result = plan(&s)?;
     assert_eq!(result.actions.len(), 1);
     let advice = &result.actions[0];
-    assert_eq!(advice.action, Action::Expedite);
+    assert_eq!(advice.action_type, ActionType::RescheduleIn);
     assert_eq!(advice.scheduled_date, Some(day(8)));
     assert_eq!(advice.suggested_date, Some(day(4)));
     assert_eq!(result.peggings[0].effective_avail_date, Some(day(9)));
@@ -2036,7 +2044,7 @@ fn fenced_release_cannot_use_an_expired_source_on_a_short_snapshot() {
     let mut s = b.build();
     s.display_horizon_date = day(5);
     s.calc_horizon_date = day(7);
-    s.sources[0].expiration_at = Some(day(7));
+    s.sources[0].expiration_date = Some(day(7));
     s.policies[0].planning_time_fence_days = 8;
     assert!(plan(&s).is_err_and(|e| e.is_missing_route()));
 }
@@ -2053,8 +2061,8 @@ fn existing_work_precedes_same_day_rop_and_safety_stock_lots() -> Result<(), Pla
     s.policies[0].planning_time_fence_days = 3;
     s.policies[0].lot_sizing_rule = LotSizingRule::Foq;
     for (method, trigger) in [
-        (PlanningMethod::Rop, TriggerKind::RopTrigger),
-        (PlanningMethod::Mrp, TriggerKind::SafetyStockRefill),
+        (PlanningMethod::Rop, TriggerType::RopTrigger),
+        (PlanningMethod::Mrp, TriggerType::SafetyStockRefill),
     ] {
         let policy = &mut s.policies[0];
         policy.planning_method = method;
@@ -2069,7 +2077,7 @@ fn existing_work_precedes_same_day_rop_and_safety_stock_lots() -> Result<(), Pla
         }
         let result = plan(&s)?;
         assert_eq!(result.planned_orders.len(), 1);
-        assert_eq!(result.planned_orders[0].trigger_kind, trigger);
+        assert_eq!(result.planned_orders[0].trigger_type, trigger);
         assert_eq!(result.planned_orders[0].available_date, day(4));
         assert_eq!(result.peggings.len(), 1);
         assert_eq!(result.peggings[0].supply, work);
@@ -2107,7 +2115,7 @@ fn transfer_advice_uses_the_last_feasible_dispatch_before_testing_the_dampener()
     let result = plan(&s)?;
     assert_eq!(result.actions.len(), 1);
     let advice = &result.actions[0];
-    assert_eq!(advice.action, Action::Defer);
+    assert_eq!(advice.action_type, ActionType::RescheduleOut);
     assert_eq!(advice.scheduled_date, Some(day(9)));
     assert_eq!(advice.suggested_date, Some(day(16)));
     s.policies[1].reschedule_out_dampener_days = 7;

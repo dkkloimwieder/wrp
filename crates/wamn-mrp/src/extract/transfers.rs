@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use mrp_core::{DemandOccurrence, DemandRef, EnabledSupply, SourceType, SupplyKind};
+use mrp_core::{DemandOccurrence, DemandRef, EnabledSupply, SourceType, SupplyType};
 use rust_decimal::Decimal;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -23,8 +23,8 @@ struct Transfer {
     in_transit: Decimal,
     awaiting: Decimal,
     conversion_rate: Option<Decimal>,
-    dispatch: Option<NaiveDate>,
-    delivery: Option<NaiveDate>,
+    dispatch_date: Option<NaiveDate>,
+    delivery_date: Option<NaiveDate>,
 }
 
 pub(super) async fn load(
@@ -37,8 +37,8 @@ pub(super) async fn load(
         "SELECT h.number AS order_number, l.line_number, l.id, l.item_id, h.src_site_location_id, h.dst_site_location_id, l.demand_pool_id,
                 l.fulfilled_quantity - l.received_quantity AS in_transit,
                 greatest(0, l.quantity - l.fulfilled_quantity) AS awaiting, u.conversion_rate,
-                (h.dispatch_at AT TIME ZONE $1::text)::date AS dispatch,
-                (h.delivery_at AT TIME ZONE $1::text)::date AS delivery
+                (h.dispatch_at AT TIME ZONE $1::text)::date AS dispatch_date,
+                (h.delivery_at AT TIME ZONE $1::text)::date AS delivery_date
          FROM transfer_order_line l
          JOIN transfer_order h ON h.id = l.transfer_order_id
          JOIN transfer_order_status hs ON hs.id = h.status_id
@@ -54,12 +54,12 @@ pub(super) async fn load(
     .await?;
 
     // A fallback duration requires one current route matching both ends.
-    let today = out.snapshot.as_of_date;
+    let today = out.snapshot.snapshot_date;
     let mut lead_times = BTreeMap::new();
     for source in &out.snapshot.sources {
         if source.source_type == SourceType::Transfer
-            && source.effective_at.is_none_or(|d| d <= today)
-            && source.expiration_at.is_none_or(|d| d >= today)
+            && source.effective_date.is_none_or(|d| d <= today)
+            && source.expiration_date.is_none_or(|d| d >= today)
             && let Some(origin) = &source.src_site_location_id
         {
             lead_times
@@ -76,19 +76,19 @@ pub(super) async fn load(
         let durable_key = format!("transfer:{}/{:010}", row.order_number, row.line_number);
         if row.in_transit > Decimal::ZERO {
             let mut leg = out.receipt(
-                SupplyKind::TransferInTransit,
+                SupplyType::TransferInTransit,
                 row.id,
                 durable_key.clone(),
                 destination.clone(),
                 base_quantity(row.in_transit, rate)?,
-                row.delivery,
+                row.delivery_date,
             )?;
             leg.src_site_location_id = Some(origin.clone());
             out.supplies.push(leg);
         }
         if row.awaiting > Decimal::ZERO {
             let quantity = base_quantity(row.awaiting, rate)?;
-            let days = match (row.dispatch, row.delivery) {
+            let days = match (row.dispatch_date, row.delivery_date) {
                 (Some(start), Some(end)) if end < start => {
                     warnings.push(format!(
                         "Transfer line {} has unknown duration because delivery {end} precedes dispatch {start}",
@@ -103,22 +103,22 @@ pub(super) async fn load(
                     .flatten(),
             };
             let mut leg = out.receipt(
-                SupplyKind::TransferAwaitingDispatch,
+                SupplyType::TransferAwaitingDispatch,
                 row.id,
                 durable_key.clone(),
                 destination,
                 quantity,
-                row.delivery,
+                row.delivery_date,
             )?;
             leg.src_site_location_id = Some(origin);
-            leg.start_date = row.dispatch;
+            leg.start_date = row.dispatch_date;
             leg.remaining_run_days = days;
             out.supplies.push(leg);
             out.push_demand(DemandOccurrence {
                 durable_key,
                 demand: DemandRef::TransferOrderLine(key(row.id)),
                 node: node(row.item_id, row.src_site_location_id, row.demand_pool_id),
-                need_date: row.dispatch.unwrap_or(today),
+                need_date: row.dispatch_date.unwrap_or(today),
                 quantity,
                 fulfilled_qty: Decimal::ZERO,
                 priority: 0,

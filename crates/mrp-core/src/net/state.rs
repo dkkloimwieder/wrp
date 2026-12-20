@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 
 use crate::{
     DemandOccurrence, DemandRef, EnabledSupply, ExtKey, HardAllocation, NodeKey, PlanError,
-    PlanningSnapshot, PoolNodeKey, ProposalId, ReqId, SupplyKind, SupplyOccurrence, SupplyRef,
+    PlannedOrderId, PlanningSnapshot, PoolNodeKey, ReqId, SupplyOccurrence, SupplyRef, SupplyType,
     graph::SourcingGraph,
     qty,
     schedule::{CalendarIndex, add_gr_days},
@@ -60,7 +60,7 @@ pub(super) struct PoolState<'a> {
     /// Priority includes the rank inherited from the parent lot.
     pub(super) requirement_priority: BTreeMap<ReqId, Priority>,
     /// A refill can gain regular priority during assignment, before explosion.
-    pub(super) proposal_priority: BTreeMap<ProposalId, Priority>,
+    pub(super) planned_order_priority: BTreeMap<PlannedOrderId, Priority>,
     pub(super) allocations: Vec<&'a HardAllocation>,
     /// Includes individually reserved stock, which never enters the queue.
     pub(super) supplies: BTreeMap<SupplyRef, SupplyBalance<'a>>,
@@ -168,7 +168,7 @@ impl<'a> PoolState<'a> {
         let previous = self.supplies.insert(key, balance);
         assert!(
             previous.is_none(),
-            "each proposal must have a unique supply key"
+            "each planned order must have a unique supply key"
         );
     }
 }
@@ -176,27 +176,27 @@ impl<'a> PoolState<'a> {
 /// Returns the netting date and whether it is unreliable, even if a stale date remains.
 pub(crate) fn receipt_timing(
     receipt: &SupplyOccurrence,
-    as_of: NaiveDate,
+    snapshot_date: NaiveDate,
     calendars: &CalendarIndex<'_>,
 ) -> Result<(Option<NaiveDate>, bool), PlanError> {
-    let netting_date = match receipt.revised_eta {
+    let netting_date = match receipt.revised_eta_date {
         Some(eta) => {
             let site = calendars.site(&receipt.node.site_location_id)?;
             Some(add_gr_days(&site, eta, receipt.gr_processing_days)?)
         }
         None => receipt.available_date,
     };
-    let physical = receipt.revised_eta.or(receipt.fixed_receipt_date);
-    let uncertain = netting_date.is_none() || physical.is_some_and(|date| date < as_of);
+    let physical = receipt.revised_eta_date.or(receipt.fixed_receipt_date);
+    let uncertain = netting_date.is_none() || physical.is_some_and(|date| date < snapshot_date);
     Ok((netting_date, uncertain))
 }
 
 fn receipt_balance<'a>(
     receipt: &'a SupplyOccurrence,
-    as_of: NaiveDate,
+    snapshot_date: NaiveDate,
     calendars: &CalendarIndex<'_>,
 ) -> Result<SupplyBalance<'a>, PlanError> {
-    let (netting_date, uncertain) = receipt_timing(receipt, as_of, calendars)?;
+    let (netting_date, uncertain) = receipt_timing(receipt, snapshot_date, calendars)?;
     Ok(SupplyBalance {
         durable_key: Cow::Borrowed(&receipt.durable_key),
         receipt: Some(receipt),
@@ -272,16 +272,16 @@ pub(super) fn group<'a>(
     }
     // Evaluate ETA arithmetic in key order so calendar errors are stable too.
     let mut receipts: Vec<_> = snapshot.supplies.iter().collect();
-    receipts.sort_unstable_by_key(|r| (&r.durable_key, r.kind, &r.id));
+    receipts.sort_unstable_by_key(|r| (&r.durable_key, r.supply_type, &r.id));
     for receipt in receipts {
         if let Some(pool) = pool_mut(&mut pending, &receipt.node) {
             let key = SupplyRef::External {
-                kind: receipt.kind,
+                supply_type: receipt.supply_type,
                 id: receipt.id.clone(),
             };
             pool.supplies.insert(
                 key,
-                receipt_balance(receipt, snapshot.as_of_date, calendars)?,
+                receipt_balance(receipt, snapshot.snapshot_date, calendars)?,
             );
         }
     }
@@ -294,12 +294,12 @@ pub(super) fn group<'a>(
         let demand = demands[&allocation.demand];
         if let Some(pool) = pool_mut(&mut pending, &demand.node) {
             pool.allocations.push(allocation);
-            let SupplyRef::External { kind, id } = &allocation.supply else {
+            let SupplyRef::External { supply_type, id } = &allocation.supply else {
                 continue;
             };
-            let supplier = match kind {
-                SupplyKind::WorkOrder => EnabledSupply::WorkOrder(id.clone()),
-                SupplyKind::TransferAwaitingDispatch => {
+            let supplier = match supply_type {
+                SupplyType::WorkOrder => EnabledSupply::WorkOrder(id.clone()),
+                SupplyType::TransferAwaitingDispatch => {
                     EnabledSupply::TransferAwaitingDispatch(id.clone())
                 }
                 _ => continue,

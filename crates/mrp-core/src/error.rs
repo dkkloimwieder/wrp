@@ -10,12 +10,12 @@ use crate::{ExtKey, NodeKey};
 /// A planning failure with structured context and a capture-site backtrace.
 #[derive(Debug)]
 pub struct PlanError {
-    kind: Kind,
+    error_type: ErrorType,
     backtrace: Backtrace,
 }
 
 #[derive(Debug, thiserror::Error)]
-enum Kind {
+enum ErrorType {
     #[error("sourcing cycle through {0:?}")]
     Cycle(Vec<NodeKey>),
     #[error("no positive lot satisfies the constraints of source {0:?}")]
@@ -53,48 +53,48 @@ enum Kind {
     RequirementRoundsToZero,
 }
 
-fn capture(kind: Kind) -> PlanError {
+fn capture(error_type: ErrorType) -> PlanError {
     PlanError {
-        kind,
+        error_type,
         backtrace: Backtrace::capture(),
     }
 }
 
 /// Report a cycle in the sourcing graph with its ordered path.
 pub(crate) fn cycle(path: Vec<NodeKey>) -> PlanError {
-    capture(Kind::Cycle(path))
+    capture(ErrorType::Cycle(path))
 }
 
 /// Report a source whose constraints admit no positive order quantity.
 pub(crate) fn infeasible_lot(item_source_id: ExtKey) -> PlanError {
-    capture(Kind::InfeasibleLot(item_source_id))
+    capture(ErrorType::InfeasibleLot(item_source_id))
 }
 
 pub(crate) fn lot_limit_exceeded(limit: usize) -> PlanError {
-    capture(Kind::LotLimitExceeded { limit })
+    capture(ErrorType::LotLimitExceeded { limit })
 }
 
 /// Report a calendar with too few working days in the scheduling window.
 pub(crate) fn calendar_exhausted(calendar: ExtKey) -> PlanError {
-    capture(Kind::CalendarExhausted(calendar))
+    capture(ErrorType::CalendarExhausted(calendar))
 }
 
 pub(crate) fn missing_calendar(field: &'static str, id: &ExtKey) -> PlanError {
-    capture(Kind::MissingCalendar {
+    capture(ErrorType::MissingCalendar {
         field,
         id: id.clone(),
     })
 }
 
 pub(crate) fn duplicate_key(entity: &'static str, id: &ExtKey) -> PlanError {
-    capture(Kind::DuplicateKey {
+    capture(ErrorType::DuplicateKey {
         entity,
         id: id.clone(),
     })
 }
 
 pub(crate) fn transit_out_of_range() -> PlanError {
-    capture(Kind::TransitOutOfRange)
+    capture(ErrorType::TransitOutOfRange)
 }
 
 /// Report calendars with no common working day in the scheduling window.
@@ -102,7 +102,7 @@ pub(crate) fn scheduling_conflict(
     source_calendar: ExtKey,
     destination_calendar: ExtKey,
 ) -> PlanError {
-    capture(Kind::SchedulingConflict {
+    capture(ErrorType::SchedulingConflict {
         source_calendar,
         destination_calendar,
     })
@@ -110,106 +110,106 @@ pub(crate) fn scheduling_conflict(
 
 /// Report an auto-planned item and site with no effective route.
 pub(crate) fn missing_route(node: NodeKey) -> PlanError {
-    capture(Kind::MissingRoute(node))
+    capture(ErrorType::MissingRoute(node))
 }
 
 pub(crate) fn ambiguous_route(node: NodeKey) -> PlanError {
-    capture(Kind::AmbiguousRoute(node))
+    capture(ErrorType::AmbiguousRoute(node))
 }
 
 pub(crate) fn missing_policy(node: NodeKey) -> PlanError {
-    capture(Kind::MissingPolicy(node))
+    capture(ErrorType::MissingPolicy(node))
 }
 
 pub(crate) fn invalid_snapshot(field: &'static str, key: impl fmt::Debug) -> PlanError {
-    capture(Kind::InvalidSnapshot {
+    capture(ErrorType::InvalidSnapshot {
         field,
         key: format!("{key:?}"),
     })
 }
 
 pub(crate) fn arithmetic_overflow(operation: &'static str) -> PlanError {
-    capture(Kind::ArithmeticOverflow(operation))
+    capture(ErrorType::ArithmeticOverflow(operation))
 }
 
 pub(crate) fn division_by_zero(field: &'static str) -> PlanError {
-    capture(Kind::DivisionByZero(field))
+    capture(ErrorType::DivisionByZero(field))
 }
 
 pub(crate) fn invalid_quantity(field: &'static str, value: Decimal) -> PlanError {
-    capture(Kind::InvalidQuantity { field, value })
+    capture(ErrorType::InvalidQuantity { field, value })
 }
 
 pub(crate) fn requirement_rounds_to_zero() -> PlanError {
-    capture(Kind::RequirementRoundsToZero)
+    capture(ErrorType::RequirementRoundsToZero)
 }
 
 impl PlanError {
     /// Whether a quantity calculation exceeded decimal capacity.
     pub fn is_arithmetic_overflow(&self) -> bool {
-        matches!(self.kind, Kind::ArithmeticOverflow(_))
+        matches!(self.error_type, ErrorType::ArithmeticOverflow(_))
     }
 
     /// Whether a conversion rate or lot divisor was zero.
     pub fn is_division_by_zero(&self) -> bool {
-        matches!(self.kind, Kind::DivisionByZero(_))
+        matches!(self.error_type, ErrorType::DivisionByZero(_))
     }
 
     /// Whether a quantity or rate violated its sign constraint.
     pub fn is_invalid_quantity(&self) -> bool {
-        matches!(self.kind, Kind::InvalidQuantity { .. })
+        matches!(self.error_type, ErrorType::InvalidQuantity { .. })
     }
 
     /// Whether a positive requirement vanished at six decimal places.
     pub fn is_requirement_rounded_to_zero(&self) -> bool {
-        matches!(self.kind, Kind::RequirementRoundsToZero)
+        matches!(self.error_type, ErrorType::RequirementRoundsToZero)
     }
 
     /// Whether the sourcing graph contains a cycle.
     pub fn is_cycle(&self) -> bool {
-        matches!(self.kind, Kind::Cycle(_))
+        matches!(self.error_type, ErrorType::Cycle(_))
     }
 
     /// Ordered nodes in the sourcing cycle, when present.
     pub fn cycle_path(&self) -> Option<&[NodeKey]> {
-        match &self.kind {
-            Kind::Cycle(path) => Some(path),
+        match &self.error_type {
+            ErrorType::Cycle(path) => Some(path),
             _ => None,
         }
     }
 
     /// Whether a source has no feasible positive lot.
     pub fn is_infeasible_lot(&self) -> bool {
-        matches!(self.kind, Kind::InfeasibleLot(_))
+        matches!(self.error_type, ErrorType::InfeasibleLot(_))
     }
 
     /// Whether a single shortage requires more lots than the splitter allows.
     pub fn is_lot_limit_exceeded(&self) -> bool {
-        matches!(self.kind, Kind::LotLimitExceeded { .. })
+        matches!(self.error_type, ErrorType::LotLimitExceeded { .. })
     }
 
     /// Source whose lot constraints failed, when applicable.
     pub fn item_source_id(&self) -> Option<&ExtKey> {
-        match &self.kind {
-            Kind::InfeasibleLot(id) => Some(id),
+        match &self.error_type {
+            ErrorType::InfeasibleLot(id) => Some(id),
             _ => None,
         }
     }
 
     /// Whether a calendar or the site needed to resolve it was missing.
     pub fn is_missing_calendar(&self) -> bool {
-        matches!(self.kind, Kind::MissingCalendar { .. })
+        matches!(self.error_type, ErrorType::MissingCalendar { .. })
     }
 
     /// Whether a snapshot key appeared more than once in the same index.
     pub fn is_duplicate_key(&self) -> bool {
-        matches!(self.kind, Kind::DuplicateKey { .. })
+        matches!(self.error_type, ErrorType::DuplicateKey { .. })
     }
 
     /// Entity name and key of the duplicate snapshot row, when applicable.
     pub fn duplicate_key(&self) -> Option<(&'static str, &ExtKey)> {
-        match &self.kind {
-            Kind::DuplicateKey { entity, id } => Some((entity, id)),
+        match &self.error_type {
+            ErrorType::DuplicateKey { entity, id } => Some((entity, id)),
             _ => None,
         }
     }
@@ -217,23 +217,25 @@ impl PlanError {
     /// Whether a schedule ran out of dates or common working days.
     pub fn is_scheduling_conflict(&self) -> bool {
         matches!(
-            self.kind,
-            Kind::CalendarExhausted(_) | Kind::SchedulingConflict { .. } | Kind::TransitOutOfRange
+            self.error_type,
+            ErrorType::CalendarExhausted(_)
+                | ErrorType::SchedulingConflict { .. }
+                | ErrorType::TransitOutOfRange
         )
     }
 
     /// Calendar key for a failed single-calendar search, when applicable.
     pub fn exhausted_calendar(&self) -> Option<&ExtKey> {
-        match &self.kind {
-            Kind::CalendarExhausted(id) => Some(id),
+        match &self.error_type {
+            ErrorType::CalendarExhausted(id) => Some(id),
             _ => None,
         }
     }
 
     /// Conflicting source and destination calendar keys, in that order.
     pub fn conflicting_calendars(&self) -> Option<(&ExtKey, &ExtKey)> {
-        match &self.kind {
-            Kind::SchedulingConflict {
+        match &self.error_type {
+            ErrorType::SchedulingConflict {
                 source_calendar,
                 destination_calendar,
             } => Some((source_calendar, destination_calendar)),
@@ -243,46 +245,46 @@ impl PlanError {
 
     /// Whether an effective route is missing.
     pub fn is_missing_route(&self) -> bool {
-        matches!(self.kind, Kind::MissingRoute(_))
+        matches!(self.error_type, ErrorType::MissingRoute(_))
     }
 
     /// Whether more than one route covers the calculation interval.
     pub fn is_ambiguous_route(&self) -> bool {
-        matches!(self.kind, Kind::AmbiguousRoute(_))
+        matches!(self.error_type, ErrorType::AmbiguousRoute(_))
     }
 
     /// Whether a required item and site have no planning policy.
     pub fn is_missing_policy(&self) -> bool {
-        matches!(self.kind, Kind::MissingPolicy(_))
+        matches!(self.error_type, ErrorType::MissingPolicy(_))
     }
 
     /// Whether a snapshot field or relationship failed a consistency check.
     pub fn is_invalid_snapshot(&self) -> bool {
-        matches!(self.kind, Kind::InvalidSnapshot { .. })
+        matches!(self.error_type, ErrorType::InvalidSnapshot { .. })
     }
 
     /// Failed consistency check and the diagnostic key of the offending row.
     pub fn invalid_snapshot(&self) -> Option<(&'static str, &str)> {
-        match &self.kind {
-            Kind::InvalidSnapshot { field, key } => Some((field, key)),
+        match &self.error_type {
+            ErrorType::InvalidSnapshot { field, key } => Some((field, key)),
             _ => None,
         }
     }
 
     /// Quantity field and value that violated a sign constraint.
     pub fn invalid_quantity(&self) -> Option<(&'static str, Decimal)> {
-        match self.kind {
-            Kind::InvalidQuantity { field, value } => Some((field, value)),
+        match self.error_type {
+            ErrorType::InvalidQuantity { field, value } => Some((field, value)),
             _ => None,
         }
     }
 
     /// Item and site with a policy, route selection or lot sizing error.
     pub fn node(&self) -> Option<&NodeKey> {
-        match &self.kind {
-            Kind::MissingRoute(node) | Kind::AmbiguousRoute(node) | Kind::MissingPolicy(node) => {
-                Some(node)
-            }
+        match &self.error_type {
+            ErrorType::MissingRoute(node)
+            | ErrorType::AmbiguousRoute(node)
+            | ErrorType::MissingPolicy(node) => Some(node),
             _ => None,
         }
     }
@@ -295,7 +297,7 @@ impl PlanError {
 
 impl fmt::Display for PlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.kind.fmt(f)?;
+        self.error_type.fmt(f)?;
         if self.backtrace.status() == BacktraceStatus::Captured {
             write!(f, "\n{}", self.backtrace)?;
         }

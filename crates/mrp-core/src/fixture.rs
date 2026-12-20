@@ -22,11 +22,11 @@ use chrono::{NaiveDate, TimeDelta};
 use rust_decimal::Decimal;
 
 use crate::{
-    Action, ActionMessage, BlockedInventory, BomComponentLine, BomRevisionDef, CalendarDef,
+    ActionMessage, ActionType, BlockedInventory, BomComponentLine, BomRevisionDef, CalendarDef,
     DemandOccurrence, DemandRef, EnabledSupply, ExtKey, HardAllocation, ItemPlanningPolicy,
     ItemSource, LotSizingRule, OpeningStock, OrderType, Pegging, PlannedOrder, PlanningMethod,
     PlanningResult, PlanningSnapshot, PoolNodeKey, ReqId, Requirement, SafetyStockPolicy, SiteDef,
-    SourceType, SupplyKind, SupplyOccurrence, SupplyRef,
+    SourceType, SupplyOccurrence, SupplyRef, SupplyType,
 };
 
 mod normalize;
@@ -65,7 +65,7 @@ impl Default for SnapshotBuilder {
         Self {
             sequence: 0,
             snapshot: PlanningSnapshot {
-                as_of_date: day(0),
+                snapshot_date: day(0),
                 display_horizon_date: day(90),
                 calc_horizon_date: day(180),
                 common_pool_id: key("common"),
@@ -100,9 +100,9 @@ impl SnapshotBuilder {
         self.snapshot
     }
 
-    fn id(&mut self, kind: &str) -> ExtKey {
+    fn id(&mut self, prefix: &str) -> ExtKey {
         self.sequence += 1;
-        ExtKey(format!("{kind}-{}", self.sequence))
+        ExtKey(format!("{prefix}-{}", self.sequence))
     }
 
     /// Adds a weekly calendar with Monday in bit zero.
@@ -182,8 +182,8 @@ impl SnapshotBuilder {
             bom_revision_id: None,
             parent_stock_rate: None,
             src_site_location_id: None,
-            effective_at: None,
-            expiration_at: None,
+            effective_date: None,
+            expiration_date: None,
             lead_time_days,
             min_order_qty: Decimal::ZERO,
             max_order_qty: None,
@@ -299,7 +299,7 @@ impl SnapshotBuilder {
 
     fn receipt(
         &mut self,
-        kind: SupplyKind,
+        supply_type: SupplyType,
         id: ExtKey,
         node: &PoolNodeKey,
         qty: Decimal,
@@ -307,17 +307,17 @@ impl SnapshotBuilder {
     ) -> &mut SupplyOccurrence {
         self.snapshot.supplies.push_mut(SupplyOccurrence {
             durable_key: String::new(),
-            kind,
+            supply_type,
             id,
             node: node.clone(),
             remaining_qty: qty,
             fixed_receipt_date: Some(day(receipt)),
-            revised_eta: None,
+            revised_eta_date: None,
             available_date: (receipt >= 0).then(|| day(receipt)),
             start_date: None,
             remaining_run_days: None,
             gr_processing_days: 0,
-            commitment_order_type: None,
+            firm_planned_order_type: None,
             src_site_location_id: None,
         })
     }
@@ -325,7 +325,7 @@ impl SnapshotBuilder {
     /// Adds an open purchase line balance with no revised ETA.
     pub fn po(&mut self, node: &PoolNodeKey, qty: impl Into<Decimal>, receipt: i32) -> SupplyRef {
         let id = self.id("po");
-        self.receipt(SupplyKind::PurchaseOrderLine, id, node, qty.into(), receipt)
+        self.receipt(SupplyType::PurchaseOrderLine, id, node, qty.into(), receipt)
             .reference()
     }
 
@@ -338,7 +338,7 @@ impl SnapshotBuilder {
     ) -> SupplyRef {
         let id = self.id("po-release");
         self.receipt(
-            SupplyKind::PurchaseOrderLineRelease,
+            SupplyType::PurchaseOrderLineRelease,
             id,
             node,
             qty.into(),
@@ -357,7 +357,7 @@ impl SnapshotBuilder {
         remaining_work_days: Option<u32>,
     ) -> SupplyRef {
         let id = self.id("job");
-        let job = self.receipt(SupplyKind::WorkOrder, id, node, qty.into(), receipt);
+        let job = self.receipt(SupplyType::WorkOrder, id, node, qty.into(), receipt);
         job.start_date = Some(day(start));
         job.remaining_run_days = remaining_work_days;
         job.reference()
@@ -373,7 +373,7 @@ impl SnapshotBuilder {
         receipt: i32,
     ) -> SupplyRef {
         let leg = self.receipt(
-            SupplyKind::TransferInTransit,
+            SupplyType::TransferInTransit,
             key(line),
             node,
             qty.into(),
@@ -395,7 +395,7 @@ impl SnapshotBuilder {
     ) -> (SupplyRef, DemandRef) {
         let qty = qty.into();
         let leg = self.receipt(
-            SupplyKind::TransferAwaitingDispatch,
+            SupplyType::TransferAwaitingDispatch,
             key(line),
             node,
             qty,
@@ -421,17 +421,17 @@ impl SnapshotBuilder {
 
     /// Adds a firmed receipt with a frozen availability date and unknown remaining duration.
     ///
-    /// Set the source site on the built receipt for a transfer commitment.
-    pub fn commitment(
+    /// Set the source site on the built receipt for a firm planned transfer order.
+    pub fn firm_planned_order(
         &mut self,
         node: &PoolNodeKey,
         qty: impl Into<Decimal>,
         receipt: i32,
         order_type: OrderType,
     ) -> SupplyRef {
-        let id = self.id("commitment");
-        let row = self.receipt(SupplyKind::Commitment, id, node, qty.into(), receipt);
-        row.commitment_order_type = Some(order_type);
+        let id = self.id("firm_planned_order");
+        let row = self.receipt(SupplyType::FirmPlannedOrder, id, node, qty.into(), receipt);
+        row.firm_planned_order_type = Some(order_type);
         row.reference()
     }
 
@@ -501,7 +501,7 @@ impl SnapshotBuilder {
         need: i32,
     ) -> DemandRef {
         let SupplyRef::External {
-            kind: SupplyKind::WorkOrder,
+            supply_type: SupplyType::WorkOrder,
             id,
         } = job
         else {
@@ -517,28 +517,30 @@ impl SnapshotBuilder {
         )
     }
 
-    /// Adds a frozen component or dispatch requirement for an existing commitment.
-    pub fn commitment_line(
+    /// Adds a frozen component or dispatch requirement for an existing firm planned order.
+    pub fn firm_planned_order_line(
         &mut self,
-        commitment: &SupplyRef,
+        firm_planned_order: &SupplyRef,
         node: &PoolNodeKey,
         qty: impl Into<Decimal>,
         need: i32,
     ) -> DemandRef {
         let SupplyRef::External {
-            kind: SupplyKind::Commitment,
+            supply_type: SupplyType::FirmPlannedOrder,
             id,
-        } = commitment
+        } = firm_planned_order
         else {
-            unreachable!("fixture commitment line requires a commitment, got {commitment:?}")
+            unreachable!(
+                "expected a firm planned order for the frozen line, got {firm_planned_order:?}"
+            )
         };
         let line = self.id("frozen");
         self.demand(
-            DemandRef::CommitmentLine(line),
+            DemandRef::FirmPlannedOrderLine(line),
             node,
             qty.into(),
             need,
-            Some(EnabledSupply::Commitment(id.clone())),
+            Some(EnabledSupply::FirmPlannedOrder(id.clone())),
         )
     }
 
@@ -574,7 +576,7 @@ impl SnapshotBuilder {
 impl SupplyOccurrence {
     fn reference(&self) -> SupplyRef {
         SupplyRef::External {
-            kind: self.kind,
+            supply_type: self.supply_type,
             id: self.id.clone(),
         }
     }
@@ -607,8 +609,8 @@ impl PlanningResult {
             .filter(move |row| row.requirement_id == requirement)
     }
 
-    /// Iterates over lots proposed for this item, site and pool.
-    pub fn proposals<'a>(
+    /// Iterates over lots planned for this item, site and pool.
+    pub fn planned_orders_for_node<'a>(
         &'a self,
         node: &'a PoolNodeKey,
     ) -> impl Iterator<Item = &'a PlannedOrder> {
@@ -617,8 +619,8 @@ impl PlanningResult {
             .filter(move |row| row.node == *node)
     }
 
-    /// Iterates over lots proposed for one item across all sites and pools.
-    pub fn proposals_for_item<'a>(
+    /// Iterates over lots planned for one item across all sites and pools.
+    pub fn planned_orders_for_item<'a>(
         &'a self,
         item: &'a ExtKey,
     ) -> impl Iterator<Item = &'a PlannedOrder> {
@@ -628,7 +630,9 @@ impl PlanningResult {
     }
 
     /// Iterates over messages with the requested action code.
-    pub fn actions_by_kind(&self, kind: Action) -> impl Iterator<Item = &ActionMessage> {
-        self.actions.iter().filter(move |row| row.action == kind)
+    pub fn actions_by_type(&self, action_type: ActionType) -> impl Iterator<Item = &ActionMessage> {
+        self.actions
+            .iter()
+            .filter(move |row| row.action_type == action_type)
     }
 }

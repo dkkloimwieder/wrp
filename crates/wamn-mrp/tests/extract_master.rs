@@ -28,7 +28,7 @@ async fn control_read_requires_both_transaction_settings(pool: PgPool) -> TestRe
     // Expose the counter only under the required settings. PostgreSQL
     // evaluates this view inside the transaction opened by extract().
     sqlx::raw_sql(
-        "UPDATE mrp_planning_control SET last_acceptance_seq = 4294967301;
+        "UPDATE mrp_planning_control SET last_firming_seq = 4294967301;
          ALTER TABLE mrp_planning_control RENAME TO actual_control;
          CREATE VIEW mrp_planning_control AS
          SELECT * FROM actual_control
@@ -38,7 +38,7 @@ async fn control_read_requires_both_transaction_settings(pool: PgPool) -> TestRe
     .execute(&pool)
     .await?;
     let data = extract(&pool, &options()).await?;
-    assert_eq!(data.base_acceptance_seq, 4_294_967_301);
+    assert_eq!(data.base_firming_seq, 4_294_967_301);
     assert!(data.warnings.is_empty());
     Ok(())
 }
@@ -48,12 +48,12 @@ async fn planning_timezone_defines_day_zero(pool: PgPool) -> TestResult {
     let opts = options();
     assert_eq!(opts.forecast_scenario, "baseline");
     let utc = extract(&pool, &opts).await?.snapshot;
-    assert_eq!(utc.as_of_date, day(0));
+    assert_eq!(utc.snapshot_date, day(0));
     assert_eq!(utc.display_horizon_date, day(180));
     assert_eq!(utc.calc_horizon_date, day(180));
     wamn_mrp::set_planning_timezone(&pool, "America/Chicago").await?;
     let local = extract(&pool, &opts).await?.snapshot;
-    assert_eq!(local.as_of_date, day(-1));
+    assert_eq!(local.snapshot_date, day(-1));
     assert_eq!(local.display_horizon_date, day(179));
     for invalid in ["No/Such_Zone", "+03:00"] {
         let error = wamn_mrp::set_planning_timezone(&pool, invalid)
@@ -204,8 +204,8 @@ async fn transfer_follows_vendor_lead_with_elapsed_transit(pool: PgPool) -> Test
     assert_eq!(supplier.source_type, SourceType::Buy);
     assert_eq!(supplier.vendor_id, Some(key(origin.vendor)));
     assert_eq!(supplier.vendor_calendar_id, Some(key(vendor_calendar)));
-    assert_eq!(supplier.effective_at, Some(day(-1)));
-    assert_eq!(supplier.expiration_at, Some(day(19)));
+    assert_eq!(supplier.effective_date, Some(day(-1)));
+    assert_eq!(supplier.expiration_date, Some(day(19)));
     assert_eq!(supplier.min_order_qty, 3.into());
     assert_eq!(supplier.max_order_qty, Some(18.into()));
     assert_eq!(supplier.order_multiple, Some(3.into()));

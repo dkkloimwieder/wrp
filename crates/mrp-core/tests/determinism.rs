@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mrp_core::{
-    Action, ActionTarget, AllocationKind, DemandRef, ExtKey, LotSizingRule, OrderType, PlanError,
+    ActionTarget, ActionType, DemandRef, ExtKey, LotSizingRule, OrderType, PeggingType, PlanError,
     PlanningMethod, PlanningResult, PlanningSnapshot, PoolNodeKey, SupplyRef,
     fixture::{SnapshotBuilder, day, normalize},
     plan,
@@ -141,10 +141,10 @@ impl Generator {
 
 fn assert_scenario(result: &PlanningResult) {
     let orders = &result.planned_orders;
-    for kind in [OrderType::Work, OrderType::Purchase, OrderType::Transfer] {
+    for order_type in [OrderType::Work, OrderType::Purchase, OrderType::Transfer] {
         assert!(
-            orders.iter().any(|o| o.order_type == kind),
-            "missing {kind:?}"
+            orders.iter().any(|o| o.order_type == order_type),
+            "missing {order_type:?}"
         );
     }
     assert!(
@@ -161,7 +161,7 @@ fn assert_scenario(result: &PlanningResult) {
     assert_eq!(
         kits.len(),
         3,
-        "one kit requirement per existing or proposed job"
+        "one kit requirement per existing or planned job"
     );
     for kit in kits {
         let leaves: BTreeSet<_> = result
@@ -192,21 +192,24 @@ fn assert_scenario(result: &PlanningResult) {
         "all three seal needs reuse the minimum lot"
     );
 
-    for kind in [AllocationKind::Hard, AllocationKind::Soft] {
+    for pegging_type in [PeggingType::Hard, PeggingType::Soft] {
         assert!(
-            result.peggings.iter().any(|p| p.allocation_kind == kind),
-            "missing {kind:?} peg"
+            result
+                .peggings
+                .iter()
+                .any(|p| p.pegging_type == pegging_type),
+            "missing {pegging_type:?} peg"
         );
     }
     for code in [
-        Action::BlockedReservation,
-        Action::EngineeringHold,
-        Action::PastDueRelease,
-        Action::ReviewDisplacedReceipt,
-        Action::LateComponent,
+        ActionType::BlockedAllocation,
+        ActionType::EngineeringHold,
+        ActionType::PastDueRelease,
+        ActionType::ReviewDisplacedReceipt,
+        ActionType::LateComponent,
     ] {
         assert!(
-            result.actions_by_kind(code).next().is_some(),
+            result.actions_by_type(code).next().is_some(),
             "missing {code:?}"
         );
     }
@@ -292,8 +295,8 @@ fn row_16_business_keys_break_ties_between_sales_and_early_receipts() -> Result<
                 *id = purchase_key(id);
             }
         }
-        for action in &mut result.actions {
-            if let ActionTarget::PurchaseOrderLine(id) = &mut action.target {
+        for message in &mut result.actions {
+            if let ActionTarget::PurchaseOrderLine(id) = &mut message.target {
                 *id = purchase_key(id);
             }
         }
@@ -334,7 +337,7 @@ fn row_16_rop_assemblies_compete_for_stock_by_item_number() -> Result<(), PlanEr
         let peg = &result.peggings[0];
         assert_eq!(peg.supply, stock);
         let Some(a) = result
-            .proposals_for_item(&snapshot.policies[1].item_id)
+            .planned_orders_for_item(&snapshot.policies[1].item_id)
             .next()
         else {
             unreachable!("assembly A must reorder");
@@ -370,7 +373,7 @@ fn row_16_shared_phantom_leaves_follow_the_sale_across_parent_nodes() -> Result<
     snapshot.demands[1].durable_key = "sale-a".into();
 
     // The second node's sale wins the only bolt despite the first node
-    // receiving the smaller run-local proposal ID.
+    // receiving the smaller run-local planned order ID.
     let result = plan(&snapshot)?;
     let winner = result
         .planned_orders

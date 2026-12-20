@@ -212,7 +212,7 @@ async fn insert_site(pool: &PgPool, number: &str, subsidiary: Uuid, mask: i16) -
     })
 }
 
-async fn insert_location(pool: &PgPool, site: Uuid, kind: &str) -> Result<Uuid> {
+async fn insert_location(pool: &PgPool, site: Uuid, location_type: &str) -> Result<Uuid> {
     sqlx::query_scalar(
         "INSERT INTO location
              (subsidiary_id, number, type_id, parent_location_id, site_location_id, status_id)
@@ -221,7 +221,7 @@ async fn insert_location(pool: &PgPool, site: Uuid, kind: &str) -> Result<Uuid> 
          FROM location WHERE id = $1 RETURNING id",
     )
     .bind(site)
-    .bind(kind)
+    .bind(location_type)
     .fetch_one(pool)
     .await
 }
@@ -271,14 +271,14 @@ async fn insert_customer(pool: &PgPool, number: &str) -> Result<Uuid> {
     .await
 }
 
-/// Publishes a later admission with the same acceptance counter as the candidate.
+/// Publishes a later admission with the same firming counter as the candidate.
 pub async fn seed_later_publication(pool: &PgPool, candidate: Uuid) -> Result<Uuid> {
     // Phase 1 serializes authoritative admissions, so seed the later publication.
     sqlx::query_scalar(
         "WITH later AS (
-             INSERT INTO mrp_run (id, admission_seq, base_acceptance_seq, status, engine_version,
+             INSERT INTO mrp_run (id, admission_seq, base_firming_seq, status, engine_version,
                                   snapshot_at, calc_horizon_date, completed_at)
-             SELECT uuidv7(), admission_seq + 1, base_acceptance_seq, 'published', engine_version,
+             SELECT uuidv7(), admission_seq + 1, base_firming_seq, 'published', engine_version,
                     snapshot_at, calc_horizon_date, now() FROM mrp_run WHERE id = $1
              RETURNING id, admission_seq
          )

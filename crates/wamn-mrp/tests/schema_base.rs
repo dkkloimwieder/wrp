@@ -80,10 +80,10 @@ async fn common_pool_is_the_only_default(pool: PgPool) -> Result<(), sqlx::Error
     .fetch_all(&pool)
     .await?;
     assert_eq!(defaults.len(), 1);
-    let (id, number, kind, active, owner) = &defaults[0];
+    let (id, number, pool_type, active, owner) = &defaults[0];
     assert_eq!(id.get_version_num(), 7, "pool ID should default to UUIDv7");
     assert_eq!(number, "COMMON");
-    assert_eq!(kind, "common");
+    assert_eq!(pool_type, "common");
     assert!(*active, "common pool should be active");
     assert_eq!(*owner, None);
 

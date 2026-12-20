@@ -10,7 +10,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use clap::{Args, Parser, Subcommand};
 use sqlx::PgPool;
 use uuid::Uuid;
-use wamn_mrp::{ExtractOptions, RunKind, RunOptions};
+use wamn_mrp::{ExtractOptions, RunOptions, RunType};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -32,7 +32,7 @@ enum Command {
     SeedDemo {
         /// First planning day (YYYY-MM-DD, defaults to today in UTC).
         #[arg(long)]
-        as_of: Option<NaiveDate>,
+        snapshot_date: Option<NaiveDate>,
     },
     /// Plan all sites and attempt to publish the result.
     Run(PlanArgs),
@@ -44,22 +44,22 @@ enum Command {
         #[arg(long)]
         subsidiary: Option<Uuid>,
     },
-    /// Show a run's proposals, coverage and actions, or inspect one commitment.
+    /// Show a run's planned orders, coverage and actions, or inspect one firm planned order.
     Show {
         /// Run UUID (defaults to the authoritative run).
         #[arg(long)]
         run: Option<Uuid>,
-        /// Show a commitment and its originating snapshot by commitment UUID.
+        /// Show the firm planned order with this UUID and its original snapshot.
         #[arg(long, conflicts_with = "run")]
-        commitment: Option<Uuid>,
+        firm_planned_order: Option<Uuid>,
     },
-    /// Firm a proposal from the authoritative snapshot without rechecking live demand.
+    /// Firm a planned order from the authoritative snapshot without rechecking live demand.
     ///
-    /// Run planning again to see changes since publication. Retrying a firmed
-    /// proposal returns its existing commitment even after a newer publication.
-    Accept { proposal_id: Uuid },
-    /// Create or retrieve the operational order for a commitment.
-    Convert { commitment_id: Uuid },
+    /// Run planning again to see changes since publication. A retry returns
+    /// the same firm planned order even after a newer publication.
+    Firm { planned_order_id: Uuid },
+    /// Create or retrieve the operational order for a firm planned order.
+    Convert { firm_planned_order_id: Uuid },
 }
 
 #[derive(Args)]
@@ -78,12 +78,12 @@ struct PlanArgs {
 async fn plan(
     pool: &PgPool,
     args: PlanArgs,
-    kind: RunKind,
+    run_type: RunType,
     subsidiary: Option<Uuid>,
 ) -> Result<()> {
     let instant = args.snapshot_at.map_or_else(Utc::now, |t| t.to_utc());
     let options = RunOptions {
-        kind,
+        run_type,
         extract: ExtractOptions {
             display_horizon_days: args.horizon_days,
             scope_subsidiary_id: subsidiary,
@@ -99,7 +99,7 @@ async fn plan(
     );
     let counts = result.counts;
     println!(
-        "Proposals {}  Requirements {}  Pegs {}  Actions {}  Warnings {}",
+        "Planned orders {}  Requirements {}  Pegs {}  Actions {}  Warnings {}",
         counts.planned_orders,
         counts.requirements,
         counts.peggings,
@@ -126,8 +126,8 @@ async fn main() -> Result<()> {
             wamn_mrp::migrate(&pool).await?;
             println!("Database migrations are up to date.");
         }
-        Command::SeedDemo { as_of } => {
-            let date = as_of.unwrap_or_else(|| Utc::now().date_naive());
+        Command::SeedDemo { snapshot_date } => {
+            let date = snapshot_date.unwrap_or_else(|| Utc::now().date_naive());
             seed::load(&pool, date).await?;
             println!("Loaded the two-site demo for {date}.");
         }
@@ -135,43 +135,45 @@ async fn main() -> Result<()> {
             wamn_mrp::set_planning_timezone(&pool, &name).await?;
             println!("Planning timezone  {name}");
         }
-        Command::Run(args) => plan(&pool, args, RunKind::Authoritative, None).await?,
+        Command::Run(args) => plan(&pool, args, RunType::Authoritative, None).await?,
         Command::Simulate {
             plan: args,
             subsidiary,
         } => {
-            plan(&pool, args, RunKind::Simulation, subsidiary).await?;
+            plan(&pool, args, RunType::Simulation, subsidiary).await?;
         }
         Command::Show {
-            commitment: Some(id),
+            firm_planned_order: Some(id),
             ..
-        } => show::commitment(&pool, id).await?,
+        } => show::firm_planned_order(&pool, id).await?,
         Command::Show {
             run,
-            commitment: None,
+            firm_planned_order: None,
         } => show::display(&pool, run).await?,
-        Command::Accept { proposal_id } => {
-            let c = wamn_mrp::accept_proposal(&pool, proposal_id).await?;
-            println!("Commitment {}  created {}", c.id, c.created);
+        Command::Firm { planned_order_id } => {
+            let c = wamn_mrp::firm_planned_order(&pool, planned_order_id).await?;
+            println!("Firm planned order {}  created {}", c.id, c.created);
             show::origin(c.origin_run_id, c.origin_snapshot_at);
         }
-        Command::Convert { commitment_id } => {
-            let order = wamn_mrp::convert_commitment(&pool, commitment_id).await?;
-            let kind = format!("{:?}", order.order_type).to_ascii_lowercase();
+        Command::Convert {
+            firm_planned_order_id,
+        } => {
+            let order = wamn_mrp::convert_firm_planned_order(&pool, firm_planned_order_id).await?;
+            let order_type = format!("{:?}", order.order_type).to_ascii_lowercase();
             println!(
-                "Order {}  type {kind}  created {}",
+                "Order {}  type {order_type}  created {}",
                 order.order_id, order.created
             );
             if let Some(change) = order.availability_change {
                 println!(
                     "Availability changed  frozen {}  operational {}",
-                    change.frozen, change.operational
+                    change.frozen_date, change.operational_date
                 );
             }
             for assignment in order.fallback_assignments {
                 println!(
-                    "Fallback  commitment line {}  line {}  operation {}",
-                    assignment.commitment_line_id,
+                    "Fallback  firm planned order line {}  line {}  operation {}",
+                    assignment.firm_planned_order_line_id,
                     assignment.line_number,
                     assignment.operation_number
                 );

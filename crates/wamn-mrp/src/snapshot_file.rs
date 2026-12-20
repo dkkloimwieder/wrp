@@ -17,11 +17,11 @@ struct Header {
 #[derive(Serialize, Deserialize)]
 struct Document<T> {
     format_version: u64,
-    base_acceptance_seq: i64,
+    base_firming_seq: i64,
     snapshot: T,
 }
 
-/// Writes the planning snapshot and acceptance counter as compact JSON.
+/// Writes the planning snapshot and firming counter as compact JSON.
 ///
 /// Preserves extraction order and omits extraction warnings.
 ///
@@ -31,7 +31,7 @@ struct Document<T> {
 pub fn write(mut writer: impl Write, extracted: &Extracted) -> Result<(), Error> {
     let document = Document {
         format_version: FORMAT_VERSION,
-        base_acceptance_seq: extracted.base_acceptance_seq,
+        base_firming_seq: extracted.base_firming_seq,
         snapshot: &extracted.snapshot,
     };
     serde_json::to_writer(&mut writer, &document).map_err(error::snapshot_json)?;
@@ -58,7 +58,7 @@ pub fn read(mut reader: impl Read) -> Result<Extracted, Error> {
     let document: Document<PlanningSnapshot> =
         serde_json::from_slice(&bytes).map_err(error::snapshot_json)?;
     Ok(Extracted {
-        base_acceptance_seq: document.base_acceptance_seq,
+        base_firming_seq: document.base_firming_seq,
         snapshot: document.snapshot,
         warnings: Vec::new(),
     })

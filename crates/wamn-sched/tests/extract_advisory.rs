@@ -40,7 +40,7 @@ async fn firmed_and_unclaimed_work_use_their_frozen_routes(pool: PgPool) -> Test
     .execute(&pool)
     .await?;
     let run: Uuid = sqlx::query_scalar("INSERT INTO mrp_run
-        (id, admission_seq, base_acceptance_seq, status, engine_version, snapshot_at, calc_horizon_date)
+        (id, admission_seq, base_firming_seq, status, engine_version, snapshot_at, calc_horizon_date)
         VALUES (uuidv7(), 1, 0, 'running', 'test', '2026-01-05 00:00Z', '2026-02-01') RETURNING id")
         .fetch_one(&pool).await?;
     let claimed = Uuid::now_v7();
@@ -51,7 +51,7 @@ async fn firmed_and_unclaimed_work_use_their_frozen_routes(pool: PgPool) -> Test
             "INSERT INTO mrp_planned_order
             (id, mrp_run_id, item_id, site_location_id, demand_pool_id, item_source_id,
              order_type, bom_id, bom_revision_id, quantity, required_release_date,
-             release_date, receipt_date, available_date, trigger_kind)
+             release_date, receipt_date, available_date, trigger_type)
             VALUES ($1, $2, $3, $4, $5, $6, 'work', $7, $8, 2.500,
                     '2026-01-04', '2026-01-05', '2026-01-06', '2026-01-07', 'mrp_shortage')",
         )
@@ -70,10 +70,10 @@ async fn firmed_and_unclaimed_work_use_their_frozen_routes(pool: PgPool) -> Test
         "INSERT INTO mrp_planned_order
         (id, mrp_run_id, item_id, site_location_id, demand_pool_id, item_source_id,
          order_type, vendor_id, quantity, required_release_date, release_date, receipt_date,
-         available_date, trigger_kind)
+         available_date, trigger_type)
         SELECT uuidv7(), mrp_run_id, item_id, site_location_id, demand_pool_id, item_source_id,
                'purchase', $1, quantity, required_release_date, release_date, receipt_date,
-               available_date, trigger_kind FROM mrp_planned_order WHERE id = $2 ORDER BY id",
+               available_date, trigger_type FROM mrp_planned_order WHERE id = $2 ORDER BY id",
     )
     .bind(f.vendor)
     .bind(claimed)
@@ -85,8 +85,8 @@ async fn firmed_and_unclaimed_work_use_their_frozen_routes(pool: PgPool) -> Test
     )
     .execute(&pool)
     .await?;
-    let firm_planned_order: Uuid = sqlx::query_scalar("INSERT INTO mrp_commitment
-        (id, origin_run_id, origin_proposal_id, item_id, site_location_id, demand_pool_id,
+    let firm_planned_order: Uuid = sqlx::query_scalar("INSERT INTO mrp_firm_planned_order
+        (id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
          item_source_id, order_type, bom_id, bom_revision_id, quantity, release_date, receipt_date, available_date)
         SELECT uuidv7(), mrp_run_id, id, item_id, site_location_id, demand_pool_id, item_source_id,
                order_type, bom_id, bom_revision_id, quantity, release_date, receipt_date, available_date

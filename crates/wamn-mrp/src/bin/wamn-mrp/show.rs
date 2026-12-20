@@ -1,4 +1,4 @@
-//! Read the ledger directly so proposal IDs can be passed to `accept`.
+//! Read the ledger directly so planned order IDs can be passed to `firm`.
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -14,17 +14,17 @@ pub(super) fn origin(run: Uuid, snapshot_at: Option<DateTime<Utc>>) {
     println!("Origin run {run}  snapshot at {instant}");
 }
 
-pub(super) async fn commitment(pool: &PgPool, id: Uuid) -> Result<()> {
+pub(super) async fn firm_planned_order(pool: &PgPool, id: Uuid) -> Result<()> {
     let (status, run, snapshot_at): (String, Uuid, Option<DateTime<Utc>>) = sqlx::query_as(
         "SELECT c.status, c.origin_run_id, r.snapshot_at
-         FROM mrp_commitment c LEFT JOIN mrp_run r ON r.id = c.origin_run_id
+         FROM mrp_firm_planned_order c LEFT JOIN mrp_run r ON r.id = c.origin_run_id
          WHERE c.id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
     .await?
-    .with_context(|| format!("Unknown commitment {id}"))?;
-    println!("Commitment {id}  status {status}");
+    .with_context(|| format!("Unknown firm planned order {id}"))?;
+    println!("Firm planned order {id}  status {status}");
     origin(run, snapshot_at);
     Ok(())
 }
@@ -52,7 +52,7 @@ pub(super) async fn display(pool: &PgPool, requested: Option<Uuid>) -> Result<()
         None => "No authoritative run has been published".into(),
     })?;
 
-    let proposals = sqlx::query(
+    let planned_orders = sqlx::query(
         "SELECT p.id::text, i.number, concat_ws(' ', s.number, s.name), p.order_type,
                 trim_scale(p.quantity)::text, p.release_date::text, p.receipt_date::text,
                 p.available_date::text, coalesce(p.projected_available_date::text, 'unknown')
@@ -83,13 +83,20 @@ pub(super) async fn display(pool: &PgPool, requested: Option<Uuid>) -> Result<()
     .bind(run)
     .fetch_all(&mut *tx)
     .await?;
+    // Keep the original display order even when the action names sort differently.
     let actions = sqlx::query(
-        "SELECT i.number, concat_ws(' ', s.number, s.name), a.action, a.target_type, a.target_id::text,
-                a.scheduled_date::text, a.suggested_date::text, trim_scale(a.scheduled_qty)::text,
-                trim_scale(a.suggested_qty)::text, a.reason
+        "SELECT i.number, concat_ws(' ', s.number, s.name), a.action_type, a.target_type,
+                a.target_id::text, a.scheduled_date::text, a.suggested_date::text,
+                trim_scale(a.scheduled_qty)::text, trim_scale(a.suggested_qty)::text, a.reason
          FROM mrp_action_message a JOIN item i ON i.id = a.item_id
          JOIN location s ON s.id = a.site_location_id
-         WHERE a.mrp_run_id = $1 ORDER BY a.scheduled_date, i.number, s.number, a.action, a.id",
+         WHERE a.mrp_run_id = $1
+         ORDER BY a.scheduled_date, i.number, s.number,
+                  array_position(ARRAY[
+                      'blocked_allocation', 'reschedule_out', 'dependency_cycle',
+                      'engineering_hold', 'excess_within_horizon', 'reschedule_in',
+                      'late_component', 'past_due_release', 'review_displaced_receipt', 'shortage'
+                  ], a.action_type), a.id",
     )
     .bind(run)
     .fetch_all(&mut *tx)
@@ -101,7 +108,7 @@ pub(super) async fn display(pool: &PgPool, requested: Option<Uuid>) -> Result<()
     println!("Run {run}  snapshot at {instant}  status {status}{scope}");
     println!("Current planning timezone  {timezone}");
     table(
-        "Proposals",
+        "Planned orders",
         &[
             "ID",
             "Item",
@@ -113,7 +120,7 @@ pub(super) async fn display(pool: &PgPool, requested: Option<Uuid>) -> Result<()
             "Available",
             "Projected",
         ],
-        &proposals,
+        &planned_orders,
     )?;
     table(
         "Requirements",
@@ -142,7 +149,7 @@ pub(super) async fn display(pool: &PgPool, requested: Option<Uuid>) -> Result<()
         &[
             "Item",
             "Site",
-            "Action",
+            "Action type",
             "Target",
             "Target ID",
             "Scheduled",

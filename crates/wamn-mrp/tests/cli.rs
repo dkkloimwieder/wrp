@@ -3,12 +3,12 @@ mod common;
 use std::process::Command;
 
 use anyhow::{Context, Result};
-use mrp_core::{ExtKey, SupplyKind};
+use mrp_core::{ExtKey, SupplyType};
 use rust_decimal::Decimal;
 use sqlx::{ConnectOptions, PgPool};
 use uuid::Uuid;
 
-const SEED: &[&str] = &["seed-demo", "--as-of", "2026-02-02"];
+const SEED: &[&str] = &["seed-demo", "--snapshot-date", "2026-02-02"];
 const INSTANT: &str = "2026-02-02T00:00:00Z";
 const RUN: &[&str] = &["run", "--snapshot-at", INSTANT];
 
@@ -45,9 +45,7 @@ fn id(text: &str) -> Result<Uuid> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn accept_and_show_keep_the_original_snapshot_after_republication(
-    pool: PgPool,
-) -> Result<()> {
+async fn firm_and_show_keep_the_original_snapshot_after_republication(pool: PgPool) -> Result<()> {
     success(&pool, SEED)?;
     let instant = "2026-02-02T07:15:30.123456Z";
     let origin = id(&success(&pool, &["run", "--snapshot-at", instant])?)?;
@@ -55,19 +53,19 @@ async fn accept_and_show_keep_the_original_snapshot_after_republication(
     let header = shown.lines().next().context("missing run header")?;
     assert_eq!(id(header)?, origin);
     assert!(header.contains(instant), "missing snapshot in {header}");
-    let proposal: Uuid = sqlx::query_scalar(
+    let planned_order: Uuid = sqlx::query_scalar(
         "SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1 AND order_type = 'work'",
     )
     .bind(origin)
     .fetch_one(&pool)
     .await?;
-    let proposal = proposal.to_string();
-    let accepted = success(&pool, &["accept", &proposal])?;
-    let commitment = id(&accepted)?.to_string();
+    let planned_order = planned_order.to_string();
+    let firmed = success(&pool, &["firm", &planned_order])?;
+    let firm_planned_order = id(&firmed)?.to_string();
     let check_origin = |output: &str| {
         assert!(
-            output.contains(&commitment),
-            "missing commitment in {output}"
+            output.contains(&firm_planned_order),
+            "missing firm planned order in {output}"
         );
         assert!(
             output.contains(&origin.to_string()),
@@ -78,14 +76,20 @@ async fn accept_and_show_keep_the_original_snapshot_after_republication(
             "missing original snapshot in {output}"
         );
     };
-    check_origin(&accepted);
-    check_origin(&success(&pool, &["show", "--commitment", &commitment])?);
+    check_origin(&firmed);
+    check_origin(&success(
+        &pool,
+        &["show", "--firm-planned-order", &firm_planned_order],
+    )?);
 
     let later = success(&pool, &["run", "--snapshot-at", "2026-02-03T12:00:00Z"])?;
     assert!(later.contains("published"));
     assert_ne!(id(&later)?, origin);
-    check_origin(&success(&pool, &["accept", &proposal])?);
-    check_origin(&success(&pool, &["show", "--commitment", &commitment])?);
+    check_origin(&success(&pool, &["firm", &planned_order])?);
+    check_origin(&success(
+        &pool,
+        &["show", "--firm-planned-order", &firm_planned_order],
+    )?);
     Ok(())
 }
 
@@ -106,11 +110,11 @@ async fn convert_reports_changed_purchase_availability(pool: PgPool) -> Result<(
         .await?;
     let instant = common::snapshot_at().to_rfc3339();
     success(&pool, &["run", "--snapshot-at", &instant])?;
-    let proposal =
+    let planned_order =
         sqlx::query_scalar("SELECT id FROM mrp_planned_order WHERE order_type = 'purchase'")
             .fetch_one(&pool)
             .await?;
-    let firm = wamn_mrp::accept_proposal(&pool, proposal).await?;
+    let firm = wamn_mrp::firm_planned_order(&pool, planned_order).await?;
     assert_eq!(firm.quantity, Decimal::ONE);
     assert_eq!(firm.receipt_date, day(1));
     assert_eq!(firm.available_date, day(2));
@@ -162,20 +166,22 @@ async fn convert_reports_the_frozen_phantom_leaf_and_fallback_operation(
         .await?;
     let instant = common::snapshot_at().to_rfc3339();
     success(&pool, &["run", "--snapshot-at", &instant])?;
-    let proposal: Uuid = sqlx::query_scalar("SELECT id FROM mrp_planned_order WHERE item_id = $1")
-        .bind(pump)
-        .fetch_one(&pool)
-        .await?;
-    let commitment = id(&success(&pool, &["accept", &proposal.to_string()])?)?;
+    let planned_order: Uuid =
+        sqlx::query_scalar("SELECT id FROM mrp_planned_order WHERE item_id = $1")
+            .bind(pump)
+            .fetch_one(&pool)
+            .await?;
+    let firm_planned_order = id(&success(&pool, &["firm", &planned_order.to_string()])?)?;
     let frozen: Uuid = sqlx::query_scalar(
-        "SELECT id FROM mrp_commitment_line WHERE commitment_id = $1 AND line_number = 1
+        "SELECT id FROM mrp_firm_planned_order_line
+         WHERE firm_planned_order_id = $1 AND line_number = 1
          AND bom_operation_line_id = $2 AND quantity = 1",
     )
-    .bind(commitment)
+    .bind(firm_planned_order)
     .bind(leaf)
     .fetch_one(&pool)
     .await?;
-    let args = ["convert", &commitment.to_string()];
+    let args = ["convert", &firm_planned_order.to_string()];
     let output = success(&pool, &args)?;
     let job = id(&output)?;
     let inputs: Vec<(i32, i32, Uuid, Decimal, Option<Uuid>)> = sqlx::query_as(
@@ -187,7 +193,7 @@ async fn convert_reports_the_frozen_phantom_leaf_and_fallback_operation(
     .fetch_all(&pool)
     .await?;
     assert_eq!(inputs, [(10, 1, bolt, Decimal::ONE, None)]);
-    let notice = format!("Fallback  commitment line {frozen}  line 1  operation 10");
+    let notice = format!("Fallback  firm planned order line {frozen}  line 1  operation 10");
     assert!(
         output.lines().any(|line| line == notice),
         "missing fallback in {output}"
@@ -200,7 +206,7 @@ async fn convert_reports_the_frozen_phantom_leaf_and_fallback_operation(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn demo_converted_work_replaces_the_pump_proposal(pool: PgPool) -> Result<()> {
+async fn demo_converted_work_replaces_the_planned_order_for_pumps(pool: PgPool) -> Result<()> {
     success(&pool, &["migrate"])?;
     success(&pool, SEED)?;
     let first = success(&pool, RUN)?;
@@ -209,7 +215,7 @@ async fn demo_converted_work_replaces_the_pump_proposal(pool: PgPool) -> Result<
     let shown = success(&pool, &["show"])?;
     assert_eq!(id(&shown)?, run_id);
     for label in [
-        "Proposals",
+        "Planned orders",
         "Requirements",
         "Actions",
         "Uncertain",
@@ -225,7 +231,7 @@ async fn demo_converted_work_replaces_the_pump_proposal(pool: PgPool) -> Result<
     let pump = shown
         .lines()
         .find(|line| line.contains("PUMP") && line.split_whitespace().any(|v| v == "work"))
-        .context("no pump work proposal")?;
+        .context("no planned work order for pumps")?;
     assert!(pump.contains("PLANT Plant"));
     let (requirement, demand, projected): (Uuid, Uuid, chrono::NaiveDate) = sqlx::query_as(
         "SELECT id, demand_id, projected_coverage_date FROM mrp_requirement
@@ -242,7 +248,8 @@ async fn demo_converted_work_replaces_the_pump_proposal(pool: PgPool) -> Result<
     assert!(row.contains("DC Distribution Center") && row.contains("COMMON"));
     assert!(row.contains(&projected.to_string()));
     let reason: String = sqlx::query_scalar(
-        "SELECT reason FROM mrp_action_message WHERE mrp_run_id = $1 AND action = 'past_due_release'",
+        "SELECT reason FROM mrp_action_message
+         WHERE mrp_run_id = $1 AND action_type = 'past_due_release'",
     )
     .bind(run_id)
     .fetch_one(&pool)
@@ -252,11 +259,11 @@ async fn demo_converted_work_replaces_the_pump_proposal(pool: PgPool) -> Result<
             .lines()
             .any(|line| line.contains("PLANT Plant") && line.ends_with(&reason))
     );
-    let proposal = id(pump)?;
-    let accepted = success(&pool, &["accept", &proposal.to_string()])?;
-    assert!(accepted.contains("true"));
-    let commitment = id(&accepted)?;
-    let converted = success(&pool, &["convert", &commitment.to_string()])?;
+    let planned_order = id(pump)?;
+    let firmed = success(&pool, &["firm", &planned_order.to_string()])?;
+    assert!(firmed.contains("true"));
+    let firm_planned_order = id(&firmed)?;
+    let converted = success(&pool, &["convert", &firm_planned_order.to_string()])?;
     assert!(converted.contains("work"));
     assert!(!converted.contains("Availability changed"));
     let job = id(&converted)?;
@@ -285,11 +292,12 @@ async fn demo_converted_work_replaces_the_pump_proposal(pool: PgPool) -> Result<
         .filter(|s| s.node.item_id == item)
         .collect();
     assert_eq!(pumps.len(), 1);
-    assert_eq!(pumps[0].kind, SupplyKind::WorkOrder);
+    assert_eq!(pumps[0].supply_type, SupplyType::WorkOrder);
     assert_eq!(pumps[0].id, ExtKey(job.to_string()));
     assert_eq!(pumps[0].remaining_qty, Decimal::TEN);
     let firmed: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM mrp_commitment WHERE item_id = $1 AND status = 'firmed')",
+        "SELECT EXISTS (SELECT FROM mrp_firm_planned_order
+             WHERE item_id = $1 AND status = 'firmed')",
     )
     .bind(pump_id)
     .fetch_one(&pool)
@@ -319,7 +327,8 @@ async fn demo_converted_work_replaces_the_pump_proposal(pool: PgPool) -> Result<
     .await?;
     assert_eq!(supply, (0, true));
     assert!(
-        success(&pool, &["show", "--run", &run_id.to_string()])?.contains(&proposal.to_string())
+        success(&pool, &["show", "--run", &run_id.to_string()])?
+            .contains(&planned_order.to_string())
     );
     Ok(())
 }
@@ -346,7 +355,7 @@ async fn empty_database_migrates_and_invalid_commands_report_errors(pool: PgPool
     success(&pool, SEED)?;
     assert!(failure(&pool, SEED)?.contains("already contains items"));
     let missing = Uuid::now_v7().to_string();
-    let message = failure(&pool, &["accept", &missing])?;
+    let message = failure(&pool, &["firm", &missing])?;
     assert!(message.contains("unknown") && message.contains(&missing));
     assert!(failure(&pool, &["show", "--run", &missing])?.contains(&missing));
     Ok(())
@@ -384,7 +393,7 @@ async fn scoped_simulation_saves_snapshot_and_preserves_authority(pool: PgPool) 
         Some(mrp_core::ExtKey(owner.to_string()))
     );
     assert_eq!(
-        (snapshot.display_horizon_date - snapshot.as_of_date).num_days(),
+        (snapshot.display_horizon_date - snapshot.snapshot_date).num_days(),
         30
     );
     let authority: Uuid =
@@ -435,7 +444,7 @@ async fn show_counts_uncertain_pegs_within_uncovered_demand(pool: PgPool) -> Res
             .join(" ")
             .contains("10 4 0 6 6 yes unknown")
     );
-    assert!(shown.contains("blocked_reservation"));
+    assert!(shown.contains("blocked_allocation"));
     Ok(())
 }
 
@@ -460,7 +469,7 @@ async fn stored_timezone_overrides_the_legacy_environment_at_midnight(pool: PgPo
         String::from_utf8_lossy(&out.stderr)
     );
     let snapshot = wamn_mrp::snapshot_file::read(std::fs::File::open(file)?)?.snapshot;
-    assert_eq!(snapshot.as_of_date, mrp_core::fixture::day(-1));
+    assert_eq!(snapshot.snapshot_date, mrp_core::fixture::day(-1));
     Ok(())
 }
 
@@ -480,14 +489,17 @@ async fn new_york_conversion_preserves_today_purchase_without_reordering(
     let run = ["run", "--snapshot-at", &instant];
     let first = id(&success(&pool, &run)?)?;
     assert!(success(&pool, &["show"])?.contains("America/New_York"));
-    let proposal: Uuid = sqlx::query_scalar(
+    let planned_order: Uuid = sqlx::query_scalar(
         "SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1 AND order_type = 'purchase'",
     )
     .bind(first)
     .fetch_one(&pool)
     .await?;
-    let commitment = id(&success(&pool, &["accept", &proposal.to_string()])?)?;
-    let order = id(&success(&pool, &["convert", &commitment.to_string()])?)?;
+    let firm_planned_order = id(&success(&pool, &["firm", &planned_order.to_string()])?)?;
+    let order = id(&success(
+        &pool,
+        &["convert", &firm_planned_order.to_string()],
+    )?)?;
     let receipt: chrono::NaiveDate = sqlx::query_scalar(
         "SELECT (promised_at AT TIME ZONE 'America/New_York')::date
          FROM purchase_order_line WHERE purchase_order_id = $1",

@@ -10,13 +10,13 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::{DemandRef, EnabledSupply, ExtKey, OrderType, PoolNodeKey, SupplyKind, SupplyRef};
+use crate::{DemandRef, EnabledSupply, ExtKey, OrderType, PoolNodeKey, SupplyRef, SupplyType};
 
 /// All data needed to replay one planning run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanningSnapshot {
     /// Day zero for scheduling and overdue checks.
-    pub as_of_date: NaiveDate,
+    pub snapshot_date: NaiveDate,
     /// Last day shown to the planner.
     pub display_horizon_date: NaiveDate,
     /// Last planning day after extending for cumulative lead times.
@@ -147,9 +147,9 @@ pub struct ItemPlanningPolicy {
     pub max_stock_qty: Option<Decimal>,
     /// Calendar days from day zero during which new orders cannot be released.
     pub planning_time_fence_days: u32,
-    /// Calendar days of pull-in tolerated before advising expedite.
+    /// Calendar days of pull-in tolerated before recommending an earlier receipt.
     pub reschedule_in_dampener_days: u32,
-    /// Calendar days of push-out tolerated before advising defer.
+    /// Calendar days of push-out tolerated before recommending a later receipt.
     pub reschedule_out_dampener_days: u32,
     /// Days to search for forecast buckets before a sale's need date.
     pub forecast_consume_back_days: u32,
@@ -165,7 +165,7 @@ impl ItemPlanningPolicy {
         self.planning_method == PlanningMethod::Mrp && !self.requires_engineering_def
     }
 
-    /// Whether MRP or reorder-point planning can propose stock at this node.
+    /// Whether MRP or reorder-point planning can plan stock at this node.
     pub fn replenishes_stock(&self) -> bool {
         !self.phantom && self.requires_route()
     }
@@ -192,7 +192,7 @@ pub enum SourceType {
 /// Sourcing route with lot constraints and the selected production unit basis.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemSource {
-    /// Source row key retained on proposals.
+    /// Source row key retained on planned orders.
     pub id: ExtKey,
     /// Item supplied.
     pub item_id: ExtKey,
@@ -216,9 +216,9 @@ pub struct ItemSource {
     /// Dispatch site for a transfer route.
     pub src_site_location_id: Option<ExtKey>,
     /// First effective date in the planning timezone, if bounded.
-    pub effective_at: Option<NaiveDate>,
+    pub effective_date: Option<NaiveDate>,
     /// Expiration date in the planning timezone, if bounded.
-    pub expiration_at: Option<NaiveDate>,
+    pub expiration_date: Option<NaiveDate>,
     /// Working days for procurement or production, elapsed days for transfer.
     pub lead_time_days: u32,
     /// Minimum quantity per order.
@@ -240,7 +240,7 @@ pub struct BomRevisionDef {
     pub bom_id: ExtKey,
     /// Site approved for this revision.
     pub site_location_id: ExtKey,
-    /// Material inputs used when exploding a new proposal or phantom.
+    /// Material inputs used when exploding a new planned order or phantom.
     pub components: Vec<BomComponentLine>,
 }
 
@@ -284,7 +284,7 @@ pub struct BlockedInventory {
     pub quantity: Decimal,
 }
 
-/// Remaining receipt from a purchase, job, transfer leg or firmed commitment.
+/// Remaining receipt from a purchase, job, transfer leg or firm planned order.
 ///
 /// Timing belongs to the original order, even when the current route differs.
 /// In-transit transfers and purchases anchor directly. Other receipts can
@@ -294,9 +294,9 @@ pub struct SupplyOccurrence {
     /// Business key for ordering ties. Equal or empty keys fall back to the reference.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub durable_key: String,
-    /// External occurrence kind, excluding inventory and planned orders.
-    pub kind: SupplyKind,
-    /// Order line, release, work order, transfer line or commitment key.
+    /// External occurrence type, excluding inventory and planned orders.
+    pub supply_type: SupplyType,
+    /// Order line, release, work order, transfer line or firm planned order key.
     pub id: ExtKey,
     /// Destination item, site and pool.
     pub node: PoolNodeKey,
@@ -305,8 +305,8 @@ pub struct SupplyOccurrence {
     /// Scheduled physical receipt before goods processing, if known.
     pub fixed_receipt_date: Option<NaiveDate>,
     /// Revised receipt estimate, if supplied for an overdue order.
-    pub revised_eta: Option<NaiveDate>,
-    /// Nominal usable date after processing, including a commitment's frozen floor.
+    pub revised_eta_date: Option<NaiveDate>,
+    /// Nominal usable date after processing, including a firm planned order's frozen floor.
     pub available_date: Option<NaiveDate>,
     /// Production start or origin dispatch date, if known.
     pub start_date: Option<NaiveDate>,
@@ -314,8 +314,8 @@ pub struct SupplyOccurrence {
     pub remaining_run_days: Option<u32>,
     /// Destination working days for goods processing on this receipt.
     pub gr_processing_days: u32,
-    /// Original purchase, work or transfer type of a firmed commitment.
-    pub commitment_order_type: Option<OrderType>,
+    /// Original purchase, work or transfer type of a firm planned order.
+    pub firm_planned_order_type: Option<OrderType>,
     /// Original dispatch site for transfer scheduling, including firmed transfers.
     pub src_site_location_id: Option<ExtKey>,
 }
@@ -323,13 +323,15 @@ pub struct SupplyOccurrence {
 impl SupplyOccurrence {
     /// Identifies the order whose material or dispatch requirements enable this receipt.
     pub fn dependent_order(&self) -> Option<EnabledSupply> {
-        match self.kind {
-            SupplyKind::WorkOrder => Some(EnabledSupply::WorkOrder(self.id.clone())),
-            SupplyKind::TransferAwaitingDispatch => {
+        match self.supply_type {
+            SupplyType::WorkOrder => Some(EnabledSupply::WorkOrder(self.id.clone())),
+            SupplyType::TransferAwaitingDispatch => {
                 Some(EnabledSupply::TransferAwaitingDispatch(self.id.clone()))
             }
-            SupplyKind::Commitment if self.commitment_order_type != Some(OrderType::Purchase) => {
-                Some(EnabledSupply::Commitment(self.id.clone()))
+            SupplyType::FirmPlannedOrder
+                if self.firm_planned_order_type != Some(OrderType::Purchase) =>
+            {
+                Some(EnabledSupply::FirmPlannedOrder(self.id.clone()))
             }
             _ => None,
         }

@@ -28,13 +28,13 @@ pub use calendar::Calendar;
 pub use error::PlanError;
 #[doc(inline)]
 pub use ids::{
-    DemandRef, EnabledSupply, ExtKey, NodeKey, PoolNodeKey, ProposalId, ReqId, SupplyKind,
-    SupplyRef,
+    DemandRef, EnabledSupply, ExtKey, NodeKey, PlannedOrderId, PoolNodeKey, ReqId, SupplyRef,
+    SupplyType,
 };
 #[doc(inline)]
 pub use result::{
-    Action, ActionMessage, ActionTarget, AllocationKind, OrderType, Pegging, PlannedOrder,
-    PlanningResult, Requirement, RunStatus, TriggerKind,
+    ActionMessage, ActionTarget, ActionType, OrderType, Pegging, PeggingType, PlannedOrder,
+    PlanningResult, Requirement, RunStatus, TriggerType,
 };
 #[doc(inline)]
 pub use snapshot::{
@@ -47,7 +47,7 @@ pub use validate::validate;
 
 /// Plans what to buy, make and transfer to meet demand in a snapshot.
 ///
-/// Always validates the snapshot, then matches supply, proposes replenishment
+/// Always validates the snapshot, then matches supply, plans replenishment
 /// and propagates input delays through actual assignments. Reordering input
 /// rows leaves the result unchanged, including run-local IDs and the order
 /// of all four vectors documented on [PlanningResult].
@@ -57,7 +57,7 @@ pub use validate::validate;
 /// Returns [PlanError] if validation fails (including a sourcing cycle),
 /// a lot cannot be sized, a date cannot be scheduled or a quantity cannot
 /// be computed safely. Cycles in actual assignments produce unknown coverage
-/// and a [dependency cycle action](Action::DependencyCycle).
+/// and a [dependency cycle action](ActionType::DependencyCycle).
 ///
 /// # Panics
 ///

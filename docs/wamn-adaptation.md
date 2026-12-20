@@ -27,7 +27,8 @@ The stand-ins add `open` to purchase and sales release statuses and to work oper
 Releases also use `closed`. A cancelled release has neither flag.
 
 Keep the planning constraints from migration 0002. Planning records require actual sites, including both ends of transfers.
-Proposals and commitments must match their order type using their own frozen fields. Later source edits cannot change those fields.
+Planned orders and firm planned orders must match their order type using their own frozen fields.
+Later source edits cannot change those fields.
 
 ## Replace the posting commands
 
@@ -67,10 +68,16 @@ Production callers can still read results with `persist::load_run`.
 1. Snapshot. A snapshot captures planning inputs at one instant. Pass only a reference to `PlanningSnapshot` into `mrp-core`.
 2. Extraction. Adapt [extract.rs](../crates/wamn-mrp/src/extract.rs) and its [queries](../crates/wamn-mrp/src/extract/) to the catalog in one `REPEATABLE READ READ ONLY` transaction. Preserve release identity and convert quantities to base units before aggregation.
 3. Persistence and publication. Map [persist.rs](../crates/wamn-mrp/src/persist.rs) to the module tables. Keep output immutable. Keep the counter comparisons and publication in one transaction in [control.rs](../crates/wamn-mrp/src/control.rs).
-4. Acceptance. A commitment records a proposal that a planner accepts. Keep the unique `origin_proposal_id` claim and frozen component and dispatch inputs in [accept.rs](../crates/wamn-mrp/src/accept.rs). A retry returns the prior commitment even after a newer publication.
-5. Conversion. Route [convert.rs](../crates/wamn-mrp/src/convert.rs) through WAMN order creation in the same transaction as the commitment transition. Reject cancelled commitments and return the original order on retry.
+4. Firming. When a planner firms a planned order, the engine freezes its quantity, dates and inputs.
+   Keep the unique `origin_planned_order_id` claim and frozen component and dispatch inputs in
+   [firm.rs](../crates/wamn-mrp/src/firm.rs). A retry returns the same firm planned order even after
+   a newer publication.
+5. Conversion. Route [convert.rs](../crates/wamn-mrp/src/convert.rs) through WAMN order creation in
+   the transaction that changes the status of the firm planned order. Reject cancelled firm planned
+   orders and return the original order on retry.
 
-Under default 37, acceptance uses the published snapshot without revalidating live demand. The next run reflects operational changes.
+Under default 37, firming uses the published snapshot without revalidating live demand. The next run
+reflects operational changes.
 If the snapshot metadata update fails before commit, remove only the new file.
 If the commit outcome remains uncertain, keep the file because the run can already reference it.
 
@@ -84,10 +91,17 @@ The planner cannot recover rows that the caller omits.
 - Forecast history. A bucket holds a forecast for one date. Include all earlier common pool buckets and eligible sales, including fulfilled sales. Competing sales can link multiple windows.
 - Forecast matching. Default 40 anchors the window on the sale date `s`. Match buckets in `[s - back, s + fwd]` backward from `s` first, then forward.
 - Future dates. Include buckets and sales through `calc_horizon_date + forecast_consume_back_days`. Later sales can consume earlier buckets and prefer nearer ones.
-- Demand. Default 41 keeps positive residual forecasts on their original dates from `as_of_date - forecast_consume_back_days` through `calc_horizon_date`. Older and later buckets only affect matching. Zero buckets, project forecasts and fulfilled sales add no demand.
+- Demand. Default 41 keeps positive residual forecasts on their original dates from
+  `snapshot_date - forecast_consume_back_days` through `calc_horizon_date`. Older and later buckets
+  only affect matching. Zero buckets, project forecasts and fulfilled sales add no demand.
 - Reservations. Database extraction withholds stock for sales beyond the cutoff. If a direct caller supplies an explicit hard allocation for a later sale, the planner retains that requirement and its assignment.
 - Future orders. From current demand, follow matched hard allocations through work orders and transfers awaiting dispatch. Include outstanding inputs and reservations at every level. Goods in transit need no further origin stock.
-- Future supply. Follow hard allocations from demand inside the horizon through work order inputs and transfer dispatches. Include the inputs of planned orders pegged to these needs. For each retained need, use eligible receipts after the cutoff before free stock or other ordinary supply. Only dependable free purchase receipts, purchase commitments and goods in transit available by the need date qualify. Keep these receipts out of ordinary matching, safety stock and reorder calculations.
+- Future supply. Follow hard allocations from demand inside the horizon through work order inputs
+  and transfer dispatches. Include the inputs of planned orders pegged to these needs. For each
+  retained need, use eligible receipts after the cutoff before free stock or other ordinary supply.
+  Only dependable free purchase receipts, firm planned purchase orders and goods in transit
+  available by the need date qualify. Keep these receipts out of ordinary matching, safety stock and
+  reorder calculations.
 
 ## Preserve output and quantities
 
@@ -111,7 +125,8 @@ If a peg quantity cannot fit exactly, persistence rejects the result before writ
 ## Coordinate planning and posting
 
 The session advisory lock admits one authoritative run at a time. Reserve its key and keep the session through publication.
-Lock `mrp_planning_control` first for authoritative admission, publication, acceptance and conversion. For conversion, lock the commitment next.
+Lock `mrp_planning_control` first for authoritative admission, publication, firming and conversion.
+For conversion, lock the firm planned order next.
 Operational postings read the timezone without locking planning control. Use a fixed order for locks on orders, releases, allocations and inventory.
 
 The database stores one planning timezone in `mrp_planning_control.planning_timezone`, initially `UTC`.
@@ -120,19 +135,24 @@ Simulations can run concurrently. After publication, conversion uses the current
 
 Preserve the frozen manufacturing revision and input quantities. Require active site approval and enforce work center site membership.
 If a frozen input lacks a matching source line, assign it to the first active operation. Keep its frozen line number.
-The commitment line retains the original BOM reference. The work order input has no BOM reference in this case.
-When conversion creates the order, report each fallback with its commitment line ID, line number and operation number.
+The firm planned order line retains the original BOM reference. The work order input has no BOM
+reference in this case.
+When conversion creates the order, report each fallback with its frozen line ID, line number and
+operation number.
 Retries return the order without repeating the notices.
 
 If both built quantity and material consumption are zero, manual and converted jobs keep their full known production interval.
 After recorded progress, count working days from the later of planned start and Day 0 to planned end.
-Preserve unknown durations. Work commitments and work orders retain known production time even without material inputs.
-Firm commitments keep their frozen receiving time. Operational orders store the physical receipt date.
+Preserve unknown durations. Firm planned work orders and operational work orders retain known
+production time even without material inputs.
+Firm planned orders keep their frozen receiving time. Operational orders store the physical receipt
+date.
 At order creation, apply the current receiving time on the destination calendar to that receipt date.
 If availability changes, report the frozen date and the new date. Retries return the order without recalculating availability.
 After conversion, the next run uses current receiving time and shows the effect on projected coverage.
 
-For transfers between subsidiaries, the proof of concept creates one transfer order. The commitment retains the intercompany flag.
+For transfers between subsidiaries, the proof of concept creates one transfer order. The firm
+planned order retains the intercompany flag.
 Both the stand-in and the catalog identify the two sites on `transfer_order` without a separate intercompany flag.
 
 ## Run cleanup and retention
@@ -152,15 +172,19 @@ A future retention feature must meet four conditions.
 
 1. Purge one whole run and its output in a single controlled, atomic transaction.
 2. Exclude any run in the `running` state and the current authoritative run.
-3. Preserve commitments, their frozen lines and their original proposal identifiers.
-4. After actual deletion, test that acceptance retries return the original commitment without creating a duplicate.
+3. Preserve firm planned orders, their frozen lines and their original planned order identifiers.
+4. After actual deletion, test that firming retries return the original firm planned order without
+   creating a duplicate.
 
-The [current retry test](../crates/wamn-mrp/tests/accept.rs) starts with a commitment whose source records do not exist. It does not perform a purge.
+The [current retry test](../crates/wamn-mrp/tests/firm.rs) starts with a firm planned order whose
+source records do not exist. It does not perform a purge.
 
 ## Open questions for the WAMN module
 
 - Timezone. Which timezone belongs in `mrp_planning_control.planning_timezone`? A change affects later reads and conversions. Does historical replay require a copy on each run?
 - Locks. Which WAMN commands share the advisory lock key or lock the same operational rows? Which lock order prevents conflicts?
 - Arrival estimates. A revised ETA is an updated physical arrival estimate. The stand-in lacks this column. Which WAMN source can supply a credible `revised_eta` before the planner adds receiving time?
-- Business keys. A durable key preserves business identity across database copies. Commitments without a business number use the UUID as the final tie-breaker. Which item, site, order, line and release numbers stay stable across copies?
+- Business keys. A durable key preserves business identity across database copies. Firm planned
+  orders without a business number use the UUID as the final tie-breaker. Which item, site, order,
+  line and release numbers stay stable across copies?
 - Quantities. Which unit stores inventory balances? What precision preserves exact base quantities after conversion?

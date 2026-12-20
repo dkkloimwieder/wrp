@@ -5,7 +5,7 @@ use std::time::Duration;
 use common::planning::Policy;
 use common::{Fixture, at, snapshot_at};
 use mrp_core::{
-    DemandRef, EnabledSupply, ExtKey, OrderType, PlanningSnapshot, SupplyKind, SupplyRef, plan,
+    DemandRef, EnabledSupply, ExtKey, OrderType, PlanningSnapshot, SupplyRef, SupplyType, plan,
 };
 use rust_decimal::Decimal;
 use sqlx::PgPool;
@@ -14,8 +14,8 @@ use uuid::Uuid;
 use wamn_mrp::persist::load_run;
 use wamn_mrp::test_util::{PublishOutcome, admit, extract_for_run, persist, publish};
 use wamn_mrp::{
-    Commitment, ConvertedOrder, ExtractOptions, FallbackAssignment, RunKind, RunOptions,
-    accept_proposal, convert_commitment, extract, run,
+    ConvertedOrder, ExtractOptions, FallbackAssignment, FirmPlannedOrder, RunOptions, RunType,
+    convert_firm_planned_order, extract, firm_planned_order, run,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -23,12 +23,12 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 fn options() -> RunOptions {
     RunOptions {
         extract: ExtractOptions::new(snapshot_at()),
-        kind: RunKind::Authoritative,
+        run_type: RunType::Authoritative,
         snapshot_uri: None,
     }
 }
 
-async fn firm(f: &Fixture, item: Uuid, opts: &RunOptions) -> TestResult<Commitment> {
+async fn firm(f: &Fixture, item: Uuid, opts: &RunOptions) -> TestResult<FirmPlannedOrder> {
     f.policy(
         item,
         Policy {
@@ -40,7 +40,7 @@ async fn firm(f: &Fixture, item: Uuid, opts: &RunOptions) -> TestResult<Commitme
     f.sales_line(f.sales_order("sale").await?, 1, item, 10, 0, 12)
         .await?;
     let published = run(&f.pool, opts).await?;
-    let proposal = sqlx::query_scalar(
+    let planned_order = sqlx::query_scalar(
         "SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1 AND item_id = $2 AND site_location_id = $3",
     )
     .bind(published.run_id)
@@ -48,18 +48,18 @@ async fn firm(f: &Fixture, item: Uuid, opts: &RunOptions) -> TestResult<Commitme
     .bind(f.site.id)
     .fetch_one(&f.pool)
     .await?;
-    Ok(accept_proposal(&f.pool, proposal).await?)
+    Ok(firm_planned_order(&f.pool, planned_order).await?)
 }
 
-async fn purchase(pool: &PgPool, opts: &RunOptions) -> TestResult<(Fixture, Commitment)> {
+async fn purchase(pool: &PgPool, opts: &RunOptions) -> TestResult<(Fixture, FirmPlannedOrder)> {
     let f = Fixture::new(pool.clone()).await?;
     let item = f.item("motor").await?;
     f.buy(item, 3).await?;
-    let commitment = firm(&f, item, opts).await?;
-    Ok((f, commitment))
+    let firm_planned_order = firm(&f, item, opts).await?;
+    Ok((f, firm_planned_order))
 }
 
-async fn assembly(pool: &PgPool) -> TestResult<(Fixture, Commitment, Uuid, Uuid)> {
+async fn assembly(pool: &PgPool) -> TestResult<(Fixture, FirmPlannedOrder, Uuid, Uuid)> {
     let f = Fixture::new(pool.clone()).await?;
     let pump = f.item("pump").await?;
     let motor = f.item("motor").await?;
@@ -74,7 +74,7 @@ async fn assembly(pool: &PgPool) -> TestResult<(Fixture, Commitment, Uuid, Uuid)
 // Counter and number of operational headers in this test database.
 async fn totals(pool: &PgPool) -> sqlx::Result<(i64, i64)> {
     sqlx::query_as(
-        "SELECT last_acceptance_seq, (SELECT count(*) FROM purchase_order)
+        "SELECT last_firming_seq, (SELECT count(*) FROM purchase_order)
               + (SELECT count(*) FROM work_order) + (SELECT count(*) FROM transfer_order)
          FROM mrp_planning_control",
     )
@@ -84,25 +84,26 @@ async fn totals(pool: &PgPool) -> sqlx::Result<(i64, i64)> {
 
 async fn round_trip(
     pool: &PgPool,
-    c: &Commitment,
+    c: &FirmPlannedOrder,
     opts: &RunOptions,
-    kind: OrderType,
+    order_type: OrderType,
 ) -> TestResult<Uuid> {
     let before = extract(pool, &opts.extract).await?;
     assert_eq!(totals(pool).await?, (1, 0));
-    let first = convert_commitment(pool, c.id).await?;
+    let first = convert_firm_planned_order(pool, c.id).await?;
     assert!(first.created);
     assert_eq!(first.availability_change, None);
     assert!(first.fallback_assignments.is_empty());
-    assert_eq!(first.order_type, kind);
-    let state: (String, Uuid) =
-        sqlx::query_as("SELECT status, converted_order_id FROM mrp_commitment WHERE id = $1")
-            .bind(c.id)
-            .fetch_one(pool)
-            .await?;
+    assert_eq!(first.order_type, order_type);
+    let state: (String, Uuid) = sqlx::query_as(
+        "SELECT status, converted_order_id FROM mrp_firm_planned_order WHERE id = $1",
+    )
+    .bind(c.id)
+    .fetch_one(pool)
+    .await?;
     assert_eq!(state, ("converted".into(), first.order_id));
     assert_eq!(totals(pool).await?, (2, 1));
-    let retry = convert_commitment(pool, c.id).await?;
+    let retry = convert_firm_planned_order(pool, c.id).await?;
     assert_eq!(
         retry,
         ConvertedOrder {
@@ -117,14 +118,14 @@ async fn round_trip(
     assert_eq!(after.snapshot.supplies.len(), 1);
     let frozen = &before.snapshot.supplies[0];
     let actual = &after.snapshot.supplies[0];
-    assert_eq!(frozen.kind, SupplyKind::Commitment);
+    assert_eq!(frozen.supply_type, SupplyType::FirmPlannedOrder);
     assert_eq!(frozen.id, ExtKey(c.id.to_string()));
     assert_eq!(
-        actual.kind,
-        match kind {
-            OrderType::Purchase => SupplyKind::PurchaseOrderLine,
-            OrderType::Work => SupplyKind::WorkOrder,
-            OrderType::Transfer => SupplyKind::TransferAwaitingDispatch,
+        actual.supply_type,
+        match order_type {
+            OrderType::Purchase => SupplyType::PurchaseOrderLine,
+            OrderType::Work => SupplyType::WorkOrder,
+            OrderType::Transfer => SupplyType::TransferAwaitingDispatch,
         }
     );
     assert_eq!(actual.node, frozen.node);
@@ -152,7 +153,10 @@ async fn round_trip(
         rows
     };
     let expected = inputs(&before.snapshot);
-    assert_eq!(expected.len(), usize::from(kind != OrderType::Purchase));
+    assert_eq!(
+        expected.len(),
+        usize::from(order_type != OrderType::Purchase)
+    );
     assert_eq!(inputs(&after.snapshot), expected);
     plan(&after.snapshot)?;
     Ok(first.order_id)
@@ -264,14 +268,20 @@ async fn transfer_availability_change_uses_the_destination_calendar(pool: PgPool
     .bind(day(11))
     .execute(&pool)
     .await?;
-    let order = convert_commitment(&pool, c.id).await?;
+    let order = convert_firm_planned_order(&pool, c.id).await?;
     let change = order
         .availability_change
         .ok_or("missing availability change")?;
-    assert_eq!((change.frozen, change.operational), (day(12), day(14)));
+    assert_eq!(
+        (change.frozen_date, change.operational_date),
+        (day(12), day(14))
+    );
     let after = extract(&pool, &options().extract).await?.snapshot;
-    assert_eq!(after.supplies[0].available_date, Some(change.operational));
-    let retry = convert_commitment(&pool, c.id).await?;
+    assert_eq!(
+        after.supplies[0].available_date,
+        Some(change.operational_date)
+    );
+    let retry = convert_firm_planned_order(&pool, c.id).await?;
     assert_eq!(retry.order_id, order.order_id);
     assert_eq!(retry.availability_change, None);
     Ok(())
@@ -312,19 +322,21 @@ async fn transfer_round_trips_the_dispatch_across_subsidiaries(pool: PgPool) -> 
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn cancelled_and_missing_commitments_cannot_create_orders(pool: PgPool) -> TestResult {
+async fn cancelled_and_missing_firm_planned_orders_cannot_create_orders(
+    pool: PgPool,
+) -> TestResult {
     let (_, c) = purchase(&pool, &options()).await?;
-    sqlx::query("UPDATE mrp_commitment SET status = 'cancelled' WHERE id = $1")
+    sqlx::query("UPDATE mrp_firm_planned_order SET status = 'cancelled' WHERE id = $1")
         .bind(c.id)
         .execute(&pool)
         .await?;
     assert!(
-        convert_commitment(&pool, c.id)
+        convert_firm_planned_order(&pool, c.id)
             .await
-            .is_err_and(|e| e.is_cancelled_commitment())
+            .is_err_and(|e| e.is_cancelled_firm_planned_order())
     );
     assert!(
-        convert_commitment(&pool, Uuid::now_v7())
+        convert_firm_planned_order(&pool, Uuid::now_v7())
             .await
             .is_err_and(|e| e.is_unknown_id())
     );
@@ -339,17 +351,17 @@ async fn timezone_is_needed_only_when_creating_the_order(pool: PgPool) -> TestRe
         .execute(&pool)
         .await?;
     assert!(
-        convert_commitment(&pool, c.id)
+        convert_firm_planned_order(&pool, c.id)
             .await
             .is_err_and(|e| e.is_invalid_timezone())
     );
     assert_eq!(totals(&pool).await?, (1, 0));
     wamn_mrp::set_planning_timezone(&pool, "UTC").await?;
-    let first = convert_commitment(&pool, c.id).await?;
+    let first = convert_firm_planned_order(&pool, c.id).await?;
     sqlx::query("UPDATE mrp_planning_control SET planning_timezone = 'No/Such_Zone'")
         .execute(&pool)
         .await?;
-    let retry = convert_commitment(&pool, c.id).await?;
+    let retry = convert_firm_planned_order(&pool, c.id).await?;
     assert_eq!(
         retry,
         ConvertedOrder {
@@ -368,20 +380,21 @@ async fn failed_input_insert_rolls_back_order_and_allows_retry(pool: PgPool) -> 
         .execute(&pool)
         .await?;
     assert!(
-        convert_commitment(&pool, c.id)
+        convert_firm_planned_order(&pool, c.id)
             .await
             .is_err_and(|e| e.is_database())
     );
     assert_eq!(totals(&pool).await?, (1, 0));
-    let status: String = sqlx::query_scalar("SELECT status FROM mrp_commitment WHERE id = $1")
-        .bind(c.id)
-        .fetch_one(&pool)
-        .await?;
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM mrp_firm_planned_order WHERE id = $1")
+            .bind(c.id)
+            .fetch_one(&pool)
+            .await?;
     assert_eq!(status, "firmed");
     sqlx::query("ALTER TABLE work_order_operation_line DROP CONSTRAINT reject_input")
         .execute(&pool)
         .await?;
-    assert!(convert_commitment(&pool, c.id).await?.created);
+    assert!(convert_firm_planned_order(&pool, c.id).await?.created);
     assert_eq!(totals(&pool).await?, (2, 1));
     Ok(())
 }
@@ -390,13 +403,14 @@ async fn failed_input_insert_rolls_back_order_and_allows_retry(pool: PgPool) -> 
 async fn rerun_pegs_the_job_once_and_keeps_the_frozen_motor_quantity(pool: PgPool) -> TestResult {
     let (_, c, motor, _) = assembly(&pool).await?;
     let frozen: Decimal = sqlx::query_scalar(
-        "SELECT sum(quantity) FROM mrp_commitment_line WHERE commitment_id = $1 AND item_id = $2",
+        "SELECT sum(quantity) FROM mrp_firm_planned_order_line
+         WHERE firm_planned_order_id = $1 AND item_id = $2",
     )
     .bind(c.id)
     .bind(motor)
     .fetch_one(&pool)
     .await?;
-    let order = convert_commitment(&pool, c.id).await?;
+    let order = convert_firm_planned_order(&pool, c.id).await?;
     let next = run(&pool, &options()).await?;
     let result = load_run(&pool, next.run_id).await?;
     let item = ExtKey(c.item_id.to_string());
@@ -409,7 +423,7 @@ async fn rerun_pegs_the_job_once_and_keeps_the_frozen_motor_quantity(pool: PgPoo
         .ok_or("missing pump sale")?;
     assert_eq!(sale.covered_on_time_qty, Decimal::TEN);
     let supply = SupplyRef::External {
-        kind: SupplyKind::WorkOrder,
+        supply_type: SupplyType::WorkOrder,
         id: job.clone(),
     };
     assert!(result.peggings.iter().any(|p| p.requirement_id == sale.id
@@ -439,7 +453,7 @@ async fn conversion_after_extraction_makes_publication_stale(pool: PgPool) -> Te
     let (_, c) = purchase(&pool, &options()).await?;
     let mut candidate = admit(&pool, &options()).await?;
     let data = extract_for_run(&pool, &candidate).await?;
-    convert_commitment(&pool, c.id).await?;
+    convert_firm_planned_order(&pool, c.id).await?;
     persist(&pool, &candidate, &plan(&data.snapshot)?).await?;
     assert_eq!(publish(&pool, &mut candidate).await?, PublishOutcome::Stale);
     let authority: Uuid =
@@ -459,11 +473,11 @@ async fn concurrent_conversions_create_one_order_and_advance_once(pool: PgPool) 
         .await?;
     let convert = || {
         let pool = pool.clone();
-        tokio::spawn(async move { convert_commitment(&pool, c.id).await })
+        tokio::spawn(async move { convert_firm_planned_order(&pool, c.id).await })
     };
     let first = convert();
     let second = convert();
-    // Both callers must reach the control lock before either takes the commitment lock.
+    // Both callers must reach the control lock before either takes the firm planned order lock.
     timeout(Duration::from_secs(10), async {
         loop {
             let waiting: i64 = sqlx::query_scalar(
@@ -518,7 +532,7 @@ async fn conversion_keeps_the_frozen_revision_when_a_new_one_takes_effect(
 ) -> TestResult {
     let (f, c, motor, line) = assembly(&pool).await?;
     let original = c.bom_revision_id.ok_or("missing frozen revision")?;
-    // After acceptance on Day 0, switch the same source to a different
+    // After firming on Day 0, switch the same source to a different
     // operation and nine motors per pump, before the committed release.
     let revision = sqlx::query_scalar(
         "WITH prior AS (
@@ -550,7 +564,7 @@ async fn conversion_keeps_the_frozen_revision_when_a_new_one_takes_effect(
     assert_eq!(current.boms[0].id, ExtKey(revision.to_string()));
     assert_eq!(current.boms[0].components[0].quantity_per_unit, 9.into());
 
-    let job = convert_commitment(&pool, c.id).await?;
+    let job = convert_firm_planned_order(&pool, c.id).await?;
     // Count operations independently so an extra operation without inputs is visible.
     let operations: i64 =
         sqlx::query_scalar("SELECT count(*) FROM work_order_operation WHERE work_order_id = $1")
@@ -591,7 +605,7 @@ async fn cutting_and_assembly_keep_their_centers_and_frozen_inputs(pool: PgPool)
     let plate_line = f.component(cutting_bom, 1, plate, 3, 0).await?;
     f.make(pump, bom, 3).await?;
     let c = firm(&f, pump, &options()).await?;
-    let order = convert_commitment(&pool, c.id).await?;
+    let order = convert_firm_planned_order(&pool, c.id).await?;
     let rows: Vec<(i32, Uuid, Uuid, bool, Uuid, Decimal)> = sqlx::query_as(
         "SELECT o.line_number, o.bom_operation_id, o.work_center_id, o.optional,
                 l.bom_operation_line_id, l.expected_quantity
@@ -669,7 +683,7 @@ async fn phantom_leaf_uses_first_operation_without_foreign_revision_lineage(
     f.component(kit_bom, 1, bolt, 4, 0).await?;
     f.make(pump, bom, 3).await?;
     let c = firm(&f, pump, &options()).await?;
-    let job = convert_commitment(&pool, c.id).await?;
+    let job = convert_firm_planned_order(&pool, c.id).await?;
     assert_eq!(
         converted_inputs(&pool, job.order_id).await?,
         [
@@ -677,8 +691,9 @@ async fn phantom_leaf_uses_first_operation_without_foreign_revision_lineage(
             (bom.operation, motor, 20.into(), Some(motor_line)),
         ]
     );
-    let (commitment_line_id, line_number) = sqlx::query_as(
-        "SELECT id, line_number FROM mrp_commitment_line WHERE commitment_id = $1 AND item_id = $2",
+    let (firm_planned_order_line_id, line_number) = sqlx::query_as(
+        "SELECT id, line_number FROM mrp_firm_planned_order_line
+         WHERE firm_planned_order_id = $1 AND item_id = $2",
     )
     .bind(c.id)
     .bind(bolt)
@@ -687,12 +702,12 @@ async fn phantom_leaf_uses_first_operation_without_foreign_revision_lineage(
     assert_eq!(
         job.fallback_assignments,
         [FallbackAssignment {
-            commitment_line_id,
+            firm_planned_order_line_id,
             line_number,
             operation_number: 5
         }]
     );
-    let retry = convert_commitment(&pool, c.id).await?;
+    let retry = convert_firm_planned_order(&pool, c.id).await?;
     assert_eq!(retry.order_id, job.order_id);
     assert!(!retry.created);
     assert!(retry.fallback_assignments.is_empty());
@@ -709,19 +724,21 @@ async fn deleted_source_line_keeps_the_frozen_input_on_the_first_operation(
         .bind(line)
         .execute(&pool)
         .await?;
-    let job = convert_commitment(&pool, c.id).await?;
+    let job = convert_firm_planned_order(&pool, c.id).await?;
     assert_eq!(
         converted_inputs(&pool, job.order_id).await?,
         [(first, motor, 20.into(), None)]
     );
-    let frozen = sqlx::query_scalar("SELECT id FROM mrp_commitment_line WHERE commitment_id = $1")
-        .bind(c.id)
-        .fetch_one(&pool)
-        .await?;
+    let frozen = sqlx::query_scalar(
+        "SELECT id FROM mrp_firm_planned_order_line WHERE firm_planned_order_id = $1",
+    )
+    .bind(c.id)
+    .fetch_one(&pool)
+    .await?;
     assert_eq!(
         job.fallback_assignments,
         [FallbackAssignment {
-            commitment_line_id: frozen,
+            firm_planned_order_line_id: frozen,
             line_number: 1,
             operation_number: 5
         }]
@@ -730,11 +747,12 @@ async fn deleted_source_line_keeps_the_frozen_input_on_the_first_operation(
 }
 
 async fn assert_still_firmed(pool: &PgPool, id: Uuid) -> TestResult {
-    let state: (String, Option<Uuid>) =
-        sqlx::query_as("SELECT status, converted_order_id FROM mrp_commitment WHERE id = $1")
-            .bind(id)
-            .fetch_one(pool)
-            .await?;
+    let state: (String, Option<Uuid>) = sqlx::query_as(
+        "SELECT status, converted_order_id FROM mrp_firm_planned_order WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
     assert_eq!(state, ("firmed".into(), None));
     assert_eq!(totals(pool).await?, (1, 0));
     Ok(())
@@ -752,7 +770,7 @@ async fn revision_without_operations_cannot_generate_a_job(pool: PgPool) -> Test
         .execute(&pool)
         .await?;
     assert!(
-        convert_commitment(&pool, c.id)
+        convert_firm_planned_order(&pool, c.id)
             .await
             .is_err_and(|e| e.is_missing_bom_operation())
     );
@@ -779,7 +797,7 @@ async fn inactive_output_and_component_base_units_each_block_conversion(
             .execute(&pool)
             .await?;
         assert!(
-            convert_commitment(&pool, c.id)
+            convert_firm_planned_order(&pool, c.id)
                 .await
                 .is_err_and(|e| e.is_wrong_uom())
         );
@@ -789,7 +807,7 @@ async fn inactive_output_and_component_base_units_each_block_conversion(
             .execute(&pool)
             .await?;
     }
-    assert!(convert_commitment(&pool, c.id).await?.created);
+    assert!(convert_firm_planned_order(&pool, c.id).await?.created);
     Ok(())
 }
 
@@ -817,16 +835,16 @@ async fn wait_for_conversion(blocker: &mut sqlx::PgConnection) -> TestResult {
 async fn conversion_locks_bom_site_and_retries_after_approval_returns(pool: PgPool) -> TestResult {
     let (_, c, _, _) = assembly(&pool).await?;
     // Compare the complete stored rows, including the identities of frozen inputs.
-    let commitment = || {
+    let firm_planned_order = || {
         sqlx::query_as::<_, (String, Vec<String>)>(
-            "SELECT c::text, ARRAY(SELECT l::text FROM mrp_commitment_line l
-                                   WHERE l.commitment_id = c.id ORDER BY l.line_number)
-             FROM mrp_commitment c WHERE c.id = $1",
+            "SELECT c::text, ARRAY(SELECT l::text FROM mrp_firm_planned_order_line l
+                                   WHERE l.firm_planned_order_id = c.id ORDER BY l.line_number)
+             FROM mrp_firm_planned_order c WHERE c.id = $1",
         )
         .bind(c.id)
         .fetch_one(&pool)
     };
-    let frozen = commitment().await?;
+    let frozen = firm_planned_order().await?;
     assert_eq!(frozen.1.len(), 1);
     let mut approval = pool.begin().await?;
     sqlx::query(
@@ -838,20 +856,20 @@ async fn conversion_locks_bom_site_and_retries_after_approval_returns(pool: PgPo
     .fetch_one(&mut *approval)
     .await?;
     let worker = pool.clone();
-    let task = tokio::spawn(async move { convert_commitment(&worker, c.id).await });
+    let task = tokio::spawn(async move { convert_firm_planned_order(&worker, c.id).await });
     wait_for_conversion(&mut approval).await?;
     approval.commit().await?;
     let result = timeout(Duration::from_secs(10), task).await??;
     assert!(result.is_err_and(|e| e.is_inactive_bom_site()));
     assert_still_firmed(&pool, c.id).await?;
-    assert_eq!(commitment().await?, frozen);
+    assert_eq!(firm_planned_order().await?, frozen);
 
     sqlx::query("UPDATE bom_site SET active = true WHERE bom_id = $1 AND site_location_id = $2")
         .bind(c.bom_id)
         .bind(c.site_location_id)
         .execute(&pool)
         .await?;
-    // The round trip converts this same commitment twice and checks the order ID and counter.
+    // Convert the firm planned order twice and check the order ID and counter.
     round_trip(&pool, &c, &options(), OrderType::Work).await?;
     let counts: (i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM work_order_operation),
@@ -864,23 +882,25 @@ async fn conversion_locks_bom_site_and_retries_after_approval_returns(pool: PgPo
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn conversion_waits_for_commitment_and_observes_cancellation(pool: PgPool) -> TestResult {
+async fn conversion_waits_for_firm_planned_order_and_observes_cancellation(
+    pool: PgPool,
+) -> TestResult {
     let (_, c) = purchase(&pool, &options()).await?;
     let mut cancellation = pool.begin().await?;
-    sqlx::query("SELECT id FROM mrp_commitment WHERE id = $1 FOR UPDATE")
+    sqlx::query("SELECT id FROM mrp_firm_planned_order WHERE id = $1 FOR UPDATE")
         .bind(c.id)
         .fetch_one(&mut *cancellation)
         .await?;
     let worker = pool.clone();
-    let task = tokio::spawn(async move { convert_commitment(&worker, c.id).await });
+    let task = tokio::spawn(async move { convert_firm_planned_order(&worker, c.id).await });
     wait_for_conversion(&mut cancellation).await?;
-    sqlx::query("UPDATE mrp_commitment SET status = 'cancelled' WHERE id = $1")
+    sqlx::query("UPDATE mrp_firm_planned_order SET status = 'cancelled' WHERE id = $1")
         .bind(c.id)
         .execute(&mut *cancellation)
         .await?;
     cancellation.commit().await?;
     let result = timeout(Duration::from_secs(10), task).await??;
-    assert!(result.is_err_and(|e| e.is_cancelled_commitment()));
+    assert!(result.is_err_and(|e| e.is_cancelled_firm_planned_order()));
     assert_eq!(totals(&pool).await?, (1, 0));
     Ok(())
 }

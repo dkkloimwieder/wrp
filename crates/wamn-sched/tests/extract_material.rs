@@ -6,7 +6,7 @@ use sched_core::{
 };
 use sqlx::PgPool;
 use uuid::Uuid;
-use wamn_mrp::{accept_proposal, convert_commitment};
+use wamn_mrp::{convert_firm_planned_order, firm_planned_order};
 use wamn_sched::{ExtractOptions, Extracted, extract};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -36,7 +36,7 @@ impl Job {
             .execute(pool)
             .await?;
         let run = sqlx::query_scalar(
-            "INSERT INTO mrp_run (id, admission_seq, base_acceptance_seq, status, engine_version,
+            "INSERT INTO mrp_run (id, admission_seq, base_firming_seq, status, engine_version,
                  snapshot_at, calc_horizon_date)
              VALUES (uuidv7(), 1, 0, 'running', 'test', $1, '2026-02-01') RETURNING id",
         )
@@ -92,7 +92,7 @@ impl Job {
         uncertain: bool,
     ) -> sqlx::Result<()> {
         sqlx::query(
-            "INSERT INTO mrp_pegging (id, mrp_run_id, requirement_id, allocation_kind, supply_type,
+            "INSERT INTO mrp_pegging (id, mrp_run_id, requirement_id, pegging_type, supply_type,
                  supply_id, effective_avail_date, supply_uncertain, pegged_qty)
              VALUES (uuidv7(), $1, $2, 'soft', $3, $4, $5, $6, 1)",
         )
@@ -116,7 +116,7 @@ impl Job {
         sqlx::query_scalar(
             "INSERT INTO mrp_planned_order (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
                  item_source_id, order_type, bom_id, bom_revision_id, quantity, required_release_date,
-                 release_date, receipt_date, available_date, trigger_kind)
+                 release_date, receipt_date, available_date, trigger_type)
              VALUES (uuidv7(), $1, $2, $3, $4, $5, 'work', $6, $7, 2, '2026-01-05',
                      '2026-01-05', '2026-01-09', '2026-01-13', 'mrp_shortage') RETURNING id",
         )
@@ -140,7 +140,7 @@ impl Job {
             .bind(self.run)
             .execute(&self.f.pool)
             .await?;
-        Ok(accept_proposal(&self.f.pool, planned_order).await?.id)
+        Ok(firm_planned_order(&self.f.pool, planned_order).await?.id)
     }
 }
 
@@ -360,7 +360,7 @@ async fn cancelled_claim_blocks_the_original_peg(pool: PgPool) -> TestResult {
     )
     .await?;
     job.firm(planned_order).await?;
-    sqlx::query("UPDATE mrp_commitment SET status = 'cancelled'")
+    sqlx::query("UPDATE mrp_firm_planned_order SET status = 'cancelled'")
         .execute(&pool)
         .await?;
     let data = job.read().await?;
@@ -428,7 +428,7 @@ async fn planned_order_follows_firming_and_conversion_on_both_sides(pool: PgPool
             days: 2
         }
     );
-    let wo = convert_commitment(&pool, firm_planned_order).await?;
+    let wo = convert_firm_planned_order(&pool, firm_planned_order).await?;
     let converted = OrderRef::WorkOrder(ExtKey(wo.order_id.to_string()));
     let data = job.read().await?;
     assert_eq!(
@@ -478,7 +478,8 @@ async fn firm_planned_order_line_follows_its_bom_operation_into_the_work_order(
     let firm_planned_order = job.firm(planned_order).await?;
     // A later run sees the firmed line and pegs it directly.
     let component: Uuid = sqlx::query_scalar(
-        "INSERT INTO mrp_commitment_line (id, commitment_id, line_number, line_kind, item_id,
+        "INSERT INTO mrp_firm_planned_order_line
+             (id, firm_planned_order_id, line_number, line_type, item_id,
              site_location_id, demand_pool_id, bom_operation_line_id, quantity, need_date)
          VALUES (uuidv7(), $1, 1, 'component', $2, $3, $4, $5, 1, '2026-01-05') RETURNING id",
     )
@@ -490,7 +491,7 @@ async fn firm_planned_order_line_follows_its_bom_operation_into_the_work_order(
     .fetch_one(&pool)
     .await?;
     job.run = sqlx::query_scalar(
-        "INSERT INTO mrp_run (id, admission_seq, base_acceptance_seq, status, engine_version,
+        "INSERT INTO mrp_run (id, admission_seq, base_firming_seq, status, engine_version,
              snapshot_at, calc_horizon_date)
          VALUES (uuidv7(), 2, 1, 'running', 'test', $1, '2026-02-01') RETURNING id",
     )
@@ -501,9 +502,9 @@ async fn firm_planned_order_line_follows_its_bom_operation_into_the_work_order(
         "INSERT INTO mrp_requirement (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
              demand_type, demand_id, enables_supply_type, enables_supply_id, need_date,
              required_qty, uncovered_qty)
-         SELECT uuidv7(), $1, item_id, site_location_id, demand_pool_id, 'commitment_line',
-                id, 'commitment', commitment_id, need_date, 1, 1
-         FROM mrp_commitment_line WHERE id = $2 ORDER BY id",
+         SELECT uuidv7(), $1, item_id, site_location_id, demand_pool_id, 'firm_planned_order_line',
+                id, 'firm_planned_order', firm_planned_order_id, need_date, 1, 1
+         FROM mrp_firm_planned_order_line WHERE id = $2 ORDER BY id",
     )
     .bind(job.run)
     .bind(component)
@@ -511,7 +512,7 @@ async fn firm_planned_order_line_follows_its_bom_operation_into_the_work_order(
     .await?;
     job.peg(
         job.requirement(0).await?,
-        "commitment",
+        "firm_planned_order",
         Some(firm_planned_order),
         None,
         true,
@@ -519,7 +520,7 @@ async fn firm_planned_order_line_follows_its_bom_operation_into_the_work_order(
     .await?;
     for converted in [false, true] {
         if converted {
-            convert_commitment(&pool, firm_planned_order).await?;
+            convert_firm_planned_order(&pool, firm_planned_order).await?;
         }
         let data = job.read().await?;
         assert!(data.warnings.is_empty());

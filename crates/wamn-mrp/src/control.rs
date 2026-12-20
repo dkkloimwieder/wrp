@@ -1,7 +1,7 @@
 //! Admission and lifecycle of planning runs (MRP sections 3.2, 3.3 and 4.5).
 //!
 //! A session lock spans the authoritative run. The shorter admission transaction
-//! locks the control row first, leaving acceptance free to proceed during planning.
+//! locks the control row first, leaving firming free to proceed during planning.
 
 use sqlx::{Connection, PgConnection, PgPool};
 use tokio::sync::Mutex;
@@ -14,7 +14,7 @@ const AUTHORITATIVE_LOCK: i64 = i64::from_be_bytes(*b"WAMN-MRP");
 
 /// Whether the run competes for publication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunKind {
+pub enum RunType {
     /// A consolidated run eligible for publication.
     Authoritative,
     /// An independent run, optionally scoped to a subsidiary.
@@ -26,7 +26,7 @@ pub enum RunKind {
 pub enum PublishOutcome {
     /// The run is now the authoritative plan.
     Published,
-    /// A newer publication or a different acceptance counter prevented publication.
+    /// A newer publication or a different firming counter prevented publication.
     Stale,
 }
 
@@ -36,7 +36,7 @@ pub struct RunOptions {
     /// Snapshot parameters, including the planning instant.
     pub extract: ExtractOptions,
     /// Admission and publication policy.
-    pub kind: RunKind,
+    pub run_type: RunType,
     /// Destination for the retained snapshot document, if requested.
     pub snapshot_uri: Option<String>,
 }
@@ -123,7 +123,7 @@ pub async fn set_planning_timezone(pool: &PgPool, name: &str) -> Result<(), Erro
 /// Rejects scoped authoritative runs, invalid horizons or timezones, and database failures.
 /// Authoritative admission also fails while another run or timezone change holds the lock.
 pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Error> {
-    let simulation = options.kind == RunKind::Simulation;
+    let simulation = options.run_type == RunType::Simulation;
     let extract = &options.extract;
     if !simulation && extract.scope_subsidiary_id.is_some() {
         return Err(error::invalid_run_scope());
@@ -148,9 +148,9 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
     }
 
     let mut tx = conn.begin().await?;
-    let (admission_seq, base_acceptance_seq, timezone) = if simulation {
+    let (admission_seq, base_firming_seq, timezone) = if simulation {
         sqlx::query_as(
-            "SELECT 0::bigint, last_acceptance_seq, planning_timezone
+            "SELECT 0::bigint, last_firming_seq, planning_timezone
              FROM mrp_planning_control WHERE singleton_key",
         )
         .fetch_one(&mut *tx)
@@ -162,7 +162,7 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
     let run_id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO mrp_run
-            (id, subsidiary_id, admission_seq, base_acceptance_seq, status, engine_version,
+            (id, subsidiary_id, admission_seq, base_firming_seq, status, engine_version,
              snapshot_at, display_horizon_days, calc_horizon_date, forecast_scenario, simulation)
          VALUES ($1, $2, $3, $4, 'running', $5, $6, $7,
                  ($6::timestamptz AT TIME ZONE $8::text)::date + $7, $9, $10)",
@@ -170,7 +170,7 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
     .bind(run_id)
     .bind(extract.scope_subsidiary_id)
     .bind(admission_seq)
-    .bind(base_acceptance_seq)
+    .bind(base_firming_seq)
     .bind(env!("CARGO_PKG_VERSION"))
     .bind(extract.snapshot_at)
     .bind(days)
@@ -201,7 +201,7 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
 async fn admit_authoritative(db: &mut PgConnection) -> Result<(i64, i64, String), Error> {
     let admission = sqlx::query_as(
         "UPDATE mrp_planning_control SET next_admission_seq = next_admission_seq + 1
-         WHERE singleton_key RETURNING next_admission_seq, last_acceptance_seq, planning_timezone",
+         WHERE singleton_key RETURNING next_admission_seq, last_firming_seq, planning_timezone",
     )
     .fetch_one(&mut *db)
     .await?;
@@ -228,12 +228,12 @@ pub(crate) struct LockedRun {
     status: String,
     simulation: bool,
     admission_seq: i64,
-    base_acceptance_seq: i64,
+    base_firming_seq: i64,
 }
 
 pub(crate) async fn lock_running(db: &mut PgConnection, id: Uuid) -> Result<LockedRun, Error> {
     let row: LockedRun = sqlx::query_as(
-        "SELECT status, simulation, admission_seq, base_acceptance_seq
+        "SELECT status, simulation, admission_seq, base_firming_seq
          FROM mrp_run WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
@@ -280,11 +280,11 @@ pub(crate) async fn record_snapshot(
     }
     write()?;
     sqlx::query(
-        "UPDATE mrp_run SET base_acceptance_seq = $2, calc_horizon_date = $3, snapshot_uri = $4
+        "UPDATE mrp_run SET base_firming_seq = $2, calc_horizon_date = $3, snapshot_uri = $4
          WHERE id = $1",
     )
     .bind(run.run_id)
-    .bind(extracted.base_acceptance_seq)
+    .bind(extracted.base_firming_seq)
     .bind(extracted.snapshot.calc_horizon_date)
     .bind(&run.options.snapshot_uri)
     .execute(&mut *tx)
@@ -333,8 +333,8 @@ async fn lock_for_completion(
     run: &mut RunHandle,
 ) -> Result<LockedRun, Error> {
     let row = lock_running(db, run.run_id).await?;
-    if row.simulation != (run.options.kind == RunKind::Simulation) {
-        return Err(error::wrong_run_kind(run.run_id, run.options.kind));
+    if row.simulation != (run.options.run_type == RunType::Simulation) {
+        return Err(error::wrong_run_type(run.run_id, run.options.run_type));
     }
     // Persisted includes a committed metadata update, even for an empty plan.
     if *run.stage.get_mut() != RunStage::Persisted {
@@ -361,18 +361,18 @@ async fn finish(db: &mut PgConnection, id: Uuid, status: &str) -> Result<(), Err
 ///
 /// Rejects simulations, missing or finished runs, incomplete runs and database failures.
 pub async fn publish(pool: &PgPool, run: &mut RunHandle) -> Result<PublishOutcome, Error> {
-    if run.options.kind != RunKind::Authoritative {
-        return Err(error::wrong_run_kind(run.run_id, RunKind::Authoritative));
+    if run.options.run_type != RunType::Authoritative {
+        return Err(error::wrong_run_type(run.run_id, RunType::Authoritative));
     }
     let mut tx = pool.begin().await?;
-    let (prior, published, accepted): (Option<Uuid>, i64, i64) = sqlx::query_as(
-        "SELECT authoritative_run_id, published_admission_seq, last_acceptance_seq
+    let (prior, published, last_firming_seq): (Option<Uuid>, i64, i64) = sqlx::query_as(
+        "SELECT authoritative_run_id, published_admission_seq, last_firming_seq
          FROM mrp_planning_control WHERE singleton_key FOR UPDATE",
     )
     .fetch_one(&mut *tx)
     .await?;
     let row = lock_for_completion(&mut tx, run).await?;
-    let outcome = if row.admission_seq > published && row.base_acceptance_seq == accepted {
+    let outcome = if row.admission_seq > published && row.base_firming_seq == last_firming_seq {
         sqlx::query(
             "UPDATE mrp_planning_control SET authoritative_run_id = $1, published_admission_seq = $2
              WHERE singleton_key RETURNING singleton_key",
@@ -407,8 +407,8 @@ pub async fn publish(pool: &PgPool, run: &mut RunHandle) -> Result<PublishOutcom
 ///
 /// Rejects authoritative runs, missing or finished runs, incomplete runs and database failures.
 pub async fn complete_simulation(pool: &PgPool, run: &mut RunHandle) -> Result<(), Error> {
-    if run.options.kind != RunKind::Simulation {
-        return Err(error::wrong_run_kind(run.run_id, RunKind::Simulation));
+    if run.options.run_type != RunType::Simulation {
+        return Err(error::wrong_run_type(run.run_id, RunType::Simulation));
     }
     let mut tx = pool.begin().await?;
     lock_for_completion(&mut tx, run).await?;

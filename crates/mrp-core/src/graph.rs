@@ -30,9 +30,10 @@ fn node(item: &ExtKey, site: &ExtKey) -> NodeKey {
 }
 
 pub(crate) fn intersects_horizon(source: &ItemSource, snapshot: &PlanningSnapshot) -> bool {
-    let start = snapshot.as_of_date;
+    let start = snapshot.snapshot_date;
     let end = snapshot.calc_horizon_date;
-    start.max(source.effective_at.unwrap_or(start)) <= end.min(source.expiration_at.unwrap_or(end))
+    start.max(source.effective_date.unwrap_or(start))
+        <= end.min(source.expiration_date.unwrap_or(end))
 }
 
 // Only a referenced key needs to be unambiguous. Keep duplicate rows from
@@ -527,8 +528,8 @@ mod tests {
             (Some(day(181)), None, true, false),
             (None, None, false, false),
         ] {
-            snapshot.sources[0].effective_at = start;
-            snapshot.sources[0].expiration_at = end;
+            snapshot.sources[0].effective_date = start;
+            snapshot.sources[0].expiration_date = end;
             snapshot.sources[0].active = active;
             let graph = build(&snapshot)?;
             assert_eq!(

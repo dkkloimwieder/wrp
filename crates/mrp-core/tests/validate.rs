@@ -1,8 +1,8 @@
 //! Snapshot consistency at the public validation boundary.
 
 use mrp_core::{
-    DemandRef, EnabledSupply, ExtKey, LotSizingRule, NodeKey, OrderType, PlanError, PlanningMethod,
-    PlanningSnapshot, ProposalId, SupplyKind, SupplyRef,
+    DemandRef, EnabledSupply, ExtKey, LotSizingRule, NodeKey, OrderType, PlanError, PlannedOrderId,
+    PlanningMethod, PlanningSnapshot, SupplyRef, SupplyType,
     fixture::{SnapshotBuilder, day},
     validate,
 };
@@ -105,8 +105,8 @@ fn one_day_horizon_and_inclusive_source_dates() -> Result<(), PlanError> {
     let mut s = purchase();
     s.display_horizon_date = day(0);
     s.calc_horizon_date = day(0);
-    s.sources[0].effective_at = Some(day(0));
-    s.sources[0].expiration_at = Some(day(0));
+    s.sources[0].effective_date = Some(day(0));
+    s.sources[0].expiration_date = Some(day(0));
     validate(&s)
 }
 
@@ -118,7 +118,7 @@ macro_rules! duplicate_test {
             s.$rows.push(s.$rows[0].clone());
             let e = failure(&s);
             assert_eq!(
-                e.duplicate_key().map(|(kind, _)| kind),
+                e.duplicate_key().map(|(key_type, _)| key_type),
                 Some($entity),
                 "{e}"
             );
@@ -265,7 +265,7 @@ fn firmed_transfer_needs_a_known_dispatch_site() -> Result<(), PlanError> {
     f.buy(&item, 1);
     let calendar = f.calendar(31);
     let origin = f.site(&calendar);
-    f.commitment(&item, 2, 3, OrderType::Transfer);
+    f.firm_planned_order(&item, 2, 3, OrderType::Transfer);
     let mut s = f.build();
     s.supplies[0].src_site_location_id = Some(origin);
     validate(&s)?;
@@ -275,16 +275,16 @@ fn firmed_transfer_needs_a_known_dispatch_site() -> Result<(), PlanError> {
 }
 
 #[test]
-fn x4_retained_transfer_commitment_needs_origin_demand() -> Result<(), PlanError> {
-    check_retained_dispatch(SupplyKind::Commitment)
+fn x4_retained_firm_planned_transfer_order_needs_origin_demand() -> Result<(), PlanError> {
+    check_retained_dispatch(SupplyType::FirmPlannedOrder)
 }
 
 #[test]
 fn x4_retained_transfer_awaiting_dispatch_needs_origin_demand() -> Result<(), PlanError> {
-    check_retained_dispatch(SupplyKind::TransferAwaitingDispatch)
+    check_retained_dispatch(SupplyType::TransferAwaitingDispatch)
 }
 
-fn check_retained_dispatch(kind: SupplyKind) -> Result<(), PlanError> {
+fn check_retained_dispatch(supply_type: SupplyType) -> Result<(), PlanError> {
     let mut f = SnapshotBuilder::default();
     let pump = f.item("pump");
     let motor = f.item("motor");
@@ -298,9 +298,9 @@ fn check_retained_dispatch(kind: SupplyKind) -> Result<(), PlanError> {
     let job = f.work_order(&pump, 1, 2, 3, Some(1));
     f.hard_allocation(&job, &sale, 1);
     f.work_order_input(&job, &motor, 1, 2);
-    if kind == SupplyKind::Commitment {
-        let transfer = f.commitment(&motor, 1, 2, OrderType::Transfer);
-        f.commitment_line(&transfer, &origin, 1, 1);
+    if supply_type == SupplyType::FirmPlannedOrder {
+        let transfer = f.firm_planned_order(&motor, 1, 2, OrderType::Transfer);
+        f.firm_planned_order_line(&transfer, &origin, 1, 1);
     } else {
         f.transfer_awaiting_dispatch("line", &motor, &site, 1, 1, 2);
     }
@@ -428,9 +428,9 @@ fn rop_excludes_isolated_pools() {
 #[test]
 fn source_expiration_cannot_precede_start() {
     let mut s = purchase();
-    s.sources[0].effective_at = Some(day(0));
-    s.sources[0].expiration_at = Some(day(-1));
-    invalid(&s, "expiration_at");
+    s.sources[0].effective_date = Some(day(0));
+    s.sources[0].expiration_date = Some(day(-1));
+    invalid(&s, "expiration_date");
 }
 
 #[test]
@@ -534,7 +534,7 @@ fn lot_feasibility_only_applies_to_active_sources() -> Result<(), PlanError> {
     let mut s = purchase();
     let mut extra = s.sources[0].clone();
     extra.id = key("future");
-    extra.effective_at = Some(day(200));
+    extra.effective_date = Some(day(200));
     extra.order_multiple = Some(Decimal::TWO);
     extra.max_order_qty = Some(Decimal::ONE);
     s.sources.push(extra);
@@ -592,7 +592,7 @@ fn expired_make_alternative_needs_no_stock_rate_but_still_needs_feasible_lots()
     let mut s = assembly();
     let mut alternative = s.sources[0].clone();
     alternative.id = key("expired");
-    alternative.expiration_at = Some(day(-1));
+    alternative.expiration_date = Some(day(-1));
     alternative.parent_stock_rate = None;
     s.sources.push(alternative);
     validate(&s)?;
@@ -714,14 +714,14 @@ fn rop_requires_a_route_even_without_demand() -> Result<(), PlanError> {
 #[test]
 fn route_must_start_by_day_zero() {
     let mut s = purchase();
-    s.sources[0].effective_at = Some(day(1));
+    s.sources[0].effective_date = Some(day(1));
     assert!(failure(&s).is_missing_route());
 }
 
 #[test]
 fn route_must_cover_the_calculation_end() {
     let mut s = purchase();
-    s.sources[0].expiration_at = Some(day(179));
+    s.sources[0].expiration_date = Some(day(179));
     assert!(failure(&s).is_missing_route());
 }
 
@@ -742,8 +742,8 @@ fn partial_alternative_overlapping_either_boundary_or_the_interior_is_ambiguous(
         let mut s = purchase();
         let mut alternative = s.sources[0].clone();
         alternative.id = key("partial");
-        alternative.effective_at = Some(day(start));
-        alternative.expiration_at = Some(day(end));
+        alternative.effective_date = Some(day(start));
+        alternative.expiration_date = Some(day(end));
         s.sources.push(alternative);
         for _ in 0..2 {
             assert!(failure(&s).is_ambiguous_route());
@@ -757,8 +757,8 @@ fn adjacent_partial_routes_cannot_be_combined() {
     let mut s = purchase();
     let mut second = s.sources[0].clone();
     second.id = key("successor");
-    s.sources[0].expiration_at = Some(day(90));
-    second.effective_at = Some(day(91));
+    s.sources[0].expiration_date = Some(day(90));
+    second.effective_date = Some(day(91));
     s.sources.push(second);
     assert!(failure(&s).is_ambiguous_route());
 }
@@ -768,7 +768,7 @@ fn ambiguity_precedes_production_checks_on_competing_routes() {
     let mut s = assembly();
     let mut alternative = s.sources[0].clone();
     alternative.id = key("partial");
-    alternative.expiration_at = Some(day(0));
+    alternative.expiration_date = Some(day(0));
     alternative.bom_revision_id = None;
     s.sources.push(alternative);
     assert!(failure(&s).is_ambiguous_route());
@@ -1000,7 +1000,7 @@ fn u2_sales_releases_and_forecasts_cannot_enable_a_job() {
 }
 
 #[test]
-fn enabled_supply_requires_matching_kind_and_id() {
+fn enabled_supply_requires_matching_type_and_id() {
     let mut s = transfer();
     s.demands[0].enables_supply = Some(EnabledSupply::TransferAwaitingDispatch(key("missing")));
     invalid(&s, "enables_supply");
@@ -1014,8 +1014,8 @@ fn linked_demands() -> PlanningSnapshot {
     f.buy(&input, 1);
     let job = f.work_order(&output, 1, 1, 2, Some(1));
     f.work_order_input(&job, &input, 2, 1);
-    let commitment = f.commitment(&output, 1, 2, OrderType::Work);
-    f.commitment_line(&commitment, &input, 2, 1);
+    let firm_planned_order = f.firm_planned_order(&output, 1, 2, OrderType::Work);
+    f.firm_planned_order_line(&firm_planned_order, &input, 2, 1);
     let calendar = f.calendar(31);
     let site = f.site(&calendar);
     let destination = f.item_at("coil", &site);
@@ -1029,7 +1029,7 @@ fn check_required_link(index: usize, wrong: usize) -> Result<(), PlanError> {
     validate(&s)?;
     s.demands[index].enables_supply = None;
     invalid(&s, "enables_supply");
-    // The target exists, but its kind cannot be enabled by this input.
+    // The target exists, but its type cannot be enabled by this input.
     s.demands[index].enables_supply = s.demands[wrong].enables_supply.clone();
     invalid(&s, "enables_supply");
     Ok(())
@@ -1041,7 +1041,7 @@ fn work_order_input_must_enable_work_order() -> Result<(), PlanError> {
 }
 
 #[test]
-fn commitment_line_must_enable_commitment() -> Result<(), PlanError> {
+fn firm_planned_order_line_must_enable_firm_planned_order() -> Result<(), PlanError> {
     check_required_link(1, 2)
 }
 
@@ -1053,42 +1053,42 @@ fn transfer_dispatch_must_enable_awaiting_leg() -> Result<(), PlanError> {
 #[test]
 fn planned_order_is_not_a_receipt() {
     let mut s = transfer();
-    s.supplies[0].kind = SupplyKind::PlannedOrder;
-    invalid(&s, "supply kind");
+    s.supplies[0].supply_type = SupplyType::PlannedOrder;
+    invalid(&s, "supply type");
 }
 
 #[test]
 fn inventory_must_use_stock_rows() {
     let mut s = transfer();
-    s.supplies[0].kind = SupplyKind::Inventory;
-    invalid(&s, "supply kind");
+    s.supplies[0].supply_type = SupplyType::Inventory;
+    invalid(&s, "supply type");
 }
 
 #[test]
 fn snapshot_excludes_planned_work_order_inputs() {
     let mut s = transfer();
-    s.demands[0].demand = DemandRef::PlannedWorkOrder(ProposalId(1));
+    s.demands[0].demand = DemandRef::PlannedWorkOrder(PlannedOrderId(1));
     invalid(&s, "demand type");
 }
 
 #[test]
 fn snapshot_excludes_planned_transfer_dispatches() {
     let mut s = transfer();
-    s.demands[0].demand = DemandRef::PlannedTransferOrder(ProposalId(1));
+    s.demands[0].demand = DemandRef::PlannedTransferOrder(PlannedOrderId(1));
     invalid(&s, "demand type");
 }
 
 #[test]
 fn demand_cannot_enable_a_planned_order() {
     let mut s = reservations();
-    s.demands[0].enables_supply = Some(EnabledSupply::PlannedOrder(ProposalId(1)));
+    s.demands[0].enables_supply = Some(EnabledSupply::PlannedOrder(PlannedOrderId(1)));
     invalid(&s, "enables_supply");
 }
 
 #[test]
 fn allocation_cannot_reserve_a_planned_order() {
     let mut s = reservations();
-    s.hard_allocations[0].supply = SupplyRef::Planned(ProposalId(1));
+    s.hard_allocations[0].supply = SupplyRef::Planned(PlannedOrderId(1));
     invalid(&s, "allocation supply");
 }
 
@@ -1106,7 +1106,7 @@ fn parent_must_be_an_existing_demand() -> Result<(), PlanError> {
 fn allocation_requires_existing_supply() {
     let mut s = reservations();
     s.hard_allocations[0].supply = SupplyRef::External {
-        kind: SupplyKind::WorkOrder,
+        supply_type: SupplyType::WorkOrder,
         id: s.supplies[0].id.clone(),
     };
     invalid(&s, "allocation supply");
@@ -1173,7 +1173,7 @@ fn split_portions_cannot_exceed_one_receipt() {
 }
 
 #[test]
-fn reservations_across_supply_kinds_cannot_exceed_demand() {
+fn reservations_across_supply_types_cannot_exceed_demand() {
     let mut s = reservations();
     s.demands[0].quantity = Decimal::from(4);
     invalid(&s, "demand allocation total");

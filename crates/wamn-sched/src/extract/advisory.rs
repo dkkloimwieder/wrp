@@ -39,13 +39,14 @@ pub(super) async fn load(
         "WITH advisory AS (
              SELECT 'firm_planned_order' AS order_type, id, item_id, site_location_id, demand_pool_id,
                     release_date, receipt_date, quantity, bom_revision_id
-             FROM mrp_commitment WHERE status = 'firmed' AND order_type = 'work'
+             FROM mrp_firm_planned_order WHERE status = 'firmed' AND order_type = 'work'
              UNION ALL
              SELECT 'planned', id, item_id, site_location_id, demand_pool_id,
                     release_date, receipt_date, quantity, bom_revision_id
              FROM mrp_planned_order p
              WHERE mrp_run_id = $1 AND order_type = 'work'
-               AND NOT EXISTS (SELECT 1 FROM mrp_commitment c WHERE c.origin_proposal_id = p.id)
+               AND NOT EXISTS (SELECT 1 FROM mrp_firm_planned_order c
+                               WHERE c.origin_planned_order_id = p.id)
          )
          SELECT a.*, i.number AS item_number, l.number AS site_number, p.number AS pool_number,
                 a.receipt_date::timestamp AT TIME ZONE $2::text AS due_at

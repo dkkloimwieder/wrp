@@ -8,7 +8,7 @@ use common::allocation::{Demand, Supply};
 use common::planning::Policy;
 use common::{Fixture, snapshot_at};
 use mrp_core::fixture::{SnapshotBuilder, normalize};
-use mrp_core::{PlanError, SupplyKind, plan};
+use mrp_core::{PlanError, SupplyType, plan};
 use rust_decimal::Decimal;
 use sqlx::PgPool;
 use wamn_mrp::{ExtractOptions, Extracted, extract, snapshot_file};
@@ -57,20 +57,26 @@ async fn extracted_snapshot_replays_the_same_plan_and_writes_identical_bytes(
     dest.transfer_line(transfer, 1, assembly, 6, 1, 0).await?;
     let so = dest.sales_order("so").await?;
     dest.sales_line(so, 1, assembly, 8, 0, 8).await?;
-    sqlx::query("UPDATE mrp_planning_control SET last_acceptance_seq = 4294967301")
+    sqlx::query("UPDATE mrp_planning_control SET last_firming_seq = 4294967301")
         .execute(&pool)
         .await?;
 
     let options = ExtractOptions::new(snapshot_at());
     let first = extract(&pool, &options).await?;
     assert_eq!(first.snapshot.hard_allocations.len(), 1);
-    for kind in [
-        SupplyKind::PurchaseOrderLineRelease,
-        SupplyKind::WorkOrder,
-        SupplyKind::TransferInTransit,
-        SupplyKind::TransferAwaitingDispatch,
+    for supply_type in [
+        SupplyType::PurchaseOrderLineRelease,
+        SupplyType::WorkOrder,
+        SupplyType::TransferInTransit,
+        SupplyType::TransferAwaitingDispatch,
     ] {
-        assert!(first.snapshot.supplies.iter().any(|s| s.kind == kind));
+        assert!(
+            first
+                .snapshot
+                .supplies
+                .iter()
+                .any(|s| s.supply_type == supply_type)
+        );
     }
 
     let mut file = tempfile::tempfile()?;
@@ -78,8 +84,8 @@ async fn extracted_snapshot_replays_the_same_plan_and_writes_identical_bytes(
     file.rewind()?;
     let (replay, restored) = snapshot_file::replay(&mut file)?;
     assert_eq!(replay.snapshot, first.snapshot);
-    assert_eq!(replay.base_acceptance_seq, 4_294_967_301);
-    assert_eq!(replay.base_acceptance_seq, first.base_acceptance_seq);
+    assert_eq!(replay.base_firming_seq, 4_294_967_301);
+    assert_eq!(replay.base_firming_seq, first.base_firming_seq);
     let original = plan(&first.snapshot)?;
     assert!(!original.planned_orders.is_empty());
     assert!(!original.peggings.is_empty());
@@ -103,7 +109,7 @@ fn replay_preserves_the_missing_route_error() -> TestResult {
     builder.sale(&part, 1, 1);
     let input = Extracted {
         snapshot: builder.build(),
-        base_acceptance_seq: 0,
+        base_firming_seq: 0,
         warnings: Vec::new(),
     };
     let mut bytes = Vec::new();
@@ -135,7 +141,7 @@ fn replay_preserves_fulfilled_sales_and_residual_forecast() -> TestResult {
     snapshot.demands[1].durable_key = "forecast:baseline/2026-01-06".into();
     let input = Extracted {
         snapshot,
-        base_acceptance_seq: 0,
+        base_firming_seq: 0,
         warnings: Vec::new(),
     };
     let mut bytes = Vec::new();
@@ -162,7 +168,7 @@ fn version_one_preserves_exact_quantities_and_dates_and_omits_warnings() -> Test
     snapshot.demands[0].need_date = date;
     let input = Extracted {
         snapshot,
-        base_acceptance_seq: 17,
+        base_firming_seq: 17,
         warnings: vec!["extraction diagnostic".into()],
     };
     let mut bytes = Vec::new();
@@ -172,7 +178,7 @@ fn version_one_preserves_exact_quantities_and_dates_and_omits_warnings() -> Test
         document,
         serde_json::json!({
             "format_version": 1,
-            "base_acceptance_seq": 17,
+            "base_firming_seq": 17,
             "snapshot": input.snapshot,
         })
     );
@@ -193,7 +199,7 @@ fn rejects_json_numbers_for_decimal_quantities() -> TestResult {
     builder.sale(&part, Decimal::new(999_999_999_999_999_999, 6), 1);
     let input = Extracted {
         snapshot: builder.build(),
-        base_acceptance_seq: 0,
+        base_firming_seq: 0,
         warnings: Vec::new(),
     };
     let mut bytes = Vec::new();
@@ -223,8 +229,8 @@ fn malformed_json_and_incomplete_documents_are_rejected() {
     for input in [
         "{",
         "{}",
-        r#"{"format_version":1,"base_acceptance_seq":0}"#,
-        r#"{"format_version":1,"base_acceptance_seq":0,"snapshot":{}}"#,
+        r#"{"format_version":1,"base_firming_seq":0}"#,
+        r#"{"format_version":1,"base_firming_seq":0,"snapshot":{}}"#,
         r#"{"format_version":1,"format_version":2}"#,
     ] {
         assert!(
@@ -245,7 +251,7 @@ fn reader_and_writer_failures_are_reported_as_io_errors() {
     assert!(snapshot_file::read(BrokenReader).is_err_and(|e| e.is_snapshot_io()));
     let input = Extracted {
         snapshot: SnapshotBuilder::default().build(),
-        base_acceptance_seq: 0,
+        base_firming_seq: 0,
         warnings: Vec::new(),
     };
     let mut full = [0_u8; 0];

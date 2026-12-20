@@ -1,13 +1,13 @@
-//! Convert a firmed commitment to one operational order (section 4.5).
+//! Convert a firm planned order to one operational order (section 4.5).
 //!
-//! The repository lock order is planning control first, then the commitment,
-//! even though section 4.5 names the commitment first.
+//! The repository lock order is planning control first, then the firm planned order,
+//! even though section 4.5 names the firm planned order first.
 //!
 //! Stand-in defaults
 //!
 //! - Purchase and work orders use the receiving site's subsidiary. Transfers
 //!   identify both sites and have no separate intercompany flag.
-//! - Standard orders and operations start open. Numbers use the commitment
+//! - Standard orders and operations start open. Numbers use the firm planned order
 //!   UUID with a type prefix and child line numbers. Issue dates use release.
 //! - Dates become local midnight in the planning timezone. Purchase lines
 //!   request and promise the receipt date. Work orders are due at planned end.
@@ -27,27 +27,27 @@ use crate::{Error, error, extract::key};
 /// A change in nominal availability at the receiving site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AvailabilityChange {
-    /// Availability frozen when the planner accepted the proposal.
-    pub frozen: NaiveDate,
+    /// Availability frozen when the planner firmed the planned order.
+    pub frozen_date: NaiveDate,
     /// Availability of the same physical receipt under the current policy and calendar.
-    pub operational: NaiveDate,
+    pub operational_date: NaiveDate,
 }
 
 /// A frozen input assigned to the first active operation without a matching BOM line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FallbackAssignment {
-    /// Identifier of the frozen commitment line.
-    pub commitment_line_id: Uuid,
+    /// Identifier of the frozen firm planned order line.
+    pub firm_planned_order_line_id: Uuid,
     /// Frozen line number preserved on the work order input.
     pub line_number: i32,
     /// Number of the work order operation that received the input.
     pub operation_number: i32,
 }
 
-/// The operational order associated with a commitment.
+/// The operational order associated with a firm planned order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvertedOrder {
-    /// Kind of operational document.
+    /// Type of operational document.
     pub order_type: OrderType,
     /// Order header identifier.
     pub order_id: Uuid,
@@ -59,18 +59,18 @@ pub struct ConvertedOrder {
     pub fallback_assignments: Vec<FallbackAssignment>,
 }
 
-/// Converts a firmed commitment once, returning the same order on retries.
+/// Converts a firm planned order once, returning the same order on retries.
 ///
 /// Only the creating call reports availability changes and fallback assignments.
 /// Retries return the stored order ID without reading current policies or inputs.
 ///
 /// # Errors
 ///
-/// Rejects unknown or cancelled commitments. A new conversion also requires
+/// Rejects unknown or cancelled firm planned orders. A new conversion also requires
 /// a valid timezone, receiving calendar, base units and operational catalog references.
-pub async fn convert_commitment(
+pub async fn convert_firm_planned_order(
     pool: &PgPool,
-    commitment_id: Uuid,
+    firm_planned_order_id: Uuid,
 ) -> Result<ConvertedOrder, Error> {
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
@@ -80,20 +80,21 @@ pub async fn convert_commitment(
     )
     .fetch_one(&mut *tx)
     .await?;
-    let (kind, status, converted): (String, String, Option<Uuid>) = sqlx::query_as(
-        "SELECT order_type, status, converted_order_id FROM mrp_commitment WHERE id = $1 FOR UPDATE",
+    let (order_type, status, converted): (String, String, Option<Uuid>) = sqlx::query_as(
+        "SELECT order_type, status, converted_order_id FROM mrp_firm_planned_order
+         WHERE id = $1 FOR UPDATE",
     )
-    .bind(commitment_id)
+    .bind(firm_planned_order_id)
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or_else(|| error::unknown("commitment", commitment_id))?;
-    let order_type = match kind.as_str() {
+    .ok_or_else(|| error::unknown("firm planned order", firm_planned_order_id))?;
+    let order_type = match order_type.as_str() {
         "purchase" => OrderType::Purchase,
         "work" => OrderType::Work,
         "transfer" => OrderType::Transfer,
-        _ => return Err(error::unknown("commitment order type", kind)),
+        _ => return Err(error::unknown("type of firm planned order", order_type)),
     };
-    // The commitment CHECK requires an order ID exactly when converted.
+    // The database requires an order ID exactly when the status is converted.
     if let Some(order_id) = converted {
         tx.commit().await?;
         return Ok(ConvertedOrder {
@@ -105,7 +106,7 @@ pub async fn convert_commitment(
         });
     }
     if status == "cancelled" {
-        return Err(error::cancelled_commitment(commitment_id));
+        return Err(error::cancelled_firm_planned_order(firm_planned_order_id));
     }
 
     // Transaction-local so that date casts cannot affect the next pool user.
@@ -119,23 +120,29 @@ pub async fn convert_commitment(
                 _ => Error::from(e),
             },
         )?;
-    let (uom, availability_change) = receipt_details(&mut tx, commitment_id).await?;
+    let (uom, availability_change) = receipt_details(&mut tx, firm_planned_order_id).await?;
     let (order_id, fallback_assignments) = match order_type {
-        OrderType::Purchase => (purchase(&mut tx, commitment_id, uom).await?, Vec::new()),
-        OrderType::Work => work(&mut tx, commitment_id, uom).await?,
-        OrderType::Transfer => (transfer(&mut tx, commitment_id, uom).await?, Vec::new()),
+        OrderType::Purchase => (
+            purchase(&mut tx, firm_planned_order_id, uom).await?,
+            Vec::new(),
+        ),
+        OrderType::Work => work(&mut tx, firm_planned_order_id, uom).await?,
+        OrderType::Transfer => (
+            transfer(&mut tx, firm_planned_order_id, uom).await?,
+            Vec::new(),
+        ),
     };
     sqlx::query(
-        "UPDATE mrp_commitment SET status = 'converted', converted_order_id = $2
+        "UPDATE mrp_firm_planned_order SET status = 'converted', converted_order_id = $2
          WHERE id = $1 AND status = 'firmed' RETURNING id",
     )
-    .bind(commitment_id)
+    .bind(firm_planned_order_id)
     .bind(order_id)
     .fetch_one(&mut *tx)
     .await?;
     sqlx::query(
-        "UPDATE mrp_planning_control SET last_acceptance_seq = last_acceptance_seq + 1
-         WHERE singleton_key RETURNING last_acceptance_seq",
+        "UPDATE mrp_planning_control SET last_firming_seq = last_firming_seq + 1
+         WHERE singleton_key RETURNING last_firming_seq",
     )
     .fetch_one(&mut *tx)
     .await?;
@@ -172,7 +179,7 @@ async fn receipt_details(
                 cal.id AS calendar_id, cal.workday_mask,
                 ARRAY(SELECT (e.exception_date, e.working_day) FROM calendar_exception e
                       WHERE e.calendar_id = cal.id) AS exceptions
-         FROM mrp_commitment c JOIN item i ON i.id = c.item_id
+         FROM mrp_firm_planned_order c JOIN item i ON i.id = c.item_id
          JOIN unit_of_measure u ON u.uom_type_id = i.uom_type_id AND u.base AND u.active
          LEFT JOIN item_planning_policy p ON p.item_id = c.item_id AND p.site_location_id = c.site_location_id
          LEFT JOIN location_calendar lc ON lc.site_location_id = c.site_location_id
@@ -193,12 +200,12 @@ async fn receipt_details(
     };
     let days = u32::try_from(row.gr_processing_days)
         .map_err(|_| error::unknown("gr_processing_days", row.gr_processing_days))?;
-    let operational = schedule::add_gr_days(&Calendar::new(&calendar), row.receipt_date, days)
+    let operational_date = schedule::add_gr_days(&Calendar::new(&calendar), row.receipt_date, days)
         .map_err(error::receipt_schedule)?;
-    let frozen = row.available_date;
-    let change = (operational != frozen).then_some(AvailabilityChange {
-        frozen,
-        operational,
+    let frozen_date = row.available_date;
+    let change = (operational_date != frozen_date).then_some(AvailabilityChange {
+        frozen_date,
+        operational_date,
     });
     Ok((row.uom_id, change))
 }
@@ -211,7 +218,7 @@ async fn purchase(db: &mut PgConnection, id: Uuid, uom: Uuid) -> sqlx::Result<Uu
              SELECT 'PO-' || c.id, s.subsidiary_id, s.id, c.vendor_id, c.release_date,
                     (SELECT id FROM purchase_order_type WHERE code = 'standard'),
                     (SELECT id FROM purchase_order_status WHERE code = 'open')
-             FROM mrp_commitment c JOIN location s ON s.id = c.site_location_id
+             FROM mrp_firm_planned_order c JOIN location s ON s.id = c.site_location_id
              WHERE c.id = $1 RETURNING id, number
          )
          INSERT INTO purchase_order_line
@@ -220,7 +227,7 @@ async fn purchase(db: &mut PgConnection, id: Uuid, uom: Uuid) -> sqlx::Result<Uu
          SELECT h.id, 1, h.number || '-1', c.item_id, c.demand_pool_id, $2,
                 c.quantity, c.receipt_date, c.receipt_date,
                 (SELECT id FROM purchase_order_line_status WHERE code = 'open')
-         FROM header h CROSS JOIN mrp_commitment c WHERE c.id = $1
+         FROM header h CROSS JOIN mrp_firm_planned_order c WHERE c.id = $1
          RETURNING purchase_order_id",
     )
     .bind(id)
@@ -238,14 +245,14 @@ async fn transfer(db: &mut PgConnection, id: Uuid, uom: Uuid) -> sqlx::Result<Uu
              SELECT 'TO-' || id, src_site_location_id, site_location_id, release_date, receipt_date,
                     release_date, (SELECT id FROM transfer_order_type WHERE code = 'standard'),
                     (SELECT id FROM transfer_order_status WHERE code = 'open')
-             FROM mrp_commitment WHERE id = $1 RETURNING id, number
+             FROM mrp_firm_planned_order WHERE id = $1 RETURNING id, number
          )
          INSERT INTO transfer_order_line
              (transfer_order_id, line_number, number, item_id, demand_pool_id, uom_id,
               quantity, status_id)
          SELECT h.id, 1, h.number || '-1', c.item_id, c.demand_pool_id, $2, c.quantity,
                 (SELECT id FROM transfer_order_line_status WHERE code = 'open')
-         FROM header h CROSS JOIN mrp_commitment c WHERE c.id = $1
+         FROM header h CROSS JOIN mrp_firm_planned_order c WHERE c.id = $1
          RETURNING transfer_order_id",
     )
     .bind(id)
@@ -262,7 +269,7 @@ async fn work(
     // The header FK permits historical orders to retain a deactivated association.
     // New generation needs approval to remain active through commit.
     sqlx::query(
-        "SELECT b.active FROM bom_site b JOIN mrp_commitment c
+        "SELECT b.active FROM bom_site b JOIN mrp_firm_planned_order c
            ON c.bom_id = b.bom_id AND c.site_location_id = b.site_location_id
          WHERE c.id = $1 AND b.active FOR UPDATE OF b",
     )
@@ -281,7 +288,7 @@ async fn work(
                 c.receipt_date, c.release_date,
                 (SELECT id FROM work_order_type WHERE code = 'standard'),
                 (SELECT id FROM work_order_status WHERE code = 'open')
-         FROM mrp_commitment c JOIN location s ON s.id = c.site_location_id
+         FROM mrp_firm_planned_order c JOIN location s ON s.id = c.site_location_id
          WHERE c.id = $1 RETURNING id",
     )
     .bind(id)
@@ -312,10 +319,10 @@ async fn copy_operations(
              SELECT l.*, b.id AS source_line_id,
                     coalesce(b.bom_operation_id,
                              (SELECT id FROM route ORDER BY line_number LIMIT 1)) AS operation_id
-             FROM mrp_commitment_line l
+             FROM mrp_firm_planned_order_line l
              LEFT JOIN (bom_operation_line b JOIN route r ON r.id = b.bom_operation_id)
                ON b.id = l.bom_operation_line_id
-             WHERE l.commitment_id = $1 AND l.line_kind = 'component'
+             WHERE l.firm_planned_order_id = $1 AND l.line_type = 'component'
          ), operations AS (
              INSERT INTO work_order_operation
                  (work_order_id, line_number, number, bom_operation_id, optional,
@@ -364,8 +371,8 @@ async fn copy_operations(
     Ok(assignments
         .into_iter()
         .map(
-            |(commitment_line_id, line_number, operation_number)| FallbackAssignment {
-                commitment_line_id,
+            |(firm_planned_order_line_id, line_number, operation_number)| FallbackAssignment {
+                firm_planned_order_line_id,
                 line_number,
                 operation_number,
             },

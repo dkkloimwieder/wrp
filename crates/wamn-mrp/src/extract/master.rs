@@ -143,8 +143,8 @@ async fn sources(db: &mut PgConnection, timezone: &str) -> Result<Vec<ItemSource
                 c.id AS vendor_calendar_id, s.bom_id, s.src_site_location_id,
                 CASE WHEN s.source_type = 'make' AND i.stock_uom_id IS NULL THEN 1
                      ELSE stock.conversion_rate END AS parent_stock_rate,
-                (s.effective_at AT TIME ZONE $1::text)::date AS effective_at,
-                (s.expiration_at AT TIME ZONE $1::text)::date AS expiration_at,
+                (s.effective_at AT TIME ZONE $1::text)::date AS effective_date,
+                (s.expiration_at AT TIME ZONE $1::text)::date AS expiration_date,
                 s.lead_time_days, s.min_order_qty, s.max_order_qty, s.order_multiple
          FROM item_source s JOIN item i ON i.id = s.item_id
          LEFT JOIN unit_of_measure stock ON s.source_type = 'make' AND stock.id = i.stock_uom_id
@@ -175,8 +175,8 @@ async fn sources(db: &mut PgConnection, timezone: &str) -> Result<Vec<ItemSource
                 bom_revision_id: None,
                 parent_stock_rate: row.try_get("parent_stock_rate")?,
                 src_site_location_id: optional_key("src_site_location_id")?,
-                effective_at: row.try_get("effective_at")?,
-                expiration_at: row.try_get("expiration_at")?,
+                effective_date: row.try_get("effective_date")?,
+                expiration_date: row.try_get("expiration_date")?,
                 lead_time_days: days("lead_time_days", row.try_get("lead_time_days")?)?,
                 min_order_qty: row.try_get("min_order_qty")?,
                 max_order_qty: row.try_get("max_order_qty")?,
@@ -193,8 +193,8 @@ struct Candidate {
     id: Uuid,
     bom_id: Uuid,
     site_location_id: Uuid,
-    effective: Option<NaiveDate>,
-    expiration: Option<NaiveDate>,
+    effective_date: Option<NaiveDate>,
+    expiration_date: Option<NaiveDate>,
 }
 
 async fn candidates(
@@ -204,8 +204,8 @@ async fn candidates(
 ) -> Result<BTreeMap<ExtKey, Vec<Candidate>>, Error> {
     let rows = sqlx::query_as::<_, Candidate>(
         "SELECT s.id AS source_id, r.id, r.bom_id, r.site_location_id,
-                (r.effective_at AT TIME ZONE $1::text)::date AS effective,
-                (r.expiration_at AT TIME ZONE $1::text)::date AS expiration
+                (r.effective_at AT TIME ZONE $1::text)::date AS effective_date,
+                (r.expiration_at AT TIME ZONE $1::text)::date AS expiration_date
          FROM item_source s
          JOIN bom_item i ON i.bom_id = s.bom_id AND i.item_id = s.item_id
          JOIN bom_site b ON b.bom_id = s.bom_id AND b.site_location_id = s.site_location_id
@@ -235,11 +235,11 @@ async fn candidates(
 fn select(rows: &[Candidate], start: NaiveDate, end: NaiveDate) -> Option<&Candidate> {
     let mut intersecting = rows
         .iter()
-        .filter(|r| r.effective.is_none_or(|date| date <= end));
+        .filter(|r| r.effective_date.is_none_or(|date| date <= end));
     let revision = intersecting.next()?;
     if intersecting.next().is_some()
-        || revision.effective.is_some_and(|date| date > start)
-        || revision.expiration.is_some_and(|date| date < end)
+        || revision.effective_date.is_some_and(|date| date > start)
+        || revision.expiration_date.is_some_and(|date| date < end)
     {
         return None;
     }
@@ -251,7 +251,7 @@ pub(super) async fn load_routes(
     timezone: &str,
     snapshot: &mut PlanningSnapshot,
 ) -> Result<(), Error> {
-    let start = snapshot.as_of_date;
+    let start = snapshot.snapshot_date;
     snapshot.sources = sources(db, timezone).await?;
     let candidates = candidates(db, timezone, start).await?;
     let mut revisions = BTreeMap::new();
@@ -276,17 +276,17 @@ pub(super) async fn load_routes(
     // A legal route must already be effective on Day 0. Use those routes
     // provisionally to compute the horizon, then check the entire interval.
     // Keep unresolved sources for validation, but never follow their edges.
-    let deferred: Vec<_> = snapshot
+    let unresolved: Vec<_> = snapshot
         .sources
         .extract_if(.., |s| {
-            s.effective_at.is_some_and(|date| date > start)
-                || s.expiration_at.is_some_and(|date| date < start)
+            s.effective_date.is_some_and(|date| date > start)
+                || s.expiration_date.is_some_and(|date| date < start)
                 || (s.source_type == SourceType::Make && s.bom_revision_id.is_none())
         })
         .collect();
     snapshot.calc_horizon_date = horizon::calculate(snapshot)?;
-    if !deferred.is_empty() {
-        snapshot.sources.extend(deferred);
+    if !unresolved.is_empty() {
+        snapshot.sources.extend(unresolved);
         snapshot.sources.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     }
     let mut selected = BTreeSet::new();

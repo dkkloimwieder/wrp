@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::control::{self, PublishOutcome, RunHandle};
 use crate::persist::persist;
-use crate::{Error, Extracted, PersistSummary, RunKind, RunOptions, error, extract, snapshot_file};
+use crate::{Error, Extracted, PersistSummary, RunOptions, RunType, error, extract, snapshot_file};
 
 /// Committed outcome of a complete planning run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,7 +46,7 @@ pub struct RunOutcome {
 /// # Ok(()) }
 /// ```
 ///
-/// The snapshot and its acceptance counter come from the same extraction.
+/// The snapshot and its firming counter come from the same extraction.
 /// Callers cannot attach a different snapshot or change its counter.
 ///
 /// ```compile_fail
@@ -58,7 +58,7 @@ pub struct RunOutcome {
 ///
 /// ```compile_fail
 /// # async fn stale(pool: &sqlx::PgPool, handle: &mut wamn_mrp::RunHandle, mut old: wamn_mrp::Extracted) -> Result<(), wamn_mrp::Error> {
-/// old.base_acceptance_seq += 1;
+/// old.base_firming_seq += 1;
 /// wamn_mrp::update_after_extract(pool, handle, &old).await?;
 /// wamn_mrp::publish(pool, handle).await?;
 /// # Ok(()) }
@@ -82,12 +82,12 @@ async fn run_admitted(pool: &PgPool, handle: &mut RunHandle) -> Result<RunOutcom
     let extracted = extract_for_run(pool, handle).await?;
     let result = plan(&extracted.snapshot)?;
     let counts = persist(pool, handle, &result).await?;
-    let status = match handle.options().kind {
-        RunKind::Authoritative => match control::publish(pool, handle).await? {
+    let status = match handle.options().run_type {
+        RunType::Authoritative => match control::publish(pool, handle).await? {
             PublishOutcome::Published => RunStatus::Published,
             PublishOutcome::Stale => RunStatus::Stale,
         },
-        RunKind::Simulation => {
+        RunType::Simulation => {
             control::complete_simulation(pool, handle).await?;
             RunStatus::Completed
         }

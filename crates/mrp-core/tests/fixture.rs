@@ -2,9 +2,9 @@
 
 use chrono::{Datelike, Weekday};
 use mrp_core::{
-    Action, ActionMessage, ActionTarget, AllocationKind, DemandRef, EnabledSupply, ExtKey,
-    OrderType, Pegging, PlannedOrder, PlanningResult, ProposalId, ReqId, Requirement, SourceType,
-    SupplyKind, SupplyRef, TriggerKind,
+    ActionMessage, ActionTarget, ActionType, DemandRef, EnabledSupply, ExtKey, OrderType, Pegging,
+    PeggingType, PlannedOrder, PlannedOrderId, PlanningResult, ReqId, Requirement, SourceType,
+    SupplyRef, SupplyType, TriggerType,
     fixture::{SnapshotBuilder, day, normalize},
 };
 use rust_decimal::Decimal;
@@ -12,7 +12,7 @@ use rust_decimal::Decimal;
 #[test]
 fn default_snapshot_uses_calendar_days_across_weekends() {
     let snapshot = SnapshotBuilder::default().build();
-    assert_eq!(snapshot.as_of_date, day(0));
+    assert_eq!(snapshot.snapshot_date, day(0));
     assert_eq!(day(0).weekday(), Weekday::Mon);
     assert_eq!(day(-1).to_string(), "2026-01-04");
     assert_eq!(day(6).weekday(), Weekday::Sun);
@@ -144,10 +144,13 @@ fn only_the_undispatched_leg_needs_origin_stock() {
     assert_eq!(snapshot.sources[0].site_location_id, site);
     assert_eq!(snapshot.supplies[0].id, snapshot.supplies[1].id);
     assert_ne!(transit, waiting);
-    assert_eq!(snapshot.supplies[0].kind, SupplyKind::TransferInTransit);
     assert_eq!(
-        snapshot.supplies[1].kind,
-        SupplyKind::TransferAwaitingDispatch
+        snapshot.supplies[0].supply_type,
+        SupplyType::TransferInTransit
+    );
+    assert_eq!(
+        snapshot.supplies[1].supply_type,
+        SupplyType::TransferAwaitingDispatch
     );
     assert_eq!(snapshot.demands.len(), 1);
     let demand = &snapshot.demands[0];
@@ -209,8 +212,8 @@ fn existing_receipts_keep_their_own_inputs_and_dates() {
     let motor = f.item("motor");
     let job = f.work_order(&pump, 7, 0, 5, Some(5));
     let input = f.work_order_input(&job, &motor, 14, 1);
-    let firm = f.commitment(&pump, 1, 8, OrderType::Work);
-    let frozen = f.commitment_line(&firm, &motor, 2, 3);
+    let firm = f.firm_planned_order(&pump, 1, 8, OrderType::Work);
+    let frozen = f.firm_planned_order_line(&firm, &motor, 2, 3);
     f.po(&motor, 4, -1);
     f.po_release(&motor, 10, 1);
     let forecast = f.forecast(&pump, 8, 9);
@@ -218,11 +221,14 @@ fn existing_receipts_keep_their_own_inputs_and_dates() {
 
     let receipts = &snapshot.supplies;
     assert_eq!(receipts[0].remaining_run_days, Some(5));
-    assert_eq!(receipts[1].commitment_order_type, Some(OrderType::Work));
-    assert_eq!(receipts[2].kind, SupplyKind::PurchaseOrderLine);
+    assert_eq!(receipts[1].firm_planned_order_type, Some(OrderType::Work));
+    assert_eq!(receipts[2].supply_type, SupplyType::PurchaseOrderLine);
     assert_eq!(receipts[2].fixed_receipt_date, Some(day(-1)));
     assert_eq!(receipts[2].available_date, None);
-    assert_eq!(receipts[3].kind, SupplyKind::PurchaseOrderLineRelease);
+    assert_eq!(
+        receipts[3].supply_type,
+        SupplyType::PurchaseOrderLineRelease
+    );
     assert_eq!(receipts[3].available_date, Some(day(1)));
     let demands = &snapshot.demands;
     assert_eq!(demands[0].demand, input);
@@ -234,14 +240,14 @@ fn existing_receipts_keep_their_own_inputs_and_dates() {
     assert_eq!(demands[1].demand, frozen);
     assert_eq!(
         demands[1].enables_supply,
-        Some(EnabledSupply::Commitment(receipts[1].id.clone()))
+        Some(EnabledSupply::FirmPlannedOrder(receipts[1].id.clone()))
     );
     assert_eq!(demands[2].demand, forecast);
     assert_eq!(demands[2].enables_supply, None);
 }
 
 // A sales line needs a pump made from a motor. The motor arrives late.
-fn result([sale, input]: [ReqId; 2], [job, purchase]: [ProposalId; 2]) -> PlanningResult {
+fn result([sale, input]: [ReqId; 2], [job, purchase]: [PlannedOrderId; 2]) -> PlanningResult {
     let mut f = SnapshotBuilder::default();
     let pump = f.item("pump");
     let motor = f.item("motor");
@@ -263,7 +269,7 @@ fn result([sale, input]: [ReqId; 2], [job, purchase]: [ProposalId; 2]) -> Planni
         available_date: day(3),
         projected_available_date: Some(day(4)),
         past_due: false,
-        trigger_kind: TriggerKind::MrpShortage,
+        trigger_type: TriggerType::MrpShortage,
     };
     let buy = PlannedOrder {
         id: purchase,
@@ -309,13 +315,13 @@ fn result([sale, input]: [ReqId; 2], [job, purchase]: [ProposalId; 2]) -> Planni
     };
     let peg = Pegging {
         requirement_id: sale,
-        allocation_kind: AllocationKind::Soft,
+        pegging_type: PeggingType::Soft,
         allocation_line_id: None,
         supply: SupplyRef::Planned(job),
         effective_avail_date: Some(day(4)),
         supply_uncertain: false,
         pegged_qty: Decimal::ONE,
-        is_late: true,
+        late: true,
     };
     let input_peg = Pegging {
         requirement_id: input,
@@ -326,7 +332,7 @@ fn result([sale, input]: [ReqId; 2], [job, purchase]: [ProposalId; 2]) -> Planni
     let late = ActionMessage {
         node: motor,
         target: ActionTarget::Requirement(input),
-        action: Action::LateComponent,
+        action_type: ActionType::LateComponent,
         scheduled_date: Some(day(1)),
         suggested_date: None,
         scheduled_qty: Some(Decimal::ONE),
@@ -335,7 +341,7 @@ fn result([sale, input]: [ReqId; 2], [job, purchase]: [ProposalId; 2]) -> Planni
     };
     let release = ActionMessage {
         target: ActionTarget::PlannedOrder(purchase),
-        action: Action::PastDueRelease,
+        action_type: ActionType::PastDueRelease,
         scheduled_date: Some(day(-1)),
         reason: "Required release precedes Day 0".into(),
         ..late.clone()
@@ -350,8 +356,8 @@ fn result([sale, input]: [ReqId; 2], [job, purchase]: [ProposalId; 2]) -> Planni
 
 #[test]
 fn result_queries_select_only_matching_rows() {
-    let result = result([ReqId(1), ReqId(2)], [ProposalId(3), ProposalId(4)]);
-    let demand = DemandRef::PlannedWorkOrder(ProposalId(3));
+    let result = result([ReqId(1), ReqId(2)], [PlannedOrderId(3), PlannedOrderId(4)]);
+    let demand = DemandRef::PlannedWorkOrder(PlannedOrderId(3));
     let Some(input) = result.requirement(&demand) else {
         unreachable!("missing component")
     };
@@ -365,12 +371,14 @@ fn result_queries_select_only_matching_rows() {
         [&result.peggings[1]]
     );
     assert_eq!(
-        result.proposals(&input.node).collect::<Vec<_>>(),
+        result
+            .planned_orders_for_node(&input.node)
+            .collect::<Vec<_>>(),
         [&result.planned_orders[1]]
     );
     assert_eq!(
         result
-            .actions_by_kind(Action::PastDueRelease)
+            .actions_by_type(ActionType::PastDueRelease)
             .collect::<Vec<_>>(),
         [&result.actions[1]]
     );
@@ -378,8 +386,8 @@ fn result_queries_select_only_matching_rows() {
 
 #[test]
 fn component_lookup_does_not_choose_a_sibling_by_position() {
-    let mut plan = result([ReqId(1), ReqId(2)], [ProposalId(3), ProposalId(4)]);
-    let demand = DemandRef::PlannedWorkOrder(ProposalId(3));
+    let mut plan = result([ReqId(1), ReqId(2)], [PlannedOrderId(3), PlannedOrderId(4)]);
+    let demand = DemandRef::PlannedWorkOrder(PlannedOrderId(3));
     let second = ExtKey("second-line".into());
     plan.requirements.push(Requirement {
         id: ReqId(5),
@@ -399,28 +407,30 @@ fn component_lookup_does_not_choose_a_sibling_by_position() {
 
 #[test]
 fn item_query_includes_other_sites_and_pools_while_node_query_stays_local() {
-    let mut plan = result([ReqId(1), ReqId(2)], [ProposalId(3), ProposalId(4)]);
+    let mut plan = result([ReqId(1), ReqId(2)], [PlannedOrderId(3), PlannedOrderId(4)]);
     let local = plan.planned_orders[1].node.clone();
     let mut remote = plan.planned_orders[1].clone();
-    remote.id = ProposalId(5);
+    remote.id = PlannedOrderId(5);
     remote.node.site_location_id = ExtKey("remote".into());
     remote.node.demand_pool_id = ExtKey("project".into());
     plan.planned_orders.push(remote);
     assert_eq!(
-        plan.proposals(&local).map(|p| p.id).collect::<Vec<_>>(),
-        [ProposalId(4)]
-    );
-    assert_eq!(
-        plan.proposals_for_item(&local.item_id)
+        plan.planned_orders_for_node(&local)
             .map(|p| p.id)
             .collect::<Vec<_>>(),
-        [ProposalId(4), ProposalId(5)]
+        [PlannedOrderId(4)]
+    );
+    assert_eq!(
+        plan.planned_orders_for_item(&local.item_id)
+            .map(|p| p.id)
+            .collect::<Vec<_>>(),
+        [PlannedOrderId(4), PlannedOrderId(5)]
     );
 }
 
 #[test]
 fn normalization_ignores_vector_order_and_local_ids() {
-    let mut original = result([ReqId(1), ReqId(2)], [ProposalId(3), ProposalId(4)]);
+    let mut original = result([ReqId(1), ReqId(2)], [PlannedOrderId(3), PlannedOrderId(4)]);
     let expected = normalize(&original);
     original.planned_orders.reverse();
     original.requirements.reverse();
@@ -428,13 +438,16 @@ fn normalization_ignores_vector_order_and_local_ids() {
     original.actions.reverse();
     assert_eq!(normalize(&original), expected);
 
-    let renumbered = result([ReqId(88), ReqId(15)], [ProposalId(67), ProposalId(20)]);
+    let renumbered = result(
+        [ReqId(88), ReqId(15)],
+        [PlannedOrderId(67), PlannedOrderId(20)],
+    );
     assert_eq!(normalize(&renumbered), expected);
 }
 
 #[test]
 fn normalization_preserves_references_business_values_and_multiplicity() {
-    let original = result([ReqId(1), ReqId(2)], [ProposalId(3), ProposalId(4)]);
+    let original = result([ReqId(1), ReqId(2)], [PlannedOrderId(3), PlannedOrderId(4)]);
     let expected = normalize(&original);
     let mut changed = original.clone();
     changed.peggings[0].requirement_id = ReqId(2);
@@ -446,7 +459,7 @@ fn normalization_preserves_references_business_values_and_multiplicity() {
     changed.planned_orders[0].projected_available_date = None;
     assert_ne!(normalize(&changed), expected);
     changed = original.clone();
-    changed.actions[1].target = ActionTarget::PlannedOrder(ProposalId(3));
+    changed.actions[1].target = ActionTarget::PlannedOrder(PlannedOrderId(3));
     assert_ne!(normalize(&changed), expected);
     changed = original.clone();
     changed.peggings.push(original.peggings[0].clone());
@@ -454,8 +467,8 @@ fn normalization_preserves_references_business_values_and_multiplicity() {
 }
 
 // Two identical work orders each supply one customer and consume one motor.
-fn identical_jobs([first, second]: [ProposalId; 2]) -> PlanningResult {
-    let mut plan = result([ReqId(1), ReqId(2)], [first, ProposalId(4)]);
+fn identical_jobs([first, second]: [PlannedOrderId; 2]) -> PlanningResult {
+    let mut plan = result([ReqId(1), ReqId(2)], [first, PlannedOrderId(4)]);
     plan.planned_orders.push(PlannedOrder {
         id: second,
         ..plan.planned_orders[0].clone()
@@ -487,30 +500,30 @@ fn identical_jobs([first, second]: [ProposalId; 2]) -> PlanningResult {
 }
 
 #[test]
-fn identical_proposals_keep_their_own_pegs_and_components() {
-    let original = identical_jobs([ProposalId(3), ProposalId(5)]);
+fn identical_planned_orders_keep_their_own_pegs_and_components() {
+    let original = identical_jobs([PlannedOrderId(3), PlannedOrderId(5)]);
     let expected = normalize(&original);
-    let mut reordered = identical_jobs([ProposalId(90), ProposalId(10)]);
+    let mut reordered = identical_jobs([PlannedOrderId(90), PlannedOrderId(10)]);
     reordered.planned_orders.reverse();
     reordered.requirements.reverse();
     reordered.peggings.reverse();
     assert_eq!(normalize(&reordered), expected);
 
     let mut combined = original.clone();
-    combined.peggings[2].supply = SupplyRef::Planned(ProposalId(3));
+    combined.peggings[2].supply = SupplyRef::Planned(PlannedOrderId(3));
     assert_ne!(normalize(&combined), expected);
 
     let mut crossed = original;
-    crossed.requirements[1].demand = DemandRef::PlannedWorkOrder(ProposalId(5));
-    crossed.requirements[1].enables_supply = Some(EnabledSupply::PlannedOrder(ProposalId(5)));
-    crossed.requirements[3].demand = DemandRef::PlannedWorkOrder(ProposalId(3));
-    crossed.requirements[3].enables_supply = Some(EnabledSupply::PlannedOrder(ProposalId(3)));
+    crossed.requirements[1].demand = DemandRef::PlannedWorkOrder(PlannedOrderId(5));
+    crossed.requirements[1].enables_supply = Some(EnabledSupply::PlannedOrder(PlannedOrderId(5)));
+    crossed.requirements[3].demand = DemandRef::PlannedWorkOrder(PlannedOrderId(3));
+    crossed.requirements[3].enables_supply = Some(EnabledSupply::PlannedOrder(PlannedOrderId(3)));
     assert_ne!(normalize(&crossed), expected);
 }
 
 #[test]
 fn identical_jobs_and_identical_purchases_are_numbered_together() {
-    let mut plan = identical_jobs([ProposalId(3), ProposalId(5)]);
+    let mut plan = identical_jobs([PlannedOrderId(3), PlannedOrderId(5)]);
     // Both jobs serve the same sale and use separate but identical purchases.
     plan.requirements[0].required_qty = Decimal::TWO;
     plan.requirements[0].covered_late_qty = Decimal::TWO;
@@ -519,15 +532,15 @@ fn identical_jobs_and_identical_purchases_are_numbered_together() {
     plan.peggings[2].requirement_id = ReqId(1);
     plan.planned_orders[1].quantity = Decimal::ONE;
     plan.planned_orders.push(PlannedOrder {
-        id: ProposalId(6),
+        id: PlannedOrderId(6),
         ..plan.planned_orders[1].clone()
     });
-    plan.peggings[3].supply = SupplyRef::Planned(ProposalId(6));
+    plan.peggings[3].supply = SupplyRef::Planned(PlannedOrderId(6));
     let expected = normalize(&plan);
 
     // The two purchases are interchangeable. A shared purchase is different.
-    plan.peggings[3].supply = SupplyRef::Planned(ProposalId(4));
+    plan.peggings[3].supply = SupplyRef::Planned(PlannedOrderId(4));
     assert_ne!(normalize(&plan), expected);
-    plan.peggings[1].supply = SupplyRef::Planned(ProposalId(6));
+    plan.peggings[1].supply = SupplyRef::Planned(PlannedOrderId(6));
     assert_eq!(normalize(&plan), expected);
 }

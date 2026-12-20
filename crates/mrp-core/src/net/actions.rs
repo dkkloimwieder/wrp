@@ -4,8 +4,8 @@ use chrono::NaiveDate;
 
 use super::{UnassignedReceipt, state::PoolState};
 use crate::{
-    Action, ActionMessage, ActionTarget, ItemPlanningPolicy, PlannedOrder, Requirement, SupplyKind,
-    SupplyOccurrence,
+    ActionMessage, ActionTarget, ActionType, ItemPlanningPolicy, PlannedOrder, Requirement,
+    SupplyOccurrence, SupplyType,
 };
 
 /// Emit shortages and overdue releases. Leave receipt advice to propagation.
@@ -30,7 +30,7 @@ pub(super) fn run<'a>(
         actions.push(ActionMessage {
             node: row.node.clone(),
             target: ActionTarget::Requirement(row.id),
-            action: Action::Shortage,
+            action_type: ActionType::Shortage,
             scheduled_date: Some(row.need_date),
             suggested_date: None,
             scheduled_qty: Some(open),
@@ -42,7 +42,7 @@ pub(super) fn run<'a>(
         actions.push(ActionMessage {
             node: order.node.clone(),
             target: ActionTarget::PlannedOrder(order.id),
-            action: Action::PastDueRelease,
+            action_type: ActionType::PastDueRelease,
             scheduled_date: Some(order.required_release_date),
             suggested_date: Some(order.release_date),
             scheduled_qty: Some(order.quantity),
@@ -81,16 +81,16 @@ pub(super) fn run<'a>(
 /// Identifies an existing receipt in both netting and propagation messages.
 pub(crate) fn receipt_target(receipt: &SupplyOccurrence) -> ActionTarget {
     let id = receipt.id.clone();
-    match receipt.kind {
-        SupplyKind::PurchaseOrderLine => ActionTarget::PurchaseOrderLine(id),
-        SupplyKind::PurchaseOrderLineRelease => ActionTarget::PurchaseOrderLineRelease(id),
-        SupplyKind::WorkOrder => ActionTarget::WorkOrder(id),
-        SupplyKind::TransferInTransit | SupplyKind::TransferAwaitingDispatch => {
+    match receipt.supply_type {
+        SupplyType::PurchaseOrderLine => ActionTarget::PurchaseOrderLine(id),
+        SupplyType::PurchaseOrderLineRelease => ActionTarget::PurchaseOrderLineRelease(id),
+        SupplyType::WorkOrder => ActionTarget::WorkOrder(id),
+        SupplyType::TransferInTransit | SupplyType::TransferAwaitingDispatch => {
             ActionTarget::TransferOrderLine(id)
         }
-        SupplyKind::Commitment => ActionTarget::Commitment(id),
-        SupplyKind::Inventory | SupplyKind::PlannedOrder => {
-            unreachable!("invalid kind for a validated receipt {receipt:?}")
+        SupplyType::FirmPlannedOrder => ActionTarget::FirmPlannedOrder(id),
+        SupplyType::Inventory | SupplyType::PlannedOrder => {
+            unreachable!("invalid type for a validated receipt {receipt:?}")
         }
     }
 }
@@ -100,7 +100,7 @@ mod tests {
     use rust_decimal::Decimal;
 
     use crate::{
-        Action, ActionMessage, ActionTarget, ExtKey, LotSizingRule, OrderType, PlanError,
+        ActionMessage, ActionTarget, ActionType, ExtKey, LotSizingRule, OrderType, PlanError,
         PlanningMethod, PoolNodeKey, SupplyRef,
         fixture::{SnapshotBuilder, day},
         plan,
@@ -123,14 +123,14 @@ mod tests {
     fn assert_message(
         message: &ActionMessage,
         item: &PoolNodeKey,
-        action: Action,
+        action_type: ActionType,
         target: ActionTarget,
         quantity: i32,
         scheduled: i32,
         suggested: Option<i32>,
     ) {
         assert_eq!(&message.node, item);
-        assert_eq!(message.action, action);
+        assert_eq!(message.action_type, action_type);
         assert_eq!(message.target, target);
         assert_eq!(message.scheduled_qty, Some(Decimal::from(quantity)));
         assert_eq!(message.scheduled_date, Some(day(scheduled)));
@@ -152,7 +152,7 @@ mod tests {
         assert_message(
             &result.actions[0],
             &item,
-            Action::ExcessWithinHorizon,
+            ActionType::ExcessWithinHorizon,
             ActionTarget::PurchaseOrderLine(id(po)),
             10,
             30,
@@ -177,7 +177,7 @@ mod tests {
         assert_message(
             &result.actions[0],
             &item,
-            Action::ReviewDisplacedReceipt,
+            ActionType::ReviewDisplacedReceipt,
             ActionTarget::PurchaseOrderLine(id(po)),
             6,
             -3,
@@ -195,7 +195,7 @@ mod tests {
         assert_message(
             &result.actions[0],
             &item,
-            Action::ExcessWithinHorizon,
+            ActionType::ExcessWithinHorizon,
             ActionTarget::PurchaseOrderLine(id(po)),
             6,
             -2,
@@ -205,21 +205,21 @@ mod tests {
     }
 
     #[test]
-    fn partial_excess_uses_revised_eta_plus_processing_days() -> Result<(), PlanError> {
+    fn partial_excess_uses_revised_eta_date_plus_processing_days() -> Result<(), PlanError> {
         let (mut b, item) = buy(1);
         let po = b.po(&item, 10, -1);
         b.sale(&item, 4, 6);
         let mut snapshot = b.build();
-        snapshot.supplies[0].revised_eta = Some(day(3));
+        snapshot.supplies[0].revised_eta_date = Some(day(3));
         snapshot.supplies[0].gr_processing_days = 2;
         let result = plan(&snapshot)?;
         assert_eq!(result.actions.len(), 2);
-        assert_eq!(result.actions[1].action, Action::Defer);
+        assert_eq!(result.actions[1].action_type, ActionType::RescheduleOut);
         assert_eq!(result.actions[1].target, result.actions[0].target);
         assert_message(
             &result.actions[0],
             &item,
-            Action::ExcessWithinHorizon,
+            ActionType::ExcessWithinHorizon,
             ActionTarget::PurchaseOrderLine(id(po)),
             6,
             5,
@@ -248,7 +248,7 @@ mod tests {
         assert_message(
             &result.actions[0],
             &item,
-            Action::ExcessWithinHorizon,
+            ActionType::ExcessWithinHorizon,
             ActionTarget::PurchaseOrderLine(id(last)),
             3,
             180,
@@ -280,7 +280,7 @@ mod tests {
                 assert_message(
                     &result.actions[index],
                     &item,
-                    Action::Shortage,
+                    ActionType::Shortage,
                     ActionTarget::Requirement(result.requirements[index].id),
                     qty,
                     date,
@@ -290,7 +290,7 @@ mod tests {
             assert_message(
                 &result.actions[2],
                 &item,
-                Action::ReviewDisplacedReceipt,
+                ActionType::ReviewDisplacedReceipt,
                 ActionTarget::PurchaseOrderLine(id(overdue)),
                 5,
                 -2,
@@ -318,23 +318,23 @@ mod tests {
             assert_message(
                 &result.actions[index],
                 &item,
-                Action::PastDueRelease,
+                ActionType::PastDueRelease,
                 ActionTarget::PlannedOrder(result.planned_orders[index].id),
                 qty,
                 -3,
                 Some(0),
             );
         }
-        for (index, action, po, qty, date) in [
-            (2, Action::ExcessWithinHorizon, first_excess, 2, 50),
-            (3, Action::ExcessWithinHorizon, second_excess, 4, 30),
-            (4, Action::ReviewDisplacedReceipt, first_review, 1, -1),
-            (5, Action::ReviewDisplacedReceipt, second_review, 3, -4),
+        for (index, action_type, po, qty, date) in [
+            (2, ActionType::ExcessWithinHorizon, first_excess, 2, 50),
+            (3, ActionType::ExcessWithinHorizon, second_excess, 4, 30),
+            (4, ActionType::ReviewDisplacedReceipt, first_review, 1, -1),
+            (5, ActionType::ReviewDisplacedReceipt, second_review, 3, -4),
         ] {
             assert_message(
                 &result.actions[index],
                 &item,
-                action,
+                action_type,
                 ActionTarget::PurchaseOrderLine(id(po)),
                 qty,
                 date,
@@ -347,13 +347,13 @@ mod tests {
     }
 
     #[test]
-    fn excess_targets_each_receipt_kind_including_both_transfer_legs() -> Result<(), PlanError> {
+    fn excess_targets_each_receipt_type_including_both_transfer_legs() -> Result<(), PlanError> {
         let (mut b, item) = buy(1);
         let site = b.site(&ExtKey("daily".into()));
         let origin = b.item_at("motor", &site);
         b.buy(&origin, 1);
         b.free_stock(&origin, 5);
-        let firm = b.commitment(&item, 6, 4, OrderType::Work);
+        let firm = b.firm_planned_order(&item, 6, 4, OrderType::Work);
         let (dispatch, _) = b.transfer_awaiting_dispatch("line", &item, &site, 5, 3, 5);
         let transit = b.transfer_in_transit("line", &item, &site, 4, 6);
         let job = b.work_order(&item, 3, 0, 7, Some(7));
@@ -367,14 +367,14 @@ mod tests {
             ActionTarget::WorkOrder(id(job)),
             ActionTarget::TransferOrderLine(id(transit)),
             ActionTarget::TransferOrderLine(id(dispatch)),
-            ActionTarget::Commitment(id(firm)),
+            ActionTarget::FirmPlannedOrder(id(firm)),
         ];
         assert_eq!(result.actions.len(), targets.len());
         for ((message, target), qty) in result.actions.iter().zip(targets).zip(1..=6) {
             assert_message(
                 message,
                 &item,
-                Action::ExcessWithinHorizon,
+                ActionType::ExcessWithinHorizon,
                 target,
                 qty,
                 10 - qty,
@@ -398,7 +398,7 @@ mod tests {
         assert_message(
             &result.actions[0],
             &item,
-            Action::ReviewDisplacedReceipt,
+            ActionType::ReviewDisplacedReceipt,
             ActionTarget::PurchaseOrderLine(id(partial)),
             5,
             -2,
@@ -426,7 +426,7 @@ mod tests {
         assert_message(
             &result.actions[0],
             &item,
-            Action::EngineeringHold,
+            ActionType::EngineeringHold,
             ActionTarget::Requirement(result.requirements[0].id),
             8,
             3,
@@ -435,7 +435,7 @@ mod tests {
         assert_message(
             &result.actions[1],
             &item,
-            Action::ReviewDisplacedReceipt,
+            ActionType::ReviewDisplacedReceipt,
             ActionTarget::PurchaseOrderLine(id(overdue)),
             6,
             -1,
@@ -445,7 +445,7 @@ mod tests {
             assert_message(
                 &result.actions[index],
                 &project,
-                Action::ExcessWithinHorizon,
+                ActionType::ExcessWithinHorizon,
                 ActionTarget::PurchaseOrderLine(id(po)),
                 qty,
                 date,

@@ -6,7 +6,7 @@ use rust_decimal::Decimal;
 
 use super::state::PoolState;
 use crate::{
-    Action, ActionMessage, ActionTarget, AllocationKind, Pegging, PlanError, Requirement,
+    ActionMessage, ActionTarget, ActionType, Pegging, PeggingType, PlanError, Requirement,
     SupplyRef, qty,
 };
 
@@ -52,13 +52,13 @@ pub(super) fn pre_match(
         let effective_avail_date = supply.netting_date.filter(|_| !supply.uncertain);
         peggings.push(Pegging {
             requirement_id: requirement.id,
-            allocation_kind: AllocationKind::Hard,
+            pegging_type: PeggingType::Hard,
             allocation_line_id: Some(allocation.allocation_line_id.clone()),
             supply: allocation.supply.clone(),
             effective_avail_date,
             supply_uncertain: supply.uncertain,
             pegged_qty: quantity,
-            is_late: effective_avail_date.is_some_and(|date| date > requirement.need_date),
+            late: effective_avail_date.is_some_and(|date| date > requirement.need_date),
         });
         if supply.uncertain
             && let SupplyRef::HardInventory { inventory_id } = &allocation.supply
@@ -66,7 +66,7 @@ pub(super) fn pre_match(
             actions.push(ActionMessage {
                 node: requirement.node.clone(),
                 target: ActionTarget::Requirement(requirement.id),
-                action: Action::BlockedReservation,
+                action_type: ActionType::BlockedAllocation,
                 scheduled_date: None,
                 suggested_date: None,
                 scheduled_qty: Some(quantity),
@@ -89,7 +89,7 @@ mod tests {
     use rust_decimal::Decimal;
 
     use crate::{
-        Action, ActionTarget, AllocationKind, PlanError, PlanningResult, PlanningSnapshot,
+        ActionTarget, ActionType, PeggingType, PlanError, PlanningResult, PlanningSnapshot,
         fixture::{SnapshotBuilder, day},
         graph,
         net::{PlanState, state::PoolState},
@@ -126,13 +126,13 @@ mod tests {
         assert_eq!(result.peggings.len(), 1);
         let peg = &result.peggings[0];
         assert_eq!(peg.requirement_id, result.requirements[0].id);
-        assert_eq!(peg.allocation_kind, AllocationKind::Hard);
+        assert_eq!(peg.pegging_type, PeggingType::Hard);
         assert_eq!(peg.allocation_line_id, Some(line));
         assert_eq!(peg.supply, stock);
         assert_eq!(peg.pegged_qty, Decimal::from(3));
         assert_eq!(peg.effective_avail_date, None);
         assert!(!peg.supply_uncertain);
-        assert!(!peg.is_late);
+        assert!(!peg.late);
         assert_eq!(pool.open_qty[&peg.requirement_id], Decimal::ZERO);
         assert_eq!(pool.supplies[&stock].remaining_qty, Decimal::ZERO);
         assert!(result.actions.is_empty());
@@ -157,7 +157,7 @@ mod tests {
 
         assert_eq!(result.peggings.len(), 2);
         for peg in &result.peggings {
-            assert_eq!(peg.allocation_kind, AllocationKind::Hard);
+            assert_eq!(peg.pegging_type, PeggingType::Hard);
             assert_eq!(peg.allocation_line_id.as_ref(), Some(&line));
             assert_eq!(peg.supply, po);
             assert_eq!(peg.effective_avail_date, Some(day(3)));
@@ -165,11 +165,11 @@ mod tests {
         }
         let late = &result.peggings[0];
         let timely = &result.peggings[1];
-        assert!(late.is_late);
+        assert!(late.late);
         assert_eq!(late.requirement_id, result.requirements[0].id);
         assert_eq!(late.pegged_qty, Decimal::from(3));
         assert_eq!(pool.open_qty[&late.requirement_id], Decimal::ZERO);
-        assert!(!timely.is_late);
+        assert!(!timely.late);
         assert_eq!(timely.requirement_id, result.requirements[1].id);
         assert_eq!(timely.pegged_qty, Decimal::from(4));
         assert_eq!(pool.open_qty[&timely.requirement_id], Decimal::ONE);
@@ -188,12 +188,12 @@ mod tests {
         let sale = b.sale(&item, 2, 4);
         b.hard_allocation(&po, &sale, 2);
         let mut snapshot = b.build();
-        snapshot.supplies[0].revised_eta = Some(day(2));
+        snapshot.supplies[0].revised_eta_date = Some(day(2));
         snapshot.supplies[0].gr_processing_days = 1;
         let (pool, result) = matched(&snapshot)?;
 
         assert_eq!(result.peggings[0].effective_avail_date, Some(day(3)));
-        assert!(!result.peggings[0].is_late);
+        assert!(!result.peggings[0].late);
         assert!(!result.peggings[0].supply_uncertain);
         assert_eq!(pool.supplies[&po].remaining_qty, Decimal::ZERO);
         assert!(pool.queue.is_empty());
@@ -218,7 +218,7 @@ mod tests {
         assert_eq!(peg.pegged_qty, Decimal::from(5));
         assert!(peg.supply_uncertain);
         assert_eq!(peg.effective_avail_date, None);
-        assert!(!peg.is_late);
+        assert!(!peg.late);
         assert_eq!(pool.open_qty[&peg.requirement_id], Decimal::ZERO);
         assert_eq!(pool.supplies[&po].remaining_qty, Decimal::ZERO);
         assert!(result.actions.is_empty());
@@ -241,13 +241,13 @@ mod tests {
         assert_eq!(result.peggings.len(), 1);
         let peg = &result.peggings[0];
         assert_eq!(peg.requirement_id, requirement.id);
-        assert_eq!(peg.allocation_kind, AllocationKind::Hard);
+        assert_eq!(peg.pegging_type, PeggingType::Hard);
         assert_eq!(peg.allocation_line_id, Some(line));
         assert_eq!(peg.supply, blocked);
         assert_eq!(peg.pegged_qty, Decimal::from(6));
         assert!(peg.supply_uncertain);
         assert_eq!(peg.effective_avail_date, None);
-        assert!(!peg.is_late);
+        assert!(!peg.late);
         assert_eq!(pool.supplies[&blocked].remaining_qty, Decimal::ZERO);
         assert_eq!(pool.supplies[&free].remaining_qty, Decimal::from(4));
         assert_eq!(pool.open_qty[&requirement.id], Decimal::from(4));
@@ -255,11 +255,11 @@ mod tests {
         assert_eq!(requirement.projected_coverage_date, None);
         assert!(!requirement.at_risk);
         assert_eq!(result.actions.len(), 1);
-        let action = &result.actions[0];
-        assert_eq!(action.node, item);
-        assert_eq!(action.action, Action::BlockedReservation);
-        assert_eq!(action.target, ActionTarget::Requirement(requirement.id));
-        assert_eq!(action.scheduled_qty, Some(Decimal::from(6)));
+        let message = &result.actions[0];
+        assert_eq!(message.node, item);
+        assert_eq!(message.action_type, ActionType::BlockedAllocation);
+        assert_eq!(message.target, ActionTarget::Requirement(requirement.id));
+        assert_eq!(message.scheduled_qty, Some(Decimal::from(6)));
         assert_eq!(pool.queue, [free]);
         Ok(())
     }

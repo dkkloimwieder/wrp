@@ -6,9 +6,9 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use crate::{
-    Action, ActionMessage, ActionTarget, AllocationKind, DemandRef, EnabledSupply, ExtKey,
-    OrderType, Pegging, PlannedOrder, PlanningResult, PoolNodeKey, ProposalId, ReqId, Requirement,
-    SupplyKind, SupplyRef, TriggerKind,
+    ActionMessage, ActionTarget, ActionType, DemandRef, EnabledSupply, ExtKey, OrderType, Pegging,
+    PeggingType, PlannedOrder, PlannedOrderId, PlanningResult, PoolNodeKey, ReqId, Requirement,
+    SupplyRef, SupplyType, TriggerType,
 };
 
 /// Sorted ledger rows with run-local references replaced by their business content.
@@ -40,7 +40,7 @@ struct Order {
     available_date: NaiveDate,
     projected_available_date: Option<NaiveDate>,
     past_due: bool,
-    trigger_kind: TriggerKind,
+    trigger_type: TriggerType,
     occurrence: usize,
 }
 
@@ -52,12 +52,12 @@ enum Reference {
     Forecast(ExtKey),
     WorkOrderOperationLine(ExtKey),
     TransferOrderLine(ExtKey),
-    CommitmentLine(ExtKey),
+    FirmPlannedOrderLine(ExtKey),
     PlannedWorkOrder(Arc<Order>),
     PlannedTransferOrder(Arc<Order>),
     AggregatedInventory(PoolNodeKey),
     HardInventory(ExtKey),
-    External(SupplyKind, ExtKey),
+    External(SupplyType, ExtKey),
     PlannedOrder(Arc<Order>),
     Requirement(Arc<Need>),
 }
@@ -81,20 +81,20 @@ struct Need {
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Peg {
     requirement: Arc<Need>,
-    allocation_kind: AllocationKind,
+    pegging_type: PeggingType,
     allocation_line_id: Option<ExtKey>,
     supply: Reference,
     effective_avail_date: Option<NaiveDate>,
     supply_uncertain: bool,
     pegged_qty: Decimal,
-    is_late: bool,
+    late: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Message {
     node: PoolNodeKey,
     target: Reference,
-    action: Action,
+    action_type: ActionType,
     scheduled_date: Option<NaiveDate>,
     suggested_date: Option<NaiveDate>,
     scheduled_qty: Option<Decimal>,
@@ -108,7 +108,7 @@ fn sorted<T: Ord>(rows: impl Iterator<Item = T>) -> Vec<T> {
     rows
 }
 
-type Orders = BTreeMap<ProposalId, Arc<Order>>;
+type Orders = BTreeMap<PlannedOrderId, Arc<Order>>;
 type Needs = BTreeMap<ReqId, Arc<Need>>;
 
 fn describe_orders(rows: &[PlannedOrder]) -> Orders {
@@ -134,7 +134,7 @@ fn describe_orders(rows: &[PlannedOrder]) -> Orders {
                     available_date: row.available_date,
                     projected_available_date: row.projected_available_date,
                     past_due: row.past_due,
-                    trigger_kind: row.trigger_kind,
+                    trigger_type: row.trigger_type,
                     occurrence: 0,
                 }),
             )
@@ -143,7 +143,7 @@ fn describe_orders(rows: &[PlannedOrder]) -> Orders {
     assert_eq!(
         orders.len(),
         rows.len(),
-        "duplicate proposal ID in planning result"
+        "duplicate planned order ID in planning result"
     );
 
     orders
@@ -156,16 +156,18 @@ fn describe_need(row: &Requirement, parent: Option<Arc<Need>>, orders: &Orders) 
         DemandRef::Forecast(id) => Reference::Forecast(id.clone()),
         DemandRef::WorkOrderOperationLine(id) => Reference::WorkOrderOperationLine(id.clone()),
         DemandRef::TransferOrderLine(id) => Reference::TransferOrderLine(id.clone()),
-        DemandRef::CommitmentLine(id) => Reference::CommitmentLine(id.clone()),
+        DemandRef::FirmPlannedOrderLine(id) => Reference::FirmPlannedOrderLine(id.clone()),
         DemandRef::PlannedWorkOrder(id) => Reference::PlannedWorkOrder(orders[id].clone()),
         DemandRef::PlannedTransferOrder(id) => Reference::PlannedTransferOrder(orders[id].clone()),
     };
     let enables_supply = row.enables_supply.as_ref().map(|s| match s {
-        EnabledSupply::WorkOrder(id) => Reference::External(SupplyKind::WorkOrder, id.clone()),
+        EnabledSupply::WorkOrder(id) => Reference::External(SupplyType::WorkOrder, id.clone()),
         EnabledSupply::TransferAwaitingDispatch(id) => {
-            Reference::External(SupplyKind::TransferAwaitingDispatch, id.clone())
+            Reference::External(SupplyType::TransferAwaitingDispatch, id.clone())
         }
-        EnabledSupply::Commitment(id) => Reference::External(SupplyKind::Commitment, id.clone()),
+        EnabledSupply::FirmPlannedOrder(id) => {
+            Reference::External(SupplyType::FirmPlannedOrder, id.clone())
+        }
         EnabledSupply::PlannedOrder(id) => Reference::PlannedOrder(orders[id].clone()),
     });
     Need {
@@ -218,20 +220,22 @@ fn describe_requirements(rows: &[Requirement], orders: &Orders) -> Needs {
 fn describe_peg(row: &Pegging, orders: &Orders, needs: &Needs) -> Peg {
     Peg {
         requirement: needs[&row.requirement_id].clone(),
-        allocation_kind: row.allocation_kind,
+        pegging_type: row.pegging_type,
         allocation_line_id: row.allocation_line_id.clone(),
         supply: match &row.supply {
             SupplyRef::AggregatedInventory(node) => Reference::AggregatedInventory(node.clone()),
             SupplyRef::HardInventory { inventory_id } => {
                 Reference::HardInventory(inventory_id.clone())
             }
-            SupplyRef::External { kind, id } => Reference::External(*kind, id.clone()),
+            SupplyRef::External { supply_type, id } => {
+                Reference::External(*supply_type, id.clone())
+            }
             SupplyRef::Planned(id) => Reference::PlannedOrder(orders[id].clone()),
         },
         effective_avail_date: row.effective_avail_date,
         supply_uncertain: row.supply_uncertain,
         pegged_qty: row.pegged_qty,
-        is_late: row.is_late,
+        late: row.late,
     }
 }
 
@@ -242,17 +246,19 @@ fn describe_action(row: &ActionMessage, orders: &Orders, needs: &Needs) -> Messa
             ActionTarget::Node => Reference::Node,
             ActionTarget::Requirement(id) => Reference::Requirement(needs[id].clone()),
             ActionTarget::PurchaseOrderLine(id) => {
-                Reference::External(SupplyKind::PurchaseOrderLine, id.clone())
+                Reference::External(SupplyType::PurchaseOrderLine, id.clone())
             }
             ActionTarget::PurchaseOrderLineRelease(id) => {
-                Reference::External(SupplyKind::PurchaseOrderLineRelease, id.clone())
+                Reference::External(SupplyType::PurchaseOrderLineRelease, id.clone())
             }
-            ActionTarget::WorkOrder(id) => Reference::External(SupplyKind::WorkOrder, id.clone()),
+            ActionTarget::WorkOrder(id) => Reference::External(SupplyType::WorkOrder, id.clone()),
             ActionTarget::TransferOrderLine(id) => Reference::TransferOrderLine(id.clone()),
-            ActionTarget::Commitment(id) => Reference::External(SupplyKind::Commitment, id.clone()),
+            ActionTarget::FirmPlannedOrder(id) => {
+                Reference::External(SupplyType::FirmPlannedOrder, id.clone())
+            }
             ActionTarget::PlannedOrder(id) => Reference::PlannedOrder(orders[id].clone()),
         },
-        action: row.action,
+        action_type: row.action_type,
         scheduled_date: row.scheduled_date,
         suggested_date: row.suggested_date,
         scheduled_qty: row.scheduled_qty,
@@ -292,10 +298,13 @@ enum Link {
     Enables(Arc<Need>),
     Peg(Peg),
     InputPeg(Peg),
-    Action(Message),
+    ActionMessage(Message),
 }
 
-fn proposal_links(result: &PlanningResult, orders: &Orders) -> BTreeMap<ProposalId, Vec<Link>> {
+fn planned_order_links(
+    result: &PlanningResult,
+    orders: &Orders,
+) -> BTreeMap<PlannedOrderId, Vec<Link>> {
     let needs = describe_requirements(&result.requirements, orders);
     let mut links = BTreeMap::<_, Vec<_>>::new();
     let mut consumers = BTreeMap::new();
@@ -333,7 +342,7 @@ fn proposal_links(result: &PlanningResult, orders: &Orders) -> BTreeMap<Proposal
             links
                 .entry(id)
                 .or_default()
-                .push(Link::Action(describe_action(row, orders, &needs)));
+                .push(Link::ActionMessage(describe_action(row, orders, &needs)));
         }
     }
     for rows in links.values_mut() {
@@ -342,9 +351,9 @@ fn proposal_links(result: &PlanningResult, orders: &Orders) -> BTreeMap<Proposal
     links
 }
 
-fn set_occurrence(orders: &mut Orders, id: ProposalId, number: usize) {
+fn set_occurrence(orders: &mut Orders, id: PlannedOrderId, number: usize) {
     let Some(order) = orders.get_mut(&id) else {
-        unreachable!("cannot number missing proposal {id:?}")
+        unreachable!("cannot number missing planned order {id:?}")
     };
     Arc::make_mut(order).occurrence = number;
 }
@@ -354,10 +363,10 @@ fn set_occurrence(orders: &mut Orders, id: ProposalId, number: usize) {
 fn number_lots(
     result: &PlanningResult,
     mut orders: Orders,
-    mut groups: Vec<Vec<ProposalId>>,
+    mut groups: Vec<Vec<PlannedOrderId>>,
 ) -> NormalizedResult {
     while !groups.is_empty() {
-        let links = proposal_links(result, &orders);
+        let links = planned_order_links(result, &orders);
         let mut ties = Vec::new();
         let mut split = false;
         for mut group in groups {
@@ -416,7 +425,7 @@ fn number_lots(
                     })
                     .min();
                 let Some(best) = best else {
-                    unreachable!("a proposal tie must contain at least two lots")
+                    unreachable!("a planned order tie must contain at least two lots")
                 };
                 return best;
             }
@@ -427,7 +436,7 @@ fn number_lots(
 
 /// Describes a result independently of row order and run-local numbering.
 ///
-/// Identical proposals get canonical occurrence numbers from their links.
+/// Identical planned orders get canonical occurrence numbers from their links.
 /// External business keys, repeated rows and cyclic supply dependencies are retained.
 ///
 /// # Panics

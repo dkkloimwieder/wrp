@@ -27,7 +27,7 @@ struct Input {
     ready_at: Option<DateTime<Utc>>,
 }
 
-/// Follow the same leaf numbering as accept::freeze_lines. Conversion keeps
+/// Number leaves as in `wamn_mrp::firm::freeze_lines`. Conversion keeps
 /// those line numbers even when a component falls back to the first step.
 async fn inputs(
     db: &mut PgConnection,
@@ -38,7 +38,8 @@ async fn inputs(
     sqlx::query_as(
         "WITH needs AS (
              SELECT * FROM mrp_requirement WHERE mrp_run_id = $1
-               AND demand_type IN ('work_order_operation_line', 'commitment_line', 'planned_work_order')
+               AND demand_type IN ('work_order_operation_line', 'firm_planned_order_line',
+                                   'planned_work_order')
          ), planned AS (
              SELECT r.*, row_number() OVER (PARTITION BY demand_id ORDER BY id) AS line_number
              FROM needs r WHERE demand_type = 'planned_work_order'
@@ -48,10 +49,12 @@ async fn inputs(
          ), components AS (
              SELECT c.id, c.converted_order_id, l.line_number, l.item_id, l.bom_operation_line_id,
                     coalesce(r.id, p.id) AS need_id
-             FROM mrp_commitment c JOIN mrp_commitment_line l ON l.commitment_id = c.id
-             LEFT JOIN needs r ON r.demand_type = 'commitment_line' AND r.demand_id = l.id
-             LEFT JOIN planned p ON p.demand_id = c.origin_proposal_id AND p.line_number = l.line_number
-             WHERE c.status <> 'cancelled' AND l.line_kind = 'component'
+             FROM mrp_firm_planned_order c
+             JOIN mrp_firm_planned_order_line l ON l.firm_planned_order_id = c.id
+             LEFT JOIN needs r ON r.demand_type = 'firm_planned_order_line' AND r.demand_id = l.id
+             LEFT JOIN planned p ON p.demand_id = c.origin_planned_order_id
+                                AND p.line_number = l.line_number
+             WHERE c.status <> 'cancelled' AND l.line_type = 'component'
          ), inputs AS (
              SELECT 'work_order' AS order_type, o.work_order_id AS order_id, o.id AS operation_id,
                     l.number AS line, coalesce(r.id, c.need_id) AS need_id
@@ -71,25 +74,29 @@ async fn inputs(
              WHERE o.id = ANY($3) AND t.code = 'input' AND s.open
                AND l.expected_quantity * (1 + l.scrap_allowance_rate) > l.consumed_quantity
              UNION ALL
-             SELECT 'firm_planned_order', c.id, b.bom_operation_id, c.id || '/' || c.line_number, c.need_id
+             SELECT 'firm_planned_order', c.id, b.bom_operation_id,
+                    c.id || '/' || c.line_number, c.need_id
              FROM components c LEFT JOIN bom_operation_line b ON b.id = c.bom_operation_line_id
              WHERE c.converted_order_id IS NULL
              UNION ALL
              SELECT 'planned_order', p.demand_id, b.bom_operation_id, p.id::text, p.id
              FROM planned p LEFT JOIN bom_operation_line b ON b.id = p.bom_operation_line_id
-             WHERE NOT EXISTS (SELECT 1 FROM mrp_commitment c WHERE c.origin_proposal_id = p.demand_id)
+             WHERE NOT EXISTS (SELECT 1 FROM mrp_firm_planned_order c
+                               WHERE c.origin_planned_order_id = p.demand_id)
          )
          SELECT i.*, r.uncovered_qty > 0 AS uncovered,
                 CASE WHEN c.status = 'converted' THEN c.order_type || '_order'
-                     WHEN c.id IS NOT NULL THEN 'firm_planned_order' ELSE p.supply_type END AS supply_type,
+                     WHEN c.id IS NOT NULL THEN 'firm_planned_order'
+                     ELSE p.supply_type END AS supply_type,
                 coalesce(c.converted_order_id, c.id, p.supply_id) AS supply_id,
                 (p.supply_uncertain OR c.status = 'cancelled') IS TRUE AS uncertain,
                 (p.effective_avail_date + coalesce(s.receiving_cutoff_time, time '00:00'))
                     AT TIME ZONE $2::text AS ready_at
          FROM inputs i LEFT JOIN needs r ON r.id = i.need_id
          LEFT JOIN mrp_pegging p ON p.mrp_run_id = $1 AND p.requirement_id = r.id
-         LEFT JOIN mrp_commitment c ON (p.supply_type = 'commitment' AND c.id = p.supply_id)
-                  OR (p.supply_type = 'planned_order' AND c.origin_proposal_id = p.supply_id)
+         LEFT JOIN mrp_firm_planned_order c
+              ON (p.supply_type = 'firm_planned_order' AND c.id = p.supply_id)
+              OR (p.supply_type = 'planned_order' AND c.origin_planned_order_id = p.supply_id)
          LEFT JOIN sched_site_policy s ON s.site_location_id = r.site_location_id
          ORDER BY i.order_type, i.order_id, i.operation_id, i.line, i.need_id, p.id",
     )
@@ -235,7 +242,7 @@ async fn lags(
          LEFT JOIN location_calendar lc ON lc.site_location_id = s.site
          LEFT JOIN calendar cal ON cal.id = lc.calendar_id AND cal.active
          LEFT JOIN item_planning_policy p ON p.item_id = s.item AND p.site_location_id = s.site
-         LEFT JOIN mrp_commitment c ON c.id = s.firm_planned_order ORDER BY s.n",
+         LEFT JOIN mrp_firm_planned_order c ON c.id = s.firm_planned_order ORDER BY s.n",
     )
     .bind(items)
     .bind(sites)

@@ -7,7 +7,7 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::{DemandRef, EnabledSupply, ExtKey, PoolNodeKey, ProposalId, ReqId, SupplyRef};
+use crate::{DemandRef, EnabledSupply, ExtKey, PlannedOrderId, PoolNodeKey, ReqId, SupplyRef};
 
 /// Publication states of a run in the section 3.3 ledger.
 ///
@@ -29,7 +29,7 @@ pub enum RunStatus {
     Superseded,
 }
 
-/// Kind of order to create when converting a firmed proposal.
+/// Type of order to create when converting a firm planned order.
 #[cfg_attr(feature = "test-util", derive(PartialOrd, Ord))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,11 +42,11 @@ pub enum OrderType {
     Transfer,
 }
 
-/// Reason a new order was proposed.
+/// Reason a new order was planned.
 #[cfg_attr(feature = "test-util", derive(PartialOrd, Ord))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TriggerKind {
+pub enum TriggerType {
     /// Dated demand exceeded available supply.
     MrpShortage,
     /// Free stock fell below the safety stock target.
@@ -59,7 +59,7 @@ pub enum TriggerKind {
 #[cfg_attr(feature = "test-util", derive(PartialOrd, Ord))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AllocationKind {
+pub enum PeggingType {
     /// Existing reservation backed by an allocation line.
     Hard,
     /// Assignment made by planning.
@@ -82,17 +82,17 @@ pub enum ActionTarget {
     WorkOrder(ExtKey),
     /// Transfer line covering either leg.
     TransferOrderLine(ExtKey),
-    /// Firmed commitment.
-    Commitment(ExtKey),
-    /// Proposal in this run.
-    PlannedOrder(ProposalId),
+    /// Firm planned order.
+    FirmPlannedOrder(ExtKey),
+    /// Planned order in this run.
+    PlannedOrder(PlannedOrderId),
 }
 
 /// Planner recommendation or exception.
 #[cfg_attr(feature = "test-util", derive(PartialOrd, Ord))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Action {
+pub enum ActionType {
     /// Demand lacks known coverage or free stock falls below a hard floor.
     Shortage,
     /// An input delays its dependent supply.
@@ -102,13 +102,13 @@ pub enum Action {
     /// Engineering must define the outstanding supply.
     EngineeringHold,
     /// Reserved inventory cannot yet be used.
-    BlockedReservation,
+    BlockedAllocation,
     /// Actual assignments form a cycle with unknown completion.
     DependencyCycle,
     /// Move a receipt earlier.
-    Expedite,
+    RescheduleIn,
     /// Move a receipt later.
-    Defer,
+    RescheduleOut,
     /// Open supply remains unassigned over the horizon.
     ExcessWithinHorizon,
     /// Review an existing receipt displaced by other supply.
@@ -122,7 +122,7 @@ pub enum Action {
 /// node it visits pools by ascending pool ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanningResult {
-    /// Proposed replenishment lots in ascending [ProposalId] order.
+    /// Planned replenishment lots in ascending [PlannedOrderId] order.
     pub planned_orders: Vec<PlannedOrder>,
     /// Original and derived needs in ascending [ReqId] order.
     pub requirements: Vec<Requirement>,
@@ -140,27 +140,27 @@ pub struct PlanningResult {
     pub peggings: Vec<Pegging>,
     /// Netting messages in pool visit order followed by propagation messages.
     ///
-    /// Each pool emits blocked reservations in hard peg order, holds or
-    /// shortages by [ReqId], past-due releases by [ProposalId], then excess
+    /// Each pool emits blocked allocations in hard peg order, holds or
+    /// shortages by [ReqId], past-due releases by [PlannedOrderId], then excess
     /// receipts and displaced receipt reviews, each by [SupplyRef]. Propagation
     /// appends dependency cycles first and late components second, each by
     /// [SupplyRef]. Cycles with the same target use the other end of the back
     /// edge as the tie breaker. Hard safety stock shortages follow in pool
     /// visit order, then by date. Receipt recommendations come last in
-    /// business key order, then by supply kind and ID.
+    /// business key order, then by supply type and ID.
     pub actions: Vec<ActionMessage>,
 }
 
-/// One proposed lot with ideal, attainable and projected dates.
+/// One planned lot with ideal, attainable and projected dates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedOrder {
     /// Run-local key referenced by pegs, derived requirements and actions.
-    pub id: ProposalId,
+    pub id: PlannedOrderId,
     /// Item, receiving site and ownership pool.
     pub node: PoolNodeKey,
-    /// Route selected for this proposal.
+    /// Route selected for this planned order.
     pub item_source_id: ExtKey,
-    /// Operational order kind.
+    /// Operational order type.
     pub order_type: OrderType,
     /// Whether the transfer crosses subsidiary boundaries.
     pub intercompany: bool,
@@ -189,7 +189,7 @@ pub struct PlannedOrder {
     /// Whether the ideal release precedes day zero.
     pub past_due: bool,
     /// Replenishment trigger.
-    pub trigger_kind: TriggerKind,
+    pub trigger_type: TriggerType,
 }
 
 /// One need and its coverage after dependency reconciliation.
@@ -199,7 +199,7 @@ pub struct Requirement {
     pub id: ReqId,
     /// Item, consuming site and ownership pool.
     pub node: PoolNodeKey,
-    /// Demand type and external or proposal key.
+    /// Demand type and external or planned order key.
     pub demand: DemandRef,
     /// BOM input line retained for lineage and firming.
     pub bom_operation_line_id: Option<ExtKey>,
@@ -229,7 +229,7 @@ pub struct Pegging {
     /// Requirement receiving this quantity.
     pub requirement_id: ReqId,
     /// Hard reservation or soft planning assignment.
-    pub allocation_kind: AllocationKind,
+    pub pegging_type: PeggingType,
     /// Original allocation line for hard pegs only.
     pub allocation_line_id: Option<ExtKey>,
     /// Supply type, supply key and individual inventory key as applicable.
@@ -241,7 +241,7 @@ pub struct Pegging {
     /// Assigned quantity in family base units.
     pub pegged_qty: Decimal,
     /// Whether known availability falls after need.
-    pub is_late: bool,
+    pub late: bool,
 }
 
 /// Planner-facing exception or suggested change to an order.
@@ -252,7 +252,7 @@ pub struct ActionMessage {
     /// Target type and its key, omitted for a node-wide message.
     pub target: ActionTarget,
     /// Recommendation or exception code.
-    pub action: Action,
+    pub action_type: ActionType,
     /// Current scheduled date, if applicable.
     pub scheduled_date: Option<NaiveDate>,
     /// Recommended replacement date, if any.

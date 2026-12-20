@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use mrp_core::{DemandOccurrence, DemandRef, SupplyKind};
+use mrp_core::{DemandOccurrence, DemandRef, SupplyType};
 use rust_decimal::Decimal;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -84,7 +84,7 @@ pub(super) async fn load(
                     l.demand_pool_id, l.uom_id, l.ordered_quantity, l.received_quantity AS cumulative,
                     coalesce(l.promised_at, l.requested_at) AS due_at,
                     CASE WHEN EXISTS (
-                        SELECT 1 FROM mrp_commitment c
+                        SELECT 1 FROM mrp_firm_planned_order c
                         WHERE c.converted_order_id = h.id AND c.order_type = 'purchase'
                     ) THEN h.issued_at END AS start_at
              FROM purchase_order_line l
@@ -266,19 +266,22 @@ fn emit(
         return Ok(());
     }
     let node = node(line.item_id, line.site_location_id, line.demand_pool_id);
-    let kind = if line.purchase { "purchase" } else { "sale" };
-    let mut durable_key = format!("{kind}:{}/{:010}", line.order_number, line.line_number);
+    let order_type = if line.purchase { "purchase" } else { "sale" };
+    let mut durable_key = format!(
+        "{order_type}:{}/{:010}",
+        line.order_number, line.line_number
+    );
     if let Some(number) = release.and(line.release_number) {
         durable_key.push_str(&format!("/{number:010}"));
     }
     if line.purchase {
-        let kind = if release.is_some() {
-            SupplyKind::PurchaseOrderLineRelease
+        let supply_type = if release.is_some() {
+            SupplyType::PurchaseOrderLineRelease
         } else {
-            SupplyKind::PurchaseOrderLine
+            SupplyType::PurchaseOrderLine
         };
         let mut supply = out.receipt(
-            kind,
+            supply_type,
             release.unwrap_or(line.line_id),
             durable_key,
             node,
@@ -296,7 +299,7 @@ fn emit(
                 None => DemandRef::SalesOrderLine(key(line.line_id)),
             },
             node,
-            need_date: date.unwrap_or(out.snapshot.as_of_date),
+            need_date: date.unwrap_or(out.snapshot.snapshot_date),
             quantity,
             fulfilled_qty,
             priority: 0,

@@ -4,7 +4,9 @@ use common::allocation::{Demand, Supply};
 use common::planning::Policy;
 use common::{Fixture, at, snapshot_at};
 use mrp_core::fixture::day;
-use mrp_core::{Action, DemandRef, ExtKey, HardAllocation, SupplyKind, SupplyRef, plan, validate};
+use mrp_core::{
+    ActionType, DemandRef, ExtKey, HardAllocation, SupplyRef, SupplyType, plan, validate,
+};
 use rust_decimal::Decimal;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -21,8 +23,11 @@ fn key(id: Uuid) -> ExtKey {
     ExtKey(id.to_string())
 }
 
-fn external(kind: SupplyKind, id: Uuid) -> SupplyRef {
-    SupplyRef::External { kind, id: key(id) }
+fn external(supply_type: SupplyType, id: Uuid) -> SupplyRef {
+    SupplyRef::External {
+        supply_type,
+        id: key(id),
+    }
 }
 
 fn inventory(id: &str) -> SupplyRef {
@@ -95,9 +100,9 @@ async fn row_14_named_releases_win_on_both_sides_in_either_order(pool: PgPool) -
     let first = extract(&pool, &options()).await?;
     assert!(first.warnings.is_empty());
     let locks = &first.snapshot.hard_allocations;
-    let early = external(SupplyKind::PurchaseOrderLineRelease, p1);
-    let late = external(SupplyKind::PurchaseOrderLineRelease, p2);
-    let balance = external(SupplyKind::PurchaseOrderLine, p);
+    let early = external(SupplyType::PurchaseOrderLineRelease, p1);
+    let late = external(SupplyType::PurchaseOrderLineRelease, p2);
+    let balance = external(SupplyType::PurchaseOrderLine, p);
     let a = DemandRef::SalesOrderLineRelease(key(s1));
     let b = DemandRef::SalesOrderLineRelease(key(s2));
     // The two named portions leave supply buckets 4, 3, 4 and demand
@@ -111,7 +116,7 @@ async fn row_14_named_releases_win_on_both_sides_in_either_order(pool: PgPool) -
     )));
     assert!(locks.contains(&portion(
         sale,
-        external(SupplyKind::PurchaseOrderLine, other_po),
+        external(SupplyType::PurchaseOrderLine, other_po),
         b.clone(),
         2
     )));
@@ -187,13 +192,13 @@ async fn row_12_transit_first_limits_the_late_quantity_to_fifteen(pool: PgPool) 
         [
             portion(
                 id,
-                external(SupplyKind::TransferInTransit, line),
+                external(SupplyType::TransferInTransit, line),
                 demand.clone(),
                 35
             ),
             portion(
                 id,
-                external(SupplyKind::TransferAwaitingDispatch, line),
+                external(SupplyType::TransferAwaitingDispatch, line),
                 demand.clone(),
                 15
             ),
@@ -245,7 +250,7 @@ async fn row_08_blocked_stock_prevents_substitute_buy(pool: PgPool) -> TestResul
         result
             .actions
             .iter()
-            .any(|a| a.action == Action::BlockedReservation)
+            .any(|a| a.action_type == ActionType::BlockedAllocation)
     );
     assert!(result.planned_orders.is_empty());
     Ok(())
@@ -347,13 +352,13 @@ async fn purchase_feeds_work_and_work_feeds_transfer_dispatch(pool: PgPool) -> T
     assert_eq!(s.hard_allocations.len(), 2);
     assert!(s.hard_allocations.contains(&portion(
         inbound,
-        external(SupplyKind::PurchaseOrderLine, purchase),
+        external(SupplyType::PurchaseOrderLine, purchase),
         DemandRef::WorkOrderOperationLine(key(input)),
         10
     )));
     assert!(s.hard_allocations.contains(&portion(
         outbound,
-        external(SupplyKind::WorkOrder, work.id),
+        external(SupplyType::WorkOrder, work.id),
         DemandRef::TransferOrderLine(key(dispatch)),
         5
     )));
@@ -673,7 +678,7 @@ async fn named_lock_cannot_withhold_more_than_the_sale_needs(pool: PgPool) -> Te
     let data = extract(&pool, &options()).await?;
     assert_eq!(data.warnings.len(), 1);
     assert!(data.warnings[0].contains(&named.to_string()));
-    let source = external(SupplyKind::PurchaseOrderLineRelease, release);
+    let source = external(SupplyType::PurchaseOrderLineRelease, release);
     let locks = &data.snapshot.hard_allocations;
     assert_eq!(locks.len(), 2);
     assert!(locks.contains(&portion(
@@ -742,7 +747,7 @@ async fn unpaired_named_locks_leave_both_release_balances_for_parent_locks(
     for (id, release, sale) in [(ids[0], p1, sa), (ids[2], p2, sb)] {
         assert!(locks.contains(&portion(
             id,
-            external(SupplyKind::PurchaseOrderLineRelease, release),
+            external(SupplyType::PurchaseOrderLineRelease, release),
             DemandRef::SalesOrderLine(key(sale)),
             5
         )));
@@ -750,7 +755,7 @@ async fn unpaired_named_locks_leave_both_release_balances_for_parent_locks(
     for (id, purchase, release) in [(ids[3], pa, s1), (ids[5], pb, s2)] {
         assert!(locks.contains(&portion(
             id,
-            external(SupplyKind::PurchaseOrderLine, purchase),
+            external(SupplyType::PurchaseOrderLine, purchase),
             DemandRef::SalesOrderLineRelease(key(release)),
             5
         )));
@@ -806,7 +811,7 @@ async fn row_14_fifo_uses_time_then_release_number_in_either_insert_order(
                 data.snapshot.hard_allocations,
                 [portion(
                     lock,
-                    external(SupplyKind::PurchaseOrderLineRelease, expected),
+                    external(SupplyType::PurchaseOrderLineRelease, expected),
                     DemandRef::SalesOrderLine(key(sale)),
                     5
                 )]
@@ -933,16 +938,16 @@ async fn future_inputs_dispatches_and_sales_releases_keep_their_supply(pool: PgP
     assert!(s.demands.is_empty());
     assert!(s.hard_allocations.is_empty());
     // Six reserved units use all three in transit and three awaiting dispatch.
-    for (kind, qty) in [
-        (SupplyKind::PurchaseOrderLine, 2),
-        (SupplyKind::WorkOrder, 0),
-        (SupplyKind::TransferInTransit, 0),
-        (SupplyKind::TransferAwaitingDispatch, 2),
+    for (supply_type, qty) in [
+        (SupplyType::PurchaseOrderLine, 2),
+        (SupplyType::WorkOrder, 0),
+        (SupplyType::TransferInTransit, 0),
+        (SupplyType::TransferAwaitingDispatch, 2),
     ] {
         let row = s
             .supplies
             .iter()
-            .find(|r| r.kind == kind)
+            .find(|r| r.supply_type == supply_type)
             .ok_or("missing receipt")?;
         assert_eq!(row.remaining_qty, qty.into());
     }
@@ -963,12 +968,12 @@ async fn future_inputs_dispatches_and_sales_releases_keep_their_supply(pool: PgP
     for (demand, supply, qty) in [
         (
             DemandRef::TransferOrderLine(key(line)),
-            external(SupplyKind::WorkOrder, work.id),
+            external(SupplyType::WorkOrder, work.id),
             5,
         ),
         (
             DemandRef::WorkOrderOperationLine(key(input)),
-            external(SupplyKind::PurchaseOrderLine, purchase),
+            external(SupplyType::PurchaseOrderLine, purchase),
             10,
         ),
     ] {
@@ -994,7 +999,7 @@ async fn future_inputs_dispatches_and_sales_releases_keep_their_supply(pool: PgP
     assert_eq!(s.hard_allocations.len(), 1);
     assert_eq!(
         s.hard_allocations[0].supply,
-        external(SupplyKind::TransferInTransit, line)
+        external(SupplyType::TransferInTransit, line)
     );
     Ok(())
 }
@@ -1052,13 +1057,13 @@ async fn check_named_receipt_locks(pool: PgPool, received: i32, still_reserved: 
     let data = extract(&pool, &options()).await?;
     assert!(data.warnings.is_empty(), "{:?}", data.warnings);
     let locks = &data.snapshot.hard_allocations;
-    let supply = external(SupplyKind::PurchaseOrderLineRelease, early);
+    let supply = external(SupplyType::PurchaseOrderLineRelease, early);
     let demand = DemandRef::SalesOrderLine(key(sale));
     if still_reserved > 0 {
         assert_eq!(locks.len(), 4);
         assert!(locks.contains(&portion(
             late_lock,
-            external(SupplyKind::PurchaseOrderLineRelease, late),
+            external(SupplyType::PurchaseOrderLineRelease, late),
             demand.clone(),
             still_reserved,
         )));
@@ -1106,7 +1111,7 @@ impl ReleasePair {
 fn release_portion(id: Uuid, purchase: Uuid, sale: Uuid, quantity: i32) -> HardAllocation {
     portion(
         id,
-        external(SupplyKind::PurchaseOrderLineRelease, purchase),
+        external(SupplyType::PurchaseOrderLineRelease, purchase),
         DemandRef::SalesOrderLineRelease(key(sale)),
         quantity,
     )
@@ -1286,7 +1291,7 @@ async fn row_14_short_supply_leaves_named_demand_for_a_parent_lock(pool: PgPool)
     assert_eq!(locks.len(), 3);
     assert!(locks.contains(&portion(
         named,
-        external(SupplyKind::PurchaseOrderLine, short),
+        external(SupplyType::PurchaseOrderLine, short),
         DemandRef::SalesOrderLineRelease(key(r.s1)),
         2
     )));
@@ -1335,8 +1340,8 @@ async fn row_12_named_sales_release_uses_transit_before_dispatch(pool: PgPool) -
     let data = extract(&pool, &options()).await?;
     assert!(data.warnings.is_empty(), "{:?}", data.warnings);
     let locks = &data.snapshot.hard_allocations;
-    let transit = external(SupplyKind::TransferInTransit, line);
-    let awaiting = external(SupplyKind::TransferAwaitingDispatch, line);
+    let transit = external(SupplyType::TransferInTransit, line);
+    let awaiting = external(SupplyType::TransferAwaitingDispatch, line);
     let late = DemandRef::SalesOrderLineRelease(key(s2));
     assert_eq!(locks.len(), 3);
     assert!(locks.contains(&portion(named, transit, late.clone(), 3)));

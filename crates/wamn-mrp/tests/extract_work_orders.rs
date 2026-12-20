@@ -5,8 +5,8 @@ use common::planning::Policy;
 use common::{Fixture, at, snapshot_at};
 use mrp_core::fixture::day;
 use mrp_core::{
-    Action, DemandOccurrence, DemandRef, EnabledSupply, ExtKey, PoolNodeKey, SupplyKind,
-    SupplyOccurrence, SupplyRef, plan,
+    ActionType, DemandOccurrence, DemandRef, EnabledSupply, ExtKey, PoolNodeKey, SupplyOccurrence,
+    SupplyRef, SupplyType, plan,
 };
 use rust_decimal::Decimal;
 use sqlx::PgPool;
@@ -131,17 +131,17 @@ async fn partial_job_uses_site_workdays_and_input_line_pool(pool: PgPool) -> Tes
         s.supplies,
         [SupplyOccurrence {
             durable_key: "work:test-WO".into(),
-            kind: SupplyKind::WorkOrder,
+            supply_type: SupplyType::WorkOrder,
             id: key(job.id),
             node: node(&project, assembly),
             remaining_qty: 7.into(),
             fixed_receipt_date: Some(day(4)),
-            revised_eta: None,
+            revised_eta_date: None,
             available_date: Some(day(8)),
             start_date: Some(day(-4)),
             remaining_run_days: Some(3),
             gr_processing_days: 2,
-            commitment_order_type: None,
+            firm_planned_order_type: None,
             src_site_location_id: None,
         }]
     );
@@ -194,14 +194,14 @@ async fn saturday_start_projects_tuesday_without_a_component_delay(pool: PgPool)
     assert_eq!(customer.projected_coverage_date, Some(day(8)));
     assert!(result.pegs(customer.id).any(|peg| peg.supply
         == SupplyRef::External {
-            kind: SupplyKind::WorkOrder,
+            supply_type: SupplyType::WorkOrder,
             id: key(job.id),
         }));
     assert!(
         !result
             .actions
             .iter()
-            .any(|a| a.action == Action::LateComponent)
+            .any(|a| a.action_type == ActionType::LateComponent)
     );
     assert_eq!(s.supplies[0].start_date, Some(day(5)));
     assert_eq!(s.supplies[0].remaining_run_days, Some(1));
@@ -647,7 +647,7 @@ async fn row_09_posted_build_leaves_seven_assemblies_and_fourteen_motors(
         && p.supply == SupplyRef::AggregatedInventory(node(&f, motor))
         && p.pegged_qty == 14.into()));
     let supply = SupplyRef::External {
-        kind: SupplyKind::WorkOrder,
+        supply_type: SupplyType::WorkOrder,
         id: key(job.id),
     };
     assert!(

@@ -85,7 +85,7 @@ async fn transfer_run(pool: &PgPool) -> sqlx::Result<(common::Site, common::Site
     let origin = f.site("origin", f.site.subsidiary, 127).await?;
     f.transfer(f.item("part").await?, origin.id, 1).await?;
     sqlx::query(
-        "INSERT INTO mrp_run (id, admission_seq, base_acceptance_seq, status, engine_version,
+        "INSERT INTO mrp_run (id, admission_seq, base_firming_seq, status, engine_version,
                               snapshot_at, calc_horizon_date)
          VALUES (uuidv7(), 1, 0, 'running', 'test', '2026-01-05 00:00Z', '2026-01-06')",
     )
@@ -94,12 +94,12 @@ async fn transfer_run(pool: &PgPool) -> sqlx::Result<(common::Site, common::Site
     Ok((f.site, origin))
 }
 
-async fn proposal(pool: &PgPool, destination: Uuid, origin: Uuid) -> sqlx::Result<Uuid> {
+async fn planned_order(pool: &PgPool, destination: Uuid, origin: Uuid) -> sqlx::Result<Uuid> {
     sqlx::query_scalar(
         "INSERT INTO mrp_planned_order
              (id, mrp_run_id, item_id, site_location_id, demand_pool_id, item_source_id,
               order_type, src_site_location_id, quantity, required_release_date, release_date,
-              receipt_date, available_date, trigger_kind)
+              receipt_date, available_date, trigger_type)
          SELECT uuidv7(), (SELECT id FROM mrp_run), item_id, $1, default_demand_pool_id(), id,
                 'transfer', $2, 1, '2026-01-05', '2026-01-05', '2026-01-06', '2026-01-06', 'mrp_shortage'
          FROM item_source RETURNING id",
@@ -114,7 +114,7 @@ async fn proposal(pool: &PgPool, destination: Uuid, origin: Uuid) -> sqlx::Resul
 async fn planned_order_rejects_bin_destination(pool: PgPool) -> sqlx::Result<()> {
     let (destination, origin) = transfer_run(&pool).await?;
     rejects_bin(
-        proposal(&pool, destination.bin, origin.id).await,
+        planned_order(&pool, destination.bin, origin.id).await,
         "mrp_planned_order_site_fk",
     );
     Ok(())
@@ -124,16 +124,16 @@ async fn planned_order_rejects_bin_destination(pool: PgPool) -> sqlx::Result<()>
 async fn planned_order_rejects_bin_origin(pool: PgPool) -> sqlx::Result<()> {
     let (destination, origin) = transfer_run(&pool).await?;
     rejects_bin(
-        proposal(&pool, destination.id, origin.bin).await,
+        planned_order(&pool, destination.id, origin.bin).await,
         "mrp_planned_order_src_site_fk",
     );
     Ok(())
 }
 
-async fn commitment(pool: &PgPool, destination: Uuid, origin: Uuid) -> sqlx::Result<Uuid> {
+async fn firm_planned_order(pool: &PgPool, destination: Uuid, origin: Uuid) -> sqlx::Result<Uuid> {
     sqlx::query_scalar(
-        "INSERT INTO mrp_commitment
-             (id, origin_run_id, origin_proposal_id, item_id, site_location_id, demand_pool_id,
+        "INSERT INTO mrp_firm_planned_order
+             (id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
               item_source_id, order_type, src_site_location_id, quantity, release_date, receipt_date, available_date)
          SELECT uuidv7(), mrp_run_id, id, item_id, $1, demand_pool_id, item_source_id,
                 order_type, $2, quantity, release_date, receipt_date, available_date
@@ -146,44 +146,44 @@ async fn commitment(pool: &PgPool, destination: Uuid, origin: Uuid) -> sqlx::Res
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn commitment_rejects_bin_destination(pool: PgPool) -> sqlx::Result<()> {
+async fn firm_planned_order_rejects_bin_destination(pool: PgPool) -> sqlx::Result<()> {
     let (destination, origin) = transfer_run(&pool).await?;
-    proposal(&pool, destination.id, origin.id).await?;
+    planned_order(&pool, destination.id, origin.id).await?;
     rejects_bin(
-        commitment(&pool, destination.bin, origin.id).await,
-        "mrp_commitment_site_fk",
+        firm_planned_order(&pool, destination.bin, origin.id).await,
+        "mrp_firm_planned_order_site_fk",
     );
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn commitment_rejects_bin_origin(pool: PgPool) -> sqlx::Result<()> {
+async fn firm_planned_order_rejects_bin_origin(pool: PgPool) -> sqlx::Result<()> {
     let (destination, origin) = transfer_run(&pool).await?;
-    proposal(&pool, destination.id, origin.id).await?;
+    planned_order(&pool, destination.id, origin.id).await?;
     rejects_bin(
-        commitment(&pool, destination.id, origin.bin).await,
-        "mrp_commitment_src_site_fk",
+        firm_planned_order(&pool, destination.id, origin.bin).await,
+        "mrp_firm_planned_order_src_site_fk",
     );
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn commitment_line_rejects_bin(pool: PgPool) -> sqlx::Result<()> {
+async fn firm_planned_order_line_rejects_bin(pool: PgPool) -> sqlx::Result<()> {
     let (destination, origin) = transfer_run(&pool).await?;
-    proposal(&pool, destination.id, origin.id).await?;
-    commitment(&pool, destination.id, origin.id).await?;
+    planned_order(&pool, destination.id, origin.id).await?;
+    firm_planned_order(&pool, destination.id, origin.id).await?;
     rejects_bin(
         sqlx::query(
-            "INSERT INTO mrp_commitment_line
-                 (id, commitment_id, line_number, line_kind, item_id, site_location_id, demand_pool_id,
-                  quantity, need_date)
+            "INSERT INTO mrp_firm_planned_order_line
+                 (id, firm_planned_order_id, line_number, line_type, item_id,
+                  site_location_id, demand_pool_id, quantity, need_date)
              SELECT uuidv7(), id, 1, 'transfer_dispatch', item_id, $1, demand_pool_id, quantity, release_date
-             FROM mrp_commitment",
+             FROM mrp_firm_planned_order",
         )
         .bind(origin.bin)
         .execute(&pool)
         .await,
-        "mrp_commitment_line_site_fk",
+        "mrp_firm_planned_order_line_site_fk",
     );
     Ok(())
 }
@@ -191,7 +191,7 @@ async fn commitment_line_rejects_bin(pool: PgPool) -> sqlx::Result<()> {
 #[sqlx::test(migrations = "../../migrations")]
 async fn requirement_rejects_bin(pool: PgPool) -> sqlx::Result<()> {
     let (destination, origin) = transfer_run(&pool).await?;
-    proposal(&pool, destination.id, origin.id).await?;
+    planned_order(&pool, destination.id, origin.id).await?;
     rejects_bin(
         sqlx::query(
             "INSERT INTO mrp_requirement
@@ -214,7 +214,8 @@ async fn action_rejects_bin(pool: PgPool) -> sqlx::Result<()> {
     rejects_bin(
         sqlx::query(
             "INSERT INTO mrp_action_message
-                 (id, mrp_run_id, item_id, site_location_id, demand_pool_id, target_type, action, reason)
+                 (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
+                  target_type, action_type, reason)
              SELECT uuidv7(), (SELECT id FROM mrp_run), item_id, $1, default_demand_pool_id(),
                     'node', 'shortage', 'Test shortage' FROM item_source",
         )

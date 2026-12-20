@@ -39,10 +39,10 @@ SELECT n, day0, uuidv7() AS product, uuidv7() AS part, uuidv7() AS material,
        uuidv7() AS po, uuidv7() AS so
 FROM workload;
 INSERT INTO item (id, number, name, uom_type_id, stock_uom_id, type_id, status_id)
-SELECT i.id, i.kind || n, i.kind || n, (SELECT id FROM unit_of_measure_type), unit,
+SELECT i.id, i.prefix || n, i.prefix || n, (SELECT id FROM unit_of_measure_type), unit,
        (SELECT id FROM item_type WHERE code = 'inventory'),
        (SELECT id FROM item_status WHERE code = 'active')
-FROM family CROSS JOIN LATERAL (VALUES (product, 'FG'), (part, 'P'), (material, 'M')) i(id, kind);
+FROM family CROSS JOIN LATERAL (VALUES (product, 'FG'), (part, 'P'), (material, 'M')) i(id, prefix);
 
 INSERT INTO item_planning_policy (item_id, site_location_id, planning_method, safety_stock_qty)
 SELECT i.id, i.site, 'mrp', i.buffer

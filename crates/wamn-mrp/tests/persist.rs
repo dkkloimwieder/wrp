@@ -7,7 +7,7 @@ use common::planning::{LotLimits, Policy};
 use common::{Fixture, snapshot_at};
 use mrp_core::fixture::day;
 use mrp_core::{
-    Action, DemandRef, EnabledSupply, ExtKey, OrderType, PlanningResult, SupplyKind, SupplyRef,
+    ActionType, DemandRef, EnabledSupply, ExtKey, OrderType, PlanningResult, SupplyRef, SupplyType,
     plan,
 };
 use rust_decimal::Decimal;
@@ -15,7 +15,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 use wamn_mrp::persist::load_run;
 use wamn_mrp::test_util::{RunHandle, admit, extract_for_run, fail, persist, update_after_extract};
-use wamn_mrp::{ExtractOptions, PersistSummary, RunKind, RunOptions, extract};
+use wamn_mrp::{ExtractOptions, PersistSummary, RunOptions, RunType, extract};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -24,7 +24,7 @@ async fn simulate(pool: &PgPool) -> TestResult<(RunHandle, PlanningResult)> {
         pool,
         &RunOptions {
             extract: ExtractOptions::new(snapshot_at()),
-            kind: RunKind::Simulation,
+            run_type: RunType::Simulation,
             snapshot_uri: None,
         },
     )
@@ -100,20 +100,25 @@ async fn residual_forecast_and_its_peg_round_trip(pool: PgPool) -> TestResult {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn two_sites_preserve_coverage_proposals_and_every_link(pool: PgPool) -> TestResult {
+async fn two_sites_preserve_coverage_planned_orders_and_every_link(pool: PgPool) -> TestResult {
     two_sites(&pool).await?;
     let (id, result) = round_trip(&pool).await?;
-    for kind in [OrderType::Purchase, OrderType::Work, OrderType::Transfer] {
-        assert!(result.planned_orders.iter().any(|o| o.order_type == kind));
+    for order_type in [OrderType::Purchase, OrderType::Work, OrderType::Transfer] {
+        assert!(
+            result
+                .planned_orders
+                .iter()
+                .any(|o| o.order_type == order_type)
+        );
     }
     assert!(
         result
             .actions
             .iter()
-            .any(|a| a.action == Action::PastDueRelease)
+            .any(|a| a.action_type == ActionType::PastDueRelease)
     );
-    assert!(result.peggings.iter().any(|p| p.is_late));
-    assert!(result.peggings.iter().any(|p| !p.is_late));
+    assert!(result.peggings.iter().any(|p| p.late));
+    assert!(result.peggings.iter().any(|p| !p.late));
     let sale = result
         .requirements
         .iter()
@@ -218,12 +223,15 @@ async fn phantom_leaves_retain_parent_while_hold_and_shortage_stay_distinct(
             .count(),
         2
     );
-    for (item, action) in [(hold, Action::EngineeringHold), (missing, Action::Shortage)] {
+    for (item, action_type) in [
+        (hold, ActionType::EngineeringHold),
+        (missing, ActionType::Shortage),
+    ] {
         assert!(
             result
                 .actions
                 .iter()
-                .any(|a| a.node.item_id.0 == item.to_string() && a.action == action)
+                .any(|a| a.node.item_id.0 == item.to_string() && a.action_type == action_type)
         );
     }
     Ok(())
@@ -257,7 +265,7 @@ async fn hard_inventory_blocked_stock_and_overdue_receipts_remain_distinct(
         result
             .actions
             .iter()
-            .any(|a| a.action == Action::BlockedReservation)
+            .any(|a| a.action_type == ActionType::BlockedAllocation)
     );
     for (id, uncertain) in [(bin, false), (hold, true)] {
         let expected = SupplyRef::HardInventory {
@@ -273,14 +281,14 @@ async fn hard_inventory_blocked_stock_and_overdue_receipts_remain_distinct(
     assert!(result.peggings.iter().any(|p| p.supply_uncertain
         && p.supply
             == SupplyRef::External {
-                kind: SupplyKind::PurchaseOrderLine,
+                supply_type: SupplyType::PurchaseOrderLine,
                 id: ExtKey(line.to_string()),
             }));
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn work_orders_and_commitments_keep_their_inputs_and_external_pegs(
+async fn work_orders_and_firm_planned_orders_keep_their_inputs_and_external_pegs(
     pool: PgPool,
 ) -> TestResult {
     let f = Fixture::new(pool.clone()).await?;
@@ -292,9 +300,9 @@ async fn work_orders_and_commitments_keep_their_inputs_and_external_pegs(
     f.buy(motor, 1).await?;
     let job = f.work_order("job", assembly, 4, 0, 2, 5).await?;
     let input = f.work_order_input(job, 1, motor, 8, 0, 0).await?;
-    let commitment: Uuid = sqlx::query_scalar(
-        "INSERT INTO mrp_commitment
-            (id, origin_run_id, origin_proposal_id, item_id, site_location_id, demand_pool_id,
+    let firm_planned_order: Uuid = sqlx::query_scalar(
+        "INSERT INTO mrp_firm_planned_order
+            (id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
              item_source_id, order_type, bom_id, bom_revision_id, quantity, release_date,
              receipt_date, available_date)
          SELECT uuidv7(), uuidv7(), uuidv7(), item_id, site_location_id, $2,
@@ -308,12 +316,13 @@ async fn work_orders_and_commitments_keep_their_inputs_and_external_pegs(
     .fetch_one(&pool)
     .await?;
     let frozen: Uuid = sqlx::query_scalar(
-        "INSERT INTO mrp_commitment_line
-            (id, commitment_id, line_number, line_kind, item_id, site_location_id, demand_pool_id,
+        "INSERT INTO mrp_firm_planned_order_line
+            (id, firm_planned_order_id, line_number, line_type, item_id,
+             site_location_id, demand_pool_id,
              bom_operation_line_id, quantity, need_date)
          VALUES (uuidv7(), $1, 1, 'component', $2, $3, $4, $5, 12, $6) RETURNING id",
     )
-    .bind(commitment)
+    .bind(firm_planned_order)
     .bind(motor)
     .bind(f.site.id)
     .bind(f.demand_pool)
@@ -336,8 +345,8 @@ async fn work_orders_and_commitments_keep_their_inputs_and_external_pegs(
             EnabledSupply::WorkOrder(key(job.id)),
         ),
         (
-            DemandRef::CommitmentLine(key(frozen)),
-            EnabledSupply::Commitment(key(commitment)),
+            DemandRef::FirmPlannedOrderLine(key(frozen)),
+            EnabledSupply::FirmPlannedOrder(key(firm_planned_order)),
         ),
     ] {
         assert!(
@@ -347,12 +356,15 @@ async fn work_orders_and_commitments_keep_their_inputs_and_external_pegs(
                 .any(|r| r.demand == demand && r.enables_supply.as_ref() == Some(&enabled))
         );
     }
-    for (kind, id) in [
-        (SupplyKind::WorkOrder, job.id),
-        (SupplyKind::Commitment, commitment),
-        (SupplyKind::PurchaseOrderLineRelease, release),
+    for (supply_type, id) in [
+        (SupplyType::WorkOrder, job.id),
+        (SupplyType::FirmPlannedOrder, firm_planned_order),
+        (SupplyType::PurchaseOrderLineRelease, release),
     ] {
-        let supply = SupplyRef::External { kind, id: key(id) };
+        let supply = SupplyRef::External {
+            supply_type,
+            id: key(id),
+        };
         assert!(result.peggings.iter().any(|p| p.supply == supply));
     }
     Ok(())
@@ -374,12 +386,12 @@ async fn transfer_legs_keep_distinct_types_for_the_same_line(pool: PgPool) -> Te
     dest.sales_line(dest.sales_order("sale").await?, 1, item, 10, 0, 6)
         .await?;
     let (_, result) = round_trip(&pool).await?;
-    for kind in [
-        SupplyKind::TransferInTransit,
-        SupplyKind::TransferAwaitingDispatch,
+    for supply_type in [
+        SupplyType::TransferInTransit,
+        SupplyType::TransferAwaitingDispatch,
     ] {
         let supply = SupplyRef::External {
-            kind,
+            supply_type,
             id: ExtKey(line.to_string()),
         };
         assert!(result.peggings.iter().any(|p| p.supply == supply));
@@ -396,7 +408,7 @@ async fn fractional_stock_conversion_cannot_round_two_pegs_up(pool: PgPool) -> T
     let f = Fixture::new(pool.clone()).await?;
     let item = f.item("part").await?;
     // A minimum lot of one makes the order and coverage totals exact. Only
-    // the split between inventory and the proposal needs seven places.
+    // the split between inventory and the planned order needs seven places.
     f.buy_with_limits(
         item,
         1,
@@ -466,7 +478,7 @@ async fn persistence_requires_recorded_snapshot_metadata(pool: PgPool) -> TestRe
     two_sites(&pool).await?;
     let options = RunOptions {
         extract: ExtractOptions::new(snapshot_at()),
-        kind: RunKind::Simulation,
+        run_type: RunType::Simulation,
         snapshot_uri: None,
     };
     let run = admit(&pool, &options).await?;
@@ -661,16 +673,16 @@ async fn rescheduling_advice_round_trips_physical_dates_for_lines_and_releases(
 
     let (_, result) = round_trip(&pool).await?;
     assert_eq!(result.actions.len(), 2);
-    for (action, target, qty, from, to) in [
+    for (action_type, target, qty, from, to) in [
         (
-            Action::Expedite,
+            ActionType::RescheduleIn,
             ActionTarget::PurchaseOrderLine(ExtKey(line.to_string())),
             5,
             6,
             3,
         ),
         (
-            Action::Defer,
+            ActionType::RescheduleOut,
             ActionTarget::PurchaseOrderLineRelease(ExtKey(release.to_string())),
             10,
             2,
@@ -678,7 +690,7 @@ async fn rescheduling_advice_round_trips_physical_dates_for_lines_and_releases(
         ),
     ] {
         let message = result
-            .actions_by_kind(action)
+            .actions_by_type(action_type)
             .next()
             .ok_or("missing recommendation")?;
         assert_eq!(message.target, target);
@@ -712,7 +724,7 @@ async fn displaced_purchase_persists_only_the_quantity_affected_by_the_delay(
     assert_eq!(make.available_date, day(2));
     assert_eq!(make.projected_available_date, Some(day(10)));
     let messages: Vec<(String, chrono::NaiveDate, Decimal)> = sqlx::query_as(
-        "SELECT action, scheduled_date, scheduled_qty FROM mrp_action_message
+        "SELECT action_type, scheduled_date, scheduled_qty FROM mrp_action_message
          WHERE mrp_run_id = $1 AND target_type = 'purchase_order_line' AND target_id = $2",
     )
     .bind(run)

@@ -161,7 +161,7 @@ The engine has three stages with a strict boundary.
 
 1. Extract. `wamn-mrp` reads Postgres in one `REPEATABLE READ READ ONLY` transaction and builds a `PlanningSnapshot`.
 2. Plan. `mrp-core` computes `plan(&PlanningSnapshot) -> Result<PlanningResult, PlanError>`.
-3. Persist. `wamn-mrp` assigns UUIDs, writes the `mrp_*` rows, and controls publication, acceptance, and conversion.
+3. Persist. `wamn-mrp` assigns UUIDs, writes the `mrp_*` rows, and controls publication, firming, and conversion.
 
 In production, only `wamn_mrp::run()` can write and publish a plan.
 The `test-util` feature exposes individual stages and run handles for tests and benchmarks.
@@ -203,7 +203,7 @@ The repository separates planning, database access, and migrations.
 
 The rule ids refer to the Pragmatic Rust Guidelines.
 
-- An error is a struct with a private enum for the error type, a `Backtrace`, and `is_*()` helper methods (M-ERRORS-CANONICAL-STRUCTS). `PlanError` follows this rule.
+- An error is a struct with a private `ErrorType` enum, a `Backtrace`, and `is_*()` helper methods (M-ERRORS-CANONICAL-STRUCTS). `PlanError` follows this rule.
 - Bad input is an error. A detected programming bug is a panic with a helpful message (M-PANIC-ON-BUG, M-PANIC-MESSAGE).
 - Use `assert!` with a message for internal invariants. Do not use `unwrap` or `expect` on values that come from input.
 - If the code has no receiver, use a regular function (M-REGULAR-FN).
@@ -223,5 +223,5 @@ The rule ids refer to the Pragmatic Rust Guidelines.
 
 - Use sqlx with runtime queries. Do not use `sqlx::query!` or other macros that need a database at build time.
 - In the stand-in tables, keep the names, types, and lookup conventions of the base catalog.
-- Take row locks in one fixed order. An MRP coordination transaction (admission, publication, acceptance, conversion) locks `mrp_planning_control` first. The operational stand-in transactions in `ops.rs` do not take that lock.
+- Take row locks in one fixed order. An MRP coordination transaction (admission, publication, firming, conversion) locks `mrp_planning_control` first. The operational stand-in transactions in `ops.rs` do not take that lock.
 - Convert each quantity to the family base unit during extraction, before aggregation.

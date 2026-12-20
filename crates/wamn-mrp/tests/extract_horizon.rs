@@ -3,7 +3,7 @@ mod common;
 use common::planning::Policy;
 use common::{Fixture, snapshot_at};
 use mrp_core::fixture::day;
-use mrp_core::{Action, OrderType, PlanningResult, plan};
+use mrp_core::{ActionType, OrderType, PlanningResult, plan};
 use sqlx::PgPool;
 use wamn_mrp::{ExtractOptions, extract};
 
@@ -266,7 +266,7 @@ async fn engineering_hold_skips_a_transfer_with_no_common_day(pool: PgPool) -> T
     let result = plan(&snapshot)?;
     assert!(result.planned_orders.is_empty());
     assert_eq!(result.actions.len(), 1);
-    assert_eq!(result.actions[0].action, Action::EngineeringHold);
+    assert_eq!(result.actions[0].action_type, ActionType::EngineeringHold);
     Ok(())
 }
 
@@ -285,7 +285,7 @@ async fn planning_method_none_skips_a_transfer_with_no_common_day(pool: PgPool) 
     let result = plan(&snapshot)?;
     assert!(result.planned_orders.is_empty());
     assert_eq!(result.actions.len(), 1);
-    assert_eq!(result.actions[0].action, Action::Shortage);
+    assert_eq!(result.actions[0].action_type, ActionType::Shortage);
     Ok(())
 }
 

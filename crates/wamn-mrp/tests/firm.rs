@@ -7,30 +7,30 @@ use common::manufacturing::Bom;
 use common::planning::Policy;
 use common::{Fixture, snapshot_at};
 use mrp_core::fixture::day;
-use mrp_core::{DemandRef, EnabledSupply, ExtKey, SupplyKind, SupplyRef, TriggerKind, plan};
+use mrp_core::{DemandRef, EnabledSupply, ExtKey, SupplyRef, SupplyType, TriggerType, plan};
 use rust_decimal::Decimal;
 use sqlx::PgPool;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 use wamn_mrp::persist::load_run;
 use wamn_mrp::test_util::{PublishOutcome, admit, extract_for_run, persist, publish};
-use wamn_mrp::{Commitment, ExtractOptions, RunKind, RunOptions, accept_proposal, run};
+use wamn_mrp::{ExtractOptions, FirmPlannedOrder, RunOptions, RunType, firm_planned_order, run};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-fn options(kind: RunKind) -> RunOptions {
+fn options(run_type: RunType) -> RunOptions {
     RunOptions {
         extract: ExtractOptions::new(snapshot_at()),
-        kind,
+        run_type,
         snapshot_uri: None,
     }
 }
 
 async fn published(pool: &PgPool) -> TestResult<Uuid> {
-    Ok(run(pool, &options(RunKind::Authoritative)).await?.run_id)
+    Ok(run(pool, &options(RunType::Authoritative)).await?.run_id)
 }
 
-async fn proposal(pool: &PgPool, run: Uuid, item: Uuid) -> sqlx::Result<Uuid> {
+async fn planned_order(pool: &PgPool, run: Uuid, item: Uuid) -> sqlx::Result<Uuid> {
     sqlx::query_scalar("SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1 AND item_id = $2")
         .bind(run)
         .bind(item)
@@ -38,11 +38,11 @@ async fn proposal(pool: &PgPool, run: Uuid, item: Uuid) -> sqlx::Result<Uuid> {
         .await
 }
 
-// Acceptance sequence, commitments and frozen lines in this test database.
+// Firming sequence, firm planned orders and frozen lines in this test database.
 async fn totals(pool: &PgPool) -> sqlx::Result<(i64, i64, i64)> {
     sqlx::query_as(
-        "SELECT last_acceptance_seq, (SELECT count(*) FROM mrp_commitment),
-                (SELECT count(*) FROM mrp_commitment_line) FROM mrp_planning_control",
+        "SELECT last_firming_seq, (SELECT count(*) FROM mrp_firm_planned_order),
+                (SELECT count(*) FROM mrp_firm_planned_order_line) FROM mrp_planning_control",
     )
     .fetch_one(pool)
     .await
@@ -79,7 +79,7 @@ async fn assembly(pool: &PgPool) -> sqlx::Result<Assembly> {
 
 #[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
 struct Line {
-    line_kind: String,
+    line_type: String,
     item_id: Uuid,
     site_location_id: Uuid,
     demand_pool_id: Uuid,
@@ -90,7 +90,8 @@ struct Line {
 
 async fn lines(pool: &PgPool, id: Uuid) -> sqlx::Result<Vec<Line>> {
     sqlx::query_as(
-        "SELECT * FROM mrp_commitment_line WHERE commitment_id = $1 ORDER BY line_number",
+        "SELECT * FROM mrp_firm_planned_order_line
+         WHERE firm_planned_order_id = $1 ORDER BY line_number",
     )
     .bind(id)
     .fetch_all(pool)
@@ -111,30 +112,30 @@ async fn firmed_rop_order_beyond_display_horizon_prevents_duplicate_replenishmen
     .bind(item)
     .execute(&pool)
     .await?;
-    let mut opts = options(RunKind::Authoritative);
+    let mut opts = options(RunType::Authoritative);
     opts.extract.display_horizon_days = 1;
     let first = run(&pool, &opts).await?.run_id;
     let loaded = load_run(&pool, first).await?;
     assert_eq!(loaded.planned_orders.len(), 1);
     let order = &loaded.planned_orders[0];
-    assert_eq!(order.trigger_kind, TriggerKind::RopTrigger);
+    assert_eq!(order.trigger_type, TriggerType::RopTrigger);
     assert_eq!(order.quantity, Decimal::from(6));
     assert_eq!(order.available_date, day(3));
-    let id = proposal(&pool, first, item).await?;
+    let id = planned_order(&pool, first, item).await?;
     let trigger: String =
-        sqlx::query_scalar("SELECT trigger_kind FROM mrp_planned_order WHERE id = $1")
+        sqlx::query_scalar("SELECT trigger_type FROM mrp_planned_order WHERE id = $1")
             .bind(id)
             .fetch_one(&pool)
             .await?;
     assert_eq!(trigger, "rop_trigger");
-    accept_proposal(&pool, id).await?;
+    firm_planned_order(&pool, id).await?;
     let next = run(&pool, &opts).await?.run_id;
     assert!(load_run(&pool, next).await?.planned_orders.is_empty());
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn first_accept_freezes_the_make_lot_and_retry_changes_nothing(pool: PgPool) -> TestResult {
+async fn first_firming_freezes_the_make_lot_and_retry_changes_nothing(pool: PgPool) -> TestResult {
     let a = assembly(&pool).await?;
     // Late motors push projected completion beyond the nominal availability.
     sqlx::query("UPDATE item_source SET lead_time_days = 8 WHERE item_id = $1")
@@ -150,7 +151,7 @@ async fn first_accept_freezes_the_make_lot_and_retry_changes_nothing(pool: PgPoo
     )
     .await?;
     let run_id = published(&pool).await?;
-    let id = proposal(&pool, run_id, a.product).await?;
+    let id = planned_order(&pool, run_id, a.product).await?;
     let projected: NaiveDate =
         sqlx::query_scalar("SELECT projected_available_date FROM mrp_planned_order WHERE id = $1")
             .bind(id)
@@ -158,7 +159,7 @@ async fn first_accept_freezes_the_make_lot_and_retry_changes_nothing(pool: PgPoo
             .await?;
     assert!(projected > day(10));
     let inputs: Vec<Line> = sqlx::query_as(
-        "SELECT 'component' AS line_kind, item_id, site_location_id, demand_pool_id,
+        "SELECT 'component' AS line_type, item_id, site_location_id, demand_pool_id,
                 bom_operation_line_id, required_qty AS quantity, need_date
          FROM mrp_requirement WHERE demand_type = 'planned_work_order' AND demand_id = $1",
     )
@@ -168,14 +169,14 @@ async fn first_accept_freezes_the_make_lot_and_retry_changes_nothing(pool: PgPoo
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs[0].quantity, 20.into());
     assert_eq!(inputs[0].bom_operation_line_id, Some(a.motor_line));
-    let first = accept_proposal(&pool, id).await?;
+    let first = firm_planned_order(&pool, id).await?;
     assert_eq!(
         first,
-        Commitment {
+        FirmPlannedOrder {
             id: first.id,
             origin_run_id: run_id,
             origin_snapshot_at: Some(snapshot_at()),
-            origin_proposal_id: id,
+            origin_planned_order_id: id,
             item_id: a.product,
             site_location_id: a.f.site.id,
             demand_pool_id: a.f.demand_pool,
@@ -198,10 +199,10 @@ async fn first_accept_freezes_the_make_lot_and_retry_changes_nothing(pool: PgPoo
     assert_eq!(lines(&pool, first.id).await?, inputs);
     assert_eq!(totals(&pool).await?, (1, 1, 1));
 
-    let retry = accept_proposal(&pool, id).await?;
+    let retry = firm_planned_order(&pool, id).await?;
     assert_eq!(
         retry,
-        Commitment {
+        FirmPlannedOrder {
             created: false,
             ..first
         }
@@ -212,7 +213,7 @@ async fn first_accept_freezes_the_make_lot_and_retry_changes_nothing(pool: PgPoo
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn published_purchase_cannot_be_reopened_and_rewritten_before_acceptance(
+async fn published_purchase_cannot_be_reopened_and_rewritten_before_firming(
     pool: PgPool,
 ) -> TestResult {
     let f = Fixture::new(pool.clone()).await?;
@@ -221,7 +222,7 @@ async fn published_purchase_cannot_be_reopened_and_rewritten_before_acceptance(
     f.sales_line(f.sales_order("sale").await?, 1, item, 10, 0, 10)
         .await?;
     let run_id = published(&pool).await?;
-    let id = proposal(&pool, run_id, item).await?;
+    let id = planned_order(&pool, run_id, item).await?;
 
     let reopen = sqlx::query("UPDATE mrp_run SET status = 'running' WHERE id = $1")
         .bind(run_id)
@@ -236,21 +237,24 @@ async fn published_purchase_cannot_be_reopened_and_rewritten_before_acceptance(
         .execute(&pool)
         .await?;
 
-    let purchase = accept_proposal(&pool, id).await?;
+    let purchase = firm_planned_order(&pool, id).await?;
     assert_eq!(
         purchase.quantity,
         10.into(),
-        "acceptance must freeze the published lot"
+        "firming must freeze the published lot"
     );
     assert!(reopen.is_err(), "the published run returned to running");
-    assert!(rewrite.is_err(), "the published proposal was rewritten");
+    assert!(
+        rewrite.is_err(),
+        "the published planned order was rewritten"
+    );
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn cancelling_live_demand_does_not_change_the_published_lot(pool: PgPool) -> TestResult {
     let a = assembly(&pool).await?;
-    let id = proposal(&pool, published(&pool).await?, a.product).await?;
+    let id = planned_order(&pool, published(&pool).await?, a.product).await?;
     sqlx::query(
         "UPDATE sales_order SET status_id = (SELECT id FROM sales_order_status WHERE code = 'cancelled')
          WHERE site_location_id = $1 RETURNING id",
@@ -259,14 +263,14 @@ async fn cancelling_live_demand_does_not_change_the_published_lot(pool: PgPool) 
     .fetch_one(&pool)
     .await?;
 
-    let work = accept_proposal(&pool, id).await?;
+    let work = firm_planned_order(&pool, id).await?;
     assert!(work.created);
     assert_eq!(work.item_id, a.product);
     assert_eq!(work.quantity, 10.into());
     assert_eq!(
         lines(&pool, work.id).await?,
         [Line {
-            line_kind: "component".into(),
+            line_type: "component".into(),
             item_id: a.motor,
             site_location_id: a.f.site.id,
             demand_pool_id: a.f.demand_pool,
@@ -302,12 +306,12 @@ async fn transfer_freezes_source_dispatch_and_purchase_needs_no_lines(pool: PgPo
         .await
     };
     // An upstream lot can be claimed before its downstream transfer.
-    let purchase = accept_proposal(&pool, order(buy).await?).await?;
+    let purchase = firm_planned_order(&pool, order(buy).await?).await?;
     assert_eq!(purchase.order_type, "purchase");
     assert_eq!(purchase.vendor_id, Some(src.vendor));
     assert!(lines(&pool, purchase.id).await?.is_empty());
 
-    let shipment = accept_proposal(&pool, order(transfer).await?).await?;
+    let shipment = firm_planned_order(&pool, order(transfer).await?).await?;
     assert_eq!(shipment.order_type, "transfer");
     assert!(shipment.intercompany);
     assert_eq!(shipment.site_location_id, dest.site.id);
@@ -315,7 +319,7 @@ async fn transfer_freezes_source_dispatch_and_purchase_needs_no_lines(pool: PgPo
     assert_eq!(
         lines(&pool, shipment.id).await?,
         [Line {
-            line_kind: "transfer_dispatch".into(),
+            line_type: "transfer_dispatch".into(),
             item_id: item,
             site_location_id: src.site.id,
             demand_pool_id: src.demand_pool,
@@ -353,12 +357,12 @@ async fn phantom_freezes_only_the_original_leaves_despite_bom_edits(pool: PgPool
         .await?;
     a.f.policy(kit, Policy::default()).await?;
 
-    let work = accept_proposal(&pool, proposal(&pool, run_id, a.product).await?).await?;
+    let work = firm_planned_order(&pool, planned_order(&pool, run_id, a.product).await?).await?;
     let frozen = lines(&pool, work.id).await?;
     assert_eq!(frozen.len(), 2);
     for (item, line, quantity) in [(a.motor, a.motor_line, 20), (bolt, leaf, 120)] {
         assert!(frozen.contains(&Line {
-            line_kind: "component".into(),
+            line_type: "component".into(),
             item_id: item,
             site_location_id: a.f.site.id,
             demand_pool_id: a.f.demand_pool,
@@ -395,7 +399,7 @@ async fn empty_phantom_revision_adds_no_kit_line(pool: PgPool) -> TestResult {
     )
     .await?;
     let run_id = published(&pool).await?;
-    let id = proposal(&pool, run_id, a.product).await?;
+    let id = planned_order(&pool, run_id, a.product).await?;
     let kits: Decimal = sqlx::query_scalar(
         "SELECT required_qty FROM mrp_requirement WHERE enables_supply_id = $1 AND item_id = $2",
     )
@@ -405,7 +409,7 @@ async fn empty_phantom_revision_adds_no_kit_line(pool: PgPool) -> TestResult {
     .await?;
     assert_eq!(kits, 30.into());
 
-    let work = accept_proposal(&pool, id).await?;
+    let work = firm_planned_order(&pool, id).await?;
     let frozen = lines(&pool, work.id).await?;
     assert_eq!(frozen.len(), 1);
     assert_eq!(frozen[0].item_id, a.motor);
@@ -431,9 +435,9 @@ async fn split_lots_claim_only_their_own_component_quantities(pool: PgPool) -> T
     .await?;
     assert_eq!(lots.len(), 2);
     for (id, qty) in lots {
-        let work = accept_proposal(&pool, id).await?;
+        let work = firm_planned_order(&pool, id).await?;
         assert!(work.created);
-        assert_eq!(work.origin_proposal_id, id);
+        assert_eq!(work.origin_planned_order_id, id);
         assert_eq!(work.quantity, qty);
         let inputs = lines(&pool, work.id).await?;
         assert_eq!(inputs.len(), 1);
@@ -450,42 +454,44 @@ async fn split_lots_claim_only_their_own_component_quantities(pool: PgPool) -> T
 async fn supersession_preserves_claims_but_prevents_new_ones(pool: PgPool) -> TestResult {
     let a = assembly(&pool).await?;
     let prior = published(&pool).await?;
-    let work = proposal(&pool, prior, a.product).await?;
-    let buy = proposal(&pool, prior, a.motor).await?;
-    let first = accept_proposal(&pool, work).await?;
-    let mut next = options(RunKind::Authoritative);
+    let work = planned_order(&pool, prior, a.product).await?;
+    let buy = planned_order(&pool, prior, a.motor).await?;
+    let first = firm_planned_order(&pool, work).await?;
+    let mut next = options(RunType::Authoritative);
     next.extract.snapshot_at = common::at(1);
     assert_eq!(
         run(&pool, &next).await?.status,
         wamn_mrp::RunStatus::Published
     );
-    let retry = accept_proposal(&pool, work).await?;
+    let retry = firm_planned_order(&pool, work).await?;
     assert_eq!(retry.id, first.id);
     assert_eq!(retry.origin_run_id, prior);
     assert_eq!(retry.origin_snapshot_at, Some(snapshot_at()));
     assert!(!retry.created);
     assert!(
-        accept_proposal(&pool, buy)
+        firm_planned_order(&pool, buy)
             .await
-            .is_err_and(|e| e.is_stale_proposal())
+            .is_err_and(|e| e.is_stale_planned_order())
     );
     assert_eq!(totals(&pool).await?, (1, 1, 1));
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn retry_after_run_retention_preserves_the_commitment_and_lines(pool: PgPool) -> TestResult {
+async fn retry_after_run_retention_preserves_the_firm_planned_order_and_lines(
+    pool: PgPool,
+) -> TestResult {
     let a = assembly(&pool).await?;
     // Only the durable claim and its input survive. Neither origin exists.
-    let (id, run_id, proposal_id): (Uuid, Uuid, Uuid) = sqlx::query_as(
-        "INSERT INTO mrp_commitment (
-             id, origin_run_id, origin_proposal_id, item_id, site_location_id, demand_pool_id,
+    let (id, run_id, planned_order_id): (Uuid, Uuid, Uuid) = sqlx::query_as(
+        "INSERT INTO mrp_firm_planned_order (
+             id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
              item_source_id, order_type, bom_id, bom_revision_id, quantity,
              release_date, receipt_date, available_date)
          SELECT uuidv7(), uuidv7(), uuidv7(), item_id, site_location_id, $2,
                 id, 'work', bom_id, bom_revision_id, 10, $3, $4, $4
          FROM item_source WHERE id = $1
-         RETURNING id, origin_run_id, origin_proposal_id",
+         RETURNING id, origin_run_id, origin_planned_order_id",
     )
     .bind(a.source)
     .bind(a.f.demand_pool)
@@ -494,8 +500,8 @@ async fn retry_after_run_retention_preserves_the_commitment_and_lines(pool: PgPo
     .fetch_one(&pool)
     .await?;
     sqlx::query(
-        "INSERT INTO mrp_commitment_line (
-             id, commitment_id, line_number, line_kind, item_id, site_location_id,
+        "INSERT INTO mrp_firm_planned_order_line (
+             id, firm_planned_order_id, line_number, line_type, item_id, site_location_id,
              demand_pool_id, bom_operation_line_id, quantity, need_date)
          VALUES (uuidv7(), $1, 1, 'component', $2, $3, $4, $5, 20, $6)",
     )
@@ -507,17 +513,17 @@ async fn retry_after_run_retention_preserves_the_commitment_and_lines(pool: PgPo
     .bind(day(7))
     .execute(&pool)
     .await?;
-    sqlx::query("UPDATE mrp_planning_control SET last_acceptance_seq = 1")
+    sqlx::query("UPDATE mrp_planning_control SET last_firming_seq = 1")
         .execute(&pool)
         .await?;
     let frozen = lines(&pool, id).await?;
 
-    let retry = accept_proposal(&pool, proposal_id).await?;
+    let retry = firm_planned_order(&pool, planned_order_id).await?;
     assert!(!retry.created);
     assert_eq!(retry.id, id);
     assert_eq!(retry.origin_run_id, run_id);
     assert_eq!(retry.origin_snapshot_at, None);
-    assert_eq!(retry.origin_proposal_id, proposal_id);
+    assert_eq!(retry.origin_planned_order_id, planned_order_id);
     assert_eq!(lines(&pool, id).await?, frozen);
     assert_eq!(totals(&pool).await?, (1, 1, 1));
     Ok(())
@@ -531,15 +537,17 @@ async fn retries_return_cancelled_and_converted_claims_unchanged(pool: PgPool) -
         (a.product, "cancelled", None),
         (a.motor, "converted", Some(Uuid::now_v7())),
     ] {
-        let id = proposal(&pool, run_id, item).await?;
-        let first = accept_proposal(&pool, id).await?;
-        sqlx::query("UPDATE mrp_commitment SET status = $1, converted_order_id = $2 WHERE id = $3")
-            .bind(status)
-            .bind(order)
-            .bind(first.id)
-            .execute(&pool)
-            .await?;
-        let retry = accept_proposal(&pool, id).await?;
+        let id = planned_order(&pool, run_id, item).await?;
+        let first = firm_planned_order(&pool, id).await?;
+        sqlx::query(
+            "UPDATE mrp_firm_planned_order SET status = $1, converted_order_id = $2 WHERE id = $3",
+        )
+        .bind(status)
+        .bind(order)
+        .bind(first.id)
+        .execute(&pool)
+        .await?;
+        let retry = firm_planned_order(&pool, id).await?;
         assert_eq!(retry.id, first.id);
         assert!(!retry.created);
         assert_eq!(retry.status, status);
@@ -550,17 +558,19 @@ async fn retries_return_cancelled_and_converted_claims_unchanged(pool: PgPool) -
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn simulation_and_unknown_proposals_are_rejected_without_a_claim(pool: PgPool) -> TestResult {
+async fn simulation_and_unknown_planned_orders_are_rejected_without_a_claim(
+    pool: PgPool,
+) -> TestResult {
     let a = assembly(&pool).await?;
-    let simulation = run(&pool, &options(RunKind::Simulation)).await?;
-    let id = proposal(&pool, simulation.run_id, a.product).await?;
+    let simulation = run(&pool, &options(RunType::Simulation)).await?;
+    let id = planned_order(&pool, simulation.run_id, a.product).await?;
     assert!(
-        accept_proposal(&pool, id)
+        firm_planned_order(&pool, id)
             .await
-            .is_err_and(|e| e.is_stale_proposal())
+            .is_err_and(|e| e.is_stale_planned_order())
     );
     assert!(
-        accept_proposal(&pool, Uuid::now_v7())
+        firm_planned_order(&pool, Uuid::now_v7())
             .await
             .is_err_and(|e| e.is_unknown_id())
     );
@@ -569,19 +579,19 @@ async fn simulation_and_unknown_proposals_are_rejected_without_a_claim(pool: PgP
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn acceptance_after_extraction_makes_the_candidate_stale(pool: PgPool) -> TestResult {
+async fn firming_after_extraction_makes_the_candidate_stale(pool: PgPool) -> TestResult {
     let a = assembly(&pool).await?;
     let prior = published(&pool).await?;
-    let mut candidate = admit(&pool, &options(RunKind::Authoritative)).await?;
+    let mut candidate = admit(&pool, &options(RunType::Authoritative)).await?;
     let data = extract_for_run(&pool, &candidate).await?;
-    accept_proposal(&pool, proposal(&pool, prior, a.product).await?).await?;
+    firm_planned_order(&pool, planned_order(&pool, prior, a.product).await?).await?;
     persist(&pool, &candidate, &plan(&data.snapshot)?).await?;
     assert_eq!(publish(&pool, &mut candidate).await?, PublishOutcome::Stale);
-    let stale = proposal(&pool, candidate.run_id(), a.product).await?;
+    let stale = planned_order(&pool, candidate.run_id(), a.product).await?;
     assert!(
-        accept_proposal(&pool, stale)
+        firm_planned_order(&pool, stale)
             .await
-            .is_err_and(|e| e.is_stale_proposal())
+            .is_err_and(|e| e.is_stale_planned_order())
     );
     let authority: Uuid =
         sqlx::query_scalar("SELECT authoritative_run_id FROM mrp_planning_control")
@@ -596,7 +606,7 @@ async fn acceptance_after_extraction_makes_the_candidate_stale(pool: PgPool) -> 
 async fn rerun_uses_firmed_supply_and_keeps_component_demand_once(pool: PgPool) -> TestResult {
     let a = assembly(&pool).await?;
     let prior = published(&pool).await?;
-    let work = accept_proposal(&pool, proposal(&pool, prior, a.product).await?).await?;
+    let work = firm_planned_order(&pool, planned_order(&pool, prior, a.product).await?).await?;
     let before = load_run(&pool, prior).await?;
     let after = load_run(&pool, published(&pool).await?).await?;
     let motor = ExtKey(a.motor.to_string());
@@ -607,7 +617,7 @@ async fn rerun_uses_firmed_supply_and_keeps_component_demand_once(pool: PgPool) 
             .iter()
             .all(|o| o.node.item_id != product)
     );
-    let commitment = ExtKey(work.id.to_string());
+    let firm_planned_order = ExtKey(work.id.to_string());
     let sale = after
         .requirements
         .iter()
@@ -617,8 +627,8 @@ async fn rerun_uses_firmed_supply_and_keeps_component_demand_once(pool: PgPool) 
     assert!(after.peggings.iter().any(|p| p.requirement_id == sale.id
         && p.supply
             == SupplyRef::External {
-                kind: SupplyKind::Commitment,
-                id: commitment.clone()
+                supply_type: SupplyType::FirmPlannedOrder,
+                id: firm_planned_order.clone()
             }
         && p.pegged_qty == Decimal::TEN));
     let components = |result: &mrp_core::PlanningResult| {
@@ -636,46 +646,48 @@ async fn rerun_uses_firmed_supply_and_keeps_component_demand_once(pool: PgPool) 
         [(20.into(), day(7), Some(ExtKey(a.motor_line.to_string())))]
     );
     assert!(after.requirements.iter().any(|r| r.node.item_id == motor
-        && matches!(r.demand, DemandRef::CommitmentLine(_))
-        && r.enables_supply == Some(EnabledSupply::Commitment(commitment.clone()))));
+        && matches!(r.demand, DemandRef::FirmPlannedOrderLine(_))
+        && r.enables_supply == Some(EnabledSupply::FirmPlannedOrder(firm_planned_order.clone()))));
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn failed_line_insert_rolls_back_the_claim(pool: PgPool) -> TestResult {
     let a = assembly(&pool).await?;
-    let id = proposal(&pool, published(&pool).await?, a.product).await?;
-    sqlx::query("ALTER TABLE mrp_commitment_line ADD CONSTRAINT reject_line CHECK (false)")
+    let id = planned_order(&pool, published(&pool).await?, a.product).await?;
+    sqlx::query("ALTER TABLE mrp_firm_planned_order_line ADD CONSTRAINT reject_line CHECK (false)")
         .execute(&pool)
         .await?;
     assert!(
-        accept_proposal(&pool, id)
+        firm_planned_order(&pool, id)
             .await
             .is_err_and(|e| e.is_database())
     );
     assert_eq!(totals(&pool).await?, (0, 0, 0));
-    sqlx::query("ALTER TABLE mrp_commitment_line DROP CONSTRAINT reject_line")
+    sqlx::query("ALTER TABLE mrp_firm_planned_order_line DROP CONSTRAINT reject_line")
         .execute(&pool)
         .await?;
-    assert!(accept_proposal(&pool, id).await?.created);
+    assert!(firm_planned_order(&pool, id).await?.created);
     assert_eq!(totals(&pool).await?, (1, 1, 1));
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn row_17_simultaneous_accepts_claim_the_same_proposal_once(pool: PgPool) -> TestResult {
+async fn row_17_simultaneous_firming_calls_claim_the_same_planned_order_once(
+    pool: PgPool,
+) -> TestResult {
     let a = assembly(&pool).await?;
-    let id = proposal(&pool, published(&pool).await?, a.product).await?;
+    let id = planned_order(&pool, published(&pool).await?, a.product).await?;
     let mut lock = pool.begin().await?;
     sqlx::query("SELECT * FROM mrp_planning_control FOR UPDATE")
         .execute(&mut *lock)
         .await?;
-    let accept = || {
+    let firm = || {
         let pool = pool.clone();
-        tokio::spawn(async move { accept_proposal(&pool, id).await })
+        tokio::spawn(async move { firm_planned_order(&pool, id).await })
     };
-    let first = accept();
-    let second = accept();
+    let first = firm();
+    let second = firm();
     // Ensure both calls are waiting on control before letting either claim the lot.
     timeout(Duration::from_secs(10), async {
         loop {
@@ -704,9 +716,7 @@ async fn row_17_simultaneous_accepts_claim_the_same_proposal_once(pool: PgPool) 
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn fenced_receipt_stays_in_the_calculation_horizon_after_acceptance(
-    pool: PgPool,
-) -> TestResult {
+async fn fenced_receipt_stays_in_the_calculation_horizon_after_firming(pool: PgPool) -> TestResult {
     let f = Fixture::new(pool.clone()).await?;
     let item = f.item("gear").await?;
     f.buy(item, 2).await?;
@@ -716,7 +726,7 @@ async fn fenced_receipt_stays_in_the_calculation_horizon_after_acceptance(
         .bind(item)
         .execute(&pool)
         .await?;
-    let mut opts = options(RunKind::Authoritative);
+    let mut opts = options(RunType::Authoritative);
     opts.extract.display_horizon_days = 5;
     let first = run(&pool, &opts).await?.run_id;
     let loaded = load_run(&pool, first).await?;
@@ -725,7 +735,7 @@ async fn fenced_receipt_stays_in_the_calculation_horizon_after_acceptance(
     assert_eq!(order.quantity, Decimal::TEN);
     assert_eq!(order.release_date, day(8));
     assert_eq!(order.available_date, day(10));
-    let firm = accept_proposal(&pool, proposal(&pool, first, item).await?).await?;
+    let firm = firm_planned_order(&pool, planned_order(&pool, first, item).await?).await?;
     let next = run(&pool, &opts).await?.run_id;
     let rerun = load_run(&pool, next).await?;
     assert!(rerun.planned_orders.is_empty());
@@ -734,7 +744,7 @@ async fn fenced_receipt_stays_in_the_calculation_horizon_after_acceptance(
     assert_eq!(
         peg.supply,
         SupplyRef::External {
-            kind: SupplyKind::Commitment,
+            supply_type: SupplyType::FirmPlannedOrder,
             id: ExtKey(firm.id.to_string())
         }
     );

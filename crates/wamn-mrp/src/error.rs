@@ -6,21 +6,21 @@ use std::fmt;
 /// An operation failure with a capture-site backtrace.
 #[derive(Debug)]
 pub struct Error {
-    kind: Kind,
+    error_type: ErrorType,
     backtrace: Backtrace,
 }
 
 #[derive(Debug, thiserror::Error)]
-enum Kind {
+enum ErrorType {
     #[error("invalid planning result: {0}")]
     InvalidResult(String),
-    #[error("proposal {0} does not belong to the authoritative run")]
-    StaleProposal(uuid::Uuid),
-    #[error("commitment {0} is cancelled")]
-    CancelledCommitment(uuid::Uuid),
-    #[error("commitment {0} requires an active BOM site association")]
+    #[error("planned order {0} does not belong to the authoritative run")]
+    StalePlannedOrder(uuid::Uuid),
+    #[error("firm planned order {0} is cancelled")]
+    CancelledFirmPlannedOrder(uuid::Uuid),
+    #[error("firm planned order {0} requires an active BOM site association")]
     InactiveBomSite(uuid::Uuid),
-    #[error("commitment {0} has no active operation in its BOM revision")]
+    #[error("firm planned order {0} has no active operation in its BOM revision")]
     MissingBomOperation(uuid::Uuid),
     #[error("an authoritative run or planning timezone change is already in progress")]
     RunInProgress,
@@ -31,7 +31,7 @@ enum Kind {
     #[error("run {0} is {1}, expected running")]
     WrongRunStatus(uuid::Uuid, String),
     #[error("run {0} must be {1}")]
-    RunKindMismatch(uuid::Uuid, &'static str),
+    RunTypeMismatch(uuid::Uuid, &'static str),
     #[error("run {0} requires final snapshot metadata and a persisted result")]
     RunNotPersisted(uuid::Uuid),
     #[error("snapshot metadata for run {0} has already been recorded")]
@@ -78,79 +78,79 @@ enum Kind {
     Database(sqlx::Error),
 }
 
-fn capture(kind: Kind) -> Error {
+fn capture(error_type: ErrorType) -> Error {
     Error {
-        kind,
+        error_type,
         backtrace: Backtrace::capture(),
     }
 }
 
 pub(crate) fn invalid_result(detail: impl Into<String>) -> Error {
-    capture(Kind::InvalidResult(detail.into()))
+    capture(ErrorType::InvalidResult(detail.into()))
 }
 
-pub(crate) fn stale_proposal(id: uuid::Uuid) -> Error {
-    capture(Kind::StaleProposal(id))
+pub(crate) fn stale_planned_order(id: uuid::Uuid) -> Error {
+    capture(ErrorType::StalePlannedOrder(id))
 }
 
-pub(crate) fn cancelled_commitment(id: uuid::Uuid) -> Error {
-    capture(Kind::CancelledCommitment(id))
+pub(crate) fn cancelled_firm_planned_order(id: uuid::Uuid) -> Error {
+    capture(ErrorType::CancelledFirmPlannedOrder(id))
 }
 
 pub(crate) fn inactive_bom_site(id: uuid::Uuid) -> Error {
-    capture(Kind::InactiveBomSite(id))
+    capture(ErrorType::InactiveBomSite(id))
 }
 
 pub(crate) fn missing_bom_operation(id: uuid::Uuid) -> Error {
-    capture(Kind::MissingBomOperation(id))
+    capture(ErrorType::MissingBomOperation(id))
 }
 
 pub(crate) fn run_in_progress() -> Error {
-    capture(Kind::RunInProgress)
+    capture(ErrorType::RunInProgress)
 }
 
 pub(crate) fn invalid_run_scope() -> Error {
-    capture(Kind::InvalidRunScope)
+    capture(ErrorType::InvalidRunScope)
 }
 
 pub(crate) fn unknown_run(id: uuid::Uuid) -> Error {
-    capture(Kind::UnknownRun(id))
+    capture(ErrorType::UnknownRun(id))
 }
 
 pub(crate) fn wrong_run_status(id: uuid::Uuid, status: String) -> Error {
-    capture(Kind::WrongRunStatus(id, status))
+    capture(ErrorType::WrongRunStatus(id, status))
 }
 
-pub(crate) fn wrong_run_kind(id: uuid::Uuid, expected: crate::RunKind) -> Error {
+pub(crate) fn wrong_run_type(id: uuid::Uuid, expected: crate::RunType) -> Error {
     let expected = match expected {
-        crate::RunKind::Authoritative => "authoritative",
-        crate::RunKind::Simulation => "a simulation",
+        crate::RunType::Authoritative => "authoritative",
+        crate::RunType::Simulation => "a simulation",
     };
-    capture(Kind::RunKindMismatch(id, expected))
+    capture(ErrorType::RunTypeMismatch(id, expected))
 }
 
 pub(crate) fn run_not_persisted(id: uuid::Uuid) -> Error {
-    capture(Kind::RunNotPersisted(id))
+    capture(ErrorType::RunNotPersisted(id))
 }
 
 pub(crate) fn snapshot_already_recorded(id: uuid::Uuid) -> Error {
-    capture(Kind::SnapshotAlreadyRecorded(id))
+    capture(ErrorType::SnapshotAlreadyRecorded(id))
 }
 
 pub(crate) fn unknown(entity: &'static str, id: impl fmt::Display) -> Error {
-    capture(Kind::Unknown(entity, id.to_string()))
+    capture(ErrorType::Unknown(entity, id.to_string()))
 }
 
 pub(crate) fn closed(entity: &'static str) -> Error {
-    capture(Kind::Closed(entity))
+    capture(ErrorType::Closed(entity))
 }
 
 pub(crate) fn wrong_uom() -> Error {
-    capture(Kind::WrongUom(String::new()))
+    capture(ErrorType::WrongUom(String::new()))
 }
 
 pub(crate) fn wrong_allocation_uom(number: &str, id: uuid::Uuid, unit: uuid::Uuid) -> Error {
-    capture(Kind::WrongUom(format!(
+    capture(ErrorType::WrongUom(format!(
         " (allocation line {number} ({id}), uom_id {unit})"
     )))
 }
@@ -165,221 +165,224 @@ pub(crate) fn wrong_work_order_uom(
         None => String::new(),
     };
     let unit = unit.map_or_else(|| "NULL".into(), |id| id.to_string());
-    capture(Kind::WrongUom(format!(
+    capture(ErrorType::WrongUom(format!(
         " (work order {order}{line}, uom_id {unit})"
     )))
 }
 
 pub(crate) fn location() -> Error {
-    capture(Kind::Location)
+    capture(ErrorType::Location)
 }
 
 pub(crate) fn stock(id: &str) -> Error {
-    capture(Kind::Stock(id.into()))
+    capture(ErrorType::Stock(id.into()))
 }
 
 pub(crate) fn overallocated_input(number: String, id: uuid::Uuid) -> Error {
-    capture(Kind::OverallocatedInput(number, id))
+    capture(ErrorType::OverallocatedInput(number, id))
 }
 
 pub(crate) fn overallocated_release(id: uuid::Uuid) -> Error {
-    capture(Kind::OverallocatedRelease(id))
+    capture(ErrorType::OverallocatedRelease(id))
 }
 
 pub(crate) fn item() -> Error {
-    capture(Kind::Item)
+    capture(ErrorType::Item)
 }
 
 pub(crate) fn pool() -> Error {
-    capture(Kind::Pool)
+    capture(ErrorType::Pool)
 }
 
 pub(crate) fn quantity() -> Error {
-    capture(Kind::Quantity(String::new()))
+    capture(ErrorType::Quantity(String::new()))
 }
 
 pub(crate) fn posting_quantity(context: impl fmt::Display) -> Error {
-    capture(Kind::Quantity(format!(" ({context})")))
+    capture(ErrorType::Quantity(format!(" ({context})")))
 }
 
 pub(crate) fn timezone(name: &str) -> Error {
-    capture(Kind::Timezone(name.into()))
+    capture(ErrorType::Timezone(name.into()))
 }
 
 pub(crate) fn missing_calendar(site: uuid::Uuid) -> Error {
-    capture(Kind::MissingCalendar(site))
+    capture(ErrorType::MissingCalendar(site))
 }
 
 pub(crate) fn horizon() -> Error {
-    capture(Kind::Horizon)
+    capture(ErrorType::Horizon)
 }
 
 pub(crate) fn scheduling(source: mrp_core::PlanError) -> Error {
-    capture(Kind::Scheduling(Box::new(source)))
+    capture(ErrorType::Scheduling(Box::new(source)))
 }
 
 pub(crate) fn receipt_schedule(source: mrp_core::PlanError) -> Error {
-    capture(Kind::ReceiptSchedule(Box::new(source)))
+    capture(ErrorType::ReceiptSchedule(Box::new(source)))
 }
 
 pub(crate) fn unsupported_snapshot_version(version: u64) -> Error {
-    capture(Kind::UnsupportedSnapshotVersion(version))
+    capture(ErrorType::UnsupportedSnapshotVersion(version))
 }
 
 pub(crate) fn snapshot_io(source: std::io::Error) -> Error {
-    capture(Kind::SnapshotIo(source))
+    capture(ErrorType::SnapshotIo(source))
 }
 
 pub(crate) fn snapshot_json(source: serde_json::Error) -> Error {
     if source.is_io() {
         snapshot_io(source.into())
     } else {
-        capture(Kind::SnapshotJson(source))
+        capture(ErrorType::SnapshotJson(source))
     }
 }
 
 impl Error {
     /// Returns whether a planning result could not be mapped to or from ledger rows.
     pub fn is_invalid_result(&self) -> bool {
-        matches!(self.kind, Kind::InvalidResult(_))
+        matches!(self.error_type, ErrorType::InvalidResult(_))
     }
-    /// Returns whether an unclaimed proposal belongs to a non-authoritative run.
-    pub fn is_stale_proposal(&self) -> bool {
-        matches!(self.kind, Kind::StaleProposal(_))
+    /// Returns whether an unclaimed planned order belongs to a non-authoritative run.
+    pub fn is_stale_planned_order(&self) -> bool {
+        matches!(self.error_type, ErrorType::StalePlannedOrder(_))
     }
-    /// Returns whether conversion was rejected because the commitment was cancelled.
-    pub fn is_cancelled_commitment(&self) -> bool {
-        matches!(self.kind, Kind::CancelledCommitment(_))
+    /// Returns whether conversion was rejected because the firm planned order was cancelled.
+    pub fn is_cancelled_firm_planned_order(&self) -> bool {
+        matches!(self.error_type, ErrorType::CancelledFirmPlannedOrder(_))
     }
     /// Returns whether the BOM lacks active approval at the work order site.
     pub fn is_inactive_bom_site(&self) -> bool {
-        matches!(self.kind, Kind::InactiveBomSite(_))
+        matches!(self.error_type, ErrorType::InactiveBomSite(_))
     }
     /// Returns whether the selected BOM revision has no active operation to copy.
     pub fn is_missing_bom_operation(&self) -> bool {
-        matches!(self.kind, Kind::MissingBomOperation(_))
+        matches!(self.error_type, ErrorType::MissingBomOperation(_))
     }
     /// Returns whether another session owns the authoritative run lock.
     pub fn is_run_in_progress(&self) -> bool {
-        matches!(self.kind, Kind::RunInProgress)
+        matches!(self.error_type, ErrorType::RunInProgress)
     }
     /// Returns whether an authoritative run requested a subsidiary scope.
     pub fn is_invalid_run_scope(&self) -> bool {
-        matches!(self.kind, Kind::InvalidRunScope)
+        matches!(self.error_type, ErrorType::InvalidRunScope)
     }
     /// Returns whether the run does not exist.
     pub fn is_unknown_run(&self) -> bool {
-        matches!(self.kind, Kind::UnknownRun(_))
+        matches!(self.error_type, ErrorType::UnknownRun(_))
     }
     /// Returns whether the run has already left the running state.
     pub fn is_wrong_run_status(&self) -> bool {
-        matches!(self.kind, Kind::WrongRunStatus(..))
+        matches!(self.error_type, ErrorType::WrongRunStatus(..))
     }
-    /// Returns whether the operation requires the other kind of run.
-    pub fn is_wrong_run_kind(&self) -> bool {
-        matches!(self.kind, Kind::RunKindMismatch(..))
+    /// Returns whether the operation requires the other type of run.
+    pub fn is_wrong_run_type(&self) -> bool {
+        matches!(self.error_type, ErrorType::RunTypeMismatch(..))
     }
     /// Returns whether completion was attempted before persistence committed.
     pub fn is_run_not_persisted(&self) -> bool {
-        matches!(self.kind, Kind::RunNotPersisted(_))
+        matches!(self.error_type, ErrorType::RunNotPersisted(_))
     }
     /// Returns whether the run already recorded its snapshot metadata.
     pub fn is_snapshot_already_recorded(&self) -> bool {
-        matches!(self.kind, Kind::SnapshotAlreadyRecorded(_))
+        matches!(self.error_type, ErrorType::SnapshotAlreadyRecorded(_))
     }
     /// Returns whether a referenced row was missing or belonged to another document.
     pub fn is_unknown_id(&self) -> bool {
-        matches!(self.kind, Kind::Unknown(..))
+        matches!(self.error_type, ErrorType::Unknown(..))
     }
     /// Returns whether a document or line was not open for posting.
     pub fn is_closed(&self) -> bool {
-        matches!(self.kind, Kind::Closed(_))
+        matches!(self.error_type, ErrorType::Closed(_))
     }
     /// Returns whether a quantity used an incompatible unit.
     pub fn is_wrong_uom(&self) -> bool {
-        matches!(self.kind, Kind::WrongUom(_))
+        matches!(self.error_type, ErrorType::WrongUom(_))
     }
     /// Returns whether a stock location was ineligible at the posting site.
     pub fn is_invalid_location(&self) -> bool {
-        matches!(self.kind, Kind::Location)
+        matches!(self.error_type, ErrorType::Location)
     }
     /// Returns whether available stock was insufficient for consumption.
     pub fn is_insufficient_stock(&self) -> bool {
-        matches!(self.kind, Kind::Stock(_))
+        matches!(self.error_type, ErrorType::Stock(_))
     }
     /// Returns whether a build would leave more reserved than an input still needs.
     pub fn is_overallocated_input(&self) -> bool {
-        matches!(self.kind, Kind::OverallocatedInput(..))
+        matches!(self.error_type, ErrorType::OverallocatedInput(..))
     }
     /// Returns whether a receipt would strand reservations on another purchase release.
     pub fn is_overallocated_release(&self) -> bool {
-        matches!(self.kind, Kind::OverallocatedRelease(_))
+        matches!(self.error_type, ErrorType::OverallocatedRelease(_))
     }
     /// Returns whether an input and inventory item differed.
     pub fn is_wrong_item(&self) -> bool {
-        matches!(self.kind, Kind::Item)
+        matches!(self.error_type, ErrorType::Item)
     }
     /// Returns whether an input and inventory demand pool differed.
     pub fn is_wrong_pool(&self) -> bool {
-        matches!(self.kind, Kind::Pool)
+        matches!(self.error_type, ErrorType::Pool)
     }
     /// Returns whether a quantity was invalid or outside the supported precision.
     pub fn is_invalid_quantity(&self) -> bool {
-        matches!(self.kind, Kind::Quantity(_))
+        matches!(self.error_type, ErrorType::Quantity(_))
     }
     /// Returns whether PostgreSQL rejected the planning timezone.
     pub fn is_invalid_timezone(&self) -> bool {
-        matches!(self.kind, Kind::Timezone(_))
+        matches!(self.error_type, ErrorType::Timezone(_))
     }
     /// Returns whether a site lacks a calendar assignment.
     pub fn is_missing_calendar(&self) -> bool {
-        matches!(self.kind, Kind::MissingCalendar(_))
+        matches!(self.error_type, ErrorType::MissingCalendar(_))
     }
     /// Returns whether date arithmetic, a cycle or a calendar prevented horizon calculation.
     pub fn is_invalid_horizon(&self) -> bool {
-        matches!(self.kind, Kind::Horizon | Kind::Scheduling(_))
+        matches!(
+            self.error_type,
+            ErrorType::Horizon | ErrorType::Scheduling(_)
+        )
     }
     /// Returns whether the site calendar prevented scheduling a receipt.
     pub fn is_receipt_schedule_error(&self) -> bool {
-        matches!(self.kind, Kind::ReceiptSchedule(_))
+        matches!(self.error_type, ErrorType::ReceiptSchedule(_))
     }
     /// Returns whether the planning engine failed to produce a plan.
     pub fn is_planning_error(&self) -> bool {
-        matches!(self.kind, Kind::Planning(_))
+        matches!(self.error_type, ErrorType::Planning(_))
     }
     /// Returns whether the snapshot uses an unsupported format version.
     pub fn is_unsupported_snapshot_version(&self) -> bool {
-        matches!(self.kind, Kind::UnsupportedSnapshotVersion(_))
+        matches!(self.error_type, ErrorType::UnsupportedSnapshotVersion(_))
     }
     /// Returns whether the JSON or the snapshot document structure was invalid.
     pub fn is_invalid_snapshot_document(&self) -> bool {
-        matches!(self.kind, Kind::SnapshotJson(_))
+        matches!(self.error_type, ErrorType::SnapshotJson(_))
     }
     /// Returns whether the snapshot reader or writer reported an I/O failure.
     pub fn is_snapshot_io(&self) -> bool {
-        matches!(self.kind, Kind::SnapshotIo(_))
+        matches!(self.error_type, ErrorType::SnapshotIo(_))
     }
     /// Returns whether the database driver reported a failure.
     pub fn is_database(&self) -> bool {
-        matches!(self.kind, Kind::Database(_))
+        matches!(self.error_type, ErrorType::Database(_))
     }
 }
 
 impl From<mrp_core::PlanError> for Error {
     fn from(source: mrp_core::PlanError) -> Self {
-        capture(Kind::Planning(Box::new(source)))
+        capture(ErrorType::Planning(Box::new(source)))
     }
 }
 
 impl From<sqlx::Error> for Error {
     fn from(source: sqlx::Error) -> Self {
-        capture(Kind::Database(source))
+        capture(ErrorType::Database(source))
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.kind.fmt(f)?;
+        self.error_type.fmt(f)?;
         if self.backtrace.status() == BacktraceStatus::Captured {
             write!(f, "\n{}", self.backtrace)?;
         }
@@ -389,13 +392,13 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match &self.kind {
-            Kind::Database(source) => Some(source),
-            Kind::SnapshotJson(source) => Some(source),
-            Kind::SnapshotIo(source) => Some(source),
-            Kind::Scheduling(source) | Kind::ReceiptSchedule(source) | Kind::Planning(source) => {
-                Some(source.as_ref())
-            }
+        match &self.error_type {
+            ErrorType::Database(source) => Some(source),
+            ErrorType::SnapshotJson(source) => Some(source),
+            ErrorType::SnapshotIo(source) => Some(source),
+            ErrorType::Scheduling(source)
+            | ErrorType::ReceiptSchedule(source)
+            | ErrorType::Planning(source) => Some(source.as_ref()),
             _ => None,
         }
     }

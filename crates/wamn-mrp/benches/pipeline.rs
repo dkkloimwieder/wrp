@@ -9,7 +9,7 @@ use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use uuid::Uuid;
 use wamn_mrp::test_util::{PublishOutcome, admit, extract_for_run, persist, publish};
-use wamn_mrp::{ExtractOptions, PersistSummary, RunKind, RunOptions, migrate};
+use wamn_mrp::{ExtractOptions, PersistSummary, RunOptions, RunType, migrate};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
@@ -51,7 +51,7 @@ async fn benchmark(connection: PgConnectOptions, name: String, families: i32) ->
     migrate(&pool).await?;
     let options = RunOptions {
         extract: ExtractOptions::new("2026-01-05T00:00:00Z".parse()?),
-        kind: RunKind::Authoritative,
+        run_type: RunType::Authoritative,
         snapshot_uri: None,
     };
     let mut tx = pool.begin().await?;
@@ -93,12 +93,12 @@ async fn benchmark(connection: PgConnectOptions, name: String, families: i32) ->
             println!("run={} guards={enabled} {times}", i + 1);
         }
     }
-    // PersistSummary counts the actual inserts. The control row and commitments
+    // PersistSummary counts the actual inserts. The control row and firm planned orders
     // are shared across runs, so count them separately outside the timers.
-    let (control, commitments, lines): (i64, i64, i64) = sqlx::query_as(
+    let (control, firm_planned_orders, lines): (i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM mrp_planning_control),
-                (SELECT count(*) FROM mrp_commitment),
-                (SELECT count(*) FROM mrp_commitment_line)",
+                (SELECT count(*) FROM mrp_firm_planned_order),
+                (SELECT count(*) FROM mrp_firm_planned_order_line)",
     )
     .fetch_one(&pool)
     .await?;
@@ -107,7 +107,8 @@ async fn benchmark(connection: PgConnectOptions, name: String, families: i32) ->
         counts.planned_orders, counts.requirements, counts.peggings, counts.actions
     );
     println!(
-        "shared rows: mrp_planning_control={control} mrp_commitment={commitments} mrp_commitment_line={lines}"
+        "shared rows: mrp_planning_control={control} mrp_firm_planned_order={firm_planned_orders} \
+         mrp_firm_planned_order_line={lines}"
     );
     let with = median(guarded);
     let without = median(unguarded);

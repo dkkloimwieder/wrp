@@ -1,7 +1,7 @@
 //! Read a consistent planning snapshot from the operational catalog.
 
 mod allocations;
-mod commitments;
+mod firm_planned_orders;
 mod forecasts;
 mod horizon;
 mod master;
@@ -14,8 +14,8 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use mrp_core::{
-    Calendar, DemandOccurrence, ExtKey, PlanningSnapshot, PoolNodeKey, SupplyKind,
-    SupplyOccurrence, schedule,
+    Calendar, DemandOccurrence, ExtKey, PlanningSnapshot, PoolNodeKey, SupplyOccurrence,
+    SupplyType, schedule,
 };
 use rust_decimal::Decimal;
 use sqlx::PgPool;
@@ -53,8 +53,8 @@ impl ExtractOptions {
 pub struct Extracted {
     /// Normalized inputs for the planning engine.
     pub snapshot: PlanningSnapshot,
-    /// Acceptance counter observed by this transaction.
-    pub base_acceptance_seq: i64,
+    /// Firming counter observed by this transaction.
+    pub base_firming_seq: i64,
     /// Recoverable discrepancies encountered while loading the snapshot.
     pub warnings: Vec<String>,
 }
@@ -106,7 +106,7 @@ impl<'a> Occurrences<'a> {
 
     fn receipt(
         &self,
-        kind: SupplyKind,
+        supply_type: SupplyType,
         id: Uuid,
         durable_key: String,
         node: PoolNodeKey,
@@ -124,17 +124,17 @@ impl<'a> Occurrences<'a> {
             .map_err(error::receipt_schedule)?;
         Ok(SupplyOccurrence {
             durable_key,
-            kind,
+            supply_type,
             id: key(id),
             node,
             remaining_qty,
             fixed_receipt_date,
-            revised_eta: None,
+            revised_eta_date: None,
             available_date,
             start_date: None,
             remaining_run_days: None,
             gr_processing_days,
-            commitment_order_type: None,
+            firm_planned_order_type: None,
             src_site_location_id: None,
         })
     }
@@ -165,9 +165,9 @@ fn elapsed_days(start: NaiveDate, end: NaiveDate) -> Option<u32> {
     u32::try_from((end - start).num_days()).ok()
 }
 
-/// Extracts master data, stock, orders and commitments in one read-only, repeatable-read transaction.
+/// Reads the planning inputs in one read-only, repeatable-read transaction.
 ///
-/// The transaction reads the planning timezone together with the acceptance counter.
+/// The transaction reads the planning timezone together with the firming counter.
 /// Unresolved make routes are left for [mrp_core::validate] to report.
 ///
 /// # Errors
@@ -178,15 +178,15 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
-    let (base_acceptance_seq, common_pool, timezone): (i64, Uuid, String) = sqlx::query_as(
-        "SELECT c.last_acceptance_seq, p.id, c.planning_timezone
+    let (base_firming_seq, common_pool, timezone): (i64, Uuid, String) = sqlx::query_as(
+        "SELECT c.last_firming_seq, p.id, c.planning_timezone
          FROM mrp_planning_control c CROSS JOIN demand_pool p
          WHERE c.singleton_key AND p.is_default
          ORDER BY c.singleton_key, p.id",
     )
     .fetch_one(&mut *tx)
     .await?;
-    let as_of_date: NaiveDate =
+    let snapshot_date: NaiveDate =
         sqlx::query_scalar("SELECT ($1::timestamptz AT TIME ZONE $2::text)::date")
             .bind(options.snapshot_at)
             .bind(&timezone)
@@ -199,11 +199,11 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
                 },
             )?;
 
-    let display_horizon_date = as_of_date
+    let display_horizon_date = snapshot_date
         .checked_add_days(Days::new(options.display_horizon_days.into()))
         .ok_or_else(error::horizon)?;
     let mut snapshot = PlanningSnapshot {
-        as_of_date,
+        snapshot_date,
         display_horizon_date,
         calc_horizon_date: display_horizon_date,
         common_pool_id: key(common_pool),
@@ -223,7 +223,7 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
     master::load_routes(&mut tx, &timezone, &mut snapshot).await?;
     let mut data = Extracted {
         snapshot,
-        base_acceptance_seq,
+        base_firming_seq,
         warnings: Vec::new(),
     };
     let inventory = stock::load(&mut tx, options.snapshot_at).await?;
@@ -231,7 +231,7 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
     let pending_inputs = work_orders::load(&mut tx, &timezone, &mut rows).await?;
     let releases = orders::load(&mut tx, &timezone, options, &mut rows, &mut data.warnings).await?;
     transfers::load(&mut tx, &timezone, &mut rows, &mut data.warnings).await?;
-    commitments::load(&mut tx, &mut rows).await?;
+    firm_planned_orders::load(&mut tx, &mut rows).await?;
     let Occurrences {
         supplies,
         demands,

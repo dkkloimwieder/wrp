@@ -170,7 +170,7 @@ async fn mrp_source_must_be_usable_for_the_run_type(pool: PgPool) -> TestResult 
         if status != "missing" {
             sqlx::query(
                 "INSERT INTO mrp_run
-                 (id, status, simulation, admission_seq, base_acceptance_seq,
+                 (id, status, simulation, admission_seq, base_firming_seq,
                   engine_version, snapshot_at, calc_horizon_date)
                  VALUES ($1, $2, $2 = 'completed', 0, 0, 'test', now(), current_date)",
             )
