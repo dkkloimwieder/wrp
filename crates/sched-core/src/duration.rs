@@ -52,13 +52,14 @@ pub(crate) fn check_run(order_key: &str, op: &SchedOperation) -> Result<(), Sche
 /// Fixed seconds pass through. For a rate and positive quantity, take a
 /// single checked ceiling of (quantity × 3600) / (rate × efficiency).
 /// Zero quantity at a rate takes zero seconds. The caller supplies the
-/// order's durable key and a checked [efficiency] or the nominal factor one.
+/// order's durable key and a positive efficiency factor with at most four
+/// decimal places, or the nominal factor one.
 ///
 /// # Errors
 ///
 /// Return invalid duration with both durable keys for an invalid quantity,
 /// invalid rate or unrepresentable arithmetic.
-pub(crate) fn run_s(
+pub fn run_s(
     order_key: &str,
     op: &SchedOperation,
     efficiency_factor: Decimal,

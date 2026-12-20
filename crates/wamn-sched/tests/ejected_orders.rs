@@ -530,3 +530,148 @@ async fn ejected_order_reports_only_the_unstarted_step(pool: PgPool) -> Result<(
     );
     Ok(())
 }
+
+async fn run_twice(pool: &PgPool, opts: &RunOptions) -> Result<Uuid> {
+    let first = run(pool, opts).await?;
+    let second = run(pool, opts).await?;
+    assert_eq!(first.status, RunStatus::Published);
+    assert_eq!(second.status, RunStatus::Published);
+    let rows = |id: Uuid| {
+        sqlx::query_scalar::<_, String>(
+            "SELECT jsonb_build_array(
+                to_jsonb(o) - 'id' - 'sched_run_id',
+                to_jsonb(s) - 'id' - 'sched_run_id' - 'sched_order_id',
+                to_jsonb(m) - 'id' - 'sched_run_id' - 'sched_order_id' - 'operation_schedule_id',
+                to_jsonb(b) - 'id' - 'sched_run_id' - 'operation_schedule_id')::text
+             FROM sched_order o
+             JOIN sched_operation_schedule s ON (s.sched_run_id, s.sched_order_id) = (o.sched_run_id, o.id)
+             LEFT JOIN sched_exception_message m ON (m.sched_run_id, m.operation_schedule_id) = (s.sched_run_id, s.id)
+             LEFT JOIN sched_resource_booking b ON (b.sched_run_id, b.operation_schedule_id) = (s.sched_run_id, s.id)
+             WHERE o.sched_run_id = $1
+             UNION ALL
+             SELECT (to_jsonb(l) - 'id' - 'sched_run_id')::text FROM sched_capacity_load l
+             WHERE l.sched_run_id = $1 ORDER BY 1",
+        ).bind(id).fetch_all(pool)
+    };
+    assert_eq!(rows(first.run_id).await?, rows(second.run_id).await?);
+    Ok(first.run_id)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn run_seconds_accept_the_limit_and_eject_one_second_more(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    machine(&f).await?;
+    let item = f.item("part").await?;
+    f.work_order("good", item, 1, 0, 0, 2).await?;
+    f.work_order("limit", item, i32::MAX, 0, 0, 2).await?;
+    f.work_order("bad", item, i64::from(i32::MAX) + 1, 0, 0, 2)
+        .await?;
+    // The specific resource runs at one unit per second after efficiency.
+    sqlx::raw_sql(
+        "UPDATE work_order_operation SET run_rate = 7200;
+         UPDATE sched_resource SET efficiency_factor = 0.5;",
+    )
+    .execute(&pool)
+    .await?;
+    let mut opts = options(&f);
+    let id = run_twice(&pool, &opts).await?;
+    let rows: Vec<(String, String, i32)> = sqlx::query_as(
+        "SELECT o.durable_key, s.status, s.run_s FROM sched_order o
+         JOIN sched_operation_schedule s ON (s.sched_run_id, s.sched_order_id) = (o.sched_run_id, o.id)
+         WHERE o.sched_run_id = $1 ORDER BY o.durable_key",
+    ).bind(id).fetch_all(&pool).await?;
+    assert_eq!(
+        rows,
+        [
+            ("work:test-bad".into(), "unscheduled".into(), 0),
+            ("work:test-good".into(), "scheduled".into(), 1),
+            ("work:test-limit".into(), "unscheduled".into(), i32::MAX),
+        ]
+    );
+    let faults = messages(&pool, id).await?;
+    assert_eq!(faults.len(), 1);
+    assert!(faults[0].1.contains("run_s") && faults[0].1.contains(&i32::MAX.to_string()));
+    opts.extract.fail_fast = true;
+    let err = run(&pool, &opts).await.err().context("expected failure")?;
+    assert!(err.is_invalid_duration() && err.to_string().contains("test-bad-10"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn run_seconds_check_every_active_group_member(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let s = SchedFixture { base: &f };
+    let group = s.group("turn", Some(f.site.work_center)).await?;
+    s.member(group, machine(&f).await?).await?;
+    let slow = s
+        .resource("slow", s.calendar("closed").await?, "other", None)
+        .await?;
+    s.member(group, slow).await?;
+    f.work_order("job", f.item("part").await?, i32::MAX, 0, 0, 2)
+        .await?;
+    sqlx::raw_sql(
+        "UPDATE work_order_operation SET run_rate = 3600;
+         UPDATE sched_resource SET active = false, efficiency_factor = 0.5 WHERE code = 'slow';",
+    )
+    .execute(&pool)
+    .await?;
+    let opts = options(&f);
+    let id = run_twice(&pool, &opts).await?;
+    assert!(messages(&pool, id).await?.is_empty());
+    sqlx::query("UPDATE sched_resource SET active = true WHERE code = 'slow'")
+        .execute(&pool)
+        .await?;
+    let id = run_twice(&pool, &opts).await?;
+    let faults = messages(&pool, id).await?;
+    assert_eq!(faults.len(), 1);
+    assert!(faults[0].1.contains("run_s") && faults[0].1.contains(&i32::MAX.to_string()));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn setup_seconds_above_the_limit_eject_both_mrp_orders(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let mut opts = options(&f);
+    opts.extract.mrp_run_id = Some(SchedFixture { base: &f }.advisory_run().await?);
+    machine(&f).await?;
+    sqlx::query("UPDATE bom_operation SET run_rate = 1, setup_time = $1::integer + 0.01")
+        .bind(i32::MAX)
+        .execute(&pool)
+        .await?;
+    let id = run_twice(&pool, &opts).await?;
+    let faults = messages(&pool, id).await?;
+    assert_eq!(faults.len(), 2);
+    for (_, reason, _) in faults {
+        assert!(
+            reason.contains("bom_operation.setup_time")
+                && reason.contains(&format!("{} seconds", i32::MAX))
+        );
+    }
+    opts.extract.fail_fast = true;
+    assert!(
+        run(&pool, &opts)
+            .await
+            .is_err_and(|e| e.is_invalid_duration())
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn unrepresentable_run_seconds_with_no_group_member_eject_the_order(
+    pool: PgPool,
+) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    SchedFixture { base: &f }
+        .group("empty", Some(f.site.work_center))
+        .await?;
+    f.work_order("job", f.item("part").await?, 10_000_000_000_i64, 0, 0, 2)
+        .await?;
+    sqlx::query("UPDATE work_order_operation SET run_rate = 0.000001")
+        .execute(&pool)
+        .await?;
+    let id = run_twice(&pool, &options(&f)).await?;
+    let faults = messages(&pool, id).await?;
+    assert_eq!(faults.len(), 1);
+    assert!(faults[0].1.contains("run_s") && faults[0].1.contains(&i32::MAX.to_string()));
+    Ok(())
+}

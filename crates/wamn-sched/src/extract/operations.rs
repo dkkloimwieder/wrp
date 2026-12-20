@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use rust_decimal::Decimal;
 use sched_core::{
-    AssignmentPolicy, MaterialStatus, RequirementPhase, ResourceRequirement, ResourceSelector,
-    RunDuration, SchedOperation, SchedTime,
+    AssignmentPolicy, ExtKey, MaterialStatus, RequirementPhase, ResourceRequirement,
+    ResourceSelector, RunDuration, SchedOperation, SchedTime, SchedulingSnapshot,
 };
 use sqlx::{PgConnection, Row, postgres::PgRow};
 use uuid::Uuid;
@@ -30,6 +30,8 @@ fn source(row: &PgRow) -> Result<Source, Error> {
 
 pub(super) struct Routes {
     centers: BTreeMap<Uuid, ResourceSelector>,
+    efficiency: BTreeMap<ExtKey, Decimal>,
+    group_efficiencies: BTreeMap<ExtKey, Vec<Decimal>>,
     policies: BTreeMap<Source, PgRow>,
     requirements: BTreeMap<Source, Vec<PgRow>>,
 }
@@ -37,7 +39,21 @@ pub(super) struct Routes {
 pub(super) async fn load(
     db: &mut PgConnection,
     centers: BTreeMap<Uuid, ResourceSelector>,
+    snapshot: &SchedulingSnapshot,
 ) -> Result<Routes, Error> {
+    let efficiency: BTreeMap<_, _> = snapshot
+        .resources
+        .iter()
+        .map(|r| (r.id.clone(), r.efficiency_factor))
+        .collect();
+    let mut group_efficiencies = BTreeMap::new();
+    for group in &snapshot.resource_groups {
+        let factors = match group.member_resource_ids.as_slice() {
+            [] => vec![Decimal::ONE],
+            members => members.iter().map(|id| efficiency[id]).collect(),
+        };
+        group_efficiencies.insert(group.id.clone(), factors);
+    }
     let rows = sqlx::query(
         "SELECT true AS work, work_order_operation_id AS operation_id, setup_family_id,
                 fixed_run_s, setup_interruptible, run_interruptible,
@@ -84,6 +100,8 @@ pub(super) async fn load(
     }
     Ok(Routes {
         centers,
+        efficiency,
+        group_efficiencies,
         policies,
         requirements,
     })
@@ -220,24 +238,33 @@ impl Routes {
         let name: &str = row.try_get("operation_number")?;
         let invalid = |reason| error::invalid_duration(order, name, reason);
         let table = operation_table(work.is_some());
-        let setup = match row.try_get::<Option<Decimal>, _>("setup_s") {
-            Ok(Some(value)) if value >= Decimal::ZERO => value,
-            Ok(None) => Decimal::ZERO,
+        let base_setup_s = match row.try_get::<Option<Decimal>, _>("setup_s") {
+            Ok(None) => 0,
+            Ok(Some(value))
+                if let Ok(seconds) = u64::try_from(value)
+                    && i32::try_from(seconds).is_ok() =>
+            {
+                seconds
+            }
             Err(e) if !matches!(e, sqlx::Error::ColumnDecode { .. }) => return Err(e.into()),
-            result => {
+            Ok(Some(value)) if value < Decimal::ZERO => {
                 let raw: &str = row.try_get("raw_setup")?;
-                let reason = if result.is_err() {
-                    "invalid setup time"
-                } else {
-                    "negative setup time"
-                };
                 faults.report(
-                    invalid(reason),
+                    invalid("negative setup time"),
                     format!(
                         "{table}.setup_time is {raw}. It must be a finite nonnegative duration."
                     ),
                 )?;
-                Decimal::ZERO
+                0
+            }
+            _ => {
+                let raw: &str = row.try_get("raw_setup")?;
+                let reason = format!(
+                    "{table}.setup_time is {raw}. It must be finite and at most {} seconds.",
+                    i32::MAX
+                );
+                faults.report(error::invalid_duration(order, name, &reason), reason)?;
+                0
             }
         };
         let run_duration = if let Some(p) = policy
@@ -273,17 +300,6 @@ impl Routes {
                 }
             };
             RunDuration::RatePerHour(rate)
-        };
-        let base_setup_s = match u64::try_from(setup) {
-            Ok(value) => value,
-            Err(_) => {
-                let raw: &str = row.try_get("raw_setup")?;
-                faults.report(
-                    invalid("setup time exceeds u64"),
-                    format!("{table}.setup_time is {raw}. It must fit in an unsigned 64-bit count of seconds."),
-                )?;
-                0
-            }
         };
         let mut op = SchedOperation {
             op_id: key(id),
@@ -330,6 +346,26 @@ impl Routes {
             op.queue_s = seconds(p, "queue_s", p.try_get("queue_s")?, order, name, faults)?;
             op.move_s = seconds(p, "move_s", p.try_get("move_s")?, order, name, faults)?;
             op.wait_s = seconds(p, "wait_s", p.try_get("wait_s")?, order, name, faults)?;
+        }
+        // A zero rate stands in for a rate fault already reported above.
+        if op.run_duration != RunDuration::RatePerHour(Decimal::ZERO)
+            && let Some(primary) = op.requirements.iter().find(|req| req.is_primary)
+        {
+            let factors = match &primary.selector {
+                ResourceSelector::Specific(id) => std::slice::from_ref(&self.efficiency[id]),
+                ResourceSelector::Group { group_id, .. } => {
+                    self.group_efficiencies[group_id].as_slice()
+                }
+            };
+            if factors.iter().any(|&factor| {
+                !sched_core::run_s(order, &op, factor).is_ok_and(|s| i32::try_from(s).is_ok())
+            }) {
+                let reason = format!(
+                    "sched_operation_schedule.run_s exceeds {} seconds or cannot be represented.",
+                    i32::MAX
+                );
+                faults.report(error::invalid_duration(order, name, &reason), reason)?;
+            }
         }
         Ok(op)
     }

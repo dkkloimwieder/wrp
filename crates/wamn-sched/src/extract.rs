@@ -199,7 +199,7 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
         warnings: Vec::new(),
     };
     let centers = resources::load(&mut tx, clock, &mut data.snapshot).await?;
-    let routes = operations::load(&mut tx, centers).await?;
+    let routes = operations::load(&mut tx, centers, &data.snapshot).await?;
     work_orders::load(&mut tx, clock, &routes, options.fail_fast, &mut data).await?;
     if let Some(run) = options.mrp_run_id {
         advisory::load(&mut tx, clock, run, &routes, options.fail_fast, &mut data).await?;
