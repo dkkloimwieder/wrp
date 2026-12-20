@@ -27,8 +27,10 @@ async fn candidates(
          JOIN work_order w ON w.id = o.work_order_id
          LEFT JOIN sched_site_policy site ON site.site_location_id = w.site_location_id
          LEFT JOIN sched_work_order_operation_policy p ON p.work_order_operation_id = o.id
+         LEFT JOIN sched_order a ON a.sched_run_id = c.applied_run_id AND a.work_order_id = w.id
          LEFT JOIN sched_operation_schedule s
-           ON s.sched_run_id = c.applied_run_id AND s.work_order_operation_id = o.id
+           ON s.sched_run_id = a.sched_run_id AND s.sched_order_id = a.id
+          AND s.work_order_operation_id = o.id
           AND s.status IN ('scheduled', 'locked')
           AND s.scheduled_start_at = o.planned_start_at AND s.scheduled_end_at = o.planned_end_at
          LEFT JOIN sched_resource_booking b

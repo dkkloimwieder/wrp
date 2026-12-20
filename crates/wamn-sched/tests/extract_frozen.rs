@@ -2,7 +2,7 @@ mod common;
 
 use std::process::Command;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use common::{Fixture, SchedFixture, at};
 use sched_core::{
@@ -258,6 +258,47 @@ async fn explicit_lock_needs_an_applied_row_and_both_dates_must_match(pool: PgPo
     let data = job.read().await?;
     assert_eq!(lock(&data), None);
     assert!(data.warnings.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn moved_operation_cannot_freeze_under_another_order(pool: PgPool) -> Result<()> {
+    let job = Job::new(&pool).await?;
+    job.apply().await?;
+    let other = job
+        .base
+        .work_order("other", job.base.item("other").await?, 1, 0, 2, 3)
+        .await?;
+    sqlx::query("UPDATE work_order_operation SET run_rate = 60, line_number = 20 WHERE id = $1")
+        .bind(other.operation)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE work_order_operation SET work_order_id = $1 WHERE id = $2")
+        .bind(other.id)
+        .bind(job.operation)
+        .execute(&pool)
+        .await?;
+    let moved = ExtKey(job.operation.to_string());
+    for explicit in [false, true] {
+        if explicit {
+            job.explicit().await?;
+        }
+        let data = job.read().await?;
+        let step = data
+            .snapshot
+            .orders
+            .iter()
+            .flat_map(|o| &o.operations)
+            .find(|op| op.op_id == moved)
+            .context("missing moved operation")?;
+        assert_eq!(step.lock, None);
+        if explicit {
+            assert_eq!(data.warnings.len(), 1);
+            assert!(data.warnings[0].contains("No matching applied schedule"));
+        } else {
+            assert!(data.warnings.is_empty());
+        }
+    }
     Ok(())
 }
 

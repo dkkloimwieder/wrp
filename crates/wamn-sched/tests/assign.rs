@@ -238,6 +238,43 @@ async fn one_order_then_all_assigns_only_the_rest(pool: PgPool) -> Result<()> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn moved_operation_is_skipped_for_its_original_order(pool: PgPool) -> Result<()> {
+    let (f, _) = fixture(&pool).await?;
+    let a = order(&f, "A").await?;
+    let id = apply(&f).await?;
+    let b = order(&f, "B").await?;
+    sqlx::query("UPDATE work_order_operation SET work_order_id = $1, line_number = 20 WHERE work_order_id = $2")
+        .bind(b).bind(a).execute(&pool).await?;
+    let summary = assign_schedule(&pool, id, &AssignScope::WorkOrders(vec![a])).await?;
+    assert_eq!(counts(&summary), (0, 0, 1));
+    assert!(assignments(&pool).await?.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn moved_operation_does_not_transfer_its_assignment(pool: PgPool) -> Result<()> {
+    let (f, _) = fixture(&pool).await?;
+    let a = order(&f, "A").await?;
+    let b = order(&f, "B").await?;
+    sqlx::query("UPDATE work_order_operation SET line_number = 20 WHERE work_order_id = $1")
+        .bind(b)
+        .execute(&pool)
+        .await?;
+    let id = apply(&f).await?;
+    let first = assign_schedule(&pool, id, &AssignScope::WorkOrders(vec![a])).await?;
+    assert_eq!(counts(&first), (1, 1, 0));
+    sqlx::query("UPDATE work_order_operation SET work_order_id = $1 WHERE work_order_id = $2")
+        .bind(b)
+        .bind(a)
+        .execute(&pool)
+        .await?;
+    let second = assign_schedule(&pool, id, &AssignScope::WorkOrders(vec![b])).await?;
+    assert_eq!(counts(&second), (1, 1, 0));
+    assert_eq!(assignments(&pool).await?.len(), 2);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn rejects_orders_outside_the_run_before_writing(pool: PgPool) -> Result<()> {
     let (f, _) = fixture(&pool).await?;
     let a = order(&f, "A").await?;

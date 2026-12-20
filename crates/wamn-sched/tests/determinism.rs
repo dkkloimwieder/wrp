@@ -218,6 +218,16 @@ async fn business_view(
     } else {
         assert_eq!(result.counts.bookings, 6);
     }
+    if let Some(reason) = sqlx::query_scalar::<_, String>(
+        "SELECT reason FROM sched_exception_message WHERE sched_run_id = $1
+         AND reason ~* '[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}'",
+    )
+    .bind(result.run_id)
+    .fetch_optional(pool)
+    .await?
+    {
+        anyhow::bail!("UUID in stored reason: {reason}");
+    }
     let keys: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT id, number FROM work_order
          UNION ALL SELECT id, number FROM item

@@ -171,12 +171,13 @@ fn integer<T: TryFrom<u64>>(column: &str, value: u64) -> Result<T, Error> {
         .map_err(|_| error::invalid_result(format!("{column} value {value} exceeds integer range")))
 }
 
-async fn insert_orders(
-    db: &mut PgConnection,
+type PreparedOrders = (Vec<Order>, BTreeMap<OpKey, Step>, Vec<Uuid>);
+
+fn prepare_orders(
     sched_run_id: Uuid,
     clock: Clock,
     extracted: &Extracted,
-) -> Result<(u64, BTreeMap<OpKey, Step>, Vec<Uuid>), Error> {
+) -> Result<PreparedOrders, Error> {
     let mut inputs = BTreeMap::new();
     for input in &extracted.work_order_inputs {
         if inputs.insert(input.work_order_id, input).is_some() {
@@ -252,7 +253,7 @@ async fn insert_orders(
             "input for unknown work order {work}"
         )));
     }
-    Ok((Order::insert(db, orders).await?, steps, ejected_ids))
+    Ok((orders, steps, ejected_ids))
 }
 
 pub(crate) async fn persist(
@@ -263,8 +264,7 @@ pub(crate) async fn persist(
 ) -> Result<PersistSummary, Error> {
     let sched_run_id = run.run_id();
     let clock = Clock::new(run.options().extract.snapshot_at);
-    let (orders, mut steps, ejected_ids) =
-        insert_orders(db, sched_run_id, clock, extracted).await?;
+    let (orders, mut steps, ejected_ids) = prepare_orders(sched_run_id, clock, extracted)?;
 
     let mut operations = Vec::with_capacity(result.operations.len());
     for r in &result.operations {
@@ -328,6 +328,21 @@ pub(crate) async fn persist(
             notices.extend(op.messages.iter().map(|message| (id, message)));
         }
     }
+    // Take foreign key locks in the same order as apply and assign, independent of result order.
+    let work_ids: Vec<_> = orders.iter().filter_map(|o| o.work_order_id).collect();
+    sqlx::query("SELECT id FROM work_order WHERE id = ANY($1) ORDER BY id FOR KEY SHARE")
+        .bind(work_ids)
+        .execute(&mut *db)
+        .await?;
+    let operation_ids: Vec<_> = operations
+        .iter()
+        .filter_map(|op| op.work_order_operation_id)
+        .collect();
+    sqlx::query("SELECT id FROM work_order_operation WHERE id = ANY($1) ORDER BY id FOR KEY SHARE")
+        .bind(operation_ids)
+        .execute(&mut *db)
+        .await?;
+    let orders = Order::insert(db, orders).await?;
     let operations = Operation::insert(db, operations).await?;
 
     let schedule_id = |key: &OpKey| {

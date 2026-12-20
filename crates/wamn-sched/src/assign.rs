@@ -24,7 +24,7 @@ pub struct AssignSummary {
     pub assignments: u64,
     /// Operations added to new or existing assignments.
     pub operations: u64,
-    /// Unassigned scheduled or locked operations skipped due to closure, date changes, or zero remaining quantity.
+    /// Unassigned scheduled or locked operations skipped after closure, reassignment, date changes, or zero remaining quantity.
     pub skipped_operations: u64,
 }
 
@@ -43,12 +43,12 @@ pub async fn assign_schedule(
         .await?;
     let orders = lock_orders(&mut tx, sched_run_id, scope).await?;
     let candidates: Vec<(Uuid, bool)> = sqlx::query_as(
-        "SELECT op.id, (op.planned_start_at = s.scheduled_start_at
+        "SELECT op.id, (op.work_order_id = o.work_order_id
+                    AND op.planned_start_at = s.scheduled_start_at
                     AND op.planned_end_at = s.scheduled_end_at) IS TRUE
          FROM sched_operation_schedule s
          JOIN sched_order o ON o.sched_run_id = s.sched_run_id AND o.id = s.sched_order_id
          JOIN work_order_operation op ON op.id = s.work_order_operation_id
-             AND op.work_order_id = o.work_order_id
          WHERE s.sched_run_id = $1 AND o.work_order_id = ANY($2)
            AND s.status IN ('scheduled', 'locked')
            AND NOT EXISTS (SELECT FROM sched_assignment_record r
@@ -163,10 +163,12 @@ async fn lock_assignments(
     orders: &[Uuid],
 ) -> Result<BTreeMap<Uuid, Uuid>, Error> {
     let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT op.work_order_id, a.id FROM production_assignment a
+        "SELECT o.work_order_id, a.id FROM production_assignment a
          JOIN sched_assignment_record r ON r.production_assignment_id = a.id
-         JOIN work_order_operation op ON op.id = r.work_order_operation_id
-         WHERE r.sched_run_id = $1 AND op.work_order_id = ANY($2)
+         JOIN sched_operation_schedule s ON s.sched_run_id = r.sched_run_id
+             AND s.work_order_operation_id = r.work_order_operation_id
+         JOIN sched_order o ON o.sched_run_id = s.sched_run_id AND o.id = s.sched_order_id
+         WHERE r.sched_run_id = $1 AND o.work_order_id = ANY($2)
          ORDER BY a.id FOR UPDATE OF a",
     )
     .bind(run)

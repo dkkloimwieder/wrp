@@ -1,5 +1,7 @@
 mod common;
 
+use std::time::Duration;
+
 use chrono::TimeDelta;
 use common::{Fixture, SchedFixture, at, snapshot_at};
 use rust_decimal::Decimal;
@@ -10,6 +12,7 @@ use sched_core::{
     SchedulingResult, schedule,
 };
 use sqlx::PgPool;
+use tokio::time::timeout;
 use uuid::Uuid;
 use wamn_sched::test_util::{admit, complete};
 use wamn_sched::{
@@ -200,6 +203,60 @@ async fn fixture(pool: &PgPool) -> TestResult<Case> {
         group,
         capability,
     })
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn simulation_locks_work_orders_in_apply_order(pool: PgPool) -> TestResult {
+    let mut c = fixture(&pool).await?;
+    c.extracted
+        .snapshot
+        .orders
+        .sort_by(|a, b| b.order_ref.cmp(&a.order_ref));
+    check_lock_order(
+        &pool,
+        &c,
+        "SELECT id FROM work_order ORDER BY id LIMIT $1 FOR UPDATE",
+    )
+    .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn simulation_locks_operations_in_apply_order(pool: PgPool) -> TestResult {
+    let mut c = fixture(&pool).await?;
+    c.result
+        .operations
+        .sort_by(|a, b| b.op_key.op_id.cmp(&a.op_key.op_id));
+    check_lock_order(
+        &pool,
+        &c,
+        "SELECT id FROM work_order_operation ORDER BY id LIMIT $1 FOR UPDATE",
+    )
+    .await
+}
+
+async fn check_lock_order(pool: &PgPool, c: &Case, sql: &'static str) -> TestResult {
+    let mut handle = admit(pool, &options()).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query(sql).bind(1_i64).fetch_one(&mut *tx).await?;
+    // Follow apply's lock order once the simulation is waiting on the lower UUID.
+    let writer = async move {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+        )
+        .fetch_one(&mut *tx)
+        .await?
+        {}
+        sqlx::query(sql).bind(2_i64).execute(&mut *tx).await?;
+        tx.commit().await
+    };
+    let (locked, completed) = timeout(Duration::from_secs(5), async {
+        tokio::join!(writer, complete(pool, &mut handle, &c.extracted, &c.result))
+    })
+    .await?;
+    locked?;
+    completed?;
+    Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
