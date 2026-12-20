@@ -173,7 +173,8 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
                 for (i, (mut route, release, due, incoming)) in orders.into_iter().enumerate() {
                     for (line, op) in (1..).zip(&mut route) {
                         op.line_number = line;
-                        op.durable_key = format!("op-{i}-{line}");
+                        // Reuse operation identities across orders to exercise C16 on every shuffle.
+                        op.durable_key = format!("op-{line}");
                         op.op_id = ExtKey(op.durable_key.clone());
                     }
                     b.order(&format!("order-{i}"), due, route);

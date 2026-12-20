@@ -41,7 +41,8 @@ pub(crate) struct Validated<'a> {
 
 /// Checks milestone 1 inputs and builds the view used by CRP (C1, C8, C10, C14).
 ///
-/// Check section 4.1 identities, references, intervals, bucket uniqueness,
+/// Check identities per collection and per order for operations (C16).
+/// Check section 4.1 references, intervals, bucket uniqueness,
 /// resource constraints, rate and efficiency precision (C17), durations,
 /// unique routing lines and one unit primary.
 /// Compile adjacent lines in increasing order with wall lag equal to the
@@ -67,7 +68,6 @@ pub(crate) fn validate(snapshot: &SchedulingSnapshot) -> Result<Validated<'_>, S
         return Err(error::invalid_snapshot("horizon_end_s must be positive"));
     }
 
-    check_identities(snapshot)?;
     let mut view = Validated {
         calendars: index(&snapshot.calendars, |c| &c.calendar_id, "calendar_id")?,
         site_day_tables: index(&snapshot.site_day_tables, |t| &t.id, "site day table id")?,
@@ -75,28 +75,32 @@ pub(crate) fn validate(snapshot: &SchedulingSnapshot) -> Result<Validated<'_>, S
         capabilities: index(&snapshot.capabilities, |c| &c.id, "capability id")?,
         resources: index(&snapshot.resources, |r| &r.id, "resource id")?,
         resource_groups: index(&snapshot.resource_groups, |g| &g.id, "group id")?,
-        orders: snapshot
-            .orders
-            .iter()
-            .map(|o| (o.order_ref.clone(), o))
-            .collect(),
+        orders: index(&snapshot.orders, |o| &o.order_ref, "order reference")?,
         operations: BTreeMap::new(),
         predecessors: BTreeMap::new(),
         successors: BTreeMap::new(),
         topological_order: Vec::new(),
     };
-    check_times(&view, snapshot.config.horizon_end_s)?;
-    check_resources(snapshot, &view)?;
-
     for order in &snapshot.orders {
         for op in &order.operations {
             let key = OpKey {
                 order_ref: order.order_ref.clone(),
                 op_id: op.op_id.clone(),
             };
-            view.operations.insert(key, op);
+            if view.operations.insert(key, op).is_some() {
+                return Err(error::duplicate_key("operation id"));
+            }
         }
     }
+    check_durable_keys(&snapshot.orders, |o| &o.durable_key)?;
+    for order in &snapshot.orders {
+        check_durable_keys(&order.operations, |op| &op.durable_key)?;
+    }
+    check_durable_keys(&snapshot.resources, |r| &r.durable_key)?;
+    check_durable_keys(&snapshot.resource_groups, |g| &g.durable_key)?;
+    check_durable_keys(&snapshot.capabilities, |c| &c.durable_key)?;
+    check_times(&view, snapshot.config.horizon_end_s)?;
+    check_resources(snapshot, &view)?;
     compile_graph(&mut view, &snapshot.precedence_edges)?;
     view.topological_order = topological_order(&view)?;
     Ok(view)
@@ -146,50 +150,19 @@ pub(crate) fn target_sort_key<'a>(
     }
 }
 
-// Section 4.1 gives these five kinds one namespace for external IDs and
-// another for business keys. Check before collecting potentially lossy maps.
-fn check_identities(snapshot: &SchedulingSnapshot) -> Result<(), SchedError> {
-    let mut ids = BTreeSet::new();
+fn check_durable_keys<T>(rows: &[T], key: impl Fn(&T) -> &str) -> Result<(), SchedError> {
     let mut keys = BTreeSet::new();
-    let mut duplicate_id = false;
-    let mut duplicate_key = false;
-    let mut record = |id, key| {
-        duplicate_id |= !ids.insert(id);
-        duplicate_key |= !keys.insert(key);
-    };
-    for order in &snapshot.orders {
-        let (OrderRef::WorkOrder(id)
-        | OrderRef::Commitment(id)
-        | OrderRef::PlannedOrder(id)
-        | OrderRef::WhatIf(id)) = &order.order_ref;
-        record(id, &order.durable_key);
-        for op in &order.operations {
-            record(&op.op_id, &op.durable_key);
-        }
-    }
-    for resource in &snapshot.resources {
-        record(&resource.id, &resource.durable_key);
-    }
-    for group in &snapshot.resource_groups {
-        record(&group.id, &group.durable_key);
-    }
-    for capability in &snapshot.capabilities {
-        record(&capability.id, &capability.durable_key);
-    }
-    if duplicate_id {
-        return Err(error::duplicate_key("external identity"));
-    }
-    if duplicate_key {
+    if rows.iter().any(|row| !keys.insert(key(row))) {
         return Err(error::duplicate_key("durable_key"));
     }
     Ok(())
 }
 
-fn index<'a, T>(
+fn index<'a, T, K: Clone + Ord>(
     rows: &'a [T],
-    id: impl Fn(&T) -> &ExtKey,
+    id: impl Fn(&T) -> &K,
     name: &str,
-) -> Result<BTreeMap<ExtKey, &'a T>, SchedError> {
+) -> Result<BTreeMap<K, &'a T>, SchedError> {
     let mut map = BTreeMap::new();
     for row in rows {
         if map.insert(id(row).clone(), row).is_some() {
@@ -914,22 +887,82 @@ mod tests {
     }
 
     #[test]
+    fn order_reference_includes_its_source() -> Result<(), SchedError> {
+        let mut s = snapshot();
+        s.orders[3].order_ref = OrderRef::WorkOrder(id("A"));
+        let view = validate(&s)?;
+        assert_eq!(order_sort_key(&view, &OrderRef::WhatIf(id("A"))), "A");
+        assert_eq!(order_sort_key(&view, &OrderRef::WorkOrder(id("A"))), "D");
+        Ok(())
+    }
+
+    #[test]
+    fn operation_keys_are_local_to_the_order() -> Result<(), SchedError> {
+        let mut s = snapshot();
+        let tag = &mut s.orders[3].operations[0];
+        tag.op_id = id("cut");
+        tag.durable_key = "cut".into();
+        let view = validate(&s)?;
+        assert_eq!(op_sort_key(&view, &key("A", "cut")), ("A", 1, "cut"));
+        assert_eq!(op_sort_key(&view, &key("D", "cut")), ("D", 1, "cut"));
+        Ok(())
+    }
+
+    #[test]
+    fn pool_resource_and_capability_can_share_keys() -> Result<(), SchedError> {
+        let mut s = snapshot();
+        s.resource_groups[0].id = id("saw");
+        s.resource_groups[0].durable_key = "saw".into();
+        s.orders[1].operations[0].requirements[0].selector = ResourceSelector::Pool {
+            group_id: id("saw"),
+            required_capabilities: vec![],
+        };
+        s.capabilities[1].id = id("saw");
+        s.capabilities[1].durable_key = "saw".into();
+        let view = validate(&s)?;
+        assert_eq!(view.resources[&id("saw")].durable_key, "saw");
+        assert_eq!(view.resource_groups[&id("saw")].durable_key, "saw");
+        assert_eq!(view.capabilities[&id("saw")].durable_key, "saw");
+        Ok(())
+    }
+
+    #[test]
+    fn durable_keys_can_repeat_with_distinct_external_ids() -> Result<(), SchedError> {
+        let mut s = snapshot();
+        s.orders[0].durable_key = "coat".into();
+        cut(&mut s).durable_key = "coat".into();
+        s.resource_groups[0].durable_key = "saw".into();
+        let view = validate(&s)?;
+        assert_eq!(op_sort_key(&view, &key("A", "cut")), ("coat", 1, "coat"));
+        assert_eq!(op_sort_key(&view, &key("B", "coat")), ("B", 1, "coat"));
+        Ok(())
+    }
+
+    #[test]
     fn unique_external_ids() {
-        assert!(
-            reject(|s| s.orders[3].order_ref = OrderRef::WorkOrder(id("A"))).is_duplicate_key()
-        );
-        assert!(reject(|s| s.orders[3].operations[0].op_id = id("cut")).is_duplicate_key());
+        assert!(reject(|s| s.orders[3].order_ref = OrderRef::WhatIf(id("A"))).is_duplicate_key());
+        assert!(reject(|s| cut(s).op_id = id("pack")).is_duplicate_key());
         assert!(reject(|s| s.resources[0].id = id("bench")).is_duplicate_key());
-        assert!(reject(|s| s.resource_groups[0].id = id("bench")).is_duplicate_key());
+        let err = reject(|s| {
+            let mut group = s.resource_groups[0].clone();
+            group.durable_key = "other".into();
+            s.resource_groups.push(group);
+        });
+        assert!(err.is_duplicate_key());
         assert!(reject(|s| s.capabilities[1].id = id("cap1")).is_duplicate_key());
     }
 
     #[test]
     fn unique_business_keys() {
         assert!(reject(|s| s.orders[1].durable_key = "A".into()).is_duplicate_key());
-        assert!(reject(|s| cut(s).durable_key = "coat".into()).is_duplicate_key());
+        assert!(reject(|s| cut(s).durable_key = "pack".into()).is_duplicate_key());
         assert!(reject(|s| s.resources[0].durable_key = "bench".into()).is_duplicate_key());
-        assert!(reject(|s| s.resource_groups[0].durable_key = "saw".into()).is_duplicate_key());
+        let err = reject(|s| {
+            let mut group = s.resource_groups[0].clone();
+            group.id = id("other");
+            s.resource_groups.push(group);
+        });
+        assert!(err.is_duplicate_key());
         assert!(reject(|s| s.capabilities[0].durable_key = "drill".into()).is_duplicate_key());
     }
 

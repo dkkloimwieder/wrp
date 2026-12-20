@@ -290,11 +290,10 @@ fn assert_canonical(result: &SchedulingResult) {
     );
 }
 
-#[test]
-fn scenario_14_shuffle_and_key_replacement_preserve_canonical_vectors() -> Result<(), SchedError> {
-    let mut input = shop();
+fn check_shuffle_and_replacement(
+    mut input: SchedulingSnapshot,
+) -> Result<SchedulingResult, SchedError> {
     let baseline = checked(&input)?;
-    assert_canonical(&baseline);
     shuffle(&mut input, [14; 32]);
     assert_eq!(checked(&input)?, baseline);
 
@@ -313,5 +312,56 @@ fn scenario_14_shuffle_and_key_replacement_preserve_canonical_vectors() -> Resul
     let inverse = replacements.into_iter().map(|(a, b)| (b, a)).collect();
     restore(&mut result, &inverse);
     assert_eq!(result, baseline);
+    Ok(baseline)
+}
+
+#[test]
+fn scenario_14_shuffle_and_key_replacement_preserve_canonical_vectors() -> Result<(), SchedError> {
+    assert_canonical(&check_shuffle_and_replacement(shop())?);
+    Ok(())
+}
+
+#[test]
+fn scenario_14_shared_keys_preserve_orders_and_targets() -> Result<(), SchedError> {
+    let mut b = SnapshotBuilder::default();
+    let open = b.calendar("open", &[(0, 10)]);
+    let saw = b.resource("cut", &open);
+    let group = b.pool("cut", std::slice::from_ref(&saw));
+    let machine = ResourceSelector::Specific(saw.clone());
+    let parts = b.order("parts", 10, [fixed("cut", 1, &machine, 2)]);
+    let mut finish = fixed("cut", 1, &group, 3);
+    finish.prior_planned_start_s = Some(SchedTime(-1));
+    let cut = b.order("cut", 10, [finish]);
+    let first = op_key(&parts, "cut");
+    let last = op_key(&cut, "cut");
+    b.edge(first.clone(), last.clone(), EdgeLag::WallSeconds(1));
+    b.bucket("all", 0, 10);
+
+    let result = check_shuffle_and_replacement(b.build())?;
+    let resource = LoadTarget::Resource(saw);
+    let pool = LoadTarget::Pool {
+        group_id: key("cut"),
+        required_capabilities: vec![],
+    };
+    // The dependent order sorts first. Resource loads precede pool loads.
+    assert_eq!(super::windows(&result), [Some((3, 6)), Some((0, 2))]);
+    let bookings: Vec<_> = result
+        .bookings
+        .iter()
+        .map(|b| (&b.op_key, &b.target))
+        .collect();
+    assert_eq!(bookings, [(&last, &pool), (&first, &resource)]);
+    let loads: Vec<_> = result
+        .load_buckets
+        .iter()
+        .map(|b| (&b.target, b.load_seconds, b.capacity_seconds))
+        .collect();
+    assert_eq!(loads, [(&resource, 2, 10), (&pool, 3, 10)]);
+    assert_eq!(
+        super::exceptions(&result),
+        [(ExceptionType::OverdueStart, Some(-1))]
+    );
+    assert_eq!(result.exceptions[0].op_key.as_ref(), Some(&last));
+    assert_eq!(result.exceptions[0].order_ref.as_ref(), Some(&cut));
     Ok(())
 }
