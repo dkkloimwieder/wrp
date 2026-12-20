@@ -162,7 +162,8 @@ impl Projection<'_> {
 
 struct Plan<'a> {
     target: LoadTarget,
-    // Both reverse traversals use the forward winner's calendar and duration.
+    // The baseline considers every candidate. Pass 2 keeps the forward winner.
+    candidates: Vec<Projection<'a>>,
     projection: Projection<'a>,
     window: Result<Window, ExceptionType>,
     // Preserve the material-constrained forward finish when pass 2 moves the window.
@@ -211,6 +212,7 @@ fn forward_pass<'a>(
             key,
             Plan {
                 target,
+                candidates,
                 projection,
                 window,
                 ef_end_s,
@@ -320,9 +322,12 @@ fn baseline<'a>(
         let due = view.orders[&key.order_ref].due_s;
         let finish = target_end(view, key, due, |succ| latest.get(succ).map(|l| l.start));
         let start = plans[key]
-            .projection
-            .place(Direction::Backward, finish)
-            .map_or(SchedTime(0), |w| w.start);
+            .candidates
+            .iter()
+            .filter_map(|p| p.place(Direction::Backward, finish))
+            .map(|w| w.start)
+            .max()
+            .unwrap_or(SchedTime(0));
         latest.insert(key, Latest { start, finish });
     }
     latest
@@ -941,7 +946,8 @@ mod tests {
     }
 
     #[test]
-    fn pool_baseline_and_backward_keep_the_forward_member() -> Result<(), SchedError> {
+    fn pool_baseline_checks_all_members_and_backward_keeps_forward_choice() -> Result<(), SchedError>
+    {
         let (mut b, machine) = shop(&[(0, 12)]);
         let early = b.calendar("early", &[(0, 6)]);
         let late = b.calendar("late", &[(4, 12)]);
@@ -964,18 +970,46 @@ mod tests {
             [(Some(1), Some(4)), (Some(4), Some(6))]
         );
 
-        // Now only z fits after cut. It cannot finish by 6, so pack's
-        // latest start clamps to zero and cut is three seconds late.
+        // Only z fits after cut, but a can pack from 2 to 6 in the baseline.
+        // Cut finishes at 3, one second after pack's latest start.
         s.orders[0].operations[1].run_duration = RunDuration::FixedSeconds(4);
         s.orders[0].due_s = SchedTime(6);
         for direction in [Direction::Forward, Direction::Backward] {
             s.config.direction = direction;
             let r = schedule(&s)?;
             assert_eq!(times(&r), [(Some(0), Some(3)), (Some(4), Some(8))]);
-            assert_eq!(r.operations[0].tardiness_seconds, 3);
+            assert_eq!(r.operations[0].tardiness_seconds, 1);
             assert_eq!(r.operations[1].tardiness_seconds, 2);
             assert_eq!(causes(&r), [Some(ExceptionType::InsufficientLeadTime); 2]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pool_baseline_uses_run_seconds_per_member() -> Result<(), SchedError> {
+        let mut b = SnapshotBuilder::default();
+        b.config(Direction::Backward, MaterialConstraintMode::On, 13);
+        let open = b.calendar("open", &[(0, 13)]);
+        let early = b.calendar("early", &[(0, 7)]);
+        let slow = b.resource("a", &open);
+        let fast = b.resource("z", &early);
+        let machine = ResourceSelector::Specific(slow.clone());
+        let pool = b.pool("shop", &[slow, fast]);
+        let mut pack = operation(
+            "pack",
+            2,
+            pool,
+            RunDuration::RatePerHour(Decimal::from(600)),
+        );
+        pack.material_status = MaterialStatus::ReadyAt(SchedTime(7));
+        b.order("parts", 8, [fixed("cut", 1, &machine, 1), pack]);
+        let mut s = b.build();
+        s.resources[1].efficiency_factor = Decimal::from(2);
+        // At 600 per hour a needs [2, 8). At twice the rate z needs [4, 7),
+        // so cut can finish at 4. Only a is open when material arrives at 7.
+        let r = schedule(&s)?;
+        assert_eq!(times(&r), [(Some(3), Some(4)), (Some(7), Some(13))]);
+        assert_eq!(r.operations[1].run_seconds, 6);
         Ok(())
     }
 

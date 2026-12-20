@@ -468,6 +468,37 @@ fn scenario_02_backward_keeps_material_delay_on_the_waiting_operation() -> Resul
 }
 
 #[test]
+fn scenario_02_pool_material_delay_keeps_the_predecessor_on_time() -> Result<(), SchedError> {
+    let (mut b, saw) = shop(10);
+    let early = b.calendar("early", &[(0, 3)]);
+    let late = b.calendar("late", &[(5, 10)]);
+    let first = b.resource("a", &early);
+    let second = b.resource("b", &late);
+    let pool = b.pool("shop", &[first, second]);
+    let mut q = fixed("q", 1, &pool, 1);
+    q.material_status = MaterialStatus::ReadyAt(SchedTime(4));
+    let op = b.order("op", 10, [fixed("p", 1, &saw, 1)]);
+    let oq = b.order("oq", 4, [q]);
+    b.edge(op_key(&op, "p"), op_key(&oq, "q"), EdgeLag::WallSeconds(0));
+    let mut input = b.build();
+    input.config.material_mode = MaterialConstraintMode::On;
+    // Member a can run q from 2 to 3, but only b opens after material arrives.
+    for (direction, p) in [(Direction::Forward, (0, 1)), (Direction::Backward, (1, 2))] {
+        input.config.direction = direction;
+        let result = checked(&input)?;
+        assert_eq!(windows(&result), [Some(p), Some((5, 6))]);
+        assert_eq!(result.operations[0].tardiness_seconds, 0);
+        assert_eq!(result.operations[0].blocking_reason, None);
+        assert_eq!(result.operations[1].tardiness_seconds, 2);
+        assert_eq!(
+            result.operations[1].blocking_reason,
+            Some(ExceptionType::MaterialDelayed)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn scenario_02_pool_setup_and_specific_run_count_open_seconds() -> Result<(), SchedError> {
     let (mut b, saw) = shop(4);
     let spare = b.resource("spare", &key("open"));
