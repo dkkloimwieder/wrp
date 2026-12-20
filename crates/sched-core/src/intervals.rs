@@ -3,14 +3,6 @@
 //! Calendar inputs are sorted, nonempty intervals within the horizon.
 //! A calendar itself may be empty. Touching windows count as continuous.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "S4 and S5 will consume the S1 interval primitives"
-    )
-)]
-
 use crate::{Direction, SchedError, SchedTime, TimeInterval, error};
 
 fn append_coalesced(result: &mut Vec<TimeInterval>, window: TimeInterval) {
@@ -56,6 +48,13 @@ pub(crate) fn union(left: &[TimeInterval], right: &[TimeInterval]) -> Vec<TimeIn
 ///
 /// Discard zero-length contacts. Disjoint calendars or an empty input
 /// yield an empty vector. This operation is total.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Milestone 5 intersects the calendars of primary and secondary requirements"
+    )
+)]
 pub(crate) fn intersection(left: &[TimeInterval], right: &[TimeInterval]) -> Vec<TimeInterval> {
     let mut result = Vec::new();
     let (mut left, mut right) = (left, right);
