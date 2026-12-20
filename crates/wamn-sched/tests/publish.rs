@@ -22,6 +22,7 @@ fn options(run_type: RunType) -> RunOptions {
             material_mode: MaterialConstraintMode::Off,
             priority_policy: PriorityPolicy::PriorityDueDate,
             fail_fast: false,
+            respect_frozen_time_fence: true,
             mrp_run_id: None,
         },
     }

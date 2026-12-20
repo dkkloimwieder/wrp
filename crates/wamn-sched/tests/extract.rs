@@ -17,6 +17,7 @@ fn options() -> ExtractOptions {
         material_mode: MaterialConstraintMode::On,
         priority_policy: PriorityPolicy::PriorityDueDate,
         fail_fast: false,
+        respect_frozen_time_fence: true,
         mrp_run_id: None,
     }
 }

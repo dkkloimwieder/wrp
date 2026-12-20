@@ -66,6 +66,9 @@ struct RunArgs {
     /// Fail the run on the first order error.
     #[arg(long)]
     fail_fast: bool,
+    /// Skip automatic freezing inside site time fences.
+    #[arg(long)]
+    ignore_frozen_time_fence: bool,
     /// MRP run supplying advisory orders and material pegs.
     #[arg(long)]
     mrp_run: Option<Uuid>,
@@ -117,6 +120,7 @@ fn options(args: RunArgs) -> Result<RunOptions> {
             },
             priority_policy,
             fail_fast: args.fail_fast,
+            respect_frozen_time_fence: !args.ignore_frozen_time_fence,
             mrp_run_id: args.mrp_run,
         },
     })

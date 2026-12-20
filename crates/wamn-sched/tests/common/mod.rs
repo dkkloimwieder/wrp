@@ -195,6 +195,7 @@ impl SchedFixture<'_> {
             material_mode: MaterialConstraintMode::Off,
             priority_policy: PriorityPolicy::DueDate,
             fail_fast: false,
+            respect_frozen_time_fence: true,
             mrp_run_id: None,
         };
         Ok(wamn_sched::extract(&self.base.pool, &options)
@@ -212,6 +213,7 @@ impl SchedFixture<'_> {
             material_mode: sched_core::MaterialConstraintMode::Off,
             priority_policy: sched_core::PriorityPolicy::DueDate,
             fail_fast: false,
+            respect_frozen_time_fence: true,
             mrp_run_id: None,
         }
     }

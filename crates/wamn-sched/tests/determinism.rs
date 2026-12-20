@@ -177,6 +177,7 @@ async fn business_view(
             material_mode: MaterialConstraintMode::On,
             priority_policy: PriorityPolicy::DueDate,
             fail_fast: false,
+            respect_frozen_time_fence: true,
             mrp_run_id: Some(mrp_run_id),
         },
     };

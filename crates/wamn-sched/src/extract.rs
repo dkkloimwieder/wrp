@@ -2,6 +2,7 @@
 
 mod advisory;
 mod calendars;
+mod frozen;
 mod material;
 mod operations;
 mod resources;
@@ -43,6 +44,8 @@ pub struct ExtractOptions {
     pub priority_policy: PriorityPolicy,
     /// Fail the run on the first order error.
     pub fail_fast: bool,
+    /// Freeze matching operations inside the site time fence.
+    pub respect_frozen_time_fence: bool,
     /// Source of advisory orders and material pegs, if any.
     pub mrp_run_id: Option<Uuid>,
 }
@@ -270,6 +273,14 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
     data.ejected_orders
         .sort_by(|a, b| a.order.durable_key.cmp(&b.order.durable_key));
     running::lock(clock, &mut orders, &mut data)?;
+    frozen::lock(
+        &mut tx,
+        clock,
+        options.respect_frozen_time_fence,
+        &mut orders,
+        &mut data,
+    )
+    .await?;
     calendars::clip(&mut data.snapshot.calendars, horizon_end_at);
     if let Some(run) = options.mrp_run_id {
         material::load(&mut tx, clock, run, &mut orders, &mut data).await?;

@@ -91,7 +91,7 @@ fn elapsed(
     Ok(seconds)
 }
 
-fn allowed<'a>(
+pub(super) fn allowed<'a>(
     snapshot: &'a SchedulingSnapshot,
     selector: &'a ResourceSelector,
 ) -> Option<&'a [ExtKey]> {

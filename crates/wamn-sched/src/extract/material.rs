@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
-use sched_core::{EdgeLag, MaterialStatus, OpKey, OrderRef, PrecedenceEdge};
+use sched_core::{EdgeLag, LockedState, MaterialStatus, OpKey, OrderRef, PrecedenceEdge};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
@@ -134,7 +134,7 @@ pub(super) async fn load(
     for order in &mut orders.rows {
         if matches!(order.order_ref, OrderRef::WorkOrder(_)) {
             for op in &order.operations {
-                if op.lock.is_none() {
+                if !matches!(op.lock, Some(LockedState::InProgress { .. })) {
                     work_steps.push(uuid(&op.op_id)?);
                 }
             }

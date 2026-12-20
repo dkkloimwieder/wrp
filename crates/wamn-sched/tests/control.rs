@@ -24,6 +24,7 @@ fn options(run_type: RunType) -> RunOptions {
             material_mode: MaterialConstraintMode::On,
             priority_policy: PriorityPolicy::DueDate,
             fail_fast: false,
+            respect_frozen_time_fence: true,
             mrp_run_id: None,
         },
     }
@@ -44,7 +45,7 @@ async fn admission_records_options_and_failure_keeps_the_message(pool: PgPool) -
         "SELECT simulation AND admission_seq = 0 AND status = 'running'
             AND capacity_mode = 'infinite' AND direction = 'backward' AND material_mode = 'on'
             AND priority_policy = 'setup_aware_due_date' AND lookahead_s = 120
-            AND NOT respect_frozen_time_fence AND snapshot_uri IS NULL AND mrp_run_id IS NULL
+            AND respect_frozen_time_fence AND snapshot_uri IS NULL AND mrp_run_id IS NULL
             AND planning_timezone = 'America/Chicago' AND engine_version = $2
             AND snapshot_at = $3 AND horizon_end_at = $4
             AND completed_at IS NULL AND error_message IS NULL
