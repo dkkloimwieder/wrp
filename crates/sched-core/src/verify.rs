@@ -3,10 +3,10 @@
 //! Return the first error in this order:
 //! 1. Mode, resource calendars and pools, routing inputs and result coverage.
 //! 2. For each scheduled operation, check the order's earliest start (at
-//!    least zero) before checking status, bookings, calendar coverage,
-//!    continuity, phase order and envelope (setup before run).
-//! 3. Edge precedence, then material, then blocking reasons and durations.
-//! 4. Sparse load rows, then the multiset of overloads.
+//!    least zero) before checking status, tardiness and reason agreement,
+//!    bookings, calendar coverage, continuity, phase order and envelope.
+//! 3. Edge precedence, then material, then pool availability and durations.
+//! 4. Sparse load rows, then overloads and direct lateness reports.
 //!
 //! Use identity order for lookups and checks, routing line order within
 //! each input order, and phase then time within each operation. Explicit
@@ -36,8 +36,10 @@ use crate::{
 /// cover both phases, satisfy placement and match the reported run seconds.
 /// Recompute sparse bucket sums over all members and compare overloads by
 /// target and timestamp with multiplicity (C10–C13).
-/// Skip contention, pins, tardiness, root cause attribution, overdue starts,
-/// late finishes and reason text (C6–C9, C13).
+/// Check late finishes, overdue starts and agreement between scheduled
+/// tardiness, blocking reason and root-cause exception (C6–C9). Match these
+/// exceptions by type, order and operation. Do not recompute latest finishes,
+/// tardiness amounts or root causes. Skip contention, pins and reason text.
 ///
 /// # Errors
 ///
@@ -73,7 +75,8 @@ pub(crate) fn verify_schedule(
         op.check_work()?;
     }
     check_buckets(snapshot, result, &targets)?;
-    check_overloads(result)
+    check_overloads(result)?;
+    check_lateness(&ops, result)
 }
 
 fn index<'a, T, K: Ord>(
@@ -170,6 +173,7 @@ struct Operation<'a> {
     input: &'a SchedOperation,
     row: &'a ScheduledOperation,
     earliest_start_s: SchedTime,
+    late_finish: bool,
     target: &'a LoadTarget,
     candidates: Vec<&'a Member<'a>>,
     bookings: Vec<&'a ResourceBooking>,
@@ -221,7 +225,9 @@ fn routing<'a>(
             .unwrap_or(SchedTime(0))
             .max(SchedTime(0));
         let mut previous: Option<(OpKey, &SchedOperation)> = None;
-        for input in index(&order.operations, |op| &op.line_number, "routing line")?.into_values() {
+        let lines = index(&order.operations, |op| &op.line_number, "routing line")?;
+        let final_line = lines.keys().next_back().copied();
+        for input in lines.into_values() {
             let key = OpKey {
                 order_ref: order_ref.clone(),
                 op_id: input.op_id.clone(),
@@ -255,6 +261,8 @@ fn routing<'a>(
                     input,
                     row,
                     earliest_start_s,
+                    late_finish: Some(&input.line_number) == final_line
+                        && row.scheduled_end_s.is_some_and(|end| end > order.due_s),
                     target,
                     candidates: projection.members.iter().collect(),
                     bookings: vec![],
@@ -270,8 +278,16 @@ fn routing<'a>(
     Ok((ops, edges))
 }
 
+fn is_root_cause(reason: ExceptionType) -> bool {
+    matches!(
+        reason,
+        ExceptionType::InsufficientLeadTime
+            | ExceptionType::MaterialDelayed
+            | ExceptionType::PredecessorDelayed
+    )
+}
+
 impl Operation<'_> {
-    // A scheduled row can carry a root cause, which is outside section 4.5.
     fn blocked_by(&self, reason: ExceptionType) -> bool {
         self.row.status == OperationScheduleStatus::Unscheduled
             && self.row.blocking_reason == Some(reason)
@@ -281,7 +297,19 @@ impl Operation<'_> {
         let row = self.row;
         let invalid = || error::invalid_result(format!("status or envelope of {:?}", row.op_key));
         let (start, end) = match (row.status, row.scheduled_start_s, row.scheduled_end_s) {
-            (OperationScheduleStatus::Scheduled, Some(s), Some(e)) if s <= e => (s, e),
+            (OperationScheduleStatus::Scheduled, Some(s), Some(e)) if s <= e => {
+                let valid = match row.blocking_reason {
+                    None => row.tardiness_seconds == 0,
+                    Some(reason) => row.tardiness_seconds > 0 && is_root_cause(reason),
+                };
+                if !valid {
+                    return Err(error::invalid_result(format!(
+                        "tardiness or blocking reason for {:?}",
+                        row.op_key
+                    )));
+                }
+                (s, e)
+            }
             (OperationScheduleStatus::Unscheduled, None, None)
                 if self.bookings.is_empty()
                     && matches!(
@@ -654,6 +682,48 @@ fn check_overloads(result: &SchedulingResult) -> Result<(), SchedError> {
         return Err(error::missing_exception(
             "overloads differ by target, time or count",
         ));
+    }
+    Ok(())
+}
+
+fn check_lateness(ops: &Operations<'_>, result: &SchedulingResult) -> Result<(), SchedError> {
+    use ExceptionType::{LateFinish, OverdueStart};
+
+    // Each expected triple occurs once. Removing it also detects extra copies.
+    let mut expected = BTreeSet::new();
+    for (key, op) in ops {
+        let mut report = |kind| expected.insert((kind, Some(&key.order_ref), Some(key)));
+        if op.late_finish {
+            report(LateFinish);
+        }
+        // primary_target rejects pins before this check.
+        if op
+            .input
+            .prior_planned_start_s
+            .is_some_and(|start| start < SchedTime(0))
+        {
+            report(OverdueStart);
+        }
+        if op.row.status == OperationScheduleStatus::Scheduled
+            && let Some(reason) = op.row.blocking_reason
+        {
+            report(reason);
+        }
+    }
+    for exception in &result.exceptions {
+        let kind = exception.exception_type;
+        if (matches!(kind, LateFinish | OverdueStart) || is_root_cause(kind))
+            && !expected.remove(&(
+                kind,
+                exception.order_ref.as_ref(),
+                exception.op_key.as_ref(),
+            ))
+        {
+            return Err(error::missing_exception("unexpected lateness exception"));
+        }
+    }
+    if !expected.is_empty() {
+        return Err(error::missing_exception("missing lateness exception"));
     }
     Ok(())
 }
@@ -1418,6 +1488,150 @@ mod tests {
         extra.bucket_start_s = SchedTime(10);
         result.load_buckets.push(extra);
         assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_load_bucket_mismatch()));
+    }
+
+    #[test]
+    fn late_finish_only_on_the_highest_line() -> Result<(), SchedError> {
+        let (mut snapshot, mut result) = baseline();
+        // Cut (line 10) ends at 9 and mark (line 20, first in the input) at 12.
+        snapshot.orders[0].due_s = SchedTime(8);
+        let late = blocked(&result.operations[1].op_key, ExceptionType::LateFinish);
+        result.exceptions.push(late);
+        verify_schedule(&snapshot, &result)?;
+        result.exceptions.pop();
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
+        Ok(())
+    }
+
+    #[test]
+    fn late_finish_at_due_time_is_surplus() {
+        let (mut snapshot, mut result) = baseline();
+        snapshot.orders[0].due_s = SchedTime(12);
+        result.exceptions.push(blocked(
+            &result.operations[1].op_key,
+            ExceptionType::LateFinish,
+        ));
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
+    }
+
+    #[test]
+    fn overdue_start_required_even_when_unscheduled() -> Result<(), SchedError> {
+        let (mut snapshot, mut result) = baseline();
+        snapshot.orders[0].operations[0].prior_planned_start_s = Some(SchedTime(-1));
+        snapshot.orders[0].operations[1].prior_planned_start_s = Some(SchedTime(0));
+        snapshot.orders[3].operations[0].prior_planned_start_s = Some(SchedTime(-2));
+        for index in [1, 4] {
+            result.exceptions.push(blocked(
+                &result.operations[index].op_key,
+                ExceptionType::OverdueStart,
+            ));
+        }
+        verify_schedule(&snapshot, &result)?;
+        for index in [1, 4] {
+            let mut missing = result.clone();
+            let key = &result.operations[index].op_key;
+            missing.exceptions.retain(|e| {
+                e.exception_type != ExceptionType::OverdueStart || e.op_key.as_ref() != Some(key)
+            });
+            assert!(verify_schedule(&snapshot, &missing).is_err_and(|e| e.is_missing_exception()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_operation_rejects_material_unavailable() {
+        let (snapshot, mut result) = baseline();
+        result.operations[0].blocking_reason = Some(ExceptionType::MaterialUnavailable);
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_invalid_result()));
+    }
+
+    #[test]
+    fn zeroed_tardiness_with_a_root_cause() -> Result<(), SchedError> {
+        let (mut snapshot, mut result) = baseline();
+        // Trim finishes at 4, three seconds after its order is due.
+        snapshot.orders[2].due_s = SchedTime(1);
+        let row = &mut result.operations[3];
+        row.tardiness_seconds = 3;
+        row.blocking_reason = Some(ExceptionType::InsufficientLeadTime);
+        result
+            .exceptions
+            .push(blocked(&row.op_key, ExceptionType::LateFinish));
+        result
+            .exceptions
+            .push(blocked(&row.op_key, ExceptionType::InsufficientLeadTime));
+        verify_schedule(&snapshot, &result)?;
+        result.operations[3].tardiness_seconds = 0;
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_invalid_result()));
+        Ok(())
+    }
+
+    #[test]
+    fn positive_tardiness_requires_a_root_cause() {
+        let (snapshot, mut result) = baseline();
+        result.operations[0].tardiness_seconds = 1;
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_invalid_result()));
+    }
+
+    #[test]
+    fn each_root_cause_requires_one_matching_exception() -> Result<(), SchedError> {
+        for cause in [
+            ExceptionType::InsufficientLeadTime,
+            ExceptionType::MaterialDelayed,
+            ExceptionType::PredecessorDelayed,
+        ] {
+            let (snapshot, mut result) = baseline();
+            let row = &mut result.operations[0];
+            row.tardiness_seconds = 1;
+            row.blocking_reason = Some(cause);
+            let exception = blocked(&row.op_key, cause);
+            result.exceptions.push(exception.clone());
+            verify_schedule(&snapshot, &result)?;
+            result.exceptions.pop();
+            assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
+            result.exceptions.extend([exception.clone(), exception]);
+            assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
+            result.exceptions.pop();
+            result.operations[0].blocking_reason = Some(match cause {
+                ExceptionType::MaterialDelayed => ExceptionType::PredecessorDelayed,
+                _ => ExceptionType::MaterialDelayed,
+            });
+            assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn root_cause_without_scheduled_tardiness_is_surplus() {
+        for index in [0, 4] {
+            let (snapshot, mut result) = baseline();
+            result.exceptions.push(blocked(
+                &result.operations[index].op_key,
+                ExceptionType::PredecessorDelayed,
+            ));
+            assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
+        }
+    }
+
+    #[test]
+    fn lateness_requires_the_right_order_and_operation() {
+        let (mut snapshot, mut result) = baseline();
+        snapshot.orders[0].due_s = SchedTime(8);
+        let cut = &result.operations[0].op_key;
+        let mark = &result.operations[1].op_key;
+        let mill = &result.operations[2].op_key;
+        for (order, key) in [
+            (Some(&mark.order_ref), Some(cut)),
+            (Some(&mark.order_ref), None),
+            (Some(&mill.order_ref), Some(mark)),
+            (None, Some(mark)),
+        ] {
+            let mut exception = blocked(mark, ExceptionType::LateFinish);
+            exception.order_ref = order.cloned();
+            exception.op_key = key.cloned();
+            result.exceptions.push(exception);
+            assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
+            result.exceptions.pop();
+        }
     }
 
     #[test]
