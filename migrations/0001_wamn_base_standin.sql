@@ -599,7 +599,7 @@ CREATE TABLE receipt (
         FOREIGN KEY (transfer_order_id, site_location_id) REFERENCES transfer_order(id, dst_site_location_id)
 );
 
--- The source kind and release ownership are local keys. Posting must also check
+-- The source type and release ownership are local keys. Posting must also check
 -- the actual order, item UOM family and stockable location within the receipt site.
 CREATE TABLE receipt_line (
     id                             uuid PRIMARY KEY DEFAULT uuidv7(),
