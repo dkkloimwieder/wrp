@@ -43,6 +43,8 @@ enum ErrorType {
     MissingResource(String, String),
     #[error("invalid duration for order {0}, operation {1}: {2}")]
     InvalidDuration(String, String, String),
+    #[error("invalid requirements for order {0}, operation {1}: {2}")]
+    InvalidRequirements(String, String, Box<str>),
     #[error("order {0}, operation {1} uses a unit outside the item's quantity family")]
     WrongUom(String, String),
     #[error("invalid quantity for {0}")]
@@ -115,6 +117,14 @@ pub(crate) fn missing_resource(operation: &str, work_center: &str) -> Error {
 
 pub(crate) fn invalid_duration(order: &str, operation: &str, reason: impl Into<String>) -> Error {
     capture(ErrorType::InvalidDuration(
+        order.into(),
+        operation.into(),
+        reason.into(),
+    ))
+}
+
+pub(crate) fn invalid_requirements(order: &str, operation: &str, reason: &str) -> Error {
+    capture(ErrorType::InvalidRequirements(
         order.into(),
         operation.into(),
         reason.into(),
@@ -201,6 +211,11 @@ impl Error {
     /// Returns whether an operation has invalid setup or run data.
     pub fn is_invalid_duration(&self) -> bool {
         matches!(self.error_type, ErrorType::InvalidDuration(..))
+    }
+
+    /// Returns whether an operation has too few or too many primary requirements.
+    pub fn is_invalid_requirements(&self) -> bool {
+        matches!(self.error_type, ErrorType::InvalidRequirements(..))
     }
 
     /// Returns whether a quantity used an incompatible unit.

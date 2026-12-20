@@ -301,6 +301,7 @@ impl Routes {
             };
             RunDuration::RatePerHour(rate)
         };
+        let lines = sources.find_map(|s| self.requirements.get(&s));
         let mut op = SchedOperation {
             op_id: key(id),
             durable_key: name.into(),
@@ -316,7 +317,7 @@ impl Routes {
             run_interruptible: true,
             prior_planned_start_at,
             material_status: MaterialStatus::NotRequired,
-            requirements: match sources.find_map(|s| self.requirements.get(&s)) {
+            requirements: match lines {
                 Some(lines) => lines
                     .iter()
                     .map(|r| requirement(r, name, faults))
@@ -346,6 +347,17 @@ impl Routes {
             op.queue_s = seconds(p, "queue_s", p.try_get("queue_s")?, order, name, faults)?;
             op.move_s = seconds(p, "move_s", p.try_get("move_s")?, order, name, faults)?;
             op.wait_s = seconds(p, "wait_s", p.try_get("wait_s")?, order, name, faults)?;
+        }
+        if let Some(first) = lines.and_then(|rows| rows.first()) {
+            let count = op.requirements.iter().filter(|req| req.is_primary).count();
+            if count != 1 {
+                let table = operation_table(first.try_get("work")?);
+                let reason = format!(
+                    "sched_{table}_resource_req has {count} primary lines. Exactly one is required."
+                );
+                faults.report(error::invalid_requirements(order, name, &reason), reason)?;
+                return Ok(op);
+            }
         }
         // A zero rate stands in for a rate fault already reported above.
         if op.run_duration != RunDuration::RatePerHour(Decimal::ZERO)

@@ -351,6 +351,7 @@ async fn each_order_fault_ejects_the_order(pool: PgPool) -> Result<()> {
     let step = "work_order_operation";
     let policy = "sched_work_order_operation_policy";
     let req = "sched_work_order_operation_resource_req";
+    let negative_quantity = "is_primary = false, quantity = -1";
     let cases = [
         (step, "run_rate = NULL", "run_rate is missing"),
         (step, "run_rate = 0.0000001", "run_rate is 0.0000001"),
@@ -367,7 +368,7 @@ async fn each_order_fault_ejects_the_order(pool: PgPool) -> Result<()> {
         (policy, "queue_s = -2", "queue_s is -2"),
         (policy, "move_s = -3", "move_s is -3"),
         (policy, "wait_s = -4", "wait_s is -4"),
-        (req, "is_primary = false, quantity = -1", "quantity is -1"),
+        (req, negative_quantity, "quantity is -1"),
         (req, "phase = 'bad'", "phase is bad"),
         (req, "assignment_policy = 'bad'", "assignment_policy is bad"),
         (
@@ -421,7 +422,13 @@ async fn each_order_fault_ejects_the_order(pool: PgPool) -> Result<()> {
             .await
             .with_context(|| format!("{table}: {change}"))?;
         let rows = messages(&pool, outcome.run_id).await?;
-        assert_eq!(rows.len(), 1, "{change}: {rows:?}");
+        if change == negative_quantity {
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1].0, Some(10));
+            assert!(rows[1].1.contains("0 primary lines"));
+        } else {
+            assert_eq!(rows.len(), 1, "{change}: {rows:?}");
+        }
         assert_eq!(rows[0].0, (table != "work_order").then_some(10), "{change}");
         let reason = &rows[0].1;
         assert!(
@@ -465,7 +472,7 @@ async fn independent_faults_and_ejected_rows_repeat_in_durable_order(pool: PgPoo
                  = (m.sched_run_id, m.sched_order_id, m.operation_schedule_id)
              WHERE o.sched_run_id = $1 ORDER BY m.id",
         ).bind(outcome.run_id).fetch_all(&pool).await?;
-        assert_eq!(rows.len(), 7);
+        assert_eq!(rows.len(), 8);
         assert_eq!(rows[0].0, "work:test-A");
         assert_eq!(rows[1].0, "work:test-job");
         assert_eq!(rows[1].1, None);
@@ -474,7 +481,9 @@ async fn independent_faults_and_ejected_rows_repeat_in_durable_order(pool: PgPoo
         assert!(rows[3].2.contains("run_rate"));
         assert!(rows[4].2.contains("line 3"));
         assert!(rows[5].2.contains("line 9"));
-        assert_eq!(rows[6].1, Some(20));
+        assert_eq!(rows[6].1, Some(10));
+        assert!(rows[6].2.contains("0 primary lines"));
+        assert_eq!(rows[7].1, Some(20));
         results.push(rows);
     }
     assert_eq!(results[0], results[1]);
@@ -555,6 +564,81 @@ async fn run_twice(pool: &PgPool, opts: &RunOptions) -> Result<Uuid> {
     };
     assert_eq!(rows(first.run_id).await?, rows(second.run_id).await?);
     Ok(first.run_id)
+}
+
+async fn check_primary_count(f: &Fixture, table: &str, count: usize) -> Result<()> {
+    let mut opts = options(f);
+    let reason = format!("{table} has {count} primary lines. Exactly one is required.");
+    opts.extract.fail_fast = true;
+    let err = run(&f.pool, &opts)
+        .await
+        .err()
+        .context("expected failure")?;
+    assert!(err.is_invalid_requirements());
+    assert_eq!(
+        err.to_string(),
+        format!("invalid requirements for order work:test-bad, operation test-bad-10: {reason}")
+    );
+    opts.extract.fail_fast = false;
+    let id = run_twice(&f.pool, &opts).await?;
+    assert_eq!(messages(&f.pool, id).await?, [(Some(10), reason, None)]);
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT o.durable_key, s.status FROM sched_order o
+         JOIN sched_operation_schedule s ON (s.sched_run_id, s.sched_order_id) = (o.sched_run_id, o.id)
+         WHERE o.sched_run_id = $1 ORDER BY o.durable_key",
+    )
+    .bind(id)
+    .fetch_all(&f.pool)
+    .await?;
+    assert_eq!(
+        rows,
+        [
+            ("work:test-bad".into(), "unscheduled".into()),
+            ("work:test-good".into(), "scheduled".into()),
+        ]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn work_requirements_without_a_primary_eject_the_order(pool: PgPool) -> Result<()> {
+    let f = pair(&pool).await?;
+    sqlx::raw_sql(
+        "UPDATE work_order_operation SET run_rate = 1;
+         INSERT INTO sched_work_order_operation_resource_req
+             (id, work_order_operation_id, line_number, resource_id, is_primary)
+         SELECT uuidv7(), o.id, 1, r.id, false FROM work_order_operation o
+         CROSS JOIN sched_resource r WHERE o.number = 'test-bad-10';",
+    )
+    .execute(&pool)
+    .await?;
+    check_primary_count(&f, "sched_work_order_operation_resource_req", 0).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_primary_lines_inherited_from_the_bom_eject_the_order(pool: PgPool) -> Result<()> {
+    let f = pair(&pool).await?;
+    let item = sqlx::query_scalar("SELECT item_id FROM work_order WHERE number = 'test-bad'")
+        .fetch_one(&pool)
+        .await?;
+    let bom = f.bom("route", item).await?;
+    sqlx::query(
+        "UPDATE work_order_operation SET run_rate = 1, bom_operation_id = $1
+         WHERE number = 'test-bad-10'",
+    )
+    .bind(bom.operation)
+    .execute(&pool)
+    .await?;
+    sqlx::raw_sql(
+        "DROP INDEX sched_bom_op_primary_uq;
+         INSERT INTO sched_bom_operation_resource_req
+             (id, bom_operation_id, line_number, resource_id, is_primary)
+         SELECT uuidv7(), o.id, n, r.id, true FROM bom_operation o CROSS JOIN sched_resource r
+         CROSS JOIN (VALUES (1), (2)) v(n);",
+    )
+    .execute(&pool)
+    .await?;
+    check_primary_count(&f, "sched_bom_operation_resource_req", 2).await
 }
 
 #[sqlx::test(migrations = "../../migrations")]
