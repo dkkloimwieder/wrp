@@ -1,0 +1,196 @@
+//! Every generated milestone 1 schedule must verify and survive an input shuffle.
+
+mod common;
+
+use std::cell::Cell;
+
+use proptest::collection::vec;
+use proptest::prelude::{Just, Strategy, any, prop_assert_eq, prop_oneof};
+use proptest::sample::Index;
+use proptest::test_runner::{
+    Config, FileFailurePersistence, TestCaseError, TestRunner, contextualize_config,
+};
+use rust_decimal::Decimal;
+use sched_core::fixture::{SnapshotBuilder, op_key, operation};
+use sched_core::{
+    Direction, EdgeLag, ExtKey, MaterialConstraintMode, MaterialStatus, OpKey, PrecedenceEdge,
+    ResourceSelector, RunDuration, SchedOperation, SchedTime, SchedulingSnapshot,
+};
+
+fn operations() -> impl Strategy<Value = SchedOperation> {
+    let selector = prop_oneof![
+        3 => proptest::sample::select(vec!["a", "b", "c"])
+            .prop_map(|id| ResourceSelector::Specific(ExtKey(id.into()))),
+        2 => Just(ResourceSelector::Pool {
+            group_id: ExtKey("pool".into()),
+            required_capabilities: vec![],
+        }),
+    ];
+    let run = prop_oneof![
+        1 => Just(RunDuration::FixedSeconds(0)),
+        2 => (1..=12u64).prop_map(RunDuration::FixedSeconds),
+        2 => (300..=3600u32).prop_map(|rate| RunDuration::RatePerHour(Decimal::from(rate))),
+    ];
+    let material = prop_oneof![
+        3 => Just(MaterialStatus::NotRequired),
+        2 => (0..=45i64).prop_map(|t| MaterialStatus::ReadyAt(SchedTime(t))),
+        1 => Just(MaterialStatus::UnknownBlocked),
+    ];
+    (
+        selector,
+        run,
+        prop_oneof![Just(0), 1..=8u64],
+        any::<(bool, bool)>(),
+        (0..=3u64, 0..=3u64, 0..=3u64),
+        material,
+        proptest::option::of((-5..=2i64).prop_map(SchedTime)),
+    )
+        .prop_map(
+            |(
+                selector,
+                run,
+                setup,
+                (split_setup, split_run),
+                (queue, movement, wait),
+                material,
+                prior,
+            )| {
+                // The containing route assigns unique identities and line numbers.
+                let mut op = operation("", 1, selector, run);
+                op.base_setup_seconds = setup;
+                op.setup_interruptible = split_setup;
+                op.run_interruptible = split_run;
+                op.queue_seconds = queue;
+                op.move_seconds = movement;
+                op.wait_seconds = wait;
+                op.material_status = material;
+                op.prior_planned_start_s = prior;
+                op
+            },
+        )
+}
+
+fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
+    let lag = prop_oneof![
+        (0..=10u64).prop_map(EdgeLag::WallSeconds),
+        (0..=2u32).prop_map(|days| EdgeLag::WorkingDays {
+            site_day_table_id: ExtKey("receiving".into()),
+            days
+        }),
+    ];
+    let order = (
+        vec(operations(), 1..=4),
+        proptest::option::of((-3..=20i64).prop_map(SchedTime)),
+        -3..=60i64,
+        vec((any::<Index>(), any::<Index>(), lag), 0..=2),
+    );
+    let resource = (
+        (0..=4i64, 8..=12i64, 14..=20i64, 23..=29i64, 31..=35i64),
+        1..=3u32,
+        5..=20i64,
+    );
+    (
+        prop_oneof![Just(Direction::Forward), Just(Direction::Backward)],
+        prop_oneof![
+            Just(MaterialConstraintMode::Off),
+            Just(MaterialConstraintMode::On)
+        ],
+        36..=50i64,
+        proptest::array::uniform3(resource),
+        (0..=10i64, 10..=20i64, 20..=30i64, 30..=36i64),
+        vec(order, 2..=4),
+    )
+        .prop_map(
+            |(direction, mode, horizon, resources, (c0, c1, c2, c3), orders)| {
+                let mut b = SnapshotBuilder::default();
+                b.config(direction, mode, horizon);
+                let mut members = Vec::new();
+                for (name, (windows, _, _)) in ["a", "b", "c"].into_iter().zip(resources) {
+                    let (start, end, second, close, last) = windows;
+                    let cal = b.calendar(
+                        &format!("shift-{name}"),
+                        &[(start, 6), (6, end), (second, close), (last, horizon)],
+                    );
+                    members.push(b.resource(name, &cal));
+                }
+                b.pool("pool", &members);
+                b.site_day_table(
+                    "receiving",
+                    &[(0, 10, c0), (10, 20, c1), (20, 30, c2), (30, 36, c3)],
+                );
+                b.bucket("early", 0, 20);
+                b.bucket("middle", 10, 30);
+                b.bucket("whole", 0, horizon);
+
+                let mut constraints = Vec::new();
+                for (i, (mut route, release, due, incoming)) in orders.into_iter().enumerate() {
+                    for (line, op) in (1..).zip(&mut route) {
+                        op.line_number = line;
+                        op.durable_key = format!("op-{i}-{line}");
+                        op.op_id = ExtKey(op.durable_key.clone());
+                    }
+                    b.order(&format!("order-{i}"), due, route);
+                    constraints.push((release, incoming));
+                }
+                let mut snapshot = b.build();
+                for (r, (_, units, efficiency)) in snapshot.resources.iter_mut().zip(resources) {
+                    r.capacity_units = units;
+                    r.efficiency_factor = Decimal::new(efficiency, 1);
+                }
+                let mut previous = Vec::<OpKey>::new();
+                for (order, (release, incoming)) in snapshot.orders.iter_mut().zip(constraints) {
+                    order.earliest_start_s = release;
+                    // Every route is nonempty. Only earlier orders can supply this one.
+                    let current: Vec<_> = order
+                        .operations
+                        .iter()
+                        .map(|op| op_key(&order.order_ref, &op.op_id.0))
+                        .collect();
+                    if !previous.is_empty() {
+                        for (from, to, lag) in incoming {
+                            snapshot.precedence_edges.push(PrecedenceEdge {
+                                predecessor: from.get(&previous).clone(),
+                                successor: to.get(&current).clone(),
+                                lag,
+                            });
+                        }
+                    }
+                    previous.extend(current);
+                }
+                snapshot
+            },
+        )
+}
+
+#[test]
+fn schedules_verify_and_are_shuffle_invariant() -> Result<(), Box<dyn std::error::Error>> {
+    let config = contextualize_config(Config {
+        cases: 256,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
+            "tests/property.regressions",
+        ))),
+        ..Config::default()
+    });
+    let cases = config.cases;
+    let successes = Cell::new(0u32);
+    let mut runner = TestRunner::new(config);
+    runner.run(&(snapshots(), any::<[u8; 32]>()), |(mut snapshot, seed)| {
+        // By construction all generated inputs are valid, even if work cannot fit.
+        let result = common::checked(&snapshot)?;
+        successes.set(
+            successes
+                .get()
+                .checked_add(1)
+                .ok_or_else(|| TestCaseError::fail("case counter overflow"))?,
+        );
+        common::shuffle(&mut snapshot, seed);
+        prop_assert_eq!(common::checked(&snapshot)?, result);
+        Ok(())
+    })?;
+    assert!(
+        cases > 0 && successes.get() >= cases,
+        "verified {} of {cases} cases",
+        successes.get()
+    );
+    Ok(())
+}

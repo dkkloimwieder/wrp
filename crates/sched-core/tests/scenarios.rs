@@ -1,0 +1,471 @@
+//! Milestone 1 functional scenarios from section 6.
+
+mod common;
+mod determinism;
+
+use common::checked;
+use rust_decimal::Decimal;
+use sched_core::fixture::{SnapshotBuilder, op_key, operation};
+use sched_core::{
+    BookingPhase, CapacityMode, Continuity, Direction, DispatchPolicy, EdgeLag, ExceptionType,
+    ExtKey, LoadTarget, MaterialConstraintMode, MaterialStatus, OperationScheduleStatus,
+    PinnedAssignment, PinnedBooking, PinnedState, RequirementPhase, ResourceSelector, RunDuration,
+    SchedError, SchedOperation, SchedTime, SchedulingResult, SchedulingSnapshot, SetupFrom,
+    SetupMatrixEntry, schedule, verify_schedule,
+};
+
+fn key(name: &str) -> ExtKey {
+    ExtKey(name.to_owned())
+}
+
+fn shop(horizon: i64) -> (SnapshotBuilder, ResourceSelector) {
+    let mut b = SnapshotBuilder::default();
+    b.config(Direction::Forward, MaterialConstraintMode::Off, horizon);
+    let open = b.calendar("open", &[(0, horizon)]);
+    let saw = b.resource("saw", &open);
+    (b, ResourceSelector::Specific(saw))
+}
+
+fn fixed(name: &str, line: i32, target: &ResourceSelector, seconds: u64) -> SchedOperation {
+    operation(
+        name,
+        line,
+        target.clone(),
+        RunDuration::FixedSeconds(seconds),
+    )
+}
+
+fn single() -> SchedulingSnapshot {
+    let (mut b, saw) = shop(10);
+    b.pool("shop", &[key("saw")]);
+    b.order("parts", 8, [fixed("cut", 1, &saw, 3)]);
+    b.build()
+}
+
+fn unsupported(change: impl FnOnce(&mut SchedulingSnapshot)) {
+    let mut input = single();
+    change(&mut input);
+    match schedule(&input) {
+        Err(error) => assert!(error.is_unsupported_feature(), "{error}"),
+        Ok(result) => {
+            let verification = verify_schedule(&input, &result);
+            unreachable!("unsupported input scheduled: {result:?}, verification: {verification:?}")
+        }
+    }
+}
+
+#[test]
+fn scenario_01_rejects_finite_capacity() {
+    unsupported(|s| s.config.capacity_mode = CapacityMode::Finite);
+}
+
+#[test]
+fn scenario_01_rejects_in_progress_pin() {
+    unsupported(|s| {
+        s.orders[0].operations[0].pin = Some(PinnedState::InProgress {
+            actual_started_at_s: SchedTime(-1),
+            setup_complete: true,
+            elapsed_setup_seconds: 0,
+            elapsed_run_seconds: 1,
+            assignments: vec![PinnedAssignment {
+                req_line_number: 1,
+                resource_id: key("saw"),
+            }],
+        });
+    });
+}
+
+#[test]
+fn scenario_01_rejects_frozen_pin() {
+    unsupported(|s| {
+        s.orders[0].operations[0].pin = Some(PinnedState::FrozenSchedule {
+            start_s: SchedTime(1),
+            end_s: SchedTime(4),
+            bookings: vec![PinnedBooking {
+                req_line_number: 1,
+                resource_id: key("saw"),
+                phase: BookingPhase::Run,
+                quantity: 1,
+                start_s: SchedTime(1),
+                end_s: SchedTime(4),
+            }],
+        });
+    });
+}
+
+#[test]
+fn scenario_01_rejects_secondary_requirement() {
+    unsupported(|s| {
+        let reqs = &mut s.orders[0].operations[0].requirements;
+        let mut secondary = reqs[0].clone();
+        secondary.line_number = 2;
+        secondary.is_primary = false;
+        reqs.push(secondary);
+    });
+}
+
+#[test]
+fn scenario_01_rejects_setup_only_primary() {
+    unsupported(|s| s.orders[0].operations[0].requirements[0].phase = RequirementPhase::SetupOnly);
+}
+
+#[test]
+fn scenario_01_rejects_run_only_primary() {
+    unsupported(|s| s.orders[0].operations[0].requirements[0].phase = RequirementPhase::RunOnly);
+}
+
+#[test]
+fn scenario_01_rejects_per_segment_continuity() {
+    unsupported(|s| {
+        s.orders[0].operations[0].requirements[0].continuity = Continuity::AnyQualifiedPerSegment;
+    });
+}
+
+#[test]
+fn scenario_01_rejects_required_capabilities() {
+    unsupported(|s| {
+        s.capabilities.push(sched_core::Capability {
+            id: key("skill"),
+            durable_key: "skill".into(),
+        });
+        s.orders[0].operations[0].requirements[0].selector = ResourceSelector::Pool {
+            group_id: key("shop"),
+            required_capabilities: vec![key("skill")],
+        };
+    });
+}
+
+#[test]
+fn scenario_01_ignores_setup_families_matrix_and_dispatch() -> Result<(), SchedError> {
+    let mut input = single();
+    input.orders[0].operations[0].base_setup_seconds = 1;
+    let baseline = checked(&input)?;
+    assert_eq!(windows(&baseline), [Some((0, 4))]);
+    input.orders[0].operations[0].setup_family_id = Some(key("blue"));
+    input.initial_setup_families.insert(key("saw"), key("red"));
+    input.setup_matrix.push(SetupMatrixEntry {
+        resource_id: key("saw"),
+        from: SetupFrom::Family(key("red")),
+        to_family_id: key("blue"),
+        setup_seconds: 9,
+    });
+    for policy in [
+        DispatchPolicy::PriorityEdd,
+        DispatchPolicy::CriticalRatio,
+        DispatchPolicy::SetupAwareEdd {
+            lookahead_seconds: 5,
+        },
+    ] {
+        input.config.dispatch_policy = policy;
+        assert_eq!(checked(&input)?, baseline);
+    }
+    Ok(())
+}
+
+fn windows(result: &SchedulingResult) -> Vec<Option<(i64, i64)>> {
+    result
+        .operations
+        .iter()
+        .map(|op| {
+            op.scheduled_start_s
+                .zip(op.scheduled_end_s)
+                .map(|(s, e)| (s.0, e.0))
+        })
+        .collect()
+}
+
+fn exceptions(result: &SchedulingResult) -> Vec<(ExceptionType, Option<i64>)> {
+    result
+        .exceptions
+        .iter()
+        .map(|e| (e.exception_type, e.timestamp_s.map(|t| t.0)))
+        .collect()
+}
+
+#[test]
+fn scenario_02_inverse_working_day_bounds_specific_before_pool_union() -> Result<(), SchedError> {
+    let mut b = SnapshotBuilder::default();
+    b.config(Direction::Forward, MaterialConstraintMode::Off, 20);
+    let early = b.calendar("early", &[(0, 10), (12, 16)]);
+    let late = b.calendar("late", &[(15, 20)]);
+    let a = b.resource("a", &early);
+    let z = b.resource("z", &late);
+    let pool = b.pool("both", &[a.clone(), z]);
+    let table = b.site_day_table("receiving", &[(0, 10, 2), (10, 20, 12)]);
+    b.bucket("all", 0, 20);
+    let cut = operation(
+        "cut",
+        1,
+        ResourceSelector::Specific(a),
+        RunDuration::RatePerHour(Decimal::from(1200)),
+    );
+    let mut pack = operation(
+        "pack",
+        1,
+        pool,
+        RunDuration::RatePerHour(Decimal::from(600)),
+    );
+    pack.run_interruptible = false;
+    let first = b.order("components", 20, [cut]);
+    let last = b.order("goods", 20, [pack]);
+    b.edge(
+        op_key(&first, "cut"),
+        op_key(&last, "pack"),
+        EdgeLag::WorkingDays {
+            site_day_table_id: table,
+            days: 1,
+        },
+    );
+    let mut input = b.build();
+    input.resources[0].capacity_units = 2;
+    input.resources[0].efficiency_factor = Decimal::new(15, 1);
+    // Specific takes 3600 / (1200 * 1.5) = 2. Pool takes 6 at nominal
+    // efficiency, spanning both calendars. The inverse cutoff bounds cut at 9.
+    for (direction, expected) in [
+        (Direction::Forward, [(0, 2), (12, 18)]),
+        (Direction::Backward, [(7, 9), (14, 20)]),
+    ] {
+        input.config.direction = direction;
+        let result = checked(&input)?;
+        assert_eq!(windows(&result), expected.map(Some));
+        assert!(result.exceptions.is_empty());
+        let resource = LoadTarget::Resource(key("a"));
+        let pool = LoadTarget::Pool {
+            group_id: key("both"),
+            required_capabilities: vec![],
+        };
+        let bookings: Vec<_> = result
+            .bookings
+            .iter()
+            .map(|b| (&b.target, (b.start_s.0, b.end_s.0)))
+            .collect();
+        assert_eq!(bookings, [(&resource, expected[0]), (&pool, expected[1])]);
+        // The shared second [15,16) counts for both members in capacity.
+        let loads: Vec<_> = result
+            .load_buckets
+            .iter()
+            .map(|r| (&r.target, r.load_seconds, r.capacity_seconds))
+            .collect();
+        assert_eq!(loads, [(&resource, 2, 28), (&pool, 6, 33)]);
+    }
+    Ok(())
+}
+
+#[test]
+fn scenario_02_missing_inverse_clamps_baseline_but_actual_start_allows_slack()
+-> Result<(), SchedError> {
+    let (mut b, saw) = shop(20);
+    let table = b.site_day_table("receiving", &[(0, 10, 2), (10, 20, 12)]);
+    let a = b.order("components", 20, [fixed("cut", 1, &saw, 3)]);
+    let c = b.order("goods", 13, [fixed("pack", 1, &saw, 2)]);
+    b.edge(
+        op_key(&a, "cut"),
+        op_key(&c, "pack"),
+        EdgeLag::WorkingDays {
+            site_day_table_id: table,
+            days: 1,
+        },
+    );
+    let mut input = b.build();
+    // Pack needs to start at 11. There is no nonnegative finish for cut
+    // that can make that cutoff. Its actual start of 12 allows cut until 9.
+    for (direction, cut, tardiness) in [
+        (Direction::Forward, (0, 3), 3),
+        (Direction::Backward, (6, 9), 9),
+    ] {
+        input.config.direction = direction;
+        let result = checked(&input)?;
+        assert_eq!(windows(&result), [Some(cut), Some((12, 14))]);
+        assert_eq!(result.operations[0].tardiness_seconds, tardiness);
+        assert_eq!(result.operations[1].tardiness_seconds, 1);
+        assert_eq!(
+            exceptions(&result),
+            [
+                (ExceptionType::InsufficientLeadTime, Some(cut.1)),
+                (ExceptionType::InsufficientLeadTime, Some(14)),
+                (ExceptionType::LateFinish, Some(14)),
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn scenario_02_overload_and_tardy_forward_fallback() -> Result<(), SchedError> {
+    let (mut b, saw) = shop(8);
+    for (order, name) in [("a", "cut"), ("b", "trim"), ("c", "split")] {
+        b.order(order, 3, [fixed(name, 1, &saw, 4)]);
+    }
+    b.bucket("first", 0, 4);
+    let mut input = b.build();
+    input.resources[0].capacity_units = 2;
+    for direction in [Direction::Forward, Direction::Backward] {
+        input.config.direction = direction;
+        let result = checked(&input)?;
+        assert_eq!(windows(&result), [Some((0, 4)); 3]);
+        for op in &result.operations {
+            assert_eq!(op.tardiness_seconds, 1);
+            assert_eq!(
+                op.blocking_reason,
+                Some(ExceptionType::InsufficientLeadTime)
+            );
+        }
+        assert_eq!(result.load_buckets.len(), 1);
+        let load = &result.load_buckets[0];
+        assert_eq!((load.load_seconds, load.capacity_seconds), (12, 8));
+        assert_eq!(
+            exceptions(&result),
+            [
+                (ExceptionType::InsufficientLeadTime, Some(4)),
+                (ExceptionType::InsufficientLeadTime, Some(4)),
+                (ExceptionType::InsufficientLeadTime, Some(4)),
+                (ExceptionType::CapacityOverload, Some(0)),
+                (ExceptionType::LateFinish, Some(4)),
+                (ExceptionType::LateFinish, Some(4)),
+                (ExceptionType::LateFinish, Some(4)),
+            ]
+        );
+        let overload = &result.exceptions[3];
+        assert_eq!(overload.target, Some(LoadTarget::Resource(key("saw"))));
+        for (op, late) in result.operations.iter().zip(&result.exceptions[4..]) {
+            assert_eq!(late.op_key.as_ref(), Some(&op.op_key));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn scenario_07_saturday_overtime_to_monday_then_past_tuesday_holiday() -> Result<(), SchedError> {
+    let (mut b, saw) = shop(60);
+    // Ten seconds per model day. Friday, Monday and Wednesday receive goods.
+    let table = b.site_day_table("receiving", &[(0, 10, 2), (30, 40, 32), (50, 60, 52)]);
+    let a = b.order("a", 60, [fixed("cut", 1, &saw, 3)]);
+    let b_ref = b.order("b", 60, [fixed("trim", 1, &saw, 2)]);
+    let c = b.order("c", 56, [fixed("pack", 1, &saw, 1)]);
+    let lag = EdgeLag::WorkingDays {
+        site_day_table_id: table,
+        days: 1,
+    };
+    b.edge(op_key(&a, "cut"), op_key(&b_ref, "trim"), lag.clone());
+    b.edge(op_key(&b_ref, "trim"), op_key(&c, "pack"), lag);
+    let mut input = b.build();
+    input.orders[0].earliest_start_s = Some(SchedTime(10));
+    assert_eq!(
+        windows(&checked(&input)?),
+        [Some((10, 13)), Some((32, 34)), Some((52, 53))]
+    );
+    input.config.direction = Direction::Backward;
+    // Latest finishes are one second before Wednesday and Monday start.
+    assert_eq!(
+        windows(&checked(&input)?),
+        [Some((26, 29)), Some((47, 49)), Some((55, 56))]
+    );
+    Ok(())
+}
+
+#[test]
+fn scenario_07_passive_wait_move_and_queue_cross_closed_time() -> Result<(), SchedError> {
+    let mut b = SnapshotBuilder::default();
+    let cal = b.calendar("split", &[(0, 3), (7, 15)]);
+    let saw = ResourceSelector::Specific(b.resource("saw", &cal));
+    let mut cut = fixed("cut", 1, &saw, 2);
+    cut.wait_seconds = 3;
+    cut.move_seconds = 2;
+    let mut trim = fixed("trim", 2, &saw, 2);
+    trim.queue_seconds = 1;
+    b.order("parts", 11, [trim, cut]);
+    let mut input = b.build();
+    let forward = checked(&input)?;
+    assert_eq!(windows(&forward), [Some((0, 2)), Some((8, 10))]);
+    assert_eq!(forward.bookings.len(), 2);
+    input.config.direction = Direction::Backward;
+    assert_eq!(windows(&checked(&input)?), [Some((1, 3)), Some((9, 11))]);
+    Ok(())
+}
+
+#[test]
+fn scenario_07_overflow_blocks_only_the_affected_operation() -> Result<(), SchedError> {
+    let (mut b, saw) = shop(10);
+    let table = b.site_day_table("last", &[(0, 10, 2)]);
+    let a = b.order("a", 10, [fixed("cut", 1, &saw, 4)]);
+    let c = b.order("b", 10, [fixed("pack", 1, &saw, 2)]);
+    b.order("c", 10, [fixed("other", 1, &saw, 1)]);
+    let pack = op_key(&c, "pack");
+    b.edge(op_key(&a, "cut"), pack.clone(), EdgeLag::WallSeconds(7));
+    let mut input = b.build();
+    for lag in [
+        EdgeLag::WallSeconds(7), // lag passes horizon
+        EdgeLag::WallSeconds(5), // lag fits but work does not
+        EdgeLag::WorkingDays {
+            site_day_table_id: table,
+            days: 1,
+        },
+    ] {
+        input.precedence_edges[0].lag = lag;
+        let result = checked(&input)?;
+        assert_eq!(windows(&result), [Some((0, 4)), None, Some((0, 1))]);
+        let held = &result.operations[1];
+        assert_eq!(held.status, OperationScheduleStatus::Unscheduled);
+        assert_eq!(
+            held.blocking_reason,
+            Some(ExceptionType::UnschedulableWindow)
+        );
+        assert_eq!(
+            exceptions(&result),
+            [(ExceptionType::UnschedulableWindow, None)]
+        );
+        assert_eq!(result.exceptions[0].op_key.as_ref(), Some(&pack));
+    }
+    Ok(())
+}
+
+#[test]
+fn scenario_12_material_and_inter_order_supply_constrain_by_maximum() -> Result<(), SchedError> {
+    let (mut b, saw) = shop(20);
+    let mut cut = fixed("cut", 1, &saw, 2);
+    cut.material_status = MaterialStatus::ReadyAt(SchedTime(5));
+    let mut pack = fixed("pack", 1, &saw, 1);
+    pack.material_status = MaterialStatus::ReadyAt(SchedTime(8));
+    let a = b.order("a", 20, [cut]);
+    let c = b.order("b", 8, [pack, fixed("ship", 2, &saw, 1)]);
+    b.edge(
+        op_key(&a, "cut"),
+        op_key(&c, "pack"),
+        EdgeLag::WallSeconds(2),
+    );
+    let mut input = b.build();
+    let off = checked(&input)?;
+    assert_eq!(windows(&off), [Some((0, 2)), Some((4, 5)), Some((5, 6))]);
+    input.config.material_mode = MaterialConstraintMode::On;
+    let on = checked(&input)?;
+    assert_eq!(windows(&on), [Some((5, 7)), Some((9, 10)), Some((10, 11))]);
+    assert_eq!(
+        exceptions(&on),
+        [
+            (ExceptionType::MaterialDelayed, Some(7)),
+            (ExceptionType::PredecessorDelayed, Some(10)),
+            (ExceptionType::PredecessorDelayed, Some(11)),
+            (ExceptionType::LateFinish, Some(11)),
+        ]
+    );
+    input.orders[0].operations[0].material_status = MaterialStatus::UnknownBlocked;
+    let held = checked(&input)?;
+    assert_eq!(windows(&held), [None; 3]);
+    assert!(held.bookings.is_empty());
+    assert_eq!(
+        exceptions(&held),
+        [
+            (ExceptionType::MaterialUnavailable, None),
+            (ExceptionType::PredecessorUnscheduled, None),
+            (ExceptionType::PredecessorUnscheduled, None),
+        ]
+    );
+    for (op, exception) in held.operations.iter().zip(&held.exceptions) {
+        assert_eq!(op.status, OperationScheduleStatus::Unscheduled);
+        assert_eq!(op.blocking_reason, Some(exception.exception_type));
+        assert_eq!(exception.op_key.as_ref(), Some(&op.op_key));
+    }
+    input.config.material_mode = MaterialConstraintMode::Off;
+    assert_eq!(checked(&input)?, off);
+    Ok(())
+}
