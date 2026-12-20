@@ -22,6 +22,7 @@ struct Advisory {
     pool_number: String,
     release_date: NaiveDate,
     receipt_date: NaiveDate,
+    earliest_start_at: DateTime<Utc>,
     due_at: DateTime<Utc>,
     quantity: Decimal,
     bom_revision_id: Uuid,
@@ -49,6 +50,7 @@ pub(super) async fn load(
                                WHERE c.origin_run_id = p.mrp_run_id AND c.origin_planned_order_id = p.id)
          )
          SELECT a.*, i.number AS item_number, l.number AS site_number, p.number AS pool_number,
+                a.release_date::timestamp AT TIME ZONE $2::text AS earliest_start_at,
                 a.receipt_date::timestamp AT TIME ZONE $2::text AS due_at
          FROM advisory a JOIN item i ON i.id = a.item_id
          JOIN location l ON l.id = a.site_location_id
@@ -118,7 +120,7 @@ pub(super) async fn load(
             item_id: key(row.item_id),
             quantity: row.quantity,
             priority: 0,
-            earliest_start_at: None,
+            earliest_start_at: Some(clock.to_sched(row.earliest_start_at)?),
             due_at: clock.to_sched(row.due_at)?,
             operations,
         });

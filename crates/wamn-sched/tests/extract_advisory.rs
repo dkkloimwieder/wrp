@@ -1,13 +1,76 @@
 mod common;
 
-use common::{Fixture, SchedFixture};
+use chrono::{DateTime, TimeDelta, Utc};
+use common::{Fixture, SchedFixture, at};
 use rust_decimal::Decimal;
 use sched_core::{ExtKey, OrderRef, RunDuration, SchedTime};
 use sqlx::PgPool;
 use uuid::Uuid;
-use wamn_sched::extract;
+use wamn_sched::{RunOptions, RunType, extract, run};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn mrp_operations_wait_for_local_midnight_on_release_date(pool: PgPool) -> TestResult {
+    check_starts(pool, at(0)).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn past_releases_keep_local_midnight_but_operations_wait_for_snapshot(
+    pool: PgPool,
+) -> TestResult {
+    check_starts(pool, at(3)).await
+}
+
+async fn check_starts(pool: PgPool, snapshot_at: DateTime<Utc>) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let s = SchedFixture { base: &f };
+    sqlx::query("UPDATE mrp_planning_control SET planning_timezone = 'Asia/Tokyo'")
+        .execute(&pool)
+        .await?;
+    let mut options = s.options();
+    options.snapshot_at = snapshot_at;
+    options.mrp_run_id = Some(s.advisory_run().await?);
+    f.work_order("A", f.item("part").await?, 1, 0, 0, 1).await?;
+    let calendar = s.calendar("always").await?;
+    s.exception(calendar, at(0), at(4), true).await?;
+    s.resource("R", calendar, "work_center", Some(f.site.work_center))
+        .await?;
+    sqlx::raw_sql(
+        "UPDATE work_order_operation SET run_rate = 1; UPDATE bom_operation SET run_rate = 1;",
+    )
+    .execute(&pool)
+    .await?;
+
+    let outcome = run(
+        &pool,
+        &RunOptions {
+            run_type: RunType::Simulation,
+            extract: options,
+        },
+    )
+    .await?;
+    let starts: Vec<(Option<DateTime<Utc>>, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT o.earliest_start_at, op.scheduled_start_at
+         FROM sched_order o JOIN sched_operation_schedule op
+           ON op.sched_run_id = o.sched_run_id AND op.sched_order_id = o.id
+         WHERE o.sched_run_id = $1
+         ORDER BY o.work_order_id IS NULL, o.firm_planned_order_id IS NULL",
+    )
+    .bind(outcome.run_id)
+    .fetch_all(&pool)
+    .await?;
+    let [work, firm, planned] = starts.as_slice() else {
+        return Err("expected one scheduled operation per order source".into());
+    };
+    assert_eq!(work.0, None);
+    for ((earliest_start_at, start_at), day) in [(firm, 1), (planned, 2)] {
+        let release_at = at(day) - TimeDelta::hours(9);
+        assert_eq!(*earliest_start_at, Some(release_at));
+        assert!(*start_at >= snapshot_at.max(release_at));
+    }
+    Ok(())
+}
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn firmed_and_unclaimed_work_use_their_frozen_routes(pool: PgPool) -> TestResult {
