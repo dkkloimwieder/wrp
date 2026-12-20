@@ -95,6 +95,96 @@ async fn only_open_executions_started_by_the_snapshot_exclude_work(pool: PgPool)
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn wrong_execution_unit_ejects_the_order_only_after_the_execution_ends(
+    pool: PgPool,
+) -> TestResult {
+    let (f, op, _) = job(&pool).await?;
+    sqlx::query("UPDATE production_execution_operation SET uom_id = $1, completed_quantity = 1")
+        .bind(f.units("weight").await?.0)
+        .execute(&pool)
+        .await?;
+    let mut opts = options(&f);
+    opts.extract.fail_fast = true;
+    let open = extract(&pool, &opts.extract).await?;
+    assert!(open.snapshot.orders.is_empty() && open.ejected_orders.is_empty());
+
+    // The reported completion would otherwise leave no work.
+    sqlx::query("UPDATE production_execution_operation SET ended_at = $1")
+        .bind(at(0))
+        .execute(&pool)
+        .await?;
+    let err = run(&pool, &opts).await.err().ok_or("expected failure")?;
+    assert!(err.is_wrong_uom());
+    assert_eq!(
+        err.to_string(),
+        "order test-WO, operation test-WO-10 uses a unit outside the item's quantity family"
+    );
+
+    opts.extract.fail_fast = false;
+    let outcome = run(&pool, &opts).await?;
+    assert_eq!(outcome.counts.orders, 1);
+    assert_eq!(outcome.counts.operations, 1);
+    assert_eq!(outcome.counts.exceptions, 1);
+    assert_eq!(outcome.counts.bookings, 0);
+    assert_eq!(outcome.counts.load_rows, 0);
+    let reason: String = sqlx::query_scalar(
+        "SELECT m.reason FROM sched_exception_message m
+         JOIN sched_operation_schedule s ON (s.sched_run_id, s.sched_order_id, s.id)
+             = (m.sched_run_id, m.sched_order_id, m.operation_schedule_id)
+         WHERE m.sched_run_id = $1 AND s.work_order_operation_id = $2
+           AND s.status = 'unscheduled' AND s.status_reason = 'invalid_data'
+           AND m.exception_type = 'invalid_data'",
+    )
+    .bind(outcome.run_id)
+    .bind(op)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        reason,
+        "production_execution_operation.uom_id is test-weight-each. It must belong to the item's quantity family."
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn wrong_execution_unit_writes_the_same_rows_on_both_runs(pool: PgPool) -> TestResult {
+    let (f, op, _) = job(&pool).await?;
+    SchedFixture { base: &f }.execution(op, "F", at(0)).await?;
+    let (each, case) = f.units("weight").await?;
+    sqlx::query(
+        "UPDATE production_execution_operation SET ended_at = started_at,
+             uom_id = CASE WHEN number = 'E' THEN $1::uuid ELSE $2 END",
+    )
+    .bind(each)
+    .bind(case)
+    .execute(&pool)
+    .await?;
+    let opts = options(&f);
+    let mut results = Vec::new();
+    for _ in 0..2 {
+        let outcome = run(&pool, &opts).await?;
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT jsonb_build_array(
+                 to_jsonb(o) - 'id' - 'sched_run_id',
+                 to_jsonb(s) - 'id' - 'sched_run_id' - 'sched_order_id',
+                 to_jsonb(m) - 'id' - 'sched_run_id' - 'sched_order_id' - 'operation_schedule_id')::text
+             FROM sched_order o
+             JOIN sched_operation_schedule s ON (s.sched_run_id, s.sched_order_id) = (o.sched_run_id, o.id)
+             JOIN sched_exception_message m ON (m.sched_run_id, m.sched_order_id, m.operation_schedule_id)
+                 = (s.sched_run_id, s.sched_order_id, s.id)
+             WHERE o.sched_run_id = $1 ORDER BY m.id",
+        )
+        .bind(outcome.run_id)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(rows.len(), 2);
+        results.push(rows);
+    }
+    assert_eq!(results[0], results[1]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn running_first_step_leaves_the_same_resource_free_at_snapshot(pool: PgPool) -> TestResult {
     let (f, op, resource) = job(&pool).await?;
     let second: Uuid = sqlx::query_scalar(

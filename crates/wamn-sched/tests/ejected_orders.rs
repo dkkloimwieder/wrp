@@ -197,8 +197,7 @@ async fn header_fault_is_reported_once_on_the_order(pool: PgPool) -> Result<()> 
 #[sqlx::test(migrations = "../../migrations")]
 async fn configuration_errors_still_fail_the_run_even_with_a_bad_rate(pool: PgPool) -> Result<()> {
     let f = Fixture::new(pool.clone()).await?;
-    let job = f
-        .work_order("job", f.item("part").await?, 1, 0, 0, 2)
+    f.work_order("job", f.item("part").await?, 1, 0, 0, 2)
         .await?;
     let opts = options(&f);
     assert!(
@@ -223,23 +222,12 @@ async fn configuration_errors_still_fail_the_run_even_with_a_bad_rate(pool: PgPo
             .await
             .is_err_and(|e| e.is_missing_calendar())
     );
-    sqlx::query("UPDATE shift_calendar SET active = true")
-        .execute(&pool)
-        .await?;
-    SchedFixture { base: &f }
-        .execution(job.operation, "started", at(0))
-        .await?;
-    sqlx::query("UPDATE production_execution_operation SET uom_id = $1, ended_at = started_at")
-        .bind(f.units("weight").await?.0)
-        .execute(&pool)
-        .await?;
-    assert!(run(&pool, &opts).await.is_err_and(|e| e.is_wrong_uom()));
     let failed: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM sched_run WHERE status = 'failed' AND NOT fail_fast",
     )
     .fetch_one(&pool)
     .await?;
-    assert_eq!(failed, 4);
+    assert_eq!(failed, 3);
     Ok(())
 }
 

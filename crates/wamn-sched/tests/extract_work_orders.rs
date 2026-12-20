@@ -309,8 +309,14 @@ async fn progress_is_measured_in_the_operation_unit(pool: PgPool) -> TestResult 
         .bind(wrong)
         .execute(&pool)
         .await?;
+    let data = read(&f).await?;
+    assert!(data.snapshot.orders.is_empty());
+    assert_eq!(data.ejected_orders.len(), 1);
+    assert_eq!(data.ejected_orders[0].operations[0].op_id, op);
+    let mut options = SchedFixture { base: &f }.options();
+    options.fail_fast = true;
     assert!(
-        read(&f)
+        extract(&pool, &options)
             .await
             .is_err_and(|e| e.is_wrong_uom() && e.to_string().contains("test-WO-10"))
     );

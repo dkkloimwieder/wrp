@@ -81,19 +81,21 @@ async fn open_steps(db: &mut PgConnection, clock: Clock) -> sqlx::Result<Vec<PgR
                ON e.work_order_operation_id = s.work_operation_id
          ), converted AS (
              SELECT a.work_operation_id, a.quantity_type,
-                    a.quantity_type <> 'completed' OR a.source IS NULL
-                        OR u.uom_type_id = s.uom_type_id AS valid_execution,
+                    CASE WHEN a.quantity_type = 'completed' AND a.source IS NOT NULL
+                              AND u.uom_type_id <> s.uom_type_id THEN u.code END AS bad_execution_unit,
                     a.qty * u.conversion_rate AS qty
              FROM amounts a JOIN steps s USING (work_operation_id)
              JOIN unit_of_measure u ON u.id = coalesce(a.source, s.unit)
          ), progress AS (
-             SELECT work_operation_id, bool_and(valid_execution) AS valid_execution,
+             SELECT work_operation_id,
+                    coalesce(array_agg(bad_execution_unit ORDER BY bad_execution_unit)
+                        FILTER (WHERE bad_execution_unit IS NOT NULL), '{}') AS bad_execution_units,
                     greatest(0, max(qty) FILTER (WHERE quantity_type = 'target')
                         - greatest(max(qty) FILTER (WHERE quantity_type = 'built'),
                                    sum(qty) FILTER (WHERE quantity_type = 'completed'))) AS remaining
              FROM converted GROUP BY work_operation_id
          )
-         SELECT s.*, p.valid_execution,
+         SELECT s.*, p.bad_execution_units,
                 (div(n, t.conversion_rate) + sign(mod(n, t.conversion_rate))) * 0.000001 AS remaining
          FROM steps s JOIN progress p USING (work_operation_id)
          JOIN unit_of_measure t ON t.id = s.unit
@@ -119,12 +121,13 @@ pub(super) async fn load(
         let id: Uuid = row.try_get("work_order_id")?;
         let number: &str = row.try_get("number")?;
         let op: &str = row.try_get("operation_number")?;
-        if !row.try_get::<bool, _>("valid_execution")? {
-            return Err(error::wrong_uom(number, op));
-        }
+        let bad_execution_units: Vec<String> = row.try_get("bad_execution_units")?;
         let bad_order_unit: Option<&str> = row.try_get("bad_order_unit")?;
         let bad_op_unit: Option<&str> = row.try_get("bad_op_unit")?;
-        let remaining = if bad_order_unit.is_some() || bad_op_unit.is_some() {
+        let remaining = if bad_order_unit.is_some()
+            || bad_op_unit.is_some()
+            || !bad_execution_units.is_empty()
+        {
             Decimal::ZERO
         } else {
             let remaining: Decimal = row.try_get("remaining").map_err(|_| error::quantity(op))?;
@@ -139,6 +142,12 @@ pub(super) async fn load(
         }
         faults.fail_fast = fail_fast;
         faults.line_number = row.try_get("line_number")?;
+        for code in bad_execution_units {
+            faults.report(
+                error::wrong_uom(number, op),
+                format!("production_execution_operation.uom_id is {code}. It must belong to the item's quantity family."),
+            )?;
+        }
         if current.is_none()
             && let Some(code) = bad_order_unit
         {
