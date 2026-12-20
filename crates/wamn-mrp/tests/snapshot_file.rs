@@ -155,7 +155,7 @@ fn replay_preserves_fulfilled_sales_and_residual_forecast() -> TestResult {
 }
 
 #[test]
-fn version_one_preserves_exact_quantities_and_dates_and_omits_warnings() -> TestResult {
+fn version_two_preserves_exact_quantities_and_dates_and_omits_warnings() -> TestResult {
     let mut builder = SnapshotBuilder::default();
     let part = builder.item("part");
     builder.buy(&part, 1);
@@ -177,7 +177,7 @@ fn version_one_preserves_exact_quantities_and_dates_and_omits_warnings() -> Test
     assert_eq!(
         document,
         serde_json::json!({
-            "format_version": 1,
+            "format_version": 2,
             "base_firming_seq": 17,
             "snapshot": input.snapshot,
         })
@@ -219,9 +219,16 @@ fn rejects_json_numbers_for_decimal_quantities() -> TestResult {
 }
 
 #[test]
-fn unknown_version_is_recognized_even_if_the_payload_changed() {
-    let future = br#"{"snapshot":{"new_shape":true},"format_version":2}"#;
-    assert!(snapshot_file::read(&future[..]).is_err_and(|e| e.is_unsupported_snapshot_version()));
+fn unsupported_versions_are_rejected_before_decoding_the_payload() {
+    for input in [
+        r#"{"format_version":1,"snapshot":{}}"#,
+        r#"{"snapshot":{"new_shape":true},"format_version":3}"#,
+    ] {
+        assert!(
+            snapshot_file::read(input.as_bytes())
+                .is_err_and(|e| e.is_unsupported_snapshot_version())
+        );
+    }
 }
 
 #[test]
@@ -229,9 +236,9 @@ fn malformed_json_and_incomplete_documents_are_rejected() {
     for input in [
         "{",
         "{}",
-        r#"{"format_version":1,"base_firming_seq":0}"#,
-        r#"{"format_version":1,"base_firming_seq":0,"snapshot":{}}"#,
-        r#"{"format_version":1,"format_version":2}"#,
+        r#"{"format_version":2,"base_firming_seq":0}"#,
+        r#"{"format_version":2,"base_firming_seq":0,"snapshot":{}}"#,
+        r#"{"format_version":2,"format_version":3}"#,
     ] {
         assert!(
             snapshot_file::read(input.as_bytes()).is_err_and(|e| e.is_invalid_snapshot_document()),

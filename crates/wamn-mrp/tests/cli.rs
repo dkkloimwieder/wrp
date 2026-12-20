@@ -411,6 +411,28 @@ async fn scoped_simulation_saves_snapshot_and_preserves_authority(pool: PgPool) 
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn show_keeps_reschedule_out_before_excess_for_the_same_receipt(pool: PgPool) -> Result<()> {
+    let f = common::Fixture::new(pool.clone()).await?;
+    let item = f.item("motor").await?;
+    f.buy(item, 1).await?;
+    f.purchase_line(f.purchase_order("purchase").await?, 1, item, 10, 0, 2)
+        .await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 4, 0, 6)
+        .await?;
+    success(
+        &pool,
+        &["run", "--snapshot-at", &common::snapshot_at().to_rfc3339()],
+    )?;
+    let shown = success(&pool, &["show"])?;
+    let actions: Vec<_> = shown
+        .split_whitespace()
+        .filter(|word| matches!(*word, "reschedule_out" | "excess_within_horizon"))
+        .collect();
+    assert_eq!(actions, ["reschedule_out", "excess_within_horizon"]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn show_counts_uncertain_pegs_within_uncovered_demand(pool: PgPool) -> Result<()> {
     use common::allocation::{Demand, Supply};
 

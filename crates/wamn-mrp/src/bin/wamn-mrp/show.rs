@@ -108,7 +108,13 @@ pub(super) async fn display(pool: &PgPool, requested: Option<Uuid>) -> Result<()
          JOIN location s ON s.id = a.site_location_id
          LEFT JOIN mrp_supply u ON u.mrp_run_id = a.mrp_run_id AND u.id = a.supply_id
          WHERE a.mrp_run_id = $1
-         ORDER BY a.scheduled_date, i.number, s.number, a.action_type, a.id",
+         ORDER BY a.scheduled_date, i.number, s.number,
+                  -- Keep tied messages in the alphabetical order of the action names before the rename.
+                  array_position(ARRAY[
+                      'blocked_allocation', 'reschedule_out', 'dependency_cycle', 'engineering_hold',
+                      'excess_within_horizon', 'reschedule_in', 'late_component', 'past_due_release',
+                      'review_displaced_receipt', 'shortage'
+                  ], a.action_type), a.id",
     )
     .bind(run)
     .fetch_all(&mut *tx)

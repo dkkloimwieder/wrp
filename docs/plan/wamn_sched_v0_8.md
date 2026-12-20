@@ -769,18 +769,11 @@ Rules for these checks:
 > **Base Schema Note:** Targets `wamn_schema_v0_101.md` + `0002_wamn_mrp.sql`. On `mrp-poc`, Milestone 3 adds a stand-in migration for `employee`, `equipment`, `production_assignment*`, and `production_execution*`. Closed engine enums use `text CHECK`; immutable `sched_run` outputs use restrictive FKs, a `BEFORE UPDATE` transition trigger on `sched_run`, and statement-level write-once guards. For `InProgress` locks, Milestone 3 will source `setup_complete` and the setup/run elapsed split from a `production_execution_event` (`setup_completed` event type, defaulting to `setup_complete = false` if absent). The extractor rounds `run_rate` down to 6 decimal places (§3.2).
 
 ```sql
-CREATE TABLE sched_planning_control (
-    singleton_key           boolean PRIMARY KEY DEFAULT true CHECK (singleton_key),
-    authoritative_run_id    uuid, -- FK added after sched_run
-    applied_run_id          uuid, -- FK added after sched_run
-    next_admission_seq      bigint NOT NULL DEFAULT 0,
-    published_admission_seq bigint NOT NULL DEFAULT 0
-);
-
 CREATE TABLE sched_site_policy (
-    site_location_id      uuid PRIMARY KEY REFERENCES location(id),
+    site_location_id      uuid PRIMARY KEY,
     receiving_cutoff_time time NOT NULL DEFAULT '00:00:00',
-    frozen_time_fence_s   integer NOT NULL DEFAULT 0 CHECK (frozen_time_fence_s >= 0)
+    frozen_time_fence_s   integer NOT NULL DEFAULT 0 CHECK (frozen_time_fence_s >= 0),
+    FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
 );
 
 -- Shift calendars: wall-clock (end_time, 7h/9h on DST) OR fixed elapsed (duration_s, 8h/8h)
@@ -806,14 +799,14 @@ CREATE TABLE shift_calendar_exception (
     shift_calendar_id uuid NOT NULL REFERENCES shift_calendar(id),
     start_at          timestamptz NOT NULL,
     end_at            timestamptz NOT NULL,
-    available         boolean NOT NULL, -- Precedence: false (downtime) > true (overtime) > base shift
+    available         boolean NOT NULL, -- Downtime overrides overtime. Both override shifts.
     reason            text,
     CHECK (end_at > start_at)
 );
 
 CREATE TABLE sched_resource (
     id                uuid PRIMARY KEY,
-    site_location_id  uuid NOT NULL REFERENCES location(id),
+    site_location_id  uuid NOT NULL,
     resource_type     text NOT NULL CHECK (resource_type IN ('work_center', 'equipment', 'operator', 'tooling', 'other')),
     work_center_id    uuid REFERENCES work_center(id),
     equipment_id      uuid REFERENCES equipment(id),
@@ -823,6 +816,7 @@ CREATE TABLE sched_resource (
     shift_calendar_id uuid NOT NULL REFERENCES shift_calendar(id),
     efficiency_factor numeric(7, 4) NOT NULL DEFAULT 1.0000 CHECK (efficiency_factor > 0),
     active            boolean NOT NULL DEFAULT true,
+    FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
     UNIQUE (site_location_id, code),
     CHECK (
         (resource_type = 'work_center' AND work_center_id IS NOT NULL AND equipment_id IS NULL AND employee_id IS NULL) OR
@@ -837,10 +831,11 @@ CREATE UNIQUE INDEX sched_resource_emp_uq ON sched_resource (employee_id)    WHE
 
 CREATE TABLE sched_resource_group (
     id               uuid PRIMARY KEY,
-    site_location_id uuid NOT NULL REFERENCES location(id),
+    site_location_id uuid NOT NULL,
     work_center_id   uuid REFERENCES work_center(id),
     code             text NOT NULL,
     name             text NOT NULL,
+    FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
     UNIQUE (site_location_id, code)
 );
 CREATE UNIQUE INDEX sched_resource_group_wc_uq ON sched_resource_group (work_center_id) WHERE work_center_id IS NOT NULL;
@@ -983,10 +978,17 @@ CREATE TABLE sched_run (
     CHECK (capacity_mode <> 'infinite' OR simulation)
 );
 
-ALTER TABLE sched_planning_control
-    ADD CONSTRAINT sched_control_auth_run_fk    FOREIGN KEY (authoritative_run_id) REFERENCES sched_run(id),
-    ADD CONSTRAINT sched_control_applied_run_fk FOREIGN KEY (applied_run_id)       REFERENCES sched_run(id);
-
+CREATE TABLE sched_planning_control (
+    singleton_key           boolean PRIMARY KEY DEFAULT true CHECK (singleton_key),
+    authoritative_run_id    uuid,
+    applied_run_id          uuid,
+    next_admission_seq      bigint NOT NULL DEFAULT 0,
+    published_admission_seq bigint NOT NULL DEFAULT 0,
+    CONSTRAINT sched_control_auth_run_fk    FOREIGN KEY (authoritative_run_id) REFERENCES sched_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    CONSTRAINT sched_control_applied_run_fk FOREIGN KEY (applied_run_id)       REFERENCES sched_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE
+);
 ```
 
 ### Orders and results
@@ -1127,7 +1129,8 @@ CREATE TABLE sched_exception_message (
 CREATE INDEX sched_exception_message_run_idx ON sched_exception_message (sched_run_id, operation_schedule_id);
 
 CREATE TABLE sched_assignment_record (
-    sched_run_id                       uuid NOT NULL REFERENCES sched_run(id),
+    sched_run_id                       uuid NOT NULL REFERENCES sched_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     work_order_operation_id            uuid NOT NULL REFERENCES work_order_operation(id),
     production_assignment_id           uuid NOT NULL REFERENCES production_assignment(id),
     production_assignment_operation_id uuid NOT NULL REFERENCES production_assignment_operation(id),

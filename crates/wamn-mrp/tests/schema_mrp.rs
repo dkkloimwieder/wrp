@@ -417,18 +417,25 @@ async fn hard_inventory_pegs_require_a_lock_and_stock_identity(
     ] {
         rejects(&pool, CHECK, constraint, sql).await;
     }
-    let result = sqlx::query("UPDATE mrp_pegging SET supply_id = NULL")
-        .execute(&pool)
-        .await;
-    assert_eq!(
-        result
+    for sql in [
+        "UPDATE mrp_pegging SET supply_id = NULL",
+        "UPDATE mrp_supply SET supply_type = NULL",
+        "UPDATE mrp_supply SET id = NULL",
+        // A run ID change on UPDATE hits the write guard before the constraint.
+        "INSERT INTO mrp_supply (id, mrp_run_id, supply_type, planned_order_id)
+         SELECT uuidv7(), NULL, 'planned_order', id FROM mrp_planned_order",
+    ] {
+        let result = sqlx::query(sql).execute(&pool).await;
+        let error = result
             .as_ref()
             .err()
-            .and_then(sqlx::Error::as_database_error)
-            .and_then(|e| e.code())
-            .as_deref(),
-        Some("23502")
-    );
+            .and_then(sqlx::Error::as_database_error);
+        assert_eq!(
+            error.and_then(|e| e.code()).as_deref(),
+            Some("23502"),
+            "{sql} returned {result:?}"
+        );
+    }
     sqlx::query(FREE_STOCK).execute(&pool).await?;
     sqlx::query(
         "UPDATE mrp_pegging SET supply_id = (SELECT id FROM mrp_supply WHERE supply_type = 'inventory')",

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, Extracted, error};
 
-const FORMAT_VERSION: u64 = 1;
+const FORMAT_VERSION: u64 = 2;
 
 #[derive(Deserialize)]
 struct Header {
@@ -50,7 +50,6 @@ pub fn read(mut reader: impl Read) -> Result<Extracted, Error> {
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).map_err(error::snapshot_io)?;
     // Check the version independently of field order and payload schema.
-    // A future version may have no fields in common with v1 beyond this one.
     let header: Header = serde_json::from_slice(&bytes).map_err(error::snapshot_json)?;
     if header.format_version != FORMAT_VERSION {
         return Err(error::unsupported_snapshot_version(header.format_version));

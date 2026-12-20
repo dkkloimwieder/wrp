@@ -4,6 +4,7 @@ use common::{Fixture, SchedFixture};
 use sqlx::{AssertSqlSafe, PgPool, Result};
 
 const CHECK: &str = "23514";
+const NOT_NULL: &str = "23502";
 const UNIQUE: &str = "23505";
 const FOREIGN_KEY: &str = "23503";
 
@@ -361,6 +362,23 @@ async fn order_sources_and_captured_inputs_are_exclusive(pool: PgPool) -> anyhow
     .await?;
     assert!(run_key);
     for column in [
+        "id",
+        "sched_run_id",
+        "durable_key",
+        "item_id",
+        "site_location_id",
+        "qty",
+        "priority",
+        "due_at",
+    ] {
+        rejects(
+            &pool,
+            NOT_NULL,
+            &format!("UPDATE sched_order SET {column} = NULL"),
+        )
+        .await;
+    }
+    for column in [
         "captured_status_id",
         "captured_quantity",
         "captured_built_quantity",
@@ -459,6 +477,12 @@ async fn results_require_valid_types_quantities_intervals_and_run_links(
          SELECT uuidv7(), id, 'late_finish', 'Late', NULL FROM sched_run;
          UPDATE sched_exception_message SET occur_at = now();"
     ).execute(&pool).await?;
+    for sql in [
+        "UPDATE sched_operation_schedule SET sched_order_id = NULL",
+        "UPDATE sched_operation_schedule SET line_number = NULL",
+    ] {
+        rejects(&pool, NOT_NULL, sql).await;
+    }
     invalid_updates(
         &pool,
         "sched_operation_schedule",

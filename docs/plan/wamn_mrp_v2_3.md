@@ -51,8 +51,8 @@ Build in-memory PlanningSnapshot     -> Result<PlanningResult,            Assign
    Firming keeps the planning and operational records separate. Under the control lock, the engine
    claims `origin_planned_order_id` once and copies the run's derived `mrp_requirement` rows into
    frozen lines. It copies only the leaves of a phantom and never expands the live BOM again.
-   Conversion locks the firm planned order, creates the operational PO, WO or TO once and changes
-   the status from `firmed` to `converted`.
+   Conversion locks the `mrp_planning_control` row first, then the firm planned order.
+   It creates the operational PO, WO or TO once and changes the status from `firmed` to `converted`.
 2. **Stock Ownership & Hard Allocation (`demand_pool` + `allocation_line`):** Every individual `inventory` row, `inv_trx_line` (`src_demand_pool_id?` / `dst_demand_pool_id?`), and order line carries `demand_pool_id` (single seeded `'common'` pool in POC). Active, unexpired `allocation_line` rows are pre-matched before soft netting. Posting must preserve active reservations.
 3. **Scrap Convention (Allowance):** $\text{gross} = \text{net} \times (1 + \text{scrap\_allowance\_rate})$, where `scrap_allowance_rate >= 0`.
 4. **Safety Stock (Phase 2 — `soft` | `hard`, default `soft`):** Evaluated against **unreserved (free) balance** in the `'common'` pool (never applied independently per project pool; never double-ordered alongside ROP). Under `soft`, a dip below `safety_stock_qty` flags no customer/work order as short and schedules a refill due at $\max(t, \text{Day 0} + LT)$; under `hard`, it is treated as a dated shortage on day $t$.
@@ -92,8 +92,10 @@ CREATE TABLE calendar_exception (
 );
 
 CREATE TABLE location_calendar (
-    site_location_id  uuid PRIMARY KEY REFERENCES location(id),
-    calendar_id       uuid NOT NULL REFERENCES calendar(id)
+    site_location_id  uuid PRIMARY KEY,
+    calendar_id       uuid NOT NULL REFERENCES calendar(id),
+    CONSTRAINT location_calendar_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
 );
 
 CREATE TABLE vendor_calendar (
@@ -103,7 +105,7 @@ CREATE TABLE vendor_calendar (
 
 CREATE TABLE item_planning_policy (
     item_id                      uuid NOT NULL REFERENCES item(id),
-    site_location_id             uuid NOT NULL REFERENCES location(id),
+    site_location_id             uuid NOT NULL,
     planning_method              text NOT NULL CHECK (planning_method IN ('none', 'mrp', 'rop')),
     phantom                      boolean NOT NULL DEFAULT false,
     pool_isolated                boolean NOT NULL DEFAULT false,
@@ -133,19 +135,21 @@ CREATE TABLE item_planning_policy (
     CHECK (planning_method <> 'mrp' OR lot_sizing_rule IN ('l4l', 'foq', 'poq')),
     CHECK (planning_method <> 'rop' OR (reorder_point_qty IS NOT NULL AND lot_sizing_rule IN ('foq', 'min_max'))),
     CHECK (max_stock_qty IS NULL OR reorder_point_qty IS NULL OR max_stock_qty > reorder_point_qty),
-    CHECK (NOT pool_isolated OR planning_method IN ('none', 'mrp'))
+    CHECK (NOT pool_isolated OR planning_method IN ('none', 'mrp')),
+    CONSTRAINT item_planning_policy_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
 );
 
 CREATE TABLE item_source (
     id                   uuid PRIMARY KEY,
     item_id              uuid NOT NULL REFERENCES item(id),
-    site_location_id     uuid NOT NULL REFERENCES location(id),
+    site_location_id     uuid NOT NULL,
     source_type          text NOT NULL CHECK (source_type IN ('buy', 'make', 'transfer')),
 
     vendor_id            uuid REFERENCES vendor(id),
     bom_id               uuid REFERENCES bom(id),
     bom_revision_id      uuid REFERENCES bom_revision(id),
-    src_site_location_id uuid REFERENCES location(id),
+    src_site_location_id uuid,
 
     effective_at         timestamptz,
     expiration_at        timestamptz,
@@ -159,20 +163,27 @@ CREATE TABLE item_source (
     CHECK (expiration_at IS NULL OR effective_at IS NULL OR expiration_at >= effective_at),
     CHECK (source_type <> 'buy'      OR (vendor_id IS NOT NULL AND src_site_location_id IS NULL AND bom_id IS NULL AND bom_revision_id IS NULL)),
     CHECK (source_type <> 'transfer' OR (src_site_location_id IS NOT NULL AND src_site_location_id <> site_location_id AND vendor_id IS NULL AND bom_id IS NULL AND bom_revision_id IS NULL)),
-    CHECK (source_type <> 'make'     OR (bom_id IS NOT NULL AND vendor_id IS NULL AND src_site_location_id IS NULL))
+    CHECK (source_type <> 'make'     OR (bom_id IS NOT NULL AND vendor_id IS NULL AND src_site_location_id IS NULL)),
+    CONSTRAINT item_source_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
+    -- Only a transfer source needs an origin site.
+    CONSTRAINT item_source_src_site_fk
+        FOREIGN KEY (src_site_location_id, src_site_location_id) REFERENCES location(id, site_location_id)
 );
 CREATE INDEX item_source_lookup_idx ON item_source (item_id, site_location_id) WHERE active;
 
 CREATE TABLE demand_forecast (
     id                uuid PRIMARY KEY,
     item_id           uuid NOT NULL REFERENCES item(id),
-    site_location_id  uuid NOT NULL REFERENCES location(id),
+    site_location_id  uuid NOT NULL,
     demand_pool_id    uuid NOT NULL REFERENCES demand_pool(id),
     bucket_date       date NOT NULL,
     quantity          numeric(18, 6) NOT NULL CHECK (quantity >= 0),
     uom_id            uuid NOT NULL REFERENCES unit_of_measure(id),
     scenario          text NOT NULL DEFAULT 'baseline',
-    UNIQUE (item_id, site_location_id, demand_pool_id, bucket_date, scenario)
+    UNIQUE (item_id, site_location_id, demand_pool_id, bucket_date, scenario),
+    CONSTRAINT demand_forecast_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
 );
 ```
 
@@ -185,7 +196,9 @@ CREATE TABLE mrp_planning_control (
     authoritative_run_id    uuid,
     next_admission_seq      bigint NOT NULL DEFAULT 0,
     published_admission_seq bigint NOT NULL DEFAULT 0,
-    last_firming_seq        bigint NOT NULL DEFAULT 0
+    last_firming_seq        bigint NOT NULL DEFAULT 0,
+    -- All sites share the planning timezone.
+    planning_timezone       text NOT NULL DEFAULT 'UTC'
 );
 
 -- A firm planned order survives deletion of the original run.
@@ -248,12 +261,14 @@ CREATE TABLE mrp_firm_planned_order_line (
     line_number           integer NOT NULL,
     line_type             text NOT NULL CHECK (line_type IN ('component', 'transfer_dispatch')),
     item_id               uuid NOT NULL REFERENCES item(id),
-    site_location_id      uuid NOT NULL REFERENCES location(id),
+    site_location_id      uuid NOT NULL,
     demand_pool_id        uuid NOT NULL REFERENCES demand_pool(id),
     bom_operation_line_id uuid,
     quantity              numeric(18, 6) NOT NULL CHECK (quantity > 0), -- UOM family base unit
     need_date             date NOT NULL,
-    UNIQUE (firm_planned_order_id, line_number)
+    UNIQUE (firm_planned_order_id, line_number),
+    CONSTRAINT mrp_firm_planned_order_line_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
 );
 CREATE INDEX mrp_firm_planned_order_line_node_idx
     ON mrp_firm_planned_order_line (item_id, site_location_id, demand_pool_id, need_date);
@@ -274,7 +289,7 @@ CREATE TABLE mrp_run (
     subsidiary_id         uuid REFERENCES subsidiary(id), -- NULL = consolidated scope
     admission_seq         bigint NOT NULL,                -- monotonically assigned at admission (0 for simulations)
     base_firming_seq      bigint NOT NULL,                -- captured in snapshot tx
-    status                text NOT NULL CHECK (status IN ('running', 'published', 'stale', 'failed', 'superseded')),
+    status                text NOT NULL,
     engine_version        text NOT NULL,
     snapshot_at           timestamptz NOT NULL,           -- single instant mapped to planning dates
     snapshot_uri          text,                           -- optional retained PlanningSnapshot artifact URI
@@ -285,6 +300,12 @@ CREATE TABLE mrp_run (
     started_at            timestamptz NOT NULL DEFAULT now(),
     completed_at          timestamptz,
     error_message         text,
+    -- A successful simulation ends with its own status.
+    CONSTRAINT mrp_run_status_check CHECK (
+        status IN ('running', 'failed')
+        OR (simulation AND status = 'completed')
+        OR (NOT simulation AND status IN ('published', 'stale', 'superseded'))
+    ),
     CHECK (subsidiary_id IS NULL OR simulation)
 );
 
@@ -646,7 +667,8 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
      `mrp_firm_planned_order` + frozen `mrp_firm_planned_order_line` rows copied from the run's
      derived `mrp_requirement` rows (phantom leaves only), and increment `last_firming_seq`.
 * **Guarded Conversion of Firm Planned Orders (`mrp_firm_planned_order` $\to$ Operational PO/WO/TO):**
-  1. Lock `mrp_firm_planned_order FOR UPDATE` (and `mrp_planning_control FOR UPDATE`).
+  1. Lock the `mrp_planning_control` row first, then the target `mrp_firm_planned_order` row.
+     Use `SELECT ... FOR UPDATE` for both locks.
   2. If `status = 'converted'`, return the stored order header ID. If `status = 'cancelled'`, reject conversion.
   3. Create the purchase, work or transfer order. For a work order, create the operation lines from the frozen lines.
      Set `status = 'converted'` and store the header ID in `converted_purchase_order_id`, `converted_work_order_id`
@@ -733,6 +755,8 @@ crates/mrp-core/
 ### 6.2 Core Types & Public Entrypoint
 
 ```rust
+use std::collections::BTreeSet;
+
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -826,6 +850,7 @@ pub struct PlanningSnapshot {
     pub calc_horizon_date: NaiveDate,
     pub common_pool_id: ExtKey,
     pub scope_subsidiary_id: Option<ExtKey>,
+    pub sites: Vec<SiteDef>,
     pub calendars: Vec<CalendarDef>,
     pub policies: Vec<ItemPlanningPolicy>,
     pub sources: Vec<ItemSource>,
@@ -835,6 +860,8 @@ pub struct PlanningSnapshot {
     pub supplies: Vec<SupplyOccurrence>,
     pub demands: Vec<DemandOccurrence>,
     pub hard_allocations: Vec<HardAllocation>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub retained_orders: BTreeSet<EnabledSupply>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
