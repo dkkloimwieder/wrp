@@ -3,6 +3,7 @@
 //! PostgreSQL resolves local times. The scheduling engine receives whole
 //! seconds from the snapshot origin and needs no database connection.
 
+mod apply;
 mod control;
 mod convert;
 mod error;
@@ -10,6 +11,7 @@ pub mod extract;
 pub mod persist;
 mod run;
 
+pub use apply::{ApplySummary, SkipReason, SkippedOrder, apply_schedule};
 pub use control::{RunOptions, RunType};
 pub use error::Error;
 pub use extract::{

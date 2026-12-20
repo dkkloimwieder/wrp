@@ -303,3 +303,35 @@ async fn fail_fast_is_opt_in_and_saved_at_admission(pool: PgPool) -> Result<()> 
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn apply_reports_skips_and_honors_strict(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let s = SchedFixture { base: &f };
+    let calendar = s.calendar("day").await?;
+    s.exception(calendar, at(0), at(1), true).await?;
+    s.resource("R", calendar, "work_center", Some(f.site.work_center))
+        .await?;
+    let item = f.item("part").await?;
+    for label in ["A", "B", "C"] {
+        f.work_order(label, item, 1, 0, 0, 2).await?;
+    }
+    sqlx::query("UPDATE work_order_operation SET run_rate = 1 WHERE number <> 'test-C-10'")
+        .execute(&pool)
+        .await?;
+    let run = id(&success(&pool, RUN)?)?.to_string();
+    sqlx::query("UPDATE work_order SET quantity = 2 WHERE number = 'test-B'")
+        .execute(&pool)
+        .await?;
+    assert!(failure(&pool, &["apply", &run, "--strict"])?.contains("work:test-B"));
+    let output = success(&pool, &["apply", &run])?;
+    assert_eq!(
+        output.lines().collect::<Vec<_>>(),
+        [
+            "Applied orders 1  Operations 1  Skipped orders 2",
+            "Skipped  work:test-B  changed",
+            "Skipped  work:test-C  unscheduled",
+        ]
+    );
+    Ok(())
+}

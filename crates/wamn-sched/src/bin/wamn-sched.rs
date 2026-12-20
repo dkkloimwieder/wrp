@@ -6,7 +6,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use sched_core::{CapacityMode, Direction, MaterialConstraintMode, PriorityPolicy};
 use sqlx::PgPool;
 use uuid::Uuid;
-use wamn_sched::{ExtractOptions, RunOptions, RunType};
+use wamn_sched::{ExtractOptions, RunOptions, RunType, SkipReason};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -22,6 +22,13 @@ struct Cli {
 enum Command {
     /// Schedule production and publish the result unless simulating.
     Run(RunArgs),
+    /// Write a published schedule's planned dates to eligible work orders.
+    Apply {
+        run_id: Uuid,
+        /// Reject the entire apply if any work order has changed.
+        #[arg(long)]
+        strict: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -118,15 +125,42 @@ fn options(args: RunArgs) -> Result<RunOptions> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let Command::Run(args) = cli.command;
-    let options = options(args)?;
-    let url = cli
-        .database_url
-        .context("Set DATABASE_URL or pass --database-url")?;
-    let pool = PgPool::connect(&url)
+    match cli.command {
+        Command::Run(args) => {
+            let options = options(args)?;
+            let pool = connect(cli.database_url).await?;
+            run(&pool, &options).await
+        }
+        Command::Apply { run_id, strict } => {
+            let pool = connect(cli.database_url).await?;
+            let summary = wamn_sched::apply_schedule(&pool, run_id, strict).await?;
+            println!(
+                "Applied orders {}  Operations {}  Skipped orders {}",
+                summary.applied_orders,
+                summary.applied_operations,
+                summary.skipped.len()
+            );
+            for order in summary.skipped {
+                let reason = match order.reason {
+                    SkipReason::Changed => "changed",
+                    SkipReason::Unscheduled => "unscheduled",
+                };
+                println!("Skipped  {}  {reason}", order.durable_key);
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn connect(database_url: Option<String>) -> Result<PgPool> {
+    let url = database_url.context("Set DATABASE_URL or pass --database-url")?;
+    PgPool::connect(&url)
         .await
-        .context("Could not connect to PostgreSQL")?;
-    let result = wamn_sched::run(&pool, &options).await?;
+        .context("Could not connect to PostgreSQL")
+}
+
+async fn run(pool: &PgPool, options: &RunOptions) -> Result<()> {
+    let result = wamn_sched::run(pool, options).await?;
     let status = format!("{:?}", result.status).to_ascii_lowercase();
     println!(
         "Run {}  status {status}  admission {}",

@@ -169,7 +169,7 @@ async fn lock_running(db: &mut PgConnection, run: &RunHandle) -> Result<(), Erro
     .await?
     .ok_or_else(|| error::unknown_run(run.run_id))?;
     if status != "running" {
-        return Err(error::wrong_run_status(run.run_id, status));
+        return Err(error::wrong_run_status(run.run_id, status, "running"));
     }
     if simulation != (run.options.run_type == RunType::Simulation) {
         return Err(error::wrong_run_type(run.run_id, run.options.run_type));
