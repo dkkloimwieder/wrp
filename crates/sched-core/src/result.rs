@@ -82,7 +82,7 @@ pub struct ResourceBooking {
     pub target: LoadTarget,
     /// Part of the operation being booked.
     pub phase: BookingPhase,
-    /// Capacity units occupied.
+    /// Number of resources booked for this requirement.
     pub quantity: u32,
     /// Inclusive start of occupancy.
     pub start_s: SchedTime,
@@ -101,9 +101,9 @@ pub struct ResourceLoadBucket {
     pub bucket_start_s: SchedTime,
     /// Exclusive end copied from the bucket.
     pub bucket_end_s: SchedTime,
-    /// Available unit-seconds.
+    /// Open seconds summed across the target's resources.
     pub capacity_seconds: u64,
-    /// Booked unit-seconds.
+    /// Booked seconds weighted by quantity.
     pub load_seconds: u64,
 }
 

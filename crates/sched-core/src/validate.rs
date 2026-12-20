@@ -265,12 +265,6 @@ fn check_resources(snapshot: &SchedulingSnapshot, view: &Validated<'_>) -> Resul
     let mut resources: Vec<_> = snapshot.resources.iter().collect();
     resources.sort_unstable_by_key(|r| &r.durable_key);
     for r in resources {
-        if r.capacity_units == 0 {
-            return Err(error::invalid_snapshot(format!(
-                "{} needs at least one capacity unit",
-                r.durable_key
-            )));
-        }
         if r.efficiency_factor <= Decimal::ZERO {
             return Err(error::invalid_duration(format!(
                 "{} needs positive efficiency",
@@ -363,14 +357,8 @@ fn check_operation(view: &Validated<'_>, op: &SchedOperation) -> Result<(), Sche
     }
     match &primary.selector {
         ResourceSelector::Specific(id) => {
-            let resource = view
-                .resources
-                .get(id)
-                .ok_or_else(|| error::missing_reference(format!("resource for {name}")))?;
-            if op.base_setup_seconds > 0 && resource.capacity_units > 1 {
-                return Err(error::invalid_snapshot(format!(
-                    "setup on {name} requires a single-unit resource"
-                )));
+            if !view.resources.contains_key(id) {
+                return Err(error::missing_reference(format!("resource for {name}")));
             }
         }
         ResourceSelector::Pool {
@@ -772,11 +760,6 @@ mod tests {
     }
 
     #[test]
-    fn positive_capacity() {
-        assert!(reject(|s| s.resources[0].capacity_units = 0).is_invalid_snapshot());
-    }
-
-    #[test]
     fn positive_efficiency() {
         assert!(reject(|s| s.resources[0].efficiency_factor = Decimal::ZERO).is_invalid_duration());
     }
@@ -980,29 +963,15 @@ mod tests {
     }
 
     #[test]
-    fn specific_setup_requires_unit_capacity() {
-        let mut b = SnapshotBuilder::default();
-        let cal = b.calendar("open", &[(0, 1)]);
-        let machine = b.resource("machine", &cal);
-        let mut op = operation(
-            "cut",
-            1,
-            ResourceSelector::Specific(machine),
-            RunDuration::FixedSeconds(0),
-        );
-        op.base_setup_seconds = 1;
-        b.order("parts", 1, [op]);
-        let mut s = b.build();
-        s.resources[0].capacity_units = 2;
-        assert!(validate(&s).is_err_and(|e| e.is_invalid_snapshot()));
+    fn specific_setup_on_a_pool_member() {
+        let mut s = snapshot();
+        cut(&mut s).base_setup_seconds = 1;
+        assert!(validate(&s).is_ok());
     }
 
     #[test]
     fn ignored_setup_and_dispatch() {
         let mut s = snapshot();
-        s.resources[0].capacity_units = 2;
-        // A family alone does not require setup on the specific resource.
-        // The pool can still have setup with that resource as a member.
         s.orders[1].operations[0].base_setup_seconds = 1;
         cut(&mut s).setup_family_id = Some(id("blue"));
         s.setup_matrix.push(SetupMatrixEntry {

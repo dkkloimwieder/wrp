@@ -189,8 +189,9 @@ fn scenario_02_inverse_working_day_bounds_specific_before_pool_union() -> Result
     let early = b.calendar("early", &[(0, 10), (12, 16)]);
     let late = b.calendar("late", &[(15, 20)]);
     let a = b.resource("a", &early);
+    let spare = b.resource("spare", &early);
     let z = b.resource("z", &late);
-    let pool = b.pool("both", &[a.clone(), z]);
+    let pool = b.pool("shop", &[a.clone(), spare, z]);
     let table = b.site_day_table("receiving", &[(0, 10, 2), (10, 20, 12)]);
     b.bucket("all", 0, 20);
     let cut = operation(
@@ -217,7 +218,6 @@ fn scenario_02_inverse_working_day_bounds_specific_before_pool_union() -> Result
         },
     );
     let mut input = b.build();
-    input.resources[0].capacity_units = 2;
     input.resources[0].efficiency_factor = Decimal::new(15, 1);
     // Specific takes 3600 / (1200 * 1.5) = 2. Pool takes 6 at nominal
     // efficiency, spanning both calendars. The inverse cutoff bounds cut at 9.
@@ -231,7 +231,7 @@ fn scenario_02_inverse_working_day_bounds_specific_before_pool_union() -> Result
         assert!(result.exceptions.is_empty());
         let resource = LoadTarget::Resource(key("a"));
         let pool = LoadTarget::Pool {
-            group_id: key("both"),
+            group_id: key("shop"),
             required_capabilities: vec![],
         };
         let bookings: Vec<_> = result
@@ -240,13 +240,13 @@ fn scenario_02_inverse_working_day_bounds_specific_before_pool_union() -> Result
             .map(|b| (&b.target, (b.start_s.0, b.end_s.0)))
             .collect();
         assert_eq!(bookings, [(&resource, expected[0]), (&pool, expected[1])]);
-        // The shared second [15,16) counts for both members in capacity.
+        // Each early machine contributes 14 seconds and the late machine adds 5.
         let loads: Vec<_> = result
             .load_buckets
             .iter()
             .map(|r| (&r.target, r.load_seconds, r.capacity_seconds))
             .collect();
-        assert_eq!(loads, [(&resource, 2, 28), (&pool, 6, 33)]);
+        assert_eq!(loads, [(&resource, 2, 14), (&pool, 6, 33)]);
     }
     Ok(())
 }
@@ -356,37 +356,37 @@ fn scenario_02_backward_keeps_material_delay_on_the_waiting_operation() -> Resul
 }
 
 #[test]
-fn scenario_02_multi_unit_member_allows_pool_setup_and_specific_run() -> Result<(), SchedError> {
+fn scenario_02_pool_setup_and_specific_run_count_open_seconds() -> Result<(), SchedError> {
     let (mut b, saw) = shop(4);
-    let pool = b.pool("shop", &[key("saw")]);
+    let spare = b.resource("spare", &key("open"));
+    let pool = b.pool("shop", &[key("saw"), spare]);
     let mut cut = fixed("cut", 1, &saw, 1);
     cut.setup_family_id = Some(key("blue"));
     let mut trim = fixed("trim", 2, &pool, 2);
     trim.base_setup_seconds = 1;
     b.order("parts", 4, [cut, trim]);
     b.bucket("all", 0, 4);
-    let mut input = b.build();
-    input.resources[0].capacity_units = 2;
-    let result = checked(&input)?;
+    let result = checked(&b.build())?;
     assert_eq!(windows(&result), [Some((0, 1)), Some((1, 4))]);
     let loads: Vec<_> = result
         .load_buckets
         .iter()
         .map(|row| (row.load_seconds, row.capacity_seconds))
         .collect();
-    assert_eq!(loads, [(1, 8), (3, 8)]);
+    assert_eq!(loads, [(1, 4), (3, 8)]);
     Ok(())
 }
 
 #[test]
 fn scenario_02_overload_and_tardy_forward_fallback() -> Result<(), SchedError> {
-    let (mut b, saw) = shop(8);
+    let (mut b, _) = shop(8);
+    let spare = b.resource("spare", &key("open"));
+    let pool = b.pool("shop", &[key("saw"), spare]);
     for (order, name) in [("a", "cut"), ("b", "trim"), ("c", "split")] {
-        b.order(order, 3, [fixed(name, 1, &saw, 4)]);
+        b.order(order, 3, [fixed(name, 1, &pool, 4)]);
     }
     b.bucket("first", 0, 4);
     let mut input = b.build();
-    input.resources[0].capacity_units = 2;
     for direction in [Direction::Forward, Direction::Backward] {
         input.config.direction = direction;
         let result = checked(&input)?;
@@ -414,7 +414,13 @@ fn scenario_02_overload_and_tardy_forward_fallback() -> Result<(), SchedError> {
             ]
         );
         let overload = &result.exceptions[3];
-        assert_eq!(overload.target, Some(LoadTarget::Resource(key("saw"))));
+        assert_eq!(
+            overload.target,
+            Some(LoadTarget::Pool {
+                group_id: key("shop"),
+                required_capabilities: vec![],
+            })
+        );
         for (op, late) in result.operations.iter().zip(&result.exceptions[4..]) {
             assert_eq!(late.op_key.as_ref(), Some(&op.op_key));
         }

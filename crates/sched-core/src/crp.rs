@@ -551,7 +551,10 @@ fn aggregate_load(view: &Validated<'_>, result: &mut SchedulingResult) -> Result
                     end_s: booking.end_s,
                 };
                 let seconds = intervals::overlap_seconds(&[segment], span)?;
-                load_seconds = add_units(load_seconds, seconds, booking.quantity)?;
+                load_seconds = seconds
+                    .checked_mul(u64::from(booking.quantity))
+                    .and_then(|load| load_seconds.checked_add(load))
+                    .ok_or_else(|| error::invalid_duration("bucket load exceeds u64"))?;
             }
             if load_seconds == 0 {
                 continue;
@@ -585,19 +588,13 @@ fn capacity(
     members: &[&ExtKey],
     span: TimeInterval,
 ) -> Result<u64, SchedError> {
-    members.iter().try_fold(0, |sum, &id| {
+    members.iter().try_fold(0_u64, |sum, &id| {
         let resource = view.resources[id];
         let calendar = view.calendars[&resource.calendar_id];
         let seconds = intervals::open_seconds(&calendar.intervals, span);
-        add_units(sum, seconds, resource.capacity_units)
+        sum.checked_add(seconds)
+            .ok_or_else(|| error::invalid_duration("bucket capacity exceeds u64"))
     })
-}
-
-fn add_units(total: u64, seconds: u64, units: u32) -> Result<u64, SchedError> {
-    seconds
-        .checked_mul(u64::from(units))
-        .and_then(|value| total.checked_add(value))
-        .ok_or_else(|| error::invalid_duration("load or capacity exceeds u64 seconds"))
 }
 
 fn canonicalize(view: &Validated<'_>, result: &mut SchedulingResult) {
@@ -809,7 +806,8 @@ mod tests {
         let second = b.calendar("late", &[(3, 7)]);
         let a = b.resource("a", &first);
         let z = b.resource("z", &second);
-        let pool = b.pool("shop", &[z, a]);
+        let y = b.resource("y", &second);
+        let pool = b.pool("shop", &[z, a, y]);
         let mut op = operation(
             "press",
             1,
@@ -821,7 +819,6 @@ mod tests {
         let bucket_id = b.bucket("all", 0, 7);
         let mut s = b.build();
         s.resources[0].efficiency_factor = Decimal::from(3);
-        s.resources[1].capacity_units = 2;
         let r = schedule(&s)?;
         let target = LoadTarget::Pool {
             group_id: ExtKey("shop".into()),
@@ -1183,17 +1180,19 @@ mod tests {
 
     #[test]
     fn overlapping_buckets_clip_bookings_and_report_each_overload() -> Result<(), SchedError> {
-        let (mut b, machine) = shop(&[(1, 9)]);
+        let mut b = SnapshotBuilder::default();
+        let shifts = b.calendar("shifts", &[(1, 9)]);
+        let a = b.resource("saw", &shifts);
+        let z = b.resource("spare", &shifts);
+        let pool = b.pool("shop", &[a, z]);
         for (order, name) in [("one", "a"), ("two", "b"), ("three", "c")] {
-            b.order(order, 10, [fixed(name, 1, &machine, 5)]);
+            b.order(order, 10, [fixed(name, 1, &pool, 5)]);
         }
         b.bucket("outside", 6, 10);
         b.bucket("tail", 4, 9);
         b.bucket("wide", 0, 6);
         b.bucket("first", 0, 3);
-        let mut s = b.build();
-        s.resources[0].capacity_units = 2;
-        let r = schedule(&s)?;
+        let r = schedule(&b.build())?;
         let rows: Vec<_> = r
             .load_buckets
             .iter()
@@ -1210,7 +1209,10 @@ mod tests {
         for e in &r.exceptions {
             assert_eq!(
                 e.target,
-                Some(LoadTarget::Resource(s.resources[0].id.clone()))
+                Some(LoadTarget::Pool {
+                    group_id: ExtKey("shop".into()),
+                    required_capabilities: vec![],
+                })
             );
             assert_eq!((e.op_key.as_ref(), e.order_ref.as_ref()), (None, None));
         }
@@ -1276,7 +1278,13 @@ mod tests {
 
     #[test]
     fn checked_capacity_and_full_range_tardiness() -> Result<(), SchedError> {
-        let (mut b, machine) = shop(&[(0, i64::MAX)]);
+        let mut b = SnapshotBuilder::default();
+        let cal = b.calendar("open", &[(0, i64::MAX)]);
+        let a = b.resource("a", &cal);
+        let second = b.resource("second", &cal);
+        let third = b.resource("third", &cal);
+        let pool = b.pool("shop", &[a.clone(), second, third]);
+        let machine = ResourceSelector::Specific(a);
         b.config(Direction::Forward, MaterialConstraintMode::Off, i64::MAX);
         b.order(
             "parts",
@@ -1286,7 +1294,7 @@ mod tests {
         b.bucket("all", 0, i64::MAX);
         let mut s = b.build();
         assert_eq!(schedule(&s)?.operations[0].tardiness_seconds, u64::MAX);
-        s.resources[0].capacity_units = 3;
+        s.orders[0].operations[0].requirements[0].selector = pool;
         assert!(matches!(schedule(&s),Err(e) if e.is_invalid_duration()));
         Ok(())
     }

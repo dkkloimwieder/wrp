@@ -155,7 +155,7 @@ fn project(
     Some(segments)
 }
 
-/// Counts open seconds inside a half-open window before capacity scaling (C11).
+/// Counts a resource's open seconds inside a half-open window (C11).
 ///
 /// The sorted disjoint calendar bounds the sum by the window length.
 /// Empty or disjoint input contributes zero. No error is possible.

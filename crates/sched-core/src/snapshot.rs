@@ -117,7 +117,9 @@ pub struct Capability {
     pub durable_key: String,
 }
 
-/// A schedulable source of capacity.
+/// A resource that can run one operation at a time.
+///
+/// Group distinct resources in a [ResourceGroup] to model parallel work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resource {
     /// Resource identifier.
@@ -128,8 +130,6 @@ pub struct Resource {
     pub resource_type: ResourceType,
     /// Site hosting the resource.
     pub site_location_id: ExtKey,
-    /// Number of parallel units, at least one.
-    pub capacity_units: u32,
     /// Availability calendar identifier.
     pub calendar_id: ExtKey,
     /// Positive multiplier applied to hourly rates.

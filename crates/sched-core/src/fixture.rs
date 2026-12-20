@@ -168,14 +168,13 @@ impl SnapshotBuilder {
         key(name)
     }
 
-    /// Adds a work center with unit capacity and nominal efficiency.
+    /// Adds a work center with nominal efficiency.
     pub fn resource(&mut self, name: &str, calendar: &ExtKey) -> ExtKey {
         self.snapshot.resources.push(Resource {
             id: key(name),
             durable_key: name.to_owned(),
             resource_type: ResourceType::WorkCenter,
             site_location_id: key("site"),
-            capacity_units: 1,
             calendar_id: calendar.clone(),
             efficiency_factor: Decimal::ONE,
         });
@@ -270,6 +269,28 @@ mod tests {
         assert_eq!(
             pairs,
             [(0, 60), (90, 120), (86_400, 86_460), (86_490, 86_520)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resource_json_describes_one_machine() -> serde_json::Result<()> {
+        let mut builder = SnapshotBuilder::default();
+        let cal = builder.calendar("open", &[(0, 4)]);
+        builder.resource("saw", &cal);
+        let snapshot = builder.build();
+        let expected = serde_json::json!({
+            "id": "saw",
+            "durable_key": "saw",
+            "resource_type": "WorkCenter",
+            "site_location_id": "site",
+            "calendar_id": "open",
+            "efficiency_factor": "1"
+        });
+        assert_eq!(serde_json::to_value(&snapshot.resources[0])?, expected);
+        assert_eq!(
+            serde_json::from_value::<crate::Resource>(expected)?,
+            snapshot.resources[0]
         );
         Ok(())
     }

@@ -86,27 +86,21 @@ fn index<'a, T, K: Ord>(
     Ok(map)
 }
 
-// Keep the individual windows for capacity even when projection merges them.
-#[derive(Clone, Copy)]
-struct Member<'a> {
-    units: u32,
-    windows: &'a [TimeInterval],
-}
-
 struct Projection<'a> {
     calendar: Vec<TimeInterval>,
-    members: Vec<Member<'a>>,
+    // Distinct resources can share a calendar and each contributes its open time.
+    member_calendars: Vec<&'a [TimeInterval]>,
     efficiency: Decimal,
 }
 
 impl Projection<'_> {
     fn capacity(&self, bucket: TimeInterval) -> Result<u64, SchedError> {
-        self.members.iter().try_fold(0_u64, |sum, member| {
-            intervals::open_seconds(member.windows, bucket)
-                .checked_mul(u64::from(member.units))
-                .and_then(|seconds| sum.checked_add(seconds))
-                .ok_or_else(|| error::invalid_duration("bucket capacity exceeds u64"))
-        })
+        self.member_calendars
+            .iter()
+            .try_fold(0_u64, |sum, calendar| {
+                sum.checked_add(intervals::open_seconds(calendar, bucket))
+                    .ok_or_else(|| error::invalid_duration("bucket capacity exceeds u64"))
+            })
     }
 }
 
@@ -132,16 +126,13 @@ fn projections(
         let calendar = calendars
             .get(&resource.calendar_id)
             .ok_or_else(|| error::missing_reference("resource calendar"))?;
-        let member = Member {
-            units: resource.capacity_units,
-            windows: &calendar.intervals,
-        };
-        members.insert(id, member);
+        let windows = calendar.intervals.as_slice();
+        members.insert(id, windows);
         targets.insert(
             LoadTarget::Resource(id.clone()),
             Projection {
-                calendar: intervals::union(member.windows, &[]),
-                members: vec![member],
+                calendar: intervals::union(windows, &[]),
+                member_calendars: vec![windows],
                 efficiency: resource.efficiency_factor,
             },
         );
@@ -150,11 +141,11 @@ fn projections(
         let mut pool = Vec::new();
         let mut windows = Vec::new();
         for member_id in group.member_resource_ids.iter().collect::<BTreeSet<_>>() {
-            let member = members
+            let &member = members
                 .get(member_id)
                 .ok_or_else(|| error::missing_reference("pool member"))?;
-            pool.push(*member);
-            windows.extend_from_slice(member.windows);
+            pool.push(member);
+            windows.extend_from_slice(member);
         }
         windows.sort_unstable();
         targets.insert(
@@ -164,7 +155,7 @@ fn projections(
             },
             Projection {
                 calendar: intervals::union(&windows, &[]),
-                members: pool,
+                member_calendars: pool,
                 efficiency: Decimal::ONE,
             },
         );
@@ -739,7 +730,8 @@ mod tests {
         let bridge = builder.calendar("bridge", &[(3, 7)]);
         let saw = builder.resource("saw", &shifts);
         let spare = builder.resource("spare", &bridge);
-        let pool = builder.pool("shop", &[saw.clone(), spare]);
+        let backup = builder.resource("backup", &bridge);
+        let pool = builder.pool("shop", &[saw.clone(), spare, backup]);
         let specific = ResourceSelector::Specific(saw.clone());
         let machine = LoadTarget::Resource(saw);
         let shop = LoadTarget::Pool {
@@ -792,7 +784,6 @@ mod tests {
 
         let mut snapshot = builder.build();
         snapshot.resources[0].efficiency_factor = Decimal::new(5, 1);
-        snapshot.resources[1].capacity_units = 2;
         let result = SchedulingResult {
             operations: vec![
                 scheduled(&cut, 0, 9, 2, 5),
@@ -810,7 +801,7 @@ mod tests {
                 booking(&trim, &machine, Run, 0, 4),
             ],
             // Saw and trim overlap for three seconds inside both buckets.
-            // Spare adds two units for one second in short and four in long.
+            // Spare and backup each add one second in short and four in long.
             load_buckets: vec![
                 bucket(&machine, &short, 4, 6, 3),
                 bucket(&machine, &long, 7, 7, 4),

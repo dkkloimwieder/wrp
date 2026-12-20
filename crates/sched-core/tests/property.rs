@@ -114,7 +114,6 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
     );
     let resource = (
         (0..=4i64, 8..=12i64, 14..=20i64, 23..=29i64, 31..=35i64),
-        1..=3u32,
         5..=20i64,
     );
     (
@@ -144,7 +143,7 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
                 let mut b = SnapshotBuilder::default();
                 b.config(direction, mode, horizon);
                 let mut members = Vec::new();
-                for (name, (windows, _, _)) in ["a", "b", "c"].into_iter().zip(resources) {
+                for (name, (windows, _)) in ["a", "b", "c"].into_iter().zip(resources) {
                     let (start, end, second, close, last) = windows;
                     let cal = b.calendar(
                         &format!("shift-{name}"),
@@ -152,6 +151,7 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
                     );
                     members.push(b.resource(name, &cal));
                 }
+                // Pool capacity comes from zero to three working members.
                 // The subset may be empty or contain only the closed resource.
                 let closed = b.calendar("closed", &[]);
                 members.push(b.resource("offline", &closed));
@@ -183,23 +183,12 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
                     concurrent_orders(&mut b, pooled, seconds);
                 }
                 let mut snapshot = b.build();
-                for (r, (_, units, efficiency)) in snapshot.resources.iter_mut().zip(resources) {
-                    r.capacity_units = units;
+                for (r, (_, efficiency)) in snapshot.resources.iter_mut().zip(resources) {
                     r.efficiency_factor = Decimal::new(efficiency, 1);
                 }
                 let mut previous = Vec::<OpKey>::new();
                 for (order, (release, incoming)) in snapshot.orders.iter_mut().zip(constraints) {
                     order.earliest_start_s = release;
-                    for op in &mut order.operations {
-                        if let ResourceSelector::Specific(id) = &op.requirements[0].selector
-                            && snapshot
-                                .resources
-                                .iter()
-                                .any(|r| r.id == *id && r.capacity_units > 1)
-                        {
-                            op.base_setup_seconds = 0;
-                        }
-                    }
                     // Every route is nonempty. Only earlier orders can supply this one.
                     let current: Vec<_> = order
                         .operations
@@ -375,6 +364,11 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         for row in &result.load_buckets {
+            if matches!(row.target, LoadTarget::Pool { .. })
+                && row.capacity_seconds > row.bucket_end_s.0.abs_diff(row.bucket_start_s.0)
+            {
+                hit("parallel pool capacity");
+            }
             if row.load_seconds > row.capacity_seconds {
                 match row.target {
                     LoadTarget::Resource(_) => hit("resource overload"),
@@ -406,6 +400,7 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
         "empty union",
         "resource overload",
         "pool overload",
+        "parallel pool capacity",
         "working days",
         "moved backward",
         "held by order release",
