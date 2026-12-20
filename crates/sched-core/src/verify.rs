@@ -39,9 +39,9 @@ use crate::{
 ///
 /// # Errors
 ///
-/// Return [SchedError] for unsupported or malformed inputs, failed arithmetic
-/// or a violated check, using the mappings on [SchedError]. Return success
-/// when all applicable checks pass, including correctly reported overloads.
+/// Use [SchedError::is_invalid_snapshot] for malformed snapshot data and
+/// [SchedError::is_invalid_result] for malformed results or wrong statuses.
+/// More specific errors take precedence as described on [SchedError] (C15).
 pub(crate) fn verify_schedule(
     snapshot: &SchedulingSnapshot,
     result: &SchedulingResult,
@@ -235,7 +235,7 @@ fn routing<'a>(
             }
             let row = rows
                 .remove(&key)
-                .ok_or_else(|| error::invalid_snapshot(format!("no result for {key:?}")))?;
+                .ok_or_else(|| error::invalid_result(format!("no result for {key:?}")))?;
             if let Some((predecessor, pred)) = previous {
                 let lag = pred
                     .wait_seconds
@@ -266,7 +266,7 @@ fn routing<'a>(
         }
     }
     if !rows.is_empty() {
-        return Err(error::invalid_snapshot("result for unknown operation"));
+        return Err(error::invalid_result("result for unknown operation"));
     }
     Ok((ops, edges))
 }
@@ -280,7 +280,7 @@ impl Operation<'_> {
 
     fn check_placement(&mut self, horizon: SchedTime) -> Result<(), SchedError> {
         let row = self.row;
-        let invalid = || error::invalid_snapshot(format!("status or envelope of {:?}", row.op_key));
+        let invalid = || error::invalid_result(format!("status or envelope of {:?}", row.op_key));
         let (start, end) = match (row.status, row.scheduled_start_s, row.scheduled_end_s) {
             (OperationScheduleStatus::Scheduled, Some(s), Some(e)) if s <= e => (s, e),
             (OperationScheduleStatus::Unscheduled, None, None)
@@ -321,7 +321,7 @@ impl Operation<'_> {
             }
             let req = &self.input.requirements[0]; // Established by primary_target.
             if b.req_line_number != req.line_number || b.quantity != req.quantity {
-                return Err(error::invalid_snapshot(format!(
+                return Err(error::invalid_result(format!(
                     "booking line or quantity for {:?}",
                     row.op_key
                 )));
@@ -454,7 +454,7 @@ impl Operation<'_> {
             && !self.blocked_by(ExceptionType::MaterialUnavailable)
             && empty_pool != self.blocked_by(ExceptionType::NoQualifiedResource)
         {
-            return Err(error::invalid_snapshot(format!(
+            return Err(error::invalid_result(format!(
                 "pool availability for {:?}",
                 row.op_key
             )));
@@ -923,14 +923,14 @@ mod tests {
     fn missing_operation() {
         let (snapshot, mut result) = baseline();
         result.operations.pop();
-        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_invalid_snapshot()));
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_invalid_result()));
     }
 
     #[test]
     fn wrong_envelope() {
         let (snapshot, mut result) = baseline();
         result.operations[0].scheduled_end_s = Some(SchedTime(10));
-        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_invalid_snapshot()));
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_invalid_result()));
     }
 
     #[test]

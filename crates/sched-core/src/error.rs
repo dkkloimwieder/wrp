@@ -5,12 +5,12 @@ use std::fmt;
 
 /// A scheduling or verification failure with a diagnostic message and backtrace.
 ///
-/// Verification uses the most specific predicate available in section 7.
-/// A wrong status caused by a blocked predecessor or material constraint
-/// belongs to the corresponding precedence or material violation. Other
-/// inconsistent statuses (including a spurious pin), envelopes, operation
-/// coverage and malformed booking quantities use [Self::is_invalid_snapshot].
-/// Duplicate identities and dangling references retain their input predicates.
+/// [Self::is_invalid_snapshot] reports faults in the input snapshot.
+/// [Self::is_invalid_result] reports missing or extra operation rows, wrong
+/// statuses or envelopes, and incorrect booking lines or quantities.
+/// Precedence and material constraints retain their specific violations.
+/// Duplicate identities and dangling references use [Self::is_duplicate_key]
+/// and [Self::is_missing_reference] in both snapshots and results (C15).
 ///
 /// [Self::is_capability_violation] includes booking a different resource or
 /// pool from the one required, even with no capability filters (C1, C3).
@@ -32,6 +32,8 @@ enum Kind {
     PrecedenceCycle(String),
     #[error("invalid snapshot: {0}")]
     InvalidSnapshot(String),
+    #[error("invalid result: {0}")]
+    InvalidResult(String),
     #[error("duplicate key: {0}")]
     DuplicateKey(String),
     #[error("missing reference: {0}")]
@@ -73,9 +75,14 @@ pub(crate) fn precedence_cycle(message: impl Into<String>) -> SchedError {
     capture(Kind::PrecedenceCycle(message.into()))
 }
 
-/// Reports inconsistent input or malformed result structure.
+/// Reports a malformed scheduling snapshot.
 pub(crate) fn invalid_snapshot(message: impl Into<String>) -> SchedError {
     capture(Kind::InvalidSnapshot(message.into()))
+}
+
+/// Reports a malformed scheduling result or an incorrect operation status.
+pub(crate) fn invalid_result(message: impl Into<String>) -> SchedError {
+    capture(Kind::InvalidResult(message.into()))
 }
 
 /// Reports a duplicate identity or unique key.
@@ -144,9 +151,14 @@ impl SchedError {
         matches!(self.kind, Kind::PrecedenceCycle(_))
     }
 
-    /// Whether the failure reports inconsistent input or malformed result structure.
+    /// Whether the failure reports a malformed scheduling snapshot.
     pub fn is_invalid_snapshot(&self) -> bool {
         matches!(self.kind, Kind::InvalidSnapshot(_))
+    }
+
+    /// Whether the failure reports a malformed scheduling result or an incorrect operation status.
+    pub fn is_invalid_result(&self) -> bool {
+        matches!(self.kind, Kind::InvalidResult(_))
     }
 
     /// Whether the failure reports a duplicate identity or unique key.
@@ -223,10 +235,11 @@ impl fmt::Display for SchedError {
 impl std::error::Error for SchedError {}
 
 // Keep the shared constructor contract checked even before the consumers land.
-const _: [fn(String) -> SchedError; 14] = [
+const _: [fn(String) -> SchedError; 15] = [
     unsupported_feature,
     precedence_cycle,
     invalid_snapshot,
+    invalid_result,
     duplicate_key,
     missing_reference,
     invalid_duration,
