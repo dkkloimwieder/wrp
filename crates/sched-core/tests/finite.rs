@@ -596,6 +596,7 @@ fn infinite_load_counts_concurrent_work() -> Result<(), SchedError> {
     b.order("P", 20, [p]);
     b.order("A", 20, [work("A", 3)]);
     b.order("B", 20, [work("B", 2)]);
+    b.bucket("past", -8, 0);
     b.bucket("early", -3, 5);
     let mut s = b.build();
     s.config.capacity_mode = Infinite;

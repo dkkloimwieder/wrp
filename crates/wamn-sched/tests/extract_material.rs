@@ -463,6 +463,17 @@ async fn uncovered_input_only_blocks_its_operation_until_started(pool: PgPool) -
     assert_eq!(ops[0].material_status, MaterialStatus::NotRequired);
     assert_eq!(ops[1].material_status, MaterialStatus::UnknownBlocked);
     assert!(data.warnings.is_empty());
+
+    job.publish_mrp().await?;
+    let outcome = job.publish_schedule().await?;
+    let statuses: Vec<String> = sqlx::query_scalar(
+        "SELECT status FROM sched_operation_schedule WHERE sched_run_id = $1 ORDER BY line_number",
+    )
+    .bind(outcome.run_id)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(statuses, ["scheduled", "unscheduled"]);
+
     SchedFixture { base: &job.f }
         .execution(job.op, "started", at(-1))
         .await?;
@@ -604,6 +615,10 @@ async fn cancelled_claim_blocks_the_original_peg(pool: PgPool) -> TestResult {
 async fn planned_order_follows_firming_and_conversion_on_both_sides(pool: PgPool) -> TestResult {
     let job = Job::new(&pool).await?;
     let planned_order = job.planned_order().await?;
+    sqlx::query("UPDATE mrp_planned_order SET release_date = '2026-01-06' WHERE id = $1")
+        .bind(planned_order)
+        .execute(&pool)
+        .await?;
     job.peg(
         job.requirement(0).await?,
         "planned_order",
@@ -659,6 +674,7 @@ async fn planned_order_follows_firming_and_conversion_on_both_sides(pool: PgPool
     let wo = convert_firm_planned_order(&pool, firm_planned_order).await?;
     let converted = OrderRef::WorkOrder(ExtKey(wo.order_id.to_string()));
     let data = job.read().await?;
+    assert_eq!(data.snapshot.orders.len(), 2);
     assert_eq!(
         data.snapshot.precedence_edges[0].predecessor.order_ref,
         converted
@@ -670,6 +686,10 @@ async fn planned_order_follows_firming_and_conversion_on_both_sides(pool: PgPool
         .iter()
         .find(|o| o.order_ref == converted)
         .ok_or("missing converted order")?;
+    assert_eq!(
+        supply.operations[0].prior_planned_start_at,
+        Some(SchedTime(86_400))
+    );
     assert_eq!(
         supply.operations[0].material_status,
         MaterialStatus::ReadyAt(SchedTime(86_400))
