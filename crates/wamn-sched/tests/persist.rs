@@ -188,7 +188,15 @@ async fn fixture(pool: &PgPool) -> TestResult<Case> {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn all_ledger_fields_and_links_survive_completion(pool: PgPool) -> TestResult {
-    let c = fixture(&pool).await?;
+    let mut c = fixture(&pool).await?;
+    c.result.exceptions.push(SchedExceptionMessage {
+        exception_type: ExceptionType::PastDueStart,
+        order_ref: Some(OrderRef::WorkOrder(key(c.work))),
+        op_key: None,
+        target: None,
+        occur_at: None,
+        reason: "order".into(),
+    });
     let mut handle = admit(&pool, &options()).await?;
     let outcome = complete(&pool, &mut handle, &c.extracted, &c.result).await?;
     let id = handle.run_id();
@@ -201,7 +209,7 @@ async fn all_ledger_fields_and_links_survive_completion(pool: PgPool) -> TestRes
             operations: 2,
             bookings: 2,
             load_rows: 2,
-            exceptions: 3,
+            exceptions: 4,
             orders: 2,
         }
     );
@@ -266,12 +274,14 @@ async fn all_ledger_fields_and_links_survive_completion(pool: PgPool) -> TestRes
            WHEN 'missing' THEN exception_type = 'material_unavailable'
              AND w.work_order_id = $5 AND work_order_operation_id = $7 AND resource_id IS NULL AND group_id IS NULL
              AND occur_at IS NULL
-           WHEN 'overload' THEN exception_type = 'capacity_overload'
+           WHEN 'order' THEN w.work_order_id = $2 AND e.operation_schedule_id IS NULL
+           WHEN 'overload' THEN e.sched_order_id IS NULL AND exception_type = 'capacity_overload'
              AND e.operation_schedule_id IS NULL AND resource_id IS NULL AND group_id = $6
              AND occur_at = '2026-01-05 00:00Z' END
          FROM sched_exception_message e
-         LEFT JOIN sched_operation_schedule s ON s.id = e.operation_schedule_id
-         LEFT JOIN sched_order w ON w.id = s.sched_order_id
+         LEFT JOIN sched_order w ON (w.sched_run_id, w.id) = (e.sched_run_id, e.sched_order_id)
+         LEFT JOIN sched_operation_schedule s
+           ON (s.sched_run_id, s.sched_order_id, s.id) = (e.sched_run_id, e.sched_order_id, e.operation_schedule_id)
          WHERE e.sched_run_id = $1 ORDER BY reason, e.id",
     )
     .bind(id)
@@ -288,6 +298,7 @@ async fn all_ledger_fields_and_links_survive_completion(pool: PgPool) -> TestRes
         [
             ("late".into(), true),
             ("missing".into(), true),
+            ("order".into(), true),
             ("overload".into(), true)
         ]
     );
@@ -404,7 +415,6 @@ async fn invalid_links_reject_completion(pool: PgPool) -> TestResult {
         "duplicate operation",
         "unknown booking",
         "unknown message",
-        "order without operation",
     ] {
         let mut data = c.extracted.clone();
         let mut result = c.result.clone();
@@ -419,7 +429,6 @@ async fn invalid_links_reject_completion(pool: PgPool) -> TestResult {
             "unknown message" => {
                 result.operations.pop();
             }
-            "order without operation" => result.exceptions[1].op_key = None,
             _ => unreachable!(),
         }
         let mut handle = admit(&pool, &options()).await?;
@@ -550,8 +559,9 @@ async fn stored_schedule_matches_snapshot_and_result_for_all_sources(pool: PgPoo
                 _ => return Err("unexpected exception".into()),
             };
             sqlx::query("SELECT id FROM sched_exception_message WHERE sched_run_id = $1 AND operation_schedule_id = $2
-                         AND resource_id IS NULL AND group_id IS NULL AND exception_type = $3 AND reason = $4 AND occur_at = $5")
-                .bind(run).bind(scheduled).bind(code).bind(&e.reason).bind(e.occur_at.map(utc)).fetch_one(&pool).await?;
+                         AND resource_id IS NULL AND group_id IS NULL AND exception_type = $3 AND reason = $4 AND occur_at = $5
+                         AND sched_order_id = $6")
+                .bind(run).bind(scheduled).bind(code).bind(&e.reason).bind(e.occur_at.map(utc)).bind(stored).fetch_one(&pool).await?;
         }
     }
     for l in &result.load_buckets {

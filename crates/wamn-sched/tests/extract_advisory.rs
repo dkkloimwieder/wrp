@@ -291,7 +291,7 @@ async fn split_keys_follow_split_index_after_swapping_ids(pool: PgPool) -> TestR
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn bad_advisory_headers_report_each_column_on_the_first_step(pool: PgPool) -> TestResult {
+async fn bad_advisory_headers_report_each_column_on_the_order(pool: PgPool) -> TestResult {
     let f = Fixture::new(pool.clone()).await?;
     let mut options = SchedFixture { base: &f }.options();
     options.mrp_run_id = Some(splits(&f).await?);
@@ -317,13 +317,16 @@ async fn bad_advisory_headers_report_each_column_on_the_first_step(pool: PgPool)
     assert_eq!(outcome.counts.operations, 4);
     let rows: Vec<(String, Vec<String>)> = sqlx::query_as(
         "SELECT o.durable_key, array_agg(m.reason ORDER BY m.reason)
-         FROM sched_order o JOIN sched_operation_schedule s
-           ON (s.sched_run_id, s.sched_order_id) = (o.sched_run_id, o.id)
-         JOIN sched_exception_message m ON (m.sched_run_id, m.operation_schedule_id) = (s.sched_run_id, s.id)
+         FROM sched_order o JOIN sched_exception_message m
+           ON (m.sched_run_id, m.sched_order_id) = (o.sched_run_id, o.id)
          WHERE o.sched_run_id = $1 AND o.earliest_start_at IS NULL AND o.due_at = $2 AND o.qty = 0
-           AND s.line_number = 10 AND m.exception_type = 'invalid_data'
+           AND m.operation_schedule_id IS NULL AND m.exception_type = 'invalid_data'
          GROUP BY o.durable_key ORDER BY o.durable_key",
-    ).bind(outcome.run_id).bind(at(4)).fetch_all(&pool).await?;
+    )
+    .bind(outcome.run_id)
+    .bind(at(4))
+    .fetch_all(&pool)
+    .await?;
     assert_eq!(rows.len(), 2);
     for ((key, reasons), (source, table)) in rows.into_iter().zip([
         ("firm_planned_order", "mrp_firm_planned_order"),
@@ -346,7 +349,7 @@ async fn bad_advisory_headers_report_each_column_on_the_first_step(pool: PgPool)
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn bad_quantity_without_an_operation_warns_and_keeps_the_ejected_order(
+async fn bad_quantity_without_an_operation_is_reported_on_the_ejected_order(
     pool: PgPool,
 ) -> TestResult {
     let f = Fixture::new(pool.clone()).await?;
@@ -363,9 +366,35 @@ async fn bad_quantity_without_an_operation_warns_and_keeps_the_ejected_order(
     let order = &data.ejected_orders[0];
     assert!(order.operations.is_empty());
     assert_eq!(order.order.quantity, Decimal::ZERO);
-    assert_eq!(data.warnings.len(), 1);
-    assert!(data.warnings[0].contains(&order.order.durable_key));
-    assert!(data.warnings[0].contains("mrp_firm_planned_order.quantity is NaN."));
+    assert!(data.warnings.is_empty());
+    let opts = RunOptions {
+        run_type: RunType::Simulation,
+        extract: options,
+    };
+    let mut results = Vec::new();
+    for _ in 0..2 {
+        let outcome = run(&pool, &opts).await?;
+        assert!(outcome.warnings.is_empty());
+        assert_eq!(outcome.counts.operations, 0);
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT o.durable_key, m.reason,
+                    jsonb_build_array(to_jsonb(o) - 'id' - 'sched_run_id',
+                                      to_jsonb(m) - 'id' - 'sched_run_id' - 'sched_order_id')::text
+             FROM sched_order o
+             JOIN sched_exception_message m ON (m.sched_run_id, m.sched_order_id) = (o.sched_run_id, o.id)
+             WHERE o.sched_run_id = $1 AND o.firm_planned_order_id IS NOT NULL AND o.qty = 0
+               AND m.operation_schedule_id IS NULL AND m.exception_type = 'invalid_data'
+             ORDER BY m.id",
+        ).bind(outcome.run_id).fetch_all(&pool).await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, order.order.durable_key);
+        assert_eq!(
+            rows[0].1,
+            "mrp_firm_planned_order.quantity is NaN. It must be a finite quantity."
+        );
+        results.push(rows);
+    }
+    assert_eq!(results[0], results[1]);
     Ok(())
 }
 

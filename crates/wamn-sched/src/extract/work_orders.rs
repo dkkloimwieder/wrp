@@ -17,16 +17,20 @@ fn timestamp(
     match row.try_get::<Option<_>, _>(column) {
         Ok(value) => value.map(|at| clock.to_sched(at)).transpose(),
         Err(e @ sqlx::Error::ColumnDecode { .. }) => {
-            let (source, raw) = if column == "due_at" {
+            let header = column == "due_at";
+            let (source, raw) = if header {
                 ("work_order.required_completion_at", "raw_due")
             } else {
                 ("work_order_operation.planned_start_at", "raw_start")
             };
             let value: &str = row.try_get(raw)?;
-            faults.report(
-                e.into(),
-                format!("{source} is {value}. It must be a timestamp in the supported range."),
-            )?;
+            let reason =
+                format!("{source} is {value}. It must be a timestamp in the supported range.");
+            if header {
+                faults.report_header(e.into(), reason)?;
+            } else {
+                faults.report(e.into(), reason)?;
+            }
             Ok(None)
         }
         Err(e) => Err(e.into()),
@@ -138,7 +142,7 @@ pub(super) async fn load(
         if current.is_none()
             && let Some(code) = bad_order_unit
         {
-            faults.report(
+            faults.report_header(
                 error::wrong_uom(number, op),
                 format!(
                     "work_order.uom_id is {code}. It must belong to the item's quantity family."

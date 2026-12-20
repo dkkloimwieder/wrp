@@ -570,6 +570,15 @@ async fn results_require_valid_types_quantities_intervals_and_run_links(
     }
     rejects(
         &pool,
+        CHECK,
+        "UPDATE sched_exception_message SET operation_schedule_id = (SELECT id FROM sched_operation_schedule)",
+    ).await;
+    sqlx::query("UPDATE sched_exception_message SET sched_order_id = (SELECT id FROM sched_order)")
+        .execute(&pool)
+        .await?;
+    rejects(&pool, FOREIGN_KEY, "UPDATE sched_exception_message e SET sched_run_id = (SELECT id FROM sched_run WHERE id <> e.sched_run_id)").await;
+    rejects(
+        &pool,
         FOREIGN_KEY,
         "UPDATE sched_exception_message SET operation_schedule_id = uuidv7()",
     )

@@ -136,6 +136,7 @@ ledger!(Capability, "sched_capacity_load_capability", {
 ledger!(Exception, "sched_exception_message", {
     id: Uuid,
     sched_run_id: Uuid,
+    sched_order_id: Option<Uuid>,
     operation_schedule_id: Option<Uuid>,
     resource_id: Option<Uuid>,
     group_id: Option<Uuid>,
@@ -166,29 +167,30 @@ fn integer<T: TryFrom<u64>>(column: &str, value: u64) -> Result<T, Error> {
         .map_err(|_| error::invalid_result(format!("{column} value {value} exceeds integer range")))
 }
 
-type PreparedOrders = (Vec<Order>, BTreeMap<OpKey, Step>, Vec<Uuid>);
+type PreparedOrders<'a> = (
+    Vec<Order>,
+    BTreeMap<OpKey, Step>,
+    BTreeMap<&'a OrderRef, Uuid>,
+);
 
 fn prepare_orders(
     sched_run_id: Uuid,
     clock: Clock,
     extracted: &Extracted,
-) -> Result<PreparedOrders, Error> {
+) -> Result<PreparedOrders<'_>, Error> {
     let mut steps = BTreeMap::new();
     let mut orders =
         Vec::with_capacity(extracted.snapshot.orders.len() + extracted.ejected_orders.len());
-    let mut ejected_ids = Vec::with_capacity(extracted.ejected_orders.len());
-    let scheduled = extracted.snapshot.orders.iter().map(|order| (order, false));
-    let ejected = extracted.ejected_orders.iter().map(|e| (&e.order, true));
-    for (order, ejected) in scheduled.chain(ejected) {
+    let mut order_ids = BTreeMap::new();
+    let ejected = extracted.ejected_orders.iter().map(|e| &e.order);
+    for order in extracted.snapshot.orders.iter().chain(ejected) {
         let id = Uuid::now_v7();
         let (work_order_id, firm_planned_order_id, planned_order_id) = match &order.order_ref {
             OrderRef::WorkOrder(key) => (Some(uuid(key)?), None, None),
             OrderRef::FirmPlannedOrder(key) => (None, Some(uuid(key)?), None),
             OrderRef::PlannedOrder(key) => (None, None, Some(uuid(key)?)),
         };
-        if ejected {
-            ejected_ids.push(id);
-        }
+        order_ids.insert(&order.order_ref, id);
         orders.push(Order {
             id,
             sched_run_id,
@@ -221,7 +223,7 @@ fn prepare_orders(
             }
         }
     }
-    Ok((orders, steps, ejected_ids))
+    Ok((orders, steps, order_ids))
 }
 
 pub(crate) async fn persist(
@@ -232,7 +234,7 @@ pub(crate) async fn persist(
 ) -> Result<PersistSummary, Error> {
     let sched_run_id = run.run_id();
     let clock = Clock::new(run.options().extract.snapshot_at);
-    let (orders, mut steps, ejected_ids) = prepare_orders(sched_run_id, clock, extracted)?;
+    let (orders, mut steps, order_ids) = prepare_orders(sched_run_id, clock, extracted)?;
 
     let mut operations = Vec::with_capacity(result.operations.len());
     for r in &result.operations {
@@ -274,7 +276,11 @@ pub(crate) async fn persist(
         });
     }
     let mut notices = Vec::new();
-    for (ejected, sched_order_id) in extracted.ejected_orders.iter().zip(ejected_ids) {
+    for ejected in &extracted.ejected_orders {
+        let sched_order_id = order_ids[&ejected.order.order_ref];
+        for message in &ejected.messages {
+            notices.push((sched_order_id, None, message));
+        }
         let work = matches!(ejected.order.order_ref, OrderRef::WorkOrder(_));
         for op in &ejected.operations {
             let id = Uuid::now_v7();
@@ -293,7 +299,9 @@ pub(crate) async fn persist(
                 status: OperationScheduleStatus::Unscheduled.code(),
                 status_reason: Some(INVALID_DATA),
             });
-            notices.extend(op.messages.iter().map(|message| (id, message)));
+            for message in &op.messages {
+                notices.push((sched_order_id, Some(id), message));
+            }
         }
     }
     let orders = Order::insert(db, orders).await?;
@@ -356,11 +364,18 @@ pub(crate) async fn persist(
 
     let mut exceptions = Vec::with_capacity(result.exceptions.len());
     for r in &result.exceptions {
-        if r.order_ref.is_some() && r.op_key.is_none() {
-            return Err(error::invalid_result(
-                "exception names an order without an operation",
-            ));
-        }
+        let order_ref = r
+            .order_ref
+            .as_ref()
+            .or_else(|| r.op_key.as_ref().map(|op| &op.order_ref));
+        let sched_order_id = order_ref
+            .map(|key| {
+                order_ids
+                    .get(key)
+                    .copied()
+                    .ok_or_else(|| error::invalid_result(format!("unknown order {key:?}")))
+            })
+            .transpose()?;
         let (resource_id, group_id) = match &r.target {
             Some(target) => target_ids(target)?,
             None => (None, None),
@@ -383,6 +398,7 @@ pub(crate) async fn persist(
         exceptions.push(Exception {
             id: Uuid::now_v7(),
             sched_run_id,
+            sched_order_id,
             operation_schedule_id: r.op_key.as_ref().map(schedule_id).transpose()?,
             resource_id,
             group_id,
@@ -391,11 +407,12 @@ pub(crate) async fn persist(
             occur_at: r.occur_at.map(|s| clock.to_utc(s)).transpose()?,
         });
     }
-    for (id, message) in notices {
+    for (sched_order_id, operation_schedule_id, message) in notices {
         exceptions.push(Exception {
             id: Uuid::now_v7(),
             sched_run_id,
-            operation_schedule_id: Some(id),
+            sched_order_id: Some(sched_order_id),
+            operation_schedule_id,
             resource_id: None,
             group_id: None,
             exception_type: INVALID_DATA,

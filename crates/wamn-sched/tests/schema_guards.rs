@@ -198,6 +198,24 @@ async fn running_outputs(pool: &PgPool) -> Result<()> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn message_operation_must_belong_to_the_named_order(pool: PgPool) -> Result<()> {
+    running_outputs(&pool).await?;
+    sqlx::query(AssertSqlSafe(OUTPUTS[0].2.replace("test-A", "test-B")))
+        .execute(&pool)
+        .await?;
+    rejects(&pool, "23503",
+        "UPDATE sched_exception_message SET sched_order_id = (SELECT id FROM sched_order WHERE durable_key = 'test-B'),
+             operation_schedule_id = (SELECT id FROM sched_operation_schedule)"
+    ).await;
+    let order_key: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM pg_constraint WHERE conrelid = 'sched_operation_schedule'::regclass
+             AND contype = 'u' AND pg_get_constraintdef(oid) = 'UNIQUE (sched_run_id, sched_order_id, id)')",
+    ).fetch_one(&pool).await?;
+    assert!(order_key);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn running_outputs_are_editable_and_inserts_hold_the_run(pool: PgPool) -> Result<()> {
     running_outputs(&pool).await?;
     rejects(&pool, "23505", OUTPUTS[0].2).await;

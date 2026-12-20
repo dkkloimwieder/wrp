@@ -65,6 +65,8 @@ pub struct Extracted {
 pub struct EjectedOrder {
     /// Header without the invalid routing.
     pub order: SchedOrder,
+    /// Faults in the order header.
+    pub messages: Vec<String>,
     /// Open steps in line number order.
     pub operations: Vec<EjectedOperation>,
 }
@@ -83,11 +85,20 @@ pub struct EjectedOperation {
 #[derive(Default)]
 struct Faults {
     fail_fast: bool,
+    header: Vec<String>,
     line_number: i32,
     messages: BTreeMap<i32, Vec<String>>,
 }
 
 impl Faults {
+    fn report_header(&mut self, error: Error, reason: String) -> Result<(), Error> {
+        if self.fail_fast {
+            return Err(error);
+        }
+        self.header.push(reason);
+        Ok(())
+    }
+
     fn report(&mut self, error: Error, reason: String) -> Result<(), Error> {
         if self.fail_fast {
             return Err(error);
@@ -102,7 +113,7 @@ impl Faults {
 
 impl Extracted {
     fn push(&mut self, mut order: SchedOrder, mut faults: Faults) -> Result<(), Error> {
-        if faults.messages.is_empty() {
+        if faults.header.is_empty() && faults.messages.is_empty() {
             self.snapshot.orders.push(order);
             return Ok(());
         }
@@ -114,7 +125,11 @@ impl Extracted {
                 messages: faults.messages.remove(&op.line_number).unwrap_or_default(),
             });
         }
-        self.ejected_orders.push(EjectedOrder { order, operations });
+        self.ejected_orders.push(EjectedOrder {
+            order,
+            messages: faults.header,
+            operations,
+        });
         Ok(())
     }
 }

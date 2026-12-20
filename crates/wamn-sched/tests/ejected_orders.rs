@@ -125,13 +125,22 @@ async fn two_steps(pool: &PgPool) -> Result<Fixture> {
     Ok(f)
 }
 
-async fn messages(pool: &PgPool, run_id: Uuid) -> sqlx::Result<Vec<(i32, String, Option<Uuid>)>> {
+async fn messages(
+    pool: &PgPool,
+    run_id: Uuid,
+) -> sqlx::Result<Vec<(Option<i32>, String, Option<Uuid>)>> {
     sqlx::query_as(
-        "SELECT s.line_number, m.reason, m.resource_id FROM sched_operation_schedule s
-         JOIN sched_exception_message m ON (m.sched_run_id, m.operation_schedule_id) = (s.sched_run_id, s.id)
-         WHERE s.sched_run_id = $1 AND s.status_reason = 'invalid_data' AND m.exception_type = 'invalid_data'
+        "SELECT s.line_number, m.reason, m.resource_id FROM sched_exception_message m
+         JOIN sched_order o ON (o.sched_run_id, o.id) = (m.sched_run_id, m.sched_order_id)
+         LEFT JOIN sched_operation_schedule s ON (s.sched_run_id, s.sched_order_id, s.id)
+             = (m.sched_run_id, m.sched_order_id, m.operation_schedule_id)
+         WHERE m.sched_run_id = $1 AND m.exception_type = 'invalid_data'
+           AND (m.operation_schedule_id IS NULL OR s.status_reason = 'invalid_data')
          ORDER BY m.id",
-    ).bind(run_id).fetch_all(pool).await
+    )
+    .bind(run_id)
+    .fetch_all(pool)
+    .await
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -140,12 +149,15 @@ async fn reports_both_faulty_operations_and_skips_finished_steps(pool: PgPool) -
     let outcome = run(&pool, &options(&f)).await?;
     assert_eq!(outcome.counts.operations, 2);
     let rows = messages(&pool, outcome.run_id).await?;
-    assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), [10, 20]);
+    assert_eq!(
+        rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+        [Some(10), Some(20)]
+    );
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn header_fault_is_reported_once_on_first_open_step(pool: PgPool) -> Result<()> {
+async fn header_fault_is_reported_once_on_the_order(pool: PgPool) -> Result<()> {
     let f = two_steps(&pool).await?;
     sqlx::raw_sql(
         "UPDATE work_order SET required_completion_at = 'infinity';
@@ -157,7 +169,8 @@ async fn header_fault_is_reported_once_on_first_open_step(pool: PgPool) -> Resul
     assert_eq!(outcome.counts.operations, 2);
     let rows = messages(&pool, outcome.run_id).await?;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0, 10);
+    assert_eq!(outcome.counts.exceptions, 1);
+    assert_eq!(rows[0].0, None);
     assert!(
         rows[0]
             .1
@@ -176,7 +189,8 @@ async fn header_fault_is_reported_once_on_first_open_step(pool: PgPool) -> Resul
         .await?;
     let outcome = run(&pool, &options(&f)).await?;
     let remaining = messages(&pool, outcome.run_id).await?;
-    assert_eq!(remaining, [(20, rows[0].1.clone(), None)]);
+    assert_eq!(outcome.counts.operations, 1);
+    assert_eq!(remaining, rows);
     Ok(())
 }
 
@@ -269,7 +283,7 @@ async fn wrong_operation_unit_ejects_even_when_built_covers_target(pool: PgPool)
     assert_eq!(outcome.counts.operations, 1);
     let rows = messages(&pool, outcome.run_id).await?;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0, 10);
+    assert_eq!(rows[0].0, Some(10));
     assert!(
         rows[0]
             .1
@@ -408,6 +422,7 @@ async fn each_order_fault_ejects_the_order(pool: PgPool) -> Result<()> {
             .with_context(|| format!("{table}: {change}"))?;
         let rows = messages(&pool, outcome.run_id).await?;
         assert_eq!(rows.len(), 1, "{change}: {rows:?}");
+        assert_eq!(rows[0].0, (table != "work_order").then_some(10), "{change}");
         let reason = &rows[0].1;
         assert!(
             reason.starts_with(&format!("{table}.{fault}.")),
@@ -426,7 +441,8 @@ async fn independent_faults_and_ejected_rows_repeat_in_durable_order(pool: PgPoo
     f.work_order("A", f.item("other").await?, 1, 0, 0, 1)
         .await?;
     sqlx::raw_sql(
-        "UPDATE work_order_operation SET setup_time = -1 WHERE number = 'test-job-10';
+        "UPDATE work_order SET required_completion_at = 'infinity' WHERE number = 'test-job';
+         UPDATE work_order_operation SET setup_time = -1 WHERE number = 'test-job-10';
          INSERT INTO sched_work_order_operation_resource_req
              (id, work_order_operation_id, line_number, resource_id)
          SELECT uuidv7(), o.id, n, r.id FROM work_order_operation o CROSS JOIN sched_resource r
@@ -438,23 +454,27 @@ async fn independent_faults_and_ejected_rows_repeat_in_durable_order(pool: PgPoo
     let mut results = Vec::new();
     for _ in 0..2 {
         let outcome = run(&pool, &options(&f)).await?;
-        let rows: Vec<(String, i32, String, String)> = sqlx::query_as(
+        let rows: Vec<(String, Option<i32>, String, String)> = sqlx::query_as(
             "SELECT o.durable_key, s.line_number, m.reason,
                     jsonb_build_array(to_jsonb(o) - 'id' - 'sched_run_id',
                                       to_jsonb(s) - 'id' - 'sched_run_id' - 'sched_order_id',
-                                      to_jsonb(m) - 'id' - 'sched_run_id' - 'operation_schedule_id')::text
+                                      to_jsonb(m) - 'id' - 'sched_run_id' - 'sched_order_id' - 'operation_schedule_id')::text
              FROM sched_order o
-             JOIN sched_operation_schedule s ON (s.sched_run_id, s.sched_order_id) = (o.sched_run_id, o.id)
-             JOIN sched_exception_message m ON (m.sched_run_id, m.operation_schedule_id) = (s.sched_run_id, s.id)
+             JOIN sched_exception_message m ON (m.sched_run_id, m.sched_order_id) = (o.sched_run_id, o.id)
+             LEFT JOIN sched_operation_schedule s ON (s.sched_run_id, s.sched_order_id, s.id)
+                 = (m.sched_run_id, m.sched_order_id, m.operation_schedule_id)
              WHERE o.sched_run_id = $1 ORDER BY m.id",
         ).bind(outcome.run_id).fetch_all(&pool).await?;
-        assert_eq!(rows.len(), 6);
+        assert_eq!(rows.len(), 7);
         assert_eq!(rows[0].0, "work:test-A");
-        assert!(rows[1].2.contains("setup_time"));
-        assert!(rows[2].2.contains("run_rate"));
-        assert!(rows[3].2.contains("line 3"));
-        assert!(rows[4].2.contains("line 9"));
-        assert_eq!(rows[5].1, 20);
+        assert_eq!(rows[1].0, "work:test-job");
+        assert_eq!(rows[1].1, None);
+        assert!(rows[1].2.contains("required_completion_at"));
+        assert!(rows[2].2.contains("setup_time"));
+        assert!(rows[3].2.contains("run_rate"));
+        assert!(rows[4].2.contains("line 3"));
+        assert!(rows[5].2.contains("line 9"));
+        assert_eq!(rows[6].1, Some(20));
         results.push(rows);
     }
     assert_eq!(results[0], results[1]);
@@ -503,7 +523,7 @@ async fn ejected_order_reports_only_the_unstarted_step(pool: PgPool) -> Result<(
     assert_eq!(
         messages(&pool, outcome.run_id).await?,
         [(
-            20,
+            Some(20),
             "work_order_operation.run_rate is missing. The operation has no fixed_run_s.".into(),
             None
         )]

@@ -256,6 +256,7 @@ CREATE TABLE sched_operation_schedule (
     status                  text NOT NULL CHECK (status IN ('scheduled', 'unscheduled')),
     status_reason           text,
     UNIQUE (sched_run_id, id),
+    UNIQUE (sched_run_id, sched_order_id, id),
     UNIQUE (sched_order_id, line_number),
     CONSTRAINT sched_operation_schedule_source CHECK (
         (work_order_operation_id IS NULL) <> (bom_operation_id IS NULL)
@@ -309,6 +310,7 @@ CREATE TABLE sched_exception_message (
     id                    uuid PRIMARY KEY,
     sched_run_id          uuid NOT NULL REFERENCES sched_run(id)
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    sched_order_id        uuid,
     operation_schedule_id uuid,
     resource_id           uuid REFERENCES sched_resource(id),
     group_id              uuid REFERENCES sched_resource_group(id),
@@ -321,7 +323,11 @@ CREATE TABLE sched_exception_message (
     reason                text NOT NULL,
     occur_at              timestamptz,
     CHECK (resource_id IS NULL OR group_id IS NULL),
-    FOREIGN KEY (sched_run_id, operation_schedule_id) REFERENCES sched_operation_schedule(sched_run_id, id)
+    CHECK (operation_schedule_id IS NULL OR sched_order_id IS NOT NULL),
+    FOREIGN KEY (sched_run_id, sched_order_id) REFERENCES sched_order(sched_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    FOREIGN KEY (sched_run_id, sched_order_id, operation_schedule_id)
+        REFERENCES sched_operation_schedule(sched_run_id, sched_order_id, id)
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE
 );
 CREATE INDEX sched_exception_message_run_idx ON sched_exception_message (sched_run_id, operation_schedule_id);

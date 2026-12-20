@@ -257,9 +257,12 @@ async fn business_view(
                    WHERE lc.capacity_load_id = l.id ORDER BY c.code)))::text
          FROM sched_capacity_load l WHERE l.sched_run_id = $1
          UNION ALL
-         SELECT e.id, 'exception ' || (to_jsonb(e) - 'id' - 'sched_run_id' - 'operation_schedule_id'
-             || jsonb_build_object('op_key', o.op_key))::text
-         FROM sched_exception_message e LEFT JOIN operations o ON o.id = e.operation_schedule_id
+         SELECT e.id, 'exception ' || (to_jsonb(e) - 'id' - 'sched_run_id' - 'sched_order_id' - 'operation_schedule_id'
+             || jsonb_build_object('order', s.durable_key, 'op_key', o.op_key))::text
+         FROM sched_exception_message e
+         LEFT JOIN sched_order s ON (s.sched_run_id, s.id) = (e.sched_run_id, e.sched_order_id)
+         LEFT JOIN operations o ON (o.sched_run_id, o.sched_order_id, o.id)
+             = (e.sched_run_id, e.sched_order_id, e.operation_schedule_id)
          WHERE e.sched_run_id = $1
          UNION ALL
          SELECT NULL, 'order ' || i.durable_key || (to_jsonb(i) - 'id' - 'sched_run_id')::text

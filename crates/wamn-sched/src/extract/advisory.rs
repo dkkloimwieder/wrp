@@ -142,22 +142,13 @@ pub(super) async fn load(
         }
         let mut faults = Faults {
             fail_fast,
+            header: messages,
             ..Faults::default()
         };
         let steps = by_revision
             .get(&row.bom_revision_id)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        if !messages.is_empty() {
-            if let Some(first) = steps.first() {
-                faults.line_number = first.try_get("line_number")?;
-            } else {
-                for message in &messages {
-                    data.warnings.push(format!("{durable_key}: {message}"));
-                }
-            }
-            faults.messages.insert(faults.line_number, messages);
-        }
         let quantity = row.quantity.unwrap_or_default();
         let mut operations = Vec::new();
         for step in steps {
