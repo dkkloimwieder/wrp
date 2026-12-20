@@ -9,7 +9,7 @@ use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use super::{Clock, Extracted, Faults, operations::Routes};
-use crate::{Error, convert::key};
+use crate::{Error, convert::key, error};
 
 #[derive(sqlx::FromRow)]
 struct Advisory {
@@ -30,6 +30,7 @@ struct Advisory {
     raw_quantity: String,
     occurrence: i64,
     bom_revision_id: Uuid,
+    bom_number: String,
 }
 
 pub(super) async fn load(
@@ -65,6 +66,7 @@ pub(super) async fn load(
              FROM advisory
          )
          SELECT a.*, i.number AS item_number, l.number AS site_number, p.number AS pool_number,
+                b.number AS bom_number,
                 row_number() OVER (
                     PARTITION BY a.order_type, i.number || '/' || l.number || '/' || p.number,
                                  a.raw_release_date, a.raw_receipt_date, a.raw_quantity
@@ -73,6 +75,8 @@ pub(super) async fn load(
                 a.release_date::timestamp AT TIME ZONE $2::text AS earliest_start_at,
                 a.receipt_date::timestamp AT TIME ZONE $2::text AS due_at
          FROM headers a JOIN item i ON i.id = a.item_id
+         JOIN bom_revision r ON r.id = a.bom_revision_id
+         JOIN bom b ON b.id = r.bom_id
          JOIN location l ON l.id = a.site_location_id
          JOIN demand_pool p ON p.id = a.demand_pool_id ORDER BY a.order_type, a.id",
     )
@@ -149,6 +153,10 @@ pub(super) async fn load(
             .get(&row.bom_revision_id)
             .map(Vec::as_slice)
             .unwrap_or_default();
+        if steps.is_empty() {
+            let reason = format!("BOM {} has no active operation.", row.bom_number);
+            faults.report_header(error::missing_bom_operation(&durable_key, &reason), reason)?;
+        }
         let quantity = row.quantity.unwrap_or_default();
         let mut operations = Vec::new();
         for step in steps {

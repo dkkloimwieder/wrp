@@ -35,6 +35,8 @@ enum ErrorType {
     RunTypeMismatch(Uuid, &'static str),
     #[error("cannot schedule from MRP run {0} with status {1}")]
     UnusableMrpRun(Uuid, String),
+    #[error("order {0}: {1}")]
+    MissingBomOperation(String, String),
     #[error("{0} {1} has no active calendar")]
     MissingCalendar(&'static str, String),
     #[error("operation {0} has no resource or group for work center {1}")]
@@ -94,6 +96,10 @@ pub(crate) fn wrong_run_type(id: Uuid, expected: RunType) -> Error {
 
 pub(crate) fn unusable_mrp_run(id: Uuid, status: String) -> Error {
     capture(ErrorType::UnusableMrpRun(id, status))
+}
+
+pub(crate) fn missing_bom_operation(order: &str, reason: &str) -> Error {
+    capture(ErrorType::MissingBomOperation(order.into(), reason.into()))
 }
 
 pub(crate) fn missing_calendar(entity: &'static str, code: &str) -> Error {
@@ -175,6 +181,11 @@ impl Error {
     /// Returns whether the selected MRP run cannot supply this schedule.
     pub fn is_unusable_mrp_run(&self) -> bool {
         matches!(self.error_type, ErrorType::UnusableMrpRun(..))
+    }
+
+    /// Returns whether the MRP order's BOM has no active operation.
+    pub fn is_missing_bom_operation(&self) -> bool {
+        matches!(self.error_type, ErrorType::MissingBomOperation(..))
     }
 
     /// Returns whether a site or resource lacks an active calendar.

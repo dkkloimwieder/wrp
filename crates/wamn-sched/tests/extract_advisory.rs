@@ -349,24 +349,47 @@ async fn bad_advisory_headers_report_each_column_on_the_order(pool: PgPool) -> T
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn no_active_bom_operation_ejects_firm_and_planned_orders(pool: PgPool) -> TestResult {
+    check_missing_operations(pool, false).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn bad_quantity_without_an_operation_is_reported_on_the_ejected_order(
     pool: PgPool,
 ) -> TestResult {
+    check_missing_operations(pool, true).await
+}
+
+async fn check_missing_operations(pool: PgPool, bad_quantity: bool) -> TestResult {
     let f = Fixture::new(pool.clone()).await?;
     let s = SchedFixture { base: &f };
     let mut options = s.options();
     options.mrp_run_id = Some(s.advisory_run().await?);
-    sqlx::raw_sql(
-        "UPDATE mrp_firm_planned_order SET quantity = 'NaN';
-         UPDATE bom_operation SET status_id = (SELECT id FROM bom_operation_status WHERE code = 'inactive');",
-    ).execute(&pool).await?;
-    assert_header_error(&pool, &options, "quantity").await?;
+    sqlx::query(
+        "UPDATE bom_operation SET status_id =
+            (SELECT id FROM bom_operation_status WHERE code = 'inactive')",
+    )
+    .execute(&pool)
+    .await?;
+    let reason = "BOM test-route has no active operation.";
+    let mut firm_reasons = vec![reason];
+    if bad_quantity {
+        sqlx::query("UPDATE mrp_firm_planned_order SET quantity = 'NaN'")
+            .execute(&pool)
+            .await?;
+        assert_header_error(&pool, &options, "quantity").await?;
+        firm_reasons.push("mrp_firm_planned_order.quantity is NaN. It must be a finite quantity.");
+    }
     let data = extract(&pool, &options).await?;
-    assert_eq!(data.ejected_orders.len(), 1);
-    let order = &data.ejected_orders[0];
-    assert!(order.operations.is_empty());
-    assert_eq!(order.order.quantity, Decimal::ZERO);
+    assert!(data.snapshot.orders.is_empty());
     assert!(data.warnings.is_empty());
+    let [firm, planned] = data.ejected_orders.as_slice() else {
+        return Err("expected both MRP orders to be ejected".into());
+    };
+    assert!(firm.operations.is_empty() && planned.operations.is_empty());
+    if bad_quantity {
+        assert_eq!(firm.order.quantity, Decimal::ZERO);
+    }
     let opts = RunOptions {
         run_type: RunType::Simulation,
         extract: options,
@@ -375,26 +398,70 @@ async fn bad_quantity_without_an_operation_is_reported_on_the_ejected_order(
     for _ in 0..2 {
         let outcome = run(&pool, &opts).await?;
         assert!(outcome.warnings.is_empty());
+        assert_eq!(outcome.counts.orders, 2);
         assert_eq!(outcome.counts.operations, 0);
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT o.durable_key, m.reason,
+        assert_eq!(outcome.counts.exceptions, if bad_quantity { 3 } else { 2 });
+        let rows: Vec<(String, Vec<String>, String)> = sqlx::query_as(
+            "SELECT o.durable_key, array_agg(m.reason ORDER BY m.reason),
                     jsonb_build_array(to_jsonb(o) - 'id' - 'sched_run_id',
-                                      to_jsonb(m) - 'id' - 'sched_run_id' - 'sched_order_id')::text
+                        jsonb_agg(to_jsonb(m) - 'id' - 'sched_run_id' - 'sched_order_id' ORDER BY m.reason))::text
              FROM sched_order o
              JOIN sched_exception_message m ON (m.sched_run_id, m.sched_order_id) = (o.sched_run_id, o.id)
-             WHERE o.sched_run_id = $1 AND o.firm_planned_order_id IS NOT NULL AND o.qty = 0
+             WHERE o.sched_run_id = $1
+               AND ((o.firm_planned_order_id IS NOT NULL AND o.qty = $2) OR o.planned_order_id IS NOT NULL)
                AND m.operation_schedule_id IS NULL AND m.exception_type = 'invalid_data'
-             ORDER BY m.id",
-        ).bind(outcome.run_id).fetch_all(&pool).await?;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].0, order.order.durable_key);
-        assert_eq!(
-            rows[0].1,
-            "mrp_firm_planned_order.quantity is NaN. It must be a finite quantity."
-        );
+             GROUP BY o.id ORDER BY o.firm_planned_order_id IS NULL",
+        )
+        .bind(outcome.run_id)
+        .bind(firm.order.quantity)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, firm.order.durable_key);
+        assert_eq!(rows[0].1, firm_reasons);
+        assert_eq!(rows[1].0, planned.order.durable_key);
+        assert_eq!(rows[1].1, [reason]);
         results.push(rows);
     }
     assert_eq!(results[0], results[1]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn fail_fast_names_the_firm_order_without_active_operations(pool: PgPool) -> TestResult {
+    check_missing_operations_error(pool, true).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn fail_fast_names_the_planned_order_without_active_operations(pool: PgPool) -> TestResult {
+    check_missing_operations_error(pool, false).await
+}
+
+async fn check_missing_operations_error(pool: PgPool, firm: bool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let mut options = SchedFixture { base: &f }.options();
+    options.mrp_run_id = Some(splits(&f).await?);
+    options.fail_fast = true;
+    sqlx::raw_sql("UPDATE mrp_run SET status = 'published'; DELETE FROM bom_operation;")
+        .execute(&pool)
+        .await?;
+    let source = if firm {
+        firm_splits(&pool, 1).await?;
+        "firm_planned_order"
+    } else {
+        "planned"
+    };
+    let opts = RunOptions {
+        run_type: RunType::Simulation,
+        extract: options,
+    };
+    let err = run(&pool, &opts)
+        .await
+        .err()
+        .ok_or("accepted an empty BOM")?;
+    assert!(err.is_missing_bom_operation(), "{err}");
+    let key = format!("{source}:test-part/test-site/COMMON/2026-01-05/2026-01-06/2");
+    assert!(err.to_string().contains(&key), "{err}");
     Ok(())
 }
 
