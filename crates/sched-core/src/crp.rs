@@ -29,29 +29,14 @@ pub(crate) fn schedule(
     view: &Validated<'_>,
 ) -> Result<SchedulingResult, SchedError> {
     let config = &snapshot.config;
-    let mut pools = BTreeMap::new();
-    for key in &view.topological_order {
-        if let ResourceSelector::Pool { group_id, .. } =
-            &view.operations[key].requirements[0].selector
-        {
-            pools
-                .entry(group_id)
-                .or_insert_with(|| pool_calendar(view, group_id));
-        }
-    }
-    let mut work = BTreeMap::new();
-    for key in &view.topological_order {
-        work.insert(key, projection(view, &pools, key)?);
-    }
-
     let material = config.material_mode == MaterialConstraintMode::On;
-    let mut plans = forward_pass(view, &work, config.horizon_end_s, material);
-    let latest = baseline(view, &work, &plans);
+    let mut plans = forward_pass(view, config.horizon_end_s, material)?;
+    let latest = baseline(view, &plans);
     if config.direction == Direction::Backward {
-        backward_pass(view, &work, &mut plans, &latest, config.horizon_end_s);
+        backward_pass(view, &mut plans, &latest, config.horizon_end_s);
     }
 
-    let mut result = classify(view, &work, &plans, &latest, config.horizon_end_s, material);
+    let mut result = classify(view, &plans, &latest, config.horizon_end_s, material);
     aggregate_load(view, &mut result)?;
     canonicalize(view, &mut result);
     Ok(result)
@@ -62,43 +47,26 @@ fn pool_members<'a>(view: &Validated<'a>, group: &ExtKey) -> Vec<&'a ExtKey> {
         .member_resource_ids
         .iter()
         .collect();
-    ids.sort_unstable();
+    ids.sort_unstable_by_key(|id| &view.resources[*id].durable_key);
     ids.dedup();
     ids
 }
 
-fn pool_calendar(view: &Validated<'_>, group: &ExtKey) -> Vec<TimeInterval> {
-    let mut calendar = Vec::new();
-    for id in pool_members(view, group) {
-        let member = view.calendars[&view.resources[id].calendar_id];
-        calendar = intervals::union(&calendar, &member.intervals);
-    }
-    calendar
-}
-
+#[derive(Clone, Copy)]
 struct Projection<'a> {
     op: &'a SchedOperation,
-    target: LoadTarget,
     calendar: &'a [TimeInterval],
     run_seconds: u64,
 }
 
-fn projection<'a>(
+fn projections<'a>(
     view: &Validated<'a>,
-    pools: &'a BTreeMap<&ExtKey, Vec<TimeInterval>>,
     key: &OpKey,
-) -> Result<Projection<'a>, SchedError> {
+) -> Result<(LoadTarget, Vec<Projection<'a>>), SchedError> {
     let op = view.operations[key];
     // Validation guarantees exactly one primary, covering both phases.
-    let (target, calendar, efficiency) = match &op.requirements[0].selector {
-        ResourceSelector::Specific(id) => {
-            let resource = view.resources[id];
-            (
-                LoadTarget::Resource(id.clone()),
-                &view.calendars[&resource.calendar_id].intervals,
-                resource.efficiency_factor,
-            )
-        }
+    let (target, members) = match &op.requirements[0].selector {
+        ResourceSelector::Specific(id) => (LoadTarget::Resource(id.clone()), vec![id]),
         ResourceSelector::Pool {
             group_id,
             required_capabilities,
@@ -107,17 +75,20 @@ fn projection<'a>(
                 group_id: group_id.clone(),
                 required_capabilities: required_capabilities.clone(),
             },
-            &pools[group_id],
-            Decimal::ONE,
+            pool_members(view, group_id),
         ),
     };
-    let run_seconds = duration::run_seconds(order_sort_key(view, &key.order_ref), op, efficiency)?;
-    Ok(Projection {
-        op,
-        target,
-        calendar,
-        run_seconds,
-    })
+    let order = order_sort_key(view, &key.order_ref);
+    let mut candidates = Vec::with_capacity(members.len());
+    for id in members {
+        let resource = view.resources[id];
+        candidates.push(Projection {
+            op,
+            calendar: &view.calendars[&resource.calendar_id].intervals,
+            run_seconds: duration::run_seconds(order, op, resource.efficiency_factor)?,
+        });
+    }
+    Ok((target, candidates))
 }
 
 struct Window {
@@ -180,7 +151,10 @@ impl Projection<'_> {
     }
 }
 
-struct Plan {
+struct Plan<'a> {
+    target: LoadTarget,
+    // Both reverse traversals use the forward winner's calendar and duration.
+    projection: Projection<'a>,
     window: Result<Window, ExceptionType>,
     // Preserve the material-constrained forward finish when pass 2 moves the window.
     ef_end_s: Option<SchedTime>,
@@ -198,41 +172,62 @@ fn days<'a>(view: &Validated<'a>, lag: &EdgeLag) -> &'a [SiteWorkingDay] {
 
 fn forward_pass<'a>(
     view: &'a Validated<'_>,
-    work: &BTreeMap<&OpKey, Projection<'_>>,
     horizon: SchedTime,
     material: bool,
-) -> BTreeMap<&'a OpKey, Plan> {
+) -> Result<BTreeMap<&'a OpKey, Plan<'a>>, SchedError> {
     let mut plans = BTreeMap::new();
     for key in &view.topological_order {
-        let window = forward_window(view, key, &work[key], &plans, horizon, material);
+        let (target, mut candidates) = projections(view, key)?;
+        // C5 uses the first durable key even when that member is closed.
+        let unscheduled = match candidates.first() {
+            Some(first) => *first,
+            None => {
+                let op = view.operations[key];
+                let order = order_sort_key(view, &key.order_ref);
+                Projection {
+                    op,
+                    calendar: &[],
+                    run_seconds: duration::run_seconds(order, op, Decimal::ONE)?,
+                }
+            }
+        };
+        if matches!(target, LoadTarget::Pool { .. }) {
+            // Even zero work needs a pool member with open time.
+            candidates.retain(|p| !p.calendar.is_empty());
+        }
+        let place = |material| forward_window(view, key, &candidates, &plans, horizon, material);
+        let (projection, window) = match place(material) {
+            Ok((winner, window)) => (winner, Ok(window)),
+            Err(reason) => (unscheduled, Err(reason)),
+        };
         let ef_end_s = window.as_ref().ok().map(|w| w.end);
         let unconstrained_finish = if material {
-            forward_window(view, key, &work[key], &plans, horizon, false)
-                .ok()
-                .map(|w| w.end)
+            place(false).ok().map(|(_, w)| w.end)
         } else {
             ef_end_s
         };
         plans.insert(
             key,
             Plan {
+                target,
+                projection,
                 window,
                 ef_end_s,
                 unconstrained_finish,
             },
         );
     }
-    plans
+    Ok(plans)
 }
 
-fn forward_window(
+fn forward_window<'a>(
     view: &Validated<'_>,
     key: &OpKey,
-    work: &Projection<'_>,
+    candidates: &[Projection<'a>],
     plans: &BTreeMap<&OpKey, Plan>,
     horizon: SchedTime,
     material: bool,
-) -> Result<Window, ExceptionType> {
+) -> Result<(Projection<'a>, Window), ExceptionType> {
     let finish = |pred: &OpKey| {
         let plan = &plans[pred];
         if material {
@@ -248,21 +243,26 @@ fn forward_window(
     {
         return Err(ExceptionType::PredecessorUnscheduled);
     }
-    if material && work.op.material_status == MaterialStatus::UnknownBlocked {
+    let op = view.operations[key];
+    if material && op.material_status == MaterialStatus::UnknownBlocked {
         return Err(ExceptionType::MaterialUnavailable);
     }
-    if matches!(work.target, LoadTarget::Pool { .. }) && work.calendar.is_empty() {
+    if candidates.is_empty() {
         return Err(ExceptionType::NoQualifiedResource);
     }
     let mut start = earliest_without_material(view, key, horizon, finish)
         .ok_or(ExceptionType::UnschedulableWindow)?;
-    if material && let MaterialStatus::ReadyAt(ready) = work.op.material_status {
+    if material && let MaterialStatus::ReadyAt(ready) = op.material_status {
         start = start.max(ready);
     }
     if start > horizon {
         return Err(ExceptionType::UnschedulableWindow);
     }
-    work.place(Direction::Forward, start)
+    // min_by_key keeps the first tie, and pool_members is in durable-key order.
+    candidates
+        .iter()
+        .filter_map(|&p| p.place(Direction::Forward, start).map(|w| (p, w)))
+        .min_by_key(|(_, w)| (w.end, w.start))
         .ok_or(ExceptionType::UnschedulableWindow)
 }
 
@@ -309,7 +309,6 @@ fn target_end(
 
 fn baseline<'a>(
     view: &'a Validated<'_>,
-    work: &BTreeMap<&OpKey, Projection<'_>>,
     plans: &BTreeMap<&OpKey, Plan>,
 ) -> BTreeMap<&'a OpKey, Latest> {
     let mut latest: BTreeMap<&OpKey, Latest> = BTreeMap::new();
@@ -319,7 +318,8 @@ fn baseline<'a>(
         }
         let due = view.orders[&key.order_ref].due_s;
         let finish = target_end(view, key, due, |succ| latest.get(succ).map(|l| l.start));
-        let start = work[key]
+        let start = plans[key]
+            .projection
             .place(Direction::Backward, finish)
             .map_or(SchedTime(0), |w| w.start);
         latest.insert(key, Latest { start, finish });
@@ -329,7 +329,6 @@ fn baseline<'a>(
 
 fn backward_pass(
     view: &Validated<'_>,
-    work: &BTreeMap<&OpKey, Projection<'_>>,
     plans: &mut BTreeMap<&OpKey, Plan>,
     latest: &BTreeMap<&OpKey, Latest>,
     horizon: SchedTime,
@@ -345,7 +344,7 @@ fn backward_pass(
         if forward.end > target {
             continue;
         }
-        let Some(candidate) = work[key].place(Direction::Backward, target) else {
+        let Some(candidate) = plans[key].projection.place(Direction::Backward, target) else {
             continue;
         };
         assert!(
@@ -373,7 +372,6 @@ fn backward_pass(
 
 fn classify(
     view: &Validated<'_>,
-    work: &BTreeMap<&OpKey, Projection<'_>>,
     plans: &BTreeMap<&OpKey, Plan>,
     latest: &BTreeMap<&OpKey, Latest>,
     horizon: SchedTime,
@@ -386,8 +384,8 @@ fn classify(
         exceptions: Vec::new(),
     };
     for key in &view.topological_order {
-        let job = &work[key];
         let plan = &plans[key];
+        let job = &plan.projection;
         let window = plan.window.as_ref().ok();
         let mut outcome = ScheduledOperation {
             op_key: key.clone(),
@@ -404,12 +402,12 @@ fn classify(
                 key,
                 ExceptionType::OverdueStart,
                 Some(prior),
-                &job.target,
+                &plan.target,
             ));
         }
         if let Some(w) = window {
             outcome.status = OperationScheduleStatus::Scheduled;
-            append_bookings(&mut result.bookings, key, job, w);
+            append_bookings(&mut result.bookings, key, plan, w);
             let finish = latest[key].finish;
             if w.end > finish {
                 outcome.tardiness_seconds = w.end.0.abs_diff(finish.0);
@@ -427,7 +425,7 @@ fn classify(
                     key,
                     ExceptionType::LateFinish,
                     Some(w.end),
-                    &job.target,
+                    &plan.target,
                 ));
             }
         }
@@ -436,7 +434,7 @@ fn classify(
                 key,
                 reason,
                 outcome.scheduled_end_s,
-                &job.target,
+                &plan.target,
             ));
         }
         result.operations.push(outcome);
@@ -471,10 +469,10 @@ fn root_cause(
 fn append_bookings(
     bookings: &mut Vec<ResourceBooking>,
     key: &OpKey,
-    job: &Projection<'_>,
+    plan: &Plan<'_>,
     window: &Window,
 ) {
-    let req = &job.op.requirements[0];
+    let req = &plan.projection.op.requirements[0];
     for (phase, segments) in [
         (BookingPhase::Setup, &window.setup),
         (BookingPhase::Run, &window.run),
@@ -482,7 +480,7 @@ fn append_bookings(
         bookings.extend(segments.iter().map(|segment| ResourceBooking {
             op_key: key.clone(),
             req_line_number: req.line_number,
-            target: job.target.clone(),
+            target: plan.target.clone(),
             phase,
             quantity: req.quantity,
             start_s: segment.start_s,
@@ -801,7 +799,48 @@ mod tests {
     }
 
     #[test]
-    fn pool_projects_union_and_sums_member_capacity() -> Result<(), SchedError> {
+    fn pool_never_switches_members_during_or_between_phases() -> Result<(), SchedError> {
+        let mut b = SnapshotBuilder::default();
+        let early = b.calendar("early", &[(0, 4)]);
+        let late = b.calendar("late", &[(4, 8)]);
+        let a = b.resource("a", &early);
+        let z = b.resource("z", &late);
+        let pool = b.pool("shop", &[a, z]);
+        let mut contiguous = fixed("cut", 1, &pool, 6);
+        contiguous.run_interruptible = false;
+        let mut setup = fixed("press", 1, &pool, 3);
+        setup.base_setup_seconds = 3;
+        b.order("one", 8, [contiguous]);
+        b.order("two", 8, [fixed("drill", 1, &pool, 6)]);
+        b.order("three", 8, [setup]);
+        let r = schedule(&b.build())?;
+        assert_eq!(causes(&r), [Some(ExceptionType::UnschedulableWindow); 3]);
+        assert!(
+            r.operations
+                .iter()
+                .all(|op| op.status == OperationScheduleStatus::Unscheduled)
+        );
+        assert!(r.bookings.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn pool_skips_a_member_that_cannot_hold_the_run() -> Result<(), SchedError> {
+        let mut b = SnapshotBuilder::default();
+        let short = b.calendar("short", &[(0, 4)]);
+        let long = b.calendar("long", &[(0, 10)]);
+        let a = b.resource("a", &short);
+        let z = b.resource("z", &long);
+        let pool = b.pool("shop", &[a, z]);
+        b.order("batch", 10, [fixed("cut", 1, &pool, 6)]);
+        let r = schedule(&b.build())?;
+        assert_eq!(r.bookings.len(), 1);
+        assert_eq!((r.bookings[0].start_s.0, r.bookings[0].end_s.0), (0, 6));
+        Ok(())
+    }
+
+    #[test]
+    fn pool_uses_winning_efficiency_and_sums_member_capacity() -> Result<(), SchedError> {
         let mut b = SnapshotBuilder::default();
         let first = b.calendar("early", &[(0, 4)]);
         let second = b.calendar("late", &[(3, 7)]);
@@ -827,7 +866,8 @@ mod tests {
         };
         assert_eq!(r.bookings.len(), 1);
         assert_eq!(r.bookings[0].target, target);
-        assert_eq!(times(&r), [(Some(0), Some(6))]);
+        assert_eq!(times(&r), [(Some(0), Some(2))]);
+        assert_eq!(r.operations[0].run_seconds, 2);
         assert_eq!(
             r.load_buckets,
             [ResourceLoadBucket {
@@ -836,8 +876,178 @@ mod tests {
                 bucket_start_s: SchedTime(0),
                 bucket_end_s: SchedTime(7),
                 capacity_seconds: 12,
-                load_seconds: 6,
+                load_seconds: 2,
             }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pool_prefers_an_earlier_finish_to_an_earlier_start() -> Result<(), SchedError> {
+        let mut b = SnapshotBuilder::default();
+        let early = b.calendar("early", &[(0, 10)]);
+        let late = b.calendar("late", &[(2, 8)]);
+        let a = b.resource("a", &early);
+        let z = b.resource("z", &late);
+        let pool = b.pool("shop", &[a, z]);
+        b.order(
+            "parts",
+            10,
+            [operation(
+                "cut",
+                1,
+                pool,
+                RunDuration::RatePerHour(Decimal::from(600)),
+            )],
+        );
+        let mut s = b.build();
+        s.resources[1].efficiency_factor = Decimal::from(2);
+        // a would finish at 6. z starts two seconds later and finishes at 5.
+        let r = schedule(&s)?;
+        assert_eq!(times(&r), [(Some(2), Some(5))]);
+        assert_eq!(r.operations[0].run_seconds, 3);
+        s.config.direction = Direction::Backward;
+        let r = schedule(&s)?;
+        assert_eq!(times(&r), [(Some(5), Some(8))]);
+        assert_eq!(r.operations[0].run_seconds, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn pool_breaks_finish_ties_by_start_then_durable_key() -> Result<(), SchedError> {
+        let mut b = SnapshotBuilder::default();
+        let late = b.calendar("late", &[(3, 6)]);
+        let first = b.calendar("first", &[(0, 2), (5, 6)]);
+        let second = b.calendar("second", &[(0, 1), (4, 6)]);
+        let a = b.resource("a", &late);
+        let x = b.resource("x", &first);
+        let z = b.resource("z", &second);
+        let pool = b.pool("shop", &[a, x, z]);
+        b.order("parts", 6, [fixed("cut", 1, &pool, 3)]);
+        let mut s = b.build();
+        s.resources[2].durable_key = "b".into();
+        // All finish at 6. Both x and z start at 0, and z has the smaller key.
+        let r = schedule(&s)?;
+        let segments: Vec<_> = r
+            .bookings
+            .iter()
+            .map(|b| (b.start_s.0, b.end_s.0))
+            .collect();
+        assert_eq!(segments, [(0, 1), (4, 6)]);
+        s.resource_groups[0].member_resource_ids.reverse();
+        assert_eq!(schedule(&s)?, r);
+        Ok(())
+    }
+
+    #[test]
+    fn pool_baseline_and_backward_keep_the_forward_member() -> Result<(), SchedError> {
+        let (mut b, machine) = shop(&[(0, 12)]);
+        let early = b.calendar("early", &[(0, 6)]);
+        let late = b.calendar("late", &[(4, 12)]);
+        let a = b.resource("a", &early);
+        let z = b.resource("z", &late);
+        let pool = b.pool("shop", &[z, a]);
+        b.order(
+            "parts",
+            12,
+            [fixed("cut", 1, &machine, 3), fixed("pack", 2, &pool, 2)],
+        );
+        let mut s = b.build();
+        assert_eq!(
+            times(&schedule(&s)?),
+            [(Some(0), Some(3)), (Some(3), Some(5))]
+        );
+        s.config.direction = Direction::Backward;
+        assert_eq!(
+            times(&schedule(&s)?),
+            [(Some(1), Some(4)), (Some(4), Some(6))]
+        );
+
+        // Now only z fits after cut. It cannot finish by 6, so pack's
+        // latest start clamps to zero and cut is three seconds late.
+        s.orders[0].operations[1].run_duration = RunDuration::FixedSeconds(4);
+        s.orders[0].due_s = SchedTime(6);
+        for direction in [Direction::Forward, Direction::Backward] {
+            s.config.direction = direction;
+            let r = schedule(&s)?;
+            assert_eq!(times(&r), [(Some(0), Some(3)), (Some(4), Some(8))]);
+            assert_eq!(r.operations[0].tardiness_seconds, 3);
+            assert_eq!(r.operations[1].tardiness_seconds, 2);
+            assert_eq!(causes(&r), [Some(ExceptionType::InsufficientLeadTime); 2]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pool_material_free_pass_chooses_its_own_member() -> Result<(), SchedError> {
+        let mut b = SnapshotBuilder::default();
+        b.config(Direction::Forward, MaterialConstraintMode::On, 12);
+        let early = b.calendar("early", &[(0, 4)]);
+        let late = b.calendar("late", &[(4, 12)]);
+        let a = b.resource("a", &early);
+        let z = b.resource("z", &late);
+        let pool = b.pool("shop", &[a, z]);
+        let mut op = operation("cut", 1, pool, RunDuration::RatePerHour(Decimal::from(600)));
+        op.material_status = MaterialStatus::ReadyAt(SchedTime(4));
+        b.order("parts", 3, [op]);
+        let mut s = b.build();
+        s.resources[0].efficiency_factor = Decimal::from(2);
+        // Without the wait, a finishes at 3. With the wait, only z fits.
+        let r = schedule(&s)?;
+        assert_eq!(times(&r), [(Some(4), Some(10))]);
+        assert_eq!(r.operations[0].run_seconds, 6);
+        assert_eq!(causes(&r), [Some(ExceptionType::MaterialDelayed)]);
+        Ok(())
+    }
+
+    #[test]
+    fn unscheduled_pool_uses_first_durable_key_even_if_closed() -> Result<(), SchedError> {
+        let mut b = SnapshotBuilder::default();
+        let short = b.calendar("short", &[(0, 1)]);
+        let closed = b.calendar("closed", &[]);
+        let x = b.resource("x", &short);
+        let z = b.resource("z", &closed);
+        let pool = b.pool("shop", &[x, z]);
+        b.order(
+            "parts",
+            6,
+            [operation(
+                "cut",
+                1,
+                pool,
+                RunDuration::RatePerHour(Decimal::from(600)),
+            )],
+        );
+        let mut s = b.build();
+        s.resources[1].durable_key = "a".into();
+        s.resources[1].efficiency_factor = Decimal::from(2);
+        let r = schedule(&s)?;
+        assert_eq!(causes(&r), [Some(ExceptionType::UnschedulableWindow)]);
+        assert_eq!(r.operations[0].run_seconds, 3);
+        s.calendars[0].intervals.clear();
+        let r = schedule(&s)?;
+        assert_eq!(causes(&r), [Some(ExceptionType::NoQualifiedResource)]);
+        assert_eq!(r.operations[0].run_seconds, 3);
+        s.resource_groups[0].member_resource_ids.clear();
+        let r = schedule(&s)?;
+        assert_eq!(causes(&r), [Some(ExceptionType::NoQualifiedResource)]);
+        assert_eq!(r.operations[0].run_seconds, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_work_pool_needs_open_time_without_snapping_to_it() -> Result<(), SchedError> {
+        let mut b = SnapshotBuilder::default();
+        let shifts = b.calendar("late", &[(4, 8)]);
+        let a = b.resource("a", &shifts);
+        let pool = b.pool("shop", &[a]);
+        b.order("parts", 8, [fixed("check", 1, &pool, 0)]);
+        let mut s = b.build();
+        assert_eq!(times(&schedule(&s)?), [(Some(0), Some(0))]);
+        s.calendars[0].intervals.clear();
+        assert_eq!(
+            causes(&schedule(&s)?),
+            [Some(ExceptionType::NoQualifiedResource)]
         );
         Ok(())
     }
