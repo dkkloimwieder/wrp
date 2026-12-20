@@ -127,10 +127,6 @@ pub(crate) fn op_sort_key<'a>(view: &Validated<'a>, op_key: &OpKey) -> (&'a str,
 /// Resources yield rank zero, durable key and an empty list. Pools yield
 /// rank one, group durable key and sorted capability durable keys. Infallible
 /// for references in the view. An unknown reference is a caller bug.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "S5 will consume the target sort key")
-)]
 pub(crate) fn target_sort_key<'a>(
     view: &Validated<'a>,
     target: &LoadTarget,

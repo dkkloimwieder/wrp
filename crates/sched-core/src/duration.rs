@@ -4,11 +4,6 @@
 //! its sorted, disjoint working days. Missing references are caller errors.
 //! Wall lags ignore the slice, so callers may pass an empty slice.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "S3–S5 will consume the S2 duration primitives")
-)]
-
 use rust_decimal::Decimal;
 
 use crate::{EdgeLag, RunDuration, SchedError, SchedTime, SiteWorkingDay, error};
