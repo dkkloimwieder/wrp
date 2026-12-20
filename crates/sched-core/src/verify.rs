@@ -3,8 +3,9 @@
 //! Return the first error in this order:
 //! 1. Check snapshot inputs before result coverage. Resolve pin references
 //!    before checking pin horizons, in order of durable order key and line.
-//! 2. Sweep pinned bookings in both modes. In finite mode include the
-//!    entire window of each scheduled operation on its named resource.
+//! 2. Compare pins by booking in both modes. In finite mode, keep unpinned
+//!    bookings out of pin windows and all other bookings out of each
+//!    unpinned operation's window on the same resource from time zero.
 //! 3. For each unpinned operation, check the order's earliest start (at
 //!    least zero) before status, tardiness and reason agreement, bookings,
 //!    calendar coverage, continuity, phase order and envelope.
@@ -612,6 +613,27 @@ fn check_concurrency<'a>(
     result: &SchedulingResult,
     finite: bool,
 ) -> Result<Overlaps<'a>, SchedError> {
+    // Merge pin windows only for checking unpinned bookings. PinnedOverlap
+    // still depends on the individual bookings in the sweep below.
+    let mut pin_windows = BTreeMap::<_, Vec<_>>::new();
+    if finite {
+        for pin in ops.values().filter_map(|op| op.pin.as_ref()) {
+            let start_s = pin.start.max(SchedTime(0));
+            if start_s < pin.end {
+                pin_windows
+                    .entry(pin.target)
+                    .or_default()
+                    .push(TimeInterval {
+                        start_s,
+                        end_s: pin.end,
+                    });
+            }
+        }
+        for windows in pin_windows.values_mut() {
+            windows.sort_unstable();
+            *windows = intervals::union(windows, &[]);
+        }
+    }
     let mut holds = BTreeMap::<_, Vec<_>>::new();
     for op in ops.values_mut() {
         let key = &op.row.op_key;
@@ -651,6 +673,7 @@ fn check_concurrency<'a>(
             let mut start = op.row.scheduled_start_s.unwrap_or(first.start_s);
             let mut end = op.row.scheduled_end_s.unwrap_or(first.end_s);
             let mut previous = SchedTime(0);
+            let windows = pin_windows.get(op.target);
             for b in &op.bookings {
                 let from = b.start_s.max(SchedTime(0));
                 if from >= b.end_s {
@@ -659,6 +682,16 @@ fn check_concurrency<'a>(
                 if from < previous {
                     return Err(error::concurrency_violation(format!(
                         "overlapping bookings for {key:?}"
+                    )));
+                }
+                let segment = TimeInterval {
+                    start_s: from,
+                    end_s: b.end_s,
+                };
+                if windows.is_some_and(|w| intervals::open_seconds(w, segment) > 0) {
+                    return Err(error::concurrency_violation(format!(
+                        "booking for {key:?} overlaps a pin window on {:?}",
+                        op.target
                     )));
                 }
                 previous = b.end_s;
@@ -3048,38 +3081,91 @@ mod tests {
         }
     }
 
-    #[test]
-    fn finite_pin_holds_only_its_bookings() -> Result<(), SchedError> {
+    fn job_in_frozen_gap() -> (SchedulingSnapshot, SchedulingResult) {
+        use BookingPhase::{Run, Setup};
         let (mut s, mut r) = finite_jobs();
-        let id = s.resources[0].id.clone();
-        let first = PinnedBooking {
-            req_line_number: 1,
-            resource_id: id,
-            phase: BookingPhase::Run,
-            quantity: 1,
-            start_s: SchedTime(0),
-            end_s: SchedTime(3),
-        };
-        let last = PinnedBooking {
-            start_s: SchedTime(6),
-            end_s: SchedTime(7),
-            ..first.clone()
-        };
-        s.orders[0].operations[0].pin = Some(PinnedState::FrozenSchedule {
-            start_s: SchedTime(0),
-            end_s: SchedTime(7),
-            bookings: vec![first, last],
-        });
+        let id = &s.resources[0].id;
+        s.orders[0].operations[0].pin = Some(freeze(id, &[(Setup, 0, 2), (Run, 5, 8)]));
+        let target = &r.bookings[0].target;
+        let a = &r.operations[0].op_key;
+        let b = &r.operations[1].op_key;
+        r.bookings = vec![
+            booking(a, target, Setup, 0, 2),
+            booking(a, target, Run, 5, 8),
+            booking(b, target, Run, 2, 5),
+        ];
+        r.operations = vec![scheduled(a, 0, 8, 2, 3), scheduled(b, 2, 5, 0, 3)];
         r.operations[0].status = OperationScheduleStatus::Pinned;
-        r.operations[0].scheduled_end_s = Some(SchedTime(7));
-        r.operations[0].run_seconds = 4;
+        (s, r)
+    }
+
+    #[test]
+    fn finite_pin_holds_the_gap_between_setup_and_run() {
+        let (s, r) = job_in_frozen_gap();
+        assert!(verify_schedule(&s, &r).is_err_and(|e| e.is_concurrency_violation()));
+    }
+
+    #[test]
+    fn finite_job_can_start_at_pin_end() -> Result<(), SchedError> {
+        let (s, mut r) = job_in_frozen_gap();
+        r.operations[1] = scheduled(&r.operations[1].op_key, 8, 11, 0, 3);
+        r.bookings[2].start_s = SchedTime(8);
+        r.bookings[2].end_s = SchedTime(11);
+        verify_schedule(&s, &r)
+    }
+
+    #[test]
+    fn infinite_job_can_use_the_gap_between_frozen_bookings() -> Result<(), SchedError> {
+        let (mut s, r) = job_in_frozen_gap();
+        s.config.capacity_mode = CapacityMode::Infinite;
+        verify_schedule(&s, &r)
+    }
+
+    #[test]
+    fn finite_pins_can_interleave_without_overlapping_bookings() -> Result<(), SchedError> {
+        use BookingPhase::{Run, Setup};
+        let (mut s, mut r) = job_in_frozen_gap();
+        s.orders[1].operations[0].pin =
+            Some(freeze(&s.resources[0].id, &[(Setup, 2, 5), (Run, 8, 10)]));
+        r.operations[1] = scheduled(&r.operations[1].op_key, 2, 10, 3, 2);
+        r.operations[1].status = OperationScheduleStatus::Pinned;
+        r.bookings[2].phase = Setup;
         r.bookings.push(booking(
-            &r.operations[0].op_key,
+            &r.operations[1].op_key,
             &r.bookings[0].target,
-            BookingPhase::Run,
-            6,
-            7,
+            Run,
+            8,
+            10,
         ));
+        verify_schedule(&s, &r)
+    }
+
+    #[test]
+    fn finite_frozen_pin_with_past_setup_holds_from_zero() {
+        use BookingPhase::{Run, Setup};
+        let (mut s, mut r) = finite_jobs();
+        s.orders[1].operations[0].pin =
+            Some(freeze(&s.resources[0].id, &[(Setup, -2, 0), (Run, 3, 6)]));
+        r.operations[1] = scheduled(&r.operations[1].op_key, -2, 6, 2, 3);
+        r.operations[1].status = OperationScheduleStatus::Pinned;
+        r.bookings.push(booking(
+            &r.operations[1].op_key,
+            &r.bookings[0].target,
+            Setup,
+            -2,
+            0,
+        ));
+        // The unpinned job fills [0, 3) before the pin resumes.
+        assert!(verify_schedule(&s, &r).is_err_and(|e| e.is_concurrency_violation()));
+    }
+
+    #[test]
+    fn finite_completed_pin_leaves_the_resource_free_at_zero() -> Result<(), SchedError> {
+        let (mut s, mut r) = finite_jobs();
+        s.orders[1].operations[0].pin = Some(in_progress(&s.resources[0].id, -3, 3));
+        r.operations[1] = scheduled(&r.operations[1].op_key, -3, 0, 0, 0);
+        r.operations[1].status = OperationScheduleStatus::Pinned;
+        r.bookings.truncate(1);
         verify_schedule(&s, &r)
     }
 
