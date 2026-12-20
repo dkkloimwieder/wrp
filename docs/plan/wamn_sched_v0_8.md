@@ -105,7 +105,7 @@ into UTC [start_at, end_at) intervals      SchedError>                      expl
     | Order or route tables | Order failures |
     | --- | --- |
     | `work_order`, `work_order_operation` | The order or operation unit falls outside the quantity family of the item. The extractor cannot decode `work_order.required_completion_at` or `work_order_operation.planned_start_at`. |
-    | `mrp_firm_planned_order`, `mrp_planned_order` | Each advisory order inherits faults in its BOM route. |
+    | `mrp_firm_planned_order`, `mrp_planned_order` | `release_date`, `receipt_date` or `quantity` is not finite. The stored row then uses no earliest start, the horizon end or quantity 0. An order without operations gets a run warning instead of a message. Each advisory order inherits faults in its BOM route. |
     | `bom_operation`, `work_order_operation` | Setup time is negative, nonfinite or outside the supported range. Without `fixed_run_s`, the run rate is missing, invalid or nonpositive after truncation to six decimal places. |
     | `sched_bom_operation_policy`, `sched_work_order_operation_policy` | `fixed_run_s`, `queue_s`, `move_s` or `wait_s` is negative. |
     | `sched_bom_operation_resource_req`, `sched_work_order_operation_resource_req` | A quantity falls outside the `u32` range, or a line specifies an unknown phase or assignment policy. A running operation lacks a primary requirement. |

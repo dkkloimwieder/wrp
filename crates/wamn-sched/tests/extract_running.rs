@@ -53,6 +53,52 @@ fn lock(resource: Uuid, complete: bool, setup: u64, run: u64) -> LockedState {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn fail_fast_checks_later_operations_before_locking_running_work(pool: PgPool) -> TestResult {
+    let (f, op, cal, _) = job(&pool).await?;
+    let resource = center(&f, cal).await?;
+    sqlx::query(
+        "INSERT INTO sched_work_order_operation_resource_req
+             (id, work_order_operation_id, line_number, resource_id, is_primary)
+         VALUES (uuidv7(), $1, 1, $2, false)",
+    )
+    .bind(op)
+    .bind(resource)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO work_order_operation
+             (work_order_id, line_number, number, type_id, status_id, work_center_id)
+         SELECT work_order_id, 20, 'later', type_id, status_id, work_center_id
+         FROM work_order_operation WHERE id = $1",
+    )
+    .bind(op)
+    .execute(&pool)
+    .await?;
+    let mut options = SchedFixture { base: &f }.options();
+    options.fail_fast = true;
+    let err = extract(&pool, &options)
+        .await
+        .err()
+        .ok_or("expected extraction to fail")?;
+    assert!(
+        err.is_invalid_duration() && err.to_string().contains("later"),
+        "{err}"
+    );
+    sqlx::query("UPDATE work_order_operation SET run_rate = 1 WHERE number = 'later'")
+        .execute(&pool)
+        .await?;
+    let err = extract(&pool, &options)
+        .await
+        .err()
+        .ok_or("expected extraction to fail")?;
+    assert_eq!(
+        err.to_string(),
+        "unknown primary requirement for operation test-WO-10"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn first_setup_event_in_the_execution_splits_elapsed_work(pool: PgPool) -> TestResult {
     let (f, _, cal, exec) = job(&pool).await?;
     let resource = center(&f, cal).await?;

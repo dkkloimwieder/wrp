@@ -8,7 +8,7 @@ use sched_core::{OrderRef, SchedOrder};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::{Clock, Extracted, Faults, Orders, operations::Routes};
+use super::{Clock, Extracted, Faults, InvalidDataMessage, Orders, operations::Routes};
 use crate::{Error, convert::key};
 
 #[derive(sqlx::FromRow)]
@@ -20,11 +20,15 @@ struct Advisory {
     item_number: String,
     site_number: String,
     pool_number: String,
-    release_date: NaiveDate,
-    receipt_date: NaiveDate,
-    earliest_start_at: DateTime<Utc>,
-    due_at: DateTime<Utc>,
-    quantity: Decimal,
+    release_date: Option<NaiveDate>,
+    receipt_date: Option<NaiveDate>,
+    earliest_start_at: Option<DateTime<Utc>>,
+    due_at: Option<DateTime<Utc>>,
+    quantity: Option<Decimal>,
+    raw_release_date: String,
+    raw_receipt_date: String,
+    raw_quantity: String,
+    occurrence: i64,
     bom_revision_id: Uuid,
 }
 
@@ -36,28 +40,45 @@ pub(super) async fn load(
     orders: &mut Orders,
     data: &mut Extracted,
 ) -> Result<(), Error> {
+    // Rank splits separately so fail_fast still decodes headers in the original order.
     let rows = sqlx::query_as::<_, Advisory>(
         "WITH advisory AS (
              SELECT 'firm_planned_order' AS order_type, id, item_id, site_location_id, demand_pool_id,
-                    release_date, receipt_date, quantity, bom_revision_id
-             FROM mrp_firm_planned_order WHERE status = 'firmed' AND order_type = 'work'
+                    release_date, receipt_date, quantity, bom_revision_id,
+                    (SELECT p.split_index FROM mrp_planned_order p
+                     WHERE p.mrp_run_id = f.origin_run_id AND p.id = f.origin_planned_order_id) AS split_index
+             FROM mrp_firm_planned_order f WHERE status = 'firmed' AND order_type = 'work'
              UNION ALL
              SELECT 'planned', id, item_id, site_location_id, demand_pool_id,
-                    release_date, receipt_date, quantity, bom_revision_id
+                    release_date, receipt_date, quantity, bom_revision_id, split_index
              FROM mrp_planned_order p
              WHERE mrp_run_id = $1 AND order_type = 'work'
                AND NOT EXISTS (SELECT 1 FROM mrp_firm_planned_order c
                                WHERE c.origin_run_id = p.mrp_run_id AND c.origin_planned_order_id = p.id)
+         ), headers AS (
+             SELECT order_type, id, item_id, site_location_id, demand_pool_id, bom_revision_id, split_index,
+                    CASE WHEN $3 OR isfinite(release_date) THEN release_date END AS release_date,
+                    CASE WHEN $3 OR isfinite(receipt_date) THEN receipt_date END AS receipt_date,
+                    CASE WHEN $3 OR abs(quantity) < 'Infinity' THEN quantity END AS quantity,
+                    release_date::text AS raw_release_date, receipt_date::text AS raw_receipt_date,
+                    quantity::text AS raw_quantity
+             FROM advisory
          )
          SELECT a.*, i.number AS item_number, l.number AS site_number, p.number AS pool_number,
+                row_number() OVER (
+                    PARTITION BY a.order_type, i.number || '/' || l.number || '/' || p.number,
+                                 a.raw_release_date, a.raw_receipt_date, a.raw_quantity
+                    ORDER BY a.split_index, a.id
+                ) AS occurrence,
                 a.release_date::timestamp AT TIME ZONE $2::text AS earliest_start_at,
                 a.receipt_date::timestamp AT TIME ZONE $2::text AS due_at
-         FROM advisory a JOIN item i ON i.id = a.item_id
+         FROM headers a JOIN item i ON i.id = a.item_id
          JOIN location l ON l.id = a.site_location_id
          JOIN demand_pool p ON p.id = a.demand_pool_id ORDER BY a.order_type, a.id",
     )
     .bind(mrp_run_id)
     .bind(&data.planning_timezone)
+    .bind(orders.fail_fast)
     .fetch_all(&mut *db)
     .await?;
 
@@ -84,55 +105,83 @@ pub(super) async fn load(
             .or_insert_with(Vec::new)
             .push(step);
     }
-    let mut counts = BTreeMap::new();
     for row in rows {
+        let (order_ref, table) = if row.order_type == "firm_planned_order" {
+            (
+                OrderRef::FirmPlannedOrder(key(row.id)),
+                "mrp_firm_planned_order",
+            )
+        } else {
+            (OrderRef::PlannedOrder(key(row.id)), "mrp_planned_order")
+        };
+        let mut messages = Vec::new();
+        let mut invalid = |column: &str, raw: String, value_type: &str| {
+            messages.push(InvalidDataMessage {
+                reason: format!("{table}.{column} is {raw}. It must be a finite {value_type}."),
+                resource_id: None,
+            });
+            raw
+        };
+        let release_date = row
+            .release_date
+            .map(|d| d.to_string())
+            .unwrap_or_else(|| invalid("release_date", row.raw_release_date, "date"));
+        let receipt_date = row
+            .receipt_date
+            .map(|d| d.to_string())
+            .unwrap_or_else(|| invalid("receipt_date", row.raw_receipt_date, "date"));
+        let quantity_text = row
+            .quantity
+            .map(|q| q.normalize().to_string())
+            .unwrap_or_else(|| invalid("quantity", row.raw_quantity, "quantity"));
         let mut durable_key = format!(
-            "{}:{}/{}/{}/{}/{}/{}",
-            row.order_type,
-            row.item_number,
-            row.site_number,
-            row.pool_number,
-            row.release_date,
-            row.receipt_date,
-            row.quantity.normalize()
+            "{}:{}/{}/{}/{release_date}/{receipt_date}/{quantity_text}",
+            row.order_type, row.item_number, row.site_number, row.pool_number
         );
-        let count = counts.entry(durable_key.clone()).or_insert(0_u64);
-        *count = count
-            .checked_add(1)
-            .ok_or_else(|| crate::error::quantity(&durable_key))?;
-        if *count > 1 {
-            durable_key = format!("{durable_key}#{count}");
+        if row.occurrence > 1 {
+            durable_key = format!("{durable_key}#{}", row.occurrence);
         }
         let mut faults = Faults {
             fail_fast: orders.fail_fast,
             ..Faults::default()
         };
-        let mut operations = Vec::new();
-        if let Some(steps) = by_revision.get(&row.bom_revision_id) {
-            for step in steps {
-                faults.line_number = step.try_get("line_number")?;
-                operations.push(routes.operation(
-                    step,
-                    &durable_key,
-                    row.quantity,
-                    None,
-                    &mut faults,
-                )?);
+        let steps = by_revision
+            .get(&row.bom_revision_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if !messages.is_empty() {
+            if let Some(first) = steps.first() {
+                faults.line_number = first.try_get("line_number")?;
+            } else {
+                for message in &messages {
+                    data.warnings
+                        .push(format!("{durable_key}: {}", message.reason));
+                }
             }
+            faults.messages.insert(faults.line_number, messages);
+        }
+        let quantity = row.quantity.unwrap_or_default();
+        let mut operations = Vec::new();
+        for step in steps {
+            faults.line_number = step.try_get("line_number")?;
+            operations.push(routes.operation(step, &durable_key, quantity, None, &mut faults)?);
         }
         let order = SchedOrder {
-            order_ref: if row.order_type == "firm_planned_order" {
-                OrderRef::FirmPlannedOrder(key(row.id))
-            } else {
-                OrderRef::PlannedOrder(key(row.id))
-            },
+            order_ref,
             durable_key,
             site_location_id: key(row.site_location_id),
             item_id: key(row.item_id),
-            quantity: row.quantity,
+            quantity,
             priority: 0,
-            earliest_start_at: Some(clock.to_sched(row.earliest_start_at)?),
-            due_at: clock.to_sched(row.due_at)?,
+            earliest_start_at: row
+                .earliest_start_at
+                .map(|at| clock.to_sched(at))
+                .transpose()?,
+            due_at: row
+                .due_at
+                .map(|at| clock.to_sched(at))
+                .transpose()?
+                .unwrap_or(data.snapshot.config.horizon_end_at),
             operations,
         };
         orders.push(order, faults, data)?;

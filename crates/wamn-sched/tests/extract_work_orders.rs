@@ -227,6 +227,40 @@ async fn bad_duration_and_missing_resource_identify_operation(pool: PgPool) -> T
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn fractional_completions_leave_one_millionth_of_a_case(pool: PgPool) -> TestResult {
+    let (f, _, op) = job(&pool).await?;
+    SchedFixture { base: &f }
+        .group("group", Some(f.site.work_center))
+        .await?;
+    sqlx::query("UPDATE work_order_operation SET uom_id = $1, quantity = 1")
+        .bind(f.case)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "WITH e AS (INSERT INTO production_execution (number, site_location_id)
+                   VALUES ('run', $1) RETURNING id)
+         INSERT INTO production_execution_operation
+             (production_execution_id, line_number, number, work_order_operation_id,
+              work_center_id, completed_quantity, uom_id)
+         SELECT e.id, i, 'run-' || i, $2, $3, 0.999999, $4
+         FROM e CROSS JOIN generate_series(1, 12) i ORDER BY i",
+    )
+    .bind(f.site.id)
+    .bind(op)
+    .bind(f.site.work_center)
+    .bind(f.uom)
+    .execute(&pool)
+    .await?;
+    let data = read(&f).await?;
+    assert_eq!(data.snapshot.orders.len(), 1);
+    assert_eq!(
+        data.snapshot.orders[0].operations[0].remaining_qty,
+        Decimal::new(1, 6)
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn progress_is_measured_in_the_operation_unit(pool: PgPool) -> TestResult {
     let (f, _, op) = job(&pool).await?;
     SchedFixture { base: &f }
@@ -238,10 +272,10 @@ async fn progress_is_measured_in_the_operation_unit(pool: PgPool) -> TestResult 
         .await?;
     let data = read(&f).await?;
     assert_eq!(data.work_order_inputs.len(), 1);
-    // 36 each = 3 cases. Built 5 / 12 rounds up to 0.416667 cases.
+    // The balance of 31 each rounds up to 2.583334 cases.
     assert_eq!(
         data.snapshot.orders[0].operations[0].remaining_qty,
-        Decimal::new(2_583_333, 6)
+        Decimal::new(2_583_334, 6)
     );
     sqlx::query(
         "WITH e AS (INSERT INTO production_execution (number, site_location_id)

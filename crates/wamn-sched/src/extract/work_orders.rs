@@ -39,8 +39,8 @@ pub(crate) async fn open_steps(
     db: &mut PgConnection,
     operations: Option<&[Uuid]>,
 ) -> sqlx::Result<Vec<PgRow>> {
-    // Convert targets, builds and completions alike. Divide in millionths
-    // with an exact remainder so a tiny fraction always rounds up.
+    // Subtract in base units. Divide only the balance in millionths so
+    // even a tiny remainder rounds up without rounding each completion.
     sqlx::query(
         "WITH steps AS (
              SELECT w.id AS work_order_id, w.number, w.item_id, w.site_location_id, w.quantity,
@@ -79,13 +79,9 @@ pub(crate) async fn open_steps(
              SELECT a.work_operation_id, a.quantity_type,
                     a.quantity_type <> 'completed' OR a.source IS NULL
                         OR u.uom_type_id = s.uom_type_id AS valid_execution,
-                    CASE WHEN a.source IS NULL OR a.source = s.unit THEN a.qty
-                         ELSE (div(n, t.conversion_rate) + sign(mod(n, t.conversion_rate)))
-                              * 0.000001 END AS qty
+                    a.qty * u.conversion_rate AS qty
              FROM amounts a JOIN steps s USING (work_operation_id)
              JOIN unit_of_measure u ON u.id = coalesce(a.source, s.unit)
-             JOIN unit_of_measure t ON t.id = s.unit
-             CROSS JOIN LATERAL (SELECT a.qty * u.conversion_rate * 1000000 AS n) scaled
          ), progress AS (
              SELECT work_operation_id, bool_and(valid_execution) AS valid_execution,
                     greatest(0, max(qty) FILTER (WHERE quantity_type = 'target')
@@ -93,7 +89,11 @@ pub(crate) async fn open_steps(
                                    sum(qty) FILTER (WHERE quantity_type = 'completed'))) AS remaining
              FROM converted GROUP BY work_operation_id
          )
-         SELECT s.*, p.valid_execution, p.remaining FROM steps s JOIN progress p USING (work_operation_id)
+         SELECT s.*, p.valid_execution,
+                (div(n, t.conversion_rate) + sign(mod(n, t.conversion_rate))) * 0.000001 AS remaining
+         FROM steps s JOIN progress p USING (work_operation_id)
+         JOIN unit_of_measure t ON t.id = s.unit
+         CROSS JOIN LATERAL (SELECT p.remaining * 1000000 AS n) scaled
          ORDER BY s.work_order_id, s.line_number",
     )
     .bind(operations)
@@ -176,7 +176,7 @@ pub(super) async fn load(
         };
         let start = timestamp(&row, clock, "planned_start_at", faults)?;
         let operation = routes.operation(&row, &order.durable_key, remaining, start, faults)?;
-        if running && !operation.requirements.iter().any(|r| r.is_primary) {
+        if running && !orders.fail_fast && !operation.requirements.iter().any(|r| r.is_primary) {
             let table = routes.requirement_table(step);
             let lines = operation
                 .requirements
