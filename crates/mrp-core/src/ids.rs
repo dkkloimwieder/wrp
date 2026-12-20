@@ -95,7 +95,7 @@ pub enum SupplyRef {
 /// Only the last two variants are generated during planning. Their keys are
 /// resolved to planned order UUIDs when writing the requirement ledger.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "demand_type", content = "demand_id", rename_all = "snake_case")]
+#[serde(tag = "type", content = "id", rename_all = "snake_case")]
 pub enum DemandRef {
     /// Open sales line balance outside specific releases.
     SalesOrderLine(ExtKey),
@@ -117,11 +117,7 @@ pub enum DemandRef {
 
 /// Supply whose availability depends on the coverage of a requirement.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(
-    tag = "enables_supply_type",
-    content = "enables_supply_id",
-    rename_all = "snake_case"
-)]
+#[serde(tag = "type", content = "id", rename_all = "snake_case")]
 pub enum EnabledSupply {
     /// Existing job consuming the input.
     WorkOrder(ExtKey),

@@ -10,24 +10,26 @@ use mrp_core::{
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{Code, Message, Need, Order, Peg, lookup};
+use super::{Code, Message, Need, Order, Peg, Supply, lookup};
 use crate::{
     Error, error,
     extract::{key, node},
 };
 
 struct LocalIds {
-    orders: BTreeMap<Uuid, PlannedOrderId>,
+    orders: BTreeMap<Uuid, (PlannedOrderId, OrderType)>,
+    supplies: BTreeMap<Uuid, SupplyRef>,
     needs: BTreeMap<Uuid, ReqId>,
 }
 
 impl LocalIds {
     fn order(&self, r: Order) -> Result<PlannedOrder, Error> {
+        let (id, order_type) = lookup(&self.orders, r.id)?;
         Ok(PlannedOrder {
-            id: lookup(&self.orders, r.id)?,
+            id,
             node: node(r.item_id, r.site_location_id, r.demand_pool_id),
             item_source_id: key(r.item_source_id),
-            order_type: OrderType::parse(&r.order_type)?,
+            order_type,
             intercompany: r.intercompany,
             vendor_id: r.vendor_id.map(key),
             src_site_location_id: r.src_site_location_id.map(key),
@@ -46,33 +48,86 @@ impl LocalIds {
         })
     }
 
-    fn need(&self, r: Need) -> Result<Requirement, Error> {
-        let id = r.demand_id;
-        let demand = match r.demand_type.as_str() {
-            "sales_order_line" => DemandRef::SalesOrderLine(key(id)),
-            "sales_order_line_release" => DemandRef::SalesOrderLineRelease(key(id)),
-            "forecast" => DemandRef::Forecast(key(id)),
-            "work_order_operation_line" => DemandRef::WorkOrderOperationLine(key(id)),
-            "transfer_order_line" => DemandRef::TransferOrderLine(key(id)),
-            "firm_planned_order_line" => DemandRef::FirmPlannedOrderLine(key(id)),
-            "planned_work_order" => DemandRef::PlannedWorkOrder(lookup(&self.orders, id)?),
-            "planned_transfer_order" => DemandRef::PlannedTransferOrder(lookup(&self.orders, id)?),
-            other => return Err(error::unknown("demand type", other)),
+    fn supply(&self, r: Supply) -> Result<SupplyRef, Error> {
+        let supply_type = SupplyType::parse(&r.supply_type)?;
+        let missing = || error::invalid_result("missing supply key");
+        let source = match supply_type {
+            SupplyType::Inventory => {
+                return Ok(match r.inventory_id {
+                    Some(id) => SupplyRef::HardInventory {
+                        inventory_id: ExtKey(id),
+                    },
+                    None => SupplyRef::AggregatedInventory(node(
+                        r.item_id.ok_or_else(missing)?,
+                        r.site_location_id.ok_or_else(missing)?,
+                        r.demand_pool_id.ok_or_else(missing)?,
+                    )),
+                });
+            }
+            SupplyType::PlannedOrder => {
+                let (id, _) = lookup(&self.orders, r.planned_order_id.ok_or_else(missing)?)?;
+                return Ok(SupplyRef::Planned(id));
+            }
+            SupplyType::PurchaseOrderLine => r.purchase_order_line_id,
+            SupplyType::PurchaseOrderLineRelease => r.purchase_order_line_release_id,
+            SupplyType::WorkOrder => r.work_order_id,
+            SupplyType::TransferInTransit | SupplyType::TransferAwaitingDispatch => {
+                r.transfer_order_line_id
+            }
+            SupplyType::FirmPlannedOrder => r.firm_planned_order_id,
         };
-        let enables_supply = match (r.enables_supply_type.as_deref(), r.enables_supply_id) {
-            (None, None) => None,
-            (Some("work_order"), Some(id)) => Some(EnabledSupply::WorkOrder(key(id))),
-            (Some("transfer_awaiting_dispatch"), Some(id)) => {
-                Some(EnabledSupply::TransferAwaitingDispatch(key(id)))
-            }
-            (Some("firm_planned_order"), Some(id)) => {
-                Some(EnabledSupply::FirmPlannedOrder(key(id)))
-            }
-            (Some("planned_order"), Some(id)) => {
-                Some(EnabledSupply::PlannedOrder(lookup(&self.orders, id)?))
-            }
+        Ok(SupplyRef::External {
+            supply_type,
+            id: key(source.ok_or_else(missing)?),
+        })
+    }
+
+    fn enabled(&self, id: Uuid) -> Result<EnabledSupply, Error> {
+        Ok(match lookup(&self.supplies, id)? {
+            SupplyRef::External {
+                supply_type: SupplyType::WorkOrder,
+                id,
+            } => EnabledSupply::WorkOrder(id),
+            SupplyRef::External {
+                supply_type: SupplyType::TransferAwaitingDispatch,
+                id,
+            } => EnabledSupply::TransferAwaitingDispatch(id),
+            SupplyRef::External {
+                supply_type: SupplyType::FirmPlannedOrder,
+                id,
+            } => EnabledSupply::FirmPlannedOrder(id),
+            SupplyRef::Planned(id) => EnabledSupply::PlannedOrder(id),
             _ => return Err(error::invalid_result("invalid enabled supply reference")),
+        })
+    }
+
+    fn need(&self, r: Need) -> Result<Requirement, Error> {
+        let demand = if let Some(id) = r.demand_sales_order_line_id {
+            DemandRef::SalesOrderLine(key(id))
+        } else if let Some(id) = r.demand_sales_order_line_release_id {
+            DemandRef::SalesOrderLineRelease(key(id))
+        } else if let Some(id) = r.demand_forecast_id {
+            DemandRef::Forecast(key(id))
+        } else if let Some(id) = r.demand_work_order_operation_line_id {
+            DemandRef::WorkOrderOperationLine(key(id))
+        } else if let Some(id) = r.demand_transfer_order_line_id {
+            DemandRef::TransferOrderLine(key(id))
+        } else if let Some(id) = r.demand_firm_planned_order_line_id {
+            DemandRef::FirmPlannedOrderLine(key(id))
+        } else if let Some(id) = r.demand_planned_order_id {
+            match lookup(&self.orders, id)? {
+                (id, OrderType::Work) => DemandRef::PlannedWorkOrder(id),
+                (id, OrderType::Transfer) => DemandRef::PlannedTransferOrder(id),
+                (_, OrderType::Purchase) => {
+                    return Err(error::invalid_result(
+                        "a planned purchase cannot create demand",
+                    ));
+                }
+            }
+        } else {
+            return Err(error::invalid_result("missing demand key"));
         };
+        let enables_supply = r.enables_supply_id.map(|id| self.enabled(id)).transpose()?;
         Ok(Requirement {
             id: lookup(&self.needs, r.id)?,
             node: node(r.item_id, r.site_location_id, r.demand_pool_id),
@@ -93,35 +148,12 @@ impl LocalIds {
         })
     }
 
-    fn peg(&self, r: Peg, needs: &BTreeMap<Uuid, Requirement>) -> Result<Pegging, Error> {
-        let requirement = needs
-            .get(&r.requirement_id)
-            .ok_or_else(|| error::invalid_result("missing pegged requirement"))?;
-        let supply = match (
-            SupplyType::parse(&r.supply_type)?,
-            r.supply_id,
-            r.supply_inventory_id,
-        ) {
-            (SupplyType::Inventory, None, None) => {
-                SupplyRef::AggregatedInventory(requirement.node.clone())
-            }
-            (SupplyType::Inventory, None, Some(id)) => SupplyRef::HardInventory {
-                inventory_id: ExtKey(id),
-            },
-            (SupplyType::PlannedOrder, Some(id), None) => {
-                SupplyRef::Planned(lookup(&self.orders, id)?)
-            }
-            (supply_type, Some(id), None) => SupplyRef::External {
-                supply_type,
-                id: key(id),
-            },
-            _ => return Err(error::invalid_result("invalid peg supply reference")),
-        };
+    fn peg(&self, r: Peg) -> Result<Pegging, Error> {
         Ok(Pegging {
-            requirement_id: requirement.id,
+            requirement_id: lookup(&self.needs, r.requirement_id)?,
             pegging_type: PeggingType::parse(&r.pegging_type)?,
             allocation_line_id: r.allocation_line_id.map(key),
-            supply,
+            supply: lookup(&self.supplies, r.supply_id)?,
             effective_avail_date: r.effective_avail_date,
             supply_uncertain: r.supply_uncertain,
             pegged_qty: r.pegged_qty,
@@ -130,17 +162,30 @@ impl LocalIds {
     }
 
     fn message(&self, r: Message) -> Result<ActionMessage, Error> {
-        let target = match (r.target_type.as_str(), r.target_id) {
-            ("node", None) => ActionTarget::Node,
-            ("requirement", Some(id)) => ActionTarget::Requirement(lookup(&self.needs, id)?),
-            ("purchase_order_line", Some(id)) => ActionTarget::PurchaseOrderLine(key(id)),
-            ("purchase_order_line_release", Some(id)) => {
-                ActionTarget::PurchaseOrderLineRelease(key(id))
-            }
-            ("work_order", Some(id)) => ActionTarget::WorkOrder(key(id)),
-            ("transfer_order_line", Some(id)) => ActionTarget::TransferOrderLine(key(id)),
-            ("firm_planned_order", Some(id)) => ActionTarget::FirmPlannedOrder(key(id)),
-            ("planned_order", Some(id)) => ActionTarget::PlannedOrder(lookup(&self.orders, id)?),
+        let target = match (r.requirement_id, r.supply_id) {
+            (None, None) => ActionTarget::ItemSitePool,
+            (Some(id), None) => ActionTarget::Requirement(lookup(&self.needs, id)?),
+            (None, Some(id)) => match lookup(&self.supplies, id)? {
+                SupplyRef::Planned(id) => ActionTarget::PlannedOrder(id),
+                SupplyRef::External { supply_type, id } => match supply_type {
+                    SupplyType::PurchaseOrderLine => ActionTarget::PurchaseOrderLine(id),
+                    SupplyType::PurchaseOrderLineRelease => {
+                        ActionTarget::PurchaseOrderLineRelease(id)
+                    }
+                    SupplyType::WorkOrder => ActionTarget::WorkOrder(id),
+                    SupplyType::TransferInTransit => ActionTarget::TransferInTransit(id),
+                    SupplyType::TransferAwaitingDispatch => {
+                        ActionTarget::TransferAwaitingDispatch(id)
+                    }
+                    SupplyType::FirmPlannedOrder => ActionTarget::FirmPlannedOrder(id),
+                    _ => return Err(error::invalid_result("invalid external target")),
+                },
+                _ => {
+                    return Err(error::invalid_result(
+                        "inventory cannot be a message target",
+                    ));
+                }
+            },
             _ => return Err(error::invalid_result("invalid action target")),
         };
         Ok(ActionMessage {
@@ -179,27 +224,28 @@ pub async fn load_run(pool: &PgPool, run: Uuid) -> Result<PlanningResult, Error>
         return Err(error::unknown_run(run));
     }
     let orders = Order::load(&mut tx, run).await?;
+    let supplies = Supply::load(&mut tx, run).await?;
     let needs = Need::load(&mut tx, run).await?;
     let pegs = Peg::load(&mut tx, run).await?;
     let messages = Message::load(&mut tx, run).await?;
     tx.commit().await?;
 
-    let ids = LocalIds {
+    let mut ids = LocalIds {
+        supplies: BTreeMap::new(),
         orders: orders
             .iter()
             .zip(1..)
-            .map(|(r, n)| (r.id, PlannedOrderId(n)))
-            .collect(),
+            .map(|(r, n)| Ok((r.id, (PlannedOrderId(n), OrderType::parse(&r.order_type)?))))
+            .collect::<Result<_, Error>>()?,
         needs: needs
             .iter()
             .zip(1..)
             .map(|(r, n)| (r.id, ReqId(n)))
             .collect(),
     };
-    let requirements = needs
-        .into_iter()
-        .map(|r| Ok((r.id, ids.need(r)?)))
-        .collect::<Result<BTreeMap<_, _>, Error>>()?;
+    for row in supplies {
+        ids.supplies.insert(row.id, ids.supply(row)?);
+    }
     Ok(PlanningResult {
         planned_orders: orders
             .into_iter()
@@ -207,9 +253,12 @@ pub async fn load_run(pool: &PgPool, run: Uuid) -> Result<PlanningResult, Error>
             .collect::<Result<_, _>>()?,
         peggings: pegs
             .into_iter()
-            .map(|r| ids.peg(r, &requirements))
+            .map(|r| ids.peg(r))
             .collect::<Result<_, _>>()?,
-        requirements: requirements.into_values().collect(),
+        requirements: needs
+            .into_iter()
+            .map(|r| ids.need(r))
+            .collect::<Result<_, _>>()?,
         actions: messages
             .into_iter()
             .map(|r| ids.message(r))

@@ -85,9 +85,8 @@ pub(crate) fn receipt_target(receipt: &SupplyOccurrence) -> ActionTarget {
         SupplyType::PurchaseOrderLine => ActionTarget::PurchaseOrderLine(id),
         SupplyType::PurchaseOrderLineRelease => ActionTarget::PurchaseOrderLineRelease(id),
         SupplyType::WorkOrder => ActionTarget::WorkOrder(id),
-        SupplyType::TransferInTransit | SupplyType::TransferAwaitingDispatch => {
-            ActionTarget::TransferOrderLine(id)
-        }
+        SupplyType::TransferInTransit => ActionTarget::TransferInTransit(id),
+        SupplyType::TransferAwaitingDispatch => ActionTarget::TransferAwaitingDispatch(id),
         SupplyType::FirmPlannedOrder => ActionTarget::FirmPlannedOrder(id),
         SupplyType::Inventory | SupplyType::PlannedOrder => {
             unreachable!("invalid type for a validated receipt {receipt:?}")
@@ -365,8 +364,8 @@ mod tests {
             ActionTarget::PurchaseOrderLine(id(po)),
             ActionTarget::PurchaseOrderLineRelease(id(release)),
             ActionTarget::WorkOrder(id(job)),
-            ActionTarget::TransferOrderLine(id(transit)),
-            ActionTarget::TransferOrderLine(id(dispatch)),
+            ActionTarget::TransferInTransit(id(transit)),
+            ActionTarget::TransferAwaitingDispatch(id(dispatch)),
             ActionTarget::FirmPlannedOrder(id(firm)),
         ];
         assert_eq!(result.actions.len(), targets.len());

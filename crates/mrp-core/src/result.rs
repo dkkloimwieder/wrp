@@ -68,10 +68,10 @@ pub enum PeggingType {
 
 /// Subject of an action message with the key required by its target type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "target_type", content = "target_id", rename_all = "snake_case")]
+#[serde(tag = "type", content = "id", rename_all = "snake_case")]
 pub enum ActionTarget {
     /// The message's item, site and pool, without a separate target ID.
-    Node,
+    ItemSitePool,
     /// Requirement in this run.
     Requirement(ReqId),
     /// Existing purchase line.
@@ -80,8 +80,10 @@ pub enum ActionTarget {
     PurchaseOrderLineRelease(ExtKey),
     /// Existing work order.
     WorkOrder(ExtKey),
-    /// Transfer line covering either leg.
-    TransferOrderLine(ExtKey),
+    /// Transfer quantity already in transit.
+    TransferInTransit(ExtKey),
+    /// Transfer quantity still at the origin.
+    TransferAwaitingDispatch(ExtKey),
     /// Firm planned order.
     FirmPlannedOrder(ExtKey),
     /// Planned order in this run.

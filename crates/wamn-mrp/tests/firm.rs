@@ -159,9 +159,11 @@ async fn first_firming_freezes_the_make_lot_and_retry_changes_nothing(pool: PgPo
             .await?;
     assert!(projected > day(10));
     let inputs: Vec<Line> = sqlx::query_as(
-        "SELECT 'component' AS line_type, item_id, site_location_id, demand_pool_id,
-                bom_operation_line_id, required_qty AS quantity, need_date
-         FROM mrp_requirement WHERE demand_type = 'planned_work_order' AND demand_id = $1",
+        "SELECT 'component' AS line_type, r.item_id, r.site_location_id, r.demand_pool_id,
+                r.bom_operation_line_id, r.required_qty AS quantity, r.need_date
+         FROM mrp_requirement r JOIN mrp_planned_order o
+           ON o.mrp_run_id = r.mrp_run_id AND o.id = r.demand_planned_order_id
+         WHERE o.order_type = 'work' AND o.id = $1",
     )
     .bind(id)
     .fetch_all(&pool)
@@ -192,7 +194,9 @@ async fn first_firming_freezes_the_make_lot_and_retry_changes_nothing(pool: PgPo
             receipt_date: day(9),
             available_date: day(10),
             status: "firmed".into(),
-            converted_order_id: None,
+            converted_purchase_order_id: None,
+            converted_work_order_id: None,
+            converted_transfer_order_id: None,
             created: true,
         }
     );
@@ -401,7 +405,9 @@ async fn empty_phantom_revision_adds_no_kit_line(pool: PgPool) -> TestResult {
     let run_id = published(&pool).await?;
     let id = planned_order(&pool, run_id, a.product).await?;
     let kits: Decimal = sqlx::query_scalar(
-        "SELECT required_qty FROM mrp_requirement WHERE enables_supply_id = $1 AND item_id = $2",
+        "SELECT required_qty FROM mrp_requirement r JOIN mrp_supply s
+           ON s.mrp_run_id = r.mrp_run_id AND s.id = r.enables_supply_id
+         WHERE s.planned_order_id = $1 AND r.item_id = $2",
     )
     .bind(id)
     .bind(kit)
@@ -535,12 +541,16 @@ async fn retries_return_cancelled_and_converted_claims_unchanged(pool: PgPool) -
     let run_id = published(&pool).await?;
     for (item, status, order) in [
         (a.product, "cancelled", None),
-        (a.motor, "converted", Some(Uuid::now_v7())),
+        (
+            a.motor,
+            "converted",
+            Some(a.f.purchase_order("converted").await?),
+        ),
     ] {
         let id = planned_order(&pool, run_id, item).await?;
         let first = firm_planned_order(&pool, id).await?;
         sqlx::query(
-            "UPDATE mrp_firm_planned_order SET status = $1, converted_order_id = $2 WHERE id = $3",
+            "UPDATE mrp_firm_planned_order SET status = $1, converted_purchase_order_id = $2 WHERE id = $3",
         )
         .bind(status)
         .bind(order)
@@ -551,7 +561,7 @@ async fn retries_return_cancelled_and_converted_claims_unchanged(pool: PgPool) -
         assert_eq!(retry.id, first.id);
         assert!(!retry.created);
         assert_eq!(retry.status, status);
-        assert_eq!(retry.converted_order_id, order);
+        assert_eq!(retry.converted_purchase_order_id, order);
     }
     assert_eq!(totals(&pool).await?, (2, 2, 1));
     Ok(())

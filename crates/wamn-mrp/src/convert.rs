@@ -81,7 +81,9 @@ pub async fn convert_firm_planned_order(
     .fetch_one(&mut *tx)
     .await?;
     let (order_type, status, converted): (String, String, Option<Uuid>) = sqlx::query_as(
-        "SELECT order_type, status, converted_order_id FROM mrp_firm_planned_order
+        "SELECT order_type, status,
+                coalesce(converted_purchase_order_id, converted_work_order_id, converted_transfer_order_id)
+         FROM mrp_firm_planned_order
          WHERE id = $1 FOR UPDATE",
     )
     .bind(firm_planned_order_id)
@@ -133,7 +135,10 @@ pub async fn convert_firm_planned_order(
         ),
     };
     sqlx::query(
-        "UPDATE mrp_firm_planned_order SET status = 'converted', converted_order_id = $2
+        "UPDATE mrp_firm_planned_order SET status = 'converted',
+                converted_purchase_order_id = CASE WHEN order_type = 'purchase' THEN $2::uuid END,
+                converted_work_order_id = CASE WHEN order_type = 'work' THEN $2 END,
+                converted_transfer_order_id = CASE WHEN order_type = 'transfer' THEN $2 END
          WHERE id = $1 AND status = 'firmed' RETURNING id",
     )
     .bind(firm_planned_order_id)

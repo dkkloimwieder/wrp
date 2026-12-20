@@ -67,15 +67,29 @@ pub(super) async fn display(pool: &PgPool, requested: Option<Uuid>) -> Result<()
         "WITH pegs AS (
              SELECT requirement_id, sum(pegged_qty) FILTER (WHERE supply_uncertain) AS uncertain,
                     string_agg(DISTINCT supply_type, ', ' ORDER BY supply_type) AS supply
-             FROM mrp_pegging WHERE mrp_run_id = $1 GROUP BY requirement_id
+             FROM mrp_pegging g JOIN mrp_supply u ON u.mrp_run_id = g.mrp_run_id AND u.id = g.supply_id
+             WHERE g.mrp_run_id = $1 GROUP BY requirement_id
          )
-         SELECT r.id::text, r.demand_type, r.demand_id::text, i.number,
+         SELECT r.id::text, CASE
+                    WHEN r.demand_sales_order_line_id IS NOT NULL THEN 'sales_order_line'
+                    WHEN r.demand_sales_order_line_release_id IS NOT NULL THEN 'sales_order_line_release'
+                    WHEN r.demand_forecast_id IS NOT NULL THEN 'forecast'
+                    WHEN r.demand_work_order_operation_line_id IS NOT NULL THEN 'work_order_operation_line'
+                    WHEN r.demand_transfer_order_line_id IS NOT NULL THEN 'transfer_order_line'
+                    WHEN r.demand_firm_planned_order_line_id IS NOT NULL THEN 'firm_planned_order_line'
+                    ELSE 'planned_' || o.order_type || '_order'
+                END,
+                coalesce(r.demand_sales_order_line_id, r.demand_sales_order_line_release_id,
+                         r.demand_forecast_id, r.demand_work_order_operation_line_id,
+                         r.demand_transfer_order_line_id, r.demand_firm_planned_order_line_id,
+                         r.demand_planned_order_id)::text, i.number,
                 concat_ws(' ', s.number, s.name), d.number, r.need_date::text,
                 trim_scale(r.required_qty)::text, trim_scale(r.covered_on_time_qty)::text,
                 trim_scale(r.covered_late_qty)::text, trim_scale(coalesce(p.uncertain, 0))::text,
                 trim_scale(r.uncovered_qty)::text, CASE WHEN r.at_risk THEN 'yes' ELSE 'no' END,
                 coalesce(r.projected_coverage_date::text, 'unknown'), p.supply
          FROM mrp_requirement r JOIN item i ON i.id = r.item_id
+         LEFT JOIN mrp_planned_order o ON o.mrp_run_id = r.mrp_run_id AND o.id = r.demand_planned_order_id
          JOIN demand_pool d ON d.id = r.demand_pool_id
          JOIN location s ON s.id = r.site_location_id LEFT JOIN pegs p ON p.requirement_id = r.id
          WHERE r.mrp_run_id = $1 ORDER BY r.need_date, i.number, s.number, r.id",
@@ -83,20 +97,18 @@ pub(super) async fn display(pool: &PgPool, requested: Option<Uuid>) -> Result<()
     .bind(run)
     .fetch_all(&mut *tx)
     .await?;
-    // Keep the original display order even when the action names sort differently.
     let actions = sqlx::query(
-        "SELECT i.number, concat_ws(' ', s.number, s.name), a.action_type, a.target_type,
-                a.target_id::text, a.scheduled_date::text, a.suggested_date::text,
+        "SELECT i.number, concat_ws(' ', s.number, s.name), a.action_type,
+                CASE WHEN a.requirement_id IS NOT NULL THEN 'requirement'
+                     ELSE coalesce(u.supply_type, 'item_site_pool') END,
+                coalesce(a.requirement_id, u.purchase_order_line_id, u.purchase_order_line_release_id,
+                         u.work_order_id, u.transfer_order_line_id, u.firm_planned_order_id, u.planned_order_id)::text, a.scheduled_date::text, a.suggested_date::text,
                 trim_scale(a.scheduled_qty)::text, trim_scale(a.suggested_qty)::text, a.reason
          FROM mrp_action_message a JOIN item i ON i.id = a.item_id
          JOIN location s ON s.id = a.site_location_id
+         LEFT JOIN mrp_supply u ON u.mrp_run_id = a.mrp_run_id AND u.id = a.supply_id
          WHERE a.mrp_run_id = $1
-         ORDER BY a.scheduled_date, i.number, s.number,
-                  array_position(ARRAY[
-                      'blocked_allocation', 'reschedule_out', 'dependency_cycle',
-                      'engineering_hold', 'excess_within_horizon', 'reschedule_in',
-                      'late_component', 'past_due_release', 'review_displaced_receipt', 'shortage'
-                  ], a.action_type), a.id",
+         ORDER BY a.scheduled_date, i.number, s.number, a.action_type, a.id",
     )
     .bind(run)
     .fetch_all(&mut *tx)

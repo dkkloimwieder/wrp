@@ -138,18 +138,20 @@ async fn seed(pool: &PgPool) -> Result<Uuid> {
                 '2026-01-07', '2026-01-07', 'mrp_shortage'
          FROM (VALUES (51, 49), (52, 50)) p(n, source) JOIN item_source s ON s.id = fixture_id(source)
          ORDER BY 1;
+         INSERT INTO mrp_supply (id, mrp_run_id, supply_type, planned_order_id)
+         VALUES (fixture_id(55), fixture_id(40), 'planned_order', fixture_id(51)),
+                (fixture_id(56), fixture_id(40), 'planned_order', fixture_id(52));
          INSERT INTO mrp_requirement
-            (id, mrp_run_id, item_id, site_location_id, demand_pool_id, demand_type, demand_id,
-             bom_operation_line_id, enables_supply_type, enables_supply_id, need_date,
+            (id, mrp_run_id, item_id, site_location_id, demand_pool_id, demand_planned_order_id,
+             bom_operation_line_id, enables_supply_id, need_date,
              required_qty, covered_late_qty, projected_coverage_date)
          VALUES (fixture_id(53), fixture_id(40), fixture_id(31), fixture_id(2), default_demand_pool_id(),
-                 'planned_work_order', fixture_id(51), fixture_id(48), 'planned_order', fixture_id(51),
+                 fixture_id(51), fixture_id(48), fixture_id(55),
                  '2026-01-05', 1, 1, '2026-01-07');
          INSERT INTO mrp_pegging
-            (id, mrp_run_id, requirement_id, pegging_type, supply_type, supply_id,
+            (id, mrp_run_id, requirement_id, pegging_type, supply_id,
              effective_avail_date, pegged_qty, late)
-         VALUES (fixture_id(54), fixture_id(40), fixture_id(53), 'soft', 'planned_order',
-                 fixture_id(52), '2026-01-07', 1, true);",
+         VALUES (fixture_id(54), fixture_id(40), fixture_id(53), 'soft', fixture_id(56), '2026-01-07', 1, true);",
     )
     .execute(pool)
     .await?;

@@ -23,6 +23,8 @@ pub use load::load_run;
 pub struct PersistSummary {
     /// Planned lots.
     pub planned_orders: u64,
+    /// Distinct supplies referenced by this run.
+    pub supplies: u64,
     /// Original and derived needs.
     pub requirements: u64,
     /// Supply assignments.
@@ -35,7 +37,7 @@ pub struct PersistSummary {
 // arrays together so UNNEST never pads a shorter column with NULLs.
 macro_rules! ledger {
     ($row:ident, $table:literal, { $($column:ident: $ty:ty),+ $(,)? }) => {
-        #[derive(sqlx::FromRow)]
+        #[derive(Default, sqlx::FromRow)]
         struct $row {
             $($column: $ty),+
         }
@@ -96,15 +98,34 @@ ledger!(Order, "mrp_planned_order", {
     trigger_type: String,
 });
 
+ledger!(Supply, "mrp_supply", {
+    id: Uuid,
+    supply_type: String,
+    inventory_id: Option<String>,
+    purchase_order_line_id: Option<Uuid>,
+    purchase_order_line_release_id: Option<Uuid>,
+    work_order_id: Option<Uuid>,
+    transfer_order_line_id: Option<Uuid>,
+    firm_planned_order_id: Option<Uuid>,
+    planned_order_id: Option<Uuid>,
+    item_id: Option<Uuid>,
+    site_location_id: Option<Uuid>,
+    demand_pool_id: Option<Uuid>,
+});
+
 ledger!(Need, "mrp_requirement", {
     id: Uuid,
     item_id: Uuid,
     site_location_id: Uuid,
     demand_pool_id: Uuid,
-    demand_type: String,
-    demand_id: Uuid,
+    demand_sales_order_line_id: Option<Uuid>,
+    demand_sales_order_line_release_id: Option<Uuid>,
+    demand_forecast_id: Option<Uuid>,
+    demand_work_order_operation_line_id: Option<Uuid>,
+    demand_transfer_order_line_id: Option<Uuid>,
+    demand_firm_planned_order_line_id: Option<Uuid>,
+    demand_planned_order_id: Option<Uuid>,
     bom_operation_line_id: Option<Uuid>,
-    enables_supply_type: Option<String>,
     enables_supply_id: Option<Uuid>,
     parent_requirement_id: Option<Uuid>,
     need_date: NaiveDate,
@@ -121,9 +142,7 @@ ledger!(Peg, "mrp_pegging", {
     requirement_id: Uuid,
     pegging_type: String,
     allocation_line_id: Option<Uuid>,
-    supply_type: String,
-    supply_id: Option<Uuid>,
-    supply_inventory_id: Option<String>,
+    supply_id: Uuid,
     effective_avail_date: Option<NaiveDate>,
     supply_uncertain: bool,
     pegged_qty: Decimal,
@@ -135,8 +154,8 @@ ledger!(Message, "mrp_action_message", {
     item_id: Uuid,
     site_location_id: Uuid,
     demand_pool_id: Uuid,
-    target_type: String,
-    target_id: Option<Uuid>,
+    requirement_id: Option<Uuid>,
+    supply_id: Option<Uuid>,
     action_type: String,
     scheduled_date: Option<NaiveDate>,
     suggested_date: Option<NaiveDate>,
@@ -206,54 +225,101 @@ fn optional(key: &Option<ExtKey>) -> Result<Option<Uuid>, Error> {
     key.as_ref().map(uuid).transpose()
 }
 
-fn lookup<K: Ord + std::fmt::Debug, V: Copy>(map: &BTreeMap<K, V>, id: K) -> Result<V, Error> {
+fn lookup<K: Ord + std::fmt::Debug, V: Clone>(map: &BTreeMap<K, V>, id: K) -> Result<V, Error> {
     map.get(&id)
-        .copied()
+        .cloned()
         .ok_or_else(|| error::invalid_result(format!("unknown run-local reference {id:?}")))
 }
 
 struct Ids {
     orders: BTreeMap<PlannedOrderId, Uuid>,
     needs: BTreeMap<ReqId, Uuid>,
+    supplies: BTreeMap<SupplyRef, Uuid>,
+}
+
+fn external(supply_type: SupplyType, id: &ExtKey) -> SupplyRef {
+    SupplyRef::External {
+        supply_type,
+        id: id.clone(),
+    }
+}
+
+fn enabled(supply: &EnabledSupply) -> SupplyRef {
+    match supply {
+        EnabledSupply::WorkOrder(k) => external(SupplyType::WorkOrder, k),
+        EnabledSupply::TransferAwaitingDispatch(k) => {
+            external(SupplyType::TransferAwaitingDispatch, k)
+        }
+        EnabledSupply::FirmPlannedOrder(k) => external(SupplyType::FirmPlannedOrder, k),
+        EnabledSupply::PlannedOrder(id) => SupplyRef::Planned(*id),
+    }
 }
 
 impl Ids {
-    fn demand(&self, demand: &DemandRef) -> Result<(&'static str, Uuid), Error> {
-        Ok(match demand {
-            DemandRef::SalesOrderLine(k) => ("sales_order_line", uuid(k)?),
-            DemandRef::SalesOrderLineRelease(k) => ("sales_order_line_release", uuid(k)?),
-            DemandRef::Forecast(k) => ("forecast", uuid(k)?),
-            DemandRef::WorkOrderOperationLine(k) => ("work_order_operation_line", uuid(k)?),
-            DemandRef::TransferOrderLine(k) => ("transfer_order_line", uuid(k)?),
-            DemandRef::FirmPlannedOrderLine(k) => ("firm_planned_order_line", uuid(k)?),
-            DemandRef::PlannedWorkOrder(id) => ("planned_work_order", lookup(&self.orders, *id)?),
-            DemandRef::PlannedTransferOrder(id) => {
-                ("planned_transfer_order", lookup(&self.orders, *id)?)
+    fn supply_id(&mut self, supply: SupplyRef) -> Uuid {
+        *self.supplies.entry(supply).or_insert_with(Uuid::now_v7)
+    }
+
+    fn target(&mut self, target: &ActionTarget) -> Result<(Option<Uuid>, Option<Uuid>), Error> {
+        let supply = match target {
+            ActionTarget::ItemSitePool => return Ok((None, None)),
+            ActionTarget::Requirement(id) => return Ok((Some(lookup(&self.needs, *id)?), None)),
+            ActionTarget::PurchaseOrderLine(k) => external(SupplyType::PurchaseOrderLine, k),
+            ActionTarget::PurchaseOrderLineRelease(k) => {
+                external(SupplyType::PurchaseOrderLineRelease, k)
             }
-        })
-    }
-
-    fn enabled(&self, supply: &EnabledSupply) -> Result<(&'static str, Uuid), Error> {
-        Ok(match supply {
-            EnabledSupply::WorkOrder(k) => ("work_order", uuid(k)?),
-            EnabledSupply::TransferAwaitingDispatch(k) => ("transfer_awaiting_dispatch", uuid(k)?),
-            EnabledSupply::FirmPlannedOrder(k) => ("firm_planned_order", uuid(k)?),
-            EnabledSupply::PlannedOrder(id) => ("planned_order", lookup(&self.orders, *id)?),
-        })
-    }
-
-    fn target(&self, target: &ActionTarget) -> Result<(&'static str, Option<Uuid>), Error> {
-        let (target_type, id) = match target {
-            ActionTarget::Node => return Ok(("node", None)),
-            ActionTarget::Requirement(id) => ("requirement", lookup(&self.needs, *id)?),
-            ActionTarget::PurchaseOrderLine(k) => ("purchase_order_line", uuid(k)?),
-            ActionTarget::PurchaseOrderLineRelease(k) => ("purchase_order_line_release", uuid(k)?),
-            ActionTarget::WorkOrder(k) => ("work_order", uuid(k)?),
-            ActionTarget::TransferOrderLine(k) => ("transfer_order_line", uuid(k)?),
-            ActionTarget::FirmPlannedOrder(k) => ("firm_planned_order", uuid(k)?),
-            ActionTarget::PlannedOrder(id) => ("planned_order", lookup(&self.orders, *id)?),
+            ActionTarget::WorkOrder(k) => external(SupplyType::WorkOrder, k),
+            ActionTarget::TransferInTransit(k) => external(SupplyType::TransferInTransit, k),
+            ActionTarget::TransferAwaitingDispatch(k) => {
+                external(SupplyType::TransferAwaitingDispatch, k)
+            }
+            ActionTarget::FirmPlannedOrder(k) => external(SupplyType::FirmPlannedOrder, k),
+            ActionTarget::PlannedOrder(id) => SupplyRef::Planned(*id),
         };
-        Ok((target_type, Some(id)))
+        Ok((None, Some(self.supply_id(supply))))
+    }
+
+    fn supply(&self, source: &SupplyRef, id: Uuid) -> Result<Supply, Error> {
+        let mut row = Supply {
+            id,
+            ..Supply::default()
+        };
+        let ty = match source {
+            SupplyRef::AggregatedInventory(node) => {
+                row.item_id = Some(uuid(&node.item_id)?);
+                row.site_location_id = Some(uuid(&node.site_location_id)?);
+                row.demand_pool_id = Some(uuid(&node.demand_pool_id)?);
+                SupplyType::Inventory
+            }
+            SupplyRef::HardInventory { inventory_id } => {
+                row.inventory_id = Some(inventory_id.0.clone());
+                SupplyType::Inventory
+            }
+            SupplyRef::Planned(order) => {
+                row.planned_order_id = Some(lookup(&self.orders, *order)?);
+                SupplyType::PlannedOrder
+            }
+            SupplyRef::External { supply_type, id } => {
+                let column = match supply_type {
+                    SupplyType::PurchaseOrderLine => &mut row.purchase_order_line_id,
+                    SupplyType::PurchaseOrderLineRelease => &mut row.purchase_order_line_release_id,
+                    SupplyType::WorkOrder => &mut row.work_order_id,
+                    SupplyType::TransferInTransit | SupplyType::TransferAwaitingDispatch => {
+                        &mut row.transfer_order_line_id
+                    }
+                    SupplyType::FirmPlannedOrder => &mut row.firm_planned_order_id,
+                    SupplyType::Inventory | SupplyType::PlannedOrder => {
+                        return Err(error::invalid_result(
+                            "inventory and planned orders are not external orders",
+                        ));
+                    }
+                };
+                *column = Some(uuid(id)?);
+                *supply_type
+            }
+        };
+        row.supply_type = ty.code().into();
+        Ok(row)
     }
 }
 
@@ -279,7 +345,9 @@ fn check_quantity(column: &str, value: Decimal) -> Result<(), Error> {
 // PostgreSQL rounds excess fractional digits on assignment, even if the
 // resulting coverage buckets still add up. Check the whole plan first.
 fn validate_result(result: &PlanningResult) -> Result<(), Error> {
+    let mut types = BTreeMap::new();
     for order in &result.planned_orders {
+        types.insert(order.id, order.order_type);
         check_quantity("mrp_planned_order.quantity", order.quantity)?;
     }
     let mut nodes = BTreeMap::new();
@@ -291,11 +359,29 @@ fn validate_result(result: &PlanningResult) -> Result<(), Error> {
         )?;
         check_quantity("mrp_requirement.covered_late_qty", need.covered_late_qty)?;
         check_quantity("mrp_requirement.uncovered_qty", need.uncovered_qty)?;
+        let planned = match need.demand {
+            DemandRef::PlannedWorkOrder(id) => Some((id, OrderType::Work)),
+            DemandRef::PlannedTransferOrder(id) => Some((id, OrderType::Transfer)),
+            _ => None,
+        };
+        if let Some((id, expected)) = planned
+            && lookup(&types, id)? != expected
+        {
+            return Err(error::invalid_result(format!(
+                "demand requires a {expected:?} order at {id:?}"
+            )));
+        }
         nodes.insert(need.id, &need.node);
     }
     for peg in &result.peggings {
         check_quantity("mrp_pegging.pegged_qty", peg.pegged_qty)?;
-        // Free stock has no separate ledger key. Read-back uses the requirement node.
+        if peg.pegging_type == PeggingType::Hard
+            && matches!(peg.supply, SupplyRef::AggregatedInventory(_))
+        {
+            return Err(error::invalid_result(
+                "a hard stock peg requires an inventory row",
+            ));
+        }
         if let SupplyRef::AggregatedInventory(node) = &peg.supply
             && node != lookup(&nodes, peg.requirement_id)?
         {
@@ -325,7 +411,7 @@ fn validate_result(result: &PlanningResult) -> Result<(), Error> {
 ///
 /// Rejects missing or finished runs, provisional snapshot metadata, repeated
 /// persistence, invalid references and quantities that cannot be stored exactly.
-/// Database errors roll back all four ledgers together.
+/// Database errors roll back all five ledgers together.
 pub(crate) async fn persist(
     pool: &PgPool,
     run: &RunHandle,
@@ -348,6 +434,7 @@ pub(crate) async fn persist(
     // double the quantities. Check under the same run lock as the inserts.
     let populated: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM mrp_planned_order WHERE mrp_run_id = $1)
+             OR EXISTS (SELECT FROM mrp_supply WHERE mrp_run_id = $1)
              OR EXISTS (SELECT FROM mrp_requirement WHERE mrp_run_id = $1)
              OR EXISTS (SELECT FROM mrp_action_message WHERE mrp_run_id = $1)",
     )
@@ -364,7 +451,8 @@ pub(crate) async fn persist(
 
     // Allocate both sets before resolving any links. A parent requirement
     // may follow its child, so insert all requirements in the same statement.
-    let ids = Ids {
+    let mut ids = Ids {
+        supplies: BTreeMap::new(),
         orders: assign(result.planned_orders.iter().map(|r| r.id))?,
         needs: assign(result.requirements.iter().map(|r| r.id))?,
     };
@@ -399,22 +487,13 @@ pub(crate) async fn persist(
 
     let mut needs = Vec::with_capacity(result.requirements.len());
     for r in &result.requirements {
-        let (demand_type, demand_id) = ids.demand(&r.demand)?;
-        let enabled = r
-            .enables_supply
-            .as_ref()
-            .map(|s| ids.enabled(s))
-            .transpose()?;
-        needs.push(Need {
+        let mut need = Need {
             id: lookup(&ids.needs, r.id)?,
             item_id: uuid(&r.node.item_id)?,
             site_location_id: uuid(&r.node.site_location_id)?,
             demand_pool_id: uuid(&r.node.demand_pool_id)?,
-            demand_type: demand_type.into(),
-            demand_id,
             bom_operation_line_id: optional(&r.bom_operation_line_id)?,
-            enables_supply_type: enabled.map(|(supply_type, _)| supply_type.into()),
-            enables_supply_id: enabled.map(|(_, id)| id),
+            enables_supply_id: r.enables_supply.as_ref().map(|s| ids.supply_id(enabled(s))),
             parent_requirement_id: r
                 .parent_requirement_id
                 .map(|id| lookup(&ids.needs, id))
@@ -426,59 +505,54 @@ pub(crate) async fn persist(
             uncovered_qty: r.uncovered_qty,
             projected_coverage_date: r.projected_coverage_date,
             at_risk: r.at_risk,
-        });
+            ..Need::default()
+        };
+        match &r.demand {
+            DemandRef::SalesOrderLine(k) => need.demand_sales_order_line_id = Some(uuid(k)?),
+            DemandRef::SalesOrderLineRelease(k) => {
+                need.demand_sales_order_line_release_id = Some(uuid(k)?)
+            }
+            DemandRef::Forecast(k) => need.demand_forecast_id = Some(uuid(k)?),
+            DemandRef::WorkOrderOperationLine(k) => {
+                need.demand_work_order_operation_line_id = Some(uuid(k)?)
+            }
+            DemandRef::TransferOrderLine(k) => need.demand_transfer_order_line_id = Some(uuid(k)?),
+            DemandRef::FirmPlannedOrderLine(k) => {
+                need.demand_firm_planned_order_line_id = Some(uuid(k)?)
+            }
+            DemandRef::PlannedWorkOrder(id) | DemandRef::PlannedTransferOrder(id) => {
+                need.demand_planned_order_id = Some(lookup(&ids.orders, *id)?);
+            }
+        }
+        needs.push(need);
     }
-    let requirements = Need::insert(&mut tx, run_id, needs).await?;
 
     // Pegs and actions use their deterministic PlanningResult vector positions.
     let mut pegs = Vec::with_capacity(result.peggings.len());
     for r in &result.peggings {
-        let (supply_type, supply_id, supply_inventory_id) = match &r.supply {
-            SupplyRef::AggregatedInventory(_) => (SupplyType::Inventory, None, None),
-            SupplyRef::HardInventory { inventory_id } => {
-                (SupplyType::Inventory, None, Some(inventory_id.0.clone()))
-            }
-            SupplyRef::Planned(id) => (
-                SupplyType::PlannedOrder,
-                Some(lookup(&ids.orders, *id)?),
-                None,
-            ),
-            SupplyRef::External {
-                supply_type: SupplyType::Inventory | SupplyType::PlannedOrder,
-                ..
-            } => {
-                return Err(error::invalid_result(
-                    "inventory and planned orders are not external orders",
-                ));
-            }
-            SupplyRef::External { supply_type, id } => (*supply_type, Some(uuid(id)?), None),
-        };
         pegs.push(Peg {
             id: Uuid::now_v7(),
             requirement_id: lookup(&ids.needs, r.requirement_id)?,
             pegging_type: r.pegging_type.code().into(),
             allocation_line_id: optional(&r.allocation_line_id)?,
-            supply_type: supply_type.code().into(),
-            supply_id,
-            supply_inventory_id,
+            supply_id: ids.supply_id(r.supply.clone()),
             effective_avail_date: r.effective_avail_date,
             supply_uncertain: r.supply_uncertain,
             pegged_qty: r.pegged_qty,
             late: r.late,
         });
     }
-    let peggings = Peg::insert(&mut tx, run_id, pegs).await?;
 
     let mut messages = Vec::with_capacity(result.actions.len());
     for r in &result.actions {
-        let (target_type, target_id) = ids.target(&r.target)?;
+        let (requirement_id, supply_id) = ids.target(&r.target)?;
         messages.push(Message {
             id: Uuid::now_v7(),
             item_id: uuid(&r.node.item_id)?,
             site_location_id: uuid(&r.node.site_location_id)?,
             demand_pool_id: uuid(&r.node.demand_pool_id)?,
-            target_type: target_type.into(),
-            target_id,
+            requirement_id,
+            supply_id,
             action_type: r.action_type.code().into(),
             scheduled_date: r.scheduled_date,
             suggested_date: r.suggested_date,
@@ -487,11 +561,20 @@ pub(crate) async fn persist(
             reason: r.reason.clone(),
         });
     }
+    let supplies = ids
+        .supplies
+        .iter()
+        .map(|(source, &id)| ids.supply(source, id))
+        .collect::<Result<_, _>>()?;
+    let supplies = Supply::insert(&mut tx, run_id, supplies).await?;
+    let requirements = Need::insert(&mut tx, run_id, needs).await?;
+    let peggings = Peg::insert(&mut tx, run_id, pegs).await?;
     let actions = Message::insert(&mut tx, run_id, messages).await?;
     tx.commit().await?;
     *stage = RunStage::Persisted;
     Ok(PersistSummary {
         planned_orders,
+        supplies,
         requirements,
         peggings,
         actions,

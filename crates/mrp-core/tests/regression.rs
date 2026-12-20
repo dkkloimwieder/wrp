@@ -725,7 +725,7 @@ fn row_12_only_undispatched_units_inherit_the_origin_delay() -> Result<(), PlanE
     assert_pegs(&result, row, &[(&transit, 35, OnTime(3), None)]);
     let row = assert_coverage(&result, &second, 4, 40, [0, 40, 0], Some(9), true);
     assert_pegs(&result, row, &[(&waiting, 40, Late(9), None)]);
-    let target = ActionTarget::TransferOrderLine(external_id(&waiting));
+    let target = ActionTarget::TransferAwaitingDispatch(external_id(&waiting));
     assert_eq!(result.actions.len(), 3);
     assert_action(
         &result.actions[0],
@@ -746,7 +746,7 @@ fn row_12_only_undispatched_units_inherit_the_origin_delay() -> Result<(), PlanE
     assert_action(
         &result.actions[2],
         ActionType::RescheduleIn,
-        ActionTarget::TransferOrderLine(external_id(&waiting)),
+        ActionTarget::TransferAwaitingDispatch(external_id(&waiting)),
         40,
         Some(9),
         Some(4),
@@ -800,7 +800,7 @@ fn row_12_only_undispatched_units_inherit_the_origin_delay() -> Result<(), PlanE
     assert_action(
         &result.actions[3],
         ActionType::RescheduleIn,
-        ActionTarget::TransferOrderLine(external_id(&waiting)),
+        ActionTarget::TransferAwaitingDispatch(external_id(&waiting)),
         40,
         Some(9),
         Some(4),
@@ -1174,7 +1174,7 @@ fn row_25_hard_safety_stock_reports_the_breach_and_recovery_separately() -> Resu
     assert_action(
         breach,
         ActionType::Shortage,
-        ActionTarget::Node,
+        ActionTarget::ItemSitePool,
         3,
         Some(0),
         Some(2),
@@ -1759,7 +1759,11 @@ fn displaced_receipt_for_undispatched_transfer_preserves_both_reschedule_in_mess
     );
     assert_eq!(result.actions_by_type(ActionType::RescheduleIn).count(), 2);
     for (target, from, to) in [
-        (ActionTarget::TransferOrderLine(external_id(&leg)), 3, 1),
+        (
+            ActionTarget::TransferAwaitingDispatch(external_id(&leg)),
+            3,
+            1,
+        ),
         (ActionTarget::PurchaseOrderLine(external_id(&input)), 2, 0),
     ] {
         let advice = result
@@ -1867,7 +1871,7 @@ fn purchase_restoring_the_hard_floor_is_not_excess() -> Result<(), PlanError> {
     assert_action(
         breaches[0],
         ActionType::Shortage,
-        ActionTarget::Node,
+        ActionTarget::ItemSitePool,
         5,
         Some(0),
         Some(2),

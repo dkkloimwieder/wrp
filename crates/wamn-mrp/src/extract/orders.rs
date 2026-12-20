@@ -85,7 +85,7 @@ pub(super) async fn load(
                     coalesce(l.promised_at, l.requested_at) AS due_at,
                     CASE WHEN EXISTS (
                         SELECT 1 FROM mrp_firm_planned_order c
-                        WHERE c.converted_order_id = h.id AND c.order_type = 'purchase'
+                        WHERE c.converted_purchase_order_id = h.id
                     ) THEN h.issued_at END AS start_at
              FROM purchase_order_line l
              JOIN purchase_order h ON h.id = l.purchase_order_id

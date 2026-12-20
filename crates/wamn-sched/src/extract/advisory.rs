@@ -46,7 +46,7 @@ pub(super) async fn load(
              FROM mrp_planned_order p
              WHERE mrp_run_id = $1 AND order_type = 'work'
                AND NOT EXISTS (SELECT 1 FROM mrp_firm_planned_order c
-                               WHERE c.origin_planned_order_id = p.id)
+                               WHERE c.origin_run_id = p.mrp_run_id AND c.origin_planned_order_id = p.id)
          )
          SELECT a.*, i.number AS item_number, l.number AS site_number, p.number AS pool_number,
                 a.receipt_date::timestamp AT TIME ZONE $2::text AS due_at

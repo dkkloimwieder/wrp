@@ -195,9 +195,9 @@ async fn requirement_rejects_bin(pool: PgPool) -> sqlx::Result<()> {
     rejects_bin(
         sqlx::query(
             "INSERT INTO mrp_requirement
-                 (id, mrp_run_id, item_id, site_location_id, demand_pool_id, demand_type, demand_id,
+                 (id, mrp_run_id, item_id, site_location_id, demand_pool_id, demand_planned_order_id,
                   need_date, required_qty, uncovered_qty)
-             SELECT uuidv7(), mrp_run_id, item_id, $1, demand_pool_id, 'planned_transfer_order', id,
+             SELECT uuidv7(), mrp_run_id, item_id, $1, demand_pool_id, id,
                     release_date, quantity, quantity FROM mrp_planned_order",
         )
         .bind(origin.bin)
@@ -215,9 +215,9 @@ async fn action_rejects_bin(pool: PgPool) -> sqlx::Result<()> {
         sqlx::query(
             "INSERT INTO mrp_action_message
                  (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
-                  target_type, action_type, reason)
+                  action_type, reason)
              SELECT uuidv7(), (SELECT id FROM mrp_run), item_id, $1, default_demand_pool_id(),
-                    'node', 'shortage', 'Test shortage' FROM item_source",
+                    'shortage', 'Test shortage' FROM item_source",
         )
         .bind(destination.bin)
         .execute(&pool)

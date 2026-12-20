@@ -234,8 +234,8 @@ async fn demo_converted_work_replaces_the_planned_order_for_pumps(pool: PgPool) 
         .context("no planned work order for pumps")?;
     assert!(pump.contains("PLANT Plant"));
     let (requirement, demand, projected): (Uuid, Uuid, chrono::NaiveDate) = sqlx::query_as(
-        "SELECT id, demand_id, projected_coverage_date FROM mrp_requirement
-         WHERE mrp_run_id = $1 AND demand_type = 'sales_order_line' AND required_qty = 10",
+        "SELECT id, demand_sales_order_line_id, projected_coverage_date FROM mrp_requirement
+         WHERE mrp_run_id = $1 AND demand_sales_order_line_id IS NOT NULL AND required_qty = 10",
     )
     .bind(run_id)
     .fetch_one(&pool)
@@ -318,8 +318,9 @@ async fn demo_converted_work_replaces_the_planned_order_for_pumps(pool: PgPool) 
     let supply: (i64, bool) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM mrp_planned_order p JOIN item i ON i.id = p.item_id
                  WHERE p.mrp_run_id = $1 AND i.number = 'PUMP' AND p.order_type = 'work'),
-                EXISTS (SELECT FROM mrp_pegging WHERE mrp_run_id = $1 AND supply_type = 'work_order'
-                        AND supply_id = $2 AND pegged_qty = 10)",
+                EXISTS (SELECT FROM mrp_pegging p JOIN mrp_supply s
+                        ON s.mrp_run_id = p.mrp_run_id AND s.id = p.supply_id
+                        WHERE p.mrp_run_id = $1 AND s.work_order_id = $2 AND pegged_qty = 10)",
     )
     .bind(next)
     .bind(job)

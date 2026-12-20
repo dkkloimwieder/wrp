@@ -103,8 +103,12 @@ async fn benchmark(connection: PgConnectOptions, name: String, families: i32) ->
     .fetch_one(&pool)
     .await?;
     println!(
-        "rows per run: mrp_run=1 mrp_planned_order={} mrp_requirement={} mrp_pegging={} mrp_action_message={}",
-        counts.planned_orders, counts.requirements, counts.peggings, counts.actions
+        "rows per run: mrp_run=1 mrp_planned_order={} mrp_supply={} mrp_requirement={} mrp_pegging={} mrp_action_message={}",
+        counts.planned_orders,
+        counts.supplies,
+        counts.requirements,
+        counts.peggings,
+        counts.actions
     );
     println!(
         "shared rows: mrp_planning_control={control} mrp_firm_planned_order={firm_planned_orders} \
@@ -120,21 +124,21 @@ async fn benchmark(connection: PgConnectOptions, name: String, families: i32) ->
     Ok(())
 }
 
-// Save the definitions from the scratch database to restore the four guards
+// Save the definitions from the scratch database to restore the five guards
 // between samples. Leave the foreign keys and all other triggers in place.
 async fn insert_guards(pool: &PgPool) -> Result<Vec<(String, String)>> {
     let guards = sqlx::query_as(
         "SELECT format('DROP TRIGGER %I ON %s', tgname, tgrelid::regclass),
                 pg_get_triggerdef(oid)
          FROM pg_trigger
-         WHERE tgrelid IN ('mrp_planned_order'::regclass, 'mrp_requirement'::regclass,
+         WHERE tgrelid IN ('mrp_planned_order'::regclass, 'mrp_supply'::regclass, 'mrp_requirement'::regclass,
                            'mrp_pegging'::regclass, 'mrp_action_message'::regclass)
            AND tgname = tgrelid::regclass::text || '_insert_guard'
          ORDER BY tgname",
     )
     .fetch_all(pool)
     .await?;
-    ensure!(guards.len() == 4, "Expected four output insert guards");
+    ensure!(guards.len() == 5, "Expected five output insert guards");
     Ok(guards)
 }
 

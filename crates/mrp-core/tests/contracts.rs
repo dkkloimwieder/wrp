@@ -22,8 +22,8 @@ fn round_trip<T: Serialize + DeserializeOwned + std::fmt::Debug + PartialEq>(
 fn snapshot_preserves_units_reservations_and_existing_job_timing() -> serde_json::Result<()> {
     let node = json!({"item_id": "motor", "site_location_id": "mill", "demand_pool_id": "common"});
     let pump = json!({"item_id": "pump", "site_location_id": "mill", "demand_pool_id": "common"});
-    let parent = json!({"demand_type": "sales_order_line", "demand_id": "pump-order"});
-    let demand = json!({"demand_type": "work_order_operation_line", "demand_id": "input"});
+    let parent = json!({"type": "sales_order_line", "id": "pump-order"});
+    let demand = json!({"type": "work_order_operation_line", "id": "input"});
     round_trip::<PlanningSnapshot>(json!({
         "snapshot_date": "2026-01-02",
         "display_horizon_date": "2026-02-02",
@@ -69,7 +69,7 @@ fn snapshot_preserves_units_reservations_and_existing_job_timing() -> serde_json
         }, {
             "demand": demand, "node": node, "need_date": "2026-01-02", "quantity": "14",
             "priority": 2,
-            "enables_supply": {"enables_supply_type": "work_order", "enables_supply_id": "job"},
+            "enables_supply": {"type": "work_order", "id": "job"},
             "parent": parent, "bom_operation_line_id": "line"
         }],
         "hard_allocations": [
@@ -95,9 +95,9 @@ fn result_preserves_local_references_and_unknown_coverage() -> serde_json::Resul
             "projected_available_date": null, "past_due": true, "trigger_type": "mrp_shortage"
         }],
         "requirements": [{
-            "id": 12, "node": node, "demand": {"demand_type": "planned_work_order", "demand_id": 5},
+            "id": 12, "node": node, "demand": {"type": "planned_work_order", "id": 5},
             "bom_operation_line_id": "line",
-            "enables_supply": {"enables_supply_type": "planned_order", "enables_supply_id": 5},
+            "enables_supply": {"type": "planned_order", "id": 5},
             "parent_requirement_id": null, "need_date": "2026-01-02", "required_qty": "10",
             "covered_on_time_qty": "4", "covered_late_qty": "0", "uncovered_qty": "6",
             "projected_coverage_date": null, "at_risk": true
@@ -112,7 +112,7 @@ fn result_preserves_local_references_and_unknown_coverage() -> serde_json::Resul
              "supply_uncertain": true, "pegged_qty": "6", "late": false}
         ],
         "actions": [{
-            "node": node, "target": {"target_type": "requirement", "target_id": 12},
+            "node": node, "target": {"type": "requirement", "id": 12},
             "action_type": "shortage", "scheduled_date": "2026-01-02", "suggested_date": null,
             "scheduled_qty": "10", "suggested_qty": null, "reason": "Job completion is unknown"
         }]
@@ -168,7 +168,7 @@ fn policy_and_ledger_codes_match_database_check_lists() -> serde_json::Result<()
 
 #[test]
 fn ledger_discriminators_select_the_correct_key_type() -> serde_json::Result<()> {
-    for demand_type in [
+    for demand in [
         "sales_order_line",
         "sales_order_line_release",
         "forecast",
@@ -176,41 +176,36 @@ fn ledger_discriminators_select_the_correct_key_type() -> serde_json::Result<()>
         "transfer_order_line",
         "firm_planned_order_line",
     ] {
-        round_trip::<DemandRef>(json!({"demand_type": demand_type, "demand_id": "input"}))?;
+        round_trip::<DemandRef>(json!({"type": demand, "id": "input"}))?;
     }
-    for demand_type in ["planned_work_order", "planned_transfer_order"] {
-        round_trip::<DemandRef>(json!({"demand_type": demand_type, "demand_id": 1}))?;
+    for demand in ["planned_work_order", "planned_transfer_order"] {
+        round_trip::<DemandRef>(json!({"type": demand, "id": 1}))?;
     }
     for supply_type in [
         "work_order",
         "transfer_awaiting_dispatch",
         "firm_planned_order",
     ] {
-        round_trip::<EnabledSupply>(
-            json!({"enables_supply_type": supply_type, "enables_supply_id": "input"}),
-        )?;
+        round_trip::<EnabledSupply>(json!({"type": supply_type, "id": "input"}))?;
     }
-    round_trip::<EnabledSupply>(
-        json!({"enables_supply_type": "planned_order", "enables_supply_id": 1}),
-    )?;
-    round_trip::<ActionTarget>(json!({"target_type": "node"}))?;
-    for target_type in [
+    round_trip::<EnabledSupply>(json!({"type": "planned_order", "id": 1}))?;
+    round_trip::<ActionTarget>(json!({"type": "item_site_pool"}))?;
+    for target in [
         "purchase_order_line",
         "purchase_order_line_release",
         "work_order",
-        "transfer_order_line",
+        "transfer_in_transit",
+        "transfer_awaiting_dispatch",
         "firm_planned_order",
     ] {
-        round_trip::<ActionTarget>(json!({"target_type": target_type, "target_id": "input"}))?;
+        round_trip::<ActionTarget>(json!({"type": target, "id": "input"}))?;
     }
-    for target_type in ["requirement", "planned_order"] {
-        round_trip::<ActionTarget>(json!({"target_type": target_type, "target_id": 1}))?;
+    for target in ["requirement", "planned_order"] {
+        round_trip::<ActionTarget>(json!({"type": target, "id": 1}))?;
     }
     assert!(
-        serde_json::from_value::<ActionTarget>(
-            json!({"target_type": "requirement", "target_id": "external"})
-        )
-        .is_err()
+        serde_json::from_value::<ActionTarget>(json!({"type": "requirement", "id": "external"}))
+            .is_err()
     );
     Ok(())
 }

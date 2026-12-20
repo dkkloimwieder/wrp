@@ -16,6 +16,7 @@ struct Job {
     run: Uuid,
     part: Uuid,
     op: Uuid,
+    work: Uuid,
     input: Uuid,
 }
 
@@ -48,6 +49,7 @@ impl Job {
             run,
             part,
             op: wo.operation,
+            work: wo.id,
             input,
         })
     }
@@ -64,13 +66,32 @@ impl Job {
         extract(&self.f.pool, &self.options()).await
     }
 
+    async fn purchase_line(&self) -> sqlx::Result<Uuid> {
+        let order = self.f.purchase_order(&Uuid::now_v7().to_string()).await?;
+        self.f.purchase_line(order, 1, self.part, 1, 0, 1).await
+    }
+
+    async fn supply(&self, source: &'static str, id: Uuid) -> sqlx::Result<Uuid> {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO mrp_supply (id, mrp_run_id, supply_type, {source}_id)
+             VALUES (uuidv7(), $1, $2, $3)
+             ON CONFLICT ON CONSTRAINT mrp_supply_identity DO UPDATE SET supply_type = EXCLUDED.supply_type
+             RETURNING id"
+        )))
+        .bind(self.run)
+        .bind(source)
+        .bind(id)
+        .fetch_one(&self.f.pool)
+        .await
+    }
+
     async fn requirement(&self, uncovered: i32) -> sqlx::Result<Uuid> {
         sqlx::query_scalar(
             "INSERT INTO mrp_requirement (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
-                 demand_type, demand_id, enables_supply_type, enables_supply_id, need_date,
+                 demand_work_order_operation_line_id, enables_supply_id, need_date,
                  required_qty, covered_on_time_qty, uncovered_qty)
              SELECT uuidv7(), $1, l.item_id, w.site_location_id, l.demand_pool_id,
-                    'work_order_operation_line', l.id, 'work_order', w.id, '2026-01-07',
+                    l.id, $4, '2026-01-07',
                     2, 2 - $3::int, $3
              FROM work_order_operation_line l
              JOIN work_order_operation o ON o.id = l.work_order_operation_id
@@ -79,6 +100,7 @@ impl Job {
         .bind(self.run)
         .bind(self.input)
         .bind(uncovered)
+        .bind(self.supply("work_order", self.work).await?)
         .fetch_one(&self.f.pool)
         .await
     }
@@ -86,20 +108,28 @@ impl Job {
     async fn peg(
         &self,
         need: Uuid,
-        supply_type: &str,
+        supply_type: &'static str,
         id: Option<Uuid>,
         day: Option<i32>,
         uncertain: bool,
     ) -> sqlx::Result<()> {
+        let supply = if let Some(id) = id {
+            self.supply(supply_type, id).await?
+        } else {
+            assert_eq!(supply_type, "inventory");
+            sqlx::query_scalar("INSERT INTO mrp_supply (id, mrp_run_id, supply_type, item_id, site_location_id, demand_pool_id)
+                SELECT uuidv7(), mrp_run_id, 'inventory', item_id, site_location_id, demand_pool_id
+                FROM mrp_requirement WHERE mrp_run_id = $1 AND id = $2 RETURNING id")
+                .bind(self.run).bind(need).fetch_one(&self.f.pool).await?
+        };
         sqlx::query(
-            "INSERT INTO mrp_pegging (id, mrp_run_id, requirement_id, pegging_type, supply_type,
+            "INSERT INTO mrp_pegging (id, mrp_run_id, requirement_id, pegging_type,
                  supply_id, effective_avail_date, supply_uncertain, pegged_qty)
-             VALUES (uuidv7(), $1, $2, 'soft', $3, $4, $5, $6, 1)",
+             VALUES (uuidv7(), $1, $2, 'soft', $3, $4, $5, 1)",
         )
         .bind(self.run)
         .bind(need)
-        .bind(supply_type)
-        .bind(id)
+        .bind(supply)
         .bind(day.map(|d| at(d).date_naive()))
         .bind(uncertain)
         .execute(&self.f.pool)
@@ -182,7 +212,7 @@ async fn latest_external_receipt_uses_the_local_cutoff(pool: PgPool) -> TestResu
         job.peg(
             need,
             "purchase_order_line",
-            Some(Uuid::now_v7()),
+            Some(job.purchase_line().await?),
             Some(day),
             false,
         )
@@ -223,7 +253,7 @@ async fn uncovered_input_only_blocks_its_operation_until_started(pool: PgPool) -
     job.peg(
         need,
         "purchase_order_line",
-        Some(Uuid::now_v7()),
+        Some(job.purchase_line().await?),
         Some(2),
         false,
     )
@@ -256,7 +286,7 @@ async fn stock_adds_no_limit_but_uncertain_supply_blocks(pool: PgPool) -> TestRe
     job.peg(
         need,
         "purchase_order_line",
-        Some(Uuid::now_v7()),
+        Some(job.purchase_line().await?),
         None,
         true,
     )
@@ -387,20 +417,20 @@ async fn planned_order_follows_firming_and_conversion_on_both_sides(pool: PgPool
     let raw = job.f.item("raw").await?;
     let need = sqlx::query_scalar(
         "INSERT INTO mrp_requirement (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
-             demand_type, demand_id, enables_supply_type, enables_supply_id, need_date,
+             demand_planned_order_id, enables_supply_id, need_date,
              required_qty, covered_on_time_qty)
-         SELECT uuidv7(), mrp_run_id, $2, site_location_id, demand_pool_id, 'planned_work_order',
-                id, 'planned_order', id, release_date, 1, 1
+         SELECT uuidv7(), mrp_run_id, $2, site_location_id, demand_pool_id, id, $3, release_date, 1, 1
          FROM mrp_planned_order WHERE id = $1 ORDER BY id RETURNING id",
     )
     .bind(planned_order)
     .bind(raw)
+    .bind(job.supply("planned_order", planned_order).await?)
     .fetch_one(&pool)
     .await?;
     job.peg(
         need,
         "purchase_order_line",
-        Some(Uuid::now_v7()),
+        Some(job.purchase_line().await?),
         Some(1),
         false,
     )
@@ -500,14 +530,14 @@ async fn firm_planned_order_line_follows_its_bom_operation_into_the_work_order(
     .await?;
     sqlx::query(
         "INSERT INTO mrp_requirement (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
-             demand_type, demand_id, enables_supply_type, enables_supply_id, need_date,
+             demand_firm_planned_order_line_id, enables_supply_id, need_date,
              required_qty, uncovered_qty)
-         SELECT uuidv7(), $1, item_id, site_location_id, demand_pool_id, 'firm_planned_order_line',
-                id, 'firm_planned_order', firm_planned_order_id, need_date, 1, 1
+         SELECT uuidv7(), $1, item_id, site_location_id, demand_pool_id, id, $3, need_date, 1, 1
          FROM mrp_firm_planned_order_line WHERE id = $2 ORDER BY id",
     )
     .bind(job.run)
     .bind(component)
+    .bind(job.supply("firm_planned_order", firm_planned_order).await?)
     .execute(&pool)
     .await?;
     job.peg(

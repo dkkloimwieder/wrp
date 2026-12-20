@@ -105,6 +105,18 @@ The planner cannot recover rows that the caller omits.
 
 ## Preserve output and quantities
 
+Keep each demand key linked to the row that extraction reads.
+A planned work order and a planned transfer share `demand_planned_order_id`.
+Read the order type from the planned order in the same run.
+Use `mrp_supply` for the supply that a requirement enables, a peg assigns or a message names.
+Keep transfer legs separate even when they share a line.
+Only free stock uses the item, site and demand pool as its key.
+If a source row disappears between extraction and persistence, the foreign key rejects the write and the run fails.
+
+Conversion records the header in `converted_purchase_order_id`, `converted_work_order_id` or `converted_transfer_order_id`.
+Keep that header while the firm planned order refers to it.
+The origin IDs must survive removal of the original run.
+
 The first review rejected the UUID ordering concern. [Cargo.lock](../Cargo.lock) pins `uuid` to `1.29.3`.
 Within one process, `Uuid::now_v7()` guarantees creation order through a shared 42-bit monotonic counter.
 Keep this behavior without extra sequence columns, a custom generator or a separate ordering abstraction.
@@ -163,7 +175,7 @@ Simulations do not hold the authoritative lock. WAMN must identify and clean up 
 A terminal run has finished execution. The proof of concept cannot prune a terminal run with output rows.
 The insert guards in migration 0002 lock each run once per output insert statement in ascending ID order.
 Row guards protect updates and deletes.
-All six output foreign keys that include the run ID use `NOT DEFERRABLE` and `RESTRICT`.
+All output foreign keys that include the run ID use `NOT DEFERRABLE` and `RESTRICT`.
 If an insert names a missing run, PostgreSQL reports `23503`.
 If the run exists and its status differs from `running`, the insert guard reports `MR001`.
 Keep output immutable without a blanket `DELETE` exception.

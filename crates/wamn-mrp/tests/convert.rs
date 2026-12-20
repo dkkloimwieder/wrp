@@ -96,7 +96,8 @@ async fn round_trip(
     assert!(first.fallback_assignments.is_empty());
     assert_eq!(first.order_type, order_type);
     let state: (String, Uuid) = sqlx::query_as(
-        "SELECT status, converted_order_id FROM mrp_firm_planned_order WHERE id = $1",
+        "SELECT status, coalesce(converted_purchase_order_id, converted_work_order_id, converted_transfer_order_id)
+         FROM mrp_firm_planned_order WHERE id = $1",
     )
     .bind(c.id)
     .fetch_one(pool)
@@ -748,7 +749,8 @@ async fn deleted_source_line_keeps_the_frozen_input_on_the_first_operation(
 
 async fn assert_still_firmed(pool: &PgPool, id: Uuid) -> TestResult {
     let state: (String, Option<Uuid>) = sqlx::query_as(
-        "SELECT status, converted_order_id FROM mrp_firm_planned_order WHERE id = $1",
+        "SELECT status, coalesce(converted_purchase_order_id, converted_work_order_id, converted_transfer_order_id)
+         FROM mrp_firm_planned_order WHERE id = $1",
     )
     .bind(id)
     .fetch_one(pool)

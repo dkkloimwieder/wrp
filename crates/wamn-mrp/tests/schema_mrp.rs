@@ -10,9 +10,11 @@ async fn rejects<'e>(
     executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
     state: &str,
     constraint: &str,
-    sql: &'static str,
+    sql: &str,
 ) {
-    let result = sqlx::query(sql).execute(executor).await;
+    let result = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .execute(executor)
+        .await;
     let error = result
         .as_ref()
         .err()
@@ -67,7 +69,10 @@ async fn buy_source(pool: &PgPool) -> Result<(), sqlx::Error> {
                  (SELECT id FROM vendor_status WHERE code = 'active'));
          INSERT INTO item_source (id, item_id, site_location_id, source_type, vendor_id)
          VALUES (uuidv7(), (SELECT id FROM item), (SELECT id FROM location WHERE number = 'A'),
-                 'buy', (SELECT id FROM vendor));",
+                 'buy', (SELECT id FROM vendor));
+         INSERT INTO demand_forecast (id, item_id, site_location_id, demand_pool_id, bucket_date, quantity, uom_id)
+         SELECT uuidv7(), id, (SELECT id FROM location), default_demand_pool_id(), '2026-12-20', 5,
+                stock_uom_id FROM item;",
     )
     .execute(pool)
     .await?;
@@ -274,32 +279,39 @@ async fn subsidiary_scope_requires_simulation(pool: PgPool) -> Result<(), sqlx::
     Ok(())
 }
 
-// Each insert generates a new ID so repeating it after publication would
-// otherwise be legal, even with the original output still present.
+// Use fresh IDs for the guard tests. After publication, try free stock
+// so the supply key does not duplicate the planned order supply.
 const INSERT_PLAN: &str =
     "INSERT INTO mrp_planned_order (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
                                     item_source_id, order_type, vendor_id, quantity, required_release_date,
                                     release_date, receipt_date, available_date, trigger_type)
-     SELECT uuidv7(), (SELECT id FROM mrp_run), item_id, site_location_id, default_demand_pool_id(),
+     SELECT uuidv7(), runs.run_id, item_id, site_location_id, default_demand_pool_id(),
             id, 'purchase', vendor_id, 5, '2026-12-18', '2026-12-18', '2026-12-20', '2026-12-20', 'mrp_shortage'
-     FROM item_source";
+     FROM item_source CROSS JOIN (SELECT id AS run_id FROM mrp_run) runs";
+
+const INSERT_SUPPLY: &str = "INSERT INTO mrp_supply (id, mrp_run_id, supply_type, planned_order_id)
+     SELECT uuidv7(), mrp_run_id, 'planned_order', id FROM mrp_planned_order";
+
+const FREE_STOCK: &str =
+    "INSERT INTO mrp_supply (id, mrp_run_id, supply_type, item_id, site_location_id, demand_pool_id)
+     SELECT uuidv7(), mrp_run_id, 'inventory', item_id, site_location_id, demand_pool_id
+     FROM mrp_planned_order";
 
 const INSERT_REQUIREMENT: &str =
     "INSERT INTO mrp_requirement (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
-                                  demand_type, demand_id, need_date, required_qty, covered_on_time_qty)
+                                  demand_forecast_id, need_date, required_qty, covered_on_time_qty)
      SELECT uuidv7(), mrp_run_id, item_id, site_location_id, demand_pool_id,
-            'forecast', uuidv7(), available_date, quantity, quantity FROM mrp_planned_order";
+            (SELECT id FROM demand_forecast), available_date, quantity, quantity FROM mrp_planned_order";
 
-const INSERT_PEG: &str =
-    "INSERT INTO mrp_pegging
-         (id, mrp_run_id, requirement_id, pegging_type, supply_type, supply_id, pegged_qty)
-     SELECT uuidv7(), mrp_run_id, id, 'soft', 'planned_order', (SELECT id FROM mrp_planned_order), required_qty
-     FROM mrp_requirement";
+const INSERT_PEG: &str = "INSERT INTO mrp_pegging
+         (id, mrp_run_id, requirement_id, pegging_type, supply_id, pegged_qty)
+     SELECT uuidv7(), r.mrp_run_id, r.id, 'soft', s.id, r.required_qty
+     FROM mrp_requirement r JOIN mrp_supply s ON s.mrp_run_id = r.mrp_run_id";
 
 const INSERT_MESSAGE: &str =
     "INSERT INTO mrp_action_message (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
-                                     target_type, action_type, reason)
-     SELECT uuidv7(), mrp_run_id, item_id, site_location_id, demand_pool_id, 'node', 'shortage', 'Test shortage'
+                                     action_type, reason)
+     SELECT uuidv7(), mrp_run_id, item_id, site_location_id, demand_pool_id, 'shortage', 'Test shortage'
      FROM mrp_requirement";
 
 async fn running_outputs(pool: &PgPool) -> Result<(), sqlx::Error> {
@@ -307,6 +319,7 @@ async fn running_outputs(pool: &PgPool) -> Result<(), sqlx::Error> {
     for sql in [
         INSERT_RUN,
         INSERT_PLAN,
+        INSERT_SUPPLY,
         INSERT_REQUIREMENT,
         INSERT_PEG,
         INSERT_MESSAGE,
@@ -328,20 +341,16 @@ async fn requirements_balance_and_action_targets_match_their_type(
             "UPDATE mrp_requirement SET uncovered_qty = 1",
         ),
         (
-            "mrp_requirement_check1",
-            "UPDATE mrp_requirement SET enables_supply_id = uuidv7()",
+            "mrp_requirement_demand_check",
+            "UPDATE mrp_requirement SET demand_forecast_id = NULL",
         ),
         (
-            "mrp_requirement_check1",
-            "UPDATE mrp_requirement SET enables_supply_type = 'planned_order'",
-        ),
-        (
-            "mrp_action_message_check",
-            "UPDATE mrp_action_message SET target_id = uuidv7()",
+            "mrp_requirement_demand_check",
+            "UPDATE mrp_requirement SET demand_planned_order_id = (SELECT id FROM mrp_planned_order)",
         ),
         (
             "mrp_action_message_check",
-            "UPDATE mrp_action_message SET target_type = 'requirement'",
+            "UPDATE mrp_action_message SET requirement_id = (SELECT id FROM mrp_requirement), supply_id = (SELECT id FROM mrp_supply)",
         ),
     ] {
         rejects(&pool, CHECK, constraint, sql).await;
@@ -349,8 +358,8 @@ async fn requirements_balance_and_action_targets_match_their_type(
 
     sqlx::raw_sql(
         "UPDATE mrp_requirement SET covered_on_time_qty = 2, covered_late_qty = 1, uncovered_qty = 2,
-                enables_supply_type = 'work_order', enables_supply_id = uuidv7();
-         UPDATE mrp_action_message SET target_type = 'requirement', target_id = (SELECT id FROM mrp_requirement);",
+                enables_supply_id = (SELECT id FROM mrp_supply);
+         UPDATE mrp_action_message SET requirement_id = (SELECT id FROM mrp_requirement);",
     )
     .execute(&pool)
     .await?;
@@ -383,7 +392,7 @@ async fn hard_inventory_pegs_require_a_lock_and_stock_identity(
                                       supply_inventory_id, demand_sales_order_line_id, quantity, uom_id)
          SELECT (SELECT id FROM allocation), 10, 'AL-10', (SELECT id FROM allocation_line_status WHERE code = 'active'),
                 item_id, demand_pool_id, 'STOCK', id, 5, uom_id FROM sales_order_line;
-         UPDATE mrp_requirement SET demand_type = 'sales_order_line', demand_id = (SELECT id FROM sales_order_line);",
+         UPDATE mrp_requirement SET demand_forecast_id = NULL, demand_sales_order_line_id = (SELECT id FROM sales_order_line);",
     )
     .execute(&pool)
     .await?;
@@ -398,37 +407,40 @@ async fn hard_inventory_pegs_require_a_lock_and_stock_identity(
             "UPDATE mrp_pegging SET allocation_line_id = (SELECT id FROM allocation_line)",
         ),
         (
-            "mrp_pegging_check1",
-            "UPDATE mrp_pegging SET supply_id = NULL",
+            "mrp_supply_source_check",
+            "UPDATE mrp_supply SET supply_type = 'inventory'",
         ),
         (
-            "mrp_pegging_check1",
-            "UPDATE mrp_pegging SET supply_type = 'inventory'",
-        ),
-        (
-            "mrp_pegging_check2",
-            "UPDATE mrp_pegging SET supply_inventory_id = 'STOCK'",
+            "mrp_supply_source_check",
+            "UPDATE mrp_supply SET inventory_id = 'STOCK'",
         ),
     ] {
         rejects(&pool, CHECK, constraint, sql).await;
     }
-    sqlx::query("UPDATE mrp_pegging SET supply_type = 'inventory', supply_id = NULL")
+    let result = sqlx::query("UPDATE mrp_pegging SET supply_id = NULL")
         .execute(&pool)
-        .await?;
-    rejects(
-        &pool,
-        CHECK,
-        "mrp_pegging_check3",
-        "UPDATE mrp_pegging
-         SET pegging_type = 'hard', allocation_line_id = (SELECT id FROM allocation_line)",
-    )
-    .await;
+        .await;
+    assert_eq!(
+        result
+            .as_ref()
+            .err()
+            .and_then(sqlx::Error::as_database_error)
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("23502")
+    );
+    sqlx::query(FREE_STOCK).execute(&pool).await?;
     sqlx::query(
-        "UPDATE mrp_pegging SET pegging_type = 'hard',
-                allocation_line_id = (SELECT id FROM allocation_line), supply_inventory_id = 'STOCK'",
+        "UPDATE mrp_pegging SET supply_id = (SELECT id FROM mrp_supply WHERE supply_type = 'inventory')",
     )
     .execute(&pool)
     .await?;
+    // persist rejects a hard peg on free stock before it reaches these tables.
+    sqlx::raw_sql(
+        "UPDATE mrp_supply SET item_id = NULL, site_location_id = NULL, demand_pool_id = NULL,
+                inventory_id = 'STOCK' WHERE supply_type = 'inventory';
+         UPDATE mrp_pegging SET pegging_type = 'hard', allocation_line_id = (SELECT id FROM allocation_line)",
+    ).execute(&pool).await?;
     Ok(())
 }
 
@@ -460,12 +472,16 @@ async fn firm_planned_order_claims_a_planned_order_once_and_records_conversion(
     .await;
     for sql in [
         "UPDATE mrp_firm_planned_order SET status = 'converted'",
-        "UPDATE mrp_firm_planned_order SET converted_order_id = uuidv7()",
+        "UPDATE mrp_firm_planned_order SET converted_purchase_order_id = uuidv7()",
     ] {
-        rejects(&pool, CHECK, "mrp_firm_planned_order_check1", sql).await;
+        rejects(&pool, CHECK, "mrp_firm_planned_order_conversion_check", sql).await;
     }
-    sqlx::query(
-        "UPDATE mrp_firm_planned_order SET status = 'converted', converted_order_id = uuidv7()",
+    sqlx::raw_sql(
+        "INSERT INTO purchase_order (number, subsidiary_id, site_location_id, vendor_id, type_id, status_id)
+         SELECT 'PO', subsidiary_id, id, (SELECT id FROM vendor),
+                (SELECT id FROM purchase_order_type WHERE code = 'standard'),
+                (SELECT id FROM purchase_order_status WHERE code = 'open') FROM location;
+         UPDATE mrp_firm_planned_order SET status = 'converted', converted_purchase_order_id = (SELECT id FROM purchase_order)",
     )
     .execute(&pool)
     .await?;
@@ -524,6 +540,9 @@ async fn published_outputs_are_write_once_but_the_run_can_be_superseded(
         INSERT_PLAN,
         "UPDATE mrp_planned_order SET quantity = 6",
         "DELETE FROM mrp_planned_order",
+        FREE_STOCK,
+        "UPDATE mrp_supply SET supply_type = supply_type",
+        "DELETE FROM mrp_supply",
         INSERT_REQUIREMENT,
         "UPDATE mrp_requirement SET at_risk = true",
         "DELETE FROM mrp_requirement",
@@ -560,9 +579,9 @@ async fn one_closed_run_rejects_the_whole_output_insert(pool: PgPool) -> Result<
         WRITE_GUARD,
         "mrp_output_run_running",
         "INSERT INTO mrp_action_message (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
-                                         target_type, action_type, reason)
+                                         action_type, reason)
          SELECT uuidv7(), id, (SELECT id FROM item), (SELECT id FROM location),
-                default_demand_pool_id(), 'node', 'shortage', 'Test shortage'
+                default_demand_pool_id(), 'shortage', 'Test shortage'
          FROM mrp_run ORDER BY simulation",
     )
     .await;
@@ -583,18 +602,19 @@ async fn missing_run_fails_the_foreign_key_at_insert(pool: PgPool) -> Result<(),
          SELECT uuidv7(), uuidv7(), item_id, site_location_id, demand_pool_id, item_source_id,
                 order_type, vendor_id, quantity, required_release_date, release_date, receipt_date,
                 available_date, trigger_type FROM mrp_planned_order",
+        "INSERT INTO mrp_supply (id, mrp_run_id, supply_type, item_id, site_location_id, demand_pool_id)
+         SELECT uuidv7(), uuidv7(), 'inventory', item_id, site_location_id, demand_pool_id FROM mrp_planned_order",
         "INSERT INTO mrp_requirement (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
-                                      demand_type, demand_id, parent_requirement_id, need_date,
+                                      demand_forecast_id, parent_requirement_id, need_date,
                                       required_qty, covered_on_time_qty)
-         SELECT uuidv7(), uuidv7(), item_id, site_location_id, demand_pool_id, demand_type,
-                demand_id, id, need_date, required_qty, covered_on_time_qty FROM mrp_requirement",
+         SELECT uuidv7(), uuidv7(), item_id, site_location_id, demand_pool_id, demand_forecast_id, id, need_date, required_qty, covered_on_time_qty FROM mrp_requirement",
         "INSERT INTO mrp_pegging
-             (id, mrp_run_id, requirement_id, pegging_type, supply_type, pegged_qty)
-         SELECT uuidv7(), uuidv7(), id, 'soft', 'inventory', required_qty FROM mrp_requirement",
+             (id, mrp_run_id, requirement_id, pegging_type, supply_id, pegged_qty)
+         SELECT uuidv7(), uuidv7(), id, 'soft', (SELECT id FROM mrp_supply), required_qty FROM mrp_requirement",
         "INSERT INTO mrp_action_message (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
-                                         target_type, action_type, reason)
+                                         action_type, reason)
          SELECT uuidv7(), uuidv7(), item_id, site_location_id, demand_pool_id,
-                target_type, action_type, reason FROM mrp_action_message",
+                action_type, reason FROM mrp_action_message",
     ] {
         let mut tx = pool.begin().await?;
         sqlx::query("SET CONSTRAINTS ALL DEFERRED").execute(&mut *tx).await?;
@@ -644,10 +664,10 @@ async fn bulk_insert_accepts_a_requirement_before_its_parent(
     let rows = sqlx::query(
         "WITH parent AS (SELECT uuidv7() AS id)
          INSERT INTO mrp_requirement (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
-                                      demand_type, demand_id, parent_requirement_id, need_date,
+                                      demand_forecast_id, parent_requirement_id, need_date,
                                       required_qty, covered_on_time_qty)
          SELECT CASE WHEN child THEN uuidv7() ELSE parent.id END,
-                mrp_run_id, item_id, site_location_id, demand_pool_id, 'forecast', uuidv7(),
+                mrp_run_id, item_id, site_location_id, demand_pool_id, (SELECT id FROM demand_forecast),
                 CASE WHEN child THEN parent.id END, available_date, quantity, quantity
          FROM mrp_planned_order CROSS JOIN parent CROSS JOIN (VALUES (true), (false)) AS rows(child)
          ORDER BY child DESC",
@@ -775,9 +795,9 @@ async fn moving_output_checks_both_runs(pool: PgPool) -> Result<(), sqlx::Error>
                               snapshot_at, calc_horizon_date, simulation)
          SELECT uuidv7(), 0, 0, 'running', engine_version, snapshot_at, calc_horizon_date, true FROM mrp_run;
          INSERT INTO mrp_action_message (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
-                                         target_type, action_type, reason)
+                                         action_type, reason)
          SELECT uuidv7(), (SELECT id FROM mrp_run WHERE simulation), item_id, site_location_id,
-                demand_pool_id, target_type, action_type, reason FROM mrp_action_message;",
+                demand_pool_id, action_type, reason FROM mrp_action_message;",
     )
     .execute(&pool)
     .await?;
@@ -827,5 +847,162 @@ async fn completed_failed_and_stale_runs_cannot_receive_output(
         }
         sqlx::query("DELETE FROM mrp_run").execute(&pool).await?;
     }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn supply_identity_and_source_keys(pool: PgPool) -> sqlx::Result<()> {
+    running_outputs(&pool).await?;
+    // The primary key also rules out duplicates of the run and ID pair.
+    // Check the composite key separately because it backs same-run references.
+    let run_key: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM pg_constraint WHERE conrelid = 'mrp_supply'::regclass
+            AND contype = 'u' AND pg_get_constraintdef(oid) = 'UNIQUE (mrp_run_id, id)')",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(run_key);
+    rejects(&pool, UNIQUE, "mrp_supply_pkey",
+        "INSERT INTO mrp_supply (id, mrp_run_id, supply_type, item_id, site_location_id, demand_pool_id)
+         SELECT s.id, s.mrp_run_id, 'inventory', p.item_id, p.site_location_id, p.demand_pool_id
+         FROM mrp_supply s JOIN mrp_planned_order p
+           ON p.mrp_run_id = s.mrp_run_id AND p.id = s.planned_order_id").await;
+    rejects(&pool, UNIQUE, "mrp_supply_identity", INSERT_SUPPLY).await;
+    for change in [
+        "supply_type = 'unknown'",
+        "planned_order_id = NULL",
+        "work_order_id = uuidv7()",
+        "item_id = (SELECT id FROM item)",
+        "site_location_id = (SELECT id FROM location)",
+        "demand_pool_id = default_demand_pool_id()",
+    ] {
+        rejects(
+            &pool,
+            CHECK,
+            "mrp_supply_source_check",
+            &format!("UPDATE mrp_supply SET {change}"),
+        )
+        .await;
+    }
+    for (supply, column) in [
+        ("inventory", "inventory_id"),
+        ("purchase_order_line", "purchase_order_line_id"),
+        (
+            "purchase_order_line_release",
+            "purchase_order_line_release_id",
+        ),
+        ("work_order", "work_order_id"),
+        ("transfer_in_transit", "transfer_order_line_id"),
+        ("transfer_awaiting_dispatch", "transfer_order_line_id"),
+        ("firm_planned_order", "firm_planned_order_id"),
+    ] {
+        let set = format!("UPDATE mrp_supply SET supply_type = '{supply}'");
+        rejects(&pool, CHECK, "mrp_supply_source_check", &set).await;
+        rejects(
+            &pool,
+            FOREIGN_KEY,
+            &format!("mrp_supply_{column}_fkey"),
+            &format!("{set}, planned_order_id = NULL, {column} = uuidv7()"),
+        )
+        .await;
+    }
+    sqlx::query(FREE_STOCK).execute(&pool).await?;
+    rejects(&pool, UNIQUE, "mrp_supply_identity", FREE_STOCK).await;
+    for (column, fk) in [
+        ("item_id", "mrp_supply_item_id_fkey"),
+        ("site_location_id", "mrp_supply_site_fk"),
+        ("demand_pool_id", "mrp_supply_demand_pool_id_fkey"),
+    ] {
+        let change = |value: &str| {
+            format!("UPDATE mrp_supply SET {column} = {value} WHERE supply_type = 'inventory'")
+        };
+        rejects(&pool, CHECK, "mrp_supply_source_check", &change("NULL")).await;
+        rejects(&pool, FOREIGN_KEY, fk, &change("uuidv7()")).await;
+    }
+    for source in [
+        "sales_order_line",
+        "sales_order_line_release",
+        "forecast",
+        "work_order_operation_line",
+        "transfer_order_line",
+        "firm_planned_order_line",
+    ] {
+        let clear = if source == "forecast" {
+            ""
+        } else {
+            "demand_forecast_id = NULL,"
+        };
+        rejects(
+            &pool,
+            FOREIGN_KEY,
+            &format!("mrp_requirement_demand_{source}_id_fkey"),
+            &format!("UPDATE mrp_requirement SET {clear} demand_{source}_id = uuidv7()"),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn output_links_cannot_cross_runs(pool: PgPool) -> sqlx::Result<()> {
+    buy_source(&pool).await?;
+    for sql in [
+        INSERT_RUN,
+        INSERT_SIMULATION,
+        INSERT_PLAN,
+        INSERT_SUPPLY,
+        INSERT_REQUIREMENT,
+        INSERT_PEG,
+        INSERT_MESSAGE,
+    ] {
+        sqlx::query(sql).execute(&pool).await?;
+    }
+    for (table, column, parent) in [
+        ("mrp_supply", "planned_order_id", "mrp_planned_order"),
+        (
+            "mrp_requirement",
+            "demand_planned_order_id",
+            "mrp_planned_order",
+        ),
+        ("mrp_requirement", "enables_supply_id", "mrp_supply"),
+        (
+            "mrp_requirement",
+            "parent_requirement_id",
+            "mrp_requirement",
+        ),
+        ("mrp_pegging", "requirement_id", "mrp_requirement"),
+        ("mrp_pegging", "supply_id", "mrp_supply"),
+        ("mrp_action_message", "requirement_id", "mrp_requirement"),
+        ("mrp_action_message", "supply_id", "mrp_supply"),
+    ] {
+        let clear = if column == "demand_planned_order_id" {
+            "demand_forecast_id = NULL,"
+        } else {
+            ""
+        };
+        let sql = format!("UPDATE {table} SET {clear} {column} =
+            (SELECT id FROM {parent} WHERE mrp_run_id = (SELECT id FROM mrp_run WHERE simulation) ORDER BY id LIMIT 1)
+            WHERE mrp_run_id = (SELECT id FROM mrp_run WHERE NOT simulation)");
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET CONSTRAINTS ALL DEFERRED")
+            .execute(&mut *tx)
+            .await?;
+        rejects(
+            &mut *tx,
+            FOREIGN_KEY,
+            &format!("{table}_mrp_run_id_{column}_fkey"),
+            &sql,
+        )
+        .await;
+        tx.rollback().await?;
+    }
+    // The same free stock belongs in both runs.
+    assert_eq!(
+        sqlx::query(FREE_STOCK)
+            .execute(&pool)
+            .await?
+            .rows_affected(),
+        2
+    );
     Ok(())
 }

@@ -954,7 +954,7 @@ fn independent_transfer_and_firm_planned_order_cycles_report_in_supply_order()
     assert_eq!(result.actions.len(), 4);
     assert_cycle(
         &result.actions[0],
-        ActionTarget::TransferOrderLine(snapshot.supplies[2].id.clone()),
+        ActionTarget::TransferAwaitingDispatch(snapshot.supplies[2].id.clone()),
         &here,
     );
     assert_cycle(
@@ -964,7 +964,7 @@ fn independent_transfer_and_firm_planned_order_cycles_report_in_supply_order()
     );
     assert_late_component(
         &result.actions[2],
-        ActionTarget::TransferOrderLine(snapshot.supplies[3].id.clone()),
+        ActionTarget::TransferAwaitingDispatch(snapshot.supplies[3].id.clone()),
         &there,
         3,
         None,

@@ -52,8 +52,12 @@ pub struct FirmPlannedOrder {
     pub available_date: NaiveDate,
     /// Current firm planned order status (`firmed`, `converted` or `cancelled`).
     pub status: String,
-    /// Operational order recorded on conversion.
-    pub converted_order_id: Option<Uuid>,
+    /// Purchase order created on conversion.
+    pub converted_purchase_order_id: Option<Uuid>,
+    /// Work order created on conversion.
+    pub converted_work_order_id: Option<Uuid>,
+    /// Transfer order created on conversion.
+    pub converted_transfer_order_id: Option<Uuid>,
     /// True only for the call that claimed the planned order.
     pub created: bool,
 }
@@ -144,17 +148,18 @@ async fn freeze_lines(
     // A real leaf has a peg in this run or a positive uncovered_qty.
     sqlx::query(
         "WITH inputs AS (
-             SELECT * FROM mrp_requirement
-             WHERE mrp_run_id = $1 AND enables_supply_type = 'planned_order'
-               AND enables_supply_id = $2
+             SELECT r.*, o.order_type FROM mrp_requirement r
+             JOIN mrp_supply s ON s.mrp_run_id = r.mrp_run_id AND s.id = r.enables_supply_id
+             JOIN mrp_planned_order o ON o.mrp_run_id = r.mrp_run_id AND o.id = r.demand_planned_order_id
+             WHERE r.mrp_run_id = $1 AND s.planned_order_id = $2
          )
          INSERT INTO mrp_firm_planned_order_line (
              id, firm_planned_order_id, line_number, line_type, item_id, site_location_id,
              demand_pool_id, bom_operation_line_id, quantity, need_date)
          SELECT uuidv7(), $3, row_number() OVER (ORDER BY r.id),
-                CASE r.demand_type
-                    WHEN 'planned_work_order' THEN 'component'
-                    WHEN 'planned_transfer_order' THEN 'transfer_dispatch'
+                CASE r.order_type
+                    WHEN 'work' THEN 'component'
+                    WHEN 'transfer' THEN 'transfer_dispatch'
                 END,
                 r.item_id, r.site_location_id, r.demand_pool_id, r.bom_operation_line_id,
                 r.required_qty, r.need_date

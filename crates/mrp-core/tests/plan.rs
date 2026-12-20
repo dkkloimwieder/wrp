@@ -1406,7 +1406,7 @@ fn engineering_hold_reports_a_hard_floor_breach_after_customer_coverage() -> Res
     assert_eq!(result.actions.len(), 1);
     let breach = &result.actions[0];
     assert_eq!(breach.node, item);
-    assert_eq!(breach.target, ActionTarget::Node);
+    assert_eq!(breach.target, ActionTarget::ItemSitePool);
     assert_eq!(breach.action_type, ActionType::Shortage);
     assert_eq!(breach.scheduled_date, Some(day(0)));
     assert_eq!(breach.scheduled_qty, Some(3.into()));
@@ -1444,7 +1444,7 @@ fn hard_safety_stock_reports_a_rop_breach_without_a_second_order() -> Result<(),
     assert_eq!(result.actions.len(), 1);
     let a = &result.actions[0];
     assert_eq!(a.action_type, ActionType::Shortage);
-    assert_eq!(a.target, ActionTarget::Node);
+    assert_eq!(a.target, ActionTarget::ItemSitePool);
     assert_eq!(a.scheduled_qty, Some(9.into()));
     assert_eq!(a.scheduled_date, Some(day(0)));
     assert_eq!(a.suggested_date, Some(day(1)));

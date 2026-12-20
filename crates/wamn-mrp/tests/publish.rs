@@ -180,6 +180,7 @@ async fn pipelines_supersede_without_changing_prior_output(pool: PgPool) -> Test
         first.counts,
         PersistSummary {
             planned_orders: 1,
+            supplies: 1,
             requirements: 1,
             peggings: 1,
             actions: 1,
@@ -566,7 +567,7 @@ async fn hard_safety_stock_persists_a_node_shortage_and_firms_one_refill(
     assert_eq!(refill.available_date, day(2));
     assert_eq!(loaded.actions.len(), 1);
     let breach = &loaded.actions[0];
-    assert_eq!(breach.target, ActionTarget::Node);
+    assert_eq!(breach.target, ActionTarget::ItemSitePool);
     assert_eq!(breach.node, refill.node);
     assert_eq!(breach.action_type, ActionType::Shortage);
     assert_eq!(breach.scheduled_qty, Some(3.into()));

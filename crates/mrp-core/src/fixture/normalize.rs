@@ -46,7 +46,7 @@ struct Order {
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Reference {
-    Node,
+    ItemSitePool,
     SalesOrderLine(ExtKey),
     SalesOrderLineRelease(ExtKey),
     Forecast(ExtKey),
@@ -243,7 +243,7 @@ fn describe_action(row: &ActionMessage, orders: &Orders, needs: &Needs) -> Messa
     Message {
         node: row.node.clone(),
         target: match &row.target {
-            ActionTarget::Node => Reference::Node,
+            ActionTarget::ItemSitePool => Reference::ItemSitePool,
             ActionTarget::Requirement(id) => Reference::Requirement(needs[id].clone()),
             ActionTarget::PurchaseOrderLine(id) => {
                 Reference::External(SupplyType::PurchaseOrderLine, id.clone())
@@ -252,7 +252,12 @@ fn describe_action(row: &ActionMessage, orders: &Orders, needs: &Needs) -> Messa
                 Reference::External(SupplyType::PurchaseOrderLineRelease, id.clone())
             }
             ActionTarget::WorkOrder(id) => Reference::External(SupplyType::WorkOrder, id.clone()),
-            ActionTarget::TransferOrderLine(id) => Reference::TransferOrderLine(id.clone()),
+            ActionTarget::TransferInTransit(id) => {
+                Reference::External(SupplyType::TransferInTransit, id.clone())
+            }
+            ActionTarget::TransferAwaitingDispatch(id) => {
+                Reference::External(SupplyType::TransferAwaitingDispatch, id.clone())
+            }
             ActionTarget::FirmPlannedOrder(id) => {
                 Reference::External(SupplyType::FirmPlannedOrder, id.clone())
             }

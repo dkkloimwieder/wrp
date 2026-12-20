@@ -69,7 +69,7 @@ pub(super) fn report(
             let gap = qty::checked_sub(floor.quantity, free)?;
             result.actions.push(ActionMessage {
                 node: floor.node.clone(),
-                target: ActionTarget::Node,
+                target: ActionTarget::ItemSitePool,
                 action_type: ActionType::Shortage,
                 scheduled_date: Some(date),
                 suggested_date: None,

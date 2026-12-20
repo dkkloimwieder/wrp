@@ -155,6 +155,12 @@ Purchases need a vendor, work orders need a manufacturing revision and transfers
 A run cannot switch between simulation and authoritative mode.
 A finished run cannot reopen. A published run can only become `superseded`.
 
+Each run stores one `mrp_supply` row for each supply that a requirement, peg or message names.
+A transfer line can supply two legs. Each leg has its own row.
+Free stock uses the item, site and demand pool. A hard stock peg identifies one inventory row.
+A message can refer to a requirement or a supply in the run. With neither link, `show` displays `item_site_pool`.
+For a transfer, it displays `transfer_in_transit` or `transfer_awaiting_dispatch` and the line ID.
+
 When a statement inserts MRP output, the guard locks each run once in ascending ID order.
 Row guards protect updates and deletes.
 If an insert names a missing run, PostgreSQL reports `23503` at the end of the statement.
@@ -339,11 +345,12 @@ Each family has three item levels, a purchase order, a work order, ten sales lin
 The depot buys material and sends it to the plant. The two sites use different work calendars.
 For a smaller workload, set `MRP_BENCH_FAMILIES=50` before the command.
 
-After one warm-up run, the benchmark alternates between runs with and without the four statement-level insert guards.
+After one warm-up run, the benchmark alternates between runs with and without the five statement-level insert guards.
 It drops and restores the guards only in the scratch database and drops that database at the end.
 Both variants keep the immediate foreign key checks from migration 0002.
 The timers exclude setup, admission and changes to the guards.
 
+The following measurements and row counts predate `mrp_supply` and its insert guard.
 The machine used an Intel Core i7-1185G7 at 3.00 GHz, 60 GiB of memory, Rust 1.100.1 and PostgreSQL 19.0 in Docker.
 
 Each cell shows the median of three runs and the range in parentheses.
@@ -378,7 +385,7 @@ Shared across runs: mrp_planning_control=1 mrp_firm_planned_order=0 mrp_firm_pla
 
 ### Final correction round
 
-1. Output references. Migration 0002 uses `NOT DEFERRABLE` and `RESTRICT` on the six output foreign keys that include the run ID. PostgreSQL checks these keys before the statement-level insert guards run. A missing run gives `23503`. An existing run outside the `running` state gives `MR001`.
+1. Output references. Migration 0002 uses `NOT DEFERRABLE` and `RESTRICT` on all output foreign keys that include the run ID. PostgreSQL checks these keys before the statement-level insert guards run. A missing run gives `23503`. An existing run outside the `running` state gives `MR001`.
 2. Production time. A manual or converted work order with zero built quantity and no material consumption counts as unstarted. It keeps the full known production interval. After progress, the planner counts working days from the later of planned start and Day 0 to planned end. Unknown durations stay unknown.
 3. Material issues. A plant can issue all gross input before it finishes production. The remaining input then equals zero. Record any extra requirement explicitly. The planner never rebuilds existing work order inputs from the BOM or infers consumption from remaining output.
 4. Firming. Default 37 lets a planner firm an order from the published snapshot without rechecking

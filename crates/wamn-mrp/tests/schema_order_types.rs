@@ -81,6 +81,51 @@ async fn check_fields(
         accepted.is_empty(),
         "{order_type} accepted invalid fields: {accepted:?}"
     );
+    for header in ["purchase", "work", "transfer"] {
+        let column = format!("converted_{header}_order_id");
+        for status in ["firmed", "cancelled", "converted"] {
+            let sql = format!(
+                "UPDATE mrp_firm_planned_order SET status = '{status}', {column} = uuidv7()"
+            );
+            let result = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .execute(pool)
+                .await;
+            let fk = format!("mrp_firm_planned_order_{column}_fkey");
+            let expected = if header == order_type && status == "converted" {
+                fk.as_str()
+            } else {
+                "mrp_firm_planned_order_conversion_check"
+            };
+            assert_eq!(
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(sqlx::Error::as_database_error)
+                    .and_then(|e| e.constraint()),
+                Some(expected),
+                "{sql}: {result:?}"
+            );
+        }
+    }
+    for set in [
+        "status = 'converted'",
+        "status = 'converted', converted_purchase_order_id = uuidv7(), converted_work_order_id = uuidv7()",
+        "converted_transfer_order_id = uuidv7(), converted_work_order_id = uuidv7()",
+    ] {
+        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE mrp_firm_planned_order SET {set}"
+        )))
+        .execute(pool)
+        .await;
+        assert_eq!(
+            result
+                .as_ref()
+                .err()
+                .and_then(sqlx::Error::as_database_error)
+                .and_then(|e| e.constraint()),
+            Some("mrp_firm_planned_order_conversion_check")
+        );
+    }
     Ok(())
 }
 

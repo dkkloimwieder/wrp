@@ -145,9 +145,15 @@ CREATE TABLE mrp_firm_planned_order (
     available_date          date NOT NULL,
     status                  text NOT NULL DEFAULT 'firmed'
                              CHECK (status IN ('firmed', 'converted', 'cancelled')),
-    converted_order_id      uuid,
+    converted_purchase_order_id uuid REFERENCES purchase_order(id),
+    converted_work_order_id     uuid REFERENCES work_order(id),
+    converted_transfer_order_id uuid REFERENCES transfer_order(id),
     CHECK (available_date >= receipt_date AND receipt_date >= release_date),
-    CHECK ((status = 'converted') = (converted_order_id IS NOT NULL)),
+    CONSTRAINT mrp_firm_planned_order_conversion_check CHECK (
+        (converted_purchase_order_id IS NOT NULL) = (status = 'converted' AND order_type = 'purchase') AND
+        (converted_work_order_id IS NOT NULL)     = (status = 'converted' AND order_type = 'work') AND
+        (converted_transfer_order_id IS NOT NULL) = (status = 'converted' AND order_type = 'transfer')
+    ),
     CONSTRAINT mrp_firm_planned_order_site_fk
         FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
     CONSTRAINT mrp_firm_planned_order_src_site_fk
@@ -251,7 +257,7 @@ CREATE TRIGGER mrp_run_update_guard
     FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*)
     EXECUTE FUNCTION guard_mrp_run_update();
 
--- Check all six output keys that include the run ID at the end of each
+-- Check all output keys that include the run ID at the end of each
 -- statement, even if the transaction defers other constraints. RESTRICT
 -- prevents a writer from deleting a referenced run and reusing its ID.
 CREATE TABLE mrp_planned_order (
@@ -300,6 +306,49 @@ CREATE TABLE mrp_planned_order (
 );
 CREATE INDEX mrp_po_run_item_idx ON mrp_planned_order (mrp_run_id, item_id, site_location_id, demand_pool_id, available_date);
 
+CREATE TABLE mrp_supply (
+    id                             uuid PRIMARY KEY,
+    mrp_run_id                     uuid NOT NULL REFERENCES mrp_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    supply_type                    text NOT NULL,
+    inventory_id                   text REFERENCES inventory(id),
+    purchase_order_line_id         uuid REFERENCES purchase_order_line(id),
+    purchase_order_line_release_id uuid REFERENCES purchase_order_line_release(id),
+    work_order_id                  uuid REFERENCES work_order(id),
+    transfer_order_line_id         uuid REFERENCES transfer_order_line(id),
+    firm_planned_order_id          uuid REFERENCES mrp_firm_planned_order(id),
+    planned_order_id               uuid,
+    item_id                        uuid REFERENCES item(id),
+    site_location_id               uuid,
+    demand_pool_id                 uuid REFERENCES demand_pool(id),
+    UNIQUE (mrp_run_id, id),
+    CONSTRAINT mrp_supply_identity UNIQUE NULLS NOT DISTINCT (
+        mrp_run_id, supply_type, inventory_id, purchase_order_line_id, purchase_order_line_release_id,
+        work_order_id, transfer_order_line_id, firm_planned_order_id, planned_order_id,
+        item_id, site_location_id, demand_pool_id
+    ),
+    FOREIGN KEY (mrp_run_id, planned_order_id) REFERENCES mrp_planned_order (mrp_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    CONSTRAINT mrp_supply_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
+    CONSTRAINT mrp_supply_source_check CHECK (
+        -- Free stock uses the item, site and pool together as one key.
+        num_nonnulls(item_id, site_location_id, demand_pool_id) IN (0, 3) AND
+        num_nonnulls(inventory_id, purchase_order_line_id, purchase_order_line_release_id,
+                     work_order_id, transfer_order_line_id, firm_planned_order_id,
+                     planned_order_id, item_id) = 1 AND (
+            (supply_type = 'inventory'                   AND (inventory_id IS NOT NULL OR item_id IS NOT NULL)) OR
+            (supply_type = 'purchase_order_line'         AND purchase_order_line_id IS NOT NULL) OR
+            (supply_type = 'purchase_order_line_release' AND purchase_order_line_release_id IS NOT NULL) OR
+            (supply_type = 'work_order'                  AND work_order_id IS NOT NULL) OR
+            (supply_type = 'transfer_in_transit'         AND transfer_order_line_id IS NOT NULL) OR
+            (supply_type = 'transfer_awaiting_dispatch'  AND transfer_order_line_id IS NOT NULL) OR
+            (supply_type = 'firm_planned_order'          AND firm_planned_order_id IS NOT NULL) OR
+            (supply_type = 'planned_order'               AND planned_order_id IS NOT NULL)
+        )
+    )
+);
+
 CREATE TABLE mrp_requirement (
     id                      uuid PRIMARY KEY,
     mrp_run_id              uuid NOT NULL REFERENCES mrp_run(id)
@@ -307,19 +356,14 @@ CREATE TABLE mrp_requirement (
     item_id                 uuid NOT NULL REFERENCES item(id),
     site_location_id        uuid NOT NULL,
     demand_pool_id          uuid NOT NULL REFERENCES demand_pool(id),
-    demand_type             text NOT NULL CHECK (demand_type IN (
-                                'sales_order_line', 'sales_order_line_release', 'forecast',
-                                'work_order_operation_line', 'transfer_order_line',
-                                'firm_planned_order_line', 'planned_work_order',
-                                'planned_transfer_order'
-                            )),
-    demand_id               uuid NOT NULL,
+    demand_sales_order_line_id          uuid REFERENCES sales_order_line(id),
+    demand_sales_order_line_release_id  uuid REFERENCES sales_order_line_release(id),
+    demand_forecast_id                  uuid REFERENCES demand_forecast(id),
+    demand_work_order_operation_line_id uuid REFERENCES work_order_operation_line(id),
+    demand_transfer_order_line_id       uuid REFERENCES transfer_order_line(id),
+    demand_firm_planned_order_line_id   uuid REFERENCES mrp_firm_planned_order_line(id),
+    demand_planned_order_id             uuid,
     bom_operation_line_id   uuid,
-    -- Supply occurrence enabled by this requirement (many-to-many actual-dependency propagation)
-    enables_supply_type     text CHECK (enables_supply_type IN (
-                                'work_order', 'transfer_awaiting_dispatch',
-                                'firm_planned_order', 'planned_order'
-                            )),
     enables_supply_id       uuid,
     parent_requirement_id   uuid,
     need_date               date NOT NULL,
@@ -333,12 +377,20 @@ CREATE TABLE mrp_requirement (
     FOREIGN KEY (mrp_run_id, parent_requirement_id) REFERENCES mrp_requirement (mrp_run_id, id)
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     CHECK (covered_on_time_qty + covered_late_qty + uncovered_qty = required_qty),
-    CHECK ((enables_supply_type IS NULL) = (enables_supply_id IS NULL)),
+    CONSTRAINT mrp_requirement_demand_check CHECK (
+        num_nonnulls(demand_sales_order_line_id, demand_sales_order_line_release_id,
+                     demand_forecast_id, demand_work_order_operation_line_id, demand_transfer_order_line_id,
+                     demand_firm_planned_order_line_id, demand_planned_order_id) = 1
+    ),
+    FOREIGN KEY (mrp_run_id, demand_planned_order_id) REFERENCES mrp_planned_order (mrp_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    FOREIGN KEY (mrp_run_id, enables_supply_id) REFERENCES mrp_supply (mrp_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     CONSTRAINT mrp_requirement_site_fk
         FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
 );
 CREATE INDEX mrp_req_run_node_idx ON mrp_requirement (mrp_run_id, item_id, site_location_id, demand_pool_id, need_date);
-CREATE INDEX mrp_req_enables_idx ON mrp_requirement (mrp_run_id, enables_supply_type, enables_supply_id)
+CREATE INDEX mrp_req_enables_idx ON mrp_requirement (mrp_run_id, enables_supply_id)
     WHERE enables_supply_id IS NOT NULL;
 
 CREATE TABLE mrp_pegging (
@@ -348,26 +400,19 @@ CREATE TABLE mrp_pegging (
     requirement_id        uuid NOT NULL,
     pegging_type          text NOT NULL CHECK (pegging_type IN ('hard', 'soft')),
     allocation_line_id    uuid REFERENCES allocation_line(id),
-    supply_type           text NOT NULL CHECK (supply_type IN (
-                              'inventory', 'purchase_order_line', 'purchase_order_line_release',
-                              'work_order', 'transfer_in_transit', 'transfer_awaiting_dispatch',
-                              'firm_planned_order', 'planned_order'
-                          )),
-    supply_id             uuid,            -- non-null for all non-inventory supply types
-    supply_inventory_id   text,            -- permanent text inventory.id for hard stock pegs; NULL for aggregated free stock
+    supply_id             uuid NOT NULL,
     effective_avail_date  date,            -- settled effective availability date (NULL = immediately usable on-hand OR uncertain)
     supply_uncertain      boolean NOT NULL DEFAULT false,
     pegged_qty            numeric(18, 6) NOT NULL CHECK (pegged_qty > 0),
     late                  boolean NOT NULL DEFAULT false,
     FOREIGN KEY (mrp_run_id, requirement_id) REFERENCES mrp_requirement (mrp_run_id, id)
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
-    CHECK ((pegging_type = 'hard') = (allocation_line_id IS NOT NULL)),
-    CHECK ((supply_type = 'inventory') = (supply_id IS NULL)),
-    CHECK (supply_type = 'inventory' OR supply_inventory_id IS NULL),
-    CHECK (NOT (supply_type = 'inventory' AND pegging_type = 'hard') OR supply_inventory_id IS NOT NULL)
+    FOREIGN KEY (mrp_run_id, supply_id) REFERENCES mrp_supply (mrp_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    CHECK ((pegging_type = 'hard') = (allocation_line_id IS NOT NULL))
 );
 CREATE INDEX mrp_pegging_req_idx ON mrp_pegging (mrp_run_id, requirement_id);
-CREATE INDEX mrp_pegging_supply_idx ON mrp_pegging (mrp_run_id, supply_type, supply_id);
+CREATE INDEX mrp_pegging_supply_idx ON mrp_pegging (mrp_run_id, supply_id);
 
 CREATE TABLE mrp_action_message (
     id                uuid PRIMARY KEY,
@@ -376,12 +421,8 @@ CREATE TABLE mrp_action_message (
     item_id           uuid NOT NULL REFERENCES item(id),
     site_location_id  uuid NOT NULL,
     demand_pool_id    uuid NOT NULL REFERENCES demand_pool(id),
-    target_type       text NOT NULL CHECK (target_type IN (
-                          'node', 'requirement', 'purchase_order_line', 'purchase_order_line_release',
-                          'work_order', 'transfer_order_line',
-                          'firm_planned_order', 'planned_order'
-                      )),
-    target_id         uuid,
+    requirement_id    uuid,
+    supply_id         uuid,
     action_type       text NOT NULL CHECK (action_type IN (
                           'shortage', 'late_component', 'past_due_release', 'engineering_hold',
                           'blocked_allocation', 'dependency_cycle',
@@ -393,7 +434,11 @@ CREATE TABLE mrp_action_message (
     scheduled_qty     numeric(18, 6),
     suggested_qty     numeric(18, 6),
     reason            text NOT NULL,
-    CHECK ((target_type = 'node') = (target_id IS NULL)),
+    FOREIGN KEY (mrp_run_id, requirement_id) REFERENCES mrp_requirement (mrp_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    FOREIGN KEY (mrp_run_id, supply_id) REFERENCES mrp_supply (mrp_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    CHECK (num_nonnulls(requirement_id, supply_id) <= 1),
     CONSTRAINT mrp_action_message_site_fk
         FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
 );
@@ -481,6 +526,13 @@ CREATE TRIGGER mrp_planned_order_write_guard
     FOR EACH ROW EXECUTE FUNCTION guard_mrp_output();
 CREATE TRIGGER mrp_planned_order_insert_guard
     AFTER INSERT ON mrp_planned_order REFERENCING NEW TABLE AS inserted
+    FOR EACH STATEMENT EXECUTE FUNCTION guard_mrp_output_insert();
+
+CREATE TRIGGER mrp_supply_write_guard
+    BEFORE UPDATE OR DELETE ON mrp_supply
+    FOR EACH ROW EXECUTE FUNCTION guard_mrp_output();
+CREATE TRIGGER mrp_supply_insert_guard
+    AFTER INSERT ON mrp_supply REFERENCING NEW TABLE AS inserted
     FOR EACH STATEMENT EXECUTE FUNCTION guard_mrp_output_insert();
 
 CREATE TRIGGER mrp_requirement_write_guard

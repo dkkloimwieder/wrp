@@ -2013,8 +2013,8 @@ async fn row_16_rop_transfers_compete_for_origin_stock_by_site_number(pool: PgPo
         assert_eq!(run.result.peggings.len(), 1);
         let winner: String = sqlx::query_scalar(
             "SELECT l.number FROM mrp_pegging p
-             JOIN mrp_requirement r ON r.id = p.requirement_id
-             JOIN mrp_planned_order o ON o.id = r.demand_id
+             JOIN mrp_requirement r ON r.mrp_run_id = p.mrp_run_id AND r.id = p.requirement_id
+             JOIN mrp_planned_order o ON o.mrp_run_id = r.mrp_run_id AND o.id = r.demand_planned_order_id
              JOIN location l ON l.id = o.site_location_id WHERE p.mrp_run_id = $1",
         )
         .bind(run.id)
@@ -2358,7 +2358,7 @@ async fn row_25_hard_safety_stock_preserves_customer_coverage(pool: PgPool) -> R
     assert_eq!(refill.available_date, day(2));
     assert_eq!(result.actions.len(), 1);
     let breach = &result.actions[0];
-    assert_eq!(breach.target, ActionTarget::Node);
+    assert_eq!(breach.target, ActionTarget::ItemSitePool);
     assert_eq!(breach.node, customer.node);
     assert_eq!(breach.action_type, ActionType::Shortage);
     assert_eq!(breach.scheduled_qty, Some(3.into()));

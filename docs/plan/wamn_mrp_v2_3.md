@@ -194,13 +194,13 @@ CREATE TABLE mrp_firm_planned_order (
     origin_run_id           uuid NOT NULL,
     origin_planned_order_id uuid NOT NULL UNIQUE, -- one claim per planned order
     item_id                 uuid NOT NULL REFERENCES item(id),
-    site_location_id        uuid NOT NULL REFERENCES location(id),
+    site_location_id        uuid NOT NULL,
     demand_pool_id          uuid NOT NULL REFERENCES demand_pool(id),
     item_source_id          uuid NOT NULL REFERENCES item_source(id),
     order_type              text NOT NULL CHECK (order_type IN ('purchase', 'work', 'transfer')),
     intercompany            boolean NOT NULL DEFAULT false,
     vendor_id               uuid REFERENCES vendor(id),
-    src_site_location_id    uuid REFERENCES location(id),
+    src_site_location_id    uuid,
     bom_id                  uuid REFERENCES bom(id),
     bom_revision_id         uuid REFERENCES bom_revision(id),
     quantity                numeric(18, 6) NOT NULL CHECK (quantity > 0), -- UOM family base unit
@@ -209,9 +209,33 @@ CREATE TABLE mrp_firm_planned_order (
     available_date          date NOT NULL,
     status                  text NOT NULL DEFAULT 'firmed'
                              CHECK (status IN ('firmed', 'converted', 'cancelled')),
-    converted_order_id      uuid,
+    converted_purchase_order_id uuid REFERENCES purchase_order(id),
+    converted_work_order_id     uuid REFERENCES work_order(id),
+    converted_transfer_order_id uuid REFERENCES transfer_order(id),
     CHECK (available_date >= receipt_date AND receipt_date >= release_date),
-    CHECK ((status = 'converted') = (converted_order_id IS NOT NULL))
+    CONSTRAINT mrp_firm_planned_order_conversion_check CHECK (
+        (converted_purchase_order_id IS NOT NULL) = (status = 'converted' AND order_type = 'purchase') AND
+        (converted_work_order_id IS NOT NULL)     = (status = 'converted' AND order_type = 'work') AND
+        (converted_transfer_order_id IS NOT NULL) = (status = 'converted' AND order_type = 'transfer')
+    ),
+    CONSTRAINT mrp_firm_planned_order_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
+    CONSTRAINT mrp_firm_planned_order_src_site_fk
+        FOREIGN KEY (src_site_location_id, src_site_location_id) REFERENCES location(id, site_location_id),
+    -- Later changes to the source cannot change the frozen route.
+    -- A work order already has a selected BOM revision.
+    CONSTRAINT mrp_firm_planned_order_type_fields_check CHECK (
+        (order_type = 'purchase' AND vendor_id IS NOT NULL
+            AND bom_id IS NULL AND bom_revision_id IS NULL
+            AND src_site_location_id IS NULL AND NOT intercompany)
+        OR
+        (order_type = 'work' AND bom_id IS NOT NULL AND bom_revision_id IS NOT NULL
+            AND vendor_id IS NULL AND src_site_location_id IS NULL AND NOT intercompany)
+        OR
+        (order_type = 'transfer' AND src_site_location_id IS NOT NULL
+            AND src_site_location_id <> site_location_id
+            AND vendor_id IS NULL AND bom_id IS NULL AND bom_revision_id IS NULL)
+    )
 );
 CREATE INDEX mrp_firm_planned_order_active_idx
     ON mrp_firm_planned_order (item_id, site_location_id, demand_pool_id)
@@ -237,6 +261,13 @@ CREATE INDEX mrp_firm_planned_order_line_node_idx
 
 ### 3.3 Immutable Run & Output Ledger (`audit_log.retention = "none"`, write-once after publication)
 
+A requirement, a peg and a message can all refer to the same supply.
+`mrp_supply` gives them one key in the run and links the supply to its source.
+It distinguishes the two legs of a transfer line and identifies free stock by item, site and demand pool.
+
+A requirement names exactly one demand source. The order type distinguishes planned work from a planned transfer.
+A message names at most one requirement or supply. If both keys are null, the message concerns the whole item, site and pool.
+
 ```sql
 CREATE TABLE mrp_run (
     id                    uuid PRIMARY KEY,
@@ -259,15 +290,16 @@ CREATE TABLE mrp_run (
 
 CREATE TABLE mrp_planned_order (
     id                       uuid PRIMARY KEY,
-    mrp_run_id               uuid NOT NULL REFERENCES mrp_run(id),
+    mrp_run_id               uuid NOT NULL REFERENCES mrp_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     item_id                  uuid NOT NULL REFERENCES item(id),
-    site_location_id         uuid NOT NULL REFERENCES location(id),
+    site_location_id         uuid NOT NULL,
     demand_pool_id           uuid NOT NULL REFERENCES demand_pool(id),
     item_source_id           uuid NOT NULL REFERENCES item_source(id),
     order_type               text NOT NULL CHECK (order_type IN ('purchase', 'work', 'transfer')),
     intercompany             boolean NOT NULL DEFAULT false,
     vendor_id                uuid REFERENCES vendor(id),
-    src_site_location_id     uuid REFERENCES location(id),
+    src_site_location_id     uuid,
     bom_id                   uuid REFERENCES bom(id),
     bom_revision_id          uuid REFERENCES bom_revision(id),
     split_index              integer NOT NULL DEFAULT 1 CHECK (split_index >= 1),
@@ -280,29 +312,86 @@ CREATE TABLE mrp_planned_order (
     past_due                 boolean NOT NULL DEFAULT false,
     trigger_type             text NOT NULL CHECK (trigger_type IN ('mrp_shortage', 'safety_stock_refill', 'rop_trigger')),
     UNIQUE (mrp_run_id, id),
-    CHECK (available_date >= receipt_date AND receipt_date >= release_date)
+    CHECK (available_date >= receipt_date AND receipt_date >= release_date),
+    CONSTRAINT mrp_planned_order_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
+    CONSTRAINT mrp_planned_order_src_site_fk
+        FOREIGN KEY (src_site_location_id, src_site_location_id) REFERENCES location(id, site_location_id),
+    -- Later changes to the source cannot change the frozen route.
+    -- A work order already has a selected BOM revision.
+    CONSTRAINT mrp_planned_order_type_fields_check CHECK (
+        (order_type = 'purchase' AND vendor_id IS NOT NULL
+            AND bom_id IS NULL AND bom_revision_id IS NULL
+            AND src_site_location_id IS NULL AND NOT intercompany)
+        OR
+        (order_type = 'work' AND bom_id IS NOT NULL AND bom_revision_id IS NOT NULL
+            AND vendor_id IS NULL AND src_site_location_id IS NULL AND NOT intercompany)
+        OR
+        (order_type = 'transfer' AND src_site_location_id IS NOT NULL
+            AND src_site_location_id <> site_location_id
+            AND vendor_id IS NULL AND bom_id IS NULL AND bom_revision_id IS NULL)
+    )
 );
 CREATE INDEX mrp_po_run_item_idx ON mrp_planned_order (mrp_run_id, item_id, site_location_id, demand_pool_id, available_date);
 
+CREATE TABLE mrp_supply (
+    id                             uuid PRIMARY KEY,
+    mrp_run_id                     uuid NOT NULL REFERENCES mrp_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    supply_type                    text NOT NULL,
+    inventory_id                   text REFERENCES inventory(id),
+    purchase_order_line_id         uuid REFERENCES purchase_order_line(id),
+    purchase_order_line_release_id uuid REFERENCES purchase_order_line_release(id),
+    work_order_id                  uuid REFERENCES work_order(id),
+    transfer_order_line_id         uuid REFERENCES transfer_order_line(id),
+    firm_planned_order_id          uuid REFERENCES mrp_firm_planned_order(id),
+    planned_order_id               uuid,
+    item_id                        uuid REFERENCES item(id),
+    site_location_id               uuid,
+    demand_pool_id                 uuid REFERENCES demand_pool(id),
+    UNIQUE (mrp_run_id, id),
+    CONSTRAINT mrp_supply_identity UNIQUE NULLS NOT DISTINCT (
+        mrp_run_id, supply_type, inventory_id, purchase_order_line_id, purchase_order_line_release_id,
+        work_order_id, transfer_order_line_id, firm_planned_order_id, planned_order_id,
+        item_id, site_location_id, demand_pool_id
+    ),
+    FOREIGN KEY (mrp_run_id, planned_order_id) REFERENCES mrp_planned_order (mrp_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    CONSTRAINT mrp_supply_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
+    CONSTRAINT mrp_supply_source_check CHECK (
+        -- Free stock uses the item, site and pool together as one key.
+        num_nonnulls(item_id, site_location_id, demand_pool_id) IN (0, 3) AND
+        num_nonnulls(inventory_id, purchase_order_line_id, purchase_order_line_release_id,
+                     work_order_id, transfer_order_line_id, firm_planned_order_id,
+                     planned_order_id, item_id) = 1 AND (
+            (supply_type = 'inventory'                   AND (inventory_id IS NOT NULL OR item_id IS NOT NULL)) OR
+            (supply_type = 'purchase_order_line'         AND purchase_order_line_id IS NOT NULL) OR
+            (supply_type = 'purchase_order_line_release' AND purchase_order_line_release_id IS NOT NULL) OR
+            (supply_type = 'work_order'                  AND work_order_id IS NOT NULL) OR
+            (supply_type = 'transfer_in_transit'         AND transfer_order_line_id IS NOT NULL) OR
+            (supply_type = 'transfer_awaiting_dispatch'  AND transfer_order_line_id IS NOT NULL) OR
+            (supply_type = 'firm_planned_order'          AND firm_planned_order_id IS NOT NULL) OR
+            (supply_type = 'planned_order'               AND planned_order_id IS NOT NULL)
+        )
+    )
+);
+
 CREATE TABLE mrp_requirement (
     id                      uuid PRIMARY KEY,
-    mrp_run_id              uuid NOT NULL REFERENCES mrp_run(id),
+    mrp_run_id              uuid NOT NULL REFERENCES mrp_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     item_id                 uuid NOT NULL REFERENCES item(id),
-    site_location_id        uuid NOT NULL REFERENCES location(id),
+    site_location_id        uuid NOT NULL,
     demand_pool_id          uuid NOT NULL REFERENCES demand_pool(id),
-    demand_type             text NOT NULL CHECK (demand_type IN (
-                                'sales_order_line', 'sales_order_line_release', 'forecast',
-                                'work_order_operation_line', 'transfer_order_line',
-                                'firm_planned_order_line', 'planned_work_order',
-                                'planned_transfer_order'
-                            )),
-    demand_id               uuid NOT NULL,
+    demand_sales_order_line_id          uuid REFERENCES sales_order_line(id),
+    demand_sales_order_line_release_id  uuid REFERENCES sales_order_line_release(id),
+    demand_forecast_id                  uuid REFERENCES demand_forecast(id),
+    demand_work_order_operation_line_id uuid REFERENCES work_order_operation_line(id),
+    demand_transfer_order_line_id       uuid REFERENCES transfer_order_line(id),
+    demand_firm_planned_order_line_id   uuid REFERENCES mrp_firm_planned_order_line(id),
+    demand_planned_order_id             uuid,
     bom_operation_line_id   uuid,
-    -- Supply occurrence enabled by this requirement (many-to-many actual-dependency propagation)
-    enables_supply_type     text CHECK (enables_supply_type IN (
-                                'work_order', 'transfer_awaiting_dispatch',
-                                'firm_planned_order', 'planned_order'
-                            )),
     enables_supply_id       uuid,
     parent_requirement_id   uuid,
     need_date               date NOT NULL,
@@ -313,52 +402,55 @@ CREATE TABLE mrp_requirement (
     projected_coverage_date date, -- NULL when uncovered_qty > 0
     at_risk                 boolean NOT NULL DEFAULT false,
     UNIQUE (mrp_run_id, id),
-    FOREIGN KEY (mrp_run_id, parent_requirement_id) REFERENCES mrp_requirement (mrp_run_id, id),
+    FOREIGN KEY (mrp_run_id, parent_requirement_id) REFERENCES mrp_requirement (mrp_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     CHECK (covered_on_time_qty + covered_late_qty + uncovered_qty = required_qty),
-    CHECK ((enables_supply_type IS NULL) = (enables_supply_id IS NULL))
+    CONSTRAINT mrp_requirement_demand_check CHECK (
+        num_nonnulls(demand_sales_order_line_id, demand_sales_order_line_release_id,
+                     demand_forecast_id, demand_work_order_operation_line_id, demand_transfer_order_line_id,
+                     demand_firm_planned_order_line_id, demand_planned_order_id) = 1
+    ),
+    FOREIGN KEY (mrp_run_id, demand_planned_order_id) REFERENCES mrp_planned_order (mrp_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    FOREIGN KEY (mrp_run_id, enables_supply_id) REFERENCES mrp_supply (mrp_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    CONSTRAINT mrp_requirement_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
 );
 CREATE INDEX mrp_req_run_node_idx ON mrp_requirement (mrp_run_id, item_id, site_location_id, demand_pool_id, need_date);
-CREATE INDEX mrp_req_enables_idx ON mrp_requirement (mrp_run_id, enables_supply_type, enables_supply_id)
+CREATE INDEX mrp_req_enables_idx ON mrp_requirement (mrp_run_id, enables_supply_id)
     WHERE enables_supply_id IS NOT NULL;
 
 CREATE TABLE mrp_pegging (
     id                    uuid PRIMARY KEY,
-    mrp_run_id            uuid NOT NULL REFERENCES mrp_run(id),
+    mrp_run_id            uuid NOT NULL REFERENCES mrp_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     requirement_id        uuid NOT NULL,
     pegging_type          text NOT NULL CHECK (pegging_type IN ('hard', 'soft')),
     allocation_line_id    uuid REFERENCES allocation_line(id),
-    supply_type           text NOT NULL CHECK (supply_type IN (
-                              'inventory', 'purchase_order_line', 'purchase_order_line_release',
-                              'work_order', 'transfer_in_transit', 'transfer_awaiting_dispatch',
-                              'firm_planned_order', 'planned_order'
-                          )),
-    supply_id             uuid,            -- non-null for all non-inventory supply types
-    supply_inventory_id   text,            -- permanent text inventory.id for hard stock pegs; NULL for aggregated free stock
+    supply_id             uuid NOT NULL,
     effective_avail_date  date,            -- settled effective availability date (NULL = immediately usable on-hand OR uncertain)
     supply_uncertain      boolean NOT NULL DEFAULT false,
     pegged_qty            numeric(18, 6) NOT NULL CHECK (pegged_qty > 0),
     late                  boolean NOT NULL DEFAULT false,
-    FOREIGN KEY (mrp_run_id, requirement_id) REFERENCES mrp_requirement (mrp_run_id, id),
-    CHECK ((pegging_type = 'hard') = (allocation_line_id IS NOT NULL)),
-    CHECK ((supply_type = 'inventory') = (supply_id IS NULL)),
-    CHECK (supply_type = 'inventory' OR supply_inventory_id IS NULL),
-    CHECK (NOT (supply_type = 'inventory' AND pegging_type = 'hard') OR supply_inventory_id IS NOT NULL)
+    FOREIGN KEY (mrp_run_id, requirement_id) REFERENCES mrp_requirement (mrp_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    FOREIGN KEY (mrp_run_id, supply_id) REFERENCES mrp_supply (mrp_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    CHECK ((pegging_type = 'hard') = (allocation_line_id IS NOT NULL))
 );
 CREATE INDEX mrp_pegging_req_idx ON mrp_pegging (mrp_run_id, requirement_id);
-CREATE INDEX mrp_pegging_supply_idx ON mrp_pegging (mrp_run_id, supply_type, supply_id);
+CREATE INDEX mrp_pegging_supply_idx ON mrp_pegging (mrp_run_id, supply_id);
 
 CREATE TABLE mrp_action_message (
     id                uuid PRIMARY KEY,
-    mrp_run_id        uuid NOT NULL REFERENCES mrp_run(id),
+    mrp_run_id        uuid NOT NULL REFERENCES mrp_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     item_id           uuid NOT NULL REFERENCES item(id),
-    site_location_id  uuid NOT NULL REFERENCES location(id),
+    site_location_id  uuid NOT NULL,
     demand_pool_id    uuid NOT NULL REFERENCES demand_pool(id),
-    target_type       text NOT NULL CHECK (target_type IN (
-                          'node', 'requirement', 'purchase_order_line', 'purchase_order_line_release',
-                          'work_order', 'transfer_order_line',
-                          'firm_planned_order', 'planned_order'
-                      )),
-    target_id         uuid,
+    requirement_id    uuid,
+    supply_id         uuid,
     action_type       text NOT NULL CHECK (action_type IN (
                           'shortage', 'late_component', 'past_due_release', 'engineering_hold',
                           'blocked_allocation', 'dependency_cycle',
@@ -370,7 +462,13 @@ CREATE TABLE mrp_action_message (
     scheduled_qty     numeric(18, 6),
     suggested_qty     numeric(18, 6),
     reason            text NOT NULL,
-    CHECK ((target_type = 'node') = (target_id IS NULL))
+    FOREIGN KEY (mrp_run_id, requirement_id) REFERENCES mrp_requirement (mrp_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    FOREIGN KEY (mrp_run_id, supply_id) REFERENCES mrp_supply (mrp_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    CHECK (num_nonnulls(requirement_id, supply_id) <= 1),
+    CONSTRAINT mrp_action_message_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
 );
 CREATE INDEX mrp_action_run_idx
     ON mrp_action_message (mrp_run_id, action_type, item_id, site_location_id);
@@ -411,11 +509,11 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
 1. **Control Counter:** Read `mrp_planning_control.last_firming_seq` into `base_firming_seq`.
 2. **Nettable Opening Stock & Blocked Inspection Stock:** Select individual `inventory`
    (`composite = false`, `inventory_status.active = true`, `location_type.nettable = true`), keeping
-   hard-allocated `supply_inventory_id` quantities separate from aggregated free stock per
+   quantities reserved by `allocation_line.supply_inventory_id` separate from aggregated free stock per
    `(item_id, site_location_id, demand_pool_id)`. Separately load any **hard-allocated
    non-nettable/inspection inventory** as undated locked supply (blocks substitution and duplicate
    buying, counted as uncovered for dated coverage with `blocked_allocation`).
-3. **Open Work Orders (Output & Remaining Inputs):** Extract each open `work_order`'s remaining good output `GREATEST(0, wo.quantity - wo.built_quantity)`, fixed dates, and remaining duration (if known). Extract every open `work_order_operation_line` input, including manually added ETO lines, linked directly to `enables_supply = ('work_order', wo.id)`. Never re-explode a BOM for an existing work order.
+3. **Open Work Orders (Output & Remaining Inputs):** Extract each open `work_order`'s remaining good output `GREATEST(0, wo.quantity - wo.built_quantity)`, fixed dates, and remaining duration (if known). Extract every open `work_order_operation_line` input, including manually added ETO lines, linked directly to `EnabledSupply::WorkOrder(wo.id)`. Never re-explode a BOM for an existing work order.
    * For both manual and converted work orders, zero built quantity and no consumed material mean unstarted. Preserve the full known production interval for an unstarted order. After recorded progress, count remaining working days from the later of planned start and Day 0 to planned end. Preserve unknown durations.
    * In the line unit, compute `remaining = max(0, expected * (1 + scrap) - consumed)`. Apply `scrap_allowance_rate` once to `expected_quantity` before subtracting actual `consumed_quantity`. Convert the balance to base units, then round half-up once to 6 decimal places.
    * Material can be issued in advance. Once all gross input is issued, remaining input is zero even with unfinished output. If the original gross requirement rounds to a positive base quantity and the remaining balance rounds to zero, treat the input as exhausted. Never infer consumption from remaining output. Record additional requirements explicitly.
@@ -425,9 +523,9 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
    * For a quantity-bearing purchase or sales line, `line_open_qty = max(0, ordered_quantity - cumulative_received_or_fulfilled_quantity)`.
    * Apply named receipts to their releases first. Attribute unnamed receipts to remaining closed-release balances before open releases, in `(scheduled_at, release_number, id)` order within each group. If a posting strands another release's reservation, reject the entire posting.
    * Attribute cumulative sales fulfillment once to closed releases first, then open releases, in schedule order within each group, then to the line remainder.
-   * Split open transfers into `transfer_in_transit` (`fulfilled_quantity - received_quantity`, no origin dependency) and `transfer_awaiting_dispatch` (`quantity - fulfilled_quantity`, linked to the origin dispatch requirement at `src_site` via `enables_supply = ('transfer_awaiting_dispatch', tol.id)`).
+   * Split open transfers into `transfer_in_transit` (`fulfilled_quantity - received_quantity`, no origin dependency) and `transfer_awaiting_dispatch` (`quantity - fulfilled_quantity`, linked to the origin dispatch requirement at `src_site` via `EnabledSupply::TransferAwaitingDispatch(tol.id)`).
    * Load each `mrp_firm_planned_order` with `status = 'firmed'` as fixed supply and its frozen
-     lines as demands with `enables_supply = ('firm_planned_order', firm_planned_order.id)`.
+     lines as demands with `EnabledSupply::FirmPlannedOrder(firm_planned_order.id)`.
    * Load active, unexpired `allocation_line`s (active header + active line, `quantity > consumed_quantity`, `expires_at IS NULL OR expires_at > snapshot_at`). Apply explicit `*_release_id` allocations to their named releases first, then distribute parent-line (`*_release_id IS NULL`) allocations deterministically FIFO across remaining unreserved release quantities `(scheduled_at, release_number, id)`. For `transfer_order_line` allocations, apply **transit-first** splitting (`transfer_in_transit` before `transfer_awaiting_dispatch`).
 5. **Route & Policy Validation:** Require one unambiguous effective route and BOM revision per auto-planned node over the calculation interval (distinguishing `none` items and `requires_engineering_def` holds from missing master data). Validate selected BOM revisions against item and site. Effective and expiration dates are inclusive. Sources sharing even one eligible planning date overlap.
 
@@ -474,11 +572,11 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
 5. **Explosion:**
    * Before explosion, each split lot serving regular demand inherits the priority and rank of its first actual regular peg. Pure reserve lots rank last at equal date and priority.
    * **`make` planned orders:** Explode child requirements from the final lot-sized quantity at
-     **`release_date`** with `enables_supply = ('planned_order', planned_order.id)` (dropping
+     **`release_date`** with `EnabledSupply::PlannedOrder(planned_order.id)` (dropping
      `demand_pool_id` to `'common'` when `child.pool_isolated = false`).
    * **`transfer` planned orders:** Emit one origin dispatch requirement (`planned_transfer_order`)
      at `src_site_location_id` on **`release_date`**, preserving `demand_pool_id` and setting
-     `enables_supply = ('planned_order', planned_order.id)`.
+     `EnabledSupply::PlannedOrder(planned_order.id)`.
 
 ### 4.4 Actual-Dependency Delay Propagation & Uncertain-Peg Reconciliation (`mrp-core`)
 1. **Memoized DFS Over Actual Edges:** For every supply occurrence (`work_order`,
@@ -525,6 +623,14 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
      Preserve actual assignments and netting dates.
 
 ### 4.5 Persistence, Serialized Publication & Idempotent Firming (`wamn_mrp`)
+* **Output references.** Write the planned orders, then collect distinct supplies from pegs, enabled supplies and message targets in a stable order.
+  Insert the supplies before the requirements, pegs and messages. Use the run ID in each link between output tables.
+  `PersistSummary.supplies` counts the supply rows. `load_run` uses their keys to restore the references in `PlanningResult`.
+  If a source row disappears after extraction, the foreign key rejects the write. Roll back the output and fail the run.
+  The insert guard and the update and delete guard protect all five output tables.
+  Before the write, reject a hard stock peg without an inventory row and planned demand that disagrees with the order type.
+  Only work orders, transfers awaiting dispatch, firm planned orders and planned orders can depend on a requirement.
+  `EnabledSupply` limits the writer to these types. `load_run` rejects any other type in this link.
 * **Serialized Authoritative Runs (Phase 1):** Only one authoritative run executes at a time (`mrp_planning_control`), while `simulation = true` runs execute concurrently. Each authoritative run receives a monotonically increasing `admission_seq` (`next_admission_seq += 1`) at admission.
 * **Atomic Publication:** Lock `mrp_planning_control FOR UPDATE`. Publish iff
   `run.admission_seq > control.published_admission_seq` AND
@@ -541,10 +647,11 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
      derived `mrp_requirement` rows (phantom leaves only), and increment `last_firming_seq`.
 * **Guarded Conversion of Firm Planned Orders (`mrp_firm_planned_order` $\to$ Operational PO/WO/TO):**
   1. Lock `mrp_firm_planned_order FOR UPDATE` (and `mrp_planning_control FOR UPDATE`).
-  2. If `status = 'converted'`, return `converted_order_id` immediately; if `status = 'cancelled'`, reject.
-  3. Create the operational PO, WO (with materialized `work_order_operation_line`s from
-     `mrp_firm_planned_order_line`), or TO, set `status = 'converted'` and `converted_order_id`, and
-     increment `last_firming_seq`.
+  2. If `status = 'converted'`, return the stored order header ID. If `status = 'cancelled'`, reject conversion.
+  3. Create the purchase, work or transfer order. For a work order, create the operation lines from the frozen lines.
+     Set `status = 'converted'` and store the header ID in `converted_purchase_order_id`, `converted_work_order_id`
+     or `converted_transfer_order_id` to match the order type. Increment `last_firming_seq`.
+     In `wamn_mrp`, `FirmPlannedOrder` exposes these three fields as `Option<Uuid>`. Only the matching field has a value after conversion.
      * Assign unmatched frozen inputs, including phantom leaves, to the first active operation.
        Retain traceability to the frozen firm planned order line and disclose the fallback
        assignment. At adoption, WAMN must enforce work-center site membership.
@@ -655,6 +762,7 @@ pub struct PoolNodeKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SupplyType {
     Inventory,
     PurchaseOrderLine,
@@ -667,11 +775,48 @@ pub enum SupplyType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SupplyRef {
     AggregatedInventory(PoolNodeKey),
     HardInventory { inventory_id: ExtKey },
     External { supply_type: SupplyType, id: ExtKey },
     Planned(PlannedOrderId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", content = "id", rename_all = "snake_case")]
+pub enum DemandRef {
+    SalesOrderLine(ExtKey),
+    SalesOrderLineRelease(ExtKey),
+    Forecast(ExtKey),
+    WorkOrderOperationLine(ExtKey),
+    TransferOrderLine(ExtKey),
+    FirmPlannedOrderLine(ExtKey),
+    PlannedWorkOrder(PlannedOrderId),
+    PlannedTransferOrder(PlannedOrderId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", content = "id", rename_all = "snake_case")]
+pub enum EnabledSupply {
+    WorkOrder(ExtKey),
+    TransferAwaitingDispatch(ExtKey),
+    FirmPlannedOrder(ExtKey),
+    PlannedOrder(PlannedOrderId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "id", rename_all = "snake_case")]
+pub enum ActionTarget {
+    ItemSitePool,
+    Requirement(ReqId),
+    PurchaseOrderLine(ExtKey),
+    PurchaseOrderLineRelease(ExtKey),
+    WorkOrder(ExtKey),
+    TransferInTransit(ExtKey),
+    TransferAwaitingDispatch(ExtKey),
+    FirmPlannedOrder(ExtKey),
+    PlannedOrder(PlannedOrderId),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

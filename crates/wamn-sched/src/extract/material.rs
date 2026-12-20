@@ -37,22 +37,24 @@ async fn inputs(
 ) -> Result<Vec<Input>, sqlx::Error> {
     sqlx::query_as(
         "WITH needs AS (
-             SELECT * FROM mrp_requirement WHERE mrp_run_id = $1
-               AND demand_type IN ('work_order_operation_line', 'firm_planned_order_line',
-                                   'planned_work_order')
+             SELECT r.* FROM mrp_requirement r
+             LEFT JOIN mrp_planned_order o ON o.mrp_run_id = r.mrp_run_id AND o.id = r.demand_planned_order_id
+             WHERE r.mrp_run_id = $1
+               AND (r.demand_work_order_operation_line_id IS NOT NULL
+                    OR r.demand_firm_planned_order_line_id IS NOT NULL OR o.order_type = 'work')
          ), planned AS (
-             SELECT r.*, row_number() OVER (PARTITION BY demand_id ORDER BY id) AS line_number
-             FROM needs r WHERE demand_type = 'planned_work_order'
+             SELECT r.*, row_number() OVER (PARTITION BY demand_planned_order_id ORDER BY id) AS line_number
+             FROM needs r WHERE demand_planned_order_id IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM needs child WHERE child.parent_requirement_id = r.id)
                AND (uncovered_qty > 0 OR EXISTS (
                    SELECT 1 FROM mrp_pegging p WHERE p.mrp_run_id = $1 AND p.requirement_id = r.id))
          ), components AS (
-             SELECT c.id, c.converted_order_id, l.line_number, l.item_id, l.bom_operation_line_id,
+             SELECT c.id, c.converted_work_order_id, l.line_number, l.item_id, l.bom_operation_line_id,
                     coalesce(r.id, p.id) AS need_id
              FROM mrp_firm_planned_order c
              JOIN mrp_firm_planned_order_line l ON l.firm_planned_order_id = c.id
-             LEFT JOIN needs r ON r.demand_type = 'firm_planned_order_line' AND r.demand_id = l.id
-             LEFT JOIN planned p ON p.demand_id = c.origin_planned_order_id
+             LEFT JOIN needs r ON r.demand_firm_planned_order_line_id = l.id
+             LEFT JOIN planned p ON p.mrp_run_id = c.origin_run_id AND p.demand_planned_order_id = c.origin_planned_order_id
                                 AND p.line_number = l.line_number
              WHERE c.status <> 'cancelled' AND l.line_type = 'component'
          ), inputs AS (
@@ -62,14 +64,14 @@ async fn inputs(
              JOIN work_order_operation o ON o.id = l.work_order_operation_id
              JOIN work_order_operation_line_type t ON t.id = l.type_id
              JOIN work_order_operation_line_status s ON s.id = l.status_id
-             LEFT JOIN needs r ON r.demand_type = 'work_order_operation_line' AND r.demand_id = l.id
-             LEFT JOIN components c ON c.converted_order_id = o.work_order_id
+             LEFT JOIN needs r ON r.demand_work_order_operation_line_id = l.id
+             LEFT JOIN components c ON c.converted_work_order_id = o.work_order_id
                   AND c.line_number = l.line_number AND c.item_id = l.item_id
                   -- Conversion uses the matching BOM operation or the first step.
                   AND o.id = (SELECT step.id FROM work_order_operation step
                               LEFT JOIN bom_operation_line b ON b.id = c.bom_operation_line_id
                                    AND b.bom_operation_id = step.bom_operation_id
-                              WHERE step.work_order_id = c.converted_order_id
+                              WHERE step.work_order_id = c.converted_work_order_id
                               ORDER BY b.id NULLS LAST, step.line_number LIMIT 1)
              WHERE o.id = ANY($3) AND t.code = 'input' AND s.open
                AND l.expected_quantity * (1 + l.scrap_allowance_rate) > l.consumed_quantity
@@ -77,26 +79,29 @@ async fn inputs(
              SELECT 'firm_planned_order', c.id, b.bom_operation_id,
                     c.id || '/' || c.line_number, c.need_id
              FROM components c LEFT JOIN bom_operation_line b ON b.id = c.bom_operation_line_id
-             WHERE c.converted_order_id IS NULL
+             WHERE c.converted_work_order_id IS NULL
              UNION ALL
-             SELECT 'planned_order', p.demand_id, b.bom_operation_id, p.id::text, p.id
+             SELECT 'planned_order', p.demand_planned_order_id, b.bom_operation_id, p.id::text, p.id
              FROM planned p LEFT JOIN bom_operation_line b ON b.id = p.bom_operation_line_id
              WHERE NOT EXISTS (SELECT 1 FROM mrp_firm_planned_order c
-                               WHERE c.origin_planned_order_id = p.demand_id)
+                               WHERE c.origin_run_id = p.mrp_run_id AND c.origin_planned_order_id = p.demand_planned_order_id)
          )
          SELECT i.*, r.uncovered_qty > 0 AS uncovered,
                 CASE WHEN c.status = 'converted' THEN c.order_type || '_order'
                      WHEN c.id IS NOT NULL THEN 'firm_planned_order'
-                     ELSE p.supply_type END AS supply_type,
-                coalesce(c.converted_order_id, c.id, p.supply_id) AS supply_id,
+                     ELSE u.supply_type END AS supply_type,
+                coalesce(c.converted_work_order_id, c.converted_purchase_order_id, c.converted_transfer_order_id,
+                         c.id, u.work_order_id, u.planned_order_id, u.purchase_order_line_id,
+                         u.purchase_order_line_release_id, u.transfer_order_line_id) AS supply_id,
                 (p.supply_uncertain OR c.status = 'cancelled') IS TRUE AS uncertain,
                 (p.effective_avail_date + coalesce(s.receiving_cutoff_time, time '00:00'))
                     AT TIME ZONE $2::text AS ready_at
          FROM inputs i LEFT JOIN needs r ON r.id = i.need_id
          LEFT JOIN mrp_pegging p ON p.mrp_run_id = $1 AND p.requirement_id = r.id
+         LEFT JOIN mrp_supply u ON u.mrp_run_id = p.mrp_run_id AND u.id = p.supply_id
          LEFT JOIN mrp_firm_planned_order c
-              ON (p.supply_type = 'firm_planned_order' AND c.id = p.supply_id)
-              OR (p.supply_type = 'planned_order' AND c.origin_planned_order_id = p.supply_id)
+              ON c.id = u.firm_planned_order_id
+              OR (c.origin_run_id = u.mrp_run_id AND c.origin_planned_order_id = u.planned_order_id)
          LEFT JOIN sched_site_policy s ON s.site_location_id = r.site_location_id
          ORDER BY i.order_type, i.order_id, i.operation_id, i.line, i.need_id, p.id",
     )

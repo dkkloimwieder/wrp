@@ -465,19 +465,34 @@ async fn partial_transfer_receipts_missing_dates_and_dispatch_horizon(pool: PgPo
 
 // Seed a frozen Friday-to-Tuesday order with one day of processing.
 async fn firm_planned_order(f: &Fixture, source: Uuid, status: &str) -> sqlx::Result<Uuid> {
+    let converted = if status == "converted" {
+        let item = sqlx::query_scalar("SELECT item_id FROM item_source WHERE id = $1")
+            .bind(source)
+            .fetch_one(&f.pool)
+            .await?;
+        Some(f.work_order("converted", item, 10, 10, 4, 8).await?.id)
+    } else {
+        None
+    };
     sqlx::query_scalar(
         "INSERT INTO mrp_firm_planned_order
              (id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
               item_source_id, order_type, vendor_id, src_site_location_id, bom_id, bom_revision_id,
-              quantity, release_date, receipt_date, available_date, status, converted_order_id)
+              quantity, release_date, receipt_date, available_date, status, converted_work_order_id)
          SELECT uuidv7(), uuidv7(), uuidv7(), item_id, site_location_id, $2, id,
                 CASE source_type WHEN 'buy' THEN 'purchase' WHEN 'make' THEN 'work' ELSE 'transfer' END,
-                vendor_id, src_site_location_id, bom_id, bom_revision_id, 10, $3, $4, $5, $6,
-                CASE WHEN $6 = 'converted' THEN uuidv7() END
+                vendor_id, src_site_location_id, bom_id, bom_revision_id, 10, $3, $4, $5, $6, $7
          FROM item_source WHERE id = $1 RETURNING id",
     )
-    .bind(source).bind(f.demand_pool).bind(day(4)).bind(day(8)).bind(day(9)).bind(status)
-    .fetch_one(&f.pool).await
+    .bind(source)
+    .bind(f.demand_pool)
+    .bind(day(4))
+    .bind(day(8))
+    .bind(day(9))
+    .bind(status)
+    .bind(converted)
+    .fetch_one(&f.pool)
+    .await
 }
 
 async fn frozen_line(

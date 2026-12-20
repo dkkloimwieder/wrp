@@ -93,6 +93,8 @@ The engine has three stages with a strict boundary.
 1. Extract. `wamn-mrp` reads Postgres in one `REPEATABLE READ READ ONLY` transaction and builds a `PlanningSnapshot`.
 2. Plan. `mrp-core` computes `plan(&PlanningSnapshot) -> Result<PlanningResult, PlanError>`.
 3. Persist. `wamn-mrp` assigns UUIDs, writes the `mrp_*` rows, and controls publication, firming, and conversion.
+   Write planned orders first, then supplies, requirements, pegs and messages.
+   Each supply that the run uses has one `mrp_supply` row. Include the run ID in joins between output tables.
 
 In production, only `wamn_mrp::run()` can write and publish a plan.
 The `test-util` feature exposes individual stages and run handles for tests and benchmarks.
@@ -156,3 +158,5 @@ The rule ids refer to the Pragmatic Rust Guidelines.
 - In the stand-in tables, keep the names, types, and lookup conventions of the base catalog.
 - Take row locks in one fixed order. An MRP coordination transaction (admission, publication, firming, conversion) locks `mrp_planning_control` first. The operational stand-in transactions in `ops.rs` do not take that lock.
 - Convert each quantity to the family base unit during extraction, before aggregation.
+- Keep the foreign keys to demand sources, supply sources and converted order headers. If a source disappears after extraction, let persistence fail.
+- In `validate_result`, reject hard pegs on free stock and planned demand that disagrees with the order type.

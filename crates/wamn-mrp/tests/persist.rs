@@ -41,6 +41,13 @@ async fn round_trip(pool: &PgPool) -> TestResult<(Uuid, PlanningResult)> {
         summary,
         PersistSummary {
             planned_orders: result.planned_orders.len().try_into()?,
+            supplies: sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM mrp_supply WHERE mrp_run_id = $1"
+            )
+            .bind(run.run_id())
+            .fetch_one(pool)
+            .await?
+            .try_into()?,
             requirements: result.requirements.len().try_into()?,
             peggings: result.peggings.len().try_into()?,
             actions: result.actions.len().try_into()?,
@@ -54,6 +61,7 @@ async fn round_trip(pool: &PgPool) -> TestResult<(Uuid, PlanningResult)> {
 async fn output_ids(pool: &PgPool, run_id: Uuid) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(
         "SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1
+         UNION ALL SELECT id FROM mrp_supply WHERE mrp_run_id = $1
          UNION ALL SELECT id FROM mrp_requirement WHERE mrp_run_id = $1
          UNION ALL SELECT id FROM mrp_pegging WHERE mrp_run_id = $1
          UNION ALL SELECT id FROM mrp_action_message WHERE mrp_run_id = $1",
@@ -63,7 +71,7 @@ async fn output_ids(pool: &PgPool, run_id: Uuid) -> sqlx::Result<Vec<Uuid>> {
     .await
 }
 
-async fn two_sites(pool: &PgPool) -> TestResult {
+async fn two_sites(pool: &PgPool) -> TestResult<Fixture> {
     let factory = Fixture::new(pool.clone()).await?;
     let part = factory.item("motor").await?;
     let product = factory.item("pump").await?;
@@ -79,7 +87,7 @@ async fn two_sites(pool: &PgPool) -> TestResult {
     let sale = dest.sales_order("sale").await?;
     dest.sales_line(sale, 1, product, Decimal::new(6_123_456, 6), 0, 1)
         .await?;
-    Ok(())
+    Ok(factory)
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -132,11 +140,11 @@ async fn two_sites_preserve_coverage_planned_orders_and_every_link(pool: PgPool)
 
     // Independently check the database discriminators and referenced UUIDs.
     let links: Vec<(String, String)> = sqlx::query_as(
-        "SELECT r.demand_type, o.order_type
+        "SELECT 'planned_' || o.order_type || '_order', o.order_type
          FROM mrp_requirement r JOIN mrp_planned_order o
-           ON o.mrp_run_id = r.mrp_run_id AND o.id = r.demand_id
-         WHERE r.mrp_run_id = $1 AND r.enables_supply_type = 'planned_order'
-           AND r.enables_supply_id = o.id ORDER BY o.order_type",
+           ON o.mrp_run_id = r.mrp_run_id AND o.id = r.demand_planned_order_id
+         JOIN mrp_supply s ON s.mrp_run_id = r.mrp_run_id AND s.id = r.enables_supply_id
+         WHERE r.mrp_run_id = $1 AND s.planned_order_id = o.id ORDER BY o.order_type",
     )
     .bind(id)
     .fetch_all(&pool)
@@ -163,6 +171,7 @@ async fn simulations_reproduce_the_same_plan_with_disjoint_v7_ids(pool: PgPool) 
         assert_eq!(
             rows.len(),
             first.planned_orders.len()
+                + 4 // Three planned orders and free stock.
                 + first.requirements.len()
                 + first.peggings.len()
                 + first.actions.len()
@@ -580,6 +589,7 @@ async fn last_insert_failure_rolls_back_every_ledger(pool: PgPool) -> TestResult
          BEGIN
            IF current_setting('transaction_isolation') = 'read committed'
               AND EXISTS (SELECT FROM mrp_planned_order WHERE mrp_run_id = NEW.mrp_run_id)
+              AND EXISTS (SELECT FROM mrp_supply WHERE mrp_run_id = NEW.mrp_run_id)
               AND EXISTS (SELECT FROM mrp_requirement WHERE mrp_run_id = NEW.mrp_run_id)
               AND EXISTS (SELECT FROM mrp_pegging WHERE mrp_run_id = NEW.mrp_run_id) THEN
              RAISE EXCEPTION 'forced failure in final batch';
@@ -724,8 +734,9 @@ async fn displaced_purchase_persists_only_the_quantity_affected_by_the_delay(
     assert_eq!(make.available_date, day(2));
     assert_eq!(make.projected_available_date, Some(day(10)));
     let messages: Vec<(String, chrono::NaiveDate, Decimal)> = sqlx::query_as(
-        "SELECT action_type, scheduled_date, scheduled_qty FROM mrp_action_message
-         WHERE mrp_run_id = $1 AND target_type = 'purchase_order_line' AND target_id = $2",
+        "SELECT action_type, scheduled_date, scheduled_qty FROM mrp_action_message a
+         JOIN mrp_supply s ON s.mrp_run_id = a.mrp_run_id AND s.id = a.supply_id
+         WHERE a.mrp_run_id = $1 AND s.purchase_order_line_id = $2",
     )
     .bind(run)
     .bind(po)
@@ -735,5 +746,247 @@ async fn displaced_purchase_persists_only_the_quantity_affected_by_the_delay(
         messages,
         [("review_displaced_receipt".into(), day(4), 6.into())]
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn hard_stock_requires_an_inventory_row(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("part").await?;
+    f.buy(item, 1).await?;
+    let stock = f.stock("stock", item, 1).await?;
+    let sale = f
+        .sales_line(f.sales_order("sale").await?, 1, item, 1, 0, 2)
+        .await?;
+    f.lock(
+        f.allocation("lock").await?,
+        1,
+        item,
+        Supply::Inventory(&stock),
+        Demand::Sales(sale, None),
+        1,
+    )
+    .await?;
+    let (run, mut result) = simulate(&pool).await?;
+    assert_eq!(result.peggings[0].pegging_type, mrp_core::PeggingType::Hard);
+    result.peggings[0].supply = SupplyRef::AggregatedInventory(result.requirements[0].node.clone());
+    assert!(
+        persist(&pool, &run, &result)
+            .await
+            .is_err_and(|e| e.is_invalid_result())
+    );
+    assert!(output_ids(&pool, run.run_id()).await?.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn planned_demand_must_match_the_order_type(pool: PgPool) -> TestResult {
+    two_sites(&pool).await?;
+    let (run, mut result) = simulate(&pool).await?;
+    for order in &result.planned_orders {
+        for (expected, demand) in [
+            (OrderType::Work, DemandRef::PlannedWorkOrder(order.id)),
+            (
+                OrderType::Transfer,
+                DemandRef::PlannedTransferOrder(order.id),
+            ),
+        ] {
+            if order.order_type != expected {
+                result.requirements[0].demand = demand;
+                assert!(
+                    persist(&pool, &run, &result)
+                        .await
+                        .is_err_and(|e| e.is_invalid_result())
+                );
+            }
+        }
+    }
+    assert!(output_ids(&pool, run.run_id()).await?.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn all_output_references_round_trip(pool: PgPool) -> TestResult {
+    use mrp_core::{ActionTarget, ReqId};
+    let f = two_sites(&pool).await?;
+    let (run, mut result) = simulate(&pool).await?;
+    let order = |ty| {
+        result
+            .planned_orders
+            .iter()
+            .find(|o| o.order_type == ty)
+            .map(|o| o.id)
+            .ok_or("missing planned order")
+    };
+    let work = order(OrderType::Work)?;
+    let transfer = order(OrderType::Transfer)?;
+
+    let published = wamn_mrp::run(
+        &pool,
+        &RunOptions {
+            extract: ExtractOptions::new(snapshot_at()),
+            run_type: RunType::Authoritative,
+            snapshot_uri: None,
+        },
+    )
+    .await?;
+    let planned = sqlx::query_scalar(
+        "SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1 AND order_type = 'work'",
+    )
+    .bind(published.run_id)
+    .fetch_one(&pool)
+    .await?;
+    let firm = wamn_mrp::firm_planned_order(&pool, planned).await?;
+    let frozen: Uuid = sqlx::query_scalar(
+        "SELECT id FROM mrp_firm_planned_order_line WHERE firm_planned_order_id = $1",
+    )
+    .bind(firm.id)
+    .fetch_one(&pool)
+    .await?;
+    let item = firm.item_id;
+    let job = f.work_order("job", item, 1, 0, 1, 2).await?;
+    let input = f.work_order_input(job, 1, item, 1, 0, 0).await?;
+    let origin = f.site("origin", f.site.subsidiary, 127).await?;
+    let movement = f.transfer_order("movement", origin.id, 1, 2).await?;
+    let line = f.transfer_line(movement, 1, item, 2, 1, 0).await?;
+    let po = f
+        .purchase_line(f.purchase_order("po").await?, 1, item, 2, 0, 2)
+        .await?;
+    let release = f.purchase_release(po, 1, 1, 2).await?;
+    let sale = f
+        .sales_line(f.sales_order("extra").await?, 1, item, 2, 0, 2)
+        .await?;
+    let sales_release = f.sales_release(sale, 1, 1, 2).await?;
+    let forecast = f.forecast(item, "baseline", 1, 2).await?;
+    let stock = f.stock("stock", item, 1).await?;
+    let allocation = f
+        .lock(
+            f.allocation("lock").await?,
+            1,
+            item,
+            Supply::Inventory(&stock),
+            Demand::Sales(sale, None),
+            1,
+        )
+        .await?;
+    let key = |id: Uuid| ExtKey(id.to_string());
+    let need = result.requirements[0].clone();
+    result.requirements = (1..)
+        .zip([
+            (DemandRef::SalesOrderLine(key(sale)), None),
+            (DemandRef::SalesOrderLineRelease(key(sales_release)), None),
+            (DemandRef::Forecast(key(forecast)), None),
+            (
+                DemandRef::WorkOrderOperationLine(key(input)),
+                Some(EnabledSupply::WorkOrder(key(job.id))),
+            ),
+            (
+                DemandRef::TransferOrderLine(key(line)),
+                Some(EnabledSupply::TransferAwaitingDispatch(key(line))),
+            ),
+            (
+                DemandRef::FirmPlannedOrderLine(key(frozen)),
+                Some(EnabledSupply::FirmPlannedOrder(key(firm.id))),
+            ),
+            (
+                DemandRef::PlannedWorkOrder(work),
+                Some(EnabledSupply::PlannedOrder(work)),
+            ),
+            (
+                DemandRef::PlannedTransferOrder(transfer),
+                Some(EnabledSupply::PlannedOrder(transfer)),
+            ),
+        ])
+        .map(|(n, (demand, enables_supply))| mrp_core::Requirement {
+            id: ReqId(n),
+            demand,
+            enables_supply,
+            ..need.clone()
+        })
+        .collect();
+    let external = |supply_type, id| SupplyRef::External {
+        supply_type,
+        id: key(id),
+    };
+    let peg = result.peggings[0].clone();
+    result.peggings = [
+        SupplyRef::AggregatedInventory(need.node.clone()),
+        SupplyRef::HardInventory {
+            inventory_id: ExtKey(stock),
+        },
+        external(SupplyType::PurchaseOrderLine, po),
+        external(SupplyType::PurchaseOrderLineRelease, release),
+        external(SupplyType::WorkOrder, job.id),
+        external(SupplyType::TransferInTransit, line),
+        external(SupplyType::TransferAwaitingDispatch, line),
+        external(SupplyType::FirmPlannedOrder, firm.id),
+        SupplyRef::Planned(work),
+    ]
+    .into_iter()
+    .map(|supply| mrp_core::Pegging {
+        requirement_id: ReqId(1),
+        supply,
+        ..peg.clone()
+    })
+    .collect();
+    result.peggings[1].pegging_type = mrp_core::PeggingType::Hard;
+    result.peggings[1].allocation_line_id = Some(key(allocation));
+    let action = result.actions[0].clone();
+    result.actions = [
+        ActionTarget::ItemSitePool,
+        ActionTarget::Requirement(ReqId(1)),
+        ActionTarget::PurchaseOrderLine(key(po)),
+        ActionTarget::PurchaseOrderLineRelease(key(release)),
+        ActionTarget::WorkOrder(key(job.id)),
+        ActionTarget::TransferInTransit(key(line)),
+        ActionTarget::TransferAwaitingDispatch(key(line)),
+        ActionTarget::FirmPlannedOrder(key(firm.id)),
+        ActionTarget::PlannedOrder(order(OrderType::Purchase)?),
+    ]
+    .into_iter()
+    .map(|target| mrp_core::ActionMessage {
+        target,
+        ..action.clone()
+    })
+    .collect();
+    // Nine pegged supplies, one enabled only and one message target only.
+    assert_eq!(persist(&pool, &run, &result).await?.supplies, 11);
+    assert_eq!(load_run(&pool, run.run_id()).await?, result);
+    for ty in [
+        "inventory",
+        "transfer_in_transit",
+        "purchase_order_line",
+        "purchase_order_line_release",
+    ] {
+        sqlx::query("UPDATE mrp_requirement SET enables_supply_id =
+            (SELECT id FROM mrp_supply WHERE mrp_run_id = $1 AND supply_type = $2 ORDER BY id LIMIT 1)
+            WHERE mrp_run_id = $1").bind(run.run_id()).bind(ty).execute(&pool).await?;
+        assert!(
+            load_run(&pool, run.run_id())
+                .await
+                .is_err_and(|e| e.is_invalid_result())
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn deleting_a_source_after_extraction_rolls_back_the_plan(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("part").await?;
+    f.buy(item, 1).await?;
+    let forecast = f.forecast(item, "baseline", 5, 2).await?;
+    let (run, result) = simulate(&pool).await?;
+    assert_eq!(result.planned_orders.len(), 1);
+    sqlx::query("DELETE FROM demand_forecast WHERE id = $1")
+        .bind(forecast)
+        .execute(&pool)
+        .await?;
+    assert!(
+        persist(&pool, &run, &result)
+            .await
+            .is_err_and(|e| e.is_database())
+    );
+    assert!(output_ids(&pool, run.run_id()).await?.is_empty());
     Ok(())
 }
