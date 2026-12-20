@@ -68,27 +68,22 @@ pub(crate) fn horizon() -> Error {
     capture(Kind::Horizon)
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "Used by run admission."))]
 pub(crate) fn run_in_progress() -> Error {
     capture(Kind::RunInProgress)
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "Used by run admission."))]
 pub(crate) fn invalid_run_mode() -> Error {
     capture(Kind::InvalidRunMode)
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "Used by run control."))]
 pub(crate) fn unknown_run(id: Uuid) -> Error {
     capture(Kind::UnknownRun(id))
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "Used by run control."))]
 pub(crate) fn wrong_run_status(id: Uuid, status: String) -> Error {
     capture(Kind::WrongRunStatus(id, status))
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "Used by run control."))]
 pub(crate) fn wrong_run_kind(id: Uuid, expected: RunKind) -> Error {
     let expected = match expected {
         RunKind::Authoritative => "authoritative",
@@ -97,7 +92,6 @@ pub(crate) fn wrong_run_kind(id: Uuid, expected: RunKind) -> Error {
     capture(Kind::RunKindMismatch(id, expected))
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "Used by MRP run validation."))]
 pub(crate) fn unusable_mrp_run(id: Uuid, status: String) -> Error {
     capture(Kind::UnusableMrpRun(id, status))
 }

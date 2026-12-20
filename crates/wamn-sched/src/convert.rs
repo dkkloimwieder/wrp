@@ -53,16 +53,11 @@ pub(crate) fn key(id: Uuid) -> ExtKey {
     ExtKey(id.to_string())
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "Used by result persistence."))]
 pub(crate) fn uuid(key: &ExtKey) -> Result<Uuid, Error> {
     Uuid::parse_str(&key.0)
         .map_err(|_| error::invalid_result(format!("expected a UUID for external key {:?}", key.0)))
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Used by admission and result persistence.")
-)]
 pub(crate) trait Code {
     fn code(&self) -> &'static str;
 }

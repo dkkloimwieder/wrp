@@ -14,8 +14,11 @@ pub use control::{RunKind, RunOptions};
 pub use error::Error;
 pub use extract::{ExtractOptions, Extracted, WorkOrderInput, extract};
 pub use persist::PersistSummary;
-pub use run::{RunOutcome, RunStatus};
+pub use run::{RunOutcome, RunStatus, run};
 
 /// Individual run stages for integration tests.
 #[cfg(feature = "test-util")]
-pub mod test_util {}
+pub mod test_util {
+    pub use crate::control::{RunHandle, admit, fail};
+    pub use crate::run::complete;
+}
