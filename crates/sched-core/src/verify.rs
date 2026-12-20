@@ -32,8 +32,10 @@ use crate::{
 /// Resolve references, calendars and dependencies directly from the snapshot.
 /// Only interval and duration primitives are shared with placement. Check
 /// phase unions, continuity, envelopes, durations and blocking constraints
-/// (C1–C5), accepting equivalent disjoint segments. Recompute sparse bucket sums
-/// and compare overloads by target and timestamp with multiplicity (C10–C13).
+/// (C1–C5), accepting equivalent disjoint segments. One pool member must
+/// cover both phases, satisfy placement and match the reported run seconds.
+/// Recompute sparse bucket sums over all members and compare overloads by
+/// target and timestamp with multiplicity (C10–C13).
 /// Skip contention, pins, tardiness, root cause attribution, overdue starts,
 /// late finishes and reason text (C6–C9, C13).
 ///
@@ -86,21 +88,25 @@ fn index<'a, T, K: Ord>(
     Ok(map)
 }
 
-struct Projection<'a> {
-    calendar: Vec<TimeInterval>,
-    // Distinct resources can share a calendar and each contributes its open time.
-    member_calendars: Vec<&'a [TimeInterval]>,
+#[derive(Clone, Copy)]
+struct Member<'a> {
+    durable_key: &'a str,
+    calendar: &'a [TimeInterval],
     efficiency: Decimal,
+}
+
+struct Projection<'a> {
+    // A specific target has one member. Pools use durable key order (C5).
+    members: Vec<Member<'a>>,
 }
 
 impl Projection<'_> {
     fn capacity(&self, bucket: TimeInterval) -> Result<u64, SchedError> {
-        self.member_calendars
-            .iter()
-            .try_fold(0_u64, |sum, calendar| {
-                sum.checked_add(intervals::open_seconds(calendar, bucket))
-                    .ok_or_else(|| error::invalid_duration("bucket capacity exceeds u64"))
-            })
+        // Distinct resources can share a calendar and each contributes its open time.
+        self.members.iter().try_fold(0_u64, |sum, member| {
+            sum.checked_add(intervals::open_seconds(member.calendar, bucket))
+                .ok_or_else(|| error::invalid_duration("bucket capacity exceeds u64"))
+        })
     }
 }
 
@@ -126,41 +132,34 @@ fn projections(
         let calendar = calendars
             .get(&resource.calendar_id)
             .ok_or_else(|| error::missing_reference("resource calendar"))?;
-        let windows = calendar.intervals.as_slice();
-        members.insert(id, windows);
+        let member = Member {
+            durable_key: &resource.durable_key,
+            calendar: &calendar.intervals,
+            efficiency: duration::efficiency(&resource.durable_key, resource.efficiency_factor)?,
+        };
+        members.insert(id, member);
         targets.insert(
             LoadTarget::Resource(id.clone()),
             Projection {
-                calendar: intervals::union(windows, &[]),
-                member_calendars: vec![windows],
-                efficiency: duration::efficiency(
-                    &resource.durable_key,
-                    resource.efficiency_factor,
-                )?,
+                members: vec![member],
             },
         );
     }
     for (id, group) in index(&snapshot.resource_groups, |g| &g.id, "group")? {
         let mut pool = Vec::new();
-        let mut windows = Vec::new();
         for member_id in group.member_resource_ids.iter().collect::<BTreeSet<_>>() {
             let &member = members
                 .get(member_id)
                 .ok_or_else(|| error::missing_reference("pool member"))?;
             pool.push(member);
-            windows.extend_from_slice(member);
         }
-        windows.sort_unstable();
+        pool.sort_by_key(|member| member.durable_key);
         targets.insert(
             LoadTarget::Pool {
                 group_id: id.clone(),
                 required_capabilities: vec![],
             },
-            Projection {
-                calendar: intervals::union(&windows, &[]),
-                member_calendars: pool,
-                efficiency: Decimal::ONE,
-            },
+            Projection { members: pool },
         );
     }
     Ok(targets)
@@ -172,7 +171,7 @@ struct Operation<'a> {
     row: &'a ScheduledOperation,
     earliest_start_s: SchedTime,
     target: &'a LoadTarget,
-    projection: &'a Projection<'a>,
+    candidates: Vec<&'a Member<'a>>,
     bookings: Vec<&'a ResourceBooking>,
     setup: u64,
     run: u64,
@@ -257,7 +256,7 @@ fn routing<'a>(
                     row,
                     earliest_start_s,
                     target,
-                    projection,
+                    candidates: projection.members.iter().collect(),
                     bookings: vec![],
                     setup: 0,
                     run: 0,
@@ -353,6 +352,20 @@ impl Operation<'_> {
         }
         let setup = intervals::union(&setup, &[]);
         let run = intervals::union(&run, &[]);
+        // Check both phases for containment before testing idle time. Touching
+        // windows on one member cover a segment even across a shift boundary.
+        self.candidates.retain(|member| {
+            setup.iter().chain(&run).all(|segment| {
+                intervals::open_seconds(member.calendar, *segment)
+                    == segment.end_s.0.abs_diff(segment.start_s.0)
+            })
+        });
+        if self.candidates.is_empty() && !self.bookings.is_empty() {
+            return Err(error::calendar_violation(format!(
+                "outside calendar for {:?}",
+                row.op_key
+            )));
+        }
         self.setup = self.check_phase(&setup, self.input.setup_interruptible)?;
         self.run = self.check_phase(&run, self.input.run_interruptible)?;
         if let (Some(last), Some(first)) = (setup.last(), run.first())
@@ -365,20 +378,23 @@ impl Operation<'_> {
         }
         // Check placement using booked work. Check 5 independently verifies
         // its duration against the operation and the reported seconds.
-        if let Some(last) = setup.last()
-            && intervals::project_forward(
-                &self.projection.calendar,
-                last.end_s,
-                self.run,
-                self.input.run_interruptible,
-            )
-            .as_deref()
-                != Some(run.as_slice())
-        {
-            return Err(error::idle_time_violation(format!(
-                "avoidable delay after setup for {:?}",
-                row.op_key
-            )));
+        if let Some(last) = setup.last() {
+            self.candidates.retain(|member| {
+                intervals::project_forward(
+                    member.calendar,
+                    last.end_s,
+                    self.run,
+                    self.input.run_interruptible,
+                )
+                .as_deref()
+                    == Some(run.as_slice())
+            });
+            if self.candidates.is_empty() {
+                return Err(error::idle_time_violation(format!(
+                    "avoidable delay after setup for {:?}",
+                    row.op_key
+                )));
+            }
         }
         match (setup.first().or(run.first()), run.last().or(setup.last())) {
             (Some(first), Some(last)) if first.start_s == start && last.end_s == end => {}
@@ -389,34 +405,22 @@ impl Operation<'_> {
     }
 
     fn check_phase(
-        &self,
+        &mut self,
         segments: &[TimeInterval],
         interruptible: bool,
     ) -> Result<u64, SchedError> {
         let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
             return Ok(0);
         };
-        let calendar = &self.projection.calendar;
         let span = TimeInterval {
             start_s: first.start_s,
             end_s: last.end_s,
         };
         let booked = intervals::overlap_seconds(segments, span)?;
         // Once the union is contained, equal lengths prove full open-time coverage.
-        if segments.iter().any(|w| {
-            let i = calendar.partition_point(|open| open.end_s <= w.start_s);
-            calendar
-                .get(i)
-                .is_none_or(|open| open.start_s > w.start_s || open.end_s < w.end_s)
-        }) {
-            return Err(error::calendar_violation(format!(
-                "outside calendar for {:?}",
-                self.row.op_key
-            )));
-        }
-        if (!interruptible && segments.len() != 1)
-            || booked != intervals::open_seconds(calendar, span)
-        {
+        self.candidates
+            .retain(|member| booked == intervals::open_seconds(member.calendar, span));
+        if (!interruptible && segments.len() != 1) || self.candidates.is_empty() {
             return Err(error::idle_time_violation(format!(
                 "gap in phase for {:?}",
                 self.row.op_key
@@ -448,8 +452,11 @@ impl Operation<'_> {
 
     fn check_work(&self) -> Result<(), SchedError> {
         let row = self.row;
-        let empty_pool =
-            matches!(self.target, LoadTarget::Pool { .. }) && self.projection.calendar.is_empty();
+        let empty_pool = matches!(self.target, LoadTarget::Pool { .. })
+            && self
+                .candidates
+                .iter()
+                .all(|member| member.calendar.is_empty());
         if !self.blocked_by(ExceptionType::PredecessorUnscheduled)
             && !self.blocked_by(ExceptionType::MaterialUnavailable)
             && empty_pool != self.blocked_by(ExceptionType::NoQualifiedResource)
@@ -459,9 +466,8 @@ impl Operation<'_> {
                 row.op_key
             )));
         }
-        let run = duration::run_seconds(self.order_key, self.input, self.projection.efficiency)?;
-        if row.setup_seconds != self.input.base_setup_seconds
-            || row.run_seconds != run
+        if !self.run_matches()?
+            || row.setup_seconds != self.input.base_setup_seconds
             || (row.status == OperationScheduleStatus::Scheduled
                 && (self.setup != row.setup_seconds || self.run != row.run_seconds))
         {
@@ -471,6 +477,31 @@ impl Operation<'_> {
             )));
         }
         Ok(())
+    }
+
+    fn run_matches(&self) -> Result<bool, SchedError> {
+        let matches = |efficiency| {
+            duration::run_seconds(self.order_key, self.input, efficiency)
+                .map(|seconds| seconds == self.row.run_seconds)
+        };
+        if self.row.status == OperationScheduleStatus::Unscheduled {
+            // Placement did not filter the members. C5 includes empty calendars.
+            return matches(
+                self.candidates
+                    .first()
+                    .map_or(Decimal::ONE, |m| m.efficiency),
+            );
+        }
+        // An overflow on one member cannot rule out a match on another.
+        let mut outcome = Ok(false);
+        for member in &self.candidates {
+            match matches(member.efficiency) {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(error) => outcome = Err(error),
+            }
+        }
+        outcome
     }
 }
 
@@ -728,7 +759,7 @@ mod tests {
         let mut builder = SnapshotBuilder::default();
         builder.config(Direction::Forward, MaterialConstraintMode::On, 20);
         let shifts = builder.calendar("shifts", &[(0, 4), (6, 10)]);
-        let bridge = builder.calendar("bridge", &[(3, 7)]);
+        let bridge = builder.calendar("bridge", &[(1, 8)]);
         let saw = builder.resource("saw", &shifts);
         let spare = builder.resource("spare", &bridge);
         let backup = builder.resource("backup", &bridge);
@@ -802,12 +833,12 @@ mod tests {
                 booking(&trim, &machine, Run, 0, 4),
             ],
             // Saw and trim overlap for three seconds inside both buckets.
-            // Spare and backup each add one second in short and four in long.
+            // Spare and backup each cover the mill and add three and six seconds.
             load_buckets: vec![
                 bucket(&machine, &short, 4, 6, 3),
                 bucket(&machine, &long, 7, 7, 4),
-                bucket(&shop, &short, 4, 3, 5),
-                bucket(&shop, &long, 7, 6, 12),
+                bucket(&shop, &short, 4, 3, 9),
+                bucket(&shop, &long, 7, 6, 16),
             ],
             exceptions: vec![
                 blocked(&hold, MaterialUnavailable),
@@ -869,6 +900,181 @@ mod tests {
                 "{check:?}"
             );
         }
+    }
+
+    #[test]
+    fn pool_rejects_a_run_across_members() {
+        let (mut snapshot, result) = pool_run(&[(0, 4)], &[(4, 8)]);
+        for interruptible in [false, true] {
+            snapshot.orders[0].operations[0].run_interruptible = interruptible;
+            let check = verify_schedule(&snapshot, &result);
+            assert!(
+                matches!(&check, Err(e) if e.is_calendar_violation()),
+                "{check:?}"
+            );
+        }
+    }
+
+    // One unit at 600 per hour takes six seconds at nominal efficiency.
+    fn pool_run(a: &[(i64, i64)], b: &[(i64, i64)]) -> (SchedulingSnapshot, SchedulingResult) {
+        let mut builder = SnapshotBuilder::default();
+        let first = builder.calendar("first", a);
+        let second = builder.calendar("second", b);
+        let a = builder.resource("a", &first);
+        let b = builder.resource("b", &second);
+        let pool = builder.pool("shop", &[a, b]);
+        let op = operation("cut", 1, pool, RunDuration::RatePerHour(600.into()));
+        let key = op_key(&builder.order("parts", 20, [op]), "cut");
+        let target = LoadTarget::Pool {
+            group_id: ExtKey("shop".into()),
+            required_capabilities: vec![],
+        };
+        let result = SchedulingResult {
+            operations: vec![scheduled(&key, 0, 6, 0, 6)],
+            bookings: vec![booking(&key, &target, BookingPhase::Run, 0, 6)],
+            load_buckets: vec![],
+            exceptions: vec![],
+        };
+        (builder.build(), result)
+    }
+
+    #[test]
+    fn pool_requires_setup_and_run_on_one_member() {
+        let (mut snapshot, mut result) = pool_run(&[(0, 2)], &[(2, 8)]);
+        snapshot.orders[0].operations[0].base_setup_seconds = 2;
+        let run = &mut result.bookings[0];
+        run.start_s = SchedTime(2);
+        run.end_s = SchedTime(8);
+        result.operations[0] = scheduled(&run.op_key, 0, 8, 2, 6);
+        let setup = booking(&run.op_key, &run.target, BookingPhase::Setup, 0, 2);
+        result.bookings.push(setup);
+        let check = verify_schedule(&snapshot, &result);
+        assert!(
+            matches!(&check, Err(e) if e.is_calendar_violation()),
+            "{check:?}"
+        );
+    }
+
+    #[test]
+    fn pool_uses_the_covering_members_efficiency() -> Result<(), SchedError> {
+        let (mut snapshot, result) = pool_run(&[(0, 4)], &[(0, 10)]);
+        verify_schedule(&snapshot, &result)?;
+        // Only the second member covers [0,6), but at half speed it needs 12 seconds.
+        snapshot.resources[1].efficiency_factor = Decimal::new(5, 1);
+        let check = verify_schedule(&snapshot, &result);
+        assert!(
+            matches!(&check, Err(e) if e.is_setup_violation()),
+            "{check:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pool_accepts_a_match_after_another_members_duration_overflows() -> Result<(), SchedError> {
+        let (mut snapshot, result) = pool_run(&[(0, 6)], &[(0, 6)]);
+        // 600 times MAX overflows, but the second member needs exactly six seconds.
+        snapshot.resources[0].efficiency_factor = Decimal::MAX;
+        verify_schedule(&snapshot, &result)?;
+        snapshot.resource_groups[0].member_resource_ids.pop();
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_invalid_duration()));
+        Ok(())
+    }
+
+    #[test]
+    fn pool_accepts_the_faster_member_in_both_directions() -> Result<(), SchedError> {
+        let (mut snapshot, mut result) = pool_run(&[(0, 10)], &[(0, 10)]);
+        snapshot.resources[1].efficiency_factor = Decimal::TWO;
+        for (direction, start, end) in [(Direction::Forward, 0, 3), (Direction::Backward, 7, 10)] {
+            snapshot.config.direction = direction;
+            let run = &mut result.bookings[0];
+            run.start_s = SchedTime(start);
+            run.end_s = SchedTime(end);
+            result.operations[0] = scheduled(&run.op_key, start, end, 0, 3);
+            verify_schedule(&snapshot, &result)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pool_checks_idle_time_and_duration_on_the_same_member() -> Result<(), SchedError> {
+        let (mut snapshot, mut result) = pool_run(&[(0, 8)], &[(0, 3), (5, 8)]);
+        let run = &mut result.bookings[0];
+        run.end_s = SchedTime(3);
+        let tail = booking(&run.op_key, &run.target, BookingPhase::Run, 5, 8);
+        result.bookings.push(tail);
+        result.operations[0].scheduled_end_s = Some(SchedTime(8));
+        // Only the second member is closed during the gap.
+        verify_schedule(&snapshot, &result)?;
+        snapshot.resources[1].efficiency_factor = Decimal::TWO;
+        let check = verify_schedule(&snapshot, &result);
+        assert!(
+            matches!(&check, Err(e) if e.is_setup_violation()),
+            "{check:?}"
+        );
+        snapshot.orders[0].operations[0].run_interruptible = false;
+        let check = verify_schedule(&snapshot, &result);
+        assert!(
+            matches!(&check, Err(e) if e.is_idle_time_violation()),
+            "{check:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pool_run_starts_at_the_members_first_open_second_after_setup() -> Result<(), SchedError> {
+        let (mut snapshot, mut result) = pool_run(&[(0, 10)], &[(0, 2), (4, 10)]);
+        snapshot.orders[0].operations[0].base_setup_seconds = 2;
+        let run = &mut result.bookings[0];
+        run.start_s = SchedTime(4);
+        run.end_s = SchedTime(10);
+        result.operations[0] = scheduled(&run.op_key, 0, 10, 2, 6);
+        let setup = booking(&run.op_key, &run.target, BookingPhase::Setup, 0, 2);
+        result.bookings.push(setup);
+        verify_schedule(&snapshot, &result)?;
+        snapshot.calendars[1].intervals[1].start_s = SchedTime(3);
+        let check = verify_schedule(&snapshot, &result);
+        assert!(
+            matches!(&check, Err(e) if e.is_idle_time_violation()),
+            "{check:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pool_without_a_long_enough_window_is_unscheduled() -> Result<(), SchedError> {
+        let (mut snapshot, mut result) = pool_run(&[(0, 4)], &[(4, 8)]);
+        let key = &result.bookings[0].op_key;
+        let reason = ExceptionType::UnschedulableWindow;
+        result.operations[0] = held(key, reason);
+        result.operations[0].run_seconds = 6;
+        result.exceptions.push(blocked(key, reason));
+        result.bookings.clear();
+        for interruptible in [false, true] {
+            snapshot.orders[0].operations[0].run_interruptible = interruptible;
+            verify_schedule(&snapshot, &result)?;
+        }
+        result.operations[0].blocking_reason = Some(ExceptionType::NoQualifiedResource);
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_invalid_result()));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_pool_uses_first_durable_key_then_nominal_efficiency() -> Result<(), SchedError> {
+        let (mut snapshot, mut result) = pool_run(&[], &[]);
+        snapshot.resources[0].durable_key = "z".into();
+        snapshot.resources[1].efficiency_factor = Decimal::TWO;
+        let run = &result.bookings[0];
+        let reason = ExceptionType::NoQualifiedResource;
+        result.operations[0] = held(&run.op_key, reason);
+        result.operations[0].run_seconds = 3;
+        let mut exception = blocked(&run.op_key, reason);
+        exception.target = Some(run.target.clone());
+        result.exceptions.push(exception);
+        result.bookings.clear();
+        verify_schedule(&snapshot, &result)?;
+        snapshot.resource_groups[0].member_resource_ids.clear();
+        result.operations[0].run_seconds = 6;
+        verify_schedule(&snapshot, &result)
     }
 
     #[test]
