@@ -83,7 +83,8 @@ async fn open_steps(db: &mut PgConnection, clock: Clock) -> sqlx::Result<Vec<PgR
              SELECT a.work_operation_id, a.quantity_type,
                     CASE WHEN a.quantity_type = 'completed' AND a.source IS NOT NULL
                               AND u.uom_type_id <> s.uom_type_id THEN u.code END AS bad_execution_unit,
-                    a.qty * u.conversion_rate AS qty
+                    CASE WHEN a.quantity_type <> 'completed' OR u.uom_type_id = s.uom_type_id
+                         THEN a.qty * u.conversion_rate END AS qty
              FROM amounts a JOIN steps s USING (work_operation_id)
              JOIN unit_of_measure u ON u.id = coalesce(a.source, s.unit)
          ), progress AS (

@@ -50,7 +50,15 @@ pub(super) async fn load(
     for group in &snapshot.resource_groups {
         let factors = match group.member_resource_ids.as_slice() {
             [] => vec![Decimal::ONE],
-            members => members.iter().map(|id| efficiency[id]).collect(),
+            members => members
+                .iter()
+                .map(|id| {
+                    efficiency
+                        .get(id)
+                        .copied()
+                        .ok_or_else(|| error::unknown("resource", &id.0))
+                })
+                .collect::<Result<_, _>>()?,
         };
         group_efficiencies.insert(group.id.clone(), factors);
     }
@@ -364,10 +372,16 @@ impl Routes {
             && let Some(primary) = op.requirements.iter().find(|req| req.is_primary)
         {
             let factors = match &primary.selector {
-                ResourceSelector::Specific(id) => std::slice::from_ref(&self.efficiency[id]),
-                ResourceSelector::Group { group_id, .. } => {
-                    self.group_efficiencies[group_id].as_slice()
-                }
+                ResourceSelector::Specific(id) => self
+                    .efficiency
+                    .get(id)
+                    .map(std::slice::from_ref)
+                    .ok_or_else(|| error::unknown("resource", &id.0))?,
+                ResourceSelector::Group { group_id, .. } => self
+                    .group_efficiencies
+                    .get(group_id)
+                    .map(Vec::as_slice)
+                    .ok_or_else(|| error::unknown("resource group", &group_id.0))?,
             };
             if factors.iter().any(|&factor| {
                 !sched_core::run_s(order, &op, factor).is_ok_and(|s| i32::try_from(s).is_ok())

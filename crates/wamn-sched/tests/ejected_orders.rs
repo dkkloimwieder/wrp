@@ -281,6 +281,44 @@ async fn wrong_operation_unit_ejects_even_when_built_covers_target(pool: PgPool)
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn wrong_execution_unit_is_reported_before_conversion_overflows(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    machine(&f).await?;
+    let job = f
+        .work_order("job", f.item("part").await?, 1, 0, 0, 2)
+        .await?;
+    SchedFixture { base: &f }
+        .execution(job.operation, "E", at(0))
+        .await?;
+    f.units("weight").await?;
+    sqlx::raw_sql(
+        "UPDATE work_order_operation SET run_rate = 1;
+         UPDATE unit_of_measure SET conversion_rate = 1e131071 WHERE code = 'test-weight-case';
+         UPDATE production_execution_operation SET ended_at = started_at, completed_quantity = 10,
+             uom_id = (SELECT id FROM unit_of_measure WHERE code = 'test-weight-case');",
+    )
+    .execute(&pool)
+    .await?;
+
+    let mut opts = options(&f);
+    opts.extract.fail_fast = true;
+    let err = run(&pool, &opts).await.err().context("expected failure")?;
+    assert!(err.is_wrong_uom(), "{err}");
+
+    opts.extract.fail_fast = false;
+    let id = run_twice(&pool, &opts).await?;
+    assert_eq!(
+        messages(&pool, id).await?,
+        [(
+            Some(10),
+            "production_execution_operation.uom_id is test-weight-case. It must belong to the item's quantity family.".into(),
+            None
+        )]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn undecodable_remaining_quantity_fails_the_run_with_fail_fast_off(
     pool: PgPool,
 ) -> Result<()> {
@@ -533,18 +571,25 @@ async fn run_twice(pool: &PgPool, opts: &RunOptions) -> Result<Uuid> {
     let second = run(pool, opts).await?;
     assert_eq!(first.status, RunStatus::Published);
     assert_eq!(second.status, RunStatus::Published);
+    assert_eq!(first.counts, second.counts);
     let rows = |id: Uuid| {
         sqlx::query_scalar::<_, String>(
             "SELECT jsonb_build_array(
                 to_jsonb(o) - 'id' - 'sched_run_id',
                 to_jsonb(s) - 'id' - 'sched_run_id' - 'sched_order_id',
-                to_jsonb(m) - 'id' - 'sched_run_id' - 'sched_order_id' - 'operation_schedule_id',
                 to_jsonb(b) - 'id' - 'sched_run_id' - 'operation_schedule_id')::text
              FROM sched_order o
-             JOIN sched_operation_schedule s ON (s.sched_run_id, s.sched_order_id) = (o.sched_run_id, o.id)
-             LEFT JOIN sched_exception_message m ON (m.sched_run_id, m.operation_schedule_id) = (s.sched_run_id, s.id)
+             LEFT JOIN sched_operation_schedule s ON (s.sched_run_id, s.sched_order_id) = (o.sched_run_id, o.id)
              LEFT JOIN sched_resource_booking b ON (b.sched_run_id, b.operation_schedule_id) = (s.sched_run_id, s.id)
              WHERE o.sched_run_id = $1
+             UNION ALL
+             SELECT jsonb_build_array(o.durable_key, s.line_number,
+                to_jsonb(m) - 'id' - 'sched_run_id' - 'sched_order_id' - 'operation_schedule_id')::text
+             FROM sched_exception_message m
+             LEFT JOIN sched_order o ON (o.sched_run_id, o.id) = (m.sched_run_id, m.sched_order_id)
+             LEFT JOIN sched_operation_schedule s ON (s.sched_run_id, s.sched_order_id, s.id)
+                 = (m.sched_run_id, m.sched_order_id, m.operation_schedule_id)
+             WHERE m.sched_run_id = $1
              UNION ALL
              SELECT (to_jsonb(l) - 'id' - 'sched_run_id')::text FROM sched_capacity_load l
              WHERE l.sched_run_id = $1 ORDER BY 1",
@@ -629,6 +674,14 @@ async fn two_primary_lines_inherited_from_the_bom_eject_the_order(pool: PgPool) 
     check_primary_count(&f, "sched_bom_operation_resource_req", 2).await
 }
 
+async fn check_run_seconds_fault(pool: &PgPool, id: Uuid) -> Result<()> {
+    let faults = messages(pool, id).await?;
+    assert_eq!(faults.len(), 1);
+    assert_eq!(faults[0].0, Some(10));
+    assert!(faults[0].1.contains("run_s") && faults[0].1.contains(&i32::MAX.to_string()));
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn run_seconds_accept_the_limit_and_eject_one_second_more(pool: PgPool) -> Result<()> {
     let f = Fixture::new(pool.clone()).await?;
@@ -660,9 +713,7 @@ async fn run_seconds_accept_the_limit_and_eject_one_second_more(pool: PgPool) ->
             ("work:test-limit".into(), "unscheduled".into(), i32::MAX),
         ]
     );
-    let faults = messages(&pool, id).await?;
-    assert_eq!(faults.len(), 1);
-    assert!(faults[0].1.contains("run_s") && faults[0].1.contains(&i32::MAX.to_string()));
+    check_run_seconds_fault(&pool, id).await?;
     opts.extract.fail_fast = true;
     let err = run(&pool, &opts).await.err().context("expected failure")?;
     assert!(err.is_invalid_duration() && err.to_string().contains("test-bad-10"));
@@ -694,10 +745,7 @@ async fn run_seconds_check_every_active_group_member(pool: PgPool) -> Result<()>
         .execute(&pool)
         .await?;
     let id = run_twice(&pool, &opts).await?;
-    let faults = messages(&pool, id).await?;
-    assert_eq!(faults.len(), 1);
-    assert!(faults[0].1.contains("run_s") && faults[0].1.contains(&i32::MAX.to_string()));
-    Ok(())
+    check_run_seconds_fault(&pool, id).await
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -713,7 +761,8 @@ async fn setup_seconds_above_the_limit_eject_both_mrp_orders(pool: PgPool) -> Re
     let id = run_twice(&pool, &opts).await?;
     let faults = messages(&pool, id).await?;
     assert_eq!(faults.len(), 2);
-    for (_, reason, _) in faults {
+    for (line, reason, _) in faults {
+        assert_eq!(line, Some(10));
         assert!(
             reason.contains("bom_operation.setup_time")
                 && reason.contains(&format!("{} seconds", i32::MAX))
@@ -726,6 +775,32 @@ async fn setup_seconds_above_the_limit_eject_both_mrp_orders(pool: PgPool) -> Re
             .is_err_and(|e| e.is_invalid_duration())
     );
     Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn run_seconds_use_efficiency_one_for_an_empty_group(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    SchedFixture { base: &f }
+        .group("empty", Some(f.site.work_center))
+        .await?;
+    let item = f.item("part").await?;
+    let limit = f.work_order("limit", item, i32::MAX, 0, 0, 2).await?;
+    f.work_order("bad", item, i64::from(i32::MAX) + 1, 0, 0, 2)
+        .await?;
+    sqlx::query("UPDATE work_order_operation SET run_rate = 3600")
+        .execute(&pool)
+        .await?;
+    let id = run_twice(&pool, &options(&f)).await?;
+    let seconds: i32 = sqlx::query_scalar(
+        "SELECT run_s FROM sched_operation_schedule
+         WHERE sched_run_id = $1 AND work_order_operation_id = $2",
+    )
+    .bind(id)
+    .bind(limit.operation)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(seconds, i32::MAX);
+    check_run_seconds_fault(&pool, id).await
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -742,8 +817,5 @@ async fn unrepresentable_run_seconds_with_no_group_member_eject_the_order(
         .execute(&pool)
         .await?;
     let id = run_twice(&pool, &options(&f)).await?;
-    let faults = messages(&pool, id).await?;
-    assert_eq!(faults.len(), 1);
-    assert!(faults[0].1.contains("run_s") && faults[0].1.contains(&i32::MAX.to_string()));
-    Ok(())
+    check_run_seconds_fault(&pool, id).await
 }
