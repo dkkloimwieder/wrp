@@ -34,7 +34,7 @@ into UTC [start_s, end_s) intervals      SchedError>                      explic
 
 1. **Feasibility (Tier 2 / Finite):** Every non-pinned scheduled operation satisfies all precedence edges, shift calendars (including planned overtime exceptions), resource capacities, capability/certification validity windows, and (when enabled) material constraints; pinned operations are always preserved and any violated constraint is explicitly reported—verified independently by `verify_schedule`.
 
-2. **Load Visibility (Tier 1 / Infinite CRP):** Projects required setup and run hours onto resource and pool shift calendars without shifting for contention, exposing exact overload windows, utilization ratios, and non-capacity lateness/root causes.
+2. **Load Visibility (Tier 1 / Infinite CRP):** Projects required setup and run hours onto resource and pool shift calendars without shifting for contention, reporting load and capacity for each target and bucket, utilization ratios, and non-capacity lateness/root causes.
 
 3. **Explainability:** Every late, conflicted, or unscheduled operation reports its concrete blocking root cause (`overdue_start`, `insufficient_lead_time`, `material_delayed`, `material_unavailable`, `predecessor_delayed`, `predecessor_unscheduled`, `capacity_constrained`, `pinned_overlap`, `pinned_precedence_violation`, `pinned_material_violation`, `pinned_capability_violation`, `no_qualified_resource`, `unschedulable_window`, `capacity_overload`, `late_finish`).
 
@@ -640,7 +640,7 @@ Canonical output ordering:
 
    * The final operation of an order is the one with the highest `line_number`. When it has an end time (status `Scheduled` or `Pinned`) and `end_s > order.due_s`, emit exactly one `LateFinish` for it. For any scheduled op with `end_s > latest_finish_s`, emit: `InsufficientLeadTime` if `unconstrained_finish_s > latest_finish_s`, else `MaterialDelayed` if caused by this op's own `external_material_ready_s`, else `PredecessorDelayed`. If the parallel pass without material constraints cannot place the op, the `InsufficientLeadTime` test is false. The op's own `external_material_ready_s` is the cause if it is later than every other term of `earliest_allowed_start(op)`. Root causes use the forward-pass finish times of predecessors. `status`, `tardiness_seconds` and `blocking_reason` of an operation are the same in `Forward` and `Backward`.
 
-   * Aggregate booked seconds per `(LoadTarget, LoadBucketDef)` (capacity is the open seconds of the resource for `Resource` and the sum of the open seconds of the eligible members for `Pool`), emitting `ResourceLoadBucket` rows and `CapacityOverload` exceptions (with `target = Some(bucket.target)`) wherever `load_seconds > capacity_seconds`.
+   * Aggregate booked seconds per `(LoadTarget, LoadBucketDef)` (capacity is the open seconds of the resource for `Resource` and the sum of the open seconds of the eligible members for `Pool`), emitting `ResourceLoadBucket` rows and `CapacityOverload` exceptions (with `target = Some(bucket.target)`) wherever `load_seconds > capacity_seconds`. An overload is reported when the booked seconds of one target in one bucket exceed its capacity. Overlap inside a bucket is not reported. The rows of a resource and the rows of a pool that contains it are separate totals.
 
 ### 4.4 Tier 2 — Finite-Capacity Heuristic Scheduling (`CapacityMode::Finite`)
 
