@@ -6,50 +6,87 @@
 
 use rust_decimal::Decimal;
 
-use crate::{EdgeLag, RunDuration, SchedError, SchedTime, SiteWorkingDay, error};
+use crate::{EdgeLag, RunDuration, SchedError, SchedOperation, SchedTime, SiteWorkingDay, error};
+
+/// Returns a resource's efficiency after checking its sign and precision (C17).
+pub(crate) fn efficiency(resource_key: &str, factor: Decimal) -> Result<Decimal, SchedError> {
+    if factor <= Decimal::ZERO {
+        return Err(error::invalid_duration(format!(
+            "{resource_key}: efficiency must be positive"
+        )));
+    }
+    if factor.normalize().scale() > 4 {
+        return Err(error::invalid_duration(format!(
+            "{resource_key}: efficiency exceeds 4 decimal places"
+        )));
+    }
+    Ok(factor)
+}
+
+fn invalid_run(order_key: &str, op: &SchedOperation, reason: &str) -> SchedError {
+    error::invalid_duration(format!("{order_key}/{}: {reason}", op.durable_key))
+}
+
+/// Checks remaining quantity and rate, including precision at zero quantity (C17).
+pub(crate) fn check_run(order_key: &str, op: &SchedOperation) -> Result<(), SchedError> {
+    if op.remaining_qty < Decimal::ZERO {
+        return Err(invalid_run(order_key, op, "remaining quantity is negative"));
+    }
+    if let RunDuration::RatePerHour(rate) = op.run_duration {
+        if rate.normalize().scale() > 6 {
+            return Err(invalid_run(
+                order_key,
+                op,
+                "run rate exceeds 6 decimal places",
+            ));
+        }
+        if op.remaining_qty > Decimal::ZERO && rate <= Decimal::ZERO {
+            return Err(invalid_run(order_key, op, "run rate must be positive"));
+        }
+    }
+    Ok(())
+}
 
 /// Computes run work in whole seconds even for unscheduled operations (C1, C5).
 ///
 /// Fixed seconds pass through. For a rate and positive quantity, take a
 /// single checked ceiling of (quantity × 3600) / (rate × efficiency).
-/// Zero quantity at a rate takes zero seconds. Use resource efficiency
-/// for a specific primary and one for a pool.
+/// Zero quantity at a rate takes zero seconds. The caller supplies the
+/// order's durable key and a checked [efficiency] or the nominal factor one.
 ///
 /// # Errors
 ///
-/// Return invalid duration for negative quantity, nonpositive efficiency,
-/// nonpositive rate with positive quantity or unrepresentable arithmetic.
+/// Return invalid duration with both durable keys for an invalid quantity,
+/// invalid rate or unrepresentable arithmetic.
 pub(crate) fn run_seconds(
-    remaining_qty: Decimal,
-    run_duration: &RunDuration,
+    order_key: &str,
+    op: &SchedOperation,
     efficiency_factor: Decimal,
 ) -> Result<u64, SchedError> {
-    if remaining_qty < Decimal::ZERO {
-        return Err(error::invalid_duration("remaining quantity is negative"));
-    }
-    if efficiency_factor <= Decimal::ZERO {
-        return Err(error::invalid_duration("efficiency must be positive"));
-    }
-    let rate = match *run_duration {
+    check_run(order_key, op)?;
+    let rate = match op.run_duration {
         RunDuration::FixedSeconds(seconds) => return Ok(seconds),
-        RunDuration::RatePerHour(_) if remaining_qty.is_zero() => return Ok(0),
+        RunDuration::RatePerHour(_) if op.remaining_qty.is_zero() => return Ok(0),
         RunDuration::RatePerHour(rate) => rate,
     };
-    if rate <= Decimal::ZERO {
-        return Err(error::invalid_duration("run rate must be positive"));
-    }
 
-    let numerator = exact_product(remaining_qty, Decimal::from(3600))?;
-    let denominator = exact_product(rate, efficiency_factor)?;
+    let overflow = || {
+        invalid_run(
+            order_key,
+            op,
+            "run duration product exceeds Decimal precision",
+        )
+    };
+    let numerator = exact_product(op.remaining_qty, Decimal::from(3600)).ok_or_else(overflow)?;
+    let denominator = exact_product(rate, efficiency_factor).ok_or_else(overflow)?;
     ceil_ratio(numerator, denominator)
-        .ok_or_else(|| error::invalid_duration("run seconds exceed u64"))
+        .ok_or_else(|| invalid_run(order_key, op, "run seconds exceed u64"))
 }
 
 // Decimal can reduce the scale even on a successful checked multiplication.
 // Every discarded place must be a trailing zero in the exact product.
-fn exact_product(lhs: Decimal, rhs: Decimal) -> Result<Decimal, SchedError> {
-    let overflow = || error::invalid_duration("run duration product exceeds Decimal precision");
-    let product = lhs.checked_mul(rhs).ok_or_else(overflow)?;
+fn exact_product(lhs: Decimal, rhs: Decimal) -> Option<Decimal> {
+    let product = lhs.checked_mul(rhs)?;
     let mut left = lhs.mantissa();
     let mut right = rhs.mantissa();
     for _ in product.scale()..lhs.scale() + rhs.scale() {
@@ -59,11 +96,11 @@ fn exact_product(lhs: Decimal, rhs: Decimal) -> Result<Decimal, SchedError> {
             } else if right % factor == 0 {
                 right /= factor;
             } else {
-                return Err(overflow());
+                return None;
             }
         }
     }
-    Ok(product)
+    Some(product)
 }
 
 // Long division keeps the remainder even when Decimal division would round
@@ -156,11 +193,21 @@ mod tests {
     use proptest::{collection, prop_assert, proptest};
     use rust_decimal::Decimal;
 
-    use super::{apply_lag, invert_lag, run_seconds};
-    use crate::{EdgeLag, ExtKey, RunDuration, SchedError, SchedTime, SiteWorkingDay};
+    use super::{apply_lag, invert_lag};
+    use crate::fixture::operation;
+    use crate::{
+        EdgeLag, ExtKey, ResourceSelector, RunDuration, SchedError, SchedTime, SiteWorkingDay,
+    };
 
     const ONE: Decimal = Decimal::ONE;
     const ZERO: Decimal = Decimal::ZERO;
+
+    fn run_seconds(qty: Decimal, run: &RunDuration, factor: Decimal) -> Result<u64, SchedError> {
+        let saw = ResourceSelector::Specific(ExtKey("saw".into()));
+        let mut op = operation("cut", 1, saw, run.clone());
+        op.remaining_qty = qty;
+        super::run_seconds("parts", &op, super::efficiency("saw", factor)?)
+    }
 
     #[test]
     fn rate_rounds_once_after_efficiency() -> Result<(), SchedError> {
@@ -176,9 +223,11 @@ mod tests {
 
     #[test]
     fn tiny_remainders_still_cost_a_second() -> Result<(), SchedError> {
-        // 3600 / (3600 - 10^-25) rounds to 1 in Decimal.
-        let almost = Decimal::from(3600) - Decimal::new(1, 25);
-        assert_eq!(run_seconds(ONE, &RunDuration::RatePerHour(almost), ONE)?, 2);
+        // Scale both sides of 3600 / (3600 - 10^-25) by 10^25 so the
+        // rate is integral. Decimal division still rounds the ratio to 1.
+        let qty = Decimal::from(10_u128.pow(25));
+        let almost = Decimal::from(36 * 10_u128.pow(27) - 1);
+        assert_eq!(run_seconds(qty, &RunDuration::RatePerHour(almost), ONE)?, 2);
         let fast = RunDuration::RatePerHour(Decimal::MAX);
         assert_eq!(run_seconds(Decimal::new(1, 28), &fast, ONE)?, 1);
         Ok(())
@@ -222,6 +271,7 @@ mod tests {
         for (qty, rate, factor) in [
             (Decimal::MAX, ONE, ONE),
             (ONE, Decimal::MAX, Decimal::from(2)),
+            (ONE, Decimal::MAX, Decimal::new(5, 1)),
             (ONE, Decimal::new(1, 28), Decimal::new(5, 1)),
             (max_seconds + Decimal::new(1, 1), per_second, ONE),
         ] {

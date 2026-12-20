@@ -133,7 +133,10 @@ fn projections(
             Projection {
                 calendar: intervals::union(windows, &[]),
                 member_calendars: vec![windows],
-                efficiency: resource.efficiency_factor,
+                efficiency: duration::efficiency(
+                    &resource.durable_key,
+                    resource.efficiency_factor,
+                )?,
             },
         );
     }
@@ -164,6 +167,7 @@ fn projections(
 }
 
 struct Operation<'a> {
+    order_key: &'a str,
     input: &'a SchedOperation,
     row: &'a ScheduledOperation,
     earliest_start_s: SchedTime,
@@ -248,6 +252,7 @@ fn routing<'a>(
             ops.insert(
                 key,
                 Operation {
+                    order_key: &order.durable_key,
                     input,
                     row,
                     earliest_start_s,
@@ -454,11 +459,7 @@ impl Operation<'_> {
                 row.op_key
             )));
         }
-        let run = duration::run_seconds(
-            self.input.remaining_qty,
-            &self.input.run_duration,
-            self.projection.efficiency,
-        )?;
+        let run = duration::run_seconds(self.order_key, self.input, self.projection.efficiency)?;
         if row.setup_seconds != self.input.base_setup_seconds
             || row.run_seconds != run
             || (row.status == OperationScheduleStatus::Scheduled

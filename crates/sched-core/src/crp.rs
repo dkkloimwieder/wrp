@@ -41,7 +41,7 @@ pub(crate) fn schedule(
     }
     let mut work = BTreeMap::new();
     for key in &view.topological_order {
-        work.insert(key, projection(view, &pools, view.operations[key])?);
+        work.insert(key, projection(view, &pools, key)?);
     }
 
     let material = config.material_mode == MaterialConstraintMode::On;
@@ -86,8 +86,9 @@ struct Projection<'a> {
 fn projection<'a>(
     view: &Validated<'a>,
     pools: &'a BTreeMap<&ExtKey, Vec<TimeInterval>>,
-    op: &'a SchedOperation,
+    key: &OpKey,
 ) -> Result<Projection<'a>, SchedError> {
+    let op = view.operations[key];
     // Validation guarantees exactly one primary, covering both phases.
     let (target, calendar, efficiency) = match &op.requirements[0].selector {
         ResourceSelector::Specific(id) => {
@@ -110,7 +111,7 @@ fn projection<'a>(
             Decimal::ONE,
         ),
     };
-    let run_seconds = duration::run_seconds(op.remaining_qty, &op.run_duration, efficiency)?;
+    let run_seconds = duration::run_seconds(order_sort_key(view, &key.order_ref), op, efficiency)?;
     Ok(Projection {
         op,
         target,

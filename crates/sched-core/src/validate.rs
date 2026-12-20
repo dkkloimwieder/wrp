@@ -2,13 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rust_decimal::Decimal;
-
 use crate::{
     Capability, CapacityMode, Continuity, EdgeLag, ExtKey, LoadBucketDef, LoadTarget, OpKey,
     OrderRef, PreExpandedCalendar, PrecedenceEdge, RequirementPhase, Resource, ResourceGroup,
-    ResourceSelector, RunDuration, SchedError, SchedOperation, SchedOrder, SchedTime,
-    SchedulingSnapshot, SiteDayTable, error,
+    ResourceSelector, SchedError, SchedOperation, SchedOrder, SchedTime, SchedulingSnapshot,
+    SiteDayTable, duration, error,
 };
 
 /// Borrowed snapshot rows and the complete directed graph for CRP (C8, C14).
@@ -44,7 +42,8 @@ pub(crate) struct Validated<'a> {
 /// Checks milestone 1 inputs and builds the view used by CRP (C1, C8, C10, C14).
 ///
 /// Check section 4.1 identities, references, intervals, bucket uniqueness,
-/// resource constraints, durations, unique routing lines and one unit primary.
+/// resource constraints, rate and efficiency precision (C17), durations,
+/// unique routing lines and one unit primary.
 /// Compile adjacent lines in increasing order with wall lag equal to the
 /// predecessor's wait plus move plus the successor's queue. Include explicit
 /// inter-order edges and break topological ties with [op_sort_key].
@@ -265,12 +264,7 @@ fn check_resources(snapshot: &SchedulingSnapshot, view: &Validated<'_>) -> Resul
     let mut resources: Vec<_> = snapshot.resources.iter().collect();
     resources.sort_unstable_by_key(|r| &r.durable_key);
     for r in resources {
-        if r.efficiency_factor <= Decimal::ZERO {
-            return Err(error::invalid_duration(format!(
-                "{} needs positive efficiency",
-                r.durable_key
-            )));
-        }
+        duration::efficiency(&r.durable_key, r.efficiency_factor)?;
         if !view.calendars.contains_key(&r.calendar_id) {
             return Err(error::missing_reference(format!(
                 "calendar for {}",
@@ -303,23 +297,13 @@ fn check_resources(snapshot: &SchedulingSnapshot, view: &Validated<'_>) -> Resul
     Ok(())
 }
 
-fn check_operation(view: &Validated<'_>, op: &SchedOperation) -> Result<(), SchedError> {
+fn check_operation(view: &Validated<'_>, key: &OpKey) -> Result<(), SchedError> {
+    let op = view.operations[key];
     let name = &op.durable_key;
     if op.pin.is_some() {
         return Err(error::unsupported_feature(format!("pin on {name}")));
     }
-    if op.remaining_qty < Decimal::ZERO {
-        return Err(error::invalid_duration(format!(
-            "negative remaining quantity on {name}"
-        )));
-    }
-    if op.remaining_qty > Decimal::ZERO
-        && matches!(op.run_duration, RunDuration::RatePerHour(rate) if rate <= Decimal::ZERO)
-    {
-        return Err(error::invalid_duration(format!(
-            "nonpositive run rate on {name}"
-        )));
-    }
+    duration::check_run(order_sort_key(view, &key.order_ref), op)?;
 
     if op.requirements.len() > 1 {
         let mut lines = BTreeSet::new();
@@ -406,7 +390,7 @@ fn compile_graph(view: &mut Validated<'_>, explicit: &[PrecedenceEdge]) -> Resul
         }
     }
     for key in &routing {
-        check_operation(view, view.operations[*key])?;
+        check_operation(view, key)?;
     }
     if explicit.iter().any(|edge| {
         !view.operations.contains_key(&edge.predecessor)
@@ -540,11 +524,13 @@ fn cycle_error<'a>(
 
 #[cfg(test)]
 mod tests {
+    use rust_decimal::Decimal;
+
     use super::*;
     use crate::fixture::{SnapshotBuilder, op_key, operation};
     use crate::{
         Direction, DispatchPolicy, MaterialConstraintMode, PinnedState, ResourceCapabilityWindow,
-        SetupFrom, SetupMatrixEntry,
+        RunDuration, SetupFrom, SetupMatrixEntry,
     };
 
     fn id(name: &str) -> ExtKey {
@@ -762,6 +748,113 @@ mod tests {
     #[test]
     fn positive_efficiency() {
         assert!(reject(|s| s.resources[0].efficiency_factor = Decimal::ZERO).is_invalid_duration());
+    }
+
+    fn rated_cut() -> SchedulingSnapshot {
+        let mut b = SnapshotBuilder::default();
+        let cal = b.calendar("open", &[(0, 60)]);
+        let saw = b.resource("saw", &cal);
+        let mut op = operation(
+            "cut",
+            1,
+            ResourceSelector::Specific(saw),
+            RunDuration::RatePerHour(Decimal::new(514_285_714, 6)),
+        );
+        op.remaining_qty = Decimal::from(7);
+        op.durable_key = "rough-cut".into();
+        b.order("A", 60, [op]);
+        let mut s = b.build();
+        s.orders[0].durable_key = "batch-42".into();
+        s.resources[0].durable_key = "bandsaw-3".into();
+        s.resources[0].efficiency_factor = Decimal::new(95, 2);
+        s
+    }
+
+    #[test]
+    fn repeating_rate_names_order_and_operation() {
+        let mut s = rated_cut();
+        cut(&mut s).run_duration = RunDuration::RatePerHour(Decimal::from(3600) / Decimal::from(7));
+        let err = crate::schedule(&s).expect_err("repeating rate must fail");
+        assert!(err.is_invalid_duration());
+        assert_eq!(
+            message(&err),
+            "invalid duration: batch-42/rough-cut: run rate exceeds 6 decimal places"
+        );
+        assert!(validate(&s).is_err_and(|e| e.is_invalid_duration()));
+    }
+
+    #[test]
+    fn rate_precision_applies_even_without_work() {
+        let mut s = rated_cut();
+        cut(&mut s).remaining_qty = Decimal::ZERO;
+        cut(&mut s).run_duration = RunDuration::RatePerHour(Decimal::new(1, 7));
+        assert!(validate(&s).is_err_and(|e| e.is_invalid_duration()));
+    }
+
+    #[test]
+    fn efficiency_precision_names_the_resource() {
+        let mut s = rated_cut();
+        s.resources[0].efficiency_factor = Decimal::new(95_001, 5);
+        let err = validate(&s).expect_err("five decimal places must fail");
+        assert!(err.is_invalid_duration());
+        assert_eq!(
+            message(&err),
+            "invalid duration: bandsaw-3: efficiency exceeds 4 decimal places"
+        );
+    }
+
+    #[test]
+    fn six_place_rate_rounds_once_and_ignores_trailing_zeros() -> Result<(), SchedError> {
+        let mut s = rated_cut();
+        for (rate, efficiency) in [
+            (Decimal::new(514_285_714, 6), Decimal::new(95, 2)),
+            (Decimal::new(51_428_571_400, 8), Decimal::new(950_000, 6)),
+            (Decimal::new(514_285_714, 6), Decimal::new(950_100, 6)),
+        ] {
+            cut(&mut s).run_duration = RunDuration::RatePerHour(rate);
+            s.resources[0].efficiency_factor = efficiency;
+            let result = crate::schedule(&s)?;
+            assert_eq!(result.operations[0].run_seconds, 52);
+            crate::verify_schedule(&s, &result)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verifier_names_invalid_efficiency_without_validation() -> Result<(), SchedError> {
+        let mut s = rated_cut();
+        let result = crate::schedule(&s)?;
+        for factor in [Decimal::ZERO, Decimal::new(95_001, 5)] {
+            s.resources[0].efficiency_factor = factor;
+            let err = crate::verify_schedule(&s, &result).expect_err("invalid efficiency");
+            assert!(err.is_invalid_duration());
+            assert!(message(&err).contains("bandsaw-3"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn run_errors_name_order_and_operation_in_both_paths() -> Result<(), SchedError> {
+        let mut s = rated_cut();
+        let result = crate::schedule(&s)?;
+        for (qty, rate) in [
+            (Decimal::MAX, Decimal::ONE),
+            (Decimal::from(u64::MAX), Decimal::ONE),
+            (Decimal::NEGATIVE_ONE, Decimal::ONE),
+            (Decimal::ONE, Decimal::ZERO),
+            (Decimal::ZERO, Decimal::new(1, 7)),
+        ] {
+            cut(&mut s).remaining_qty = qty;
+            cut(&mut s).run_duration = RunDuration::RatePerHour(rate);
+            for err in [
+                crate::schedule(&s).expect_err("invalid run"),
+                crate::verify_schedule(&s, &result).expect_err("invalid run"),
+            ] {
+                assert!(err.is_invalid_duration(), "{err}");
+                assert!(message(&err).contains("batch-42/rough-cut"), "{err}");
+            }
+        }
+        Ok(())
     }
 
     #[test]
