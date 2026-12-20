@@ -291,6 +291,29 @@ fn scenario_02_missing_inverse_clamps_baseline_but_actual_start_allows_slack()
 }
 
 #[test]
+fn scenario_02_multi_unit_member_allows_pool_setup_and_specific_run() -> Result<(), SchedError> {
+    let (mut b, saw) = shop(4);
+    let pool = b.pool("shop", &[key("saw")]);
+    let mut cut = fixed("cut", 1, &saw, 1);
+    cut.setup_family_id = Some(key("blue"));
+    let mut trim = fixed("trim", 2, &pool, 2);
+    trim.base_setup_seconds = 1;
+    b.order("parts", 4, [cut, trim]);
+    b.bucket("all", 0, 4);
+    let mut input = b.build();
+    input.resources[0].capacity_units = 2;
+    let result = checked(&input)?;
+    assert_eq!(windows(&result), [Some((0, 1)), Some((1, 4))]);
+    let loads: Vec<_> = result
+        .load_buckets
+        .iter()
+        .map(|row| (row.load_seconds, row.capacity_seconds))
+        .collect();
+    assert_eq!(loads, [(1, 8), (3, 8)]);
+    Ok(())
+}
+
+#[test]
 fn scenario_02_overload_and_tardy_forward_fallback() -> Result<(), SchedError> {
     let (mut b, saw) = shop(8);
     for (order, name) in [("a", "cut"), ("b", "trim"), ("c", "split")] {

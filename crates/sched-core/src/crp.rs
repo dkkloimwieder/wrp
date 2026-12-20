@@ -62,9 +62,19 @@ pub(crate) fn schedule(
     Ok(result)
 }
 
+fn pool_members<'a>(view: &Validated<'a>, group: &ExtKey) -> Vec<&'a ExtKey> {
+    let mut ids: Vec<_> = view.resource_groups[group]
+        .member_resource_ids
+        .iter()
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 fn pool_calendar(view: &Validated<'_>, group: &ExtKey) -> Vec<TimeInterval> {
     let mut calendar = Vec::new();
-    for id in &view.resource_groups[group].member_resource_ids {
+    for id in pool_members(view, group) {
         let member = view.calendars[&view.resources[id].calendar_id];
         calendar = intervals::union(&calendar, &member.intervals);
     }
@@ -139,7 +149,7 @@ impl Projection<'_> {
                 (setup, run)
             }
             Direction::Backward => {
-                let run = intervals::project_backward(
+                let mut run = intervals::project_backward(
                     cal,
                     bound,
                     self.run_seconds,
@@ -152,6 +162,16 @@ impl Projection<'_> {
                     op.base_setup_seconds,
                     op.setup_interruptible,
                 )?;
+                // Keep the latest setup start for the baseline and pass 2.
+                // Once setup is fixed, section 4.2 requires the earliest run.
+                if let Some(last) = setup.last() {
+                    run = intervals::project_forward(
+                        cal,
+                        last.end_s,
+                        self.run_seconds,
+                        op.run_interruptible,
+                    )?;
+                }
                 (setup, run)
             }
         };
@@ -528,6 +548,10 @@ fn aggregate_load(view: &Validated<'_>, result: &mut SchedulingResult) -> Result
             .push(booking);
     }
     for (target, bookings) in by_target {
+        let members = match target {
+            LoadTarget::Resource(id) => vec![id],
+            LoadTarget::Pool { group_id, .. } => pool_members(view, group_id),
+        };
         for bucket in view.load_buckets.values() {
             let span = TimeInterval {
                 start_s: bucket.start_s,
@@ -545,7 +569,7 @@ fn aggregate_load(view: &Validated<'_>, result: &mut SchedulingResult) -> Result
             if load_seconds == 0 {
                 continue;
             }
-            let capacity_seconds = capacity(view, target, span)?;
+            let capacity_seconds = capacity(view, &members, span)?;
             if load_seconds > capacity_seconds {
                 result.exceptions.push(SchedException {
                     exception_type: ExceptionType::CapacityOverload,
@@ -571,14 +595,10 @@ fn aggregate_load(view: &Validated<'_>, result: &mut SchedulingResult) -> Result
 
 fn capacity(
     view: &Validated<'_>,
-    target: &LoadTarget,
+    members: &[&ExtKey],
     span: TimeInterval,
 ) -> Result<u64, SchedError> {
-    let members = match target {
-        LoadTarget::Resource(id) => std::slice::from_ref(id),
-        LoadTarget::Pool { group_id, .. } => &view.resource_groups[group_id].member_resource_ids,
-    };
-    members.iter().try_fold(0, |sum, id| {
+    members.iter().try_fold(0, |sum, &id| {
         let resource = view.resources[id];
         let calendar = view.calendars[&resource.calendar_id];
         let seconds = intervals::open_seconds(&calendar.intervals, span);
@@ -679,6 +699,21 @@ mod tests {
     }
 
     #[test]
+    fn backward_run_starts_when_the_next_shift_opens() -> Result<(), SchedError> {
+        let (mut b, machine) = shop(&[(0, 2), (3, 5)]);
+        b.config(Direction::Backward, MaterialConstraintMode::Off, 5);
+        let mut op = fixed("cut", 1, &machine, 1);
+        op.base_setup_seconds = 2;
+        b.order("parts", 5, [op]);
+        let s = b.build();
+        let r = schedule(&s)?;
+        crate::verify_schedule(&s, &r)?;
+        assert_eq!(r.bookings[1].start_s, SchedTime(3));
+        assert_eq!(times(&r), [(Some(0), Some(4))]);
+        Ok(())
+    }
+
+    #[test]
     fn phases_split_only_when_interruptible() -> Result<(), SchedError> {
         let (mut b, machine) = shop(&[(1, 3), (5, 9), (12, 18)]);
         let mut op = fixed("cut", 10, &machine, 4);
@@ -715,7 +750,7 @@ mod tests {
         s.config.direction = Direction::Backward;
         assert_eq!(
             schedule(&s)?.bookings,
-            [booking(Setup, 6, 9), booking(Run, 14, 18)]
+            [booking(Setup, 6, 9), booking(Run, 12, 16)]
         );
         Ok(())
     }
@@ -752,6 +787,31 @@ mod tests {
             }]
         );
         assert!(r.bookings.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_pool_member_cannot_hide_overload() -> Result<(), SchedError> {
+        let mut b = SnapshotBuilder::default();
+        let cal = b.calendar("open", &[(0, 1)]);
+        let member = b.resource("saw", &cal);
+        let pool = b.pool("shop", std::slice::from_ref(&member));
+        b.bucket("all", 0, 1);
+        for (order, op) in [("a", "x"), ("b", "y")] {
+            b.order(order, 1, [fixed(op, 1, &pool, 1)]);
+        }
+        let s = b.build();
+        // Inject the duplicate after validation to exercise CRP's own accounting.
+        let mut group = s.resource_groups[0].clone();
+        group.member_resource_ids.push(member);
+        let mut view = crate::validate::validate(&s)?;
+        view.resource_groups.insert(group.id.clone(), &group);
+        let r = super::schedule(&s, &view)?;
+        assert_eq!(
+            (r.load_buckets[0].capacity_seconds, r.exceptions.len()),
+            (1, 1)
+        );
+        assert_eq!(exceptions(&r), [(ExceptionType::CapacityOverload, Some(0))]);
         Ok(())
     }
 

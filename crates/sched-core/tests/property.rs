@@ -3,18 +3,21 @@
 mod common;
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 
 use proptest::collection::vec;
 use proptest::prelude::{Just, Strategy, any, prop_assert_eq, prop_oneof};
 use proptest::sample::Index;
+use proptest::strategy::ValueTree;
 use proptest::test_runner::{
-    Config, FileFailurePersistence, TestCaseError, TestRunner, contextualize_config,
+    Config, FileFailurePersistence, RngSeed, TestCaseError, TestRunner, contextualize_config,
 };
 use rust_decimal::Decimal;
 use sched_core::fixture::{SnapshotBuilder, op_key, operation};
 use sched_core::{
-    Direction, EdgeLag, ExtKey, MaterialConstraintMode, MaterialStatus, OpKey, PrecedenceEdge,
-    ResourceSelector, RunDuration, SchedOperation, SchedTime, SchedulingSnapshot,
+    Direction, EdgeLag, ExceptionType, ExtKey, LoadTarget, MaterialConstraintMode, MaterialStatus,
+    OpKey, OperationScheduleStatus, PrecedenceEdge, ResourceSelector, RunDuration, SchedOperation,
+    SchedTime, SchedulingSnapshot,
 };
 
 fn operations() -> impl Strategy<Value = SchedOperation> {
@@ -70,6 +73,26 @@ fn operations() -> impl Strategy<Value = SchedOperation> {
         )
 }
 
+// Two independent orders can each fill the entire shift in infinite mode.
+fn concurrent_orders(b: &mut SnapshotBuilder, pooled: bool, seconds: u32) {
+    let end = i64::from(seconds);
+    let cal = b.calendar("short", &[(0, end)]);
+    let resource = b.resource("bench", &cal);
+    let selector = if pooled {
+        b.pool("small", &[resource])
+    } else {
+        ResourceSelector::Specific(resource)
+    };
+    for name in ["left", "right"] {
+        let run = RunDuration::FixedSeconds(u64::from(seconds));
+        b.order(
+            name,
+            end,
+            [operation(&format!("job-{name}"), 1, selector.clone(), run)],
+        );
+    }
+}
+
 fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
     let lag = prop_oneof![
         (0..=10u64).prop_map(EdgeLag::WallSeconds),
@@ -99,9 +122,20 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
         proptest::array::uniform3(resource),
         (0..=10i64, 10..=20i64, 20..=30i64, 30..=36i64),
         vec(order, 2..=4),
+        any::<[bool; 4]>(),
+        proptest::option::of((any::<bool>(), 1..=6u32)),
     )
         .prop_map(
-            |(direction, mode, horizon, resources, (c0, c1, c2, c3), orders)| {
+            |(
+                direction,
+                mode,
+                horizon,
+                resources,
+                (c0, c1, c2, c3),
+                orders,
+                membership,
+                concurrent,
+            )| {
                 let mut b = SnapshotBuilder::default();
                 b.config(direction, mode, horizon);
                 let mut members = Vec::new();
@@ -113,7 +147,15 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
                     );
                     members.push(b.resource(name, &cal));
                 }
-                b.pool("pool", &members);
+                // The subset may be empty or contain only the closed resource.
+                let closed = b.calendar("closed", &[]);
+                members.push(b.resource("offline", &closed));
+                let selected: Vec<_> = members
+                    .into_iter()
+                    .zip(membership)
+                    .filter_map(|(id, include)| include.then_some(id))
+                    .collect();
+                b.pool("pool", &selected);
                 b.site_day_table(
                     "receiving",
                     &[(0, 10, c0), (10, 20, c1), (20, 30, c2), (30, 36, c3)],
@@ -132,6 +174,9 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
                     b.order(&format!("order-{i}"), due, route);
                     constraints.push((release, incoming));
                 }
+                if let Some((pooled, seconds)) = concurrent {
+                    concurrent_orders(&mut b, pooled, seconds);
+                }
                 let mut snapshot = b.build();
                 for (r, (_, units, efficiency)) in snapshot.resources.iter_mut().zip(resources) {
                     r.capacity_units = units;
@@ -140,6 +185,16 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
                 let mut previous = Vec::<OpKey>::new();
                 for (order, (release, incoming)) in snapshot.orders.iter_mut().zip(constraints) {
                     order.earliest_start_s = release;
+                    for op in &mut order.operations {
+                        if let ResourceSelector::Specific(id) = &op.requirements[0].selector
+                            && snapshot
+                                .resources
+                                .iter()
+                                .any(|r| r.id == *id && r.capacity_units > 1)
+                        {
+                            op.base_setup_seconds = 0;
+                        }
+                    }
                     // Every route is nonempty. Only earlier orders can supply this one.
                     let current: Vec<_> = order
                         .operations
@@ -160,6 +215,91 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
                 snapshot
             },
         )
+}
+
+#[test]
+fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
+    let mut runner = TestRunner::new(Config {
+        rng_seed: RngSeed::Fixed(137),
+        ..Config::default()
+    });
+    let strategy = snapshots();
+    let mut counts = BTreeMap::new();
+    let mut hit = |event: &'static str| {
+        let count = counts.entry(event).or_insert(0usize);
+        *count = count
+            .checked_add(1)
+            .unwrap_or_else(|| unreachable!("bounded sample count overflow"));
+    };
+    for _ in 0..512 {
+        let mut s = strategy
+            .new_tree(&mut runner)
+            .map_err(|e| e.to_string())?
+            .current();
+        let result = common::checked(&s)?;
+        for op in &result.operations {
+            if op.status != OperationScheduleStatus::Unscheduled {
+                continue;
+            }
+            match op.blocking_reason {
+                Some(ExceptionType::MaterialUnavailable) => hit("material"),
+                Some(ExceptionType::PredecessorUnscheduled) => hit("predecessor"),
+                Some(ExceptionType::UnschedulableWindow) => hit("window"),
+                Some(ExceptionType::NoQualifiedResource) => {
+                    // Only the randomly populated pool can have no availability.
+                    if s.resource_groups[0].member_resource_ids.is_empty() {
+                        hit("empty pool");
+                    } else {
+                        hit("empty union");
+                    }
+                }
+                reason => unreachable!("unexpected unscheduled reason {reason:?}"),
+            }
+        }
+        for row in &result.load_buckets {
+            if row.load_seconds > row.capacity_seconds {
+                match row.target {
+                    LoadTarget::Resource(_) => hit("resource overload"),
+                    LoadTarget::Pool { .. } => hit("pool overload"),
+                }
+            }
+        }
+        for edge in &s.precedence_edges {
+            if matches!(edge.lag, EdgeLag::WorkingDays { .. }) {
+                hit("working days");
+            }
+        }
+        if s.config.direction == Direction::Backward {
+            s.config.direction = Direction::Forward;
+            let forward = common::checked(&s)?;
+            for (later, earlier) in result.operations.iter().zip(&forward.operations) {
+                assert_eq!(later.op_key, earlier.op_key);
+                if let (Some(b), Some(f)) = (later.scheduled_start_s, earlier.scheduled_start_s)
+                    && b > f
+                {
+                    hit("moved backward");
+                }
+            }
+        }
+    }
+    eprintln!("512 snapshots with seed 137: {counts:?}");
+    for event in [
+        "material",
+        "predecessor",
+        "window",
+        "empty pool",
+        "empty union",
+        "resource overload",
+        "pool overload",
+        "working days",
+        "moved backward",
+    ] {
+        assert!(
+            counts.get(event).copied().unwrap_or_default() >= 2,
+            "too few occurrences of {event}: {counts:?}"
+        );
+    }
+    Ok(())
 }
 
 #[test]

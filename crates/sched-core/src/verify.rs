@@ -31,7 +31,7 @@ use crate::{
 /// Resolve references, calendars and dependencies directly from the snapshot.
 /// Only interval and duration primitives are shared with placement. Check
 /// phase unions, continuity, envelopes, durations and blocking constraints
-/// (C1–C5), accepting equivalent segmentation. Recompute sparse bucket sums
+/// (C1–C5), accepting equivalent disjoint segments. Recompute sparse bucket sums
 /// and compare overloads by target and timestamp with multiplicity (C10–C13).
 /// Skip contention, pins, tardiness, root cause attribution, overdue starts,
 /// late finishes and reason text (C6–C9, C13).
@@ -147,7 +147,7 @@ fn projections(
     for (id, group) in index(&snapshot.resource_groups, |g| &g.id, "group")? {
         let mut pool = Vec::new();
         let mut windows = Vec::new();
-        for member_id in &group.member_resource_ids {
+        for member_id in group.member_resource_ids.iter().collect::<BTreeSet<_>>() {
             let member = members
                 .get(member_id)
                 .ok_or_else(|| error::missing_reference("pool member"))?;
@@ -338,6 +338,15 @@ impl Operation<'_> {
             }
         }
 
+        // Each phase is sorted by start. Union would hide a double booking.
+        for phase in [&setup, &run] {
+            if phase.windows(2).any(|pair| pair[0].end_s > pair[1].start_s) {
+                return Err(error::setup_violation(format!(
+                    "overlapping bookings in one phase for {:?}",
+                    row.op_key
+                )));
+            }
+        }
         let setup = intervals::union(&setup, &[]);
         let run = intervals::union(&run, &[]);
         self.setup = self.check_phase(&setup, self.input.setup_interruptible)?;
@@ -347,6 +356,23 @@ impl Operation<'_> {
         {
             return Err(error::setup_violation(format!(
                 "setup ends after run starts for {:?}",
+                row.op_key
+            )));
+        }
+        // Check placement using booked work. Check 5 independently verifies
+        // its duration against the operation and the reported seconds.
+        if let Some(last) = setup.last()
+            && intervals::project_forward(
+                &self.projection.calendar,
+                last.end_s,
+                self.run,
+                self.input.run_interruptible,
+            )
+            .as_deref()
+                != Some(run.as_slice())
+        {
+            return Err(error::idle_time_violation(format!(
+                "avoidable delay after setup for {:?}",
                 row.op_key
             )));
         }
@@ -786,6 +812,52 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_non_interruptible_booking() {
+        let mut b = SnapshotBuilder::default();
+        let cal = b.calendar("open", &[(0, 1)]);
+        let id = b.resource("saw", &cal);
+        let mut op = operation(
+            "cut",
+            1,
+            ResourceSelector::Specific(id.clone()),
+            RunDuration::FixedSeconds(1),
+        );
+        op.run_interruptible = false;
+        let key = op_key(&b.order("parts", 1, [op]), "cut");
+        let run = booking(&key, &LoadTarget::Resource(id), BookingPhase::Run, 0, 1);
+        let result = SchedulingResult {
+            operations: vec![scheduled(&key, 0, 1, 0, 1)],
+            bookings: vec![run.clone(), run],
+            load_buckets: vec![],
+            exceptions: vec![],
+        };
+        let check = verify_schedule(&b.build(), &result);
+        assert!(
+            matches!(&check, Err(e) if e.is_setup_violation()),
+            "{check:?}"
+        );
+    }
+
+    #[test]
+    fn overlapping_phase_bookings_fail_before_bucket_checks() {
+        for index in [0, 2] {
+            let (s, mut result) = baseline();
+            let mut extra = result.bookings[index].clone();
+            extra.start_s = if index == 0 {
+                SchedTime(1)
+            } else {
+                SchedTime(7)
+            };
+            result.bookings.push(extra);
+            let check = verify_schedule(&s, &result);
+            assert!(
+                matches!(&check, Err(e) if e.is_setup_violation()),
+                "{check:?}"
+            );
+        }
+    }
+
+    #[test]
     fn pool_accepts_touching_pieces_in_any_order() -> Result<(), SchedError> {
         let (snapshot, mut result) = baseline();
         let mut tail = result.bookings[3].clone();
@@ -855,6 +927,15 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_pool_member_contributes_capacity_once() -> Result<(), SchedError> {
+        let (mut snapshot, result) = baseline();
+        snapshot.resource_groups[0]
+            .member_resource_ids
+            .push(snapshot.resources[0].id.clone());
+        verify_schedule(&snapshot, &result)
+    }
+
+    #[test]
     fn missing_pool_member() {
         let (mut snapshot, result) = baseline();
         snapshot.resources.pop();
@@ -873,6 +954,41 @@ mod tests {
         let (mut snapshot, result) = baseline();
         snapshot.calendars[1].intervals[0].start_s = SchedTime(5);
         assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_calendar_violation()));
+    }
+
+    #[test]
+    fn idle_open_second_between_setup_and_run() {
+        let mut b = SnapshotBuilder::default();
+        let cal = b.calendar("shifts", &[(0, 2), (3, 5)]);
+        let id = b.resource("saw", &cal);
+        let mut op = operation(
+            "cut",
+            1,
+            ResourceSelector::Specific(id.clone()),
+            RunDuration::FixedSeconds(1),
+        );
+        op.base_setup_seconds = 2;
+        let key = op_key(&b.order("parts", 5, [op]), "cut");
+        let target = LoadTarget::Resource(id);
+        let mut s = b.build();
+        // [2,3) is closed, but the run skips the open second [3,4).
+        let result = SchedulingResult {
+            operations: vec![scheduled(&key, 0, 5, 2, 1)],
+            bookings: vec![
+                booking(&key, &target, BookingPhase::Setup, 0, 2),
+                booking(&key, &target, BookingPhase::Run, 4, 5),
+            ],
+            load_buckets: vec![],
+            exceptions: vec![],
+        };
+        for direction in [Direction::Backward, Direction::Forward] {
+            s.config.direction = direction;
+            let check = verify_schedule(&s, &result);
+            assert!(
+                matches!(&check, Err(e) if e.is_idle_time_violation()),
+                "{direction:?}: {check:?}"
+            );
+        }
     }
 
     #[test]

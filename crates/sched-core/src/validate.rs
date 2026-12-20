@@ -280,6 +280,12 @@ fn check_resources(snapshot: &SchedulingSnapshot, view: &Validated<'_>) -> Resul
             )));
         }
     }
+    for group in &snapshot.resource_groups {
+        let mut seen = BTreeSet::new();
+        if group.member_resource_ids.iter().any(|id| !seen.insert(id)) {
+            return Err(error::duplicate_key("resource group member"));
+        }
+    }
     if snapshot
         .resource_groups
         .iter()
@@ -353,8 +359,14 @@ fn check_operation(view: &Validated<'_>, op: &SchedOperation) -> Result<(), Sche
     }
     match &primary.selector {
         ResourceSelector::Specific(id) => {
-            if !view.resources.contains_key(id) {
-                return Err(error::missing_reference(format!("resource for {name}")));
+            let resource = view
+                .resources
+                .get(id)
+                .ok_or_else(|| error::missing_reference(format!("resource for {name}")))?;
+            if op.base_setup_seconds > 0 && resource.capacity_units > 1 {
+                return Err(error::invalid_snapshot(format!(
+                    "setup on {name} requires a single-unit resource"
+                )));
             }
         }
         ResourceSelector::Pool {
@@ -817,6 +829,13 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_pool_member_is_rejected() {
+        let mut s = snapshot();
+        s.resource_groups[0].member_resource_ids.push(id("saw"));
+        assert!(validate(&s).is_err_and(|e| e.is_duplicate_key()));
+    }
+
+    #[test]
     fn group_member() {
         assert!(
             reject(|s| s.resource_groups[0].member_resource_ids.push(id("missing")))
@@ -927,10 +946,30 @@ mod tests {
     }
 
     #[test]
+    fn specific_setup_requires_unit_capacity() {
+        let mut b = SnapshotBuilder::default();
+        let cal = b.calendar("open", &[(0, 1)]);
+        let machine = b.resource("machine", &cal);
+        let mut op = operation(
+            "cut",
+            1,
+            ResourceSelector::Specific(machine),
+            RunDuration::FixedSeconds(0),
+        );
+        op.base_setup_seconds = 1;
+        b.order("parts", 1, [op]);
+        let mut s = b.build();
+        s.resources[0].capacity_units = 2;
+        assert!(validate(&s).is_err_and(|e| e.is_invalid_snapshot()));
+    }
+
+    #[test]
     fn ignored_setup_and_dispatch() {
         let mut s = snapshot();
         s.resources[0].capacity_units = 2;
-        cut(&mut s).base_setup_seconds = 1;
+        // A family alone does not require setup on the specific resource.
+        // The pool can still have setup with that resource as a member.
+        s.orders[1].operations[0].base_setup_seconds = 1;
         cut(&mut s).setup_family_id = Some(id("blue"));
         s.setup_matrix.push(SetupMatrixEntry {
             resource_id: id("unused"),
