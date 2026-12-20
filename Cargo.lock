@@ -1843,6 +1843,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "wamn-sched"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "mrp-core",
+ "rust_decimal",
+ "sched-core",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "uuid",
+ "wamn-mrp",
+ "wamn-sched",
+]
+
+[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

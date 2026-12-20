@@ -1,0 +1,158 @@
+//! Scheduling rows for a site in the MRP database fixture.
+
+#[path = "../../../wamn-mrp/tests/common/mod.rs"]
+mod mrp;
+
+use chrono::{DateTime, NaiveTime, Utc};
+use sqlx::Result;
+use uuid::Uuid;
+
+pub use mrp::{Fixture, at, snapshot_at};
+
+/// Adds scheduling data to an existing fixture's site.
+#[derive(Debug)]
+#[expect(
+    dead_code,
+    reason = "Scheduling table tests start with the section 5 migrations."
+)]
+pub struct SchedFixture<'a> {
+    /// Operational catalog and site.
+    pub base: &'a Fixture,
+}
+
+#[expect(
+    dead_code,
+    reason = "Each test binary uses a different subset of scheduling rows."
+)]
+impl SchedFixture<'_> {
+    /// Creates an active shift calendar.
+    pub async fn calendar(&self, code: &str) -> Result<Uuid> {
+        let id = Uuid::now_v7();
+        sqlx::query("INSERT INTO shift_calendar (id, code, name) VALUES ($1, $2, $2)")
+            .bind(id)
+            .bind(code)
+            .execute(&self.base.pool)
+            .await?;
+        Ok(id)
+    }
+
+    /// Adds a weekly shift with either a wall-clock end or a duration in minutes.
+    pub async fn window(
+        &self,
+        calendar: Uuid,
+        weekday: i16,
+        start: NaiveTime,
+        end: Option<NaiveTime>,
+        duration_minutes: Option<i32>,
+    ) -> Result<Uuid> {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO shift_calendar_window
+             (id, shift_calendar_id, weekday, start_time, end_time, duration_minutes)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(id)
+        .bind(calendar)
+        .bind(weekday)
+        .bind(start)
+        .bind(end)
+        .bind(duration_minutes)
+        .execute(&self.base.pool)
+        .await?;
+        Ok(id)
+    }
+
+    /// Adds overtime when available, or downtime otherwise.
+    pub async fn exception(
+        &self,
+        calendar: Uuid,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        available: bool,
+    ) -> Result<Uuid> {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO shift_calendar_exception
+             (id, shift_calendar_id, start_at, end_at, available)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(id)
+        .bind(calendar)
+        .bind(start)
+        .bind(end)
+        .bind(available)
+        .execute(&self.base.pool)
+        .await?;
+        Ok(id)
+    }
+
+    /// Links a resource to its work center, equipment or employee when applicable.
+    pub async fn resource(
+        &self,
+        code: &str,
+        calendar: Uuid,
+        resource_type: &str,
+        source: Option<Uuid>,
+    ) -> Result<Uuid> {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO sched_resource
+             (id, site_location_id, code, name, shift_calendar_id, resource_type,
+              work_center_id, equipment_id, employee_id)
+             VALUES ($1, $2, $3, $3, $4, $5,
+                     CASE WHEN $5 = 'work_center' THEN $6::uuid END,
+                     CASE WHEN $5 = 'equipment' THEN $6 END,
+                     CASE WHEN $5 = 'operator' THEN $6 END)",
+        )
+        .bind(id)
+        .bind(self.base.site.id)
+        .bind(code)
+        .bind(calendar)
+        .bind(resource_type)
+        .bind(source)
+        .execute(&self.base.pool)
+        .await?;
+        Ok(id)
+    }
+
+    /// Creates a resource group with an optional work center.
+    pub async fn group(&self, code: &str, work_center: Option<Uuid>) -> Result<Uuid> {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO sched_resource_group (id, site_location_id, work_center_id, code, name)
+             VALUES ($1, $2, $3, $4, $4)",
+        )
+        .bind(id)
+        .bind(self.base.site.id)
+        .bind(work_center)
+        .bind(code)
+        .execute(&self.base.pool)
+        .await?;
+        Ok(id)
+    }
+
+    /// Adds a resource to a group.
+    pub async fn member(&self, group: Uuid, resource: Uuid) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO sched_resource_group_member (group_id, resource_id) VALUES ($1, $2)",
+        )
+        .bind(group)
+        .bind(resource)
+        .execute(&self.base.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Sets the site's local receiving cutoff.
+    pub async fn site_policy(&self, cutoff: NaiveTime) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO sched_site_policy (site_location_id, receiving_cutoff_time)
+             VALUES ($1, $2)",
+        )
+        .bind(self.base.site.id)
+        .bind(cutoff)
+        .execute(&self.base.pool)
+        .await?;
+        Ok(())
+    }
+}

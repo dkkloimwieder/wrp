@@ -1,0 +1,21 @@
+//! Snapshot extraction and run records for WAMN production scheduling.
+//!
+//! PostgreSQL resolves local times. The scheduling engine receives whole
+//! seconds from the snapshot origin and needs no database connection.
+
+mod control;
+mod convert;
+mod error;
+pub mod extract;
+pub mod persist;
+mod run;
+
+pub use control::{RunKind, RunOptions};
+pub use error::Error;
+pub use extract::{ExtractOptions, Extracted, WorkOrderInput, extract};
+pub use persist::PersistSummary;
+pub use run::{RunOutcome, RunStatus};
+
+/// Individual run stages for integration tests.
+#[cfg(feature = "test-util")]
+pub mod test_util {}
