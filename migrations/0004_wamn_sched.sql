@@ -196,6 +196,7 @@ CREATE TABLE sched_run (
     material_mode             text NOT NULL CHECK (material_mode IN ('off', 'on')),
     priority_policy           text NOT NULL,
     lookahead_s               integer CHECK (lookahead_s IS NULL OR lookahead_s >= 0),
+    fail_fast                 boolean NOT NULL DEFAULT false,
     respect_frozen_time_fence boolean NOT NULL DEFAULT true,
     snapshot_at               timestamptz NOT NULL,
     horizon_end_at            timestamptz NOT NULL,
@@ -337,7 +338,7 @@ CREATE TABLE sched_exception_message (
                               'capacity_constrained', 'locked_overlap', 'locked_precedence_violation',
                               'locked_material_violation', 'locked_capability_violation', 'locked_late',
                               'no_qualified_resource', 'no_fit_in_horizon', 'capacity_overload',
-                              'late_finish'
+                              'late_finish', 'invalid_data'
                           )),
     reason                text NOT NULL,
     occur_at              timestamptz,

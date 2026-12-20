@@ -12,6 +12,9 @@ use crate::control::RunHandle;
 use crate::convert::{Clock, Code, uuid};
 use crate::{Error, Extracted, error};
 
+// Only the database layer reports invalid data. It has no sched-core ExceptionType.
+const INVALID_DATA: &str = "invalid_data";
+
 /// Rows written in one committed persistence transaction.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PersistSummary {
@@ -23,7 +26,7 @@ pub struct PersistSummary {
     pub load_rows: u64,
     /// Scheduling exceptions.
     pub exceptions: u64,
-    /// Snapshot orders from all three sources.
+    /// Scheduled and ejected orders from all three sources.
     pub orders: u64,
 }
 
@@ -171,7 +174,7 @@ async fn insert_orders(
     sched_run_id: Uuid,
     clock: Clock,
     extracted: &Extracted,
-) -> Result<(u64, BTreeMap<OpKey, Step>), Error> {
+) -> Result<(u64, BTreeMap<OpKey, Step>, Vec<Uuid>), Error> {
     let mut inputs = BTreeMap::new();
     for input in &extracted.work_order_inputs {
         if inputs.insert(input.work_order_id, input).is_some() {
@@ -179,8 +182,12 @@ async fn insert_orders(
         }
     }
     let mut steps = BTreeMap::new();
-    let mut orders = Vec::with_capacity(extracted.snapshot.orders.len());
-    for order in &extracted.snapshot.orders {
+    let mut orders =
+        Vec::with_capacity(extracted.snapshot.orders.len() + extracted.ejected_orders.len());
+    let mut ejected_ids = Vec::with_capacity(extracted.ejected_orders.len());
+    let scheduled = extracted.snapshot.orders.iter().map(|order| (order, false));
+    let ejected = extracted.ejected_orders.iter().map(|e| (&e.order, true));
+    for (order, ejected) in scheduled.chain(ejected) {
         let id = Uuid::now_v7();
         let (work_order_id, firm_planned_order_id, planned_order_id) = match &order.order_ref {
             OrderRef::WorkOrder(key) => (Some(uuid(key)?), None, None),
@@ -194,6 +201,9 @@ async fn insert_orders(
                 })
             })
             .transpose()?;
+        if ejected {
+            ejected_ids.push(id);
+        }
         orders.push(Order {
             id,
             sched_run_id,
@@ -240,7 +250,7 @@ async fn insert_orders(
             "input for unknown work order {work}"
         )));
     }
-    Ok((Order::insert(db, orders).await?, steps))
+    Ok((Order::insert(db, orders).await?, steps, ejected_ids))
 }
 
 pub(crate) async fn persist(
@@ -251,7 +261,8 @@ pub(crate) async fn persist(
 ) -> Result<PersistSummary, Error> {
     let sched_run_id = run.run_id();
     let clock = Clock::new(run.options().extract.snapshot_at);
-    let (orders, mut steps) = insert_orders(db, sched_run_id, clock, extracted).await?;
+    let (orders, mut steps, ejected_ids) =
+        insert_orders(db, sched_run_id, clock, extracted).await?;
 
     let mut operations = Vec::with_capacity(result.operations.len());
     for r in &result.operations {
@@ -291,6 +302,29 @@ pub(crate) async fn persist(
             status: r.status.code(),
             status_reason: r.status_reason.as_ref().map(Code::code),
         });
+    }
+    let mut notices = Vec::new();
+    for (ejected, sched_order_id) in extracted.ejected_orders.iter().zip(ejected_ids) {
+        let work = matches!(ejected.order.order_ref, OrderRef::WorkOrder(_));
+        for op in &ejected.operations {
+            let id = Uuid::now_v7();
+            operations.push(Operation {
+                id,
+                sched_run_id,
+                sched_order_id,
+                line_number: op.line_number,
+                work_order_operation_id: work.then_some(op.op_id),
+                bom_operation_id: (!work).then_some(op.op_id),
+                scheduled_start_at: None,
+                scheduled_end_at: None,
+                setup_s: 0,
+                run_s: 0,
+                late_s: 0,
+                status: OperationScheduleStatus::Unscheduled.code(),
+                status_reason: Some(INVALID_DATA),
+            });
+            notices.extend(op.messages.iter().map(|message| (id, message)));
+        }
     }
     let operations = Operation::insert(db, operations).await?;
 
@@ -369,6 +403,18 @@ pub(crate) async fn persist(
             exception_type: r.exception_type.code(),
             reason: r.reason.clone(),
             occur_at: r.occur_at.map(|s| clock.to_utc(s)).transpose()?,
+        });
+    }
+    for (id, message) in notices {
+        exceptions.push(Exception {
+            id: Uuid::now_v7(),
+            sched_run_id,
+            operation_schedule_id: Some(id),
+            resource_id: message.resource_id,
+            group_id: None,
+            exception_type: INVALID_DATA,
+            reason: message.reason.clone(),
+            occur_at: None,
         });
     }
     let exceptions = Exception::insert(db, exceptions).await?;

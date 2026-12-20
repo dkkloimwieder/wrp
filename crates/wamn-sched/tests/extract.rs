@@ -16,6 +16,7 @@ fn options() -> ExtractOptions {
         direction: Direction::Backward,
         material_mode: MaterialConstraintMode::On,
         priority_policy: PriorityPolicy::PriorityDueDate,
+        fail_fast: false,
         mrp_run_id: None,
     }
 }

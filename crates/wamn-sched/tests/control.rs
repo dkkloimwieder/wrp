@@ -23,6 +23,7 @@ fn options(run_type: RunType) -> RunOptions {
             direction: Direction::Forward,
             material_mode: MaterialConstraintMode::On,
             priority_policy: PriorityPolicy::DueDate,
+            fail_fast: false,
             mrp_run_id: None,
         },
     }

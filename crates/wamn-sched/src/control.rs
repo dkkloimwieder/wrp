@@ -130,9 +130,9 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
     sqlx::query(
         "INSERT INTO sched_run
             (id, mrp_run_id, admission_seq, simulation, status, engine_version, planning_timezone,
-             capacity_mode, direction, material_mode, priority_policy, lookahead_s,
+             capacity_mode, direction, material_mode, priority_policy, lookahead_s, fail_fast,
              respect_frozen_time_fence, snapshot_at, horizon_end_at)
-         SELECT $1, $2, $3, $4, 'running', $5, planning_timezone, $6, $7, $8, $9, $10, false, $11, $12
+         SELECT $1, $2, $3, $4, 'running', $5, planning_timezone, $6, $7, $8, $9, $10, $11, false, $12, $13
          FROM mrp_planning_control WHERE singleton_key ORDER BY singleton_key RETURNING id",
     )
     .bind(run_id)
@@ -145,6 +145,7 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
     .bind(extract.material_mode.code())
     .bind(extract.priority_policy.code())
     .bind(lookahead)
+    .bind(extract.fail_fast)
     .bind(clock.snapshot_at)
     .bind(clock.to_utc(horizon)?)
     .fetch_one(&mut *tx)

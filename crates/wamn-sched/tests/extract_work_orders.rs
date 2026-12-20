@@ -182,7 +182,12 @@ async fn work_order_replaces_the_whole_bom_policy_and_requirement_set(pool: PgPo
     .bind(req)
     .execute(&pool)
     .await?;
-    let err = read(&f).await.err().ok_or("lost a capability filter")?;
+    let mut options = SchedFixture { base: &f }.options();
+    options.fail_fast = true;
+    let err = extract(&pool, &options)
+        .await
+        .err()
+        .ok_or("lost a capability filter")?;
     assert!(err.to_string().contains("test-WO-10"));
     assert!(err.to_string().contains("capability"));
     Ok(())
@@ -198,6 +203,8 @@ async fn bad_duration_and_missing_resource_identify_operation(pool: PgPool) -> T
     SchedFixture { base: &f }
         .group("group", Some(f.site.work_center))
         .await?;
+    let mut options = SchedFixture { base: &f }.options();
+    options.fail_fast = true;
     for change in [
         "run_rate = NULL",
         "run_rate = 0.0000009",
@@ -208,7 +215,10 @@ async fn bad_duration_and_missing_resource_identify_operation(pool: PgPool) -> T
         )))
         .execute(&pool)
         .await?;
-        let err = read(&f).await.err().ok_or("accepted invalid duration")?;
+        let err = extract(&pool, &options)
+            .await
+            .err()
+            .ok_or("accepted invalid duration")?;
         assert!(err.is_invalid_duration());
         assert!(err.to_string().contains("work:test-WO"));
         assert!(err.to_string().contains("test-WO-10"));

@@ -8,7 +8,7 @@ use sched_core::{OrderRef, SchedOrder};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::{Clock, Extracted, Orders, operations::Routes};
+use super::{Clock, Extracted, Faults, Orders, operations::Routes};
 use crate::{Error, convert::key};
 
 #[derive(sqlx::FromRow)]
@@ -34,7 +34,7 @@ pub(super) async fn load(
     mrp_run_id: Uuid,
     routes: &Routes,
     orders: &mut Orders,
-    data: &Extracted,
+    data: &mut Extracted,
 ) -> Result<(), Error> {
     let rows = sqlx::query_as::<_, Advisory>(
         "WITH advisory AS (
@@ -65,7 +65,7 @@ pub(super) async fn load(
     let steps = sqlx::query(
         "SELECT o.bom_revision_id, NULL::uuid AS work_operation_id, o.id AS bom_operation_id,
                 o.number AS operation_number, o.line_number, o.work_center_id,
-                c.number AS center_number,
+                c.number AS center_number, o.setup_time::text AS raw_setup, o.run_rate::text AS raw_rate,
                 CASE WHEN o.setup_time < 0 THEN -1 ELSE ceil(o.setup_time) END AS setup_s,
                 trunc(o.run_rate, 6) AS run_rate
          FROM bom_operation o JOIN bom_operation_status s ON s.id = o.status_id
@@ -103,13 +103,24 @@ pub(super) async fn load(
         if *count > 1 {
             durable_key = format!("{durable_key}#{count}");
         }
+        let mut faults = Faults {
+            fail_fast: orders.fail_fast,
+            ..Faults::default()
+        };
         let mut operations = Vec::new();
         if let Some(steps) = by_revision.get(&row.bom_revision_id) {
             for step in steps {
-                operations.push(routes.operation(step, &durable_key, row.quantity, None)?);
+                faults.line_number = step.try_get("line_number")?;
+                operations.push(routes.operation(
+                    step,
+                    &durable_key,
+                    row.quantity,
+                    None,
+                    &mut faults,
+                )?);
             }
         }
-        orders.rows.push(SchedOrder {
+        let order = SchedOrder {
             order_ref: if row.order_type == "firm_planned_order" {
                 OrderRef::FirmPlannedOrder(key(row.id))
             } else {
@@ -123,7 +134,8 @@ pub(super) async fn load(
             earliest_start_at: Some(clock.to_sched(row.earliest_start_at)?),
             due_at: clock.to_sched(row.due_at)?,
             operations,
-        });
+        };
+        orders.push(order, faults, data)?;
     }
     Ok(())
 }

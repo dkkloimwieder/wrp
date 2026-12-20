@@ -56,6 +56,9 @@ struct RunArgs {
     /// Required only for setup_aware_due_date.
     #[arg(long)]
     lookahead_s: Option<u64>,
+    /// Fail the run on the first order error.
+    #[arg(long)]
+    fail_fast: bool,
     /// MRP run supplying advisory orders and material pegs.
     #[arg(long)]
     mrp_run: Option<Uuid>,
@@ -106,6 +109,7 @@ fn options(args: RunArgs) -> Result<RunOptions> {
                 MaterialConstraintMode::On
             },
             priority_policy,
+            fail_fast: args.fail_fast,
             mrp_run_id: args.mrp_run,
         },
     })

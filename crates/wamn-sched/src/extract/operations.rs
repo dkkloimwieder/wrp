@@ -10,6 +10,7 @@ use sched_core::{
 use sqlx::{PgConnection, Row, postgres::PgRow};
 use uuid::Uuid;
 
+use super::Faults;
 use crate::{Error, convert::key, error};
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -57,13 +58,19 @@ pub(super) async fn load(
         "SELECT true AS work, work_order_operation_id AS operation_id, line_number,
                 resource_id, group_id, quantity, phase, assignment_policy, is_primary,
                 ARRAY(SELECT capability_id FROM sched_work_order_operation_req_capability
-                      WHERE req_id = r.id ORDER BY capability_id) AS capabilities
+                      WHERE req_id = r.id ORDER BY capability_id) AS capabilities,
+                ARRAY(SELECT c.code FROM sched_work_order_operation_req_capability f
+                      JOIN sched_capability c ON c.id = f.capability_id
+                      WHERE f.req_id = r.id ORDER BY c.code) AS codes
          FROM sched_work_order_operation_resource_req r
          UNION ALL
          SELECT false, bom_operation_id, line_number, resource_id, group_id, quantity,
                 phase, assignment_policy, is_primary,
                 ARRAY(SELECT capability_id FROM sched_bom_operation_req_capability
-                      WHERE req_id = r.id ORDER BY capability_id)
+                      WHERE req_id = r.id ORDER BY capability_id),
+                ARRAY(SELECT c.code FROM sched_bom_operation_req_capability f
+                      JOIN sched_capability c ON c.id = f.capability_id
+                      WHERE f.req_id = r.id ORDER BY c.code)
          FROM sched_bom_operation_resource_req r ORDER BY work, operation_id, line_number",
     )
     .fetch_all(db)
@@ -82,14 +89,34 @@ pub(super) async fn load(
     })
 }
 
-fn requirement(row: &PgRow, operation: &str) -> Result<ResourceRequirement, Error> {
+fn operation_table(work: bool) -> &'static str {
+    if work {
+        "work_order_operation"
+    } else {
+        "bom_operation"
+    }
+}
+
+fn requirement(
+    row: &PgRow,
+    operation: &str,
+    faults: &mut Faults,
+) -> Result<ResourceRequirement, Error> {
+    let table = operation_table(row.try_get("work")?);
+    let line_number = row.try_get("line_number")?;
     let caps: Vec<Uuid> = row.try_get("capabilities")?;
+    let invalid = |column: &str, value: &str, rule: &str| {
+        format!(
+            "sched_{table}_resource_req.{column} is {value}. Requirement line {line_number} {rule}."
+        )
+    };
     let selector = if let Some(resource) = row.try_get("resource_id")? {
         if !caps.is_empty() {
-            return Err(error::unknown(
-                "resource group for capability filter on operation",
-                operation,
-            ));
+            let codes: Vec<String> = row.try_get("codes")?;
+            faults.report(
+                error::unknown("resource group for capability filter on operation", operation),
+                format!("sched_{table}_req_capability.capability_id is {}. Requirement line {line_number} must select a group to filter by capability.", codes.join(", ")),
+            )?;
         }
         ResourceSelector::Specific(key(resource))
     } else {
@@ -99,32 +126,94 @@ fn requirement(row: &PgRow, operation: &str) -> Result<ResourceRequirement, Erro
         }
     };
     let quantity: i32 = row.try_get("quantity")?;
+    let quantity = match u32::try_from(quantity) {
+        Ok(q) => q,
+        Err(_) => {
+            faults.report(
+                error::quantity(operation),
+                invalid(
+                    "quantity",
+                    &quantity.to_string(),
+                    "needs a positive quantity",
+                ),
+            )?;
+            0
+        }
+    };
     Ok(ResourceRequirement {
-        line_number: row.try_get("line_number")?,
+        line_number,
         selector,
-        quantity: u32::try_from(quantity).map_err(|_| error::quantity(operation))?,
+        quantity,
         phase: match row.try_get("phase")? {
             "setup_only" => RequirementPhase::SetupOnly,
             "run_only" => RequirementPhase::RunOnly,
             "setup_and_run" => RequirementPhase::SetupAndRun,
-            other => return Err(error::unknown("requirement phase", other)),
+            other => {
+                faults.report(
+                    error::unknown("requirement phase", other),
+                    invalid(
+                        "phase",
+                        other,
+                        "must use setup_only, run_only or setup_and_run",
+                    ),
+                )?;
+                RequirementPhase::SetupAndRun
+            }
         },
         assignment_policy: match row.try_get("assignment_policy")? {
             "same_resource" => AssignmentPolicy::SameResource,
             "any_qualified_per_segment" => AssignmentPolicy::AnyQualifiedPerSegment,
-            other => return Err(error::unknown("requirement assignment policy", other)),
+            other => {
+                faults.report(
+                    error::unknown("requirement assignment policy", other),
+                    invalid(
+                        "assignment_policy",
+                        other,
+                        "must use same_resource or any_qualified_per_segment",
+                    ),
+                )?;
+                AssignmentPolicy::SameResource
+            }
         },
         is_primary: row.try_get("is_primary")?,
     })
 }
 
+fn seconds(
+    policy: &PgRow,
+    column: &str,
+    value: i32,
+    order: &str,
+    name: &str,
+    faults: &mut Faults,
+) -> Result<u64, Error> {
+    if let Ok(seconds) = u64::try_from(value) {
+        return Ok(seconds);
+    }
+    let table = operation_table(policy.try_get("work")?);
+    faults.report(
+        error::invalid_duration(order, name, "negative duration"),
+        format!("sched_{table}_policy.{column} is {value}. It must be nonnegative."),
+    )?;
+    Ok(0)
+}
+
 impl Routes {
+    pub(super) fn requirement_table(&self, step: Uuid) -> &'static str {
+        if self.requirements.contains_key(&Source::Work(step)) {
+            "sched_work_order_operation_resource_req"
+        } else {
+            "sched_bom_operation_resource_req"
+        }
+    }
+
     pub(super) fn operation(
         &self,
         row: &PgRow,
         order: &str,
         remaining_qty: Decimal,
         prior_planned_start_at: Option<SchedTime>,
+        faults: &mut Faults,
     ) -> Result<SchedOperation, Error> {
         let work: Option<Uuid> = row.try_get("work_operation_id")?;
         let bom: Option<Uuid> = row.try_get("bom_operation_id")?;
@@ -138,37 +227,79 @@ impl Routes {
         let policy = sources.clone().find_map(|s| self.policies.get(&s));
         let name: &str = row.try_get("operation_number")?;
         let invalid = |reason| error::invalid_duration(order, name, reason);
-        let seconds = |value: i32| u64::try_from(value).map_err(|_| invalid("negative duration"));
-        let setup: Option<Decimal> = row
-            .try_get("setup_s")
-            .map_err(|_| invalid("invalid setup time"))?;
-        let setup = setup.unwrap_or_default();
-        if setup < Decimal::ZERO {
-            return Err(invalid("negative setup time"));
-        }
+        let table = operation_table(work.is_some());
+        let setup = match row.try_get::<Option<Decimal>, _>("setup_s") {
+            Ok(Some(value)) if value >= Decimal::ZERO => value,
+            Ok(None) => Decimal::ZERO,
+            Err(e) if !matches!(e, sqlx::Error::ColumnDecode { .. }) => return Err(e.into()),
+            result => {
+                let raw: &str = row.try_get("raw_setup")?;
+                let reason = if result.is_err() {
+                    "invalid setup time"
+                } else {
+                    "negative setup time"
+                };
+                faults.report(
+                    invalid(reason),
+                    format!(
+                        "{table}.setup_time is {raw}. It must be a finite nonnegative duration."
+                    ),
+                )?;
+                Decimal::ZERO
+            }
+        };
+        let run_duration = if let Some(p) = policy
+            && let Some(fixed) = p.try_get("fixed_run_s")?
+        {
+            RunDuration::FixedSeconds(seconds(p, "fixed_run_s", fixed, order, name, faults)?)
+        } else {
+            let rate = match row.try_get::<Option<Decimal>, _>("run_rate") {
+                Ok(Some(rate)) if rate > Decimal::ZERO => rate,
+                result => {
+                    let raw = row
+                        .try_get::<Option<&str>, _>("raw_rate")?
+                        .unwrap_or("missing");
+                    let (reason, rule) = match result {
+                        Ok(None) => ("missing run rate", "The operation has no fixed_run_s."),
+                        Ok(Some(_)) => (
+                            "run rate must be positive after truncation",
+                            "It must be positive after it is cut to 6 decimal places.",
+                        ),
+                        Err(e) if !matches!(e, sqlx::Error::ColumnDecode { .. }) => {
+                            return Err(e.into());
+                        }
+                        Err(_) => (
+                            "invalid run rate",
+                            "It must be a finite rate within the supported range.",
+                        ),
+                    };
+                    faults.report(
+                        invalid(reason),
+                        format!("{table}.run_rate is {raw}. {rule}"),
+                    )?;
+                    Decimal::ZERO
+                }
+            };
+            RunDuration::RatePerHour(rate)
+        };
+        let base_setup_s = match u64::try_from(setup) {
+            Ok(value) => value,
+            Err(_) => {
+                let raw: &str = row.try_get("raw_setup")?;
+                faults.report(
+                    invalid("setup time exceeds u64"),
+                    format!("{table}.setup_time is {raw}. It must fit in an unsigned 64-bit count of seconds."),
+                )?;
+                0
+            }
+        };
         let mut op = SchedOperation {
             op_id: key(id),
             durable_key: name.into(),
-            line_number: row.try_get("line_number")?,
+            line_number: faults.line_number,
             remaining_qty,
-            run_duration: match policy
-                .map(|p| p.try_get("fixed_run_s"))
-                .transpose()?
-                .flatten()
-            {
-                Some(fixed) => RunDuration::FixedSeconds(seconds(fixed)?),
-                None => {
-                    let rate: Option<Decimal> = row
-                        .try_get("run_rate")
-                        .map_err(|_| invalid("invalid run rate"))?;
-                    let rate = rate.ok_or_else(|| invalid("missing run rate"))?;
-                    if rate <= Decimal::ZERO {
-                        return Err(invalid("run rate must be positive after truncation"));
-                    }
-                    RunDuration::RatePerHour(rate)
-                }
-            },
-            base_setup_s: u64::try_from(setup).map_err(|_| invalid("setup time exceeds u64"))?,
+            run_duration,
+            base_setup_s,
             setup_family_id: None,
             queue_s: 0,
             move_s: 0,
@@ -180,7 +311,7 @@ impl Routes {
             requirements: match sources.find_map(|s| self.requirements.get(&s)) {
                 Some(lines) => lines
                     .iter()
-                    .map(|r| requirement(r, name))
+                    .map(|r| requirement(r, name, faults))
                     .collect::<Result<_, _>>()?,
                 None => {
                     let center: Uuid = row.try_get("work_center_id")?;
@@ -205,9 +336,9 @@ impl Routes {
             op.setup_family_id = p.try_get::<Option<Uuid>, _>("setup_family_id")?.map(key);
             op.setup_interruptible = p.try_get("setup_interruptible")?;
             op.run_interruptible = p.try_get("run_interruptible")?;
-            op.queue_s = seconds(p.try_get("queue_s")?)?;
-            op.move_s = seconds(p.try_get("move_s")?)?;
-            op.wait_s = seconds(p.try_get("wait_s")?)?;
+            op.queue_s = seconds(p, "queue_s", p.try_get("queue_s")?, order, name, faults)?;
+            op.move_s = seconds(p, "move_s", p.try_get("move_s")?, order, name, faults)?;
+            op.wait_s = seconds(p, "wait_s", p.try_get("wait_s")?, order, name, faults)?;
         }
         Ok(op)
     }

@@ -4,13 +4,13 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use sched_core::{
-    LockedAssignment, LockedState, OrderRef, ResourceSelector, ResourceType, SchedTime,
-    TimeInterval,
+    ExtKey, LockedAssignment, LockedState, OrderRef, Resource, ResourceSelector, ResourceType,
+    SchedOperation, SchedTime, SchedulingSnapshot, TimeInterval,
 };
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::{Clock, Extracted, Orders, RunningOperation};
+use super::{Clock, Extracted, InvalidDataMessage, Orders, RunningOperation};
 use crate::{
     Error,
     convert::{key, uuid},
@@ -91,12 +91,79 @@ fn elapsed(
     Ok(seconds)
 }
 
+fn allowed<'a>(
+    snapshot: &'a SchedulingSnapshot,
+    selector: &'a ResourceSelector,
+) -> Option<&'a [ExtKey]> {
+    match selector {
+        ResourceSelector::Specific(id) => Some(std::slice::from_ref(id)),
+        ResourceSelector::Group { group_id, .. } => snapshot
+            .resource_groups
+            .iter()
+            .find(|g| g.id == *group_id)
+            .map(|g| g.member_resource_ids.as_slice()),
+    }
+}
+
+fn choose<'a>(
+    snapshot: &'a SchedulingSnapshot,
+    exec: &RunningOperation,
+    allowed: &[ExtKey],
+) -> Option<&'a Resource> {
+    let resource = |id: &ExtKey| snapshot.resources.iter().find(|r| &r.id == id);
+    if exec.candidates.is_empty() {
+        return allowed
+            .iter()
+            .filter_map(resource)
+            .min_by_key(|r| &r.durable_key);
+    }
+    exec.candidates
+        .iter()
+        .filter_map(|id| resource(&key(*id)))
+        .min_by_key(|r| {
+            let rank = if allowed.contains(&r.id) {
+                0
+            } else {
+                match r.resource_type {
+                    ResourceType::Equipment => 1,
+                    ResourceType::WorkCenter => 2,
+                    _ => 3,
+                }
+            };
+            (rank, &r.durable_key)
+        })
+}
+
+pub(super) fn notice(
+    snapshot: &SchedulingSnapshot,
+    exec: &RunningOperation,
+    op: &SchedOperation,
+) -> Result<InvalidDataMessage, Error> {
+    let permitted = op
+        .requirements
+        .iter()
+        .find(|r| r.is_primary)
+        .and_then(|r| allowed(snapshot, &r.selector))
+        .unwrap_or_default();
+    let resource = choose(snapshot, exec, permitted);
+    let reason = match resource {
+        Some(r) if exec.candidates.is_empty() => format!(
+            "The operation is running, but its execution names no resource. The default resource is {}. This schedule does not hold the resource.", r.durable_key
+        ),
+        Some(r) => format!("The operation is running on {}. This schedule does not hold the resource.", r.durable_key),
+        None => "The operation is running, and no resource is known for it. This schedule does not hold a resource.".into(),
+    };
+    Ok(InvalidDataMessage {
+        reason,
+        resource_id: resource.map(|r| uuid(&r.id)).transpose()?,
+    })
+}
+
 pub(super) fn lock(clock: Clock, orders: &mut Orders, data: &mut Extracted) -> Result<(), Error> {
     if orders.running.is_empty() {
         return Ok(());
     }
     let snapshot = &data.snapshot;
-    let resources: BTreeMap<_, _> = snapshot.resources.iter().map(|r| (&r.id, r)).collect();
     let calendars: BTreeMap<_, _> = snapshot
         .calendars
         .iter()
@@ -117,47 +184,18 @@ pub(super) fn lock(clock: Clock, orders: &mut Orders, data: &mut Extracted) -> R
                 .ok_or_else(|| {
                     error::unknown("primary requirement for operation", &op.durable_key)
                 })?;
-            let allowed = match &primary.selector {
-                ResourceSelector::Specific(id) => std::slice::from_ref(id),
-                ResourceSelector::Group { group_id, .. } => snapshot
-                    .resource_groups
-                    .iter()
-                    .find(|g| g.id == *group_id)
-                    .ok_or_else(|| error::unknown("resource group for operation", &op.durable_key))?
-                    .member_resource_ids
-                    .as_slice(),
-            };
-            let candidates = exec.candidates.iter().map(|id| resources[&key(*id)]);
-            let resource = if let Some(actual) = candidates.min_by_key(|r| {
-                let rank = if allowed.contains(&r.id) {
-                    0
-                } else {
-                    match r.resource_type {
-                        ResourceType::Equipment => 1,
-                        ResourceType::WorkCenter => 2,
-                        _ => 3,
-                    }
-                };
-                (rank, &r.durable_key)
-            }) {
-                if !allowed.contains(&actual.id) {
-                    primary.selector = ResourceSelector::Specific(actual.id.clone());
-                }
-                actual
-            } else {
-                let fallback = allowed
-                    .iter()
-                    .map(|id| resources[id])
-                    .min_by_key(|r| &r.durable_key)
-                    .ok_or_else(|| {
-                        error::unknown("resource for running operation", &op.durable_key)
-                    })?;
+            let allowed = allowed(snapshot, &primary.selector)
+                .ok_or_else(|| error::unknown("resource group for operation", &op.durable_key))?;
+            let resource = choose(snapshot, exec, allowed)
+                .ok_or_else(|| error::unknown("resource for running operation", &op.durable_key))?;
+            if exec.candidates.is_empty() {
                 data.warnings.push(format!(
                     "Running operation {} has no actual resource. Using {}.",
-                    op.durable_key, fallback.durable_key
+                    op.durable_key, resource.durable_key
                 ));
-                fallback
-            };
+            } else if !allowed.contains(&resource.id) {
+                primary.selector = ResourceSelector::Specific(resource.id.clone());
+            }
 
             let shifts = calendars[&resource.calendar_id];
             let start = clock.to_sched(exec.started_at)?;

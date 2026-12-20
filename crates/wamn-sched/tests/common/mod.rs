@@ -194,6 +194,7 @@ impl SchedFixture<'_> {
             direction: Direction::Forward,
             material_mode: MaterialConstraintMode::Off,
             priority_policy: PriorityPolicy::DueDate,
+            fail_fast: false,
             mrp_run_id: None,
         };
         Ok(wamn_sched::extract(&self.base.pool, &options)
@@ -210,6 +211,7 @@ impl SchedFixture<'_> {
             direction: sched_core::Direction::Forward,
             material_mode: sched_core::MaterialConstraintMode::Off,
             priority_policy: sched_core::PriorityPolicy::DueDate,
+            fail_fast: false,
             mrp_run_id: None,
         }
     }

@@ -290,3 +290,16 @@ async fn setup_aware_policy_reaches_the_engine_and_failures_go_to_stderr(
     assert_eq!(stored, id(&output)?);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn fail_fast_is_opt_in_and_saved_at_admission(pool: PgPool) -> Result<()> {
+    for (args, expected) in [(&["run", "--fail-fast"][..], true), (&["run"], false)] {
+        let run = id(&success(&pool, args)?)?;
+        let stored: bool = sqlx::query_scalar("SELECT fail_fast FROM sched_run WHERE id = $1")
+            .bind(run)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(stored, expected);
+    }
+    Ok(())
+}
