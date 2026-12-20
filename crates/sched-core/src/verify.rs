@@ -3,10 +3,14 @@
 //! Return the first error in this order:
 //! 1. Mode, resource calendars and pools, routing inputs and result coverage.
 //! 2. For each scheduled operation, check the order's earliest start (at
-//!    least zero) before checking status, tardiness and reason agreement,
-//!    bookings, calendar coverage, continuity, phase order and envelope.
+//!    least zero) before checking status, the due-time lower bound on
+//!    tardiness, reason agreement, bookings, calendar coverage, continuity,
+//!    phase order and envelope.
 //! 3. Edge precedence, then material, then pool availability and durations.
 //! 4. Sparse load rows, then the full multiset of exceptions.
+//!
+//! The verifier does not recompute latest finishes. Each latest finish
+//! is at or before the order's due time, even for a nonfinal operation.
 //!
 //! Use identity order for lookups and checks, routing line order within
 //! each input order, and phase then time within each operation. Explicit
@@ -35,11 +39,12 @@ use crate::{
 /// (C1–C5), accepting equivalent disjoint segments. One pool member must
 /// cover both phases, satisfy placement and match the reported run seconds.
 /// Reject material unavailability as a blocking reason when material
-/// constraints are off. Check scheduled tardiness against the reported
-/// root cause and recompute sparse bucket sums (C6–C11).
+/// constraints are off. Check that each scheduled operation reports at
+/// least the seconds it finished past its order's due time. Check agreement
+/// with the reported root cause and recompute sparse bucket sums (C6–C11).
 /// Match late finishes, overdue starts, blocking reasons and overloads
 /// by type, order, operation, target, timestamp and count (C12–C13).
-/// Ignore reason text. Do not recompute latest finishes, tardiness amounts
+/// Ignore reason text. Do not recompute latest finishes, exact tardiness
 /// or root causes, or search for a feasible placement.
 ///
 /// # Errors
@@ -178,6 +183,7 @@ struct Operation<'a> {
     input: &'a SchedOperation,
     row: &'a ScheduledOperation,
     earliest_start_s: SchedTime,
+    due_s: SchedTime,
     late_finish: bool,
     target: &'a LoadTarget,
     candidates: Vec<&'a Member<'a>>,
@@ -266,6 +272,7 @@ fn routing<'a>(
                     input,
                     row,
                     earliest_start_s,
+                    due_s: order.due_s,
                     late_finish: Some(&input.line_number) == final_line
                         && row.scheduled_end_s.is_some_and(|end| end > order.due_s),
                     target,
@@ -307,7 +314,8 @@ impl Operation<'_> {
                     None => row.tardiness_seconds == 0,
                     Some(reason) => row.tardiness_seconds > 0 && is_root_cause(reason),
                 };
-                if !valid {
+                if !valid || (e > self.due_s && row.tardiness_seconds < e.0.abs_diff(self.due_s.0))
+                {
                     return Err(error::invalid_result(format!(
                         "tardiness or blocking reason for {:?}",
                         row.op_key
@@ -1548,10 +1556,30 @@ mod tests {
         assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
     }
 
+    fn late_parts() -> (SchedulingSnapshot, SchedulingResult) {
+        let (mut snapshot, mut result) = baseline();
+        // Cut (line 10) ends at 9 and mark (line 20, first in the input) at 12.
+        snapshot.orders[0].due_s = SchedTime(8);
+        for (index, end) in [(0, 9), (1, 12)] {
+            let row = &mut result.operations[index];
+            row.tardiness_seconds = 4;
+            row.blocking_reason = Some(ExceptionType::InsufficientLeadTime);
+            result
+                .exceptions
+                .push(timed(&row.op_key, ExceptionType::InsufficientLeadTime, end));
+        }
+        result.exceptions.push(timed(
+            &result.operations[1].op_key,
+            ExceptionType::LateFinish,
+            12,
+        ));
+        (snapshot, result)
+    }
+
     #[test]
     fn late_finish_requires_timestamp() {
-        let (mut snapshot, mut result) = baseline();
-        snapshot.orders[0].due_s = SchedTime(8);
+        let (snapshot, mut result) = late_parts();
+        result.exceptions.pop();
         result.exceptions.push(blocked(
             &result.operations[1].op_key,
             ExceptionType::LateFinish,
@@ -1563,7 +1591,13 @@ mod tests {
     fn late_finish_rejects_pool_target() {
         let (mut snapshot, mut result) = pool_run(&[(0, 6)], &[]);
         snapshot.orders[0].due_s = SchedTime(5);
-        let mut late = timed(&result.operations[0].op_key, ExceptionType::LateFinish, 6);
+        let row = &mut result.operations[0];
+        row.tardiness_seconds = 1;
+        row.blocking_reason = Some(ExceptionType::InsufficientLeadTime);
+        result
+            .exceptions
+            .push(timed(&row.op_key, ExceptionType::InsufficientLeadTime, 6));
+        let mut late = timed(&row.op_key, ExceptionType::LateFinish, 6);
         late.target = Some(result.bookings[0].target.clone());
         result.exceptions.push(late);
         assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
@@ -1616,14 +1650,67 @@ mod tests {
 
     #[test]
     fn late_finish_only_on_the_highest_line() -> Result<(), SchedError> {
-        let (mut snapshot, mut result) = baseline();
-        // Cut (line 10) ends at 9 and mark (line 20, first in the input) at 12.
-        snapshot.orders[0].due_s = SchedTime(8);
-        let late = timed(&result.operations[1].op_key, ExceptionType::LateFinish, 12);
-        result.exceptions.push(late);
+        let (snapshot, mut result) = late_parts();
         verify_schedule(&snapshot, &result)?;
         result.exceptions.pop();
         assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_missing_exception()));
+        Ok(())
+    }
+
+    #[test]
+    fn late_cut_without_tardiness() {
+        let (snapshot, mut result) = late_parts();
+        result.operations[0].tardiness_seconds = 0;
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_invalid_result()));
+
+        let cut = &mut result.operations[0];
+        cut.blocking_reason = None;
+        result
+            .exceptions
+            .retain(|e| e.op_key.as_ref() != Some(&cut.op_key));
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_invalid_result()));
+    }
+
+    #[test]
+    fn late_mark_without_tardiness() {
+        let (snapshot, mut result) = late_parts();
+        let mark = &mut result.operations[1];
+        mark.tardiness_seconds = 0;
+        mark.blocking_reason = None;
+        result.exceptions.retain(|e| {
+            e.op_key.as_ref() != Some(&mark.op_key)
+                || e.exception_type != ExceptionType::InsufficientLeadTime
+        });
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_invalid_result()));
+    }
+
+    #[test]
+    fn mark_understates_tardiness_by_one_second() {
+        let (snapshot, mut result) = late_parts();
+        result.operations[1].tardiness_seconds = 3;
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_invalid_result()));
+    }
+
+    #[test]
+    fn cut_is_tardy_before_the_order_is_due() -> Result<(), SchedError> {
+        let (mut snapshot, mut result) = late_parts();
+        // Mark is due at 11. Its three-second routing lag makes cut due at 8.
+        snapshot.orders[0].due_s = SchedTime(11);
+        snapshot.site_day_tables[0].working_days[1].cutoff_s = SchedTime(10);
+        result.operations[0].tardiness_seconds = 1;
+        result.operations[1].tardiness_seconds = 1;
+        verify_schedule(&snapshot, &result)
+    }
+
+    #[test]
+    fn tardiness_can_exceed_signed_seconds() -> Result<(), SchedError> {
+        let (mut snapshot, mut result) = late_parts();
+        snapshot.orders[0].due_s = SchedTime(i64::MIN);
+        result.operations[0].tardiness_seconds = (1_u64 << 63) + 9;
+        result.operations[1].tardiness_seconds = (1_u64 << 63) + 12;
+        verify_schedule(&snapshot, &result)?;
+        result.operations[1].tardiness_seconds -= 1;
+        assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_invalid_result()));
         Ok(())
     }
 
@@ -1740,8 +1827,8 @@ mod tests {
 
     #[test]
     fn lateness_requires_the_right_order_and_operation() {
-        let (mut snapshot, mut result) = baseline();
-        snapshot.orders[0].due_s = SchedTime(8);
+        let (snapshot, mut result) = late_parts();
+        result.exceptions.pop();
         let cut = &result.operations[0].op_key;
         let mark = &result.operations[1].op_key;
         let mill = &result.operations[2].op_key;
