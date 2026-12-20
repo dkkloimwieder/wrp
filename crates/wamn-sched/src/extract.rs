@@ -9,12 +9,12 @@ mod running;
 mod sites;
 pub(crate) mod work_orders;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use sched_core::{
-    CapacityMode, Direction, MaterialConstraintMode, OrderRef, PriorityPolicy, SchedOrder,
+    CapacityMode, Direction, MaterialConstraintMode, OpKey, OrderRef, PriorityPolicy, SchedOrder,
     SchedTime, ScheduleConfig, SchedulingSnapshot,
 };
 use sqlx::PgPool;
@@ -73,6 +73,8 @@ pub struct Extracted {
     pub planning_timezone: String,
     /// Orders excluded from scheduling because their inputs were invalid.
     pub ejected_orders: Vec<EjectedOrder>,
+    /// Durable keys of ejected supplies for each waiting operation.
+    pub ejected_supplies: BTreeMap<OpKey, BTreeSet<String>>,
     /// Baselines for scheduled and ejected work orders.
     pub work_order_inputs: Vec<WorkOrderInput>,
     /// Recoverable discrepancies encountered during extraction.
@@ -255,6 +257,7 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
         snapshot,
         planning_timezone,
         ejected_orders: Vec::new(),
+        ejected_supplies: BTreeMap::new(),
         work_order_inputs: Vec::new(),
         warnings: Vec::new(),
     };

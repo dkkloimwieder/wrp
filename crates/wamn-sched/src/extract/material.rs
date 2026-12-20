@@ -144,6 +144,11 @@ pub(super) async fn load(
             steps.insert(order.order_ref.clone(), &mut order.operations);
         }
     }
+    let ejected: BTreeMap<_, _> = data
+        .ejected_orders
+        .iter()
+        .map(|e| (&e.order.order_ref, &e.order.durable_key))
+        .collect();
     let mut edges = BTreeSet::new();
     for input in inputs(db, mrp_run_id, &data.planning_timezone, &work_steps).await? {
         let owner = order_ref(&input.order_type, input.order_id)
@@ -172,19 +177,31 @@ pub(super) async fn load(
             .as_deref()
             .zip(input.supply_id)
             .and_then(|(order_type, id)| order_ref(order_type, id))
-            && let Some(end) = last.get(&supply)
         {
-            edges.insert((
-                OpKey {
-                    order_ref: supply,
-                    op_id: end.clone(),
-                },
-                OpKey {
-                    order_ref: owner,
-                    op_id: op.op_id.clone(),
-                },
-            ));
-        } else if input.uncertain {
+            let successor = OpKey {
+                order_ref: owner,
+                op_id: op.op_id.clone(),
+            };
+            if let Some(&key) = ejected.get(&supply) {
+                *status = MaterialStatus::UnknownBlocked;
+                data.ejected_supplies
+                    .entry(successor)
+                    .or_default()
+                    .insert(key.clone());
+                continue;
+            }
+            if let Some(end) = last.get(&supply) {
+                edges.insert((
+                    OpKey {
+                        order_ref: supply,
+                        op_id: end.clone(),
+                    },
+                    successor,
+                ));
+                continue;
+            }
+        }
+        if input.uncertain {
             *status = MaterialStatus::UnknownBlocked;
         } else if let Some(at) = input.ready_at {
             let ready = clock.to_sched(at)?;

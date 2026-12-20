@@ -7,9 +7,9 @@ use sched_core::{
 use sqlx::PgPool;
 use uuid::Uuid;
 use wamn_mrp::{convert_firm_planned_order, firm_planned_order};
-use wamn_sched::{ExtractOptions, Extracted, extract};
+use wamn_sched::{ExtractOptions, Extracted, RunOptions, RunType, extract, run};
 
-type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 struct Job {
     f: Fixture,
@@ -161,7 +161,7 @@ impl Job {
         .await
     }
 
-    async fn firm(&self, planned_order: Uuid) -> Result<Uuid, wamn_mrp::Error> {
+    async fn publish_mrp(&self) -> sqlx::Result<()> {
         sqlx::query("UPDATE mrp_run SET status = 'published' WHERE id = $1")
             .bind(self.run)
             .execute(&self.f.pool)
@@ -170,8 +170,154 @@ impl Job {
             .bind(self.run)
             .execute(&self.f.pool)
             .await?;
+        Ok(())
+    }
+
+    async fn firm(&self, planned_order: Uuid) -> Result<Uuid, wamn_mrp::Error> {
+        self.publish_mrp().await?;
         Ok(firm_planned_order(&self.f.pool, planned_order).await?.id)
     }
+
+    async fn publish_schedule(&self) -> Result<wamn_sched::RunOutcome, wamn_sched::Error> {
+        run(
+            &self.f.pool,
+            &RunOptions {
+                extract: self.options(),
+                run_type: RunType::Authoritative,
+            },
+        )
+        .await
+    }
+
+    async fn blocked_reason(&self) -> TestResult<String> {
+        let outcome = self.publish_schedule().await?;
+        Ok(sqlx::query_scalar(
+            "SELECT m.reason FROM sched_operation_schedule s
+             JOIN sched_exception_message m
+               ON (m.sched_run_id, m.operation_schedule_id) = (s.sched_run_id, s.id)
+             WHERE s.sched_run_id = $1 AND s.work_order_operation_id = $2
+               AND s.status = 'unscheduled' AND s.status_reason = 'material_unavailable'
+               AND m.exception_type = 'material_unavailable'",
+        )
+        .bind(outcome.run_id)
+        .bind(self.op)
+        .fetch_one(&self.f.pool)
+        .await?)
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ejected_supply_blocks_assembly_only_with_material_on(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    let supply = job.f.work_order("supply", job.part, 2, 0, 0, 1).await?;
+    let need = job.requirement(0).await?;
+    for day in [1, 2] {
+        job.peg(need, "work_order", Some(supply.id), Some(day), false)
+            .await?;
+    }
+    job.publish_mrp().await?;
+
+    let mut opts = job.options();
+    opts.material_mode = MaterialConstraintMode::Off;
+    let snap = extract(&pool, &opts).await?.snapshot;
+    assert_eq!(
+        schedule(&snap)?.operations[0].scheduled_start_at,
+        Some(SchedTime(0))
+    );
+    assert_eq!(
+        job.blocked_reason().await?,
+        "Required material has no known arrival. It waits for work:test-supply, which has invalid data."
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn planned_peg_names_the_ejected_firm_order(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    let planned = job.planned_order().await?;
+    let need = job.requirement(0).await?;
+    job.peg(need, "planned_order", Some(planned), Some(2), false)
+        .await?;
+    job.firm(planned).await?;
+    sqlx::query("UPDATE bom_operation SET run_rate = NULL")
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        job.blocked_reason().await?,
+        "Required material has no known arrival. It waits for firm_planned_order:test-part/test-site/COMMON/2026-01-05/2026-01-09/2, which has invalid data."
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ejected_supplies_include_uncertain_pegs_in_durable_key_order(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    let need = job.requirement(0).await?;
+    for (name, uncertain) in [("Z", true), ("A", false)] {
+        let supply = job.f.work_order(name, job.part, 1, 0, 0, 1).await?;
+        job.peg(need, "work_order", Some(supply.id), Some(1), uncertain)
+            .await?;
+    }
+    job.publish_mrp().await?;
+    assert_eq!(
+        job.blocked_reason().await?,
+        "Required material has no known arrival. It waits for work:test-A and work:test-Z, which have invalid data."
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn completed_supply_keeps_the_mrp_date_until_reopened_with_bad_data(
+    pool: PgPool,
+) -> TestResult {
+    let job = Job::new(&pool).await?;
+    let supply = job.f.work_order("supply", job.part, 2, 2, 0, 1).await?;
+    let need = job.requirement(0).await?;
+    job.peg(need, "work_order", Some(supply.id), Some(2), false)
+        .await?;
+    let snap = job.read().await?.snapshot;
+    assert!(snap.precedence_edges.is_empty());
+    assert_eq!(
+        snap.orders[0].operations[0].material_status,
+        MaterialStatus::ReadyAt(SchedTime(172_800))
+    );
+
+    sqlx::query("UPDATE work_order SET built_quantity = 0 WHERE id = $1")
+        .bind(supply.id)
+        .execute(&pool)
+        .await?;
+    let snap = job.read().await?.snapshot;
+    assert!(snap.precedence_edges.is_empty());
+    assert_eq!(
+        snap.orders[0].operations[0].material_status,
+        MaterialStatus::UnknownBlocked
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ejected_assembly_ignores_its_peg_until_repaired(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    let supply = job.f.work_order("supply", job.part, 2, 0, 0, 1).await?;
+    let need = job.requirement(0).await?;
+    job.peg(need, "work_order", Some(supply.id), Some(1), false)
+        .await?;
+    job.publish_mrp().await?;
+    sqlx::query("UPDATE work_order_operation SET run_rate = NULL WHERE id = $1")
+        .bind(job.op)
+        .execute(&pool)
+        .await?;
+    let outcome = job.publish_schedule().await?;
+    assert_eq!(outcome.counts.operations, 2);
+    assert_eq!(outcome.counts.exceptions, 2);
+    assert!(outcome.warnings.is_empty());
+
+    sqlx::query("UPDATE work_order_operation SET run_rate = 1 WHERE id = $1")
+        .bind(job.op)
+        .execute(&pool)
+        .await?;
+    assert!(job.blocked_reason().await?.contains("work:test-supply"));
+    Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]

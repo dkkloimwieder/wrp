@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
-use sched_core::{LoadTarget, OpKey, OperationScheduleStatus, OrderRef, SchedulingResult};
+use sched_core::{
+    ExceptionType, LoadTarget, OpKey, OperationScheduleStatus, OrderRef, SchedulingResult,
+};
 use sqlx::{PgConnection, Postgres, QueryBuilder};
 use uuid::Uuid;
 
@@ -394,6 +396,21 @@ pub(crate) async fn persist(
             Some(target) => target_ids(target)?,
             None => (None, None),
         };
+        let mut reason = r.reason.clone();
+        if r.exception_type == ExceptionType::MaterialUnavailable
+            && let Some(op) = &r.op_key
+            && let Some(supplies) = extracted.ejected_supplies.get(op)
+        {
+            let keys: Vec<_> = supplies.iter().map(String::as_str).collect();
+            match keys.as_slice() {
+                [] => {}
+                [key] => reason.push_str(&format!(" It waits for {key}, which has invalid data.")),
+                [others @ .., last] => reason.push_str(&format!(
+                    " It waits for {} and {last}, which have invalid data.",
+                    others.join(", ")
+                )),
+            }
+        }
         exceptions.push(Exception {
             id: Uuid::now_v7(),
             sched_run_id,
@@ -401,7 +418,7 @@ pub(crate) async fn persist(
             resource_id,
             group_id,
             exception_type: r.exception_type.code(),
-            reason: r.reason.clone(),
+            reason,
             occur_at: r.occur_at.map(|s| clock.to_utc(s)).transpose()?,
         });
     }
