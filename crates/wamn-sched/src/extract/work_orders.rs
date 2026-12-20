@@ -35,16 +35,13 @@ fn timestamp(
     }
 }
 
-pub(super) async fn load(
+pub(crate) async fn open_steps(
     db: &mut PgConnection,
-    clock: Clock,
-    routes: &Routes,
-    orders: &mut Orders,
-    data: &mut Extracted,
-) -> Result<(), Error> {
+    operations: Option<&[Uuid]>,
+) -> sqlx::Result<Vec<PgRow>> {
     // Convert targets, builds and completions alike. Divide in millionths
     // with an exact remainder so a tiny fraction always rounds up.
-    let rows = sqlx::query(
+    sqlx::query(
         "WITH steps AS (
              SELECT w.id AS work_order_id, w.number, w.item_id, w.site_location_id, w.quantity,
                     w.required_completion_at AS due_at, w.required_completion_at::text AS raw_due,
@@ -66,7 +63,7 @@ pub(super) async fn load(
              JOIN unit_of_measure wu ON wu.id = w.uom_id
              LEFT JOIN unit_of_measure ou ON ou.id = o.uom_id
              JOIN work_center c ON c.id = o.work_center_id
-             WHERE ws.open AND os.open
+             WHERE ws.open AND os.open AND ($1::uuid[] IS NULL OR o.id = ANY($1))
          ), amounts AS (
              SELECT s.work_operation_id, a.quantity_type, a.qty, a.source
              FROM steps s CROSS JOIN LATERAL (VALUES
@@ -98,8 +95,20 @@ pub(super) async fn load(
          )
          SELECT s.*, p.valid_execution, p.remaining FROM steps s JOIN progress p USING (work_operation_id)
          ORDER BY s.work_order_id, s.line_number",
-    ).fetch_all(&mut *db).await?;
+    )
+    .bind(operations)
+    .fetch_all(db)
+    .await
+}
 
+pub(super) async fn load(
+    db: &mut PgConnection,
+    clock: Clock,
+    routes: &Routes,
+    orders: &mut Orders,
+    data: &mut Extracted,
+) -> Result<(), Error> {
+    let rows = open_steps(db, None).await?;
     let mut jobs = BTreeMap::new();
     for row in rows {
         let id: Uuid = row.try_get("work_order_id")?;

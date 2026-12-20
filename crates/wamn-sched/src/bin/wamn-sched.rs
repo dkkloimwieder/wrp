@@ -6,7 +6,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use sched_core::{CapacityMode, Direction, MaterialConstraintMode, PriorityPolicy};
 use sqlx::PgPool;
 use uuid::Uuid;
-use wamn_sched::{ExtractOptions, RunOptions, RunType, SkipReason};
+use wamn_sched::{AssignScope, ExtractOptions, RunOptions, RunType, SkipReason};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -28,6 +28,13 @@ enum Command {
         /// Reject the entire apply if any work order has changed.
         #[arg(long)]
         strict: bool,
+    },
+    /// Create production assignments from the applied schedule.
+    Assign {
+        run_id: Uuid,
+        /// Limit assignments to these work orders. Repeat for each order.
+        #[arg(long = "work-order")]
+        work_orders: Vec<Uuid>,
     },
 }
 
@@ -151,6 +158,23 @@ async fn main() -> Result<()> {
                 };
                 println!("Skipped  {}  {reason}", order.durable_key);
             }
+            Ok(())
+        }
+        Command::Assign {
+            run_id,
+            work_orders,
+        } => {
+            let pool = connect(cli.database_url).await?;
+            let scope = if work_orders.is_empty() {
+                AssignScope::All
+            } else {
+                AssignScope::WorkOrders(work_orders)
+            };
+            let summary = wamn_sched::assign_schedule(&pool, run_id, &scope).await?;
+            println!(
+                "Assignments {}  Operations {}  Skipped operations {}",
+                summary.assignments, summary.operations, summary.skipped_operations
+            );
             Ok(())
         }
     }

@@ -4,6 +4,7 @@
 //! seconds from the snapshot origin and needs no database connection.
 
 mod apply;
+mod assign;
 mod control;
 mod convert;
 mod error;
@@ -12,6 +13,7 @@ pub mod persist;
 mod run;
 
 pub use apply::{ApplySummary, SkipReason, SkippedOrder, apply_schedule};
+pub use assign::{AssignScope, AssignSummary, assign_schedule};
 pub use control::{RunOptions, RunType};
 pub use error::Error;
 pub use extract::{
