@@ -36,7 +36,7 @@ into UTC [start_at, end_at) intervals      SchedError>                      expl
 
 2. **Load Visibility (Tier 1 / Infinite CRP):** Projects required setup and run hours onto resource and group shift calendars without shifting for contention, reporting load and capacity for each target and bucket with positive load, from which utilization can be calculated, and non-capacity lateness/root causes.
 
-3. **Explainability:** Every late, conflicted, or unscheduled operation reports its concrete blocking root cause (`past_due_start`, `insufficient_lead_time`, `material_delayed`, `material_unavailable`, `predecessor_delayed`, `predecessor_unscheduled`, `capacity_constrained`, `locked_overlap`, `locked_precedence_violation`, `locked_material_violation`, `locked_capability_violation`, `locked_late`, `no_qualified_resource`, `no_fit_in_horizon`, `capacity_overload`, `late_finish`).
+3. **Explainability:** `sched-core` explains every late, conflicted or unscheduled operation in the snapshot. It uses these exception codes (`past_due_start`, `insufficient_lead_time`, `material_delayed`, `material_unavailable`, `predecessor_delayed`, `predecessor_unscheduled`, `capacity_constrained`, `locked_overlap`, `locked_precedence_violation`, `locked_material_violation`, `locked_capability_violation`, `locked_late`, `no_qualified_resource`, `no_fit_in_horizon`, `capacity_overload`, `late_finish`). Only `wamn-sched` reports `invalid_data` for ejected orders (§2, point 10).
 
 ## 2. Locked Policy Decisions
 
@@ -50,7 +50,7 @@ into UTC [start_at, end_at) intervals      SchedError>                      expl
 
 3. **Two-Step Write-Back (`apply_schedule`** $\to$ **`assign_schedule`):**
 
-   * **`apply_schedule(sched_run_id, strict: bool)`** locks `sched_planning_control` and the affected `work_order` and `work_order_operation` rows in canonical UUID order. It verifies that the run is the authoritative finite run (`status = 'published'`, `capacity_mode = 'finite'`). It compares each work order with the `captured_*` values in its `sched_order` row. By default, it skips changed orders and orders with any unscheduled operation and reports them in `ApplySummary`. With `strict = true`, any changed order rejects the whole apply. For eligible work orders, it writes `planned_start_at` and `planned_end_at` to the order and its operations. It sets `sched_planning_control.applied_run_id` and supersedes only the previously applied run. Publishing alone never supersedes the applied run. Schedules for `mrp_planned_order` and `mrp_firm_planned_order` remain advisory.
+   * **`apply_schedule(sched_run_id, strict: bool)`** locks `sched_planning_control` and the affected `work_order` and `work_order_operation` rows in canonical UUID order. It verifies that the run is the authoritative finite run (`status = 'published'`, `capacity_mode = 'finite'`). It compares each work order with the `captured_*` values in its `sched_order` row. By default, it skips changed orders and orders with any unscheduled operation and reports them in `ApplySummary`. With `strict = true`, any changed order rejects the whole apply. It leaves `planned_start_at` and `planned_end_at` unchanged on each ejected work order and its operations. For eligible work orders, it writes `planned_start_at` and `planned_end_at` to the order and its operations. It sets `sched_planning_control.applied_run_id` and supersedes only the previously applied run. Publishing alone never supersedes the applied run. Schedules for `mrp_planned_order` and `mrp_firm_planned_order` remain advisory.
 
    * **`assign_schedule(sched_run_id, scope)`:** Operates strictly against `sched_planning_control.applied_run_id`. Idempotent via `sched_assignment_record (UNIQUE (sched_run_id, work_order_operation_id))`. `production_assignment_operation` stores the operation envelope (`planned_start_at`, `planned_end_at`, primary work center, `_employee`, `_equipment`), while per-shift segments and non-equipment resources remain authoritative in `sched_resource_booking`.
 
@@ -61,6 +61,8 @@ into UTC [start_at, end_at) intervals      SchedError>                      expl
    * **`On`:** An unlocked operation must wait for `external_material_ready_at` and satisfy all precedence constraints from other orders. If required material is uncovered or has an unknown arrival (`MaterialStatus::UnknownBlocked`), the unlocked operation is held unscheduled (`MaterialUnavailable`, or `PredecessorUnscheduled` if a direct predecessor is `Unscheduled`), and unlocked successors are held unscheduled (`PredecessorUnscheduled`) until a locked operation is reached.
 
    * **No Double-Counting with MRP:** When fed by `wamn-mrp`, the extractor computes `external_material_ready_at` strictly from **non-scheduled pegs** (`inventory`, `purchase_order_line*`, `transfer_*`, or out-of-scope orders) using peg-level `effective_avail_date` mapped to `sched_site_policy.receiving_cutoff_time` in the planning timezone. Pegs whose supply **is** a scheduled `SchedOrder` in the snapshot are omitted from `external_material_ready_at` and enforced solely as dynamic inter-order precedence edges.
+
+     After resolving firming and conversion, the extractor checks for an ejected supply order before it checks the peg for uncertainty. For an ejected supply, it sets `MaterialStatus::UnknownBlocked` on the waiting operation. It adds no precedence edge or `ReadyAt` date for that peg. With material constraints on, this blocks the unlocked operation. When the engine reports `material_unavailable`, `wamn-sched` appends one sentence to the stored reason. It names each ejected supply order once, in durable key order.
 
    * **Running Work Has Its Material:** The extractor gives an `InProgress` operation `MaterialStatus::NotRequired`, because its material is already issued.
 
@@ -91,6 +93,34 @@ into UTC [start_at, end_at) intervals      SchedError>                      expl
 8. **One Operation per Resource:** Every resource runs one operation at a time. Capacity above one is modelled as several resources in a `ResourceGroup`.
 
 9. **Priority Direction:** A lower `SchedOrder.priority` number is more urgent, as in `mrp-core`.
+
+10. **Invalid data.** `ExtractOptions.fail_fast` defaults to `false`. The `run` command sets it to `true` with `--fail-fast`. At admission, `wamn-sched` records the input in `sched_run.fail_fast`.
+
+    * An order failure occurs when the extractor finds a missing or invalid value in one order or its route. With `fail_fast = false`, the extractor collects every independent fault, ejects the whole order and continues. An authoritative run can still publish its results. With `fail_fast = true`, the first order failure stops the run with the original error and no result rows.
+
+    * All other errors are configuration failures. They stop the run regardless of `fail_fast`, even when the same operation also has order faults. They include errors in resources, groups, work centers, capabilities, the setup matrix, calendars, sites, the planning time zone, horizon and MRP run status. They also include every database error and every `SchedError` from `schedule()` or `verify_schedule()`.
+
+    The extractor checks these tables for order failures. It checks units before it skips work order operations with zero remaining quantity and no running execution.
+
+    | Order or route tables | Order failures |
+    | --- | --- |
+    | `work_order`, `work_order_operation` | The order or operation unit falls outside the quantity family of the item. The extractor cannot decode `work_order.required_completion_at` or `work_order_operation.planned_start_at`. |
+    | `mrp_firm_planned_order`, `mrp_planned_order` | Each advisory order inherits faults in its BOM route. |
+    | `bom_operation`, `work_order_operation` | Setup time is negative, nonfinite or outside the supported range. Without `fixed_run_s`, the run rate is missing, invalid or nonpositive after truncation to six decimal places. |
+    | `sched_bom_operation_policy`, `sched_work_order_operation_policy` | `fixed_run_s`, `queue_s`, `move_s` or `wait_s` is negative. |
+    | `sched_bom_operation_resource_req`, `sched_work_order_operation_resource_req` | A quantity falls outside the `u32` range, or a line specifies an unknown phase or assignment policy. A running operation lacks a primary requirement. |
+    | `sched_bom_operation_req_capability`, `sched_work_order_operation_req_capability` | A requirement filters by capability but selects a specific resource. |
+
+    An invalid execution unit (`production_execution_operation.uom_id`), conversion rate (`unit_of_measure.conversion_rate`) or completed quantity (`production_execution_operation.completed_quantity`) counts as a configuration failure. A null execution unit inherits the operation unit. If the extractor cannot decode the remaining quantity, the run fails. If an unstarted operation lacks a primary requirement, `schedule()` rejects the snapshot. A work center without a resource or group fails the run when the extractor needs the fallback in point 2.
+
+    `Extracted.ejected_orders` holds ejected orders outside the snapshot. None of their operations, locks, precedence edges or material inputs reach `sched-core`. The rule in point 5 that a locked operation never becomes `Unscheduled` does not apply to ejected orders. `Extracted.work_order_inputs` retains their work order inputs. `Extracted.ejected_supplies` maps each waiting operation to the durable keys of its ejected supplies.
+
+    `persist()` writes the ejected orders and engine results in one transaction. In each table, the ejected rows follow the engine results in order of `durable_key` then `line_number`. `PersistSummary` includes these rows in its counts.
+
+    * One `sched_order` row keeps the usual order values, including the captured inputs for a work order.
+    * Each operation that otherwise qualifies for the snapshot gets a `sched_operation_schedule` row with `status = 'unscheduled'` and `status_reason = 'invalid_data'`. Both `scheduled_start_at` and `scheduled_end_at` are null. `setup_s`, `run_s` and `late_s` are zero. The order contributes no booking or load rows.
+    * Each independent fault gets a `sched_exception_message` row with `exception_type = 'invalid_data'` and null `occur_at`. Its `operation_schedule_id` points to the faulty operation. The extractor reports each header fault once, on the first open operation by `line_number` that qualifies for the snapshot. The reason names the table, column, original value and rule. It includes the line number for a requirement.
+    * Each running operation gets one extra `invalid_data` message after its faults, even if the operation itself has none. The message uses the same resource selection as `running::lock` and leaves `resource_id` null if it finds no resource. It names the actual or default resource by durable key when possible. It explains that the schedule holds no resource for the running operation.
 
 ## 3. Core Domain Model, Time Representation & Locked Rust Types
 
@@ -223,10 +253,10 @@ pub enum MaterialConstraintMode { Off, On }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PriorityPolicy {
-    Edd,
-    PriorityEdd,
+    DueDate,
+    PriorityDueDate,
     CriticalRatio,
-    SetupAwareEdd { lookahead_s: u64 },
+    SetupAwareDueDate { lookahead_s: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -595,7 +625,7 @@ Canonical output ordering:
 
    * **Horizon check.** A locked operation that does not finish by `horizon_end_at` is `SchedError::is_invalid_snapshot` (§2 decision 5). This check needs the remaining work, so it runs after all other checks, in canonical order of the operations.
 
-   * **Checks in Finite mode:** `Direction::Backward`, `PriorityPolicy::SetupAwareEdd` and a `setup_matrix` with rows are `SchedError::is_unsupported_feature`. Infinite mode ignores the policy and the matrix.
+   * **Checks in Finite mode:** `Direction::Backward`, `PriorityPolicy::SetupAwareDueDate` and a `setup_matrix` with rows are `SchedError::is_unsupported_feature`. Infinite mode ignores the policy and the matrix.
 
    * **Order of the checks:** capacity mode, horizon, keys, time ranges, resources and groups, `line_number` of operations, operations in canonical order, references of explicit edges, routing lag arithmetic, cycles, then the horizon of the locks. Inside one operation: run duration, requirement structure, milestone support, the selector reference, then the lock. The first failed check decides the error.
 
@@ -695,15 +725,15 @@ Canonical output ordering:
 
    * **Pick order by `PriorityPolicy` (the lowest key is first):**
 
-     * `Edd`: `order.due_at`.
+     * `DueDate`: `order.due_at`.
 
-     * `PriorityEdd`: `order.priority`, then `order.due_at`.
+     * `PriorityDueDate`: `order.priority`, then `order.due_at`.
 
      * `CriticalRatio`: `order.due_at` divided by the work left. The work left is the setup plus run seconds of this op and of all later ops of the same order. A `Group` primary uses its first member by `durable_key` for this sum. A locked later op counts with its remaining work, and a `FrozenSchedule` with the seconds of its bookings. The sum stops at `u64::MAX`. The ratio is computed once before the first pick. Two ratios are compared by exact `i128` cross-multiplication.
 
      * Equal keys of every policy are decided by `order.due_at`, then by `op_sort_key`.
 
-     * `SetupAwareEdd { lookahead_s }` arrives in Milestone 4.
+     * `SetupAwareDueDate { lookahead_s }` arrives in Milestone 4.
 
    * **Placement on one resource:** Find the earliest `t >= earliest_allowed_start(op)` for which the forward placement of §4.2 from `t`, on the calendar of the resource, gives a window that ends by `horizon_end_at` and overlaps no existing booking of that resource. A free gap before an existing booking is usable. A phase pauses only at a calendar gap, never around another booking. A placed op holds its resource from its start to its end, also in open time between its setup and its run. A lock holds its window in the same way. Example: a machine is open in `[0, 20)`, and a `FrozenSchedule` has setup `[0, 2)` and run `[5, 8)`. A new operation of 3 seconds runs in `[8, 11)`, not in `[2, 5)`.
 
@@ -767,6 +797,8 @@ Rules for these checks:
 ## 5. `wamn_sched` PostgreSQL Schema (Milestone 3 — Headless Persistence)
 
 > **Base Schema Note:** Targets `wamn_schema_v0_101.md` + `0002_wamn_mrp.sql`. On `mrp-poc`, Milestone 3 adds a stand-in migration for `employee`, `equipment`, `production_assignment*`, and `production_execution*`. Closed engine enums use `text CHECK`; immutable `sched_run` outputs use restrictive FKs, a `BEFORE UPDATE` transition trigger on `sched_run`, and statement-level write-once guards. For `InProgress` locks, Milestone 3 will source `setup_complete` and the setup/run elapsed split from a `production_execution_event` (`setup_completed` event type, defaulting to `setup_complete = false` if absent). The extractor rounds `run_rate` down to 6 decimal places (§3.2).
+
+`sched_run.priority_policy` and `--priority-policy` use `due_date`, `priority_due_date`, `critical_ratio` and `setup_aware_due_date`. The command defaults to `due_date`. Only `setup_aware_due_date` accepts and requires `--lookahead-s`.
 
 ```sql
 CREATE TABLE sched_site_policy (
@@ -967,6 +999,7 @@ CREATE TABLE sched_run (
     material_mode             text NOT NULL CHECK (material_mode IN ('off', 'on')),
     priority_policy           text NOT NULL,
     lookahead_s               integer CHECK (lookahead_s IS NULL OR lookahead_s >= 0),
+    fail_fast                 boolean NOT NULL DEFAULT false,
     respect_frozen_time_fence boolean NOT NULL DEFAULT true,
     snapshot_at               timestamptz NOT NULL,
     horizon_end_at            timestamptz NOT NULL,
@@ -993,11 +1026,15 @@ CREATE TABLE sched_planning_control (
 
 ### Orders and results
 
-The results transaction writes one `sched_order` row per snapshot order, even when the order has no operations. The row stores the source key and the values the scheduler saw. The `qty` column holds `SchedOrder.quantity`. Only work orders have captured inputs. The stand-in leaves `captured_updated_at` null. The same insert and row guards protect orders and the other results once the run finishes.
+The results transaction writes one `sched_order` row for each snapshot order, including orders without operations, and each ejected order. The row stores the source key and the values from extraction. The `qty` column holds `SchedOrder.quantity`. Only work orders have captured inputs. The stand-in leaves `captured_updated_at` null. The same insert and row guards protect orders and the other results once the run finishes.
 
-Each operation points to an order of the same run and uses its line number from the snapshot. Work orders use `work_order_operation_id`. Both types of planned order use `bom_operation_id`. An exception about an operation points to its schedule in the same run. A capacity overload has no operation.
+For a work order, the extractor takes `due_at` from `required_completion_at` and leaves `earliest_start_at` null. A null `required_completion_at` gives `due_at = horizon_end_at`. If the extractor cannot decode `required_completion_at`, it reports an order failure and uses the same fallback for the ejected order. It ignores `planned_end_at` because `apply_schedule` writes that value.
 
-Persistence rejects a work order without its captured input, an input without its work order, an operation absent from the snapshot, or a message that names an order without an operation. If a source row disappears before the transaction writes the results, the foreign key fails and the transaction rolls back.
+For firm planned orders and planned orders, the extractor sets `earliest_start_at` to local midnight on `release_date` and `due_at` to local midnight on `receipt_date`. Both use the planning time zone. If the release precedes `snapshot_at`, the row keeps that release time. The engine starts the order no earlier than `snapshot_at`.
+
+Each operation points to an order of the same run and keeps its source line number. Work orders use `work_order_operation_id`. Both types of planned order use `bom_operation_id`. An exception about an operation points to its schedule in the same run. A capacity overload has no operation. Only `wamn-sched` writes `invalid_data`. The engine enum `ExceptionType` excludes it.
+
+Persistence rejects a work order without its captured input or an input without its work order. It rejects any engine result that contains an operation outside the snapshot or a message that names an order without an operation. If a source row disappears before the transaction writes the results, the foreign key fails and the transaction rolls back.
 
 ```sql
 CREATE TABLE sched_order (
@@ -1118,7 +1155,7 @@ CREATE TABLE sched_exception_message (
                               'capacity_constrained', 'locked_overlap', 'locked_precedence_violation',
                               'locked_material_violation', 'locked_capability_violation', 'locked_late',
                               'no_qualified_resource', 'no_fit_in_horizon', 'capacity_overload',
-                              'late_finish'
+                              'late_finish', 'invalid_data'
                           )),
     reason                text NOT NULL,
     occur_at              timestamptz,
@@ -1146,9 +1183,9 @@ CREATE TABLE sched_assignment_record (
 | ----- | ----- | ----- |
 | Pre-expanded UTC intervals, single-round durations, unified precedence DAG (`WallSeconds` + `WorkingDays` forward & inverse), `PastDueStart`, `PredecessorUnscheduled`, `setup_interruptible` (`true`/`false`), `run_interruptible` (`true`/`false`), `MaterialConstraintMode::{Off, On}` | Infinite | **Milestone 1** |
 | `CapacityMode::Infinite` (Forward & Two-Pass Backward CRP, `latest_finish_at`, `late_s`, `Specific` & `Group` load buckets with empty capabilities, `verify_schedule` Infinite checks) | Infinite | **Milestone 1** |
-| `CapacityMode::Finite` (Forward, 1 primary requirement/op: `Specific`, or `Group` with `required_capabilities.is_empty()`, calendar-gap-only splitting, `Edd` / `PriorityEdd` / `CriticalRatio`, `LockedState` in both Infinite & Finite, `MaterialConstraintMode::{Off, On}` in Finite, baseline root-cause attribution, `verify_schedule` Finite checks) | Infinite & Finite | **Milestone 2** |
+| `CapacityMode::Finite` (Forward, 1 primary requirement/op: `Specific`, or `Group` with `required_capabilities.is_empty()`, calendar-gap-only splitting, `DueDate` / `PriorityDueDate` / `CriticalRatio`, `LockedState` in both Infinite & Finite, `MaterialConstraintMode::{Off, On}` in Finite, baseline root-cause attribution, `verify_schedule` Finite checks) | Infinite & Finite | **Milestone 2** |
 | PostgreSQL persistence, PG `AT TIME ZONE` shift/DST extractor, `apply_schedule`, `assign_schedule` | Infinite & Finite | **Milestone 3** |
-| `SetupMatrix` (`SetupFrom::{Family, NoPriorSetup, Any}`), `initial_setup_families`, `SetupAwareEdd` | Finite | **Milestone 4** |
+| `SetupMatrix` (`SetupFrom::{Family, NoPriorSetup, Any}`), `initial_setup_families`, `SetupAwareDueDate` | Finite | **Milestone 4** |
 | Secondary requirements (`reqs.len() > 1`, `SetupOnly` / `RunOnly` / `SetupAndRun`), `Capability` + `ResourceCapabilityWindow`s (`!required_capabilities.is_empty()`), `AnyQualifiedPerSegment` | Infinite & Finite | **Milestone 5** |
 | `Direction::Backward` under `CapacityMode::Finite` (Pass 1 upper-bound + forward flip, Pass 2a left-shift of late operations $\to$ Pass 2b on-time right-shift) | Finite | **Milestone 6** |
 
@@ -1189,6 +1226,8 @@ CREATE TABLE sched_assignment_record (
   14. Input-shuffle & UUID-replacement determinism across orders, resources, groups, capabilities, and matrix rows verifying exact canonical sort orders.
 
   15. Read back orders, operations, bookings, loads and messages for all three order sources. Compare the stored rows with the snapshot and `SchedulingResult`. Include an order with no operations. Check that the database rejects missing parents, links to another run, duplicate sources and lines, invalid captured inputs and changes to finished runs. Reject a message that names an order without an operation.
+
+  16. Run a valid work order alongside one with a missing run rate, a second fault and a running operation. With `fail_fast = false`, check that the run publishes the valid schedule. For the ejected order, check the unscheduled rows, both `invalid_data` faults, the running resource notice and the absence of bookings and load. Peg a third order to the ejected order with material constraints on. Check that the waiting operation reports `material_unavailable` and the stored reason names the ejected supply order. Repeat with `fail_fast = true` and check that the run fails without result rows.
 
 ## 7. `sched-core` Crate Layout & Error Contract
 
