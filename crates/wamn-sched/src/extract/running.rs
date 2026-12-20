@@ -1,26 +1,183 @@
+//! Actual resources and elapsed work for open executions.
+
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use sqlx::PgConnection;
+use sched_core::{
+    OrderRef, PinnedAssignment, PinnedState, ResourceSelector, ResourceType, SchedTime,
+    TimeInterval,
+};
+use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use super::{Clock, Extracted, Orders, RunningOperation};
-use crate::Error;
+use crate::{
+    Error,
+    convert::{key, uuid},
+    error,
+};
 
-/// Select the earliest open execution per open work order operation (S13, S21).
+/// Pick the earliest open execution before expanding the shift calendars.
 pub(super) async fn load(
-    _db: &mut PgConnection,
-    _as_of_at: DateTime<Utc>,
+    db: &mut PgConnection,
+    as_of_at: DateTime<Utc>,
 ) -> Result<BTreeMap<Uuid, RunningOperation>, Error> {
-    Ok(BTreeMap::new())
+    let rows = sqlx::query(
+        "WITH running AS (
+             SELECT DISTINCT ON (o.id) o.id AS operation_id, e.id, e.started_at, e.work_center_id
+             FROM production_execution_operation e
+             JOIN production_execution h ON h.id = e.production_execution_id
+             JOIN work_order_operation o ON o.id = e.work_order_operation_id
+             JOIN work_order_operation_status os ON os.id = o.status_id
+             JOIN work_order w ON w.id = o.work_order_id
+             JOIN work_order_status ws ON ws.id = w.status_id
+             WHERE ws.open AND os.open AND h.ended_at IS NULL
+               AND e.ended_at IS NULL AND e.started_at <= $1
+             ORDER BY o.id, e.started_at, e.number
+         )
+         SELECT e.operation_id, e.started_at,
+                (SELECT min(v.occurred_at) FROM production_execution_event v
+                 JOIN production_execution_event_type t ON t.id = v.type_id
+                 WHERE v.production_execution_operation_id = e.id AND t.code = 'setup_completed'
+                   AND v.occurred_at BETWEEN e.started_at AND $1) AS setup_at,
+                ARRAY(SELECT r.id FROM sched_resource r WHERE r.work_center_id = e.work_center_id
+                      UNION ALL
+                      SELECT r.id FROM production_execution_operation_equipment m
+                      JOIN sched_resource r ON r.equipment_id = m.equipment_id
+                      WHERE m.production_execution_operation_id = e.id
+                      UNION ALL
+                      SELECT r.id FROM production_execution_operation_employee m
+                      JOIN sched_resource r ON r.employee_id = m.employee_id
+                      WHERE m.production_execution_operation_id = e.id ORDER BY id) AS candidates
+         FROM running e ORDER BY e.operation_id",
+    )
+    .bind(as_of_at)
+    .fetch_all(db)
+    .await?;
+    let mut running = BTreeMap::new();
+    for row in rows {
+        running.insert(
+            row.try_get("operation_id")?,
+            RunningOperation {
+                started_at: row.try_get("started_at")?,
+                setup_at: row.try_get("setup_at")?,
+                candidates: row.try_get("candidates")?,
+            },
+        );
+    }
+    Ok(running)
 }
 
-/// Pin actual resources and elapsed work with no material wait (S22, S23, U4, U5).
-pub(super) async fn pin(
-    _db: &mut PgConnection,
-    _clock: Clock,
-    _orders: &mut Orders,
-    _data: &mut Extracted,
-) -> Result<(), Error> {
+/// Count wall time or the open part of the phase before second zero.
+fn elapsed(
+    start: SchedTime,
+    end: SchedTime,
+    interruptible: bool,
+    shifts: &[TimeInterval],
+) -> Result<u64, Error> {
+    if !interruptible {
+        return Ok(end.0.abs_diff(start.0));
+    }
+    let mut seconds = 0_u64;
+    for span in shifts {
+        let left = start.max(span.start_s);
+        let right = end.min(span.end_s);
+        if left < right {
+            seconds = seconds
+                .checked_add(right.0.abs_diff(left.0))
+                .ok_or_else(error::horizon)?;
+        }
+    }
+    Ok(seconds)
+}
+
+pub(super) fn pin(clock: Clock, orders: &mut Orders, data: &mut Extracted) -> Result<(), Error> {
+    if orders.running.is_empty() {
+        return Ok(());
+    }
+    let snapshot = &data.snapshot;
+    let resources: BTreeMap<_, _> = snapshot.resources.iter().map(|r| (&r.id, r)).collect();
+    let calendars: BTreeMap<_, _> = snapshot
+        .calendars
+        .iter()
+        .map(|c| (&c.calendar_id, &c.intervals))
+        .collect();
+    for order in &mut orders.rows {
+        if !matches!(order.order_ref, OrderRef::WorkOrder(_)) {
+            continue;
+        }
+        for op in &mut order.operations {
+            let Some(exec) = orders.running.get(&uuid(&op.op_id)?) else {
+                continue;
+            };
+            let primary = op
+                .requirements
+                .iter_mut()
+                .find(|r| r.is_primary)
+                .ok_or_else(|| {
+                    error::unknown("primary requirement for operation", &op.durable_key)
+                })?;
+            let allowed = match &primary.selector {
+                ResourceSelector::Specific(id) => std::slice::from_ref(id),
+                ResourceSelector::Pool { group_id, .. } => snapshot
+                    .resource_groups
+                    .iter()
+                    .find(|g| g.id == *group_id)
+                    .ok_or_else(|| error::unknown("resource group for operation", &op.durable_key))?
+                    .member_resource_ids
+                    .as_slice(),
+            };
+            let candidates = exec.candidates.iter().map(|id| resources[&key(*id)]);
+            let resource = if let Some(actual) = candidates.min_by_key(|r| {
+                let rank = if allowed.contains(&r.id) {
+                    0
+                } else {
+                    match r.resource_type {
+                        ResourceType::Equipment => 1,
+                        ResourceType::WorkCenter => 2,
+                        _ => 3,
+                    }
+                };
+                (rank, &r.durable_key)
+            }) {
+                if !allowed.contains(&actual.id) {
+                    primary.selector = ResourceSelector::Specific(actual.id.clone());
+                }
+                actual
+            } else {
+                let fallback = allowed
+                    .iter()
+                    .map(|id| resources[id])
+                    .min_by_key(|r| &r.durable_key)
+                    .ok_or_else(|| {
+                        error::unknown("resource for running operation", &op.durable_key)
+                    })?;
+                data.warnings.push(format!(
+                    "Running operation {} has no actual resource. Using {}.",
+                    op.durable_key, fallback.durable_key
+                ));
+                fallback
+            };
+
+            let shifts = calendars[&resource.calendar_id];
+            let start = clock.to_sched(exec.started_at)?;
+            let setup_end = if op.base_setup_seconds == 0 {
+                Some(start)
+            } else {
+                exec.setup_at.map(|at| clock.to_sched(at)).transpose()?
+            };
+            let split = setup_end.unwrap_or(SchedTime(0));
+            op.pin = Some(PinnedState::InProgress {
+                actual_started_at_s: start,
+                setup_complete: setup_end.is_some(),
+                elapsed_setup_seconds: elapsed(start, split, op.setup_interruptible, shifts)?,
+                elapsed_run_seconds: elapsed(split, SchedTime(0), op.run_interruptible, shifts)?,
+                assignments: vec![PinnedAssignment {
+                    req_line_number: primary.line_number,
+                    resource_id: resource.id.clone(),
+                }],
+            });
+        }
+    }
     Ok(())
 }

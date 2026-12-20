@@ -1,0 +1,562 @@
+mod common;
+
+use common::{Fixture, SchedFixture, at};
+use sched_core::{
+    EdgeLag, ExtKey, MaterialConstraintMode, MaterialStatus, OrderRef, SchedTime, schedule,
+};
+use sqlx::PgPool;
+use uuid::Uuid;
+use wamn_mrp::{accept_proposal, convert_commitment};
+use wamn_sched::{ExtractOptions, Extracted, extract};
+
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+struct Job {
+    f: Fixture,
+    run: Uuid,
+    part: Uuid,
+    op: Uuid,
+    input: Uuid,
+}
+
+impl Job {
+    async fn new(pool: &PgPool) -> sqlx::Result<Self> {
+        let f = Fixture::new(pool.clone()).await?;
+        let s = SchedFixture { base: &f };
+        let cal = s.calendar("shift").await?;
+        s.exception(cal, at(-1), at(4), true).await?;
+        s.resource("machine", cal, "work_center", Some(f.site.work_center))
+            .await?;
+        let wo = f
+            .work_order("assembly", f.item("assembly").await?, 1, 0, 2, 3)
+            .await?;
+        let part = f.item("part").await?;
+        let input = f.work_order_input(wo, 1, part, 2, 0, 0).await?;
+        sqlx::query("UPDATE work_order_operation SET run_rate = 1")
+            .execute(pool)
+            .await?;
+        let run = sqlx::query_scalar(
+            "INSERT INTO mrp_run (id, admission_seq, base_acceptance_seq, status, engine_version,
+                 snapshot_at, calc_horizon_date)
+             VALUES (uuidv7(), 1, 0, 'running', 'test', $1, '2026-02-01') RETURNING id",
+        )
+        .bind(at(0))
+        .fetch_one(pool)
+        .await?;
+        Ok(Self {
+            f,
+            run,
+            part,
+            op: wo.operation,
+            input,
+        })
+    }
+
+    fn options(&self) -> ExtractOptions {
+        ExtractOptions {
+            mrp_run_id: Some(self.run),
+            material_mode: MaterialConstraintMode::On,
+            ..SchedFixture { base: &self.f }.options()
+        }
+    }
+
+    async fn read(&self) -> Result<Extracted, wamn_sched::Error> {
+        extract(&self.f.pool, &self.options()).await
+    }
+
+    async fn requirement(&self, uncovered: i32) -> sqlx::Result<Uuid> {
+        sqlx::query_scalar(
+            "INSERT INTO mrp_requirement (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
+                 demand_type, demand_id, enables_supply_type, enables_supply_id, need_date,
+                 required_qty, covered_on_time_qty, uncovered_qty)
+             SELECT uuidv7(), $1, l.item_id, w.site_location_id, l.demand_pool_id,
+                    'work_order_operation_line', l.id, 'work_order', w.id, '2026-01-07',
+                    2, 2 - $3::int, $3
+             FROM work_order_operation_line l
+             JOIN work_order_operation o ON o.id = l.work_order_operation_id
+             JOIN work_order w ON w.id = o.work_order_id WHERE l.id = $2 ORDER BY l.id RETURNING id",
+        )
+        .bind(self.run)
+        .bind(self.input)
+        .bind(uncovered)
+        .fetch_one(&self.f.pool)
+        .await
+    }
+
+    async fn peg(
+        &self,
+        need: Uuid,
+        kind: &str,
+        id: Option<Uuid>,
+        day: Option<i32>,
+        uncertain: bool,
+    ) -> sqlx::Result<()> {
+        sqlx::query(
+            "INSERT INTO mrp_pegging (id, mrp_run_id, requirement_id, allocation_kind, supply_type,
+                 supply_id, effective_avail_date, supply_uncertain, pegged_qty)
+             VALUES (uuidv7(), $1, $2, 'soft', $3, $4, $5, $6, 1)",
+        )
+        .bind(self.run)
+        .bind(need)
+        .bind(kind)
+        .bind(id)
+        .bind(day.map(|d| at(d).date_naive()))
+        .bind(uncertain)
+        .execute(&self.f.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn proposal(&self) -> sqlx::Result<Uuid> {
+        let bom = self.f.bom("route", self.part).await?;
+        let source = self.f.make(self.part, bom, 1).await?;
+        sqlx::query("UPDATE bom_operation SET run_rate = 2")
+            .execute(&self.f.pool)
+            .await?;
+        sqlx::query_scalar(
+            "INSERT INTO mrp_planned_order (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
+                 item_source_id, order_type, bom_id, bom_revision_id, quantity, required_release_date,
+                 release_date, receipt_date, available_date, trigger_kind)
+             VALUES (uuidv7(), $1, $2, $3, $4, $5, 'work', $6, $7, 2, '2026-01-05',
+                     '2026-01-05', '2026-01-09', '2026-01-13', 'mrp_shortage') RETURNING id",
+        )
+        .bind(self.run)
+        .bind(self.part)
+        .bind(self.f.site.id)
+        .bind(self.f.demand_pool)
+        .bind(source)
+        .bind(bom.id)
+        .bind(bom.revision)
+        .fetch_one(&self.f.pool)
+        .await
+    }
+
+    async fn firm(&self, proposal: Uuid) -> Result<Uuid, wamn_mrp::Error> {
+        sqlx::query("UPDATE mrp_run SET status = 'published' WHERE id = $1")
+            .bind(self.run)
+            .execute(&self.f.pool)
+            .await?;
+        sqlx::query("UPDATE mrp_planning_control SET authoritative_run_id = $1")
+            .bind(self.run)
+            .execute(&self.f.pool)
+            .await?;
+        Ok(accept_proposal(&self.f.pool, proposal).await?.id)
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn no_run_ignores_inputs_and_an_unknown_open_balance_warns(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    let mut opts = job.options();
+    opts.mrp_run_id = None;
+    let data = extract(&pool, &opts).await?;
+    assert_eq!(
+        data.snapshot.orders[0].operations[0].material_status,
+        MaterialStatus::NotRequired
+    );
+    assert!(data.snapshot.precedence_edges.is_empty() && data.warnings.is_empty());
+    let data = job.read().await?;
+    assert_eq!(
+        data.snapshot.orders[0].operations[0].material_status,
+        MaterialStatus::UnknownBlocked
+    );
+    assert_eq!(data.warnings.len(), 1);
+    assert!(data.warnings[0].contains("test-assembly-10-1"));
+    sqlx::query("UPDATE work_order_operation_line SET consumed_quantity = 2")
+        .execute(&pool)
+        .await?;
+    let data = job.read().await?;
+    assert!(data.warnings.is_empty());
+    assert_eq!(
+        data.snapshot.orders[0].operations[0].material_status,
+        MaterialStatus::NotRequired
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn latest_external_receipt_uses_the_local_cutoff(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    let need = job.requirement(0).await?;
+    for day in [2, 1] {
+        job.peg(
+            need,
+            "purchase_order_line",
+            Some(Uuid::now_v7()),
+            Some(day),
+            false,
+        )
+        .await?;
+    }
+    sqlx::query("UPDATE mrp_planning_control SET planning_timezone = 'America/Chicago'")
+        .execute(&pool)
+        .await?;
+    SchedFixture { base: &job.f }
+        .site_policy("08:30".parse()?)
+        .await?;
+    let data = job.read().await?;
+    // Wednesday 08:30 CST is 62.5 hours after Monday 00:00 UTC.
+    assert_eq!(
+        data.snapshot.orders[0].operations[0].material_status,
+        MaterialStatus::ReadyAt(SchedTime(225_000))
+    );
+    assert_eq!(
+        schedule(&data.snapshot)?.operations[0].scheduled_start_s,
+        Some(SchedTime(225_000))
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn uncovered_input_only_blocks_its_operation_until_started(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    sqlx::query(
+        "INSERT INTO work_order_operation (work_order_id, line_number, number, work_center_id,
+             run_rate, type_id, status_id)
+         SELECT work_order_id, 5, 'prep', work_center_id, 1, type_id, status_id
+         FROM work_order_operation WHERE id = $1 ORDER BY id",
+    )
+    .bind(job.op)
+    .execute(&pool)
+    .await?;
+    let need = job.requirement(1).await?;
+    job.peg(
+        need,
+        "purchase_order_line",
+        Some(Uuid::now_v7()),
+        Some(2),
+        false,
+    )
+    .await?;
+    let data = job.read().await?;
+    let ops = &data.snapshot.orders[0].operations;
+    assert_eq!(ops[0].material_status, MaterialStatus::NotRequired);
+    assert_eq!(ops[1].material_status, MaterialStatus::UnknownBlocked);
+    assert!(data.warnings.is_empty());
+    SchedFixture { base: &job.f }
+        .execution(job.op, "started", at(-1))
+        .await?;
+    let data = job.read().await?;
+    let running = &data.snapshot.orders[0].operations[1];
+    assert!(running.pin.is_some());
+    assert_eq!(running.material_status, MaterialStatus::NotRequired);
+    assert!(data.warnings.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn stock_adds_no_limit_but_uncertain_supply_blocks(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    let need = job.requirement(0).await?;
+    job.peg(need, "inventory", None, None, false).await?;
+    assert_eq!(
+        job.read().await?.snapshot.orders[0].operations[0].material_status,
+        MaterialStatus::NotRequired
+    );
+    job.peg(
+        need,
+        "purchase_order_line",
+        Some(Uuid::now_v7()),
+        None,
+        true,
+    )
+    .await?;
+    assert_eq!(
+        job.read().await?.snapshot.orders[0].operations[0].material_status,
+        MaterialStatus::UnknownBlocked
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_pegs_become_one_edge_even_with_material_off(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    let supply = job.f.work_order("supply", job.part, 2, 0, 0, 1).await?;
+    sqlx::query("UPDATE work_order_operation SET run_rate = 2 WHERE id = $1")
+        .bind(supply.operation)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE item_planning_policy SET gr_processing_days = 1 WHERE item_id = $1")
+        .bind(job.part)
+        .execute(&pool)
+        .await?;
+    SchedFixture { base: &job.f }
+        .site_policy("06:00".parse()?)
+        .await?;
+    let need = job.requirement(0).await?;
+    job.peg(need, "work_order", Some(supply.id), Some(3), false)
+        .await?;
+    job.peg(need, "work_order", Some(supply.id), None, true)
+        .await?;
+    for mode in [MaterialConstraintMode::On, MaterialConstraintMode::Off] {
+        let mut opts = job.options();
+        opts.material_mode = mode;
+        let snap = extract(&pool, &opts).await?.snapshot;
+        assert_eq!(snap.precedence_edges.len(), 1);
+        let edge = &snap.precedence_edges[0];
+        assert_eq!(edge.predecessor.op_id.0, supply.operation.to_string());
+        assert_eq!(edge.successor.op_id.0, job.op.to_string());
+        assert_eq!(
+            edge.lag,
+            EdgeLag::WorkingDays {
+                site_day_table_id: ExtKey(job.f.site.id.to_string()),
+                days: 1
+            }
+        );
+        assert!(
+            snap.orders
+                .iter()
+                .all(|o| o.operations[0].material_status == MaterialStatus::NotRequired)
+        );
+        let result = schedule(&snap)?;
+        let pred = result
+            .operations
+            .iter()
+            .find(|o| o.op_key == edge.predecessor)
+            .ok_or("missing supply")?;
+        let succ = result
+            .operations
+            .iter()
+            .find(|o| o.op_key == edge.successor)
+            .ok_or("missing assembly")?;
+        // Supply finishes Monday at 01:00. One working day gives Tuesday at 06:00.
+        assert_eq!(pred.scheduled_end_s, Some(SchedTime(3600)));
+        assert_eq!(succ.scheduled_start_s, Some(SchedTime(108_000)));
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn edge_requires_an_active_site_calendar(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    let proposal = job.proposal().await?;
+    job.peg(
+        job.requirement(0).await?,
+        "planned_order",
+        Some(proposal),
+        None,
+        false,
+    )
+    .await?;
+    sqlx::query("UPDATE calendar SET active = false")
+        .execute(&pool)
+        .await?;
+    let err = job.read().await.err().ok_or("accepted missing calendar")?;
+    assert!(err.is_missing_calendar());
+    assert!(err.to_string().contains("test-site"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn cancelled_claim_blocks_the_original_peg(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    let proposal = job.proposal().await?;
+    job.peg(
+        job.requirement(0).await?,
+        "planned_order",
+        Some(proposal),
+        Some(2),
+        false,
+    )
+    .await?;
+    job.firm(proposal).await?;
+    sqlx::query("UPDATE mrp_commitment SET status = 'cancelled'")
+        .execute(&pool)
+        .await?;
+    let data = job.read().await?;
+    assert!(data.snapshot.precedence_edges.is_empty());
+    assert_eq!(
+        data.snapshot.orders[0].operations[0].material_status,
+        MaterialStatus::UnknownBlocked
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn proposal_follows_firming_and_conversion_on_both_sides(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    let proposal = job.proposal().await?;
+    job.peg(
+        job.requirement(0).await?,
+        "planned_order",
+        Some(proposal),
+        Some(8),
+        false,
+    )
+    .await?;
+    let raw = job.f.item("raw").await?;
+    let need = sqlx::query_scalar(
+        "INSERT INTO mrp_requirement (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
+             demand_type, demand_id, enables_supply_type, enables_supply_id, need_date,
+             required_qty, covered_on_time_qty)
+         SELECT uuidv7(), mrp_run_id, $2, site_location_id, demand_pool_id, 'planned_work_order',
+                id, 'planned_order', id, release_date, 1, 1
+         FROM mrp_planned_order WHERE id = $1 ORDER BY id RETURNING id",
+    )
+    .bind(proposal)
+    .bind(raw)
+    .fetch_one(&pool)
+    .await?;
+    job.peg(
+        need,
+        "purchase_order_line",
+        Some(Uuid::now_v7()),
+        Some(1),
+        false,
+    )
+    .await?;
+    sqlx::query("UPDATE calendar SET workday_mask = 31")
+        .execute(&pool)
+        .await?;
+    let planned = OrderRef::PlannedOrder(ExtKey(proposal.to_string()));
+    let data = job.read().await?;
+    assert_eq!(data.snapshot.precedence_edges.len(), 1);
+    assert_eq!(
+        data.snapshot.precedence_edges[0].predecessor.order_ref,
+        planned
+    );
+    let commitment = job.firm(proposal).await?;
+    let firmed = OrderRef::Commitment(ExtKey(commitment.to_string()));
+    let data = job.read().await?;
+    let edge = &data.snapshot.precedence_edges[0];
+    assert_eq!(edge.predecessor.order_ref, firmed);
+    // Friday receipt to Tuesday availability spans Monday and Tuesday.
+    assert_eq!(
+        edge.lag,
+        EdgeLag::WorkingDays {
+            site_day_table_id: ExtKey(job.f.site.id.to_string()),
+            days: 2
+        }
+    );
+    let wo = convert_commitment(&pool, commitment).await?;
+    let converted = OrderRef::WorkOrder(ExtKey(wo.order_id.to_string()));
+    let data = job.read().await?;
+    assert_eq!(
+        data.snapshot.precedence_edges[0].predecessor.order_ref,
+        converted
+    );
+    assert!(data.warnings.is_empty());
+    let supply = data
+        .snapshot
+        .orders
+        .iter()
+        .find(|o| o.order_ref == converted)
+        .ok_or("missing converted order")?;
+    assert_eq!(
+        supply.operations[0].material_status,
+        MaterialStatus::ReadyAt(SchedTime(86_400))
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn commitment_line_follows_its_bom_operation_into_the_work_order(pool: PgPool) -> TestResult {
+    let mut job = Job::new(&pool).await?;
+    let proposal = job.proposal().await?;
+    let raw = job.f.item("raw").await?;
+    let operation: Uuid = sqlx::query_scalar(
+        "INSERT INTO bom_operation (bom_revision_id, line_number, number, work_center_id,
+             run_rate, type_id, status_id)
+         SELECT bom_revision_id, 20, 'finish', work_center_id, 2, type_id, status_id
+         FROM bom_operation ORDER BY id RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let line: Uuid = sqlx::query_scalar(
+        "INSERT INTO bom_operation_line (bom_operation_id, line_number, number, item_id,
+             quantity_per_unit, uom_id, type_id, status_id)
+         VALUES ($1, 1, 'raw', $2, 1, $3, (SELECT id FROM bom_operation_line_type WHERE code = 'input'),
+                 (SELECT id FROM bom_operation_line_status WHERE code = 'active')) RETURNING id",
+    )
+    .bind(operation)
+    .bind(raw)
+    .bind(job.f.uom)
+    .fetch_one(&pool)
+    .await?;
+    let commitment = job.firm(proposal).await?;
+    // A later run sees the firmed line and pegs it directly.
+    let component: Uuid = sqlx::query_scalar(
+        "INSERT INTO mrp_commitment_line (id, commitment_id, line_number, line_kind, item_id,
+             site_location_id, demand_pool_id, bom_operation_line_id, quantity, need_date)
+         VALUES (uuidv7(), $1, 1, 'component', $2, $3, $4, $5, 1, '2026-01-05') RETURNING id",
+    )
+    .bind(commitment)
+    .bind(raw)
+    .bind(job.f.site.id)
+    .bind(job.f.demand_pool)
+    .bind(line)
+    .fetch_one(&pool)
+    .await?;
+    job.run = sqlx::query_scalar(
+        "INSERT INTO mrp_run (id, admission_seq, base_acceptance_seq, status, engine_version,
+             snapshot_at, calc_horizon_date)
+         VALUES (uuidv7(), 2, 1, 'running', 'test', $1, '2026-02-01') RETURNING id",
+    )
+    .bind(at(0))
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO mrp_requirement (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
+             demand_type, demand_id, enables_supply_type, enables_supply_id, need_date,
+             required_qty, uncovered_qty)
+         SELECT uuidv7(), $1, item_id, site_location_id, demand_pool_id, 'commitment_line',
+                id, 'commitment', commitment_id, need_date, 1, 1
+         FROM mrp_commitment_line WHERE id = $2 ORDER BY id",
+    )
+    .bind(job.run)
+    .bind(component)
+    .execute(&pool)
+    .await?;
+    job.peg(
+        job.requirement(0).await?,
+        "commitment",
+        Some(commitment),
+        None,
+        true,
+    )
+    .await?;
+    for converted in [false, true] {
+        if converted {
+            convert_commitment(&pool, commitment).await?;
+        }
+        let data = job.read().await?;
+        assert!(data.warnings.is_empty());
+        let supply = data
+            .snapshot
+            .orders
+            .iter()
+            .find(|o| o.item_id.0 == job.part.to_string())
+            .ok_or("missing supply")?;
+        assert_eq!(
+            supply.operations[0].material_status,
+            MaterialStatus::NotRequired
+        );
+        assert_eq!(
+            supply.operations[1].material_status,
+            MaterialStatus::UnknownBlocked
+        );
+        assert_eq!(data.snapshot.precedence_edges.len(), 1);
+        assert_eq!(
+            data.snapshot.precedence_edges[0].predecessor.op_id,
+            supply.operations[1].op_id
+        );
+    }
+    // Line numbers repeat across operations. The added input has no MRP demand.
+    sqlx::query(
+        "INSERT INTO work_order_operation_line (work_order_operation_id, line_number, number,
+             item_id, demand_pool_id, uom_id, expected_quantity, type_id, status_id)
+         SELECT first_op.id, l.line_number, 'extra', l.item_id, l.demand_pool_id, l.uom_id,
+                l.expected_quantity, l.type_id, l.status_id
+         FROM work_order_operation_line l
+         JOIN work_order_operation o ON o.id = l.work_order_operation_id
+         JOIN work_order_operation first_op ON first_op.work_order_id = o.work_order_id
+         WHERE l.bom_operation_line_id = $1 AND first_op.line_number = 10 ORDER BY l.id",
+    )
+    .bind(line)
+    .execute(&pool)
+    .await?;
+    let data = job.read().await?;
+    assert_eq!(data.warnings.len(), 1);
+    assert!(data.warnings[0].contains("extra"));
+    Ok(())
+}

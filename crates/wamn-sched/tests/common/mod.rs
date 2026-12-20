@@ -186,4 +186,30 @@ impl SchedFixture<'_> {
             mrp_run_id: None,
         }
     }
+
+    /// Starts an execution at the site's work center.
+    pub async fn execution(
+        &self,
+        operation: Uuid,
+        number: &str,
+        start: DateTime<Utc>,
+    ) -> Result<Uuid> {
+        sqlx::query_scalar(
+            "WITH header AS (
+                 INSERT INTO production_execution (number, site_location_id, started_at)
+                 VALUES ($1, $2, $3) RETURNING id
+             )
+             INSERT INTO production_execution_operation
+                 (production_execution_id, line_number, number, work_order_operation_id,
+                  work_center_id, started_at)
+             SELECT id, 1, $1, $4, $5, $3 FROM header ORDER BY id RETURNING id",
+        )
+        .bind(number)
+        .bind(self.base.site.id)
+        .bind(start)
+        .bind(operation)
+        .bind(self.base.site.work_center)
+        .fetch_one(&self.base.pool)
+        .await
+    }
 }

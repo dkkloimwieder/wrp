@@ -73,12 +73,9 @@ pub struct Extracted {
 
 /// Execution selected for a running work order operation (S21).
 struct RunningOperation {
-    #[expect(
-        dead_code,
-        reason = "Pinning needs the execution operation for S22 and S23."
-    )]
-    execution_operation_id: Uuid,
     started_at: DateTime<Utc>,
+    setup_at: Option<DateTime<Utc>>,
+    candidates: Vec<Uuid>,
 }
 
 /// For a work order, op_id is the work order operation UUID (S4).
@@ -167,7 +164,7 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
     if let Some(run) = options.mrp_run_id {
         advisory::load(&mut tx, clock, run, &routes, &mut orders, &data).await?;
     }
-    running::pin(&mut tx, clock, &mut orders, &mut data).await?;
+    running::pin(clock, &mut orders, &mut data)?;
     calendars::clip(&mut data.snapshot.calendars, horizon_end_s);
     if let Some(run) = options.mrp_run_id {
         material::load(&mut tx, clock, run, &mut orders, &mut data).await?;

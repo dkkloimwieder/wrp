@@ -1,16 +1,261 @@
-use sqlx::PgConnection;
+//! External material readiness and dependencies on scheduled supplies.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::{DateTime, Utc};
+use sched_core::{EdgeLag, MaterialStatus, OpKey, OrderRef, PrecedenceEdge};
+use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use super::{Clock, Extracted, Orders};
-use crate::Error;
+use crate::{
+    Error,
+    convert::{key, uuid},
+    error,
+};
 
-/// Resolve pegs into readiness and precedence for operations yet to start (U4, S24–S27).
+#[derive(sqlx::FromRow)]
+struct Input {
+    kind: String,
+    order_id: Uuid,
+    operation_id: Option<Uuid>,
+    line: String,
+    uncovered: Option<bool>,
+    supply_type: Option<String>,
+    supply_id: Option<Uuid>,
+    uncertain: bool,
+    ready_at: Option<DateTime<Utc>>,
+}
+
+/// Follow the same leaf numbering as accept::freeze_lines. Conversion keeps
+/// those line numbers even when a component falls back to the first step.
+async fn inputs(
+    db: &mut PgConnection,
+    run: Uuid,
+    timezone: &str,
+    work_steps: &[Uuid],
+) -> Result<Vec<Input>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH needs AS (
+             SELECT * FROM mrp_requirement WHERE mrp_run_id = $1
+               AND demand_type IN ('work_order_operation_line', 'commitment_line', 'planned_work_order')
+         ), planned AS (
+             SELECT r.*, row_number() OVER (PARTITION BY demand_id ORDER BY id) AS line_number
+             FROM needs r WHERE demand_type = 'planned_work_order'
+               AND NOT EXISTS (SELECT 1 FROM needs child WHERE child.parent_requirement_id = r.id)
+               AND (uncovered_qty > 0 OR EXISTS (
+                   SELECT 1 FROM mrp_pegging p WHERE p.mrp_run_id = $1 AND p.requirement_id = r.id))
+         ), components AS (
+             SELECT c.id, c.converted_order_id, l.line_number, l.item_id, l.bom_operation_line_id,
+                    coalesce(r.id, p.id) AS need_id
+             FROM mrp_commitment c JOIN mrp_commitment_line l ON l.commitment_id = c.id
+             LEFT JOIN needs r ON r.demand_type = 'commitment_line' AND r.demand_id = l.id
+             LEFT JOIN planned p ON p.demand_id = c.origin_proposal_id AND p.line_number = l.line_number
+             WHERE c.status <> 'cancelled' AND l.line_kind = 'component'
+         ), inputs AS (
+             SELECT 'work_order' AS kind, o.work_order_id AS order_id, o.id AS operation_id,
+                    l.number AS line, coalesce(r.id, c.need_id) AS need_id
+             FROM work_order_operation_line l
+             JOIN work_order_operation o ON o.id = l.work_order_operation_id
+             JOIN work_order_operation_line_type t ON t.id = l.type_id
+             JOIN work_order_operation_line_status s ON s.id = l.status_id
+             LEFT JOIN needs r ON r.demand_type = 'work_order_operation_line' AND r.demand_id = l.id
+             LEFT JOIN components c ON c.converted_order_id = o.work_order_id
+                  AND c.line_number = l.line_number AND c.item_id = l.item_id
+                  -- Conversion uses the matching BOM operation or the first step.
+                  AND o.id = (SELECT step.id FROM work_order_operation step
+                              LEFT JOIN bom_operation_line b ON b.id = c.bom_operation_line_id
+                                   AND b.bom_operation_id = step.bom_operation_id
+                              WHERE step.work_order_id = c.converted_order_id
+                              ORDER BY b.id NULLS LAST, step.line_number LIMIT 1)
+             WHERE o.id = ANY($3) AND t.code = 'input' AND s.open
+               AND l.expected_quantity * (1 + l.scrap_allowance_rate) > l.consumed_quantity
+             UNION ALL
+             SELECT 'commitment', c.id, b.bom_operation_id, c.id || '/' || c.line_number, c.need_id
+             FROM components c LEFT JOIN bom_operation_line b ON b.id = c.bom_operation_line_id
+             WHERE c.converted_order_id IS NULL
+             UNION ALL
+             SELECT 'planned_order', p.demand_id, b.bom_operation_id, p.id::text, p.id
+             FROM planned p LEFT JOIN bom_operation_line b ON b.id = p.bom_operation_line_id
+             WHERE NOT EXISTS (SELECT 1 FROM mrp_commitment c WHERE c.origin_proposal_id = p.demand_id)
+         )
+         SELECT i.*, r.uncovered_qty > 0 AS uncovered,
+                CASE WHEN c.status = 'converted' THEN c.order_type || '_order'
+                     WHEN c.id IS NOT NULL THEN 'commitment' ELSE p.supply_type END AS supply_type,
+                coalesce(c.converted_order_id, c.id, p.supply_id) AS supply_id,
+                (p.supply_uncertain OR c.status = 'cancelled') IS TRUE AS uncertain,
+                (p.effective_avail_date + coalesce(s.receiving_cutoff_time, time '00:00'))
+                    AT TIME ZONE $2::text AS ready_at
+         FROM inputs i LEFT JOIN needs r ON r.id = i.need_id
+         LEFT JOIN mrp_pegging p ON p.mrp_run_id = $1 AND p.requirement_id = r.id
+         LEFT JOIN mrp_commitment c ON (p.supply_type = 'commitment' AND c.id = p.supply_id)
+                  OR (p.supply_type = 'planned_order' AND c.origin_proposal_id = p.supply_id)
+         LEFT JOIN sched_site_policy s ON s.site_location_id = r.site_location_id
+         ORDER BY i.kind, i.order_id, i.operation_id, i.line, i.need_id, p.id",
+    )
+    .bind(run)
+    .bind(timezone)
+    .bind(work_steps)
+    .fetch_all(db)
+    .await
+}
+
+fn order_ref(kind: &str, id: Uuid) -> Option<OrderRef> {
+    match kind {
+        "work_order" => Some(OrderRef::WorkOrder(key(id))),
+        "commitment" => Some(OrderRef::Commitment(key(id))),
+        "planned_order" => Some(OrderRef::PlannedOrder(key(id))),
+        _ => None,
+    }
+}
+
 pub(super) async fn load(
-    _db: &mut PgConnection,
-    _clock: Clock,
-    _mrp_run_id: Uuid,
-    _orders: &mut Orders,
-    _data: &mut Extracted,
+    db: &mut PgConnection,
+    clock: Clock,
+    mrp_run_id: Uuid,
+    orders: &mut Orders,
+    data: &mut Extracted,
 ) -> Result<(), Error> {
+    let mut steps = BTreeMap::new();
+    let mut last = BTreeMap::new();
+    let mut work_steps = Vec::new();
+    for order in &mut orders.rows {
+        if matches!(order.order_ref, OrderRef::WorkOrder(_)) {
+            for op in &order.operations {
+                if op.pin.is_none() {
+                    work_steps.push(uuid(&op.op_id)?);
+                }
+            }
+        }
+        if let Some(op) = order.operations.last() {
+            last.insert(order.order_ref.clone(), op.op_id.clone());
+            steps.insert(order.order_ref.clone(), &mut order.operations);
+        }
+    }
+    let mut edges = BTreeSet::new();
+    for input in inputs(db, mrp_run_id, &data.planning_timezone, &work_steps).await? {
+        let owner = order_ref(&input.kind, input.order_id)
+            .ok_or_else(|| error::unknown("material order type", &input.kind))?;
+        let Some(ops) = steps.get_mut(&owner) else {
+            continue;
+        };
+        let source = input.operation_id.map(key);
+        let index = ops
+            .iter()
+            .position(|op| Some(&op.op_id) == source.as_ref())
+            .unwrap_or(0);
+        let op = &mut ops[index];
+        let status = &mut op.material_status;
+        if input.uncovered.is_none() {
+            data.warnings.push(format!(
+                "Input {} of operation {} is missing from MRP run {mrp_run_id}.",
+                input.line, op.durable_key
+            ));
+        }
+        if input.uncovered != Some(false) {
+            *status = MaterialStatus::UnknownBlocked;
+        }
+        if let Some(supply) = input
+            .supply_type
+            .as_deref()
+            .zip(input.supply_id)
+            .and_then(|(kind, id)| order_ref(kind, id))
+            && let Some(end) = last.get(&supply)
+        {
+            edges.insert((
+                OpKey {
+                    order_ref: supply,
+                    op_id: end.clone(),
+                },
+                OpKey {
+                    order_ref: owner,
+                    op_id: op.op_id.clone(),
+                },
+            ));
+        } else if input.uncertain {
+            *status = MaterialStatus::UnknownBlocked;
+        } else if let Some(at) = input.ready_at {
+            let ready = clock.to_sched(at)?;
+            *status = match *status {
+                MaterialStatus::NotRequired => MaterialStatus::ReadyAt(ready),
+                MaterialStatus::ReadyAt(old) => MaterialStatus::ReadyAt(old.max(ready)),
+                MaterialStatus::UnknownBlocked => MaterialStatus::UnknownBlocked,
+            };
+        }
+    }
+    if !edges.is_empty() {
+        let supplies = edges.iter().map(|(pred, _)| &pred.order_ref).collect();
+        let lags = lags(db, orders, &supplies).await?;
+        for (predecessor, successor) in edges {
+            data.snapshot.precedence_edges.push(PrecedenceEdge {
+                lag: lags[&predecessor.order_ref].clone(),
+                predecessor,
+                successor,
+            });
+        }
+    }
     Ok(())
+}
+
+/// Count working days after the first open day on or after receipt.
+/// Frozen dates can lie outside the scheduling horizon.
+async fn lags(
+    db: &mut PgConnection,
+    orders: &Orders,
+    supplies: &BTreeSet<&OrderRef>,
+) -> Result<BTreeMap<OrderRef, EdgeLag>, Error> {
+    let mut items = Vec::new();
+    let mut sites = Vec::new();
+    let mut commitments = Vec::new();
+    let mut refs = Vec::new();
+    for order in &orders.rows {
+        if supplies.contains(&order.order_ref) {
+            items.push(uuid(&order.item_id)?);
+            sites.push(uuid(&order.site_location_id)?);
+            commitments.push(match &order.order_ref {
+                OrderRef::Commitment(id) => Some(uuid(id)?),
+                _ => None,
+            });
+            refs.push(order.order_ref.clone());
+        }
+    }
+    let rows = sqlx::query(
+        "SELECT l.number, cal.id AS calendar_id, s.site,
+                CASE WHEN c.id IS NULL THEN coalesce(p.gr_processing_days, 0)
+                     ELSE (SELECT greatest(0, count(*) - 1)
+                           FROM generate_series(c.receipt_date::timestamp, c.available_date::timestamp,
+                                                interval '1 day') d
+                           LEFT JOIN calendar_exception e ON e.calendar_id = cal.id
+                                AND e.exception_date = d::date
+                           WHERE coalesce(e.working_day,
+                               cal.workday_mask & (1 << (extract(isodow FROM d)::int - 1)) <> 0))
+                END AS days
+         FROM unnest($1::uuid[], $2::uuid[], $3::uuid[]) WITH ORDINALITY s(item, site, commitment, n)
+         JOIN location l ON l.id = s.site
+         LEFT JOIN location_calendar lc ON lc.site_location_id = s.site
+         LEFT JOIN calendar cal ON cal.id = lc.calendar_id AND cal.active
+         LEFT JOIN item_planning_policy p ON p.item_id = s.item AND p.site_location_id = s.site
+         LEFT JOIN mrp_commitment c ON c.id = s.commitment ORDER BY s.n",
+    )
+    .bind(items)
+    .bind(sites)
+    .bind(commitments)
+    .fetch_all(db)
+    .await?;
+    let mut result = BTreeMap::new();
+    for (order, row) in refs.into_iter().zip(rows) {
+        let site = row.try_get("number")?;
+        if row.try_get::<Option<Uuid>, _>("calendar_id")?.is_none() {
+            return Err(error::missing_calendar("site", site));
+        }
+        let days: i64 = row.try_get("days")?;
+        result.insert(
+            order,
+            EdgeLag::WorkingDays {
+                site_day_table_id: key(row.try_get("site")?),
+                days: u32::try_from(days).map_err(|_| error::quantity(site))?,
+            },
+        );
+    }
+    Ok(result)
 }
