@@ -34,7 +34,7 @@ into UTC [start_s, end_s) intervals      SchedError>                      explic
 
 1. **Feasibility (Tier 2 / Finite):** Every non-pinned scheduled operation satisfies all precedence edges, shift calendars (including planned overtime exceptions), resource capacities, capability/certification validity windows, and (when enabled) material constraints; pinned operations are always preserved and any violated constraint is explicitly reported—verified independently by `verify_schedule`.
 
-2. **Load Visibility (Tier 1 / Infinite CRP):** Projects required setup and run hours onto resource and pool shift calendars without shifting for contention, reporting load and capacity for each target and bucket, utilization ratios, and non-capacity lateness/root causes.
+2. **Load Visibility (Tier 1 / Infinite CRP):** Projects required setup and run hours onto resource and pool shift calendars without shifting for contention, reporting load and capacity for each target and bucket with positive load, from which utilization can be calculated, and non-capacity lateness/root causes.
 
 3. **Explainability:** Every late, conflicted, or unscheduled operation reports its concrete blocking root cause (`overdue_start`, `insufficient_lead_time`, `material_delayed`, `material_unavailable`, `predecessor_delayed`, `predecessor_unscheduled`, `capacity_constrained`, `pinned_overlap`, `pinned_precedence_violation`, `pinned_material_violation`, `pinned_capability_violation`, `no_qualified_resource`, `unschedulable_window`, `capacity_overload`, `late_finish`).
 
