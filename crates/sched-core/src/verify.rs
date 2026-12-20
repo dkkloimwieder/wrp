@@ -1558,7 +1558,12 @@ mod tests {
 
     fn late_parts() -> (SchedulingSnapshot, SchedulingResult) {
         let (mut snapshot, mut result) = baseline();
-        // Cut (line 10) ends at 9 and mark (line 20, first in the input) at 12.
+        snapshot
+            .precedence_edges
+            .retain(|edge| !matches!(edge.lag, EdgeLag::WorkingDays { .. }));
+        // Mark takes zero seconds and is due at 8. Cut's deadline is
+        // 8 - (1 wait + 1 move + 1 queue) = 5. Cut (line 10) ends at 9
+        // and mark (line 20, first in the input) at 12, both four seconds late.
         snapshot.orders[0].due_s = SchedTime(8);
         for (index, end) in [(0, 9), (1, 12)] {
             let row = &mut result.operations[index];
@@ -1696,7 +1701,6 @@ mod tests {
         let (mut snapshot, mut result) = late_parts();
         // Mark is due at 11. Its three-second routing lag makes cut due at 8.
         snapshot.orders[0].due_s = SchedTime(11);
-        snapshot.site_day_tables[0].working_days[1].cutoff_s = SchedTime(10);
         result.operations[0].tardiness_seconds = 1;
         result.operations[1].tardiness_seconds = 1;
         verify_schedule(&snapshot, &result)
