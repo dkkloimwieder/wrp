@@ -7,7 +7,8 @@ The first external review keeps PostgreSQL 19 because WAMN main targets PostgreS
 
 ## Replace the operational tables
 
-WAMN replaces [migration 0001](../migrations/0001_wamn_base_standin.sql), including its local type and status lookups, seed rows, sequences and triggers. The module keeps the planning tables from migration 0002 and adapts the later migrations.
+WAMN replaces the stand-ins in [migration 0001](../migrations/0001_wamn_base_standin.sql) and [migration 0003](../migrations/0003_sched_base_standin.sql), including their local lookups, seed rows, sequences and triggers.
+Keep the MRP tables from [migration 0002](../migrations/0002_wamn_mrp.sql) and the scheduling tables from [migration 0004](../migrations/0004_wamn_sched.sql).
 
 - Master data includes `subsidiary`, `location`, `demand_pool`, `item`, `unit_of_measure_type`, `unit_of_measure`, `vendor`, `customer`, `work_center` and `operation_requirement`.
 - Trade schedules include `purchase_order`, `purchase_order_line`, `purchase_order_line_release`, `sales_order`, `sales_order_line` and `sales_order_line_release`.
@@ -25,7 +26,7 @@ Resolve lookup identifiers by code. Give each status family one meaning for open
 The stand-ins add `open` to purchase and sales release statuses and to work operation and operation line statuses.
 Releases also use `closed`. A cancelled release has neither flag.
 
-Keep the planning constraints from migrations 0005 and 0006. Planning records require actual sites, including both ends of transfers.
+Keep the planning constraints from migration 0002. Planning records require actual sites, including both ends of transfers.
 Proposals and commitments must match their order type using their own frozen fields. Later source edits cannot change those fields.
 
 ## Replace the posting commands
@@ -140,9 +141,9 @@ The next authoritative admission or successful timezone change marks abandoned a
 Simulations do not hold the authoritative lock. WAMN must identify and clean up abandoned simulations as part of the execution lifecycle.
 
 A terminal run has finished execution. The proof of concept cannot prune a terminal run with output rows.
-Migration 0007 locks each distinct run once per output insert statement. Row guards still protect updates and deletes.
-[Migration 0008](../migrations/0008_immediate_output_foreign_keys.sql) restores `NOT DEFERRABLE` for all six output foreign keys that include the run ID.
-It retains `RESTRICT` and the statement-level insert guards.
+The insert guards in migration 0002 lock each run once per output insert statement in ascending ID order.
+Row guards protect updates and deletes.
+All six output foreign keys that include the run ID use `NOT DEFERRABLE` and `RESTRICT`.
 If an insert names a missing run, PostgreSQL reports `23503`.
 If the run exists and its status differs from `running`, the insert guard reports `MR001`.
 Keep output immutable without a blanket `DELETE` exception.

@@ -1,11 +1,3 @@
-CREATE TABLE sched_planning_control (
-    singleton_key           boolean PRIMARY KEY DEFAULT true CHECK (singleton_key),
-    authoritative_run_id    uuid, -- FK added after sched_run
-    applied_run_id          uuid, -- FK added after sched_run
-    next_admission_seq      bigint NOT NULL DEFAULT 0,
-    published_admission_seq bigint NOT NULL DEFAULT 0
-);
-
 CREATE TABLE sched_site_policy (
     site_location_id      uuid PRIMARY KEY,
     receiving_cutoff_time time NOT NULL DEFAULT '00:00:00',
@@ -215,11 +207,17 @@ CREATE TABLE sched_run (
     CHECK (capacity_mode <> 'infinite' OR simulation)
 );
 
-ALTER TABLE sched_planning_control
-    ADD CONSTRAINT sched_control_auth_run_fk    FOREIGN KEY (authoritative_run_id) REFERENCES sched_run(id)
+CREATE TABLE sched_planning_control (
+    singleton_key           boolean PRIMARY KEY DEFAULT true CHECK (singleton_key),
+    authoritative_run_id    uuid,
+    applied_run_id          uuid,
+    next_admission_seq      bigint NOT NULL DEFAULT 0,
+    published_admission_seq bigint NOT NULL DEFAULT 0,
+    CONSTRAINT sched_control_auth_run_fk    FOREIGN KEY (authoritative_run_id) REFERENCES sched_run(id)
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
-    ADD CONSTRAINT sched_control_applied_run_fk FOREIGN KEY (applied_run_id)       REFERENCES sched_run(id)
-        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE;
+    CONSTRAINT sched_control_applied_run_fk FOREIGN KEY (applied_run_id)       REFERENCES sched_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE
+);
 
 CREATE TABLE sched_run_work_order_input (
     sched_run_id            uuid NOT NULL REFERENCES sched_run(id)

@@ -16,9 +16,13 @@ CREATE TABLE calendar_exception (
     PRIMARY KEY (calendar_id, exception_date)
 );
 
+-- Only a site has location.id = site_location_id. Repeat the site ID in
+-- each location key to enforce this rule at both ends of a transfer.
 CREATE TABLE location_calendar (
-    site_location_id  uuid PRIMARY KEY REFERENCES location(id),
-    calendar_id       uuid NOT NULL REFERENCES calendar(id)
+    site_location_id  uuid PRIMARY KEY,
+    calendar_id       uuid NOT NULL REFERENCES calendar(id),
+    CONSTRAINT location_calendar_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
 );
 
 CREATE TABLE vendor_calendar (
@@ -28,7 +32,7 @@ CREATE TABLE vendor_calendar (
 
 CREATE TABLE item_planning_policy (
     item_id                      uuid NOT NULL REFERENCES item(id),
-    site_location_id             uuid NOT NULL REFERENCES location(id),
+    site_location_id             uuid NOT NULL,
     planning_method              text NOT NULL CHECK (planning_method IN ('none', 'mrp', 'rop')),
     phantom                      boolean NOT NULL DEFAULT false,
     pool_isolated                boolean NOT NULL DEFAULT false,
@@ -58,19 +62,21 @@ CREATE TABLE item_planning_policy (
     CHECK (planning_method <> 'mrp' OR lot_sizing_rule IN ('l4l', 'foq', 'poq')),
     CHECK (planning_method <> 'rop' OR (reorder_point_qty IS NOT NULL AND lot_sizing_rule IN ('foq', 'min_max'))),
     CHECK (max_stock_qty IS NULL OR reorder_point_qty IS NULL OR max_stock_qty > reorder_point_qty),
-    CHECK (NOT pool_isolated OR planning_method IN ('none', 'mrp'))
+    CHECK (NOT pool_isolated OR planning_method IN ('none', 'mrp')),
+    CONSTRAINT item_planning_policy_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
 );
 
 CREATE TABLE item_source (
     id                   uuid PRIMARY KEY,
     item_id              uuid NOT NULL REFERENCES item(id),
-    site_location_id     uuid NOT NULL REFERENCES location(id),
+    site_location_id     uuid NOT NULL,
     source_type          text NOT NULL CHECK (source_type IN ('buy', 'make', 'transfer')),
 
     vendor_id            uuid REFERENCES vendor(id),
     bom_id               uuid REFERENCES bom(id),
     bom_revision_id      uuid REFERENCES bom_revision(id),
-    src_site_location_id uuid REFERENCES location(id),
+    src_site_location_id uuid,
 
     effective_at         timestamptz,
     expiration_at        timestamptz,
@@ -84,20 +90,27 @@ CREATE TABLE item_source (
     CHECK (expiration_at IS NULL OR effective_at IS NULL OR expiration_at >= effective_at),
     CHECK (source_type <> 'buy'      OR (vendor_id IS NOT NULL AND src_site_location_id IS NULL AND bom_id IS NULL AND bom_revision_id IS NULL)),
     CHECK (source_type <> 'transfer' OR (src_site_location_id IS NOT NULL AND src_site_location_id <> site_location_id AND vendor_id IS NULL AND bom_id IS NULL AND bom_revision_id IS NULL)),
-    CHECK (source_type <> 'make'     OR (bom_id IS NOT NULL AND vendor_id IS NULL AND src_site_location_id IS NULL))
+    CHECK (source_type <> 'make'     OR (bom_id IS NOT NULL AND vendor_id IS NULL AND src_site_location_id IS NULL)),
+    CONSTRAINT item_source_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
+    -- Only a transfer source needs an origin site.
+    CONSTRAINT item_source_src_site_fk
+        FOREIGN KEY (src_site_location_id, src_site_location_id) REFERENCES location(id, site_location_id)
 );
 CREATE INDEX item_source_lookup_idx ON item_source (item_id, site_location_id) WHERE active;
 
 CREATE TABLE demand_forecast (
     id                uuid PRIMARY KEY,
     item_id           uuid NOT NULL REFERENCES item(id),
-    site_location_id  uuid NOT NULL REFERENCES location(id),
+    site_location_id  uuid NOT NULL,
     demand_pool_id    uuid NOT NULL REFERENCES demand_pool(id),
     bucket_date       date NOT NULL,
     quantity          numeric(18, 6) NOT NULL CHECK (quantity >= 0),
     uom_id            uuid NOT NULL REFERENCES unit_of_measure(id),
     scenario          text NOT NULL DEFAULT 'baseline',
-    UNIQUE (item_id, site_location_id, demand_pool_id, bucket_date, scenario)
+    UNIQUE (item_id, site_location_id, demand_pool_id, bucket_date, scenario),
+    CONSTRAINT demand_forecast_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
 );
 
 -- Singleton row (seeded on install) coordinating authoritative run admission, publication, and acceptance.
@@ -106,7 +119,9 @@ CREATE TABLE mrp_planning_control (
     authoritative_run_id    uuid,
     next_admission_seq      bigint NOT NULL DEFAULT 0,
     published_admission_seq bigint NOT NULL DEFAULT 0,
-    last_acceptance_seq     bigint NOT NULL DEFAULT 0
+    last_acceptance_seq     bigint NOT NULL DEFAULT 0,
+    -- All sites share the planning timezone.
+    planning_timezone       text NOT NULL DEFAULT 'UTC'
 );
 
 -- Durable firmed planned order (sole acceptance path; survives run retention).
@@ -115,13 +130,13 @@ CREATE TABLE mrp_commitment (
     origin_run_id        uuid NOT NULL,
     origin_proposal_id   uuid NOT NULL UNIQUE, -- claims proposal once (idempotency guard)
     item_id              uuid NOT NULL REFERENCES item(id),
-    site_location_id     uuid NOT NULL REFERENCES location(id),
+    site_location_id     uuid NOT NULL,
     demand_pool_id       uuid NOT NULL REFERENCES demand_pool(id),
     item_source_id       uuid NOT NULL REFERENCES item_source(id),
     order_type           text NOT NULL CHECK (order_type IN ('purchase', 'work', 'transfer')),
     intercompany         boolean NOT NULL DEFAULT false,
     vendor_id            uuid REFERENCES vendor(id),
-    src_site_location_id uuid REFERENCES location(id),
+    src_site_location_id uuid,
     bom_id               uuid REFERENCES bom(id),
     bom_revision_id      uuid REFERENCES bom_revision(id),
     quantity             numeric(18, 6) NOT NULL CHECK (quantity > 0), -- UOM family base unit
@@ -131,7 +146,25 @@ CREATE TABLE mrp_commitment (
     status               text NOT NULL DEFAULT 'firmed' CHECK (status IN ('firmed', 'converted', 'cancelled')),
     converted_order_id   uuid,
     CHECK (available_date >= receipt_date AND receipt_date >= release_date),
-    CHECK ((status = 'converted') = (converted_order_id IS NOT NULL))
+    CHECK ((status = 'converted') = (converted_order_id IS NOT NULL)),
+    CONSTRAINT mrp_commitment_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
+    CONSTRAINT mrp_commitment_src_site_fk
+        FOREIGN KEY (src_site_location_id, src_site_location_id) REFERENCES location(id, site_location_id),
+    -- Later changes to the source cannot change the frozen route.
+    -- A work order already has a selected BOM revision.
+    CONSTRAINT mrp_commitment_type_fields_check CHECK (
+        (order_type = 'purchase' AND vendor_id IS NOT NULL
+            AND bom_id IS NULL AND bom_revision_id IS NULL
+            AND src_site_location_id IS NULL AND NOT intercompany)
+        OR
+        (order_type = 'work' AND bom_id IS NOT NULL AND bom_revision_id IS NOT NULL
+            AND vendor_id IS NULL AND src_site_location_id IS NULL AND NOT intercompany)
+        OR
+        (order_type = 'transfer' AND src_site_location_id IS NOT NULL
+            AND src_site_location_id <> site_location_id
+            AND vendor_id IS NULL AND bom_id IS NULL AND bom_revision_id IS NULL)
+    )
 );
 CREATE INDEX mrp_commitment_active_idx ON mrp_commitment (item_id, site_location_id, demand_pool_id)
     WHERE status = 'firmed';
@@ -143,12 +176,14 @@ CREATE TABLE mrp_commitment_line (
     line_number           integer NOT NULL,
     line_kind             text NOT NULL CHECK (line_kind IN ('component', 'transfer_dispatch')),
     item_id               uuid NOT NULL REFERENCES item(id),
-    site_location_id      uuid NOT NULL REFERENCES location(id),
+    site_location_id      uuid NOT NULL,
     demand_pool_id        uuid NOT NULL REFERENCES demand_pool(id),
     bom_operation_line_id uuid,
     quantity              numeric(18, 6) NOT NULL CHECK (quantity > 0), -- UOM family base unit
     need_date             date NOT NULL,
-    UNIQUE (commitment_id, line_number)
+    UNIQUE (commitment_id, line_number),
+    CONSTRAINT mrp_commitment_line_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
 );
 CREATE INDEX mrp_commitment_line_node_idx ON mrp_commitment_line (item_id, site_location_id, demand_pool_id, need_date);
 
@@ -157,7 +192,7 @@ CREATE TABLE mrp_run (
     subsidiary_id         uuid REFERENCES subsidiary(id), -- NULL = consolidated scope
     admission_seq         bigint NOT NULL,                -- monotonically assigned at admission (0 for simulations)
     base_acceptance_seq   bigint NOT NULL,                -- captured in snapshot tx
-    status                text NOT NULL CHECK (status IN ('running', 'published', 'stale', 'failed', 'superseded')),
+    status                text NOT NULL,
     engine_version        text NOT NULL,
     snapshot_at           timestamptz NOT NULL,           -- single instant mapped to planning dates
     snapshot_uri          text,                           -- optional retained PlanningSnapshot artifact URI
@@ -168,20 +203,66 @@ CREATE TABLE mrp_run (
     started_at            timestamptz NOT NULL DEFAULT now(),
     completed_at          timestamptz,
     error_message         text,
+    -- A successful simulation ends with its own status.
+    CONSTRAINT mrp_run_status_check CHECK (
+        status IN ('running', 'failed')
+        OR (simulation AND status = 'completed')
+        OR (NOT simulation AND status IN ('published', 'stale', 'superseded'))
+    ),
     CHECK (subsidiary_id IS NULL OR simulation)
 );
 
+-- The output guards rely on finished runs never becoming writable again.
+CREATE FUNCTION guard_mrp_run_update() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE
+    superseded record;
+BEGIN
+    IF OLD.status = 'running' AND NEW.simulation = OLD.simulation THEN
+        -- Extraction records snapshot metadata while the run is running.
+        IF NEW.status = 'running' THEN
+            RETURN NEW;
+        END IF;
+        -- Completion must retain the counters checked at publication.
+        IF NEW.status IN ('published', 'completed', 'failed', 'stale')
+           AND NEW.admission_seq = OLD.admission_seq
+           AND NEW.base_acceptance_seq = OLD.base_acceptance_seq THEN
+            RETURN NEW;
+        END IF;
+    ELSIF OLD.status = 'published' THEN
+        -- Supersession changes only the status of the original ledger row.
+        superseded := OLD;
+        superseded.status := 'superseded';
+        IF NEW IS NOT DISTINCT FROM superseded THEN
+            RETURN NEW;
+        END IF;
+    END IF;
+
+    RAISE EXCEPTION 'Invalid update to MRP run % (% to %)', OLD.id, OLD.status, NEW.status
+        USING ERRCODE = 'MR002', CONSTRAINT = 'mrp_run_transition';
+END;
+$$;
+
+CREATE TRIGGER mrp_run_update_guard
+    BEFORE UPDATE ON mrp_run
+    FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*)
+    EXECUTE FUNCTION guard_mrp_run_update();
+
+-- Check all six output keys that include the run ID at the end of each
+-- statement, even if the transaction defers other constraints. RESTRICT
+-- prevents a writer from deleting a referenced run and reusing its ID.
 CREATE TABLE mrp_planned_order (
     id                       uuid PRIMARY KEY,
-    mrp_run_id               uuid NOT NULL REFERENCES mrp_run(id),
+    mrp_run_id               uuid NOT NULL REFERENCES mrp_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     item_id                  uuid NOT NULL REFERENCES item(id),
-    site_location_id         uuid NOT NULL REFERENCES location(id),
+    site_location_id         uuid NOT NULL,
     demand_pool_id           uuid NOT NULL REFERENCES demand_pool(id),
     item_source_id           uuid NOT NULL REFERENCES item_source(id),
     order_type               text NOT NULL CHECK (order_type IN ('purchase', 'work', 'transfer')),
     intercompany             boolean NOT NULL DEFAULT false,
     vendor_id                uuid REFERENCES vendor(id),
-    src_site_location_id     uuid REFERENCES location(id),
+    src_site_location_id     uuid,
     bom_id                   uuid REFERENCES bom(id),
     bom_revision_id          uuid REFERENCES bom_revision(id),
     split_index              integer NOT NULL DEFAULT 1 CHECK (split_index >= 1),
@@ -194,15 +275,34 @@ CREATE TABLE mrp_planned_order (
     past_due                 boolean NOT NULL DEFAULT false,
     trigger_kind             text NOT NULL CHECK (trigger_kind IN ('mrp_shortage', 'safety_stock_refill', 'rop_trigger')),
     UNIQUE (mrp_run_id, id),
-    CHECK (available_date >= receipt_date AND receipt_date >= release_date)
+    CHECK (available_date >= receipt_date AND receipt_date >= release_date),
+    CONSTRAINT mrp_planned_order_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
+    CONSTRAINT mrp_planned_order_src_site_fk
+        FOREIGN KEY (src_site_location_id, src_site_location_id) REFERENCES location(id, site_location_id),
+    -- Later changes to the source cannot change the frozen route.
+    -- A work order already has a selected BOM revision.
+    CONSTRAINT mrp_planned_order_type_fields_check CHECK (
+        (order_type = 'purchase' AND vendor_id IS NOT NULL
+            AND bom_id IS NULL AND bom_revision_id IS NULL
+            AND src_site_location_id IS NULL AND NOT intercompany)
+        OR
+        (order_type = 'work' AND bom_id IS NOT NULL AND bom_revision_id IS NOT NULL
+            AND vendor_id IS NULL AND src_site_location_id IS NULL AND NOT intercompany)
+        OR
+        (order_type = 'transfer' AND src_site_location_id IS NOT NULL
+            AND src_site_location_id <> site_location_id
+            AND vendor_id IS NULL AND bom_id IS NULL AND bom_revision_id IS NULL)
+    )
 );
 CREATE INDEX mrp_po_run_item_idx ON mrp_planned_order (mrp_run_id, item_id, site_location_id, demand_pool_id, available_date);
 
 CREATE TABLE mrp_requirement (
     id                      uuid PRIMARY KEY,
-    mrp_run_id              uuid NOT NULL REFERENCES mrp_run(id),
+    mrp_run_id              uuid NOT NULL REFERENCES mrp_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     item_id                 uuid NOT NULL REFERENCES item(id),
-    site_location_id        uuid NOT NULL REFERENCES location(id),
+    site_location_id        uuid NOT NULL,
     demand_pool_id          uuid NOT NULL REFERENCES demand_pool(id),
     demand_type             text NOT NULL CHECK (demand_type IN (
                                 'sales_order_line', 'sales_order_line_release', 'forecast',
@@ -225,9 +325,12 @@ CREATE TABLE mrp_requirement (
     projected_coverage_date date, -- NULL when uncovered_qty > 0
     at_risk                 boolean NOT NULL DEFAULT false,
     UNIQUE (mrp_run_id, id),
-    FOREIGN KEY (mrp_run_id, parent_requirement_id) REFERENCES mrp_requirement (mrp_run_id, id),
+    FOREIGN KEY (mrp_run_id, parent_requirement_id) REFERENCES mrp_requirement (mrp_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     CHECK (covered_on_time_qty + covered_late_qty + uncovered_qty = required_qty),
-    CHECK ((enables_supply_type IS NULL) = (enables_supply_id IS NULL))
+    CHECK ((enables_supply_type IS NULL) = (enables_supply_id IS NULL)),
+    CONSTRAINT mrp_requirement_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
 );
 CREATE INDEX mrp_req_run_node_idx ON mrp_requirement (mrp_run_id, item_id, site_location_id, demand_pool_id, need_date);
 CREATE INDEX mrp_req_enables_idx ON mrp_requirement (mrp_run_id, enables_supply_type, enables_supply_id)
@@ -235,7 +338,8 @@ CREATE INDEX mrp_req_enables_idx ON mrp_requirement (mrp_run_id, enables_supply_
 
 CREATE TABLE mrp_pegging (
     id                    uuid PRIMARY KEY,
-    mrp_run_id            uuid NOT NULL REFERENCES mrp_run(id),
+    mrp_run_id            uuid NOT NULL REFERENCES mrp_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     requirement_id        uuid NOT NULL,
     allocation_kind       text NOT NULL CHECK (allocation_kind IN ('hard', 'soft')),
     allocation_line_id    uuid REFERENCES allocation_line(id),
@@ -250,7 +354,8 @@ CREATE TABLE mrp_pegging (
     supply_uncertain      boolean NOT NULL DEFAULT false,
     pegged_qty            numeric(18, 6) NOT NULL CHECK (pegged_qty > 0),
     is_late               boolean NOT NULL DEFAULT false,
-    FOREIGN KEY (mrp_run_id, requirement_id) REFERENCES mrp_requirement (mrp_run_id, id),
+    FOREIGN KEY (mrp_run_id, requirement_id) REFERENCES mrp_requirement (mrp_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     CHECK ((allocation_kind = 'hard') = (allocation_line_id IS NOT NULL)),
     CHECK ((supply_type = 'inventory') = (supply_id IS NULL)),
     CHECK (supply_type = 'inventory' OR supply_inventory_id IS NULL),
@@ -261,9 +366,10 @@ CREATE INDEX mrp_pegging_supply_idx ON mrp_pegging (mrp_run_id, supply_type, sup
 
 CREATE TABLE mrp_action_message (
     id                uuid PRIMARY KEY,
-    mrp_run_id        uuid NOT NULL REFERENCES mrp_run(id),
+    mrp_run_id        uuid NOT NULL REFERENCES mrp_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     item_id           uuid NOT NULL REFERENCES item(id),
-    site_location_id  uuid NOT NULL REFERENCES location(id),
+    site_location_id  uuid NOT NULL,
     demand_pool_id    uuid NOT NULL REFERENCES demand_pool(id),
     target_type       text NOT NULL CHECK (target_type IN (
                           'node', 'requirement', 'purchase_order_line', 'purchase_order_line_release',
@@ -280,7 +386,9 @@ CREATE TABLE mrp_action_message (
     scheduled_qty     numeric(18, 6),
     suggested_qty     numeric(18, 6),
     reason            text NOT NULL,
-    CHECK ((target_type = 'node') = (target_id IS NULL))
+    CHECK ((target_type = 'node') = (target_id IS NULL)),
+    CONSTRAINT mrp_action_message_site_fk
+        FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
 );
 CREATE INDEX mrp_action_run_idx ON mrp_action_message (mrp_run_id, action, item_id, site_location_id);
 
@@ -322,28 +430,68 @@ BEGIN
 END;
 $$;
 
--- Bind the guard to the installation schema before any caller's temporary tables.
+-- Immediate foreign keys reject a missing run before this statement trigger fires.
+CREATE FUNCTION guard_mrp_output_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    run_id uuid;
+    run_status text;
+BEGIN
+    -- Lock each run once in ID order. FOR SHARE blocks a concurrent status
+    -- update until commit and sees the new status if the update won the race.
+    FOR run_id IN SELECT DISTINCT mrp_run_id FROM inserted ORDER BY mrp_run_id
+    LOOP
+        SELECT status INTO run_status FROM mrp_run WHERE id = run_id FOR SHARE;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Cannot % % for a missing run', TG_OP, TG_TABLE_NAME
+                USING ERRCODE = 'MR001', CONSTRAINT = 'mrp_output_run_running';
+        END IF;
+        IF run_status <> 'running' THEN
+            RAISE EXCEPTION 'Cannot % % for a % run', TG_OP, TG_TABLE_NAME, run_status
+                USING ERRCODE = 'MR001', CONSTRAINT = 'mrp_output_run_running';
+        END IF;
+    END LOOP;
+    RETURN NULL;
+END;
+$$;
+
+-- Resolve mrp_run in the installation schema before any caller's temporary tables.
 DO $$
 BEGIN
     EXECUTE format(
         'ALTER FUNCTION %1$I.guard_mrp_output() SET search_path = pg_catalog, %1$I, pg_temp',
         current_schema()
     );
+    EXECUTE format(
+        'ALTER FUNCTION %1$I.guard_mrp_output_insert() SET search_path = pg_catalog, %1$I, pg_temp',
+        current_schema()
+    );
 END;
 $$;
 
 CREATE TRIGGER mrp_planned_order_write_guard
-    BEFORE INSERT OR UPDATE OR DELETE ON mrp_planned_order
+    BEFORE UPDATE OR DELETE ON mrp_planned_order
     FOR EACH ROW EXECUTE FUNCTION guard_mrp_output();
+CREATE TRIGGER mrp_planned_order_insert_guard
+    AFTER INSERT ON mrp_planned_order REFERENCING NEW TABLE AS inserted
+    FOR EACH STATEMENT EXECUTE FUNCTION guard_mrp_output_insert();
 
 CREATE TRIGGER mrp_requirement_write_guard
-    BEFORE INSERT OR UPDATE OR DELETE ON mrp_requirement
+    BEFORE UPDATE OR DELETE ON mrp_requirement
     FOR EACH ROW EXECUTE FUNCTION guard_mrp_output();
+CREATE TRIGGER mrp_requirement_insert_guard
+    AFTER INSERT ON mrp_requirement REFERENCING NEW TABLE AS inserted
+    FOR EACH STATEMENT EXECUTE FUNCTION guard_mrp_output_insert();
 
 CREATE TRIGGER mrp_pegging_write_guard
-    BEFORE INSERT OR UPDATE OR DELETE ON mrp_pegging
+    BEFORE UPDATE OR DELETE ON mrp_pegging
     FOR EACH ROW EXECUTE FUNCTION guard_mrp_output();
+CREATE TRIGGER mrp_pegging_insert_guard
+    AFTER INSERT ON mrp_pegging REFERENCING NEW TABLE AS inserted
+    FOR EACH STATEMENT EXECUTE FUNCTION guard_mrp_output_insert();
 
 CREATE TRIGGER mrp_action_message_write_guard
-    BEFORE INSERT OR UPDATE OR DELETE ON mrp_action_message
+    BEFORE UPDATE OR DELETE ON mrp_action_message
     FOR EACH ROW EXECUTE FUNCTION guard_mrp_output();
+CREATE TRIGGER mrp_action_message_insert_guard
+    AFTER INSERT ON mrp_action_message REFERENCING NEW TABLE AS inserted
+    FOR EACH STATEMENT EXECUTE FUNCTION guard_mrp_output_insert();

@@ -102,14 +102,10 @@ The repository separates planning, database access, and migrations.
 
 - `crates/mrp-core/` is the pure planning library. It has no database, no network, no clock, and no async code.
 - `crates/wamn-mrp/` is the Postgres layer and the `wamn-mrp` command.
-- `migrations/0001_*` is a stand-in subset of the base catalog. The WAMN schema replaces it later.
-- `migrations/0002_*` holds the `wamn_mrp` tables from section 3 of the MRP document.
-- `migrations/0003_*` adds `completed` for simulations, stores the planning timezone, and names the release status constraints.
-- `migrations/0004_*` protects run transitions. A published run can only become `superseded`.
-- `migrations/0005_*` requires planning records to reference sites, including both ends of a transfer.
-- `migrations/0006_*` requires the frozen fields on proposals and commitments to match the order type.
-- `migrations/0007_*` locks each distinct run once per output insert statement in ascending ID order. Updates and deletes keep their row guards.
-- `migrations/0008_*` restores immediate checks for the six output foreign keys that include the run ID.
+- `migrations/0001_wamn_base_standin.sql` creates the base catalog stand-ins and lookup rows for MRP.
+- `migrations/0002_wamn_mrp.sql` creates the MRP tables and protects the output of finished runs.
+- `migrations/0003_sched_base_standin.sql` adds the base catalog stand-ins for scheduling, including employees, equipment, assignments and production records.
+- `migrations/0004_wamn_sched.sql` creates the scheduling tables for resources, calendars, runs and results. It protects the output of finished runs.
 
 ## Conventions & Patterns
 

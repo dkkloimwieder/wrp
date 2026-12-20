@@ -279,7 +279,7 @@ async fn finished_outputs_are_write_once(pool: PgPool) -> Result<()> {
 async fn missing_runs_fail_immediately_on_all_writes(pool: PgPool) -> Result<()> {
     running_outputs(&pool).await?;
     for (table, key, insert) in OUTPUTS {
-        // Immediate FKs fire before AFTER STATEMENT, as in migration 0008.
+        // Immediate foreign keys fire before AFTER STATEMENT, as in MRP migration 0002.
         rejects(
             &pool,
             "23503",

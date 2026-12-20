@@ -183,12 +183,17 @@ INSERT INTO transfer_order_status (code, name, open) SELECT code, name, open FRO
 INSERT INTO transfer_order_line_status (code, name, open) SELECT code, name, open FROM purchase_order_status;
 INSERT INTO work_order_status (code, name, open) SELECT code, name, open FROM purchase_order_status;
 
+-- A release cannot be both open and closed. Cancelled releases have neither flag.
 CREATE TABLE purchase_order_line_release_status (
     LIKE purchase_order_status INCLUDING ALL,
     closed boolean NOT NULL DEFAULT false,
-    CHECK (NOT (open AND closed))
+    CONSTRAINT purchase_order_line_release_status_open_closed_check CHECK (NOT (open AND closed))
 );
-CREATE TABLE sales_order_line_release_status (LIKE purchase_order_line_release_status INCLUDING ALL);
+CREATE TABLE sales_order_line_release_status (
+    -- Copy the column constraints but give the sales check its own name.
+    LIKE purchase_order_line_release_status INCLUDING ALL EXCLUDING CONSTRAINTS,
+    CONSTRAINT sales_order_line_release_status_open_closed_check CHECK (NOT (open AND closed))
+);
 CREATE TABLE work_order_operation_status (
     LIKE work_order_status INCLUDING ALL,
     CHECK (code <> 'bypassed' OR NOT open)
@@ -215,8 +220,12 @@ INSERT INTO receipt_status (code, name) VALUES
     ('draft', 'Draft'), ('posted', 'Posted'), ('cancelled', 'Cancelled');
 INSERT INTO receipt_line_status (code, name) SELECT code, name FROM receipt_status;
 
-CREATE TABLE bom_operation_line_type (LIKE subsidiary_status INCLUDING ALL);
-CREATE TABLE work_order_operation_line_type (LIKE subsidiary_status INCLUDING ALL);
+-- A requirement may only classify an input. Resolve that role by code.
+CREATE TABLE bom_operation_line_type (
+    LIKE subsidiary_status INCLUDING ALL,
+    UNIQUE (id, code)
+);
+CREATE TABLE work_order_operation_line_type (LIKE bom_operation_line_type INCLUDING ALL);
 
 INSERT INTO bom_operation_line_type (code, name) VALUES ('input', 'Input'), ('output', 'Output');
 INSERT INTO work_order_operation_line_type (code, name) SELECT code, name FROM bom_operation_line_type;
@@ -353,6 +362,8 @@ CREATE TABLE item (
     status_id          integer NOT NULL REFERENCES item_status(id),
     -- The stock unit's presence must match the type's inventory flag in both directions.
     has_stock_uom boolean GENERATED ALWAYS AS (stock_uom_id IS NOT NULL) STORED NOT NULL,
+    -- Only inventory-tracked items have a stock unit.
+    UNIQUE (id, has_stock_uom),
     FOREIGN KEY (type_id, has_stock_uom) REFERENCES item_type(id, inventory),
     FOREIGN KEY (stock_uom_id, uom_type_id) REFERENCES unit_of_measure(id, uom_type_id),
     FOREIGN KEY (purchase_uom_id, uom_type_id) REFERENCES unit_of_measure(id, uom_type_id),
@@ -437,7 +448,9 @@ CREATE TABLE purchase_order_line (
     CONSTRAINT purchase_order_line_quantities CHECK (
         received_quantity >= 0 AND received_quantity < 'Infinity'
         AND (ordered_quantity IS NULL OR (ordered_quantity >= 0 AND ordered_quantity < 'Infinity'))
-    )
+    ),
+    UNIQUE (id, item_id),
+    UNIQUE (id, demand_pool_id)
 );
 CREATE INDEX purchase_order_line_item_idx ON purchase_order_line (item_id, status_id, purchase_order_id);
 
@@ -497,7 +510,9 @@ CREATE TABLE sales_order_line (
     CONSTRAINT sales_order_line_quantities CHECK (
         fulfilled_quantity >= 0 AND fulfilled_quantity < 'Infinity'
         AND (ordered_quantity IS NULL OR (ordered_quantity >= 0 AND ordered_quantity < 'Infinity'))
-    )
+    ),
+    UNIQUE (id, item_id),
+    UNIQUE (id, demand_pool_id)
 );
 CREATE INDEX sales_order_line_item_idx ON sales_order_line (item_id, status_id, sales_order_id);
 
@@ -538,9 +553,6 @@ CREATE TABLE transfer_order (
 CREATE INDEX transfer_order_src_idx ON transfer_order (src_site_location_id, status_id);
 CREATE INDEX transfer_order_dst_idx ON transfer_order (dst_site_location_id, status_id);
 
--- Only inventory-tracked items have a stock unit.
-ALTER TABLE item ADD UNIQUE (id, has_stock_uom);
-
 CREATE TABLE transfer_order_line (
     id                 uuid PRIMARY KEY DEFAULT uuidv7(),
     transfer_order_id  uuid NOT NULL REFERENCES transfer_order(id),
@@ -561,7 +573,9 @@ CREATE TABLE transfer_order_line (
         quantity >= 0 AND quantity < 'Infinity'
         AND received_quantity >= 0 AND received_quantity <= fulfilled_quantity
         AND fulfilled_quantity < 'Infinity'
-    )
+    ),
+    UNIQUE (id, item_id),
+    UNIQUE (id, demand_pool_id)
 );
 CREATE INDEX transfer_order_line_item_idx ON transfer_order_line (item_id, status_id, transfer_order_id);
 
@@ -666,10 +680,6 @@ CREATE TABLE bom_operation (
     UNIQUE (bom_revision_id, line_number)
 );
 
--- A requirement may only classify an input. Resolve that role by code.
-ALTER TABLE bom_operation_line_type ADD UNIQUE (id, code);
-ALTER TABLE work_order_operation_line_type ADD UNIQUE (id, code);
-
 CREATE TABLE bom_operation_line (
     id                   uuid PRIMARY KEY DEFAULT uuidv7(),
     bom_operation_id     uuid NOT NULL REFERENCES bom_operation(id),
@@ -721,7 +731,9 @@ CREATE TABLE work_order (
     CONSTRAINT work_order_revision_requires_bom CHECK (bom_revision_id IS NULL OR bom_id IS NOT NULL),
     CONSTRAINT work_order_revision_fk
         FOREIGN KEY (bom_revision_id, bom_id, site_location_id)
-        REFERENCES bom_revision(id, bom_id, site_location_id)
+        REFERENCES bom_revision(id, bom_id, site_location_id),
+    UNIQUE (id, item_id),
+    UNIQUE (id, demand_pool_id)
 );
 CREATE INDEX work_order_item_site_idx ON work_order (item_id, site_location_id, status_id);
 
@@ -769,7 +781,9 @@ CREATE TABLE work_order_operation_line (
         (CASE WHEN requirement_id IS NOT NULL THEN 'input' END) STORED,
     CONSTRAINT work_order_operation_line_requirement_fk
         FOREIGN KEY (type_id, requirement_role) REFERENCES work_order_operation_line_type(id, code),
-    CONSTRAINT work_order_operation_line_number_per_operation UNIQUE (work_order_operation_id, line_number)
+    CONSTRAINT work_order_operation_line_number_per_operation UNIQUE (work_order_operation_id, line_number),
+    UNIQUE (id, item_id),
+    UNIQUE (id, demand_pool_id)
 );
 CREATE INDEX work_order_operation_line_item_idx ON work_order_operation_line (item_id);
 
@@ -804,7 +818,9 @@ CREATE TABLE inventory (
     requires_composite_parent boolean GENERATED ALWAYS AS (true) STORED NOT NULL,
     UNIQUE (id, composite, location_id),
     CONSTRAINT inventory_parent_fk FOREIGN KEY (parent_inventory_id, requires_composite_parent, location_id)
-        REFERENCES inventory(id, composite, location_id)
+        REFERENCES inventory(id, composite, location_id),
+    UNIQUE (id, item_id),
+    UNIQUE (id, demand_pool_id)
 );
 ALTER SEQUENCE inventory_id_seq OWNED BY inventory.id;
 CREATE INDEX inventory_item_location_idx ON inventory (item_id, location_id);
@@ -837,13 +853,6 @@ CREATE TRIGGER inventory_id_immutable
 
 -- Hard allocations. Each selected source and destination must match both
 -- the reserved item and its demand pool.
-ALTER TABLE inventory ADD UNIQUE (id, item_id), ADD UNIQUE (id, demand_pool_id);
-ALTER TABLE purchase_order_line ADD UNIQUE (id, item_id), ADD UNIQUE (id, demand_pool_id);
-ALTER TABLE work_order ADD UNIQUE (id, item_id), ADD UNIQUE (id, demand_pool_id);
-ALTER TABLE transfer_order_line ADD UNIQUE (id, item_id), ADD UNIQUE (id, demand_pool_id);
-ALTER TABLE sales_order_line ADD UNIQUE (id, item_id), ADD UNIQUE (id, demand_pool_id);
-ALTER TABLE work_order_operation_line ADD UNIQUE (id, item_id), ADD UNIQUE (id, demand_pool_id);
-
 CREATE TABLE allocation (
     id               uuid PRIMARY KEY DEFAULT uuidv7(),
     number           text NOT NULL UNIQUE,

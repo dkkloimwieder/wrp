@@ -130,15 +130,19 @@ A separate dependency graph follows actual assignments, including old jobs. It c
 
 ### Database migrations
 
-- [0001](migrations/0001_wamn_base_standin.sql) creates the operational stand-ins and lookup rows.
-- [0002](migrations/0002_wamn_mrp.sql) adds calendars, policies, sources, forecasts, planning control, commitments, runs and output tables. It protects the output of finished runs.
-- [0003](migrations/0003_simulation_and_planning_timezone.sql) adds `completed`, stores the planning timezone and names the release status constraints.
-- [0004](migrations/0004_mrp_run_transitions.sql) prevents changes to run kind and reopening of finished runs. A published run can only become `superseded`.
-- [0005](migrations/0005_planning_sites.sql) requires planning records to reference sites, including both ends of a transfer.
-- [0006](migrations/0006_frozen_order_types.sql) requires the frozen fields of proposals and commitments to match the order type. Purchases need a vendor, work orders need a manufacturing revision and transfers need a distinct origin site.
-- [0007](migrations/0007_output_insert_guards.sql) locks each distinct run once per output insert statement in ascending ID order. Updates and deletes keep their row guards.
-- [0008](migrations/0008_immediate_output_foreign_keys.sql) makes the six output foreign keys that include the run ID immediate again.
+- [0001](migrations/0001_wamn_base_standin.sql) creates the base catalog stand-ins and lookup rows for MRP.
+- [0002](migrations/0002_wamn_mrp.sql) creates the MRP tables and protects the output of finished runs.
+- [0003](migrations/0003_sched_base_standin.sql) adds the base catalog stand-ins for scheduling, including employees, equipment, assignments and production records.
+- [0004](migrations/0004_wamn_sched.sql) creates the scheduling tables for resources, calendars, runs and results. It protects the output of finished runs.
 
+Migration 0002 requires planning records to reference sites, including both ends of a transfer.
+The frozen fields on proposals and commitments must match the order type.
+Purchases need a vendor, work orders need a manufacturing revision and transfers need a distinct origin site.
+A run cannot switch between simulation and authoritative mode.
+A finished run cannot reopen. A published run can only become `superseded`.
+
+When a statement inserts MRP output, the guard locks each run once in ascending ID order.
+Row guards protect updates and deletes.
 If an insert names a missing run, PostgreSQL reports `23503` at the end of the statement.
 If the run exists and its status differs from `running`, the insert guard reports `MR001`.
 PostgreSQL rejects deletion of a referenced run immediately.
@@ -300,14 +304,14 @@ The benchmark creates a scratch database on the server in `DATABASE_URL`. The da
 DATABASE_URL=postgres://wamn:wamn@127.0.0.1:55432/wamn cargo bench -p wamn-mrp --bench pipeline --features test-util
 ```
 
-The benchmark applies migrations 0001 through 0008 and loads 500 product families with bulk SQL.
+The benchmark applies migrations 0001 through 0004 and loads 500 product families with bulk SQL.
 Each family has three item levels, a purchase order, a work order, ten sales lines and five forecast buckets.
 The depot buys material and sends it to the plant. The two sites use different work calendars.
 For a smaller workload, set `MRP_BENCH_FAMILIES=50` before the command.
 
 After one warm-up run, the benchmark alternates between runs with and without the four statement-level insert guards.
 It drops and restores the guards only in the scratch database and drops that database at the end.
-Both variants keep the immediate foreign key checks from migration 0008.
+Both variants keep the immediate foreign key checks from migration 0002.
 The timers exclude setup, admission and changes to the guards.
 
 The machine used an Intel Core i7-1185G7 at 3.00 GHz, 60 GiB of memory, Rust 1.100.1 and PostgreSQL 19.0 in Docker.
@@ -342,7 +346,7 @@ Shared across runs: mrp_planning_control=1 mrp_commitment=0 mrp_commitment_line=
 
 ### Final correction round
 
-1. Output references. Migration 0008 restores `NOT DEFERRABLE` on the six foreign keys from migration 0007. It keeps `RESTRICT` and the statement-level insert guards. A missing run gives `23503`. An existing run outside the `running` state gives `MR001`.
+1. Output references. Migration 0002 uses `NOT DEFERRABLE` and `RESTRICT` on the six output foreign keys that include the run ID. PostgreSQL checks these keys before the statement-level insert guards run. A missing run gives `23503`. An existing run outside the `running` state gives `MR001`.
 2. Production time. A manual or converted work order with zero built quantity and no material consumption counts as unstarted. It keeps the full known production interval. After progress, the planner counts working days from the later of planned start and Day 0 to planned end. Unknown durations stay unknown.
 3. Material issues. A plant can issue all gross input before it finishes production. The remaining input then equals zero. Record any extra requirement explicitly. The planner never rebuilds existing work order inputs from the BOM or infers consumption from remaining output.
 4. Acceptance. Default 37 allows first acceptance from the current published snapshot without live demand revalidation. A retry returns the same commitment, even after a newer publication.
@@ -428,7 +432,7 @@ These differences apply to the local schema. The WAMN module needs an explicit m
 | No. | Default | Behavior | Affects |
 | ---: | --- | --- | --- |
 | 20 | Open status | Four extra `open` flags cover purchase releases, sales releases, work operations and work operation lines. Releases also use `closed`, and cancelled releases carry neither flag. | quantities, coverage, allocation |
-| 36b | Migration 0003 | The migration adds `completed`, stores `planning_timezone` on planning control and names the constraints on release status flags. Historical runs keep their dates without a timezone field. | dates, commitments |
+| 36b | Migrations 0001 and 0002 | Migration 0001 names the constraints on release status flags. Migration 0002 uses `completed` for successful simulations and stores `planning_timezone` on planning control. Historical runs keep their dates without a timezone field. | dates, commitments |
 
 ## WAMN adaptation notes
 
