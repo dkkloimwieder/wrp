@@ -111,10 +111,6 @@ pub(crate) struct Baseline {
 /// # Errors
 ///
 /// Return an error for unrepresentable arithmetic.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "finite dispatch calls baselines in P2")
-)]
 pub(crate) fn baselines<'v>(
     view: &'v Validated<'_>,
     config: &ScheduleConfig,
