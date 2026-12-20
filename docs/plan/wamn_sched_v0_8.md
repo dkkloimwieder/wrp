@@ -128,7 +128,7 @@ into UTC [start_s, end_s) intervals      SchedError>                      explic
 
       * `days >= 1`: let `k_next = k_max.checked_sub(days - 1)?`; let `t = min(succ_start_s, table[k_next].day_start_s - 1)`; return `Some(t)` if `t >= 0`, else `None`.
 
-    * **Handling `None` from `invert_lag`:** When `invert_lag` returns `None` (meaning no finish time `t >= 0` can satisfy the successor), clamp that edge's target to `SchedTime(0)`. Thus `latest_finish_s` becomes `SchedTime(0)` (and `latest_start_s = SchedTime(0)`), any scheduled operation with `end_s > 0` has `tardiness_seconds = end_s.0 as u64`, and backward placement falls back to the Pass 1 forward window.
+    * **Handling `None` from `invert_lag`:** When `invert_lag` returns `None` (meaning no finish time `t >= 0` can satisfy the successor), clamp that edge's target to `SchedTime(0)`. Thus `latest_finish_s` becomes the earlier of `order.due_s` and `SchedTime(0)` (and `latest_start_s = SchedTime(0)`), any scheduled operation with `end_s > latest_finish_s` has `tardiness_seconds = end_s - latest_finish_s`, and backward placement falls back to the Pass 1 forward window.
 
 * **`earliest_allowed_start(op)`:**
   
