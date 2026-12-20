@@ -219,35 +219,68 @@ CREATE TABLE sched_planning_control (
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE
 );
 
-CREATE TABLE sched_run_work_order_input (
+CREATE TABLE sched_order (
+    id                      uuid PRIMARY KEY,
     sched_run_id            uuid NOT NULL REFERENCES sched_run(id)
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
-    work_order_id           uuid NOT NULL REFERENCES work_order(id),
+    work_order_id           uuid REFERENCES work_order(id),
+    firm_planned_order_id   uuid REFERENCES mrp_firm_planned_order(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    planned_order_id        uuid REFERENCES mrp_planned_order(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    durable_key             text NOT NULL,
+    item_id                 uuid NOT NULL REFERENCES item(id),
+    site_location_id        uuid NOT NULL,
+    qty                     numeric(18, 6) NOT NULL CHECK (qty >= 0),
+    priority                integer NOT NULL,
+    due_at                  timestamptz NOT NULL,
+    earliest_start_at       timestamptz,
     captured_updated_at     timestamptz, -- nullable on 0001 stand-in
-    captured_status_id      integer NOT NULL,
-    captured_quantity       numeric(18, 6) NOT NULL,
-    captured_built_quantity numeric(18, 6) NOT NULL,
-    captured_ops_hash       text NOT NULL,
-    captured_exec_count     integer NOT NULL,
-    PRIMARY KEY (sched_run_id, work_order_id)
+    captured_status_id      integer,
+    captured_quantity       numeric(18, 6),
+    captured_built_quantity numeric(18, 6),
+    captured_ops_hash       text,
+    captured_exec_count     integer,
+    FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
+    CONSTRAINT sched_order_source CHECK (
+        num_nonnulls(work_order_id, firm_planned_order_id, planned_order_id) = 1
+    ),
+    CONSTRAINT sched_order_capture CHECK (
+        (work_order_id IS NOT NULL AND captured_status_id IS NOT NULL
+            AND captured_quantity IS NOT NULL AND captured_built_quantity IS NOT NULL
+            AND captured_ops_hash IS NOT NULL AND captured_exec_count IS NOT NULL)
+        OR (work_order_id IS NULL AND captured_updated_at IS NULL AND captured_status_id IS NULL
+            AND captured_quantity IS NULL AND captured_built_quantity IS NULL
+            AND captured_ops_hash IS NULL AND captured_exec_count IS NULL)
+    ),
+    UNIQUE (sched_run_id, id),
+    UNIQUE (sched_run_id, work_order_id),
+    UNIQUE (sched_run_id, firm_planned_order_id),
+    UNIQUE (sched_run_id, planned_order_id)
 );
 
 CREATE TABLE sched_operation_schedule (
-    id                 uuid PRIMARY KEY,
-    sched_run_id       uuid NOT NULL REFERENCES sched_run(id)
+    id                      uuid PRIMARY KEY,
+    sched_run_id            uuid NOT NULL REFERENCES sched_run(id)
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
-    order_type         text NOT NULL CHECK (order_type IN ('work_order', 'firm_planned_order', 'planned_order', 'what_if')),
-    order_id           uuid NOT NULL,
-    operation_id       uuid NOT NULL,
-    scheduled_start_at timestamptz,
-    scheduled_end_at   timestamptz,
-    setup_s            integer NOT NULL DEFAULT 0 CHECK (setup_s >= 0),
-    run_s              integer NOT NULL DEFAULT 0 CHECK (run_s >= 0),
-    late_s             bigint NOT NULL DEFAULT 0 CHECK (late_s >= 0),
-    status             text NOT NULL CHECK (status IN ('scheduled', 'locked', 'unscheduled')),
-    status_reason      text,
+    sched_order_id          uuid NOT NULL,
+    line_number             integer NOT NULL,
+    work_order_operation_id uuid REFERENCES work_order_operation(id),
+    bom_operation_id        uuid REFERENCES bom_operation(id),
+    scheduled_start_at      timestamptz,
+    scheduled_end_at        timestamptz,
+    setup_s                 integer NOT NULL DEFAULT 0 CHECK (setup_s >= 0),
+    run_s                   integer NOT NULL DEFAULT 0 CHECK (run_s >= 0),
+    late_s                  bigint NOT NULL DEFAULT 0 CHECK (late_s >= 0),
+    status                  text NOT NULL CHECK (status IN ('scheduled', 'locked', 'unscheduled')),
+    status_reason           text,
     UNIQUE (sched_run_id, id),
-    UNIQUE (sched_run_id, order_type, order_id, operation_id)
+    UNIQUE (sched_order_id, line_number),
+    CONSTRAINT sched_operation_schedule_source CHECK (
+        (work_order_operation_id IS NULL) <> (bom_operation_id IS NULL)
+    ),
+    FOREIGN KEY (sched_run_id, sched_order_id) REFERENCES sched_order(sched_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE
 );
 
 CREATE TABLE sched_resource_booking (
@@ -292,27 +325,27 @@ CREATE TABLE sched_capacity_load_capability (
 );
 
 CREATE TABLE sched_exception_message (
-    id             uuid PRIMARY KEY,
-    sched_run_id   uuid NOT NULL REFERENCES sched_run(id)
+    id                    uuid PRIMARY KEY,
+    sched_run_id          uuid NOT NULL REFERENCES sched_run(id)
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
-    order_type     text,
-    order_id       uuid,
-    operation_id   uuid,
-    resource_id    uuid REFERENCES sched_resource(id),
-    group_id       uuid REFERENCES sched_resource_group(id),
-    exception_type text NOT NULL CHECK (exception_type IN (
-                       'past_due_start', 'insufficient_lead_time', 'material_delayed',
-                       'material_unavailable', 'predecessor_delayed', 'predecessor_unscheduled',
-                       'capacity_constrained', 'locked_overlap', 'locked_precedence_violation',
-                       'locked_material_violation', 'locked_capability_violation', 'locked_late',
-                       'no_qualified_resource', 'no_fit_in_horizon', 'capacity_overload',
-                       'late_finish'
-                   )),
-    reason         text NOT NULL,
-    occur_at       timestamptz,
-    CHECK (resource_id IS NULL OR group_id IS NULL)
+    operation_schedule_id uuid,
+    resource_id           uuid REFERENCES sched_resource(id),
+    group_id              uuid REFERENCES sched_resource_group(id),
+    exception_type        text NOT NULL CHECK (exception_type IN (
+                              'past_due_start', 'insufficient_lead_time', 'material_delayed',
+                              'material_unavailable', 'predecessor_delayed', 'predecessor_unscheduled',
+                              'capacity_constrained', 'locked_overlap', 'locked_precedence_violation',
+                              'locked_material_violation', 'locked_capability_violation', 'locked_late',
+                              'no_qualified_resource', 'no_fit_in_horizon', 'capacity_overload',
+                              'late_finish'
+                          )),
+    reason                text NOT NULL,
+    occur_at              timestamptz,
+    CHECK (resource_id IS NULL OR group_id IS NULL),
+    FOREIGN KEY (sched_run_id, operation_schedule_id) REFERENCES sched_operation_schedule(sched_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE
 );
-CREATE INDEX sched_exception_message_run_idx ON sched_exception_message (sched_run_id);
+CREATE INDEX sched_exception_message_run_idx ON sched_exception_message (sched_run_id, operation_schedule_id);
 
 CREATE TABLE sched_assignment_record (
     sched_run_id                       uuid NOT NULL REFERENCES sched_run(id)
@@ -428,11 +461,11 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER sched_run_work_order_input_write_guard
-    BEFORE UPDATE OR DELETE ON sched_run_work_order_input
+CREATE TRIGGER sched_order_write_guard
+    BEFORE UPDATE OR DELETE ON sched_order
     FOR EACH ROW EXECUTE FUNCTION guard_sched_output();
-CREATE TRIGGER sched_run_work_order_input_insert_guard
-    AFTER INSERT ON sched_run_work_order_input REFERENCING NEW TABLE AS inserted
+CREATE TRIGGER sched_order_insert_guard
+    AFTER INSERT ON sched_order REFERENCING NEW TABLE AS inserted
     FOR EACH STATEMENT EXECUTE FUNCTION guard_sched_output();
 
 CREATE TRIGGER sched_operation_schedule_write_guard

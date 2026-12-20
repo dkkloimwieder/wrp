@@ -2649,7 +2649,7 @@ mod tests {
         r.operations.clear();
         r.bookings.clear();
         for id in ["z", "a"] {
-            s.orders[1].order_ref = crate::OrderRef::WhatIf(ExtKey(id.into()));
+            s.orders[1].order_ref = crate::OrderRef::WorkOrder(ExtKey(id.into()));
             let err = verify_schedule(&s, &r).unwrap_err();
             assert!(err.is_invalid_snapshot(), "{err}");
         }
@@ -2667,7 +2667,7 @@ mod tests {
         s.config.horizon_end_at = SchedTime(20);
         s.orders[1].operations[0].lock = Some(in_progress(&ExtKey("unknown".into()), 0, 0));
         for id in ["z", "a"] {
-            s.orders[1].order_ref = crate::OrderRef::WhatIf(ExtKey(id.into()));
+            s.orders[1].order_ref = crate::OrderRef::WorkOrder(ExtKey(id.into()));
             let err = verify_schedule(&s, &r).unwrap_err();
             assert!(err.is_missing_reference(), "{err}");
         }
@@ -3000,7 +3000,7 @@ mod tests {
         let (mut s, mut r) = released_operation(None, 3, 0, 3);
         s.config.capacity_mode = CapacityMode::Finite;
         let mut other = s.orders[0].clone();
-        other.order_ref = crate::OrderRef::WhatIf(ExtKey("second".into()));
+        other.order_ref = crate::OrderRef::WorkOrder(ExtKey("second".into()));
         other.durable_key = "second".into();
         let key = op_key(&other.order_ref, "cut");
         s.orders.push(other);

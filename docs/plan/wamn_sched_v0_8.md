@@ -14,7 +14,7 @@ wamn-sched (PostgreSQL)               sched-core (zero DB / zero TZ)      wamn-s
 REPEATABLE READ READ ONLY tx     ──►  schedule(&SchedulingSnapshot)  ──►  READ COMMITTED tx
 Expand local shifts/DST/cutoffs       -> Result<SchedulingResult,         Write immutable sched_* rows;
 into UTC [start_at, end_at) intervals      SchedError>                      explicit apply_schedule (WO dates)
-(From MRP run + WOs, or standalone)   verify_schedule(&snap, &res)        & assign_schedule (assignments)
+(Work orders, optional MRP run)       verify_schedule(&snap, &res)        & assign_schedule (assignments)
 
 ```
 
@@ -26,7 +26,7 @@ into UTC [start_at, end_at) intervals      SchedError>                      expl
 
 * **Single Planning Timezone:** `wamn-sched` always reads `mrp_planning_control.planning_timezone` and snapshots `planning_timezone` onto each `sched_run` for provenance.
 
-* **Standalone or MRP-Fed:** `sched-core` schedules any normalized `SchedOrder`—whether originating from a firm `work_order`, an advisory `mrp_firm_planned_order`, an advisory `mrp_planned_order`, or a standalone `what_if` order with no prior MRP run.
+* **Order sources.** A run can schedule work orders without an MRP run. With an MRP run, it can also schedule firm planned orders and unclaimed planned orders. Both types of planned order are advisory.
 
 * **Deterministic Business-Result Equivalence:** Given equivalent normalized inputs (regardless of input row ordering or database UUIDs), `sched-core` produces identical start/end timestamps, resource assignments, changeover durations, load profiles, and exceptions in defined UUID-independent canonical sort orders.
 
@@ -50,7 +50,7 @@ into UTC [start_at, end_at) intervals      SchedError>                      expl
 
 3. **Two-Step Write-Back (`apply_schedule`** $\to$ **`assign_schedule`):**
 
-   * **`apply_schedule(sched_run_id, strict: bool)`:** Locks `sched_planning_control` and affected `work_order` / `work_order_operation` rows in canonical UUID order; verifies the run is the authoritative finite run (`status = 'published'`, `capacity_mode = 'finite'`); compares target work orders against `sched_run_work_order_input` baselines. By default (`strict = false`), drifted work orders and work orders with any unscheduled operation are **skipped and reported** in `ApplySummary`; when `strict = true`, any drifted work order rejects the entire apply. Writes `planned_start_at` / `planned_end_at` back to eligible firm `work_order` and `work_order_operation` rows, sets `sched_planning_control.applied_run_id`, and supersedes only the prior `applied_run_id` (a mere `publish` never supersedes `applied_run_id`). `mrp_planned_order` and `mrp_firm_planned_order` schedules are **advisory only**.
+   * **`apply_schedule(sched_run_id, strict: bool)`** locks `sched_planning_control` and the affected `work_order` and `work_order_operation` rows in canonical UUID order. It verifies that the run is the authoritative finite run (`status = 'published'`, `capacity_mode = 'finite'`). It compares each work order with the `captured_*` values in its `sched_order` row. By default, it skips changed orders and orders with any unscheduled operation and reports them in `ApplySummary`. With `strict = true`, any changed order rejects the whole apply. For eligible work orders, it writes `planned_start_at` and `planned_end_at` to the order and its operations. It sets `sched_planning_control.applied_run_id` and supersedes only the previously applied run. Publishing alone never supersedes the applied run. Schedules for `mrp_planned_order` and `mrp_firm_planned_order` remain advisory.
 
    * **`assign_schedule(sched_run_id, scope)`:** Operates strictly against `sched_planning_control.applied_run_id`. Idempotent via `sched_assignment_record (UNIQUE (sched_run_id, work_order_operation_id))`. `production_assignment_operation` stores the operation envelope (`planned_start_at`, `planned_end_at`, primary work center, `_employee`, `_equipment`), while per-shift segments and non-equipment resources remain authoritative in `sched_resource_booking`.
 
@@ -204,7 +204,6 @@ pub enum OrderRef {
     WorkOrder(ExtKey),
     FirmPlannedOrder(ExtKey),
     PlannedOrder(ExtKey),
-    WhatIf(ExtKey),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -988,38 +987,86 @@ ALTER TABLE sched_planning_control
     ADD CONSTRAINT sched_control_auth_run_fk    FOREIGN KEY (authoritative_run_id) REFERENCES sched_run(id),
     ADD CONSTRAINT sched_control_applied_run_fk FOREIGN KEY (applied_run_id)       REFERENCES sched_run(id);
 
-CREATE TABLE sched_run_work_order_input (
-    sched_run_id            uuid NOT NULL REFERENCES sched_run(id),
-    work_order_id           uuid NOT NULL REFERENCES work_order(id),
+```
+
+### Orders and results
+
+The results transaction writes one `sched_order` row per snapshot order, even when the order has no operations. The row stores the source key and the values the scheduler saw. The `qty` column holds `SchedOrder.quantity`. Only work orders have captured inputs. The stand-in leaves `captured_updated_at` null. The same insert and row guards protect orders and the other results once the run finishes.
+
+Each operation points to an order of the same run and uses its line number from the snapshot. Work orders use `work_order_operation_id`. Both types of planned order use `bom_operation_id`. An exception about an operation points to its schedule in the same run. A capacity overload has no operation.
+
+Persistence rejects a work order without its captured input, an input without its work order, an operation absent from the snapshot, or a message that names an order without an operation. If a source row disappears before the transaction writes the results, the foreign key fails and the transaction rolls back.
+
+```sql
+CREATE TABLE sched_order (
+    id                      uuid PRIMARY KEY,
+    sched_run_id            uuid NOT NULL REFERENCES sched_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    work_order_id           uuid REFERENCES work_order(id),
+    firm_planned_order_id   uuid REFERENCES mrp_firm_planned_order(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    planned_order_id        uuid REFERENCES mrp_planned_order(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    durable_key             text NOT NULL,
+    item_id                 uuid NOT NULL REFERENCES item(id),
+    site_location_id        uuid NOT NULL,
+    qty                     numeric(18, 6) NOT NULL CHECK (qty >= 0),
+    priority                integer NOT NULL,
+    due_at                  timestamptz NOT NULL,
+    earliest_start_at       timestamptz,
     captured_updated_at     timestamptz, -- nullable on 0001 stand-in
-    captured_status_id      integer NOT NULL,
-    captured_quantity       numeric(18, 6) NOT NULL,
-    captured_built_quantity numeric(18, 6) NOT NULL,
-    captured_ops_hash       text NOT NULL,
-    captured_exec_count     integer NOT NULL,
-    PRIMARY KEY (sched_run_id, work_order_id)
+    captured_status_id      integer,
+    captured_quantity       numeric(18, 6),
+    captured_built_quantity numeric(18, 6),
+    captured_ops_hash       text,
+    captured_exec_count     integer,
+    FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
+    CONSTRAINT sched_order_source CHECK (
+        num_nonnulls(work_order_id, firm_planned_order_id, planned_order_id) = 1
+    ),
+    CONSTRAINT sched_order_capture CHECK (
+        (work_order_id IS NOT NULL AND captured_status_id IS NOT NULL
+            AND captured_quantity IS NOT NULL AND captured_built_quantity IS NOT NULL
+            AND captured_ops_hash IS NOT NULL AND captured_exec_count IS NOT NULL)
+        OR (work_order_id IS NULL AND captured_updated_at IS NULL AND captured_status_id IS NULL
+            AND captured_quantity IS NULL AND captured_built_quantity IS NULL
+            AND captured_ops_hash IS NULL AND captured_exec_count IS NULL)
+    ),
+    UNIQUE (sched_run_id, id),
+    UNIQUE (sched_run_id, work_order_id),
+    UNIQUE (sched_run_id, firm_planned_order_id),
+    UNIQUE (sched_run_id, planned_order_id)
 );
 
 CREATE TABLE sched_operation_schedule (
-    id                 uuid PRIMARY KEY,
-    sched_run_id       uuid NOT NULL REFERENCES sched_run(id),
-    order_type         text NOT NULL CHECK (order_type IN ('work_order', 'firm_planned_order', 'planned_order', 'what_if')),
-    order_id           uuid NOT NULL,
-    operation_id       uuid NOT NULL,
-    scheduled_start_at timestamptz,
-    scheduled_end_at   timestamptz,
-    setup_s            integer NOT NULL DEFAULT 0 CHECK (setup_s >= 0),
-    run_s              integer NOT NULL DEFAULT 0 CHECK (run_s >= 0),
-    late_s             bigint NOT NULL DEFAULT 0 CHECK (late_s >= 0),
-    status             text NOT NULL CHECK (status IN ('scheduled', 'locked', 'unscheduled')),
-    status_reason      text,
-    UNIQUE (sched_run_id, order_type, order_id, operation_id)
+    id                      uuid PRIMARY KEY,
+    sched_run_id            uuid NOT NULL REFERENCES sched_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    sched_order_id          uuid NOT NULL,
+    line_number             integer NOT NULL,
+    work_order_operation_id uuid REFERENCES work_order_operation(id),
+    bom_operation_id        uuid REFERENCES bom_operation(id),
+    scheduled_start_at      timestamptz,
+    scheduled_end_at        timestamptz,
+    setup_s                 integer NOT NULL DEFAULT 0 CHECK (setup_s >= 0),
+    run_s                   integer NOT NULL DEFAULT 0 CHECK (run_s >= 0),
+    late_s                  bigint NOT NULL DEFAULT 0 CHECK (late_s >= 0),
+    status                  text NOT NULL CHECK (status IN ('scheduled', 'locked', 'unscheduled')),
+    status_reason           text,
+    UNIQUE (sched_run_id, id),
+    UNIQUE (sched_order_id, line_number),
+    CONSTRAINT sched_operation_schedule_source CHECK (
+        (work_order_operation_id IS NULL) <> (bom_operation_id IS NULL)
+    ),
+    FOREIGN KEY (sched_run_id, sched_order_id) REFERENCES sched_order(sched_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE
 );
 
 CREATE TABLE sched_resource_booking (
     id                    uuid PRIMARY KEY,
-    sched_run_id          uuid NOT NULL REFERENCES sched_run(id),
-    operation_schedule_id uuid NOT NULL REFERENCES sched_operation_schedule(id),
+    sched_run_id          uuid NOT NULL REFERENCES sched_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    operation_schedule_id uuid NOT NULL,
     req_line_number       integer NOT NULL,
     resource_id           uuid REFERENCES sched_resource(id),
     group_id              uuid REFERENCES sched_resource_group(id),
@@ -1028,12 +1075,16 @@ CREATE TABLE sched_resource_booking (
     segment_start_at      timestamptz NOT NULL,
     segment_end_at        timestamptz NOT NULL,
     CHECK ((resource_id IS NULL) <> (group_id IS NULL)),
-    CHECK (segment_end_at > segment_start_at)
+    CHECK (segment_end_at > segment_start_at),
+    FOREIGN KEY (sched_run_id, operation_schedule_id) REFERENCES sched_operation_schedule(sched_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE
 );
+CREATE INDEX sched_resource_booking_run_idx ON sched_resource_booking (sched_run_id);
 
 CREATE TABLE sched_capacity_load (
     id              uuid PRIMARY KEY,
-    sched_run_id    uuid NOT NULL REFERENCES sched_run(id),
+    sched_run_id    uuid NOT NULL REFERENCES sched_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     resource_id     uuid REFERENCES sched_resource(id),
     group_id        uuid REFERENCES sched_resource_group(id),
     bucket_start_at timestamptz NOT NULL,
@@ -1043,33 +1094,37 @@ CREATE TABLE sched_capacity_load (
     CHECK ((resource_id IS NULL) <> (group_id IS NULL)),
     CHECK (bucket_end_at > bucket_start_at)
 );
+CREATE INDEX sched_capacity_load_run_idx ON sched_capacity_load (sched_run_id);
 
 CREATE TABLE sched_capacity_load_capability (
-    capacity_load_id uuid NOT NULL REFERENCES sched_capacity_load(id),
+    capacity_load_id uuid NOT NULL REFERENCES sched_capacity_load(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     capability_id    uuid NOT NULL REFERENCES sched_capability(id),
     PRIMARY KEY (capacity_load_id, capability_id)
 );
 
 CREATE TABLE sched_exception_message (
-    id             uuid PRIMARY KEY,
-    sched_run_id   uuid NOT NULL REFERENCES sched_run(id),
-    order_type     text,
-    order_id       uuid,
-    operation_id   uuid,
-    resource_id    uuid REFERENCES sched_resource(id),
-    group_id       uuid REFERENCES sched_resource_group(id),
-    exception_type text NOT NULL CHECK (exception_type IN (
-                       'past_due_start', 'insufficient_lead_time', 'material_delayed',
-                       'material_unavailable', 'predecessor_delayed', 'predecessor_unscheduled',
-                       'capacity_constrained', 'locked_overlap', 'locked_precedence_violation',
-                       'locked_material_violation', 'locked_capability_violation', 'locked_late',
-                       'no_qualified_resource', 'no_fit_in_horizon', 'capacity_overload',
-                       'late_finish'
-                   )),
-    reason         text NOT NULL,
-    occur_at       timestamptz, -- Time of the exception (§3.3), NULL if it has none
-    CHECK (resource_id IS NULL OR group_id IS NULL)
+    id                    uuid PRIMARY KEY,
+    sched_run_id          uuid NOT NULL REFERENCES sched_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    operation_schedule_id uuid,
+    resource_id           uuid REFERENCES sched_resource(id),
+    group_id              uuid REFERENCES sched_resource_group(id),
+    exception_type        text NOT NULL CHECK (exception_type IN (
+                              'past_due_start', 'insufficient_lead_time', 'material_delayed',
+                              'material_unavailable', 'predecessor_delayed', 'predecessor_unscheduled',
+                              'capacity_constrained', 'locked_overlap', 'locked_precedence_violation',
+                              'locked_material_violation', 'locked_capability_violation', 'locked_late',
+                              'no_qualified_resource', 'no_fit_in_horizon', 'capacity_overload',
+                              'late_finish'
+                          )),
+    reason                text NOT NULL,
+    occur_at              timestamptz,
+    CHECK (resource_id IS NULL OR group_id IS NULL),
+    FOREIGN KEY (sched_run_id, operation_schedule_id) REFERENCES sched_operation_schedule(sched_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE
 );
+CREATE INDEX sched_exception_message_run_idx ON sched_exception_message (sched_run_id, operation_schedule_id);
 
 CREATE TABLE sched_assignment_record (
     sched_run_id                       uuid NOT NULL REFERENCES sched_run(id),
@@ -1129,6 +1184,8 @@ CREATE TABLE sched_assignment_record (
   13. Closed-loop DB test (`wamn-mrp run` $\to$ `wamn-sched run` $\to$ `apply_schedule` $\to$ `assign_schedule` $\to$ `wamn-mrp run`), including drift skip-and-report vs. `strict: true` rejection and `applied_run_id` preservation on mere `publish`.
 
   14. Input-shuffle & UUID-replacement determinism across orders, resources, groups, capabilities, and matrix rows verifying exact canonical sort orders.
+
+  15. Read back orders, operations, bookings, loads and messages for all three order sources. Compare the stored rows with the snapshot and `SchedulingResult`. Include an order with no operations. Check that the database rejects missing parents, links to another run, duplicate sources and lines, invalid captured inputs and changes to finished runs. Reject a message that names an order without an operation.
 
 ## 7. `sched-core` Crate Layout & Error Contract
 

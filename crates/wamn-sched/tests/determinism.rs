@@ -178,7 +178,13 @@ async fn business_view(
         },
     };
     let result = wamn_sched::run(pool, &options).await?;
-    assert_eq!(result.counts.work_orders, 4);
+    assert_eq!(result.counts.orders, 6);
+    let captured: i64 =
+        sqlx::query_scalar("SELECT count(work_order_id) FROM sched_order WHERE sched_run_id = $1")
+            .bind(result.run_id)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(captured, 4);
     assert_eq!(result.counts.operations, 6);
     if capacity_mode == CapacityMode::Finite {
         assert_eq!(result.counts.bookings, 5);
@@ -188,8 +194,9 @@ async fn business_view(
              JOIN sched_operation_schedule o ON o.id = b.operation_schedule_id
              JOIN sched_resource r ON r.id = b.resource_id
              JOIN sched_resource_group_member m ON m.resource_id = r.id
-             LEFT JOIN work_order w ON w.id = o.order_id
-             LEFT JOIN mrp_planned_order p ON p.id = o.order_id
+             JOIN sched_order s ON s.id = o.sched_order_id
+             LEFT JOIN work_order w ON w.id = s.work_order_id
+             LEFT JOIN mrp_planned_order p ON p.id = s.planned_order_id
              LEFT JOIN item i ON i.id = p.item_id
              WHERE b.sched_run_id = $1 ORDER BY b.segment_start_at, r.code",
         )
@@ -209,6 +216,8 @@ async fn business_view(
     }
     let keys: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT id, number FROM work_order
+         UNION ALL SELECT id, number FROM item
+         UNION ALL SELECT id, number FROM location
          UNION ALL SELECT id, number FROM work_order_operation
          UNION ALL SELECT id, number FROM bom_operation
          UNION ALL SELECT id, code FROM sched_resource
@@ -221,13 +230,17 @@ async fn business_view(
     .fetch_all(pool)
     .await?;
     let mut rows: Vec<String> = sqlx::query_scalar(
-        "WITH outputs(sequence_id, data) AS (
-         SELECT o.id, 'operation ' || (to_jsonb(o) - 'id' - 'sched_run_id')::text
-         FROM sched_operation_schedule o WHERE o.sched_run_id = $1
+        "WITH operations AS (
+             SELECT o.*, jsonb_build_object('order', s.durable_key, 'line', o.line_number) AS op_key
+             FROM sched_operation_schedule o JOIN sched_order s ON s.id = o.sched_order_id
+             WHERE o.sched_run_id = $1
+         ), outputs(sequence_id, data) AS (
+         SELECT o.id, 'operation ' || (to_jsonb(o) - 'id' - 'sched_run_id' - 'sched_order_id')::text
+         FROM operations o
          UNION ALL
          SELECT b.id, 'booking ' || (to_jsonb(b) - 'id' - 'sched_run_id' - 'operation_schedule_id'
-             || jsonb_build_object('order', o.order_id, 'operation', o.operation_id))::text
-         FROM sched_resource_booking b JOIN sched_operation_schedule o ON o.id = b.operation_schedule_id
+             || o.op_key)::text
+         FROM sched_resource_booking b JOIN operations o ON o.id = b.operation_schedule_id
          WHERE b.sched_run_id = $1
          UNION ALL
          SELECT l.id, 'load ' || (to_jsonb(l) - 'id' - 'sched_run_id' || jsonb_build_object('capabilities',
@@ -236,11 +249,13 @@ async fn business_view(
                    WHERE lc.capacity_load_id = l.id ORDER BY c.code)))::text
          FROM sched_capacity_load l WHERE l.sched_run_id = $1
          UNION ALL
-         SELECT e.id, 'exception ' || (to_jsonb(e) - 'id' - 'sched_run_id')::text FROM sched_exception_message e
+         SELECT e.id, 'exception ' || (to_jsonb(e) - 'id' - 'sched_run_id' - 'operation_schedule_id'
+             || jsonb_build_object('op_key', o.op_key))::text
+         FROM sched_exception_message e LEFT JOIN operations o ON o.id = e.operation_schedule_id
          WHERE e.sched_run_id = $1
          UNION ALL
-         SELECT NULL, 'input ' || w.number || (to_jsonb(i) - 'sched_run_id' - 'captured_ops_hash')::text
-         FROM sched_run_work_order_input i JOIN work_order w ON w.id = i.work_order_id
+         SELECT NULL, 'order ' || i.durable_key || (to_jsonb(i) - 'id' - 'sched_run_id' - 'captured_ops_hash')::text
+         FROM sched_order i
          WHERE i.sched_run_id = $1
          ) SELECT data FROM outputs ORDER BY sequence_id, data",
     )

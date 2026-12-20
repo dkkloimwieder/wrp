@@ -247,14 +247,14 @@ impl SnapshotBuilder {
         key(name)
     }
 
-    /// Adds a one-unit what-if order with the supplied routing and due time.
+    /// Adds a one-unit work order with the supplied routing and due time.
     pub fn order(
         &mut self,
         name: &str,
         due_at: i64,
         operations: impl IntoIterator<Item = SchedOperation>,
     ) -> OrderRef {
-        let order_ref = OrderRef::WhatIf(key(name));
+        let order_ref = OrderRef::WorkOrder(key(name));
         self.snapshot.orders.push(SchedOrder {
             order_ref: order_ref.clone(),
             durable_key: name.to_owned(),

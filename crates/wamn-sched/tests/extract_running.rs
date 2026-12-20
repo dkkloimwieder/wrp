@@ -267,7 +267,7 @@ async fn short_horizon_fails_without_rows_and_one_more_second_fits(pool: PgPool)
     );
     let count: i64 = sqlx::query_scalar(
         "SELECT
-        (SELECT count(*) FROM sched_run_work_order_input) +
+        (SELECT count(*) FROM sched_order) +
         (SELECT count(*) FROM sched_operation_schedule) +
         (SELECT count(*) FROM sched_resource_booking) +
         (SELECT count(*) FROM sched_capacity_load) +

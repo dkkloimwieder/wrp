@@ -43,11 +43,6 @@ pub enum OrderRef {
         /// Planned order identifier.
         ExtKey,
     ),
-    /// A standalone simulation order.
-    WhatIf(
-        /// Simulation order identifier.
-        ExtKey,
-    ),
 }
 
 /// The identity of one operation within its order.

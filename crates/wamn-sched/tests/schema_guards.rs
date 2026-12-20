@@ -159,13 +159,17 @@ async fn completion_preserves_inputs_and_publication_freezes_metadata(pool: PgPo
 
 // Parents come before children. A second order and capability keep repeat inserts distinct.
 const OUTPUTS: [(&str, &str, &str); 6] = [
-    ("sched_run_work_order_input", "sched_run_id",
-     "INSERT INTO sched_run_work_order_input
-      SELECT r.id, w.id, NULL, w.status_id, w.quantity, w.built_quantity, 'hash', 0
+    ("sched_order", "sched_run_id",
+     "INSERT INTO sched_order
+        (id, sched_run_id, work_order_id, durable_key, item_id, site_location_id, qty, priority,
+         due_at, captured_status_id, captured_quantity, captured_built_quantity, captured_ops_hash, captured_exec_count)
+      SELECT uuidv7(), r.id, w.id, w.number, w.item_id, w.site_location_id, w.quantity, 0,
+             r.horizon_end_at, w.status_id, w.quantity, w.built_quantity, 'hash', 0
       FROM sched_run r CROSS JOIN work_order w WHERE w.number = 'test-A'"),
     ("sched_operation_schedule", "sched_run_id",
-     "INSERT INTO sched_operation_schedule (id, sched_run_id, order_type, order_id, operation_id, status)
-      SELECT uuidv7(), r.id, 'what_if', uuidv7(), uuidv7(), 'scheduled' FROM sched_run r"),
+     "INSERT INTO sched_operation_schedule (id, sched_run_id, sched_order_id, line_number, work_order_operation_id, status)
+      SELECT uuidv7(), r.id, s.id, o.line_number + (SELECT count(*) FROM sched_operation_schedule), o.id, 'scheduled'
+      FROM sched_run r CROSS JOIN sched_order s JOIN work_order_operation o USING (work_order_id)"),
     ("sched_resource_booking", "sched_run_id",
      "INSERT INTO sched_resource_booking (id, sched_run_id, operation_schedule_id, req_line_number, group_id,
                                            phase, segment_start_at, segment_end_at)
@@ -312,11 +316,12 @@ async fn result_references_are_immediate_and_restrict_parent_changes(pool: PgPoo
     let violations: Vec<String> = sqlx::query_scalar(
         "SELECT conname::text FROM pg_constraint
          WHERE contype = 'f' AND conrelid IN (
-             'sched_run_work_order_input'::regclass, 'sched_operation_schedule'::regclass,
+             'sched_order'::regclass, 'sched_operation_schedule'::regclass,
              'sched_resource_booking'::regclass, 'sched_capacity_load'::regclass,
              'sched_capacity_load_capability'::regclass, 'sched_exception_message'::regclass, 'sched_assignment_record'::regclass)
-         AND (condeferrable OR (confrelid IN ('sched_run'::regclass, 'sched_operation_schedule'::regclass,
-                                               'sched_capacity_load'::regclass)
+         AND (condeferrable OR (confrelid IN ('sched_run'::regclass, 'sched_order'::regclass, 'sched_operation_schedule'::regclass,
+                                               'sched_capacity_load'::regclass, 'mrp_planned_order'::regclass,
+                                               'mrp_firm_planned_order'::regclass)
                                 AND (confdeltype <> 'r' OR confupdtype <> 'r')))
          ORDER BY conname"
     ).fetch_all(&pool).await?;

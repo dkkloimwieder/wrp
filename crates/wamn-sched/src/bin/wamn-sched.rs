@@ -128,12 +128,12 @@ async fn main() -> Result<()> {
     );
     let counts = result.counts;
     println!(
-        "Operations {}  Bookings {}  Load rows {}  Exceptions {}  Work orders {}  Warnings {}",
+        "Operations {}  Bookings {}  Load rows {}  Exceptions {}  Orders {}  Warnings {}",
         counts.operations,
         counts.bookings,
         counts.load_rows,
         counts.exceptions,
-        counts.work_orders,
+        counts.orders,
         result.warnings.len()
     );
     for warning in result.warnings {

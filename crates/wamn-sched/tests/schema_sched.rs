@@ -1,7 +1,6 @@
-#[path = "../../wamn-mrp/tests/common/mod.rs"]
 mod common;
 
-use common::Fixture;
+use common::{Fixture, SchedFixture};
 use sqlx::{AssertSqlSafe, PgPool, Result};
 
 const CHECK: &str = "23514";
@@ -338,15 +337,116 @@ const INSERT_RUN: &str =
                             material_mode, priority_policy, snapshot_at, horizon_end_at)
      VALUES (uuidv7(), 'running', '1', 'UTC', 'finite', 'forward', 'on', 'due', now(), now() + interval '1 day')";
 
+const INSERT_WORK: &str =
+    "INSERT INTO sched_order (id, sched_run_id, work_order_id, durable_key, item_id, site_location_id,
+         qty, priority, due_at, captured_status_id, captured_quantity, captured_built_quantity,
+         captured_ops_hash, captured_exec_count)
+     SELECT uuidv7(), r.id, w.id, w.number, w.item_id, w.site_location_id, 0, 1, r.horizon_end_at,
+            w.status_id, w.quantity, w.built_quantity, 'hash', 0 FROM work_order w CROSS JOIN sched_run r";
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn order_sources_and_captured_inputs_are_exclusive(pool: PgPool) -> anyhow::Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    SchedFixture { base: &f }.advisory_run().await?;
+    f.work_order("A", f.item("part").await?, 1, 0, 0, 1).await?;
+    sqlx::query(INSERT_RUN).execute(&pool).await?;
+    sqlx::query(INSERT_WORK).execute(&pool).await?;
+    rejects(&pool, UNIQUE, INSERT_WORK).await;
+    // The primary key also rejects a duplicate id. Check the run key directly.
+    let run_key: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM pg_constraint WHERE conrelid = 'sched_order'::regclass
+             AND contype = 'u' AND pg_get_constraintdef(oid) = 'UNIQUE (sched_run_id, id)')",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(run_key);
+    for column in [
+        "captured_status_id",
+        "captured_quantity",
+        "captured_built_quantity",
+        "captured_ops_hash",
+        "captured_exec_count",
+    ] {
+        rejects(
+            &pool,
+            CHECK,
+            &format!("UPDATE sched_order SET {column} = NULL"),
+        )
+        .await;
+    }
+    invalid_updates(
+        &pool,
+        "sched_order",
+        &["qty = -0.000001", "planned_order_id = uuidv7()"],
+    )
+    .await;
+    for change in [
+        "work_order_id = uuidv7()",
+        "item_id = uuidv7()",
+        "site_location_id = uuidv7()",
+    ] {
+        rejects(
+            &pool,
+            FOREIGN_KEY,
+            &format!("UPDATE sched_order SET {change}"),
+        )
+        .await;
+    }
+    rejects(
+        &pool,
+        FOREIGN_KEY,
+        &format!("UPDATE sched_order SET site_location_id = '{}'", f.site.bin),
+    )
+    .await;
+    sqlx::query("UPDATE sched_order SET captured_updated_at = now()")
+        .execute(&pool)
+        .await?;
+    for (column, table) in [
+        ("firm_planned_order_id", "mrp_firm_planned_order"),
+        ("planned_order_id", "mrp_planned_order"),
+    ] {
+        let insert = format!(
+            "INSERT INTO sched_order (id, sched_run_id, {column}, durable_key, item_id, site_location_id, qty, priority, due_at)
+             SELECT uuidv7(), r.id, p.id, 'route', p.item_id, p.site_location_id, p.quantity, 0, r.horizon_end_at
+             FROM sched_run r CROSS JOIN {table} p ORDER BY p.id LIMIT 1"
+        );
+        sqlx::query(AssertSqlSafe(insert.as_str()))
+            .execute(&pool)
+            .await?;
+        rejects(&pool, UNIQUE, &insert).await;
+        let update =
+            |change: &str| format!("UPDATE sched_order SET {change} WHERE {column} IS NOT NULL");
+        rejects(&pool, FOREIGN_KEY, &update(&format!("{column} = uuidv7()"))).await;
+        rejects(&pool, CHECK, &update(&format!("{column} = NULL"))).await;
+        for change in [
+            "captured_status_id = 1",
+            "captured_quantity = 1",
+            "captured_built_quantity = 0",
+            "captured_ops_hash = 'x'",
+            "captured_exec_count = 1",
+            "captured_updated_at = now()",
+        ] {
+            rejects(&pool, CHECK, &update(change)).await;
+        }
+    }
+    rejects(&pool, CHECK, "UPDATE sched_order SET planned_order_id = uuidv7() WHERE firm_planned_order_id IS NOT NULL").await;
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn results_require_valid_types_quantities_intervals_and_run_links(
     pool: PgPool,
 ) -> Result<()> {
-    resources(&pool).await?;
+    let f = resources(&pool).await?;
+    let item = f.item("part").await?;
+    f.work_order("A", item, 1, 0, 0, 1).await?;
+    f.bom("route", item).await?;
     sqlx::query(INSERT_RUN).execute(&pool).await?;
+    sqlx::query(INSERT_WORK).execute(&pool).await?;
     sqlx::raw_sql(
-        "INSERT INTO sched_operation_schedule (id, sched_run_id, order_type, order_id, operation_id, status)
-         SELECT uuidv7(), id, 'work_order', uuidv7(), uuidv7(), 'scheduled' FROM sched_run;
+        "INSERT INTO sched_operation_schedule (id, sched_run_id, sched_order_id, line_number, work_order_operation_id, status)
+         SELECT uuidv7(), s.sched_run_id, s.id, o.line_number, o.id, 'scheduled'
+         FROM sched_order s JOIN work_order_operation o USING (work_order_id);
          INSERT INTO sched_resource_booking (id, sched_run_id, operation_schedule_id, req_line_number, resource_id,
                                              phase, segment_start_at, segment_end_at)
          SELECT uuidv7(), sched_run_id, id, 1, (SELECT id FROM sched_resource), 'run', now(), now() + interval '1 hour'
@@ -363,7 +463,8 @@ async fn results_require_valid_types_quantities_intervals_and_run_links(
         &pool,
         "sched_operation_schedule",
         &[
-            "order_type = 'unknown'",
+            "work_order_operation_id = NULL",
+            "bom_operation_id = (SELECT id FROM bom_operation)",
             "setup_s = -1",
             "run_s = -1",
             "late_s = -1",
@@ -400,13 +501,15 @@ async fn results_require_valid_types_quantities_intervals_and_run_links(
         "resource_id = (SELECT id FROM sched_resource), group_id = (SELECT id FROM sched_resource_group)",
     ]).await;
     rejects(&pool, UNIQUE,
-        "INSERT INTO sched_operation_schedule (id, sched_run_id, order_type, order_id, operation_id, status)
-         SELECT uuidv7(), sched_run_id, order_type, order_id, operation_id, 'locked' FROM sched_operation_schedule"
+        "INSERT INTO sched_operation_schedule (id, sched_run_id, sched_order_id, line_number, bom_operation_id, status)
+         SELECT uuidv7(), sched_run_id, sched_order_id, line_number, (SELECT id FROM bom_operation), 'locked'
+         FROM sched_operation_schedule"
     ).await;
     duplicate_rows(
         &pool,
         &[
             "sched_run",
+            "sched_order",
             "sched_operation_schedule",
             "sched_resource_booking",
             "sched_capacity_load",
@@ -419,6 +522,36 @@ async fn results_require_valid_types_quantities_intervals_and_run_links(
     rejects(&pool, FOREIGN_KEY,
         "UPDATE sched_resource_booking b SET sched_run_id = (SELECT id FROM sched_run WHERE id <> b.sched_run_id)"
     ).await;
+    for change in [
+        "work_order_operation_id = uuidv7()",
+        "work_order_operation_id = NULL, bom_operation_id = uuidv7()",
+        "sched_order_id = uuidv7()",
+    ] {
+        rejects(
+            &pool,
+            FOREIGN_KEY,
+            &format!("UPDATE sched_operation_schedule SET {change}"),
+        )
+        .await;
+    }
+    rejects(
+        &pool,
+        FOREIGN_KEY,
+        "UPDATE sched_exception_message SET operation_schedule_id = uuidv7()",
+    )
+    .await;
+    sqlx::query("UPDATE sched_exception_message SET operation_schedule_id = (SELECT id FROM sched_operation_schedule)").execute(&pool).await?;
+    rejects(&pool, FOREIGN_KEY, "UPDATE sched_exception_message e SET sched_run_id = (SELECT id FROM sched_run WHERE id <> e.sched_run_id)").await;
+    // Insert a new child so no booking or message can cause this rejection.
+    rejects(
+        &pool,
+        FOREIGN_KEY,
+        "INSERT INTO sched_operation_schedule
+        (id, sched_run_id, sched_order_id, line_number, work_order_operation_id, status)
+        SELECT uuidv7(), r.id, o.sched_order_id, 20, o.work_order_operation_id, 'scheduled'
+        FROM sched_operation_schedule o JOIN sched_run r ON r.id <> o.sched_run_id",
+    )
+    .await;
     let columns: Vec<String> = sqlx::query_scalar(
         "SELECT attname::text FROM pg_attribute
          WHERE attrelid = 'sched_capacity_load_capability'::regclass AND attnum > 0 AND NOT attisdropped

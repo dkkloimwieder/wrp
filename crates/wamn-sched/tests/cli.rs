@@ -84,7 +84,7 @@ async fn infinite_simulation_overloads_the_machine_and_finite_publication_serial
     )?;
     let sim = id(&simulation)?;
     assert!(simulation.contains(&format!("Run {sim}  status completed  admission 0")));
-    assert!(simulation.contains("Operations 2  Bookings 2  Load rows 1  Exceptions 1"));
+    assert!(simulation.contains("Operations 2  Bookings 2  Load rows 1  Exceptions 1  Orders 2"));
     assert_eq!(authority(&pool).await?, None);
 
     let published = success(&pool, RUN)?;
@@ -115,7 +115,8 @@ async fn infinite_simulation_overloads_the_machine_and_finite_publication_serial
     type Operation = (Uuid, String, String, DateTime<Utc>, DateTime<Utc>);
     let ops: Vec<Operation> = sqlx::query_as(
         "SELECT s.sched_run_id, w.number, s.status, s.scheduled_start_at, s.scheduled_end_at
-         FROM sched_operation_schedule s JOIN work_order w ON w.id = s.order_id
+         FROM sched_operation_schedule s JOIN sched_order o ON o.id = s.sched_order_id
+         JOIN work_order w ON w.id = o.work_order_id
          JOIN sched_run r ON r.id = s.sched_run_id ORDER BY r.admission_seq, w.number",
     )
     .fetch_all(&pool)

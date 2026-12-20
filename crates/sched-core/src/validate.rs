@@ -620,7 +620,7 @@ mod tests {
     }
 
     fn key(order: &str, op: &str) -> OpKey {
-        op_key(&OrderRef::WhatIf(id(order)), op)
+        op_key(&OrderRef::WorkOrder(id(order)), op)
     }
 
     // A/cut feeds both A/pack and B/coat. C/ship needs both, D/tag is isolated.
@@ -1002,10 +1002,10 @@ mod tests {
     #[test]
     fn order_reference_includes_its_source() -> Result<(), SchedError> {
         let mut s = snapshot();
-        s.orders[3].order_ref = OrderRef::WorkOrder(id("A"));
+        s.orders[3].order_ref = OrderRef::PlannedOrder(id("A"));
         let view = validate(&s)?;
-        assert_eq!(order_sort_key(&view, &OrderRef::WhatIf(id("A"))), "A");
-        assert_eq!(order_sort_key(&view, &OrderRef::WorkOrder(id("A"))), "D");
+        assert_eq!(order_sort_key(&view, &OrderRef::WorkOrder(id("A"))), "A");
+        assert_eq!(order_sort_key(&view, &OrderRef::PlannedOrder(id("A"))), "D");
         Ok(())
     }
 
@@ -1053,7 +1053,9 @@ mod tests {
 
     #[test]
     fn unique_external_ids() {
-        assert!(reject(|s| s.orders[3].order_ref = OrderRef::WhatIf(id("A"))).is_duplicate_key());
+        assert!(
+            reject(|s| s.orders[3].order_ref = OrderRef::WorkOrder(id("A"))).is_duplicate_key()
+        );
         assert!(reject(|s| cut(s).op_id = id("pack")).is_duplicate_key());
         assert!(reject(|s| s.resources[0].id = id("bench")).is_duplicate_key());
         let err = reject(|s| {
@@ -1520,7 +1522,7 @@ mod tests {
         assert_eq!(traversal(&s), expected);
         // Put D and B before A by ID, preserving all business keys.
         let remap = |order: &mut OrderRef| {
-            if let OrderRef::WhatIf(value) = order {
+            if let OrderRef::WorkOrder(value) = order {
                 *value = id(match value.0.as_str() {
                     "A" => "4",
                     "B" => "3",

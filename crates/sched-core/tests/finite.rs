@@ -52,7 +52,7 @@ fn work(name: &str, seconds: u64) -> SchedOperation {
 
 // Each order has one operation of the same name.
 fn key(name: &str) -> OpKey {
-    op_key(&OrderRef::WhatIf(id(name)), name)
+    op_key(&OrderRef::WorkOrder(id(name)), name)
 }
 
 fn lock(name: &str, start: i64, end: i64) -> SchedOperation {

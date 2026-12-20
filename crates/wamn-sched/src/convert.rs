@@ -3,7 +3,7 @@
 use chrono::{DateTime, SubsecRound, Utc};
 use sched_core::{
     BookingPhase, CapacityMode, Direction, ExceptionType, ExtKey, MaterialConstraintMode,
-    OperationScheduleStatus, OrderRef, PriorityPolicy, SchedTime, TimeInterval,
+    OperationScheduleStatus, PriorityPolicy, SchedTime, TimeInterval,
 };
 use uuid::Uuid;
 
@@ -106,12 +106,6 @@ codes!(OperationScheduleStatus {
     Self::Unscheduled => "unscheduled",
 });
 codes!(BookingPhase { Self::Setup => "setup", Self::Run => "run" });
-codes!(OrderRef {
-    Self::WorkOrder(_) => "work_order",
-    Self::FirmPlannedOrder(_) => "firm_planned_order",
-    Self::PlannedOrder(_) => "planned_order",
-    Self::WhatIf(_) => "what_if",
-});
 
 #[cfg(test)]
 mod tests {
@@ -119,7 +113,7 @@ mod tests {
     use chrono::{DateTime, Utc};
     use sched_core::{
         BookingPhase, CapacityMode, Direction, ExceptionType, ExtKey, MaterialConstraintMode,
-        OperationScheduleStatus, OrderRef, PriorityPolicy, SchedTime, TimeInterval,
+        OperationScheduleStatus, PriorityPolicy, SchedTime, TimeInterval,
     };
     use uuid::Uuid;
 
@@ -232,14 +226,6 @@ mod tests {
         assert_eq!(OperationScheduleStatus::Unscheduled.code(), "unscheduled");
         assert_eq!(BookingPhase::Setup.code(), "setup");
         assert_eq!(BookingPhase::Run.code(), "run");
-        let id = key(Uuid::nil());
-        assert_eq!(OrderRef::WorkOrder(id.clone()).code(), "work_order");
-        assert_eq!(
-            OrderRef::FirmPlannedOrder(id.clone()).code(),
-            "firm_planned_order"
-        );
-        assert_eq!(OrderRef::PlannedOrder(id.clone()).code(), "planned_order");
-        assert_eq!(OrderRef::WhatIf(id).code(), "what_if");
     }
 
     #[test]

@@ -4,13 +4,13 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
-use sched_core::{LoadTarget, OperationScheduleStatus, OrderRef, SchedulingResult};
+use sched_core::{LoadTarget, OpKey, OperationScheduleStatus, OrderRef, SchedulingResult};
 use sqlx::{PgConnection, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use crate::control::RunHandle;
 use crate::convert::{Clock, Code, uuid};
-use crate::{Error, WorkOrderInput, error};
+use crate::{Error, Extracted, error};
 
 /// Rows written in one committed persistence transaction.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -23,8 +23,8 @@ pub struct PersistSummary {
     pub load_rows: u64,
     /// Scheduling exceptions.
     pub exceptions: u64,
-    /// Captured work order inputs.
-    pub work_orders: u64,
+    /// Snapshot orders from all three sources.
+    pub orders: u64,
 }
 
 // Transpose whole rows so UNNEST never pads a shorter array with NULLs.
@@ -62,22 +62,39 @@ macro_rules! ledger {
     };
 }
 
-ledger!(Baseline, "sched_run_work_order_input", {
+ledger!(Order, "sched_order", {
+    id: Uuid,
     sched_run_id: Uuid,
-    work_order_id: Uuid,
-    captured_status_id: i32,
-    captured_quantity: Decimal,
-    captured_built_quantity: Decimal,
-    captured_ops_hash: String,
-    captured_exec_count: i32,
+    work_order_id: Option<Uuid>,
+    firm_planned_order_id: Option<Uuid>,
+    planned_order_id: Option<Uuid>,
+    durable_key: String,
+    item_id: Uuid,
+    site_location_id: Uuid,
+    qty: Decimal,
+    priority: i32,
+    due_at: DateTime<Utc>,
+    earliest_start_at: Option<DateTime<Utc>>,
+    captured_status_id: Option<i32>,
+    captured_quantity: Option<Decimal>,
+    captured_built_quantity: Option<Decimal>,
+    captured_ops_hash: Option<String>,
+    captured_exec_count: Option<i32>,
 });
+
+struct Step {
+    sched_order_id: Uuid,
+    line_number: i32,
+    schedule_id: Option<Uuid>,
+}
 
 ledger!(Operation, "sched_operation_schedule", {
     id: Uuid,
     sched_run_id: Uuid,
-    order_type: &'static str,
-    order_id: Uuid,
-    operation_id: Uuid,
+    sched_order_id: Uuid,
+    line_number: i32,
+    work_order_operation_id: Option<Uuid>,
+    bom_operation_id: Option<Uuid>,
     scheduled_start_at: Option<DateTime<Utc>>,
     scheduled_end_at: Option<DateTime<Utc>>,
     setup_s: i32,
@@ -119,24 +136,13 @@ ledger!(Capability, "sched_capacity_load_capability", {
 ledger!(Exception, "sched_exception_message", {
     id: Uuid,
     sched_run_id: Uuid,
-    order_type: Option<&'static str>,
-    order_id: Option<Uuid>,
-    operation_id: Option<Uuid>,
+    operation_schedule_id: Option<Uuid>,
     resource_id: Option<Uuid>,
     group_id: Option<Uuid>,
     exception_type: &'static str,
     reason: String,
     occur_at: Option<DateTime<Utc>>,
 });
-
-fn order_id(order: &OrderRef) -> Result<Uuid, Error> {
-    match order {
-        OrderRef::WorkOrder(key)
-        | OrderRef::FirmPlannedOrder(key)
-        | OrderRef::PlannedOrder(key)
-        | OrderRef::WhatIf(key) => uuid(key),
-    }
-}
 
 fn target_ids(target: &LoadTarget) -> Result<(Option<Uuid>, Option<Uuid>), Error> {
     match target {
@@ -149,7 +155,7 @@ fn quantity(column: &str, value: Decimal) -> Result<Decimal, Error> {
     // PostgreSQL silently rounds excess fractional digits on assignment.
     if value.normalize().scale() > 6 || value.abs() >= Decimal::from(1_000_000_000_000_i64) {
         return Err(error::invalid_result(format!(
-            "work order {column} value {value} does not fit numeric(18, 6) exactly"
+            "order {column} value {value} does not fit numeric(18, 6) exactly"
         )));
     }
     Ok(value)
@@ -160,33 +166,100 @@ fn integer<T: TryFrom<u64>>(column: &str, value: u64) -> Result<T, Error> {
         .map_err(|_| error::invalid_result(format!("{column} value {value} exceeds integer range")))
 }
 
+async fn insert_orders(
+    db: &mut PgConnection,
+    sched_run_id: Uuid,
+    clock: Clock,
+    extracted: &Extracted,
+) -> Result<(u64, BTreeMap<OpKey, Step>), Error> {
+    let mut inputs = BTreeMap::new();
+    for input in &extracted.work_order_inputs {
+        if inputs.insert(input.work_order_id, input).is_some() {
+            return Err(error::invalid_result("duplicate work order input"));
+        }
+    }
+    let mut steps = BTreeMap::new();
+    let mut orders = Vec::with_capacity(extracted.snapshot.orders.len());
+    for order in &extracted.snapshot.orders {
+        let id = Uuid::now_v7();
+        let (work_order_id, firm_planned_order_id, planned_order_id) = match &order.order_ref {
+            OrderRef::WorkOrder(key) => (Some(uuid(key)?), None, None),
+            OrderRef::FirmPlannedOrder(key) => (None, Some(uuid(key)?), None),
+            OrderRef::PlannedOrder(key) => (None, None, Some(uuid(key)?)),
+        };
+        let input = work_order_id
+            .map(|work| {
+                inputs.remove(&work).ok_or_else(|| {
+                    error::invalid_result(format!("missing input for work order {work}"))
+                })
+            })
+            .transpose()?;
+        orders.push(Order {
+            id,
+            sched_run_id,
+            work_order_id,
+            firm_planned_order_id,
+            planned_order_id,
+            durable_key: order.durable_key.clone(),
+            item_id: uuid(&order.item_id)?,
+            site_location_id: uuid(&order.site_location_id)?,
+            qty: quantity("qty", order.quantity)?,
+            priority: order.priority,
+            due_at: clock.to_utc(order.due_at)?,
+            earliest_start_at: order
+                .earliest_start_at
+                .map(|t| clock.to_utc(t))
+                .transpose()?,
+            captured_status_id: input.map(|i| i.status_id),
+            captured_quantity: input
+                .map(|i| quantity("captured_quantity", i.quantity))
+                .transpose()?,
+            captured_built_quantity: input
+                .map(|i| quantity("captured_built_quantity", i.built_quantity))
+                .transpose()?,
+            captured_ops_hash: input.map(|i| i.ops_hash.clone()),
+            captured_exec_count: input.map(|i| i.exec_count),
+        });
+        for op in &order.operations {
+            let key = OpKey {
+                order_ref: order.order_ref.clone(),
+                op_id: op.op_id.clone(),
+            };
+            let step = Step {
+                sched_order_id: id,
+                line_number: op.line_number,
+                schedule_id: None,
+            };
+            if steps.insert(key, step).is_some() {
+                return Err(error::invalid_result("duplicate snapshot operation"));
+            }
+        }
+    }
+    if let Some(work) = inputs.keys().next() {
+        return Err(error::invalid_result(format!(
+            "input for unknown work order {work}"
+        )));
+    }
+    Ok((Order::insert(db, orders).await?, steps))
+}
+
 pub(crate) async fn persist(
     db: &mut PgConnection,
     run: &RunHandle,
-    inputs: &[WorkOrderInput],
+    extracted: &Extracted,
     result: &SchedulingResult,
 ) -> Result<PersistSummary, Error> {
     let sched_run_id = run.run_id();
     let clock = Clock::new(run.options().extract.snapshot_at);
-    let mut baselines = Vec::with_capacity(inputs.len());
-    for r in inputs {
-        baselines.push(Baseline {
-            sched_run_id,
-            work_order_id: r.work_order_id,
-            captured_status_id: r.status_id,
-            captured_quantity: quantity("captured_quantity", r.quantity)?,
-            captured_built_quantity: quantity("captured_built_quantity", r.built_quantity)?,
-            captured_ops_hash: r.ops_hash.clone(),
-            captured_exec_count: r.exec_count,
-        });
-    }
-    let work_orders = Baseline::insert(db, baselines).await?;
+    let (orders, mut steps) = insert_orders(db, sched_run_id, clock, extracted).await?;
 
-    let mut ids = BTreeMap::new();
     let mut operations = Vec::with_capacity(result.operations.len());
     for r in &result.operations {
         let id = Uuid::now_v7();
-        if ids.insert(&r.op_key, id).is_some() {
+        let step = steps.get_mut(&r.op_key).ok_or_else(|| {
+            error::invalid_result(format!("operation absent from snapshot {:?}", r.op_key))
+        })?;
+        if step.schedule_id.replace(id).is_some() {
             return Err(error::invalid_result(format!(
                 "duplicate operation {:?}",
                 r.op_key
@@ -201,12 +274,15 @@ pub(crate) async fn persist(
                     r.scheduled_end_at.map(|s| clock.to_utc(s)).transpose()?,
                 )
             };
+        let op = uuid(&r.op_key.op_id)?;
+        let work = matches!(r.op_key.order_ref, OrderRef::WorkOrder(_));
         operations.push(Operation {
             id,
             sched_run_id,
-            order_type: r.op_key.order_ref.code(),
-            order_id: order_id(&r.op_key.order_ref)?,
-            operation_id: uuid(&r.op_key.op_id)?,
+            sched_order_id: step.sched_order_id,
+            line_number: step.line_number,
+            work_order_operation_id: work.then_some(op),
+            bom_operation_id: (!work).then_some(op),
             scheduled_start_at,
             scheduled_end_at,
             setup_s: integer("operation setup_s", r.setup_s)?,
@@ -218,19 +294,19 @@ pub(crate) async fn persist(
     }
     let operations = Operation::insert(db, operations).await?;
 
+    let schedule_id = |key: &OpKey| {
+        steps
+            .get(key)
+            .and_then(|step| step.schedule_id)
+            .ok_or_else(|| error::invalid_result(format!("unknown operation schedule {key:?}")))
+    };
     let mut bookings = Vec::with_capacity(result.bookings.len());
     for r in &result.bookings {
         let (resource_id, group_id) = target_ids(&r.target)?;
-        let operation_schedule_id = ids.get(&r.op_key).copied().ok_or_else(|| {
-            error::invalid_result(format!(
-                "booking refers to unknown operation {:?}",
-                r.op_key
-            ))
-        })?;
         bookings.push(Booking {
             id: Uuid::now_v7(),
             sched_run_id,
-            operation_schedule_id,
+            operation_schedule_id: schedule_id(&r.op_key)?,
             req_line_number: r.req_line_number,
             resource_id,
             group_id,
@@ -275,11 +351,11 @@ pub(crate) async fn persist(
 
     let mut exceptions = Vec::with_capacity(result.exceptions.len());
     for r in &result.exceptions {
-        let order = r
-            .op_key
-            .as_ref()
-            .map(|op| &op.order_ref)
-            .or(r.order_ref.as_ref());
+        if r.order_ref.is_some() && r.op_key.is_none() {
+            return Err(error::invalid_result(
+                "exception names an order without an operation",
+            ));
+        }
         let (resource_id, group_id) = match &r.target {
             Some(target) => target_ids(target)?,
             None => (None, None),
@@ -287,9 +363,7 @@ pub(crate) async fn persist(
         exceptions.push(Exception {
             id: Uuid::now_v7(),
             sched_run_id,
-            order_type: order.map(Code::code),
-            order_id: order.map(order_id).transpose()?,
-            operation_id: r.op_key.as_ref().map(|op| uuid(&op.op_id)).transpose()?,
+            operation_schedule_id: r.op_key.as_ref().map(schedule_id).transpose()?,
             resource_id,
             group_id,
             exception_type: r.exception_type.code(),
@@ -303,6 +377,6 @@ pub(crate) async fn persist(
         bookings,
         load_rows,
         exceptions,
-        work_orders,
+        orders,
     })
 }

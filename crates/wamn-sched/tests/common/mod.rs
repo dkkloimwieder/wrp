@@ -21,6 +21,33 @@ pub struct SchedFixture<'a> {
 }
 
 impl SchedFixture<'_> {
+    /// Publishes two orders on one route and firms the earlier one.
+    pub async fn advisory_run(&self) -> anyhow::Result<Uuid> {
+        let f = self.base;
+        let item = f.item("planned").await?;
+        f.make(item, f.bom("route", item).await?, 1).await?;
+        let sale = f.sales_order("sale").await?;
+        f.sales_line(sale, 1, item, 2, 0, 2).await?;
+        f.sales_line(sale, 2, item, 3, 0, 3).await?;
+        let run = wamn_mrp::run(
+            &f.pool,
+            &wamn_mrp::RunOptions {
+                extract: wamn_mrp::ExtractOptions::new(snapshot_at()),
+                run_type: wamn_mrp::RunType::Authoritative,
+                snapshot_uri: None,
+            },
+        )
+        .await?;
+        let first = sqlx::query_scalar(
+            "SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1 ORDER BY receipt_date LIMIT 1",
+        )
+        .bind(run.run_id)
+        .fetch_one(&f.pool)
+        .await?;
+        wamn_mrp::firm_planned_order(&f.pool, first).await?;
+        Ok(run.run_id)
+    }
+
     /// Creates an active shift calendar.
     pub async fn calendar(&self, code: &str) -> Result<Uuid> {
         let id = Uuid::now_v7();

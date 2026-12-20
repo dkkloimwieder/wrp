@@ -470,7 +470,7 @@ mod tests {
         let mut s = locked(&[], frozen(&[(Run, 0, 11)]));
         s.config.horizon_end_at = SchedTime(10);
         let mut first = s.orders[0].clone();
-        first.order_ref = crate::OrderRef::WhatIf(ExtKey("z".into()));
+        first.order_ref = crate::OrderRef::WorkOrder(ExtKey("z".into()));
         first.durable_key = "assembly".into();
         first.operations[0].durable_key = "finish".into();
         first.operations[0].lock = Some(frozen(&[(Run, 13, 15)]));
@@ -553,7 +553,7 @@ mod tests {
         let mut s = locked(&[], frozen(&[(Run, -4, 8)]));
         for (name, start, end) in [("second", -2, 2), ("third", 1, 4)] {
             let mut order = s.orders[0].clone();
-            order.order_ref = crate::OrderRef::WhatIf(ExtKey(name.into()));
+            order.order_ref = crate::OrderRef::WorkOrder(ExtKey(name.into()));
             order.durable_key = name.into();
             order.operations[0].lock = Some(frozen(&[(Run, start, end)]));
             s.orders.push(order);

@@ -234,7 +234,7 @@ pub(crate) async fn finish(
         .bind(&extracted.planning_timezone)
         .execute(&mut *tx)
         .await?;
-    let counts = persist::persist(&mut tx, run, &extracted.work_order_inputs, result).await?;
+    let counts = persist::persist(&mut tx, run, extracted, result).await?;
     sqlx::query(
         "UPDATE sched_run SET status = $2, completed_at = now() WHERE id = $1 RETURNING id",
     )

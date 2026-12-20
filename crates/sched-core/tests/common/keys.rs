@@ -7,17 +7,14 @@ use sched_core::{
 };
 use std::collections::BTreeMap;
 
-fn order_id(order: &mut OrderRef) -> &mut ExtKey {
+fn source_key(order: &mut OrderRef) -> &mut ExtKey {
     match order {
-        OrderRef::WorkOrder(id)
-        | OrderRef::FirmPlannedOrder(id)
-        | OrderRef::PlannedOrder(id)
-        | OrderRef::WhatIf(id) => id,
+        OrderRef::WorkOrder(id) | OrderRef::FirmPlannedOrder(id) | OrderRef::PlannedOrder(id) => id,
     }
 }
 
 fn visit_op(op: &mut OpKey, visit: &mut impl FnMut(&mut ExtKey)) {
-    visit(order_id(&mut op.order_ref));
+    visit(source_key(&mut op.order_ref));
     visit(&mut op.op_id);
 }
 
@@ -63,7 +60,7 @@ fn visit_input(s: &mut SchedulingSnapshot, mut visit: impl FnMut(&mut ExtKey)) {
         s.initial_setup_families.insert(resource, family);
     }
     for order in &mut s.orders {
-        visit(order_id(&mut order.order_ref));
+        visit(source_key(&mut order.order_ref));
         visit(&mut order.site_location_id);
         visit(&mut order.item_id);
         for op in &mut order.operations {
@@ -135,7 +132,7 @@ fn restore(result: &mut SchedulingResult, original: &BTreeMap<ExtKey, ExtKey>) {
     }
     for e in &mut result.exceptions {
         if let Some(order) = &mut e.order_ref {
-            id(order_id(order));
+            id(source_key(order));
         }
         if let Some(op) = &mut e.op_key {
             visit_op(op, &mut id);
