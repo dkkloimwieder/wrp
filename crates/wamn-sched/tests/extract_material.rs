@@ -615,7 +615,7 @@ async fn cancelled_claim_blocks_the_original_peg(pool: PgPool) -> TestResult {
 async fn planned_order_follows_firming_and_conversion_on_both_sides(pool: PgPool) -> TestResult {
     let job = Job::new(&pool).await?;
     let planned_order = job.planned_order().await?;
-    sqlx::query("UPDATE mrp_planned_order SET release_date = '2026-01-06' WHERE id = $1")
+    sqlx::query("UPDATE mrp_planned_order SET release_date = '2026-01-07' WHERE id = $1")
         .bind(planned_order)
         .execute(&pool)
         .await?;
@@ -688,7 +688,7 @@ async fn planned_order_follows_firming_and_conversion_on_both_sides(pool: PgPool
         .ok_or("missing converted order")?;
     assert_eq!(
         supply.operations[0].prior_planned_start_at,
-        Some(SchedTime(86_400))
+        Some(SchedTime(172_800))
     );
     assert_eq!(
         supply.operations[0].material_status,

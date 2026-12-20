@@ -16,6 +16,11 @@ The scheduler gets no expected end and no remaining time for it.
 Whoever supplies the available time must subtract the time that operation occupies.
 Today the shift calendars and their exceptions define the available time.
 
+The extractor skips an operation with an open execution just like a finished operation.
+An open execution has started but has no end. The skipped operation gets no `sched_operation_schedule` row or message, even on an ejected order.
+The extractor passes the other operations of the same work order without any constraint from the skipped operation.
+If no operations remain, the extractor skips the work order. It gets no `sched_order` row.
+
 Like `mrp-core`, the scheduling engine is a **100% pure, stateless, deterministic, timezone-free native Rust crate (`sched-core`)** with zero PostgreSQL, `chrono`, `chrono-tz`, network, clock, or async dependencies (`rust_decimal`, `serde`, `thiserror` only):
 
 ```
@@ -687,7 +692,7 @@ Canonical output ordering:
 
 | Check | `CapacityMode::Infinite` (Tier 1) | `CapacityMode::Finite` (Tier 2) |
 | ----- | ----- | ----- |
-| **1a. Sweep-Line Concurrency** | Skipped (overload allowed; verify `ResourceLoadBucket` sums & `CapacityOverload` iff `load_s > capacity_s`). | Required for every `Resource` at $t \ge 0$: No booking of another operation lies inside `[scheduled_start_at, scheduled_end_at)` of a scheduled operation on its resource. Each case is `is_concurrency_violation`. |
+| **1a. Sweep-Line Concurrency** | Skipped (overload allowed; verify `ResourceLoadBucket` sums & `CapacityOverload` iff `load_s > capacity_s`). | Required for every `Resource` at $t \ge 0$: two bookings of two operations never overlap on one resource. No booking of another operation lies inside `[scheduled_start_at, scheduled_end_at)` of a scheduled operation on its resource. Each case is `is_concurrency_violation`. |
 | **1b. Calendar & No-Idle** | `Specific` segments inside resource calendar, `Group` operations whole on one qualified member; every calendar-open second in `[phase_start_at, phase_end_at)` is covered by the operation's own bookings (zero unforced idle time, calendar-gap-only splitting); single contiguous segment for non-interruptible phases; run starts at the earliest feasible instant after setup (§4.2). A scheduled group operation passes if one member satisfies three conditions together. Every booking lies in that member's calendar. The placement checks of §4.2 hold on that calendar. `run_s` equals the formula with that member's efficiency. | Same as Infinite, but all Tier 2 bookings are `LoadTarget::Resource`. Every booking of a group operation names one resource, and that resource is a member of the group. The three conditions hold for that member. |
 | **2. Capability & Assignment Policy** | `Specific` / `Group` segments covered by active `ResourceCapabilityWindow`s (`SameResource` uses one `resource_id`). | Same as Infinite. |
 | **3. Unified Precedence** | Successors satisfy `succ.start_at >= apply_lag(pred.end_at, edge.lag)` and have no `Unscheduled` direct predecessor (else `Unscheduled(PredecessorUnscheduled)`). Scheduled operations satisfy `start_at >= max(0, order.earliest_start_at)`. | Same as Infinite. |
@@ -935,10 +940,7 @@ CREATE TABLE sched_planning_control (
 
 ### Orders and results
 
-The extractor expands shift calendars from `snapshot_at`. It skips an operation with an open execution just like a finished operation.
-An open execution has started but has no end. The skipped operation gets no `sched_operation_schedule` row or message, even on an ejected order.
-The extractor passes the other operations of the same work order without any constraint from the running operation.
-If no operations remain, the extractor skips the work order. It gets no `sched_order` row.
+The extractor expands shift calendars from `snapshot_at`.
 
 The results transaction writes one `sched_order` row for each snapshot order, including orders without operations, and each ejected order. The row stores the source key and the values from extraction. The `qty` column holds `SchedOrder.quantity`. The same insert and row guards protect orders and the other results once the run finishes.
 
