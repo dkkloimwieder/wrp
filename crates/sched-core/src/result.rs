@@ -9,8 +9,6 @@ use crate::{BookingPhase, ExtKey, LoadTarget, OpKey, OrderRef, SchedTime};
 pub enum OperationScheduleStatus {
     /// Placed by the scheduler.
     Scheduled,
-    /// Preserved from a lock.
-    Locked,
     /// No placement was made.
     Unscheduled,
 }
@@ -32,16 +30,6 @@ pub enum ExceptionType {
     PredecessorUnscheduled,
     /// Resource contention caused a delay.
     CapacityConstrained,
-    /// Locked work exceeds available capacity.
-    LockedOverlap,
-    /// A lock conflicts with a predecessor.
-    LockedPrecedenceViolation,
-    /// A lock conflicts with material readiness.
-    LockedMaterialViolation,
-    /// A lock lacks required qualifications.
-    LockedCapabilityViolation,
-    /// Locked work ends after its latest finish.
-    LockedLate,
     /// No eligible resource offers availability.
     NoQualifiedResource,
     /// Work cannot fit within the scheduling horizon.

@@ -2,8 +2,8 @@
 
 use super::{checked, shuffle};
 use sched_core::{
-    EdgeLag, ExtKey, LoadTarget, LockedState, OpKey, OrderRef, ResourceSelector, SchedError,
-    SchedulingResult, SchedulingSnapshot, SetupFrom,
+    EdgeLag, ExtKey, LoadTarget, OpKey, OrderRef, ResourceSelector, SchedError, SchedulingResult,
+    SchedulingSnapshot, SetupFrom,
 };
 use std::collections::BTreeMap;
 
@@ -67,19 +67,6 @@ fn visit_input(s: &mut SchedulingSnapshot, mut visit: impl FnMut(&mut ExtKey)) {
             visit(&mut op.op_id);
             if let Some(id) = &mut op.setup_family_id {
                 visit(id);
-            }
-            match &mut op.lock {
-                Some(LockedState::FrozenSchedule { bookings, .. }) => {
-                    for booking in bookings {
-                        visit(&mut booking.resource_id);
-                    }
-                }
-                Some(LockedState::InProgress { assignments, .. }) => {
-                    for assignment in assignments {
-                        visit(&mut assignment.resource_id);
-                    }
-                }
-                None => {}
             }
             for req in &mut op.requirements {
                 match &mut req.selector {

@@ -30,18 +30,12 @@ pub(crate) fn schedule(
     view: &Validated<'_>,
 ) -> Result<SchedulingResult, SchedError> {
     let config = &snapshot.config;
-    let mut placements = crate::locked::placements(view, config.horizon_end_at)?;
-    let mut plans = forward_pass(view, config, &placements)?;
-    let deadlines = baseline(view, config, &plans, &placements);
+    let mut plans = forward_pass(view, config)?;
+    let deadlines = baseline(view, config, &plans);
     if config.direction == Direction::Backward {
-        backward_pass(
-            view,
-            &mut plans,
-            &placements,
-            &deadlines,
-            config.horizon_end_at,
-        );
+        backward_pass(view, &mut plans, &deadlines, config.horizon_end_at);
     }
+    let mut placements = BTreeMap::new();
     for (key, plan) in plans {
         let op = view.operations[key];
         let mut bookings = Vec::new();
@@ -69,24 +63,21 @@ pub(crate) fn schedule(
             key,
             Placement {
                 window,
-                setup_s: op.base_setup_s,
                 run_s,
                 bookings,
                 waited: false,
             },
         );
     }
-    report(view, config, placements, &deadlines)
+    report(view, placements, &deadlines)
 }
 
-/// One placed or held operation of either mode, before lateness is known.
+/// Placement outcome in either mode, before lateness is known.
 #[derive(Debug)]
 pub(crate) struct Placement {
     /// Start and end, or the reason why the operation is unscheduled (C5, K8).
     pub(crate) window: Result<(SchedTime, SchedTime), ExceptionType>,
-    /// Reported setup work (C5, K15).
-    pub(crate) setup_s: u64,
-    /// Reported production work (C5, K15).
+    /// Reported production work (C5).
     pub(crate) run_s: u64,
     /// Phase bookings, empty for zero work and for unscheduled operations.
     pub(crate) bookings: Vec<ResourceBooking>,
@@ -94,19 +85,18 @@ pub(crate) struct Placement {
     pub(crate) waited: bool,
 }
 
-/// Deadline and infinite-capacity cause of one operation (K13, K20).
+/// Deadline and infinite-capacity cause of one operation (K20).
 #[derive(Debug)]
 pub(crate) struct Baseline {
     /// Latest finish from section 4.3 step 3.
-    pub(crate) latest_finish_at: SchedTime,
-    /// Cause if the material-constrained infinite finish is late. A lock has none.
-    pub(crate) cause: Option<ExceptionType>,
+    latest_finish_at: SchedTime,
+    /// Cause if the material-constrained infinite finish is late.
+    cause: Option<ExceptionType>,
 }
 
 /// Computes the Tier 1 deadlines and causes that finite mode also uses (K20).
 ///
-/// Cover every locked operation and every operation that the forward
-/// infinite pass places. Finite mode never places any other operation.
+/// Cover every operation placed by the forward infinite pass.
 ///
 /// # Errors
 ///
@@ -114,25 +104,23 @@ pub(crate) struct Baseline {
 pub(crate) fn baselines<'v>(
     view: &'v Validated<'_>,
     config: &ScheduleConfig,
-    locks: &BTreeMap<&OpKey, Placement>,
 ) -> Result<BTreeMap<&'v OpKey, Baseline>, SchedError> {
-    let plans = forward_pass(view, config, locks)?;
-    Ok(baseline(view, config, &plans, locks))
+    let plans = forward_pass(view, config)?;
+    Ok(baseline(view, config, &plans))
 }
 
 /// Builds the canonical result of either mode from its placements.
 ///
-/// `placements` holds every operation, locked ones included. Add status,
-/// `late_s`, all operation exceptions, load rows and overloads. A late
-/// operation without a lock takes the cause of its baseline. If that has
-/// none, it is capacity constrained when it waited, else predecessor delayed.
+/// Add status, lateness, operation exceptions, load rows and overloads.
+/// A late operation takes the cause of its baseline. If that baseline
+/// has no cause, report a capacity delay when the operation waited
+/// and a predecessor delay otherwise.
 ///
 /// # Errors
 ///
 /// Return an error for unrepresentable arithmetic.
 pub(crate) fn report(
     view: &Validated<'_>,
-    config: &ScheduleConfig,
     placements: BTreeMap<&OpKey, Placement>,
     baselines: &BTreeMap<&OpKey, Baseline>,
 ) -> Result<SchedulingResult, SchedError> {
@@ -140,22 +128,21 @@ pub(crate) fn report(
         operations: Vec::with_capacity(placements.len()),
         bookings: Vec::new(),
         load_buckets: Vec::new(),
-        exceptions: crate::locked::exceptions(view, config, &placements),
+        exceptions: Vec::new(),
     };
     for (key, placement) in placements {
         let op = view.operations[key];
-        let locked = op.lock.is_some();
         let mut outcome = ScheduledOperation {
             op_key: key.clone(),
             scheduled_start_at: None,
             scheduled_end_at: None,
-            setup_s: placement.setup_s,
+            setup_s: op.base_setup_s,
             run_s: placement.run_s,
             late_s: 0,
             status: OperationScheduleStatus::Unscheduled,
             status_reason: placement.window.err(),
         };
-        if !locked && let Some(prior) = op.prior_planned_start_at.filter(|t| t.0 < 0) {
+        if let Some(prior) = op.prior_planned_start_at.filter(|t| t.0 < 0) {
             result.exceptions.push(op_exception(
                 key,
                 ExceptionType::PastDueStart,
@@ -164,19 +151,13 @@ pub(crate) fn report(
             ));
         }
         if let Ok((start, end)) = placement.window {
-            outcome.status = if locked {
-                OperationScheduleStatus::Locked
-            } else {
-                OperationScheduleStatus::Scheduled
-            };
+            outcome.status = OperationScheduleStatus::Scheduled;
             outcome.scheduled_start_at = Some(start);
             outcome.scheduled_end_at = Some(end);
             let baseline = &baselines[key];
             if end > baseline.latest_finish_at {
                 outcome.late_s = end.0.abs_diff(baseline.latest_finish_at.0);
-                outcome.status_reason = Some(if locked {
-                    ExceptionType::LockedLate
-                } else if let Some(cause) = baseline.cause {
+                outcome.status_reason = Some(if let Some(cause) = baseline.cause {
                     cause
                 } else if placement.waited {
                     ExceptionType::CapacityConstrained
@@ -242,7 +223,7 @@ pub(crate) struct Projection<'a> {
     /// The actual member for a group, or the specified resource.
     pub(crate) resource_id: &'a ExtKey,
     /// Availability of this resource alone.
-    pub(crate) calendar: &'a [TimeInterval],
+    calendar: &'a [TimeInterval],
     /// Run duration at this resource's efficiency.
     pub(crate) run_s: u64,
 }
@@ -364,7 +345,7 @@ impl Projection<'_> {
     }
 }
 
-// Only unlocked operations need a projection. Pass 2 keeps the forward winner.
+// Pass 2 keeps the forward winner.
 struct Plan<'a> {
     candidates: Vec<Projection<'a>>,
     // An unscheduled operation still reports its run seconds (C5).
@@ -372,7 +353,7 @@ struct Plan<'a> {
 }
 
 /// Resolves the working days used by a validated edge, empty for wall time.
-pub(crate) fn days<'a>(view: &Validated<'a>, lag: &EdgeLag) -> &'a [SiteWorkingDay] {
+fn days<'a>(view: &Validated<'a>, lag: &EdgeLag) -> &'a [SiteWorkingDay] {
     match lag {
         EdgeLag::WallSeconds(_) => &[],
         EdgeLag::WorkingDays {
@@ -384,13 +365,9 @@ pub(crate) fn days<'a>(view: &Validated<'a>, lag: &EdgeLag) -> &'a [SiteWorkingD
 fn forward_pass<'a>(
     view: &'a Validated<'_>,
     config: &ScheduleConfig,
-    locks: &BTreeMap<&OpKey, Placement>,
 ) -> Result<BTreeMap<&'a OpKey, Plan<'a>>, SchedError> {
     let mut plans = BTreeMap::new();
     for key in &view.topological_order {
-        if locks.contains_key(key) {
-            continue;
-        }
         let candidates = projections(view, key)?;
         let choice = match forward_window(
             view,
@@ -398,7 +375,7 @@ fn forward_pass<'a>(
             &candidates,
             config.horizon_end_at,
             config.material_mode == MaterialConstraintMode::On,
-            |pred| finish(&plans, locks, pred),
+            |pred| finish(&plans, pred),
         ) {
             Ok(placed) => Ok(placed),
             Err(reason) => Err((reason, unscheduled_run_s(view, key)?)),
@@ -408,14 +385,7 @@ fn forward_pass<'a>(
     Ok(plans)
 }
 
-fn finish(
-    plans: &BTreeMap<&OpKey, Plan>,
-    locks: &BTreeMap<&OpKey, Placement>,
-    key: &OpKey,
-) -> Option<SchedTime> {
-    if let Some(lock) = locks.get(key) {
-        return lock.window.ok().map(|(_, end)| end);
-    }
+fn finish(plans: &BTreeMap<&OpKey, Plan>, key: &OpKey) -> Option<SchedTime> {
     plans[key].choice.as_ref().ok().map(|(_, w)| w.end_at)
 }
 
@@ -503,30 +473,22 @@ fn baseline<'a>(
     view: &'a Validated<'_>,
     config: &ScheduleConfig,
     plans: &BTreeMap<&OpKey, Plan>,
-    locks: &BTreeMap<&OpKey, Placement>,
 ) -> BTreeMap<&'a OpKey, Baseline> {
     let mut starts = BTreeMap::new();
     let mut baselines = BTreeMap::new();
     for key in view.topological_order.iter().rev() {
-        if finish(plans, locks, key).is_none() {
+        if plans[key].choice.is_err() {
             continue;
         }
         let due = view.orders[&key.order_ref].due_at;
         let latest_finish_at = target_end(view, key, due, |succ| starts.get(succ).copied());
-        let start = if let Some(lock) = locks.get(key) {
-            let Ok((start, _)) = lock.window else {
-                unreachable!("a lock must have a window for {key:?}");
-            };
-            start
-        } else {
-            plans[key]
-                .candidates
-                .iter()
-                .filter_map(|p| p.place(Direction::Backward, latest_finish_at))
-                .map(|w| w.start_at)
-                .max()
-                .unwrap_or(SchedTime(0))
-        };
+        let start = plans[key]
+            .candidates
+            .iter()
+            .filter_map(|p| p.place(Direction::Backward, latest_finish_at))
+            .map(|w| w.start_at)
+            .max()
+            .unwrap_or(SchedTime(0));
         starts.insert(key, start);
         baselines.insert(
             key,
@@ -537,19 +499,12 @@ fn baseline<'a>(
         );
     }
 
-    // Only the lead-time test uses a lock's deadline in place of a late finish (K13).
     let material = config.material_mode == MaterialConstraintMode::On;
     let horizon = config.horizon_end_at;
     let mut unconstrained = BTreeMap::new();
     for key in &view.topological_order {
-        let actual = finish(plans, locks, key);
-        if locks.contains_key(key) {
-            if let Some(end) = actual {
-                unconstrained.insert(key, end.min(baselines[key].latest_finish_at));
-            }
-            continue;
-        }
-        let free = if material || !locks.is_empty() {
+        let actual = finish(plans, key);
+        let free = if material {
             let end = forward_window(view, key, &plans[key].candidates, horizon, false, |pred| {
                 unconstrained.get(pred).copied()
             })
@@ -571,7 +526,7 @@ fn baseline<'a>(
                 ExceptionType::InsufficientLeadTime
             } else if material
                 && let MaterialStatus::ReadyAt(ready) = view.operations[key].material_status
-                && earliest_without_material(view, key, horizon, |pred| finish(plans, locks, pred))
+                && earliest_without_material(view, key, horizon, |pred| finish(plans, pred))
                     .is_some_and(|t| ready > t)
             {
                 ExceptionType::MaterialDelayed
@@ -586,21 +541,16 @@ fn baseline<'a>(
 fn backward_pass(
     view: &Validated<'_>,
     plans: &mut BTreeMap<&OpKey, Plan>,
-    locks: &BTreeMap<&OpKey, Placement>,
     latest: &BTreeMap<&OpKey, Baseline>,
     horizon: SchedTime,
 ) {
     for key in view.topological_order.iter().rev() {
-        let Some(plan) = plans.get(key) else { continue };
+        let plan = &plans[key];
         let Ok((projection, forward)) = &plan.choice else {
             continue;
         };
-        let successor_start = |succ: &OpKey| {
-            if let Some(lock) = locks.get(succ) {
-                return lock.window.ok().map(|(start, _)| start);
-            }
-            plans[succ].choice.as_ref().ok().map(|(_, w)| w.start_at)
-        };
+        let successor_start =
+            |succ: &OpKey| plans[succ].choice.as_ref().ok().map(|(_, w)| w.start_at);
         // A late successor cannot extend the predecessor's baseline deadline.
         let bound = latest[key].latest_finish_at.min(horizon);
         let target = target_end(view, key, bound, successor_start);
@@ -628,14 +578,14 @@ fn backward_pass(
         }
         let winner = *projection;
         let Some(plan) = plans.get_mut(key) else {
-            unreachable!("forward pass visits every unlocked operation")
+            unreachable!("forward pass visits every operation")
         };
         plan.choice = Ok((winner, candidate));
     }
 }
 
 /// Builds an operation exception with its stable, identifier-independent reason.
-pub(crate) fn op_exception(
+fn op_exception(
     key: &OpKey,
     exception_type: ExceptionType,
     occur_at: Option<SchedTime>,
@@ -654,12 +604,6 @@ pub(crate) fn op_exception(
             "An upstream delay caused the operation to finish late."
         }
         ExceptionType::PredecessorUnscheduled => "A predecessor could not be scheduled.",
-        ExceptionType::LockedOverlap => "Locked bookings overlap on this resource.",
-        ExceptionType::LockedPrecedenceViolation => "A predecessor cannot meet the locked start.",
-        ExceptionType::LockedMaterialViolation => {
-            "Required material is unavailable at the locked start."
-        }
-        ExceptionType::LockedLate => "The locked operation finishes after its latest finish.",
         ExceptionType::CapacityConstrained => "Waiting for capacity delayed the operation.",
         ExceptionType::NoQualifiedResource => "The group has no available resource.",
         ExceptionType::NoFitInHorizon => "The operation cannot fit within the scheduling horizon.",
@@ -690,11 +634,8 @@ fn aggregate_load(view: &Validated<'_>, result: &mut SchedulingResult) -> Result
             LoadTarget::Group { group_id, .. } => group_members(view, group_id),
         };
         for bucket in view.load_buckets.values() {
-            if bucket.end_at.0 <= 0 {
-                continue;
-            }
             let span = TimeInterval {
-                start_at: bucket.start_at.max(SchedTime(0)),
+                start_at: bucket.start_at,
                 end_at: bucket.end_at,
             };
             let mut load_s = 0_u64;
@@ -1754,33 +1695,16 @@ mod tests {
         Ok(())
     }
 
-    fn frozen(start: i64, end: i64) -> SchedOperation {
-        let id = ExtKey("machine".into());
-        let mut op = fixed("lock", 2, &ResourceSelector::Specific(id.clone()), 1);
-        op.lock = Some(crate::LockedState::FrozenSchedule {
-            start_at: SchedTime(start),
-            end_at: SchedTime(end),
-            bookings: vec![crate::LockedBooking {
-                req_line_number: 1,
-                resource_id: id,
-                phase: Run,
-                quantity: 1,
-                start_at: SchedTime(start),
-                end_at: SchedTime(end),
-            }],
-        });
-        op
-    }
-
     #[test]
-    fn late_final_lock_delays_successor_in_both_directions() -> Result<(), SchedError> {
+    fn late_predecessor_delays_successor_in_both_directions() -> Result<(), SchedError> {
         let (mut b, machine) = shop(&[(0, 20)]);
-        let mut lock = frozen(1, 10);
-        lock.prior_planned_start_at = Some(SchedTime(-1));
-        let p = b.order("P", 5, [lock]);
+        b.config(Direction::Forward, MaterialConstraintMode::On, 20);
+        let mut cut = fixed("cut", 1, &machine, 9);
+        cut.material_status = MaterialStatus::ReadyAt(SchedTime(1));
+        let p = b.order("P", 5, [cut]);
         let s = b.order("S", 11, [fixed("pack", 1, &machine, 2)]);
         b.edge(
-            op_key(&p, "lock"),
+            op_key(&p, "cut"),
             op_key(&s, "pack"),
             EdgeLag::WallSeconds(0),
         );
@@ -1789,7 +1713,7 @@ mod tests {
             snapshot.config.direction = direction;
             let r = schedule(&snapshot)?;
             assert_eq!(times(&r), [(Some(1), Some(10)), (Some(10), Some(12))]);
-            // P's deadline is min(5, 11 - 2). Without its delay S would finish at 7.
+            // Without the material delay the chain finishes at 11.
             let outcomes: Vec<_> = r
                 .operations
                 .iter()
@@ -1799,9 +1723,9 @@ mod tests {
                 outcomes,
                 [
                     (
-                        OperationScheduleStatus::Locked,
+                        OperationScheduleStatus::Scheduled,
                         5,
-                        Some(ExceptionType::LockedLate)
+                        Some(ExceptionType::InsufficientLeadTime)
                     ),
                     (
                         OperationScheduleStatus::Scheduled,
@@ -1813,14 +1737,14 @@ mod tests {
             assert_eq!(
                 exceptions(&r),
                 [
+                    (ExceptionType::InsufficientLeadTime, Some(10)),
                     (ExceptionType::PredecessorDelayed, Some(12)),
-                    (ExceptionType::LockedLate, Some(10)),
                     (ExceptionType::LateFinish, Some(10)),
                     (ExceptionType::LateFinish, Some(12)),
                 ]
             );
-            for e in &r.exceptions[1..3] {
-                assert_eq!(e.op_key, Some(op_key(&p, "lock")));
+            for e in [&r.exceptions[0], &r.exceptions[2]] {
+                assert_eq!(e.op_key, Some(op_key(&p, "cut")));
                 assert_eq!(e.order_ref.as_ref(), Some(&p));
                 assert_eq!(e.target, None);
             }
@@ -1829,16 +1753,17 @@ mod tests {
     }
 
     #[test]
-    fn successor_late_even_with_on_time_lock() -> Result<(), SchedError> {
+    fn successor_late_even_with_on_time_predecessor() -> Result<(), SchedError> {
         let (mut b, machine) = shop(&[(0, 20)]);
-        let p = b.order("P", 5, [frozen(1, 5)]);
+        let p = b.order("P", 5, [fixed("cut", 1, &machine, 4)]);
         let s = b.order("S", 11, [fixed("pack", 1, &machine, 2)]);
         b.edge(
-            op_key(&p, "lock"),
+            op_key(&p, "cut"),
             op_key(&s, "pack"),
             EdgeLag::WallSeconds(0),
         );
         let mut snapshot = b.build();
+        snapshot.orders[0].earliest_start_at = Some(SchedTime(1));
         snapshot.orders[1].earliest_start_at = Some(SchedTime(10));
         let r = schedule(&snapshot)?;
         assert_eq!(times(&r), [(Some(1), Some(5)), (Some(10), Some(12))]);
@@ -1851,127 +1776,25 @@ mod tests {
     }
 
     #[test]
-    fn locked_start_bounds_predecessor_without_moving_lock() -> Result<(), SchedError> {
-        let (mut b, machine) = shop(&[(0, 20)]);
-        b.order("parts", 20, [fixed("cut", 1, &machine, 5), frozen(3, 7)]);
-        let mut s = b.build();
-        for direction in [Direction::Forward, Direction::Backward] {
-            s.config.direction = direction;
-            let r = schedule(&s)?;
-            assert_eq!(times(&r), [(Some(0), Some(5)), (Some(3), Some(7))]);
-            assert_eq!(r.operations[0].late_s, 2);
-            assert_eq!(
-                causes(&r),
-                [Some(ExceptionType::InsufficientLeadTime), None]
-            );
-            assert_eq!(
-                exceptions(&r),
-                [
-                    (ExceptionType::InsufficientLeadTime, Some(5)),
-                    (ExceptionType::LockedPrecedenceViolation, Some(3)),
-                ]
-            );
-        }
-        s.orders[0].operations[0].run_duration = RunDuration::FixedSeconds(2);
-        let r = schedule(&s)?;
-        assert_eq!(times(&r), [(Some(1), Some(3)), (Some(3), Some(7))]);
-        assert!(r.exceptions.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn unscheduled_chain_stops_at_lock() -> Result<(), SchedError> {
-        let (mut b, machine) = shop(&[(0, 20)]);
-        b.config(Direction::Forward, MaterialConstraintMode::On, 20);
-        let mut cut = fixed("cut", 1, &machine, 2);
-        cut.material_status = MaterialStatus::UnknownBlocked;
-        b.order(
-            "parts",
-            20,
-            [cut, frozen(3, 7), fixed("pack", 3, &machine, 3)],
-        );
-        let mut s = b.build();
-        for (direction, start, end) in [(Direction::Forward, 7, 10), (Direction::Backward, 17, 20)]
-        {
-            s.config.direction = direction;
-            let r = schedule(&s)?;
-            assert_eq!(
-                times(&r),
-                [(None, None), (Some(3), Some(7)), (Some(start), Some(end))]
-            );
-            assert_eq!(
-                causes(&r),
-                [Some(ExceptionType::MaterialUnavailable), None, None]
-            );
-            assert_eq!(
-                exceptions(&r),
-                [
-                    (ExceptionType::MaterialUnavailable, None),
-                    (ExceptionType::LockedPrecedenceViolation, Some(3)),
-                ]
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn locked_group_load_counts_only_future_member_s() -> Result<(), SchedError> {
-        let mut b = SnapshotBuilder::default();
-        let cal = b.calendar("shift", &[(1, 8)]);
-        let machine = b.resource("machine", &cal);
-        let spare = b.resource("spare", &cal);
-        let mut lock = frozen(-4, 5);
-        lock.requirements[0].selector = b.group("shop", &[spare, machine.clone()]);
-        b.order("parts", 10, [lock]);
-        b.bucket("past", -8, 0);
-        let bucket_id = b.bucket("both", -3, 4);
-        let r = schedule(&b.build())?;
-        let target = LoadTarget::Resource(machine);
-        assert_eq!(r.bookings[0].target, target);
-        assert_eq!(r.bookings[0].start_at, SchedTime(-4));
-        assert_eq!(r.operations[0].run_s, 9);
-        assert_eq!(
-            r.load_buckets,
-            [ResourceLoadBucket {
-                target: target.clone(),
-                bucket_id,
-                bucket_start_at: SchedTime(-3),
-                bucket_end_at: SchedTime(4),
-                capacity_s: 3,
-                load_s: 4,
-            }]
-        );
-        assert_eq!(
-            exceptions(&r),
-            [(ExceptionType::CapacityOverload, Some(-3))]
-        );
-        assert_eq!(r.exceptions[0].target, Some(target));
-        Ok(())
-    }
-
-    #[test]
     fn finite_report_attributes_wait_and_inherited_delay() -> Result<(), SchedError> {
         let (mut b, machine) = shop(&[(0, 20)]);
         b.order(
             "parts",
             9,
-            [
-                frozen(0, 5),
-                fixed("cut", 3, &machine, 2),
-                fixed("pack", 4, &machine, 2),
-            ],
+            [fixed("cut", 3, &machine, 2), fixed("pack", 4, &machine, 2)],
         );
         let mut s = b.build();
         s.config.capacity_mode = crate::CapacityMode::Finite;
         let view = crate::validate::validate(&s)?;
-        let mut placements = crate::locked::placements(&view, s.config.horizon_end_at)?;
-        let baselines = super::baselines(&view, &s.config, &placements)?;
-        // Without contention the chain finishes at 5, 7 and 9.
-        for (key, finish) in view.topological_order.iter().zip([5, 7, 9]) {
+        let mut placements = std::collections::BTreeMap::new();
+        let baselines = super::baselines(&view, &s.config)?;
+        // The two latest finishes are 7 and 9.
+        for (key, finish) in view.topological_order.iter().zip([7, 9]) {
             assert_eq!(baselines[key].latest_finish_at, SchedTime(finish));
             assert_eq!(baselines[key].cause, None);
         }
-        for (key, (start, end, waited)) in view.topological_order[1..]
+        for (key, (start, end, waited)) in view
+            .topological_order
             .iter()
             .zip([(6, 8, true), (8, 10, false)])
         {
@@ -1979,7 +1802,6 @@ mod tests {
                 key,
                 super::Placement {
                     window: Ok((SchedTime(start), SchedTime(end))),
-                    setup_s: 0,
                     run_s: 2,
                     waited,
                     bookings: vec![ResourceBooking {
@@ -1994,11 +1816,10 @@ mod tests {
                 },
             );
         }
-        let r = super::report(&view, &s.config, placements, &baselines)?;
+        let r = super::report(&view, placements, &baselines)?;
         assert_eq!(
             causes(&r),
             [
-                None,
                 Some(ExceptionType::CapacityConstrained),
                 Some(ExceptionType::PredecessorDelayed)
             ]

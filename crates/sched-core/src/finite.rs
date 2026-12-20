@@ -6,60 +6,32 @@ use std::collections::BTreeMap;
 use crate::crp::{Placement, Projection, Window};
 use crate::validate::{Validated, op_sort_key};
 use crate::{
-    BookingPhase, Direction, ExceptionType, ExtKey, LoadTarget, LockedState,
-    MaterialConstraintMode, MaterialStatus, OpKey, PriorityPolicy, ResourceBooking,
-    ResourceSelector, RunDuration, SchedError, SchedTime, ScheduleConfig, SchedulingResult,
-    SchedulingSnapshot, TimeInterval, crp, intervals, locked,
+    BookingPhase, Direction, ExceptionType, ExtKey, LoadTarget, MaterialConstraintMode,
+    MaterialStatus, OpKey, PriorityPolicy, ResourceBooking, RunDuration, SchedError,
+    ScheduleConfig, SchedulingResult, SchedulingSnapshot, TimeInterval, crp,
 };
 
-/// Reserves locked windows from time zero, then places ready work (K1–K8, K14).
+/// Places ready work in priority order.
 ///
 /// # Errors
 ///
-/// Return an error for a lock outside the horizon or unrepresentable
-/// arithmetic. Infeasible placements are operation outcomes.
+/// Return an error for unrepresentable arithmetic.
+/// Infeasible placements are operation outcomes.
 pub(crate) fn schedule(
     snapshot: &SchedulingSnapshot,
     view: &Validated<'_>,
 ) -> Result<SchedulingResult, SchedError> {
     let config = &snapshot.config;
-    let mut placements = locked::placements(view, config.horizon_end_at)?;
+    let mut placements = BTreeMap::new();
     let mut occupied = Occupancy::new();
-    for (key, lock) in &placements {
-        let Ok((start, end)) = lock.window else {
-            unreachable!("a locked operation must have a window for {key:?}");
-        };
-        // All bookings of a lock name the same resource.
-        let Some(booking) = lock.bookings.first() else {
-            continue;
-        };
-        let LoadTarget::Resource(id) = &booking.target else {
-            unreachable!("a lock must book an individual resource");
-        };
-        if end > SchedTime(0) {
-            occupied.entry(id.clone()).or_default().push(TimeInterval {
-                start_at: start.max(SchedTime(0)),
-                end_at: end,
-            });
-        }
-    }
-    for busy in occupied.values_mut() {
-        busy.sort_unstable();
-        *busy = intervals::union(busy, &[]);
-    }
-
-    let baselines = crp::baselines(view, config, &placements)?;
+    let baselines = crp::baselines(view, config)?;
     let mut pending = BTreeMap::new();
     let mut ready = BTreeMap::new();
-    for (rank, key) in pick_order(view, config.priority_policy, &placements)?
+    for (rank, key) in pick_order(view, config.priority_policy)?
         .into_iter()
         .enumerate()
     {
-        // A lock already has an end, irrespective of its own predecessors.
-        let count = view.predecessors[key]
-            .iter()
-            .filter(|(p, _)| !placements.contains_key(p))
-            .count();
+        let count = view.predecessors[key].len();
         pending.insert(key, (rank, count));
         if count == 0 {
             ready.insert(rank, key);
@@ -75,7 +47,7 @@ pub(crate) fn schedule(
         }
         for (succ, _) in &view.successors[key] {
             let Some((rank, count)) = pending.get_mut(succ) else {
-                continue; // Locks have already released their successors.
+                unreachable!("every successor has a rank");
             };
             *count = count.checked_sub(1).unwrap_or_else(|| {
                 unreachable!("each outgoing edge must match a pending predecessor")
@@ -101,7 +73,7 @@ pub(crate) fn schedule(
             );
         }
     }
-    crp::report(view, config, placements, &baselines)
+    crp::report(view, placements, &baselines)
 }
 
 // Assign each operation a unique rank once. Zero work outranks every pick,
@@ -109,37 +81,25 @@ pub(crate) fn schedule(
 fn pick_order<'v>(
     view: &'v Validated<'_>,
     policy: PriorityPolicy,
-    locks: &BTreeMap<&OpKey, Placement>,
 ) -> Result<Vec<&'v OpKey>, SchedError> {
     let mut totals = BTreeMap::new();
     let mut ranked = Vec::new();
     // Routing edges guarantee reverse line order within each order.
     for key in view.topological_order.iter().rev() {
         let op = view.operations[key];
-        let lock = locks.get(key);
         let mut work = 0;
         if policy == PriorityPolicy::CriticalRatio {
-            let setup = lock.map_or(op.base_setup_s, |p| p.setup_s);
-            // For a group run in progress, K7 uses the first member's efficiency.
-            let estimate_group_run = matches!(op.lock, Some(LockedState::InProgress { .. }))
-                && matches!(op.run_duration, RunDuration::RatePerHour(_))
-                && matches!(op.requirements[0].selector, ResourceSelector::Group { .. });
-            let run = match lock {
-                Some(p) if !estimate_group_run => p.run_s,
-                _ => crp::unscheduled_run_s(view, key)?,
-            };
+            let run = crp::unscheduled_run_s(view, key)?;
             let total = totals.entry(&key.order_ref).or_insert(0_u64);
-            *total = total.saturating_add(setup).saturating_add(run);
+            *total = total.saturating_add(op.base_setup_s).saturating_add(run);
             work = *total;
         }
-        if lock.is_none() {
-            let has_work = op.base_setup_s > 0
-                || match op.run_duration {
-                    RunDuration::FixedSeconds(s) => s > 0,
-                    RunDuration::RatePerHour(_) => !op.remaining_qty.is_zero(),
-                };
-            ranked.push((key, has_work, work));
-        }
+        let has_work = op.base_setup_s > 0
+            || match op.run_duration {
+                RunDuration::FixedSeconds(s) => s > 0,
+                RunDuration::RatePerHour(_) => !op.remaining_qty.is_zero(),
+            };
+        ranked.push((key, has_work, work));
     }
     ranked.sort_unstable_by(|&(a, active_a, work_a), &(b, active_b, work_b)| {
         let left = view.orders[&a.order_ref];
@@ -175,7 +135,6 @@ fn unscheduled(
 ) -> Result<Placement, SchedError> {
     Ok(Placement {
         window: Err(reason),
-        setup_s: view.operations[key].base_setup_s,
         run_s: crp::unscheduled_run_s(view, key)?,
         bookings: Vec::new(),
         waited: false,
@@ -264,7 +223,6 @@ fn place(
     }
     Ok(Placement {
         window: Ok((w.start_at, w.end_at)),
-        setup_s: op.base_setup_s,
         run_s: winner.run_s,
         bookings,
         waited: free != Some((w.end_at, w.start_at)),
@@ -297,12 +255,12 @@ fn avoid_collisions(
 mod tests {
     use rust_decimal::Decimal;
 
-    use crate::fixture::{SnapshotBuilder, in_progress, op_key, operation};
+    use crate::fixture::{SnapshotBuilder, op_key, operation};
     use crate::{
-        BookingPhase, CapacityMode, Direction, EdgeLag, ExceptionType, ExtKey, LoadTarget,
-        LockedBooking, LockedState, MaterialConstraintMode, MaterialStatus,
-        OperationScheduleStatus, PriorityPolicy, ResourceSelector, RunDuration, SchedError,
-        SchedOperation, SchedTime, SchedulingResult, SchedulingSnapshot, schedule,
+        CapacityMode, Direction, EdgeLag, ExceptionType, ExtKey, LoadTarget,
+        MaterialConstraintMode, MaterialStatus, OperationScheduleStatus, PriorityPolicy,
+        ResourceSelector, RunDuration, SchedError, SchedOperation, SchedTime, SchedulingResult,
+        SchedulingSnapshot, schedule,
     };
 
     fn shop(windows: &[(i64, i64)]) -> (SnapshotBuilder, ExtKey) {
@@ -327,26 +285,6 @@ mod tests {
             ResourceSelector::Specific(machine.clone()),
             RunDuration::FixedSeconds(seconds),
         )
-    }
-
-    fn frozen(machine: &ExtKey, spans: &[(i64, i64)]) -> SchedOperation {
-        let mut op = job(machine, 1);
-        op.lock = Some(LockedState::FrozenSchedule {
-            start_at: SchedTime(spans[0].0),
-            end_at: SchedTime(spans[spans.len() - 1].1),
-            bookings: spans
-                .iter()
-                .map(|&(start, end)| LockedBooking {
-                    req_line_number: 1,
-                    resource_id: machine.clone(),
-                    phase: BookingPhase::Run,
-                    quantity: 1,
-                    start_at: SchedTime(start),
-                    end_at: SchedTime(end),
-                })
-                .collect(),
-        });
-        op
     }
 
     // Rows in canonical order, regardless of selection order.
@@ -423,72 +361,6 @@ mod tests {
         assert_eq!(windows(&r), [Some((0, 2)), Some((2, 7)), Some((2, 6))]);
         assert_eq!(r.operations[1].run_s, 3);
         assert_eq!(r.bookings[2].target, LoadTarget::Resource(fast));
-        Ok(())
-    }
-
-    #[test]
-    fn ratio_uses_first_group_member_for_rate_in_progress() -> Result<(), SchedError> {
-        let mut b = SnapshotBuilder::default();
-        let shifts = b.calendar("open", &[(0, 4)]);
-        let m = b.resource("M", &shifts);
-        let n = b.resource("N", &shifts);
-        let group = b.group("both", &[n.clone(), m.clone()]);
-        let mut finish = operation(
-            "finish",
-            2,
-            group,
-            RunDuration::RatePerHour(Decimal::from(1800)),
-        );
-        finish.base_setup_s = 1;
-        finish.lock = Some(in_progress(&n, -1, 0));
-        b.order("A", 4, [job(&m, 1), finish]);
-        b.order("B", 3, [job(&m, 2)]);
-        let mut s = finite(b, PriorityPolicy::CriticalRatio);
-        s.resources[1].efficiency_factor = Decimal::from(2);
-
-        // M needs 2 s, so 4/(1+2) < 3/2. The actual lock on N needs only 1 s.
-        let r = schedule(&s)?;
-        assert_eq!(windows(&r), [Some((0, 1)), Some((-1, 1)), Some((1, 3))]);
-        assert_eq!(r.operations[1].status, OperationScheduleStatus::Locked);
-        assert_eq!(r.bookings[1].target, LoadTarget::Resource(n));
-
-        // Completed setup adds nothing, so 5/(1+2) > 3/2.
-        s.orders[0].due_at = SchedTime(5);
-        assert_eq!(
-            windows(&schedule(&s)?),
-            [Some((2, 3)), Some((-1, 1)), Some((0, 2))]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn ratio_counts_only_remaining_fixed_work_in_progress() -> Result<(), SchedError> {
-        let (mut b, m) = shop(&[(0, 4)]);
-        let shifts = b.calendar("other", &[(0, 4)]);
-        let n = b.resource("other", &shifts);
-        let group = b.group("both", &[m.clone(), n.clone()]);
-        let mut finish = operation("finish", 2, group, RunDuration::FixedSeconds(3));
-        finish.lock = Some(in_progress(&n, -2, 2));
-        b.order("A", 4, [job(&m, 1), finish]);
-        b.order("B", 3, [job(&m, 2)]);
-        // A has one second left on the lock, so 4/(1+1) > 3/2.
-        let r = schedule(&finite(b, PriorityPolicy::CriticalRatio))?;
-        assert_eq!(windows(&r), [Some((2, 3)), Some((-2, 1)), Some((0, 2))]);
-        Ok(())
-    }
-
-    #[test]
-    fn ratio_uses_later_locked_work_instead_of_nominal_duration() -> Result<(), SchedError> {
-        let (mut b, m) = shop(&[(0, 20)]);
-        let mut first = job(&m, 2);
-        first.line_number = 0;
-        first.op_id = ExtKey("first".into());
-        first.durable_key = "first".into();
-        b.order("A", 14, [first, frozen(&m, &[(8, 14)])]);
-        b.order("B", 8, [job(&m, 4)]);
-        // 14/(2+6) < 8/4, whereas the lock's nominal duration is only 1 s.
-        let r = schedule(&finite(b, PriorityPolicy::CriticalRatio))?;
-        assert_eq!(windows(&r), [Some((0, 2)), Some((8, 14)), Some((2, 6))]);
         Ok(())
     }
 
@@ -581,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn use_the_gap_before_a_lock_without_splitting_around_it() -> Result<(), SchedError> {
+    fn use_the_gap_before_a_job_without_splitting_around_it() -> Result<(), SchedError> {
         for interruptible in [false, true] {
             let (mut b, m) = shop(&[(0, 20)]);
             let mut long = job(&m, 6);
@@ -590,21 +462,12 @@ mod tests {
             let mut short = job(&m, 4);
             short.run_interruptible = interruptible;
             b.order("B", 12, [short]);
-            b.order("P", 20, [frozen(&m, &[(5, 9)])]);
+            let mut p = job(&m, 4);
+            p.material_status = MaterialStatus::ReadyAt(SchedTime(5));
+            b.order("P", 9, [p]);
             let r = schedule(&finite(b, PriorityPolicy::DueDate))?;
             assert_eq!(windows(&r), [Some((9, 15)), Some((0, 4)), Some((5, 9))]);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn wall_clock_lock_inside_shift_break_blocks_the_whole_window() -> Result<(), SchedError> {
-        let (mut b, m) = shop(&[(0, 4), (8, 20)]);
-        b.order("A", 20, [job(&m, 6)]);
-        b.order("P", 20, [frozen(&m, &[(5, 7)])]);
-        // Without the lock the run would span [0,10), crossing [5,7).
-        let r = schedule(&finite(b, PriorityPolicy::DueDate))?;
-        assert_eq!(windows(&r), [Some((8, 14)), Some((5, 7))]);
         Ok(())
     }
 
@@ -625,57 +488,6 @@ mod tests {
             Some(ExceptionType::NoFitInHorizon)
         );
         assert_eq!(r.load_buckets[0].load_s, 7);
-        Ok(())
-    }
-
-    #[test]
-    fn overlapping_locks_hold_the_entire_frozen_window() -> Result<(), SchedError> {
-        let (mut b, m) = shop(&[(0, 20)]);
-        b.order("A", 10, [job(&m, 4)]);
-        b.order("P", 20, [frozen(&m, &[(-3, 2), (6, 9)])]);
-        b.order("Q", 20, [frozen(&m, &[(1, 2)])]);
-        let r = schedule(&finite(b, PriorityPolicy::DueDate))?;
-        // Q overlaps P's first booking. P still holds [2,6) until its run resumes.
-        assert_eq!(windows(&r), [Some((9, 13)), Some((-3, 9)), Some((1, 2))]);
-        Ok(())
-    }
-
-    #[test]
-    fn frozen_gap_across_zero_is_reserved_from_zero() -> Result<(), SchedError> {
-        let (mut b, m) = shop(&[(0, 20)]);
-        b.order("A", 20, [job(&m, 4)]);
-        b.order("P", 20, [frozen(&m, &[(-3, -1), (6, 9)])]);
-        b.order("Q", 20, [frozen(&m, &[(4, 5)])]);
-        let r = schedule(&finite(b, PriorityPolicy::DueDate))?;
-        assert_eq!(windows(&r), [Some((9, 13)), Some((-3, 9)), Some((4, 5))]);
-        // Q is inside P's window but their bookings are disjoint.
-        assert!(r.exceptions.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn in_progress_run_holds_the_machine_across_a_break() -> Result<(), SchedError> {
-        let (mut b, m) = shop(&[(0, 2), (5, 20)]);
-        let mut p = job(&m, 6);
-        p.lock = Some(in_progress(&m, -1, 1));
-        b.order("P", 20, [p]);
-        b.order("A", 20, [job(&m, 3)]);
-        // Five seconds remain, using [0,2) and [5,8). The break is closed to A too.
-        let r = schedule(&finite(b, PriorityPolicy::DueDate))?;
-        assert_eq!(windows(&r), [Some((8, 11)), Some((-1, 8))]);
-        Ok(())
-    }
-
-    #[test]
-    fn in_progress_lock_with_no_remaining_work_holds_nothing() -> Result<(), SchedError> {
-        let (mut b, m) = shop(&[(0, 20)]);
-        let mut p = job(&m, 2);
-        p.lock = Some(in_progress(&m, -2, 2));
-        b.order("P", 20, [p]);
-        b.order("A", 20, [job(&m, 3)]);
-        let r = schedule(&finite(b, PriorityPolicy::DueDate))?;
-        assert_eq!(windows(&r), [Some((0, 3)), Some((-2, 0))]);
-        assert_eq!(r.bookings.len(), 1);
         Ok(())
     }
 
@@ -744,7 +556,7 @@ mod tests {
                 RunDuration::RatePerHour(Decimal::from(600)),
             )],
         );
-        b.order("P", 20, [frozen(&fast, &[(0, 3)])]);
+        b.order("P", 3, [job(&fast, 3)]);
         let mut s = finite(b, PriorityPolicy::DueDate);
         s.resources[0].efficiency_factor = Decimal::from(2);
         s.resources[2].efficiency_factor = Decimal::from(10);
@@ -758,7 +570,7 @@ mod tests {
             Some(ExceptionType::CapacityConstrained)
         );
 
-        s.orders[1].operations[0] = frozen(&fast, &[(0, 2)]);
+        s.orders[1].operations[0] = job(&fast, 2);
         let r = schedule(&s)?;
         assert_eq!(windows(&r)[0], Some((2, 5)));
         assert_eq!(r.bookings[0].target, LoadTarget::Resource(fast));
@@ -822,7 +634,7 @@ mod tests {
             op_key(&urgent, "work"),
             EdgeLag::WallSeconds(0),
         );
-        b.order("P", 20, [frozen(&m, &[(0, 3)])]);
+        b.order("P", 3, [job(&m, 3)]);
         let mut snapshot = finite(b, PriorityPolicy::DueDate);
         for policy in [PriorityPolicy::DueDate, PriorityPolicy::CriticalRatio] {
             snapshot.config.priority_policy = policy;
@@ -880,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn unscheduled_reasons_take_precedence_and_stop_at_lock() -> Result<(), SchedError> {
+    fn unscheduled_reasons_take_precedence() -> Result<(), SchedError> {
         let (mut b, m) = shop(&[(0, 20)]);
         let empty = b.group("empty", &[]);
         let mut blocked = operation("work", 1, empty.clone(), RunDuration::FixedSeconds(1));
@@ -892,9 +704,11 @@ mod tests {
             20,
             [operation("work", 1, empty, RunDuration::FixedSeconds(1))],
         );
-        let p = b.order("P", 20, [frozen(&m, &[(5, 9)])]);
+        let mut work = job(&m, 4);
+        work.material_status = MaterialStatus::ReadyAt(SchedTime(5));
+        let p = b.order("P", 20, [work]);
         let s = b.order("S", 20, [job(&m, 2)]);
-        for (from, to) in [(&a, &c), (&c, &p), (&p, &s)] {
+        for (from, to) in [(&a, &c), (&p, &s)] {
             b.edge(
                 op_key(from, "work"),
                 op_key(to, "work"),
@@ -924,12 +738,6 @@ mod tests {
         assert_eq!(
             r.operations[2].status_reason,
             Some(ExceptionType::NoQualifiedResource)
-        );
-        assert_eq!(r.operations[3].status, OperationScheduleStatus::Locked);
-        assert!(
-            r.exceptions
-                .iter()
-                .any(|e| e.exception_type == ExceptionType::LockedPrecedenceViolation)
         );
         snapshot.config.material_mode = MaterialConstraintMode::Off;
         let r = schedule(&snapshot)?;

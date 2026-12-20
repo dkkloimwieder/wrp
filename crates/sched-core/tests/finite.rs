@@ -1,28 +1,26 @@
-//! Milestone 2 placement, locks and independent verifier regressions.
+//! Milestone 2 placement and independent verifier regressions.
 mod common;
 
 use common::{checked, keys::check_shuffle_and_replacement};
 use rust_decimal::Decimal;
-use sched_core::fixture::{SnapshotBuilder, frozen, in_progress, op_key, operation};
+use sched_core::fixture::{SnapshotBuilder, op_key, operation};
 use sched_core::{
     BookingPhase::{self, Run, Setup},
     CapacityMode::{Finite, Infinite},
     Direction, EdgeLag,
     ExceptionType::{
-        self, CapacityConstrained, CapacityOverload, InsufficientLeadTime, LateFinish, LockedLate,
-        LockedMaterialViolation, LockedOverlap, LockedPrecedenceViolation, MaterialDelayed,
-        MaterialUnavailable, NoFitInHorizon, NoQualifiedResource, PastDueStart, PredecessorDelayed,
-        PredecessorUnscheduled,
+        self, CapacityConstrained, CapacityOverload, InsufficientLeadTime, LateFinish,
+        MaterialDelayed, MaterialUnavailable, NoFitInHorizon, NoQualifiedResource, PastDueStart,
+        PredecessorDelayed, PredecessorUnscheduled,
     },
-    ExtKey, LoadTarget, LockedState,
+    ExtKey, LoadTarget,
     MaterialConstraintMode::{Off, On},
     MaterialStatus, OpKey,
-    OperationScheduleStatus::{self, Locked, Scheduled, Unscheduled},
+    OperationScheduleStatus::{self, Scheduled, Unscheduled},
     OrderRef,
     PriorityPolicy::{self, CriticalRatio, DueDate, PriorityDueDate},
-    ResourceBooking, ResourceLoadBucket, ResourceSelector, RunDuration, SchedError,
-    SchedExceptionMessage, SchedOperation, SchedTime, SchedulingResult, SchedulingSnapshot,
-    schedule, verify_schedule,
+    ResourceBooking, ResourceLoadBucket, ResourceSelector, RunDuration, SchedError, SchedOperation,
+    SchedTime, SchedulingResult, SchedulingSnapshot, verify_schedule,
 };
 
 fn id(name: &str) -> ExtKey {
@@ -53,12 +51,6 @@ fn work(name: &str, seconds: u64) -> SchedOperation {
 // Each order has one operation of the same name.
 fn key(name: &str) -> OpKey {
     op_key(&OrderRef::WorkOrder(id(name)), name)
-}
-
-fn lock(name: &str, start: i64, end: i64) -> SchedOperation {
-    let mut op = work(name, 1);
-    op.lock = Some(frozen(&id("M"), &[(Run, start, end)]));
-    op
 }
 
 type Outcome<'a> = (
@@ -238,51 +230,27 @@ fn critical_ratio_counts_setup_and_later_operations() -> Result<(), SchedError> 
 }
 
 #[test]
-fn gap_before_a_lock_must_fit_the_whole_operation() -> Result<(), SchedError> {
+fn gap_before_another_job_must_fit_the_whole_operation() -> Result<(), SchedError> {
     for (duration, split, start, end) in [(4, true, 0, 4), (6, false, 9, 15), (6, true, 9, 15)] {
         let mut b = shop(DueDate);
         let mut a = work("A", duration);
         a.run_interruptible = split;
         b.order("A", 20, [a]);
-        b.order("P", 20, [lock("P", 5, 9)]);
+        b.config(Direction::Forward, On, 20);
+        let mut p = work("P", 4);
+        p.material_status = MaterialStatus::ReadyAt(SchedTime(5));
+        b.order("P", 9, [p]);
         let r = checked(&b.build())?;
         assert_plan(
             &r,
             &[
                 ("A", Scheduled, Some((start, end)), 0, None),
-                ("P", Locked, Some((5, 9)), 0, None),
+                ("P", Scheduled, Some((5, 9)), 0, None),
             ],
             &[],
         );
         assert_bookings(&r, &[("A", "M", Run, start, end), ("P", "M", Run, 5, 9)]);
     }
-    Ok(())
-}
-
-#[test]
-fn frozen_lock_holds_open_time_between_setup_and_run() -> Result<(), SchedError> {
-    let mut b = shop(DueDate);
-    let mut p = work("P", 3);
-    p.lock = Some(frozen(&id("M"), &[(Setup, 0, 2), (Run, 5, 8)]));
-    b.order("P", 20, [p]);
-    b.order("A", 20, [work("A", 3)]);
-    let r = checked(&b.build())?;
-    assert_plan(
-        &r,
-        &[
-            ("A", Scheduled, Some((8, 11)), 0, None),
-            ("P", Locked, Some((0, 8)), 0, None),
-        ],
-        &[],
-    );
-    assert_bookings(
-        &r,
-        &[
-            ("A", "M", Run, 8, 11),
-            ("P", "M", Setup, 0, 2),
-            ("P", "M", Run, 5, 8),
-        ],
-    );
     Ok(())
 }
 
@@ -419,35 +387,9 @@ fn setup_holds_open_shift_tail_until_run() -> Result<(), SchedError> {
     Ok(())
 }
 
-fn reject_without(s: &SchedulingSnapshot, r: &SchedulingResult, exception_type: ExceptionType) {
-    let mut removed = false;
-    for (i, event) in r.exceptions.iter().enumerate() {
-        if event.exception_type != exception_type {
-            continue;
-        }
-        let mut changed = r.clone();
-        changed.exceptions.remove(i);
-        let check = verify_schedule(s, &changed);
-        if exception_type == LockedOverlap && s.config.capacity_mode == Finite {
-            assert!(
-                matches!(&check, Err(e) if e.is_concurrency_violation()),
-                "{exception_type:?}: {check:?}"
-            );
-        } else {
-            assert!(
-                matches!(&check, Err(e) if e.is_missing_exception()),
-                "{exception_type:?}: {check:?}"
-            );
-        }
-        removed = true;
-    }
-    assert!(removed, "no {exception_type:?} to remove");
-}
-
 #[test]
-fn past_due_predecessor_and_unknown_material_cannot_move_a_lock() -> Result<(), SchedError> {
+fn past_due_start_is_reported_for_a_predecessor() -> Result<(), SchedError> {
     let mut b = shop(DueDate);
-    b.config(Direction::Forward, On, 20);
     let n = b.resource("N", &id("open"));
     let mut a = operation(
         "A",
@@ -456,267 +398,83 @@ fn past_due_predecessor_and_unknown_material_cannot_move_a_lock() -> Result<(), 
         RunDuration::FixedSeconds(6),
     );
     a.prior_planned_start_at = Some(SchedTime(-2));
-    b.order("A", 20, [a]);
-    let mut p = lock("P", 4, 7);
-    p.prior_planned_start_at = Some(SchedTime(-3));
-    p.material_status = MaterialStatus::UnknownBlocked;
-    b.order("P", 20, [p]);
+    b.order("A", 4, [a]);
     b.order("S", 20, [work("S", 2)]);
-    b.edge(key("A"), key("P"), EdgeLag::WallSeconds(0));
-    b.edge(key("P"), key("S"), EdgeLag::WallSeconds(0));
-    // P's fixed start bounds A's latest finish at 4, even with both orders due at 20.
-    let s = b.build();
-    let r = checked(&s)?;
+    b.edge(key("A"), key("S"), EdgeLag::WallSeconds(1));
+    let r = checked(&b.build())?;
     assert_plan(
         &r,
         &[
             ("A", Scheduled, Some((0, 6)), 2, Some(InsufficientLeadTime)),
-            ("P", Locked, Some((4, 7)), 0, None),
             ("S", Scheduled, Some((7, 9)), 0, None),
         ],
         &[
             (PastDueStart, Some("A"), None, Some(-2)),
             (InsufficientLeadTime, Some("A"), None, Some(6)),
-            (LockedPrecedenceViolation, Some("P"), None, Some(4)),
-            (LockedMaterialViolation, Some("P"), None, Some(4)),
+            (LateFinish, Some("A"), None, Some(6)),
         ],
     );
-    assert_bookings(
-        &r,
-        &[
-            ("A", "N", Run, 0, 6),
-            ("P", "M", Run, 4, 7),
-            ("S", "M", Run, 7, 9),
-        ],
-    );
-    reject_without(&s, &r, LockedPrecedenceViolation);
-    reject_without(&s, &r, LockedMaterialViolation);
+    assert_bookings(&r, &[("A", "N", Run, 0, 6), ("S", "M", Run, 7, 9)]);
     Ok(())
 }
 
 #[test]
-fn a_lock_stops_unscheduled_propagation() -> Result<(), SchedError> {
-    let mut b = shop(DueDate);
-    b.config(Direction::Forward, On, 20);
-    let mut a = work("A", 3);
-    a.material_status = MaterialStatus::UnknownBlocked;
-    b.order("A", 20, [a]);
-    let mut p = lock("P", 4, 7);
-    p.material_status = MaterialStatus::ReadyAt(SchedTime(5));
-    b.order("P", 20, [p]);
-    b.order("S", 20, [work("S", 2)]);
-    b.edge(key("A"), key("P"), EdgeLag::WallSeconds(0));
-    b.edge(key("P"), key("S"), EdgeLag::WallSeconds(1));
-    let r = checked(&b.build())?;
-    assert_plan(
-        &r,
-        &[
-            ("A", Unscheduled, None, 0, Some(MaterialUnavailable)),
-            ("P", Locked, Some((4, 7)), 0, None),
-            ("S", Scheduled, Some((8, 10)), 0, None),
-        ],
-        &[
-            (MaterialUnavailable, Some("A"), None, None),
-            (LockedPrecedenceViolation, Some("P"), None, Some(4)),
-            (LockedMaterialViolation, Some("P"), None, Some(4)),
-        ],
-    );
-    assert_bookings(&r, &[("P", "M", Run, 4, 7), ("S", "M", Run, 8, 10)]);
-    Ok(())
-}
-
-#[test]
-fn overlapping_locks_report_first_nonnegative_overlap_on_both_sides() -> Result<(), SchedError> {
-    for mode in [Infinite, Finite] {
-        for (start, overlap) in [(-2, 0), (2, 2)] {
-            let mut b = shop(DueDate);
-            b.order("A", 20, [lock("A", -4, 4)]);
-            b.order("B", 20, [lock("B", start, 6)]);
-            let mut s = b.build();
-            s.config.capacity_mode = mode;
-            let r = checked(&s)?;
-            assert_plan(
-                &r,
-                &[
-                    ("A", Locked, Some((-4, 4)), 0, None),
-                    ("B", Locked, Some((start, 6)), 0, None),
-                ],
-                &[
-                    (LockedOverlap, Some("A"), Some(resource("M")), Some(overlap)),
-                    (LockedOverlap, Some("B"), Some(resource("M")), Some(overlap)),
-                ],
-            );
-            assert_bookings(&r, &[("A", "M", Run, -4, 4), ("B", "M", Run, start, 6)]);
-            reject_without(&s, &r, LockedOverlap);
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn non_interruptible_remaining_work_crosses_shift_end() -> Result<(), SchedError> {
-    let mut b = SnapshotBuilder::default();
-    b.finite(DueDate);
-    let cal = b.calendar("split", &[(0, 3), (10, 20)]);
-    let m = b.resource("M", &cal);
-    let mut p = work("P", 5);
-    p.run_interruptible = false;
-    p.base_setup_s = 4;
-    // Two setup seconds already done. The run starts at 2 and continues past 3.
-    let mut wip = in_progress(&m, -2, 0);
-    if let LockedState::InProgress {
-        setup_complete,
-        elapsed_setup_s,
-        ..
-    } = &mut wip
-    {
-        *setup_complete = false;
-        *elapsed_setup_s = 2;
-    }
-    p.lock = Some(wip);
-    b.order("P", 20, [p]);
-    let r = checked(&b.build())?;
-    assert_plan(&r, &[("P", Locked, Some((-2, 7)), 0, None)], &[]);
-    assert_eq!((r.operations[0].setup_s, r.operations[0].run_s), (2, 5));
-    assert_bookings(&r, &[("P", "M", Setup, 0, 2), ("P", "M", Run, 2, 7)]);
-    Ok(())
-}
-
-#[test]
-fn interruptible_group_wip_uses_assigned_member_across_a_break() -> Result<(), SchedError> {
-    let mut b = shop(DueDate);
-    let cal = b.calendar("split", &[(0, 2), (5, 20)]);
-    let n = b.resource("N", &cal);
-    let group = b.group("pair", &[id("M"), n.clone()]);
-    let mut p = operation("P", 1, group, RunDuration::RatePerHour(Decimal::from(400)));
-    p.lock = Some(in_progress(&n, -1, 1));
-    b.order("P", 20, [p]);
-    let mut s = b.build();
-    s.resources[1].efficiency_factor = Decimal::from(2);
-    // Remaining quantity already excludes completed work. N needs ceil(3600/800)
-    // = 5 open seconds, including three after the break.
-    for (mode, direction) in [
-        (Finite, Direction::Forward),
-        (Infinite, Direction::Forward),
-        (Infinite, Direction::Backward),
-    ] {
-        s.config.capacity_mode = mode;
-        s.config.direction = direction;
-        let r = checked(&s)?;
-        assert_plan(&r, &[("P", Locked, Some((-1, 8)), 0, None)], &[]);
-        assert_eq!((r.operations[0].setup_s, r.operations[0].run_s), (0, 5));
-        assert_bookings(&r, &[("P", "N", Run, 0, 2), ("P", "N", Run, 5, 8)]);
-    }
-    Ok(())
-}
-
-fn horizon_case(end: i64, lock: LockedState) -> SchedulingSnapshot {
-    let mut b = SnapshotBuilder::default();
-    b.finite(DueDate);
-    b.config(Direction::Forward, Off, end);
-    let cal = b.calendar("open", &[(0, end)]);
-    b.resource("M", &cal);
-    let mut p = work("P", 13);
-    p.lock = Some(lock);
-    b.order("P", 11, [p]);
-    let mut s = b.build();
-    s.orders[0].durable_key = "batch".into();
-    s.orders[0].operations[0].durable_key = "polish".into();
-    s
-}
-
-#[test]
-fn eleven_remaining_s_fit_exactly_at_eleven() -> Result<(), SchedError> {
-    let r = checked(&horizon_case(11, in_progress(&id("M"), -2, 2)))?;
-    assert_plan(&r, &[("P", Locked, Some((-2, 11)), 0, None)], &[]);
-    assert_eq!((r.operations[0].setup_s, r.operations[0].run_s), (0, 11));
-    assert_bookings(&r, &[("P", "M", Run, 0, 11)]);
-    Ok(())
-}
-
-#[test]
-fn a_lock_one_second_beyond_the_horizon_is_rejected() {
-    for lock in [
-        in_progress(&id("M"), -2, 2),
-        frozen(&id("M"), &[(Run, 0, 11)]),
-    ] {
-        let s = horizon_case(10, lock);
-        let Err(e) = schedule(&s) else {
-            unreachable!("lock shortened to fit")
-        };
-        assert!(e.is_invalid_snapshot(), "{e}");
-        let message = e.to_string();
-        assert!(
-            message.contains("batch")
-                && message.contains("polish")
-                && message
-                    .split(|c: char| !c.is_ascii_digit())
-                    .any(|n| n == "1"),
-            "{message}"
-        );
-        let empty = SchedulingResult {
-            operations: vec![],
-            bookings: vec![],
-            load_buckets: vec![],
-            exceptions: vec![],
-        };
-        assert!(matches!(verify_schedule(&s, &empty), Err(e) if e.is_invalid_snapshot()));
-    }
-}
-
-#[test]
-fn late_lock_delays_its_successor_in_both_modes() -> Result<(), SchedError> {
+fn late_predecessor_delays_its_successor_in_both_modes() -> Result<(), SchedError> {
     for mode in [Infinite, Finite] {
         let mut b = shop(DueDate);
-        b.order("P", 5, [lock("P", 3, 10)]);
+        b.config(Direction::Forward, On, 20);
+        let mut p = work("P", 7);
+        p.material_status = MaterialStatus::ReadyAt(SchedTime(3));
+        b.order("P", 5, [p]);
         b.order("S", 11, [work("S", 2)]);
         b.edge(key("P"), key("S"), EdgeLag::WallSeconds(0));
         let mut s = b.build();
         s.config.capacity_mode = mode;
-        // S's latest start is 9. P's deadline is min(5,9) = 5.
-        // Only the lead-time test uses 5 + 2 = 7 instead of 10 + 2 = 12.
+        // Without the material delay the chain would finish at 9.
         let r = checked(&s)?;
         assert_plan(
             &r,
             &[
-                ("P", Locked, Some((3, 10)), 5, Some(LockedLate)),
+                ("P", Scheduled, Some((3, 10)), 5, Some(InsufficientLeadTime)),
                 ("S", Scheduled, Some((10, 12)), 1, Some(PredecessorDelayed)),
             ],
             &[
+                (InsufficientLeadTime, Some("P"), None, Some(10)),
                 (PredecessorDelayed, Some("S"), None, Some(12)),
-                (LockedLate, Some("P"), None, Some(10)),
                 (LateFinish, Some("P"), None, Some(10)),
                 (LateFinish, Some("S"), None, Some(12)),
             ],
         );
         assert_bookings(&r, &[("P", "M", Run, 3, 10), ("S", "M", Run, 10, 12)]);
-        reject_without(&s, &r, LockedLate);
-        // Removing the reason as well cannot hide lateness below the order bound.
+        // Removing the reason cannot hide lateness below the order bound.
         let mut hidden = r.clone();
         hidden.operations[0].status_reason = None;
         hidden.operations[0].late_s = 0;
-        hidden.exceptions.retain(|e| e.exception_type != LockedLate);
+        hidden
+            .exceptions
+            .retain(|e| e.exception_type != InsufficientLeadTime);
         assert!(matches!(verify_schedule(&s, &hidden), Err(e) if e.is_invalid_result()));
     }
     Ok(())
 }
 
 #[test]
-fn on_time_lock_cannot_fix_insufficient_lead_time() -> Result<(), SchedError> {
+fn release_leaves_insufficient_lead_time_in_both_modes() -> Result<(), SchedError> {
     for mode in [Infinite, Finite] {
         let mut b = shop(DueDate);
-        b.order("P", 5, [lock("P", 3, 5)]);
+        b.order("P", 5, [work("P", 2)]);
         b.order("S", 11, [work("S", 2)]);
         b.edge(key("P"), key("S"), EdgeLag::WallSeconds(0));
         let mut s = b.build();
         s.config.capacity_mode = mode;
+        s.orders[0].earliest_start_at = Some(SchedTime(3));
         // Even with P on time, S's release at 10 leaves only one second.
         s.orders[1].earliest_start_at = Some(SchedTime(10));
         let r = checked(&s)?;
         assert_plan(
             &r,
             &[
-                ("P", Locked, Some((3, 5)), 0, None),
+                ("P", Scheduled, Some((3, 5)), 0, None),
                 (
                     "S",
                     Scheduled,
@@ -793,7 +551,9 @@ fn unscheduled_reasons_follow_precedence_material_group_then_window() -> Result<
     }
     b.edge(key("A"), key("B"), EdgeLag::WallSeconds(0));
     b.order("D", 20, [work("D", 6)]);
-    b.order("P", 20, [lock("P", 5, 16)]);
+    let mut p = work("P", 11);
+    p.material_status = MaterialStatus::ReadyAt(SchedTime(5));
+    b.order("P", 16, [p]);
     // Neither [0,5) nor [16,20) holds D, even though the calendar alone fits it.
     let r = checked(&b.build())?;
     assert_plan(
@@ -803,7 +563,7 @@ fn unscheduled_reasons_follow_precedence_material_group_then_window() -> Result<
             ("B", Unscheduled, None, 0, Some(PredecessorUnscheduled)),
             ("C", Unscheduled, None, 0, Some(NoQualifiedResource)),
             ("D", Unscheduled, None, 0, Some(NoFitInHorizon)),
-            ("P", Locked, Some((5, 16)), 0, None),
+            ("P", Scheduled, Some((5, 16)), 0, None),
         ],
         &[
             (MaterialUnavailable, Some("A"), None, None),
@@ -829,10 +589,10 @@ fn unscheduled_reasons_follow_precedence_material_group_then_window() -> Result<
 }
 
 #[test]
-fn infinite_load_clips_frozen_prefix_but_keeps_concurrent_work() -> Result<(), SchedError> {
-    let (mut b, group) = group_shop();
-    let mut p = operation("P", 1, group, RunDuration::FixedSeconds(1));
-    p.lock = Some(frozen(&id("M"), &[(Setup, -3, 1), (Run, 1, 4)]));
+fn infinite_load_counts_concurrent_work() -> Result<(), SchedError> {
+    let mut b = shop(DueDate);
+    let mut p = work("P", 3);
+    p.base_setup_s = 1;
     b.order("P", 20, [p]);
     b.order("A", 20, [work("A", 3)]);
     b.order("B", 20, [work("B", 2)]);
@@ -845,17 +605,16 @@ fn infinite_load_clips_frozen_prefix_but_keeps_concurrent_work() -> Result<(), S
         &[
             ("A", Scheduled, Some((0, 3)), 0, None),
             ("B", Scheduled, Some((0, 2)), 0, None),
-            ("P", Locked, Some((-3, 4)), 0, None),
+            ("P", Scheduled, Some((0, 4)), 0, None),
         ],
         &[(CapacityOverload, None, Some(resource("M")), Some(-3))],
     );
-    assert_eq!((r.operations[2].setup_s, r.operations[2].run_s), (4, 3));
     assert_bookings(
         &r,
         &[
             ("A", "M", Run, 0, 3),
             ("B", "M", Run, 0, 2),
-            ("P", "M", Setup, -3, 1),
+            ("P", "M", Setup, 0, 1),
             ("P", "M", Run, 1, 4),
         ],
     );
@@ -874,118 +633,8 @@ fn infinite_load_clips_frozen_prefix_but_keeps_concurrent_work() -> Result<(), S
     Ok(())
 }
 
-fn invalid_lock(lock: LockedState, selector: ResourceSelector, expected: fn(&SchedError) -> bool) {
-    let (mut b, _) = group_shop();
-    b.resource("outside", &id("open"));
-    let mut p = operation("P", 1, selector, RunDuration::FixedSeconds(3));
-    p.lock = Some(lock);
-    b.order("P", 20, [p]);
-    let s = b.build();
-    let check = schedule(&s);
-    assert!(
-        matches!(&check, Err(e) if expected(e)),
-        "{:?}: {check:?}",
-        s.orders[0].operations[0].lock
-    );
-}
-
 #[test]
-fn frozen_window_and_bookings_must_agree() {
-    let m = id("M");
-    let mut wrong_start = frozen(&m, &[(Run, 1, 4)]);
-    let mut wrong_end = wrong_start.clone();
-    let mut wrong_quantity = wrong_start.clone();
-    if let LockedState::FrozenSchedule { start_at, .. } = &mut wrong_start {
-        *start_at = SchedTime(0);
-    }
-    if let LockedState::FrozenSchedule { end_at, .. } = &mut wrong_end {
-        *end_at = SchedTime(5);
-    }
-    if let LockedState::FrozenSchedule { bookings, .. } = &mut wrong_quantity {
-        bookings[0].quantity = 2;
-    }
-    for lock in [
-        LockedState::FrozenSchedule {
-            start_at: SchedTime(1),
-            end_at: SchedTime(4),
-            bookings: vec![],
-        },
-        frozen(&m, &[(Run, -4, 0)]),
-        frozen(&m, &[(Run, -4, -1)]),
-        frozen(&m, &[(Run, 2, 2)]),
-        frozen(&m, &[(Run, 3, 2)]),
-        frozen(&m, &[(Setup, 0, 3), (Run, 2, 4)]),
-        wrong_start,
-        wrong_end,
-        wrong_quantity,
-    ] {
-        invalid_lock(lock, machine("M"), SchedError::is_invalid_snapshot);
-    }
-}
-
-#[test]
-fn locks_require_known_lines_and_resources() {
-    for missing_line in [true, false] {
-        let mut freeze = frozen(&id("M"), &[(Run, 1, 4)]);
-        let mut wip = in_progress(&id("M"), -1, 1);
-        if let LockedState::FrozenSchedule { bookings, .. } = &mut freeze {
-            if missing_line {
-                bookings[0].req_line_number = 2;
-            } else {
-                bookings[0].resource_id = id("missing");
-            }
-        }
-        if let LockedState::InProgress { assignments, .. } = &mut wip {
-            if missing_line {
-                assignments[0].req_line_number = 2;
-            } else {
-                assignments[0].resource_id = id("missing");
-            }
-        }
-        for lock in [freeze, wip] {
-            invalid_lock(lock, machine("M"), SchedError::is_missing_reference);
-        }
-    }
-}
-
-#[test]
-fn locks_require_one_eligible_resource() {
-    let group = ResourceSelector::Group {
-        group_id: id("pair"),
-        required_capabilities: vec![],
-    };
-    let mut mixed = frozen(&id("M"), &[(Setup, 1, 2), (Run, 2, 4)]);
-    if let LockedState::FrozenSchedule { bookings, .. } = &mut mixed {
-        bookings[1].resource_id = id("N");
-    }
-    invalid_lock(mixed, group.clone(), SchedError::is_invalid_snapshot);
-    for selector in [machine("M"), group] {
-        for lock in [
-            frozen(&id("outside"), &[(Run, 1, 4)]),
-            in_progress(&id("outside"), -1, 1),
-        ] {
-            invalid_lock(lock, selector.clone(), SchedError::is_invalid_snapshot);
-        }
-    }
-}
-
-#[test]
-fn in_progress_requires_one_assignment_and_nonfuture_start() {
-    let mut none = in_progress(&id("M"), -1, 1);
-    let mut two = none.clone();
-    if let LockedState::InProgress { assignments, .. } = &mut none {
-        assignments.clear();
-    }
-    if let LockedState::InProgress { assignments, .. } = &mut two {
-        assignments.push(assignments[0].clone());
-    }
-    for lock in [none, two, in_progress(&id("M"), 1, 0)] {
-        invalid_lock(lock, machine("M"), SchedError::is_invalid_snapshot);
-    }
-}
-
-#[test]
-fn verifier_rejects_overlapping_unlocked_jobs() -> Result<(), SchedError> {
+fn verifier_rejects_overlapping_jobs() -> Result<(), SchedError> {
     let s = policies(DueDate);
     let mut r = checked(&s)?;
     // A still runs six seconds and is on time, but collides with B over [3,4).
@@ -994,58 +643,6 @@ fn verifier_rejects_overlapping_unlocked_jobs() -> Result<(), SchedError> {
     r.bookings[0].start_at = SchedTime(3);
     r.bookings[0].end_at = SchedTime(9);
     assert!(matches!(verify_schedule(&s, &r), Err(e) if e.is_concurrency_violation()));
-    Ok(())
-}
-
-#[test]
-fn verifier_rejects_a_moved_lock_and_changed_frozen_segmentation() -> Result<(), SchedError> {
-    let mut b = shop(DueDate);
-    b.order("P", 20, [lock("P", 1, 5)]);
-    let s = b.build();
-    let mut r = checked(&s)?;
-    let mut moved = r.clone();
-    moved.operations[0].scheduled_start_at = Some(SchedTime(2));
-    moved.operations[0].scheduled_end_at = Some(SchedTime(6));
-    moved.bookings[0].start_at = SchedTime(2);
-    moved.bookings[0].end_at = SchedTime(6);
-    assert!(matches!(verify_schedule(&s, &moved), Err(e) if e.is_lock_violation()));
-    // Same union and duration, but a frozen booking must survive unchanged.
-    r.bookings.push(r.bookings[0].clone());
-    r.bookings[0].end_at = SchedTime(3);
-    r.bookings[1].start_at = SchedTime(3);
-    assert!(matches!(verify_schedule(&s, &r), Err(e) if e.is_lock_violation()));
-    Ok(())
-}
-
-#[test]
-fn verifier_rejects_spurious_lock_exceptions() -> Result<(), SchedError> {
-    let mut b = shop(DueDate);
-    b.config(Direction::Forward, On, 20);
-    b.order("P", 20, [lock("P", 1, 5)]);
-    let s = b.build();
-    let r = checked(&s)?;
-    assert_plan(&r, &[("P", Locked, Some((1, 5)), 0, None)], &[]);
-    for (exception_type, target, t) in [
-        (LockedOverlap, Some(resource("M")), 1),
-        (LockedPrecedenceViolation, None, 1),
-        (LockedMaterialViolation, None, 1),
-        (LockedLate, None, 5),
-    ] {
-        let mut changed = r.clone();
-        changed.exceptions.push(SchedExceptionMessage {
-            exception_type,
-            order_ref: Some(key("P").order_ref),
-            op_key: Some(key("P")),
-            target,
-            occur_at: Some(SchedTime(t)),
-            reason: String::new(),
-        });
-        let check = verify_schedule(&s, &changed);
-        assert!(
-            matches!(&check, Err(e) if e.is_missing_exception()),
-            "{exception_type:?}: {check:?}"
-        );
-    }
     Ok(())
 }
 

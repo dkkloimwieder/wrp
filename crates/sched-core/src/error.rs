@@ -15,8 +15,6 @@ use std::fmt;
 /// [Self::is_capability_violation] includes booking a different resource or
 /// group from the one required, even with no capability filters (C1, C3).
 /// [Self::is_setup_violation] includes both setup and run mismatches (C5).
-/// [Self::is_lock_violation] covers every difference between a locked row or
-/// its bookings and the lock, including its status (K21).
 /// [Self::is_missing_exception] covers either direction of a mismatch,
 /// including excess copies or an exception without cause (C12–C13).
 /// An incorrect bucket itself uses [Self::is_load_bucket_mismatch] (C10–C11).
@@ -60,8 +58,6 @@ enum ErrorType {
     MissingException(String),
     #[error("concurrency violation: {0}")]
     ConcurrencyViolation(String),
-    #[error("lock violation: {0}")]
-    LockViolation(String),
 }
 
 fn capture(error_type: ErrorType) -> SchedError {
@@ -151,11 +147,6 @@ pub(crate) fn concurrency_violation(message: impl Into<String>) -> SchedError {
     capture(ErrorType::ConcurrencyViolation(message.into()))
 }
 
-/// Reports a locked operation whose row or bookings differ from its lock.
-pub(crate) fn lock_violation(message: impl Into<String>) -> SchedError {
-    capture(ErrorType::LockViolation(message.into()))
-}
-
 impl SchedError {
     /// Whether the failure reports an unsupported feature.
     pub fn is_unsupported_feature(&self) -> bool {
@@ -237,11 +228,6 @@ impl SchedError {
         matches!(self.error_type, ErrorType::ConcurrencyViolation(_))
     }
 
-    /// Whether the failure reports a locked operation whose row or bookings differ from its lock.
-    pub fn is_lock_violation(&self) -> bool {
-        matches!(self.error_type, ErrorType::LockViolation(_))
-    }
-
     /// Returns the backtrace captured at the failure site, if enabled.
     pub fn backtrace(&self) -> &Backtrace {
         &self.backtrace
@@ -259,24 +245,3 @@ impl fmt::Display for SchedError {
 }
 
 impl std::error::Error for SchedError {}
-
-// Keep the shared constructor contract checked even before the consumers land.
-const _: [fn(String) -> SchedError; 17] = [
-    unsupported_feature,
-    precedence_cycle,
-    invalid_snapshot,
-    invalid_result,
-    duplicate_key,
-    missing_reference,
-    invalid_duration,
-    calendar_violation,
-    idle_time_violation,
-    capability_violation,
-    precedence_violation,
-    material_violation,
-    setup_violation,
-    load_bucket_mismatch,
-    missing_exception,
-    concurrency_violation,
-    lock_violation,
-];

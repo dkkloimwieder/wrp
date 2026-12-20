@@ -5,7 +5,7 @@ mod determinism;
 
 use common::checked;
 use rust_decimal::Decimal;
-use sched_core::fixture::{SnapshotBuilder, frozen, in_progress, op_key, operation};
+use sched_core::fixture::{SnapshotBuilder, op_key, operation};
 use sched_core::{
     AssignmentPolicy, BookingPhase, CapacityMode, Direction, EdgeLag, ExceptionType, ExtKey,
     LoadTarget, MaterialConstraintMode, MaterialStatus, OperationScheduleStatus, PriorityPolicy,
@@ -65,43 +65,31 @@ fn unsupported(change: impl FnOnce(&mut SchedulingSnapshot)) {
 }
 
 #[test]
-fn scenario_01_accepts_finite_and_both_locks() -> Result<(), SchedError> {
-    use OperationScheduleStatus::{Locked, Scheduled};
-    for (lock, status, start, booked_from, end, run) in [
-        (None, Scheduled, 0, 0, 3, 3),
-        (Some(in_progress(&key("saw"), -1, 1)), Locked, -1, 0, 2, 2),
-        (
-            Some(frozen(&key("saw"), &[(BookingPhase::Run, 1, 4)])),
-            Locked,
-            1,
-            1,
-            4,
-            3,
-        ),
-    ] {
-        for mode in [CapacityMode::Finite, CapacityMode::Infinite] {
-            let mut input = single();
-            input.config.capacity_mode = mode;
-            input.orders[0].operations[0].lock = lock.clone();
-            let result = checked(&input)?;
-            assert_eq!(windows(&result), [Some((start, end))]);
-            let op = &result.operations[0];
-            assert_eq!((op.status, op.late_s, op.status_reason), (status, 0, None));
-            assert_eq!((op.setup_s, op.run_s), (0, run));
-            assert!(result.exceptions.is_empty());
-            assert_eq!(
-                result.bookings,
-                [sched_core::ResourceBooking {
-                    op_key: op_key(&input.orders[0].order_ref, "cut"),
-                    req_line_number: 1,
-                    target: LoadTarget::Resource(key("saw")),
-                    phase: BookingPhase::Run,
-                    quantity: 1,
-                    start_at: SchedTime(booked_from),
-                    end_at: SchedTime(end)
-                }]
-            );
-        }
+fn scenario_01_accepts_both_capacity_modes() -> Result<(), SchedError> {
+    for mode in [CapacityMode::Finite, CapacityMode::Infinite] {
+        let mut input = single();
+        input.config.capacity_mode = mode;
+        let result = checked(&input)?;
+        assert_eq!(windows(&result), [Some((0, 3))]);
+        let op = &result.operations[0];
+        assert_eq!(
+            (op.status, op.late_s, op.status_reason),
+            (OperationScheduleStatus::Scheduled, 0, None)
+        );
+        assert_eq!((op.setup_s, op.run_s), (0, 3));
+        assert!(result.exceptions.is_empty());
+        assert_eq!(
+            result.bookings,
+            [sched_core::ResourceBooking {
+                op_key: op_key(&input.orders[0].order_ref, "cut"),
+                req_line_number: 1,
+                target: LoadTarget::Resource(key("saw")),
+                phase: BookingPhase::Run,
+                quantity: 1,
+                start_at: SchedTime(0),
+                end_at: SchedTime(3)
+            }]
+        );
     }
     Ok(())
 }

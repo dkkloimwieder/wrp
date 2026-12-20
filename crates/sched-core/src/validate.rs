@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     AssignmentPolicy, Capability, CapacityMode, Direction, EdgeLag, ExtKey, LoadBucketDef,
-    LoadTarget, LockedState, OpKey, OrderRef, PreExpandedCalendar, PrecedenceEdge, PriorityPolicy,
-    RequirementPhase, Resource, ResourceGroup, ResourceRequirement, ResourceSelector, SchedError,
-    SchedOperation, SchedOrder, SchedTime, SchedulingSnapshot, SiteDayTable, duration, error,
+    LoadTarget, OpKey, OrderRef, PreExpandedCalendar, PrecedenceEdge, PriorityPolicy,
+    RequirementPhase, Resource, ResourceGroup, ResourceSelector, SchedError, SchedOperation,
+    SchedOrder, SchedTime, SchedulingSnapshot, SiteDayTable, duration, error,
 };
 
 /// Borrowed snapshot rows and the complete directed graph for CRP (C8, C14).
@@ -60,8 +60,6 @@ pub(crate) struct Validated<'a> {
 /// capability filters as unsupported. Finite mode also rejects backward
 /// direction, setup-aware selection and matrix rows. Infinite mode ignores
 /// the policy and the matrix. Both modes ignore setup families (K17).
-/// Check a lock after the other fields of its operation (K16). Its horizon
-/// check needs remaining work and belongs to the `locked` module (K10).
 /// Report duplicate keys, missing references, invalid durations (including
 /// lag sum overflow), other invalid input or a cycle with a readable path.
 pub(crate) fn validate(snapshot: &SchedulingSnapshot) -> Result<Validated<'_>, SchedError> {
@@ -351,96 +349,6 @@ fn check_operation(view: &Validated<'_>, key: &OpKey) -> Result<(), SchedError> 
             }
         }
     }
-    if let Some(lock) = &op.lock {
-        let label = format!("{}/{name}", order_sort_key(view, &key.order_ref));
-        check_lock(view, &label, primary, lock)?;
-    }
-    Ok(())
-}
-
-fn check_lock(
-    view: &Validated<'_>,
-    label: &str,
-    primary: &ResourceRequirement,
-    lock: &LockedState,
-) -> Result<(), SchedError> {
-    let invalid = |problem: &str| Err(error::invalid_snapshot(format!("{label}: {problem}")));
-    // Missing references take precedence over ineligible resources across the whole lock.
-    let check_reference = |line: i32, id: &ExtKey| {
-        if line != primary.line_number || !view.resources.contains_key(id) {
-            return Err(error::missing_reference(format!(
-                "requirement line or resource of the lock on {label}"
-            )));
-        }
-        Ok(())
-    };
-    let check_eligibility = |id: &ExtKey| {
-        let eligible = match &primary.selector {
-            ResourceSelector::Specific(required) => required == id,
-            ResourceSelector::Group { group_id, .. } => view.resource_groups[group_id]
-                .member_resource_ids
-                .contains(id),
-        };
-        if eligible {
-            Ok(())
-        } else {
-            invalid("the requirement does not allow the locked resource")
-        }
-    };
-    match lock {
-        LockedState::InProgress {
-            actual_started_at,
-            assignments,
-            ..
-        } => {
-            for assignment in assignments {
-                check_reference(assignment.req_line_number, &assignment.resource_id)?;
-            }
-            for assignment in assignments {
-                check_eligibility(&assignment.resource_id)?;
-            }
-            if assignments.len() != 1 {
-                return invalid("work in progress needs exactly one assignment");
-            }
-            if actual_started_at.0 > 0 {
-                return invalid("work in progress cannot start after the scheduling origin");
-            }
-        }
-        LockedState::FrozenSchedule {
-            start_at,
-            end_at,
-            bookings,
-        } => {
-            for booking in bookings {
-                check_reference(booking.req_line_number, &booking.resource_id)?;
-            }
-            for booking in bookings {
-                check_eligibility(&booking.resource_id)?;
-            }
-            if bookings.iter().any(|b| b.quantity != primary.quantity) {
-                return invalid("frozen bookings must use the required quantity");
-            }
-            if bookings
-                .array_windows()
-                .any(|[a, b]| a.resource_id != b.resource_id)
-            {
-                return invalid("frozen bookings must stay on one resource");
-            }
-            let mut spans: Vec<_> = bookings.iter().map(|b| (b.start_at, b.end_at)).collect();
-            spans.sort_unstable();
-            if !disjoint_in_order(spans.iter().copied()) {
-                return invalid("frozen bookings must be positive and disjoint");
-            }
-            // Disjoint spans in start order are also in end order.
-            let envelope = spans.first().zip(spans.last()).map(|(a, b)| (a.0, b.1));
-            if envelope != Some((*start_at, *end_at)) {
-                return invalid("a frozen schedule must span exactly its bookings");
-            }
-            if end_at.0 <= 0 {
-                return invalid("a frozen schedule must end after the scheduling origin");
-            }
-        }
-    }
     Ok(())
 }
 
@@ -611,8 +519,7 @@ mod tests {
     use super::*;
     use crate::fixture::{SnapshotBuilder, op_key, operation};
     use crate::{
-        BookingPhase, LockedAssignment, LockedBooking, MaterialConstraintMode,
-        ResourceCapabilityWindow, RunDuration, SetupFrom, SetupMatrixEntry,
+        MaterialConstraintMode, ResourceCapabilityWindow, RunDuration, SetupFrom, SetupMatrixEntry,
     };
 
     fn id(name: &str) -> ExtKey {
@@ -1179,147 +1086,6 @@ mod tests {
             assert!(validate(&s).is_ok());
             s.config.capacity_mode = CapacityMode::Finite;
             assert!(validate(&s).unwrap_err().is_unsupported_feature());
-        }
-    }
-
-    fn booking(resource: &str, phase: BookingPhase, start: i64, end: i64) -> LockedBooking {
-        LockedBooking {
-            req_line_number: 1,
-            resource_id: id(resource),
-            phase,
-            quantity: 1,
-            start_at: SchedTime(start),
-            end_at: SchedTime(end),
-        }
-    }
-
-    fn frozen(start: i64, end: i64, bookings: Vec<LockedBooking>) -> Option<LockedState> {
-        Some(LockedState::FrozenSchedule {
-            start_at: SchedTime(start),
-            end_at: SchedTime(end),
-            bookings,
-        })
-    }
-
-    fn in_progress(start: i64, assignments: &[(i32, &str)]) -> Option<LockedState> {
-        Some(LockedState::InProgress {
-            actual_started_at: SchedTime(start),
-            setup_complete: true,
-            elapsed_setup_s: 0,
-            elapsed_run_s: 0,
-            assignments: assignments
-                .iter()
-                .map(|&(req_line_number, resource)| LockedAssignment {
-                    req_line_number,
-                    resource_id: id(resource),
-                })
-                .collect(),
-        })
-    }
-
-    #[test]
-    fn valid_locks() {
-        let mut s = snapshot();
-        let setup = booking("saw", BookingPhase::Setup, -3, -1);
-        let run = booking("saw", BookingPhase::Run, 1, 2);
-        cut(&mut s).lock = frozen(-3, 2, vec![run, setup]);
-        // The group holds both resources, so either one can carry its lock.
-        s.orders[1].operations[0].lock = in_progress(0, &[(1, "bench")]);
-        assert!(validate(&s).is_ok());
-        s.config.capacity_mode = CapacityMode::Finite;
-        assert!(validate(&s).is_ok());
-    }
-
-    #[test]
-    fn malformed_frozen_schedule() {
-        let run = |start, end| booking("saw", BookingPhase::Run, start, end);
-        let mut double = run(0, 2);
-        double.quantity = 2;
-        for lock in [
-            frozen(0, 1, vec![]),
-            frozen(-2, 0, vec![run(-2, 0)]),
-            frozen(0, 2, vec![run(1, 2)]),
-            frozen(1, 3, vec![run(1, 2)]),
-            frozen(1, 2, vec![run(1, 2), run(2, 2)]),
-            frozen(0, 2, vec![double]),
-            frozen(0, 3, vec![run(0, 2), run(1, 3)]),
-        ] {
-            let err = reject(|s| cut(s).lock = lock);
-            assert!(err.is_invalid_snapshot(), "{err}");
-            assert!(err.to_string().contains("A/cut"), "{err}");
-        }
-    }
-
-    #[test]
-    fn frozen_schedule_uses_one_resource() {
-        let bookings = vec![
-            booking("saw", BookingPhase::Setup, 0, 1),
-            booking("bench", BookingPhase::Run, 1, 2),
-        ];
-        let err = reject(|s| s.orders[1].operations[0].lock = frozen(0, 2, bookings));
-        assert!(err.is_invalid_snapshot());
-    }
-
-    #[test]
-    fn malformed_in_progress() {
-        for lock in [
-            in_progress(1, &[(1, "saw")]),
-            in_progress(0, &[]),
-            in_progress(0, &[(1, "saw"), (1, "saw")]),
-        ] {
-            assert!(reject(|s| cut(s).lock = lock).is_invalid_snapshot());
-        }
-    }
-
-    #[test]
-    fn locked_resource_outside_the_requirement() {
-        let run = || vec![booking("bench", BookingPhase::Run, 0, 1)];
-        for lock in [frozen(0, 1, run()), in_progress(0, &[(1, "bench")])] {
-            assert!(reject(|s| cut(s).lock = lock).is_invalid_snapshot());
-        }
-        let err = reject(|s| {
-            s.resource_groups[0].member_resource_ids = vec![id("saw")];
-            s.orders[1].operations[0].lock = frozen(0, 1, run());
-        });
-        assert!(err.is_invalid_snapshot());
-    }
-
-    #[test]
-    fn frozen_references_precede_eligibility_in_both_orders() {
-        let bench = booking("bench", BookingPhase::Run, 0, 1);
-        for (line, resource) in [(1, "missing"), (2, "saw")] {
-            let mut dangling = booking(resource, BookingPhase::Run, 1, 2);
-            dangling.req_line_number = line;
-            let mut bookings = vec![bench.clone(), dangling];
-            let first = reject(|s| cut(s).lock = frozen(0, 2, bookings.clone()));
-            bookings.reverse();
-            let reversed = reject(|s| cut(s).lock = frozen(0, 2, bookings));
-            assert!(first.is_missing_reference(), "{first}");
-            assert!(reversed.is_missing_reference(), "{reversed}");
-        }
-    }
-
-    #[test]
-    fn assignment_references_precede_eligibility_in_both_orders() {
-        for dangling in [(1, "missing"), (2, "saw")] {
-            for assignments in [[(1, "bench"), dangling], [dangling, (1, "bench")]] {
-                let err = reject(|s| cut(s).lock = in_progress(0, &assignments));
-                assert!(err.is_missing_reference(), "{err}");
-            }
-        }
-    }
-
-    #[test]
-    fn dangling_lock_references() {
-        let mut other_line = booking("saw", BookingPhase::Run, 0, 1);
-        other_line.req_line_number = 2;
-        for lock in [
-            in_progress(0, &[(2, "saw")]),
-            in_progress(0, &[(1, "missing")]),
-            frozen(0, 1, vec![other_line]),
-            frozen(0, 1, vec![booking("missing", BookingPhase::Run, 0, 1)]),
-        ] {
-            assert!(reject(|s| cut(s).lock = lock).is_missing_reference());
         }
     }
 

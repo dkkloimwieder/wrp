@@ -7,12 +7,11 @@
 use rust_decimal::Decimal;
 
 use crate::{
-    AssignmentPolicy, BookingPhase, CapacityMode, Direction, EdgeLag, ExtKey, LoadBucketDef,
-    LockedAssignment, LockedBooking, LockedState, MaterialConstraintMode, MaterialStatus, OpKey,
-    OrderRef, PreExpandedCalendar, PrecedenceEdge, PriorityPolicy, RequirementPhase, Resource,
-    ResourceGroup, ResourceRequirement, ResourceSelector, ResourceType, RunDuration, SchedError,
-    SchedOperation, SchedOrder, SchedTime, ScheduleConfig, SchedulingSnapshot, SiteDayTable,
-    SiteWorkingDay, TimeInterval, error,
+    AssignmentPolicy, CapacityMode, Direction, EdgeLag, ExtKey, LoadBucketDef,
+    MaterialConstraintMode, MaterialStatus, OpKey, OrderRef, PreExpandedCalendar, PrecedenceEdge,
+    PriorityPolicy, RequirementPhase, Resource, ResourceGroup, ResourceRequirement,
+    ResourceSelector, ResourceType, RunDuration, SchedError, SchedOperation, SchedOrder, SchedTime,
+    ScheduleConfig, SchedulingSnapshot, SiteDayTable, SiteWorkingDay, TimeInterval, error,
 };
 
 fn key(name: &str) -> ExtKey {
@@ -51,42 +50,6 @@ pub fn operation(
             phase: RequirementPhase::SetupAndRun,
             assignment_policy: AssignmentPolicy::SameResource,
             is_primary: true,
-        }],
-        lock: None,
-    }
-}
-
-/// Freezes the given primary bookings on one resource, in the supplied order.
-///
-/// An empty list gives a zero-length window for validation tests.
-pub fn frozen(resource: &ExtKey, segments: &[(BookingPhase, i64, i64)]) -> LockedState {
-    LockedState::FrozenSchedule {
-        start_at: SchedTime(segments.iter().map(|s| s.1).min().unwrap_or_default()),
-        end_at: SchedTime(segments.iter().map(|s| s.2).max().unwrap_or_default()),
-        bookings: segments
-            .iter()
-            .map(|&(phase, start, end)| LockedBooking {
-                req_line_number: 1,
-                resource_id: resource.clone(),
-                phase,
-                quantity: 1,
-                start_at: SchedTime(start),
-                end_at: SchedTime(end),
-            })
-            .collect(),
-    }
-}
-
-/// Locks an operation with completed setup and the given elapsed run time.
-pub fn in_progress(resource: &ExtKey, start: i64, elapsed_run_s: u64) -> LockedState {
-    LockedState::InProgress {
-        actual_started_at: SchedTime(start),
-        setup_complete: true,
-        elapsed_setup_s: 0,
-        elapsed_run_s,
-        assignments: vec![LockedAssignment {
-            req_line_number: 1,
-            resource_id: resource.clone(),
         }],
     }
 }

@@ -13,13 +13,12 @@ use proptest::test_runner::{
     Config, FileFailurePersistence, RngSeed, TestCaseError, TestRunner, contextualize_config,
 };
 use rust_decimal::Decimal;
-use sched_core::fixture::{SnapshotBuilder, frozen, in_progress, op_key, operation};
+use sched_core::fixture::{SnapshotBuilder, op_key, operation};
 use sched_core::{
-    BookingPhase::{Run, Setup},
-    CapacityMode, Direction, EdgeLag, ExceptionType, ExtKey, LoadTarget, LockedState,
-    MaterialConstraintMode, MaterialStatus, OpKey, OperationScheduleStatus, PrecedenceEdge,
-    PriorityPolicy, ResourceSelector, RunDuration, SchedError, SchedExceptionMessage,
-    SchedOperation, SchedTime, SchedulingResult, SchedulingSnapshot, verify_schedule,
+    CapacityMode, Direction, EdgeLag, ExceptionType, ExtKey, LoadTarget, MaterialConstraintMode,
+    MaterialStatus, OpKey, OperationScheduleStatus, PrecedenceEdge, PriorityPolicy,
+    ResourceSelector, RunDuration, SchedError, SchedExceptionMessage, SchedOperation, SchedTime,
+    SchedulingResult, SchedulingSnapshot, verify_schedule,
 };
 
 fn operations() -> impl Strategy<Value = SchedOperation> {
@@ -106,16 +105,13 @@ fn concurrent_orders(b: &mut SnapshotBuilder, grouped: bool, seconds: u32) {
     }
 }
 
-// This pair has a dedicated group so random routes cannot consume its early gap.
+// A dedicated group keeps the three jobs independent of random routes.
 fn parallel_jobs(b: &mut SnapshotBuilder, seconds: u32) {
     let cal = b.calendar("parallel", &[(0, 36)]);
     let left = b.resource("left-machine", &cal);
     let right = b.resource("right-machine", &cal);
-    let group = b.group("parallel-group", &[right, left.clone()]);
+    let group = b.group("parallel-group", &[right, left]);
     let run = RunDuration::FixedSeconds(u64::from(seconds));
-    let mut lock = operation("reserved", 1, group.clone(), run.clone());
-    lock.lock = Some(frozen(&left, &[(Setup, 8, 9), (Run, 9, 12)]));
-    b.order("reserved", 12, [lock]);
     // Two jobs fit in parallel. The third misses its due time only in Finite.
     for name in ["one", "two", "three"] {
         b.order(
@@ -135,7 +131,7 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
         }),
     ];
     let order = (
-        vec((operations(), 0..=7u8, 0..=28i64, 2..=5u64), 1..=4),
+        vec(operations(), 1..=4),
         0..=9i32,
         prop_oneof![
             3 => Just(None),
@@ -216,42 +212,13 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
                 let mut constraints = Vec::new();
                 for (i, (route, priority, release, due, incoming)) in orders.into_iter().enumerate()
                 {
-                    let route =
-                        (1..)
-                            .zip(route)
-                            .map(|(line, (mut op, lock_type, start, total))| {
-                                op.line_number = line;
-                                // Reuse operation identities across orders to exercise C16 on every shuffle.
-                                op.durable_key = format!("op-{line}");
-                                op.op_id = ExtKey(op.durable_key.clone());
-                                let assigned = match &op.requirements[0].selector {
-                                    ResourceSelector::Specific(id) => Some(id),
-                                    ResourceSelector::Group { .. } => {
-                                        selected.iter().find(|id| id.0 != "offline")
-                                    }
-                                };
-                                if let Some(id) = assigned {
-                                    if lock_type == 0 {
-                                        // At most four seconds left. Every active first shift
-                                        // includes [4,8), even at minimum availability.
-                                        op.run_duration = RunDuration::FixedSeconds(total);
-                                        op.lock = Some(in_progress(id, -1, 1));
-                                    } else if lock_type == 1 {
-                                        // End <= 33 and every horizon is at least 36.
-                                        let setup_end = start
-                                            .checked_add(1)
-                                            .unwrap_or_else(|| unreachable!("start <= 28"));
-                                        let end = start
-                                            .checked_add(5)
-                                            .unwrap_or_else(|| unreachable!("start <= 28"));
-                                        op.lock = Some(frozen(
-                                            id,
-                                            &[(Setup, start, setup_end), (Run, setup_end, end)],
-                                        ));
-                                    }
-                                }
-                                op
-                            });
+                    let route = (1..).zip(route).map(|(line, mut op)| {
+                        op.line_number = line;
+                        // Reuse operation identities across orders to exercise C16 on every shuffle.
+                        op.durable_key = format!("op-{line}");
+                        op.op_id = ExtKey(op.durable_key.clone());
+                        op
+                    });
                     b.order(&format!("order-{i}"), due, route);
                     constraints.push((priority, release, incoming));
                 }
@@ -428,21 +395,9 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
             .current();
         let result = common::checked(&s)?;
         let other = check_other_direction(&s, &result)?;
-        for op in s.orders.iter().flat_map(|o| &o.operations) {
-            match op.lock {
-                Some(LockedState::FrozenSchedule { .. }) => hit("frozen"),
-                Some(LockedState::InProgress { .. }) => hit("in progress"),
-                None => {}
-            }
-        }
         for e in &result.exceptions {
-            match e.exception_type {
-                ExceptionType::LockedOverlap => hit("locked overlap"),
-                ExceptionType::LockedPrecedenceViolation => hit("locked precedence"),
-                ExceptionType::LockedMaterialViolation => hit("locked material"),
-                ExceptionType::LockedLate => hit("locked late"),
-                ExceptionType::CapacityConstrained => hit("capacity constrained"),
-                _ => {}
+            if e.exception_type == ExceptionType::CapacityConstrained {
+                hit("capacity constrained");
             }
         }
         if s.config.capacity_mode == CapacityMode::Finite {
@@ -466,15 +421,6 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
                     .any(|b| a.target != b.target && a.start_at < b.end_at && b.start_at < a.end_at)
             }) {
                 hit("parallel group bookings");
-            }
-            if result.bookings.iter().any(|lock| {
-                lock.op_key.op_id.0 == "reserved"
-                    && lock.phase == Setup
-                    && jobs
-                        .iter()
-                        .any(|b| b.target == lock.target && b.end_at <= lock.start_at)
-            }) {
-                hit("gap before lock");
             }
         }
         if check_early_start_mutation(&s, &result) {
@@ -564,15 +510,8 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
         "finite DueDate",
         "finite PriorityDueDate",
         "finite CriticalRatio",
-        "frozen",
-        "in progress",
-        "locked overlap",
-        "locked precedence",
-        "locked material",
-        "locked late",
         "capacity constrained",
         "parallel group bookings",
-        "gap before lock",
         "material",
         "predecessor",
         "window",

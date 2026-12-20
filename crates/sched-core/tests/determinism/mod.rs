@@ -6,10 +6,7 @@ use sched_core::{
     SchedError, SchedTime, SchedulingResult, SchedulingSnapshot, SetupFrom, SetupMatrixEntry,
 };
 
-use super::{
-    common::{keys::check_shuffle_and_replacement, shuffle},
-    fixed, key,
-};
+use super::{common::keys::check_shuffle_and_replacement, fixed, key};
 
 fn shop() -> SchedulingSnapshot {
     let mut b = SnapshotBuilder::default();
@@ -213,25 +210,18 @@ fn scenario_14_shared_keys_preserve_orders_and_targets() -> Result<(), SchedErro
 }
 
 #[test]
-fn scenario_14_finite_ties_use_order_keys_with_shuffled_locks() -> Result<(), SchedError> {
-    use sched_core::fixture::{frozen, in_progress};
+fn scenario_14_finite_ties_use_order_keys() -> Result<(), SchedError> {
     use sched_core::{
-        BookingPhase::{Run, Setup},
-        OperationScheduleStatus::{Locked, Scheduled},
+        BookingPhase::Run,
+        OperationScheduleStatus::Scheduled,
         PriorityPolicy::{CriticalRatio, DueDate, PriorityDueDate},
     };
     for policy in [DueDate, PriorityDueDate, CriticalRatio] {
         let mut b = SnapshotBuilder::default();
         b.finite(policy);
-        let cal = b.calendar("open", &[(0, 20)]);
+        let cal = b.calendar("open", &[(2, 20)]);
         let id = b.resource("saw", &cal);
         let machine = ResourceSelector::Specific(id.clone());
-        let mut freeze = fixed("freeze", 1, &machine, 9);
-        freeze.lock = Some(frozen(&id, &[(Setup, 6, 7), (Run, 7, 9)]));
-        let mut wip = fixed("started", 1, &machine, 3);
-        wip.lock = Some(in_progress(&id, -1, 1));
-        b.order("D", 20, [freeze]);
-        b.order("C", 20, [wip]);
         b.order("B", 10, [fixed("first", 1, &machine, 2)]);
         b.order("A", 10, [fixed("last", 1, &machine, 2)]);
         let result = check_shuffle_and_replacement(b.build(), [14; 32])?;
@@ -249,17 +239,9 @@ fn scenario_14_finite_ties_use_order_keys_with_shuffled_locks() -> Result<(), Sc
             .collect();
         assert_eq!(
             rows,
-            [
-                ("last", Scheduled, 0, None),
-                ("first", Scheduled, 0, None),
-                ("started", Locked, 0, None),
-                ("freeze", Locked, 0, None)
-            ]
+            [("last", Scheduled, 0, None), ("first", Scheduled, 0, None),]
         );
-        assert_eq!(
-            super::windows(&result),
-            [Some((2, 4)), Some((4, 6)), Some((-1, 2)), Some((6, 9))]
-        );
+        assert_eq!(super::windows(&result), [Some((2, 4)), Some((4, 6))]);
         assert!(result.exceptions.is_empty());
         let bookings: Vec<_> = result
             .bookings
@@ -269,31 +251,7 @@ fn scenario_14_finite_ties_use_order_keys_with_shuffled_locks() -> Result<(), Sc
                 (b.op_key.op_id.0.as_str(), b.phase, b.start_at.0, b.end_at.0)
             })
             .collect();
-        assert_eq!(
-            bookings,
-            [
-                ("last", Run, 2, 4),
-                ("first", Run, 4, 6),
-                ("started", Run, 0, 2),
-                ("freeze", Setup, 6, 7),
-                ("freeze", Run, 7, 9)
-            ]
-        );
+        assert_eq!(bookings, [("last", Run, 2, 4), ("first", Run, 4, 6),]);
     }
     Ok(())
-}
-
-#[test]
-fn scenario_14_permutation_moves_frozen_segments() {
-    use sched_core::{BookingPhase::Run, LockedState};
-    let mut s = super::single();
-    s.orders[0].operations[0].lock = Some(sched_core::fixture::frozen(
-        &key("saw"),
-        &[(Run, 0, 1), (Run, 2, 4)],
-    ));
-    shuffle(&mut s, [14; 32]);
-    let Some(LockedState::FrozenSchedule { bookings, .. }) = &s.orders[0].operations[0].lock else {
-        unreachable!("missing frozen schedule")
-    };
-    assert_eq!(bookings[0].start_at, SchedTime(2));
 }

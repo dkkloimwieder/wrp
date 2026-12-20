@@ -2,11 +2,11 @@
 //!
 //! [schedule] projects operations onto resource calendars. [verify_schedule]
 //! independently checks a proposed result against the original snapshot.
-//! All times are elapsed seconds from the caller's origin. Calendar expansion,
-//! database access and application of the schedule belong to the caller.
+//! All times are elapsed seconds from the caller's origin. The caller handles
+//! calendar expansion and database access.
 //!
 //! Milestone 2 covers infinite capacity in both directions and finite forward
-//! placement, with locked work and a single primary requirement.
+//! placement with a single primary requirement.
 
 #![warn(missing_docs)]
 
@@ -19,7 +19,6 @@ mod finite;
 pub mod fixture;
 mod ids;
 mod intervals;
-mod locked;
 mod result;
 mod snapshot;
 mod validate;
@@ -39,11 +38,11 @@ pub use result::{
 };
 #[doc(inline)]
 pub use snapshot::{
-    Capability, CapacityMode, Direction, EdgeLag, LoadBucketDef, LockedAssignment, LockedBooking,
-    LockedState, MaterialConstraintMode, MaterialStatus, PreExpandedCalendar, PrecedenceEdge,
-    PriorityPolicy, Resource, ResourceCapabilityWindow, ResourceGroup, ResourceRequirement,
-    ResourceSelector, RunDuration, SchedOperation, SchedOrder, ScheduleConfig, SchedulingSnapshot,
-    SetupMatrixEntry, SiteDayTable, SiteWorkingDay,
+    Capability, CapacityMode, Direction, EdgeLag, LoadBucketDef, MaterialConstraintMode,
+    MaterialStatus, PreExpandedCalendar, PrecedenceEdge, PriorityPolicy, Resource,
+    ResourceCapabilityWindow, ResourceGroup, ResourceRequirement, ResourceSelector, RunDuration,
+    SchedOperation, SchedOrder, ScheduleConfig, SchedulingSnapshot, SetupMatrixEntry, SiteDayTable,
+    SiteWorkingDay,
 };
 
 /// Validates a snapshot and computes its canonical schedule in either mode.

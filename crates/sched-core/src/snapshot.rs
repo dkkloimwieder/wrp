@@ -6,8 +6,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AssignmentPolicy, BookingPhase, ExtKey, OpKey, OrderRef, RequirementPhase, ResourceType,
-    SchedTime, SetupFrom, TimeInterval,
+    AssignmentPolicy, ExtKey, OpKey, OrderRef, RequirementPhase, ResourceType, SchedTime,
+    SetupFrom, TimeInterval,
 };
 
 /// How scheduling treats resource contention.
@@ -240,59 +240,6 @@ pub enum MaterialStatus {
     UnknownBlocked,
 }
 
-/// A preserved segment of a frozen schedule.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LockedBooking {
-    /// Requirement line being satisfied.
-    pub req_line_number: i32,
-    /// Assigned resource identifier.
-    pub resource_id: ExtKey,
-    /// Phase of the preserved work.
-    pub phase: BookingPhase,
-    /// Units reserved.
-    pub quantity: u32,
-    /// Inclusive segment start.
-    pub start_at: SchedTime,
-    /// Exclusive segment end.
-    pub end_at: SchedTime,
-}
-
-/// An existing assignment for work in progress.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LockedAssignment {
-    /// Requirement line being satisfied.
-    pub req_line_number: i32,
-    /// Assigned resource identifier.
-    pub resource_id: ExtKey,
-}
-
-/// Work fixed by actual progress or a frozen schedule.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LockedState {
-    /// Work that has already started.
-    InProgress {
-        /// Recorded start relative to the origin.
-        actual_started_at: SchedTime,
-        /// Whether setup has finished.
-        setup_complete: bool,
-        /// Setup work completed before the origin.
-        elapsed_setup_s: u64,
-        /// Run work completed before the origin.
-        elapsed_run_s: u64,
-        /// Resource assignments to preserve.
-        assignments: Vec<LockedAssignment>,
-    },
-    /// A schedule whose bookings must be preserved.
-    FrozenSchedule {
-        /// Earliest booking start.
-        start_at: SchedTime,
-        /// Latest booking end, strictly positive.
-        end_at: SchedTime,
-        /// Nonempty collection of fixed bookings.
-        bookings: Vec<LockedBooking>,
-    },
-}
-
 /// One routing step to schedule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchedOperation {
@@ -326,8 +273,6 @@ pub struct SchedOperation {
     pub material_status: MaterialStatus,
     /// Resource demand including one primary line.
     pub requirements: Vec<ResourceRequirement>,
-    /// Work fixed before scheduling, if any.
-    pub lock: Option<LockedState>,
 }
 
 /// An order and its routing steps.
