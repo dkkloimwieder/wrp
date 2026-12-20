@@ -33,7 +33,7 @@ async fn rejects(pool: &PgPool, state: &str, sql: &str) {
 async fn run(pool: &PgPool, simulation: bool, status: &str) -> Result<()> {
     sqlx::query(
         "INSERT INTO sched_run (id, simulation, status, engine_version, planning_timezone, capacity_mode,
-                                direction, material_mode, dispatch_policy, as_of_at, horizon_end_at)
+                                direction, material_mode, priority_policy, snapshot_at, horizon_end_at)
          VALUES (uuidv7(), $1, $2, '1', 'UTC', 'finite', 'forward', 'off', 'due', now(), now() + interval '1 day')"
     ).bind(simulation).bind(status).execute(pool).await?;
     Ok(())
@@ -108,10 +108,10 @@ async fn completion_preserves_inputs_and_publication_freezes_metadata(pool: PgPo
             "capacity_mode = 'infinite'",
             "direction = 'backward'",
             "material_mode = 'on'",
-            "dispatch_policy = 'other'",
-            "lookahead_seconds = 1",
-            "respect_freeze_window = false",
-            "as_of_at = as_of_at - interval '1 hour'",
+            "priority_policy = 'other'",
+            "lookahead_s = 1",
+            "respect_frozen_time_fence = false",
+            "snapshot_at = snapshot_at - interval '1 hour'",
             "horizon_end_at = horizon_end_at + interval '1 hour'",
             "snapshot_uri = 'new'",
             "started_at = started_at - interval '1 hour'",
@@ -169,17 +169,17 @@ const OUTPUTS: [(&str, &str, &str); 6] = [
     ("sched_resource_booking", "sched_run_id",
      "INSERT INTO sched_resource_booking (id, sched_run_id, operation_schedule_id, req_line_number, group_id,
                                            phase, segment_start_at, segment_end_at)
-      SELECT uuidv7(), r.id, o.id, 1, g.id, 'setup', r.as_of_at, r.horizon_end_at
+      SELECT uuidv7(), r.id, o.id, 1, g.id, 'setup', r.snapshot_at, r.horizon_end_at
       FROM sched_run r CROSS JOIN sched_operation_schedule o CROSS JOIN sched_resource_group g"),
     ("sched_capacity_load", "sched_run_id",
-     "INSERT INTO sched_capacity_load (id, sched_run_id, group_id, bucket_start_at, bucket_end_at, capacity_seconds, load_seconds)
-      SELECT uuidv7(), r.id, g.id, r.as_of_at, r.horizon_end_at, 0, 0 FROM sched_run r CROSS JOIN sched_resource_group g"),
+     "INSERT INTO sched_capacity_load (id, sched_run_id, group_id, bucket_start_at, bucket_end_at, capacity_s, load_s)
+      SELECT uuidv7(), r.id, g.id, r.snapshot_at, r.horizon_end_at, 0, 0 FROM sched_run r CROSS JOIN sched_resource_group g"),
     ("sched_capacity_load_capability", "capacity_load_id",
      "INSERT INTO sched_capacity_load_capability (capacity_load_id, capability_id)
       SELECT r.id, c.id FROM sched_capacity_load r CROSS JOIN sched_capability c
       WHERE c.code = 'test-A'"),
-    ("sched_exception", "sched_run_id",
-     "INSERT INTO sched_exception (id, sched_run_id, exception_type, reason)
+    ("sched_exception_message", "sched_run_id",
+     "INSERT INTO sched_exception_message (id, sched_run_id, exception_type, reason)
       SELECT uuidv7(), r.id, 'late_finish', 'Late' FROM sched_run r"),
 ];
 
@@ -268,7 +268,7 @@ async fn finished_outputs_are_write_once(pool: PgPool) -> Result<()> {
     }
     // A mixed insert must roll back the running run's row too.
     rejects(&pool, OUTPUT, &format!("{} ORDER BY r.id", OUTPUTS[5].2)).await;
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sched_exception")
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sched_exception_message")
         .fetch_one(&pool)
         .await?;
     assert_eq!(count, 1);
@@ -314,7 +314,7 @@ async fn result_references_are_immediate_and_restrict_parent_changes(pool: PgPoo
          WHERE contype = 'f' AND conrelid IN (
              'sched_run_work_order_input'::regclass, 'sched_operation_schedule'::regclass,
              'sched_resource_booking'::regclass, 'sched_capacity_load'::regclass,
-             'sched_capacity_load_capability'::regclass, 'sched_exception'::regclass, 'sched_dispatch_record'::regclass)
+             'sched_capacity_load_capability'::regclass, 'sched_exception_message'::regclass, 'sched_assignment_record'::regclass)
          AND (condeferrable OR (confrelid IN ('sched_run'::regclass, 'sched_operation_schedule'::regclass,
                                                'sched_capacity_load'::regclass)
                                 AND (confdeltype <> 'r' OR confupdtype <> 'r')))
@@ -325,7 +325,7 @@ async fn result_references_are_immediate_and_restrict_parent_changes(pool: PgPoo
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn dispatch_can_record_an_applied_operation_once(pool: PgPool) -> Result<()> {
+async fn assignment_can_record_an_applied_operation_once(pool: PgPool) -> Result<()> {
     let f = Fixture::new(pool.clone()).await?;
     f.work_order("WO", f.item("part").await?, 1, 0, 0, 1)
         .await?;
@@ -336,7 +336,7 @@ async fn dispatch_can_record_an_applied_operation_once(pool: PgPool) -> Result<(
              (production_assignment_id, line_number, number, work_order_operation_id, quantity, uom_id)
          SELECT a.id, 1, 'A-1', o.id, 1, o.uom_id FROM production_assignment a CROSS JOIN work_order_operation o;"
     ).execute(&pool).await?;
-    let insert = "INSERT INTO sched_dispatch_record
+    let insert = "INSERT INTO sched_assignment_record
                   SELECT r.id, a.work_order_operation_id, a.production_assignment_id, a.id
                   FROM sched_run r CROSS JOIN production_assignment_operation a";
     assert_eq!(sqlx::query(insert).execute(&pool).await?.rows_affected(), 1);
@@ -349,8 +349,8 @@ async fn moving_a_capability_checks_both_load_runs(pool: PgPool) -> Result<()> {
     running_outputs(&pool).await?;
     run(&pool, true, "running").await?;
     sqlx::query(
-        "INSERT INTO sched_capacity_load (id, sched_run_id, group_id, bucket_start_at, bucket_end_at, capacity_seconds, load_seconds)
-         SELECT uuidv7(), r.id, g.id, r.as_of_at, r.horizon_end_at, 0, 0
+        "INSERT INTO sched_capacity_load (id, sched_run_id, group_id, bucket_start_at, bucket_end_at, capacity_s, load_s)
+         SELECT uuidv7(), r.id, g.id, r.snapshot_at, r.horizon_end_at, 0, 0
          FROM sched_run r CROSS JOIN sched_resource_group g WHERE r.simulation"
     ).execute(&pool).await?;
     let move_to_simulation =

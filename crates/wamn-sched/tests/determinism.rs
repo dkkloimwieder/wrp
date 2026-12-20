@@ -3,10 +3,10 @@ mod common;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use common::at;
-use sched_core::{CapacityMode, Direction, DispatchPolicy, MaterialConstraintMode};
+use sched_core::{CapacityMode, Direction, MaterialConstraintMode, PriorityPolicy};
 use sqlx::PgPool;
 use uuid::Uuid;
-use wamn_sched::{ExtractOptions, RunKind, RunOptions};
+use wamn_sched::{ExtractOptions, RunOptions, RunType};
 
 async fn second_catalog(pool: &PgPool) -> Result<PgPool> {
     sqlx::query("CREATE SCHEMA replay").execute(pool).await?;
@@ -42,10 +42,10 @@ async fn seed(pool: &PgPool) -> Result<Uuid> {
          FROM (VALUES (6, 'CUT'), (7, 'TURN')) c(n, code) ORDER BY 1;
          INSERT INTO shift_calendar (id, code, name)
          SELECT fixture_id(n), code, code FROM (VALUES (8, 'shift'), (26, 'closed')) c(n, code) ORDER BY 1;
-         INSERT INTO shift_calendar_window (id, shift_calendar_id, weekday, start_time, duration_minutes)
-         SELECT fixture_id(n), fixture_id(8), day_no, start_at, 60
+         INSERT INTO shift_calendar_window (id, shift_calendar_id, weekday, start_time, duration_s)
+         SELECT fixture_id(n), fixture_id(8), day_no, start_time, 3600
          FROM (VALUES (9, 6, time '23:00'), (10, 0, time '00:00'), (11, 1, time '00:00'))
-              w(n, day_no, start_at) ORDER BY 1;
+              w(n, day_no, start_time) ORDER BY 1;
          INSERT INTO sched_resource
             (id, site_location_id, resource_type, work_center_id, code, name, shift_calendar_id)
          SELECT fixture_id(n), fixture_id(2), CASE WHEN n = 12 THEN 'work_center' ELSE 'other' END,
@@ -63,7 +63,7 @@ async fn seed(pool: &PgPool) -> Result<Uuid> {
          FROM (VALUES (19, 13, 17), (20, 14, 18), (21, 15, 17)) a(n, r, c) ORDER BY 1;
          INSERT INTO sched_setup_family
          SELECT fixture_id(n), code, code FROM (VALUES (22, 'dark'), (23, 'light')) f(n, code) ORDER BY 1;
-         INSERT INTO sched_setup_matrix (id, group_id, from_type, to_setup_family_id, setup_seconds)
+         INSERT INTO sched_setup_matrix (id, group_id, from_type, to_setup_family_id, setup_s)
          SELECT fixture_id(n), fixture_id(16), 'any', fixture_id(f), seconds
          FROM (VALUES (24, 22, 30), (25, 23, 60)) m(n, f, seconds) ORDER BY 1;
 
@@ -165,14 +165,14 @@ async fn business_view(
     capacity_mode: CapacityMode,
 ) -> Result<Vec<String>> {
     let options = RunOptions {
-        kind: RunKind::Simulation,
+        run_type: RunType::Simulation,
         extract: ExtractOptions {
-            as_of_at: at(0),
+            snapshot_at: at(0),
             horizon_end_at: at(2),
             capacity_mode,
             direction: Direction::Forward,
             material_mode: MaterialConstraintMode::On,
-            dispatch_policy: DispatchPolicy::Edd,
+            priority_policy: PriorityPolicy::Edd,
             mrp_run_id: Some(mrp_run_id),
         },
     };
@@ -235,7 +235,7 @@ async fn business_view(
                    WHERE lc.capacity_load_id = l.id ORDER BY c.code)))::text
          FROM sched_capacity_load l WHERE l.sched_run_id = $1
          UNION ALL
-         SELECT e.id, 'exception ' || (to_jsonb(e) - 'id' - 'sched_run_id')::text FROM sched_exception e
+         SELECT e.id, 'exception ' || (to_jsonb(e) - 'id' - 'sched_run_id')::text FROM sched_exception_message e
          WHERE e.sched_run_id = $1
          UNION ALL
          SELECT NULL, 'input ' || w.number || (to_jsonb(i) - 'sched_run_id' - 'captured_ops_hash')::text

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use sched_core::{
-    OrderRef, PinnedAssignment, PinnedState, ResourceSelector, ResourceType, SchedTime,
+    LockedAssignment, LockedState, OrderRef, ResourceSelector, ResourceType, SchedTime,
     TimeInterval,
 };
 use sqlx::{PgConnection, Row};
@@ -20,7 +20,7 @@ use crate::{
 /// Pick the earliest open execution before expanding the shift calendars.
 pub(super) async fn load(
     db: &mut PgConnection,
-    as_of_at: DateTime<Utc>,
+    snapshot_at: DateTime<Utc>,
 ) -> Result<BTreeMap<Uuid, RunningOperation>, Error> {
     let rows = sqlx::query(
         "WITH running AS (
@@ -51,7 +51,7 @@ pub(super) async fn load(
                       WHERE m.production_execution_operation_id = e.id ORDER BY id) AS candidates
          FROM running e ORDER BY e.operation_id",
     )
-    .bind(as_of_at)
+    .bind(snapshot_at)
     .fetch_all(db)
     .await?;
     let mut running = BTreeMap::new();
@@ -80,8 +80,8 @@ fn elapsed(
     }
     let mut seconds = 0_u64;
     for span in shifts {
-        let left = start.max(span.start_s);
-        let right = end.min(span.end_s);
+        let left = start.max(span.start_at);
+        let right = end.min(span.end_at);
         if left < right {
             seconds = seconds
                 .checked_add(right.0.abs_diff(left.0))
@@ -91,7 +91,7 @@ fn elapsed(
     Ok(seconds)
 }
 
-pub(super) fn pin(clock: Clock, orders: &mut Orders, data: &mut Extracted) -> Result<(), Error> {
+pub(super) fn lock(clock: Clock, orders: &mut Orders, data: &mut Extracted) -> Result<(), Error> {
     if orders.running.is_empty() {
         return Ok(());
     }
@@ -119,7 +119,7 @@ pub(super) fn pin(clock: Clock, orders: &mut Orders, data: &mut Extracted) -> Re
                 })?;
             let allowed = match &primary.selector {
                 ResourceSelector::Specific(id) => std::slice::from_ref(id),
-                ResourceSelector::Pool { group_id, .. } => snapshot
+                ResourceSelector::Group { group_id, .. } => snapshot
                     .resource_groups
                     .iter()
                     .find(|g| g.id == *group_id)
@@ -161,18 +161,18 @@ pub(super) fn pin(clock: Clock, orders: &mut Orders, data: &mut Extracted) -> Re
 
             let shifts = calendars[&resource.calendar_id];
             let start = clock.to_sched(exec.started_at)?;
-            let setup_end = if op.base_setup_seconds == 0 {
+            let setup_end = if op.base_setup_s == 0 {
                 Some(start)
             } else {
                 exec.setup_at.map(|at| clock.to_sched(at)).transpose()?
             };
             let split = setup_end.unwrap_or(SchedTime(0));
-            op.pin = Some(PinnedState::InProgress {
-                actual_started_at_s: start,
+            op.lock = Some(LockedState::InProgress {
+                actual_started_at: start,
                 setup_complete: setup_end.is_some(),
-                elapsed_setup_seconds: elapsed(start, split, op.setup_interruptible, shifts)?,
-                elapsed_run_seconds: elapsed(split, SchedTime(0), op.run_interruptible, shifts)?,
-                assignments: vec![PinnedAssignment {
+                elapsed_setup_s: elapsed(start, split, op.setup_interruptible, shifts)?,
+                elapsed_run_s: elapsed(split, SchedTime(0), op.run_interruptible, shifts)?,
+                assignments: vec![LockedAssignment {
                     req_line_number: primary.line_number,
                     resource_id: resource.id.clone(),
                 }],

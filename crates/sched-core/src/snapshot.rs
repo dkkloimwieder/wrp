@@ -6,8 +6,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BookingPhase, Continuity, ExtKey, OpKey, OrderRef, RequirementPhase, ResourceType, SchedTime,
-    SetupFrom, TimeInterval,
+    AssignmentPolicy, BookingPhase, ExtKey, OpKey, OrderRef, RequirementPhase, ResourceType,
+    SchedTime, SetupFrom, TimeInterval,
 };
 
 /// How scheduling treats resource contention.
@@ -37,9 +37,9 @@ pub enum MaterialConstraintMode {
     On,
 }
 
-/// Priority rule for finite dispatch.
+/// Priority rule for finite placement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum DispatchPolicy {
+pub enum PriorityPolicy {
     /// Earliest due date first.
     Edd,
     /// Priority followed by earliest due date.
@@ -49,7 +49,7 @@ pub enum DispatchPolicy {
     /// Consider setup changes among imminent candidates.
     SetupAwareEdd {
         /// Length of the candidate window in seconds.
-        lookahead_seconds: u64,
+        lookahead_s: u64,
     },
 }
 
@@ -62,10 +62,10 @@ pub struct ScheduleConfig {
     pub direction: Direction,
     /// Treatment of external supply.
     pub material_mode: MaterialConstraintMode,
-    /// Finite dispatch rule, ignored in infinite mode.
-    pub dispatch_policy: DispatchPolicy,
+    /// Priority rule for finite scheduling, ignored in infinite mode.
+    pub priority_policy: PriorityPolicy,
     /// Positive end of the scheduling horizon.
-    pub horizon_end_s: SchedTime,
+    pub horizon_end_at: SchedTime,
 }
 
 /// Resource availability expanded to elapsed seconds by the caller.
@@ -81,11 +81,11 @@ pub struct PreExpandedCalendar {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteWorkingDay {
     /// Inclusive start of the day.
-    pub day_start_s: SchedTime,
+    pub day_start_at: SchedTime,
     /// Exclusive end of the day.
-    pub day_end_s: SchedTime,
+    pub day_end_at: SchedTime,
     /// Receiving cutoff used for working-day lags.
-    pub cutoff_s: SchedTime,
+    pub cutoff_at: SchedTime,
 }
 
 /// Pre-expanded working days for one lag calendar.
@@ -103,9 +103,9 @@ pub struct LoadBucketDef {
     /// Unique bucket identifier.
     pub bucket_id: ExtKey,
     /// Inclusive start, unique together with the end.
-    pub start_s: SchedTime,
+    pub start_at: SchedTime,
     /// Exclusive end strictly after the start.
-    pub end_s: SchedTime,
+    pub end_at: SchedTime,
 }
 
 /// A qualification a resource can hold.
@@ -126,7 +126,7 @@ pub struct Resource {
     pub id: ExtKey,
     /// Unique business key used for ordering.
     pub durable_key: String,
-    /// Kind of capacity supplied.
+    /// Type of capacity supplied.
     pub resource_type: ResourceType,
     /// Site hosting the resource.
     pub site_location_id: ExtKey,
@@ -136,7 +136,7 @@ pub struct Resource {
     pub efficiency_factor: Decimal,
 }
 
-/// A pool of resources at a site.
+/// A group of resources at a site.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceGroup {
     /// Group identifier.
@@ -159,9 +159,9 @@ pub struct ResourceCapabilityWindow {
     /// Qualification held.
     pub capability_id: ExtKey,
     /// Optional inclusive lower bound.
-    pub effective_from_s: Option<SchedTime>,
+    pub effective_at: Option<SchedTime>,
     /// Optional exclusive upper bound.
-    pub expires_at_s: Option<SchedTime>,
+    pub expiration_at: Option<SchedTime>,
 }
 
 /// A resource-specific changeover duration.
@@ -174,7 +174,7 @@ pub struct SetupMatrixEntry {
     /// Family required next.
     pub to_family_id: ExtKey,
     /// Duration of the changeover.
-    pub setup_seconds: u64,
+    pub setup_s: u64,
 }
 
 /// Source of capacity for a requirement.
@@ -186,7 +186,7 @@ pub enum ResourceSelector {
         ExtKey,
     ),
     /// Select from qualified group members.
-    Pool {
+    Group {
         /// Group to select from.
         group_id: ExtKey,
         /// Qualifications a member must hold.
@@ -199,14 +199,14 @@ pub enum ResourceSelector {
 pub struct ResourceRequirement {
     /// Unique line within the operation.
     pub line_number: i32,
-    /// Resource or pool requested.
+    /// Resource or group requested.
     pub selector: ResourceSelector,
     /// Positive units required, exactly one for the primary.
     pub quantity: u32,
     /// Phases requiring this capacity.
     pub phase: RequirementPhase,
-    /// Instance constraint across bookings.
-    pub continuity: Continuity,
+    /// Resource assignment policy across bookings.
+    pub assignment_policy: AssignmentPolicy,
     /// Whether this is the operation's sole primary requirement.
     pub is_primary: bool,
 }
@@ -242,7 +242,7 @@ pub enum MaterialStatus {
 
 /// A preserved segment of a frozen schedule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PinnedBooking {
+pub struct LockedBooking {
     /// Requirement line being satisfied.
     pub req_line_number: i32,
     /// Assigned resource identifier.
@@ -252,14 +252,14 @@ pub struct PinnedBooking {
     /// Units reserved.
     pub quantity: u32,
     /// Inclusive segment start.
-    pub start_s: SchedTime,
+    pub start_at: SchedTime,
     /// Exclusive segment end.
-    pub end_s: SchedTime,
+    pub end_at: SchedTime,
 }
 
 /// An existing assignment for work in progress.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PinnedAssignment {
+pub struct LockedAssignment {
     /// Requirement line being satisfied.
     pub req_line_number: i32,
     /// Assigned resource identifier.
@@ -268,28 +268,28 @@ pub struct PinnedAssignment {
 
 /// Work fixed by actual progress or a frozen schedule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PinnedState {
+pub enum LockedState {
     /// Work that has already started.
     InProgress {
         /// Recorded start relative to the origin.
-        actual_started_at_s: SchedTime,
+        actual_started_at: SchedTime,
         /// Whether setup has finished.
         setup_complete: bool,
         /// Setup work completed before the origin.
-        elapsed_setup_seconds: u64,
+        elapsed_setup_s: u64,
         /// Run work completed before the origin.
-        elapsed_run_seconds: u64,
+        elapsed_run_s: u64,
         /// Resource assignments to preserve.
-        assignments: Vec<PinnedAssignment>,
+        assignments: Vec<LockedAssignment>,
     },
     /// A schedule whose bookings must be preserved.
     FrozenSchedule {
         /// Earliest booking start.
-        start_s: SchedTime,
+        start_at: SchedTime,
         /// Latest booking end, strictly positive.
-        end_s: SchedTime,
+        end_at: SchedTime,
         /// Nonempty collection of fixed bookings.
-        bookings: Vec<PinnedBooking>,
+        bookings: Vec<LockedBooking>,
     },
 }
 
@@ -307,27 +307,27 @@ pub struct SchedOperation {
     /// Fixed time or nominal rate.
     pub run_duration: RunDuration,
     /// Setup duration before changeover adjustments.
-    pub base_setup_seconds: u64,
+    pub base_setup_s: u64,
     /// Optional setup family for changeovers.
     pub setup_family_id: Option<ExtKey>,
     /// Passive time before this step in the routing.
-    pub queue_seconds: u64,
+    pub queue_s: u64,
     /// Transfer time after this step.
-    pub move_seconds: u64,
+    pub move_s: u64,
     /// Wait time after this step.
-    pub wait_seconds: u64,
+    pub wait_s: u64,
     /// Whether setup can pause across calendar gaps.
     pub setup_interruptible: bool,
     /// Whether production can pause across calendar gaps.
     pub run_interruptible: bool,
-    /// Previous plan's start for overdue detection.
-    pub prior_planned_start_s: Option<SchedTime>,
+    /// Start from the previous plan, used to detect a past-due start.
+    pub prior_planned_start_at: Option<SchedTime>,
     /// External material constraint.
     pub material_status: MaterialStatus,
     /// Resource demand including one primary line.
     pub requirements: Vec<ResourceRequirement>,
     /// Work fixed before scheduling, if any.
-    pub pin: Option<PinnedState>,
+    pub lock: Option<LockedState>,
 }
 
 /// An order and its routing steps.
@@ -343,12 +343,12 @@ pub struct SchedOrder {
     pub item_id: ExtKey,
     /// Ordered quantity.
     pub quantity: Decimal,
-    /// Dispatch priority.
+    /// Scheduling priority.
     pub priority: i32,
     /// Optional lower bound on starting work.
-    pub earliest_start_s: Option<SchedTime>,
+    pub earliest_start_at: Option<SchedTime>,
     /// Requested completion time.
-    pub due_s: SchedTime,
+    pub due_at: SchedTime,
     /// Routing steps sequenced by line number.
     pub operations: Vec<SchedOperation>,
 }
@@ -396,7 +396,7 @@ pub struct SchedulingSnapshot {
     pub capabilities: Vec<Capability>,
     /// Individual sources of capacity.
     pub resources: Vec<Resource>,
-    /// Pools of resources.
+    /// Groups of resources.
     pub resource_groups: Vec<ResourceGroup>,
     /// Periods of resource qualification.
     pub capability_windows: Vec<ResourceCapabilityWindow>,

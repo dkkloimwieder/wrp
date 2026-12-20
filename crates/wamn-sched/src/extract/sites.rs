@@ -19,9 +19,9 @@ pub(super) async fn day_tables(
 ) -> Result<Vec<SiteDayTable>, Error> {
     let rows = sqlx::query(
         "SELECT l.site_location_id,
-                d AT TIME ZONE $3 AS day_start,
-                (d + interval '1 day') AT TIME ZONE $3 AS day_end,
-                (d::date + coalesce(p.receiving_cutoff_time, time '00:00')) AT TIME ZONE $3 AS cutoff,
+                d AT TIME ZONE $3 AS day_start_at,
+                (d + interval '1 day') AT TIME ZONE $3 AS day_end_at,
+                (d::date + coalesce(p.receiving_cutoff_time, time '00:00')) AT TIME ZONE $3 AS cutoff_at,
                 coalesce(e.working_day,
                          c.workday_mask & (1 << (extract(isodow FROM d)::int - 1)) <> 0) AS working
          FROM location_calendar l
@@ -34,7 +34,7 @@ pub(super) async fn day_tables(
          LEFT JOIN calendar_exception e ON e.calendar_id = c.id AND e.exception_date = d::date
          ORDER BY l.site_location_id, d",
     )
-    .bind(clock.as_of_at)
+    .bind(clock.snapshot_at)
     .bind(end)
     .bind(timezone)
     .fetch_all(db)
@@ -47,13 +47,14 @@ pub(super) async fn day_tables(
             working_days: Vec::new(),
         });
         if row.try_get("working")?
-            && let Some(day) = clock.interval(row.try_get("day_start")?, row.try_get("day_end")?)?
+            && let Some(day) =
+                clock.interval(row.try_get("day_start_at")?, row.try_get("day_end_at")?)?
         {
-            let cutoff = clock.to_sched(row.try_get("cutoff")?)?;
+            let cutoff = clock.to_sched(row.try_get("cutoff_at")?)?;
             table.working_days.push(SiteWorkingDay {
-                day_start_s: day.start_s,
-                day_end_s: day.end_s,
-                cutoff_s: cutoff.clamp(day.start_s, day.end_s),
+                day_start_at: day.start_at,
+                day_end_at: day.end_at,
+                cutoff_at: cutoff.clamp(day.start_at, day.end_at),
             });
         }
     }
@@ -76,7 +77,7 @@ pub(super) async fn load_buckets(
              interval '1 day') d
          ORDER BY d",
     )
-    .bind(clock.as_of_at)
+    .bind(clock.snapshot_at)
     .bind(end)
     .bind(timezone)
     .fetch_all(db)
@@ -86,8 +87,8 @@ pub(super) async fn load_buckets(
         if let Some(span) = clock.interval(start, end)? {
             buckets.push(LoadBucketDef {
                 bucket_id: ExtKey(date.to_string()),
-                start_s: span.start_s,
-                end_s: span.end_s,
+                start_at: span.start_at,
+                end_at: span.end_at,
             });
         }
     }

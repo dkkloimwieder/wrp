@@ -4,11 +4,11 @@ use chrono::TimeDelta;
 use common::{Fixture, SchedFixture, at};
 use rust_decimal::Decimal;
 use sched_core::{
-    ExtKey, MaterialStatus, PinnedAssignment, PinnedState, ResourceSelector, SchedTime, schedule,
+    ExtKey, LockedAssignment, LockedState, MaterialStatus, ResourceSelector, SchedTime, schedule,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
-use wamn_sched::{Extracted, RunKind, RunOptions, extract, run};
+use wamn_sched::{Extracted, RunOptions, RunType, extract, run};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -39,13 +39,13 @@ async fn read(f: &Fixture) -> Result<Extracted, wamn_sched::Error> {
     extract(&f.pool, &SchedFixture { base: f }.options()).await
 }
 
-fn pin(resource: Uuid, complete: bool, setup: u64, run: u64) -> PinnedState {
-    PinnedState::InProgress {
-        actual_started_at_s: SchedTime(-43_200),
+fn lock(resource: Uuid, complete: bool, setup: u64, run: u64) -> LockedState {
+    LockedState::InProgress {
+        actual_started_at: SchedTime(-43_200),
         setup_complete: complete,
-        elapsed_setup_seconds: setup,
-        elapsed_run_seconds: run,
-        assignments: vec![PinnedAssignment {
+        elapsed_setup_s: setup,
+        elapsed_run_s: run,
+        assignments: vec![LockedAssignment {
             req_line_number: 1,
             resource_id: ExtKey(resource.to_string()),
         }],
@@ -57,10 +57,10 @@ async fn first_setup_event_in_the_execution_splits_elapsed_work(pool: PgPool) ->
     let (f, _, cal, exec) = job(&pool).await?;
     let resource = center(&f, cal).await?;
     for (hour, expected) in [
-        (13, pin(resource, false, 43_200, 0)),
-        (-1, pin(resource, false, 43_200, 0)),
-        (10, pin(resource, true, 7_200, 36_000)),
-        (11, pin(resource, true, 3_600, 39_600)),
+        (13, lock(resource, false, 43_200, 0)),
+        (-1, lock(resource, false, 43_200, 0)),
+        (10, lock(resource, true, 7_200, 36_000)),
+        (11, lock(resource, true, 3_600, 39_600)),
     ] {
         sqlx::query(
             "INSERT INTO production_execution_event
@@ -76,7 +76,7 @@ async fn first_setup_event_in_the_execution_splits_elapsed_work(pool: PgPool) ->
         let data = read(&f).await?;
         assert!(data.warnings.is_empty());
         let op = &data.snapshot.orders[0].operations[0];
-        assert_eq!(op.pin, Some(expected));
+        assert_eq!(op.lock, Some(expected));
         assert_eq!(op.material_status, MaterialStatus::NotRequired);
         schedule(&data.snapshot)?;
     }
@@ -105,26 +105,26 @@ async fn only_interruptible_phases_skip_the_closed_night(pool: PgPool) -> TestRe
     // The shift is open for two hours on each side of the closure.
     let data = read(&f).await?;
     assert_eq!(
-        data.snapshot.orders[0].operations[0].pin,
-        Some(pin(resource, false, 14_400, 0))
+        data.snapshot.orders[0].operations[0].lock,
+        Some(lock(resource, false, 14_400, 0))
     );
     assert_eq!(
-        data.snapshot.calendars[0].intervals[0].start_s,
+        data.snapshot.calendars[0].intervals[0].start_at,
         SchedTime(0)
     );
     sqlx::query("UPDATE work_order_operation SET setup_time = 0")
         .execute(&pool)
         .await?;
     assert_eq!(
-        read(&f).await?.snapshot.orders[0].operations[0].pin,
-        Some(pin(resource, true, 0, 43_200))
+        read(&f).await?.snapshot.orders[0].operations[0].lock,
+        Some(lock(resource, true, 0, 43_200))
     );
     sqlx::query("UPDATE sched_work_order_operation_policy SET run_interruptible = true")
         .execute(&pool)
         .await?;
     assert_eq!(
-        read(&f).await?.snapshot.orders[0].operations[0].pin,
-        Some(pin(resource, true, 0, 14_400))
+        read(&f).await?.snapshot.orders[0].operations[0].lock,
+        Some(lock(resource, true, 0, 14_400))
     );
     Ok(())
 }
@@ -143,16 +143,16 @@ async fn earliest_open_execution_keeps_a_zero_balance_operation(pool: PgPool) ->
     assert_eq!(data.snapshot.orders.len(), 1);
     let step = &data.snapshot.orders[0].operations[0];
     assert_eq!(step.remaining_qty, Decimal::ZERO);
-    assert_eq!(step.pin, Some(pin(resource, false, 43_200, 0)));
+    assert_eq!(step.lock, Some(lock(resource, false, 43_200, 0)));
     sqlx::query("UPDATE production_execution SET ended_at = $1 WHERE number = 'E'")
         .bind(at(0))
         .execute(&pool)
         .await?;
     let data = read(&f).await?;
     assert!(matches!(
-        data.snapshot.orders[0].operations[0].pin,
-        Some(PinnedState::InProgress {
-            actual_started_at_s: SchedTime(0),
+        data.snapshot.orders[0].operations[0].lock,
+        Some(LockedState::InProgress {
+            actual_started_at: SchedTime(0),
             ..
         })
     ));
@@ -163,12 +163,12 @@ async fn earliest_open_execution_keeps_a_zero_balance_operation(pool: PgPool) ->
     sqlx::query("UPDATE work_order SET built_quantity = 0")
         .execute(&pool)
         .await?;
-    assert_eq!(read(&f).await?.snapshot.orders[0].operations[0].pin, None);
+    assert_eq!(read(&f).await?.snapshot.orders[0].operations[0].lock, None);
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn selector_wins_then_actual_equipment_replaces_the_pool(pool: PgPool) -> TestResult {
+async fn selector_wins_then_actual_equipment_replaces_the_group(pool: PgPool) -> TestResult {
     let (f, _, cal, exec) = job(&pool).await?;
     let s = SchedFixture { base: &f };
     let wc = center(&f, cal).await?;
@@ -196,13 +196,13 @@ async fn selector_wins_then_actual_equipment_replaces_the_pool(pool: PgPool) -> 
         .execute(&pool)
         .await?;
     assert_eq!(
-        read(&f).await?.snapshot.orders[0].operations[0].pin,
-        Some(pin(wc, false, 43_200, 0))
+        read(&f).await?.snapshot.orders[0].operations[0].lock,
+        Some(lock(wc, false, 43_200, 0))
     );
     let group = s.group("crew", Some(f.site.work_center)).await?;
     let data = read(&f).await?;
     let op = &data.snapshot.orders[0].operations[0];
-    assert_eq!(op.pin, Some(pin(mill, false, 43_200, 0)));
+    assert_eq!(op.lock, Some(lock(mill, false, 43_200, 0)));
     assert_eq!(
         op.requirements[0].selector,
         ResourceSelector::Specific(ExtKey(mill.to_string()))
@@ -211,17 +211,17 @@ async fn selector_wins_then_actual_equipment_replaces_the_pool(pool: PgPool) -> 
     s.member(group, operator).await?;
     let data = read(&f).await?;
     let op = &data.snapshot.orders[0].operations[0];
-    assert_eq!(op.pin, Some(pin(operator, false, 43_200, 0)));
+    assert_eq!(op.lock, Some(lock(operator, false, 43_200, 0)));
     assert!(matches!(
         op.requirements[0].selector,
-        ResourceSelector::Pool { .. }
+        ResourceSelector::Group { .. }
     ));
     schedule(&data.snapshot)?;
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn no_actual_candidate_warns_and_uses_first_pool_member_by_code(pool: PgPool) -> TestResult {
+async fn no_actual_candidate_warns_and_uses_first_group_member_by_code(pool: PgPool) -> TestResult {
     let (f, _, cal, _) = job(&pool).await?;
     let s = SchedFixture { base: &f };
     let group = s.group("crew", Some(f.site.work_center)).await?;
@@ -233,8 +233,8 @@ async fn no_actual_candidate_warns_and_uses_first_pool_member_by_code(pool: PgPo
     assert_eq!(data.warnings.len(), 1);
     assert!(data.warnings[0].contains("test-WO-10"));
     assert_eq!(
-        data.snapshot.orders[0].operations[0].pin,
-        Some(pin(first, false, 43_200, 0))
+        data.snapshot.orders[0].operations[0].lock,
+        Some(lock(first, false, 43_200, 0))
     );
     Ok(())
 }
@@ -245,7 +245,7 @@ async fn short_horizon_fails_without_rows_and_one_more_second_fits(pool: PgPool)
     center(&f, cal).await?;
     // Setup is exhausted. One remaining unit at one per hour needs 3600 seconds.
     let mut opts = RunOptions {
-        kind: RunKind::Simulation,
+        run_type: RunType::Simulation,
         extract: SchedFixture { base: &f }.options(),
     };
     opts.extract.horizon_end_at = at(0) + TimeDelta::seconds(3599);
@@ -261,7 +261,7 @@ async fn short_horizon_fails_without_rows_and_one_more_second_fits(pool: PgPool)
     .await?;
     assert!(
         message.contains(
-            "invalid snapshot: work:test-WO/test-WO-10: pin exceeds horizon by 1 second of work"
+            "invalid snapshot: work:test-WO/test-WO-10: lock exceeds horizon by 1 second of work"
         ),
         "{message}"
     );
@@ -272,7 +272,7 @@ async fn short_horizon_fails_without_rows_and_one_more_second_fits(pool: PgPool)
         (SELECT count(*) FROM sched_resource_booking) +
         (SELECT count(*) FROM sched_capacity_load) +
         (SELECT count(*) FROM sched_capacity_load_capability) +
-        (SELECT count(*) FROM sched_exception)",
+        (SELECT count(*) FROM sched_exception_message)",
     )
     .fetch_one(&pool)
     .await?;

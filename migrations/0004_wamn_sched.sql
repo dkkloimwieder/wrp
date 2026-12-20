@@ -1,7 +1,7 @@
 CREATE TABLE sched_site_policy (
     site_location_id      uuid PRIMARY KEY,
     receiving_cutoff_time time NOT NULL DEFAULT '00:00:00',
-    freeze_window_seconds integer NOT NULL DEFAULT 0 CHECK (freeze_window_seconds >= 0),
+    frozen_time_fence_s   integer NOT NULL DEFAULT 0 CHECK (frozen_time_fence_s >= 0),
     FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
 );
 
@@ -19,8 +19,8 @@ CREATE TABLE shift_calendar_window (
     weekday           smallint NOT NULL CHECK (weekday BETWEEN 0 AND 6),
     start_time        time NOT NULL,
     end_time          time,
-    duration_minutes  integer CHECK (duration_minutes BETWEEN 1 AND 1440),
-    CHECK ((end_time IS NULL) <> (duration_minutes IS NULL))
+    duration_s        integer CHECK (duration_s BETWEEN 1 AND 86400),
+    CHECK ((end_time IS NULL) <> (duration_s IS NULL))
 );
 
 CREATE TABLE shift_calendar_exception (
@@ -82,12 +82,12 @@ CREATE TABLE sched_capability (
 );
 
 CREATE TABLE sched_resource_capability (
-    id             uuid PRIMARY KEY,
-    resource_id    uuid NOT NULL REFERENCES sched_resource(id),
-    capability_id  uuid NOT NULL REFERENCES sched_capability(id),
-    effective_from timestamptz,
-    expires_at     timestamptz,
-    CHECK (expires_at IS NULL OR effective_from IS NULL OR expires_at > effective_from)
+    id            uuid PRIMARY KEY,
+    resource_id   uuid NOT NULL REFERENCES sched_resource(id),
+    capability_id uuid NOT NULL REFERENCES sched_capability(id),
+    effective_at  timestamptz,
+    expiration_at timestamptz,
+    CHECK (expiration_at IS NULL OR effective_at IS NULL OR expiration_at > effective_at)
 );
 
 CREATE TABLE sched_setup_family (
@@ -100,10 +100,10 @@ CREATE TABLE sched_setup_matrix (
     id                   uuid PRIMARY KEY,
     resource_id          uuid REFERENCES sched_resource(id),
     group_id             uuid REFERENCES sched_resource_group(id),
-    from_type            text NOT NULL CHECK (from_type IN ('family', 'cold_start', 'any')),
+    from_type            text NOT NULL CHECK (from_type IN ('family', 'no_prior_setup', 'any')),
     from_setup_family_id uuid REFERENCES sched_setup_family(id),
     to_setup_family_id   uuid NOT NULL REFERENCES sched_setup_family(id),
-    setup_seconds        integer NOT NULL CHECK (setup_seconds >= 0),
+    setup_s              integer NOT NULL CHECK (setup_s >= 0),
     CHECK ((resource_id IS NULL) <> (group_id IS NULL)),
     CHECK ((from_type = 'family') = (from_setup_family_id IS NOT NULL)),
     UNIQUE NULLS NOT DISTINCT (resource_id, group_id, from_type, from_setup_family_id, to_setup_family_id)
@@ -113,24 +113,24 @@ CREATE TABLE sched_setup_matrix (
 CREATE TABLE sched_bom_operation_policy (
     bom_operation_id    uuid PRIMARY KEY REFERENCES bom_operation(id),
     setup_family_id     uuid REFERENCES sched_setup_family(id),
-    fixed_run_seconds   integer CHECK (fixed_run_seconds IS NULL OR fixed_run_seconds >= 0),
+    fixed_run_s         integer CHECK (fixed_run_s IS NULL OR fixed_run_s >= 0),
     setup_interruptible boolean NOT NULL DEFAULT false,
     run_interruptible   boolean NOT NULL DEFAULT true,
-    queue_seconds       integer NOT NULL DEFAULT 0 CHECK (queue_seconds >= 0),
-    move_seconds        integer NOT NULL DEFAULT 0 CHECK (move_seconds >= 0),
-    wait_seconds        integer NOT NULL DEFAULT 0 CHECK (wait_seconds >= 0)
+    queue_s             integer NOT NULL DEFAULT 0 CHECK (queue_s >= 0),
+    move_s              integer NOT NULL DEFAULT 0 CHECK (move_s >= 0),
+    wait_s              integer NOT NULL DEFAULT 0 CHECK (wait_s >= 0)
 );
 
 CREATE TABLE sched_bom_operation_resource_req (
-    id               uuid PRIMARY KEY,
-    bom_operation_id uuid NOT NULL REFERENCES bom_operation(id),
-    line_number      integer NOT NULL,
-    resource_id      uuid REFERENCES sched_resource(id),
-    group_id         uuid REFERENCES sched_resource_group(id),
-    quantity         integer NOT NULL DEFAULT 1 CHECK (quantity >= 1),
-    phase            text NOT NULL DEFAULT 'setup_and_run' CHECK (phase IN ('setup_only', 'run_only', 'setup_and_run')),
-    continuity       text NOT NULL DEFAULT 'same_instance' CHECK (continuity IN ('same_instance', 'any_qualified_per_segment')),
-    is_primary       boolean NOT NULL DEFAULT false,
+    id                uuid PRIMARY KEY,
+    bom_operation_id  uuid NOT NULL REFERENCES bom_operation(id),
+    line_number       integer NOT NULL,
+    resource_id       uuid REFERENCES sched_resource(id),
+    group_id          uuid REFERENCES sched_resource_group(id),
+    quantity          integer NOT NULL DEFAULT 1 CHECK (quantity >= 1),
+    phase             text NOT NULL DEFAULT 'setup_and_run' CHECK (phase IN ('setup_only', 'run_only', 'setup_and_run')),
+    assignment_policy text NOT NULL DEFAULT 'same_resource' CHECK (assignment_policy IN ('same_resource', 'any_qualified_per_segment')),
+    is_primary        boolean NOT NULL DEFAULT false,
     UNIQUE (bom_operation_id, line_number),
     CHECK ((resource_id IS NULL) <> (group_id IS NULL)),
     CHECK (NOT is_primary OR quantity = 1)
@@ -147,13 +147,13 @@ CREATE TABLE sched_bom_operation_req_capability (
 CREATE TABLE sched_work_order_operation_policy (
     work_order_operation_id uuid PRIMARY KEY REFERENCES work_order_operation(id),
     setup_family_id         uuid REFERENCES sched_setup_family(id),
-    fixed_run_seconds       integer CHECK (fixed_run_seconds IS NULL OR fixed_run_seconds >= 0),
+    fixed_run_s             integer CHECK (fixed_run_s IS NULL OR fixed_run_s >= 0),
     setup_interruptible     boolean NOT NULL DEFAULT false,
     run_interruptible       boolean NOT NULL DEFAULT true,
-    queue_seconds           integer NOT NULL DEFAULT 0 CHECK (queue_seconds >= 0),
-    move_seconds            integer NOT NULL DEFAULT 0 CHECK (move_seconds >= 0),
-    wait_seconds            integer NOT NULL DEFAULT 0 CHECK (wait_seconds >= 0),
-    pinned                  boolean NOT NULL DEFAULT false
+    queue_s                 integer NOT NULL DEFAULT 0 CHECK (queue_s >= 0),
+    move_s                  integer NOT NULL DEFAULT 0 CHECK (move_s >= 0),
+    wait_s                  integer NOT NULL DEFAULT 0 CHECK (wait_s >= 0),
+    locked                  boolean NOT NULL DEFAULT false
 );
 
 CREATE TABLE sched_work_order_operation_resource_req (
@@ -164,7 +164,7 @@ CREATE TABLE sched_work_order_operation_resource_req (
     group_id                uuid REFERENCES sched_resource_group(id),
     quantity                integer NOT NULL DEFAULT 1 CHECK (quantity >= 1),
     phase                   text NOT NULL DEFAULT 'setup_and_run' CHECK (phase IN ('setup_only', 'run_only', 'setup_and_run')),
-    continuity              text NOT NULL DEFAULT 'same_instance' CHECK (continuity IN ('same_instance', 'any_qualified_per_segment')),
+    assignment_policy       text NOT NULL DEFAULT 'same_resource' CHECK (assignment_policy IN ('same_resource', 'any_qualified_per_segment')),
     is_primary              boolean NOT NULL DEFAULT false,
     UNIQUE (work_order_operation_id, line_number),
     CHECK ((resource_id IS NULL) <> (group_id IS NULL)),
@@ -180,30 +180,30 @@ CREATE TABLE sched_work_order_operation_req_capability (
 );
 
 CREATE TABLE sched_run (
-    id                    uuid PRIMARY KEY,
-    mrp_run_id            uuid REFERENCES mrp_run(id),
-    admission_seq         bigint NOT NULL DEFAULT 0,
-    simulation            boolean NOT NULL DEFAULT false,
-    status                text NOT NULL CHECK (
-                              status IN ('running', 'failed')
-                              OR (simulation AND status = 'completed')
-                              OR (NOT simulation AND status IN ('published', 'applied', 'stale', 'superseded'))
-                          ),
-    engine_version        text NOT NULL,
-    planning_timezone     text NOT NULL,
-    capacity_mode         text NOT NULL CHECK (capacity_mode IN ('infinite', 'finite')),
-    direction             text NOT NULL CHECK (direction IN ('forward', 'backward')),
-    material_mode         text NOT NULL CHECK (material_mode IN ('off', 'on')),
-    dispatch_policy       text NOT NULL,
-    lookahead_seconds     integer CHECK (lookahead_seconds IS NULL OR lookahead_seconds >= 0),
-    respect_freeze_window boolean NOT NULL DEFAULT true,
-    as_of_at              timestamptz NOT NULL,
-    horizon_end_at        timestamptz NOT NULL,
-    snapshot_uri          text,
-    started_at            timestamptz NOT NULL DEFAULT now(),
-    completed_at          timestamptz,
-    error_message         text,
-    CHECK (horizon_end_at > as_of_at),
+    id                        uuid PRIMARY KEY,
+    mrp_run_id                uuid REFERENCES mrp_run(id),
+    admission_seq             bigint NOT NULL DEFAULT 0,
+    simulation                boolean NOT NULL DEFAULT false,
+    status                    text NOT NULL CHECK (
+                                  status IN ('running', 'failed')
+                                  OR (simulation AND status = 'completed')
+                                  OR (NOT simulation AND status IN ('published', 'applied', 'stale', 'superseded'))
+                              ),
+    engine_version            text NOT NULL,
+    planning_timezone         text NOT NULL,
+    capacity_mode             text NOT NULL CHECK (capacity_mode IN ('infinite', 'finite')),
+    direction                 text NOT NULL CHECK (direction IN ('forward', 'backward')),
+    material_mode             text NOT NULL CHECK (material_mode IN ('off', 'on')),
+    priority_policy           text NOT NULL,
+    lookahead_s               integer CHECK (lookahead_s IS NULL OR lookahead_s >= 0),
+    respect_frozen_time_fence boolean NOT NULL DEFAULT true,
+    snapshot_at               timestamptz NOT NULL,
+    horizon_end_at            timestamptz NOT NULL,
+    snapshot_uri              text,
+    started_at                timestamptz NOT NULL DEFAULT now(),
+    completed_at              timestamptz,
+    error_message             text,
+    CHECK (horizon_end_at > snapshot_at),
     CHECK (capacity_mode <> 'infinite' OR simulation)
 );
 
@@ -236,16 +236,16 @@ CREATE TABLE sched_operation_schedule (
     id                 uuid PRIMARY KEY,
     sched_run_id       uuid NOT NULL REFERENCES sched_run(id)
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
-    order_type         text NOT NULL CHECK (order_type IN ('work_order', 'commitment', 'planned_order', 'what_if')),
+    order_type         text NOT NULL CHECK (order_type IN ('work_order', 'firm_planned_order', 'planned_order', 'what_if')),
     order_id           uuid NOT NULL,
     operation_id       uuid NOT NULL,
     scheduled_start_at timestamptz,
     scheduled_end_at   timestamptz,
-    setup_seconds      integer NOT NULL DEFAULT 0 CHECK (setup_seconds >= 0),
-    run_seconds        integer NOT NULL DEFAULT 0 CHECK (run_seconds >= 0),
-    tardiness_seconds  bigint NOT NULL DEFAULT 0 CHECK (tardiness_seconds >= 0),
-    status             text NOT NULL CHECK (status IN ('scheduled', 'pinned', 'unscheduled')),
-    blocking_reason    text,
+    setup_s            integer NOT NULL DEFAULT 0 CHECK (setup_s >= 0),
+    run_s              integer NOT NULL DEFAULT 0 CHECK (run_s >= 0),
+    late_s             bigint NOT NULL DEFAULT 0 CHECK (late_s >= 0),
+    status             text NOT NULL CHECK (status IN ('scheduled', 'locked', 'unscheduled')),
+    status_reason      text,
     UNIQUE (sched_run_id, id),
     UNIQUE (sched_run_id, order_type, order_id, operation_id)
 );
@@ -270,15 +270,15 @@ CREATE TABLE sched_resource_booking (
 CREATE INDEX sched_resource_booking_run_idx ON sched_resource_booking (sched_run_id);
 
 CREATE TABLE sched_capacity_load (
-    id               uuid PRIMARY KEY,
-    sched_run_id     uuid NOT NULL REFERENCES sched_run(id)
+    id              uuid PRIMARY KEY,
+    sched_run_id    uuid NOT NULL REFERENCES sched_run(id)
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
-    resource_id      uuid REFERENCES sched_resource(id),
-    group_id         uuid REFERENCES sched_resource_group(id),
-    bucket_start_at  timestamptz NOT NULL,
-    bucket_end_at    timestamptz NOT NULL,
-    capacity_seconds bigint NOT NULL CHECK (capacity_seconds >= 0),
-    load_seconds     bigint NOT NULL CHECK (load_seconds >= 0),
+    resource_id     uuid REFERENCES sched_resource(id),
+    group_id        uuid REFERENCES sched_resource_group(id),
+    bucket_start_at timestamptz NOT NULL,
+    bucket_end_at   timestamptz NOT NULL,
+    capacity_s      bigint NOT NULL CHECK (capacity_s >= 0),
+    load_s          bigint NOT NULL CHECK (load_s >= 0),
     CHECK ((resource_id IS NULL) <> (group_id IS NULL)),
     CHECK (bucket_end_at > bucket_start_at)
 );
@@ -291,7 +291,7 @@ CREATE TABLE sched_capacity_load_capability (
     PRIMARY KEY (capacity_load_id, capability_id)
 );
 
-CREATE TABLE sched_exception (
+CREATE TABLE sched_exception_message (
     id             uuid PRIMARY KEY,
     sched_run_id   uuid NOT NULL REFERENCES sched_run(id)
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
@@ -301,20 +301,20 @@ CREATE TABLE sched_exception (
     resource_id    uuid REFERENCES sched_resource(id),
     group_id       uuid REFERENCES sched_resource_group(id),
     exception_type text NOT NULL CHECK (exception_type IN (
-                       'overdue_start', 'insufficient_lead_time', 'material_delayed',
+                       'past_due_start', 'insufficient_lead_time', 'material_delayed',
                        'material_unavailable', 'predecessor_delayed', 'predecessor_unscheduled',
-                       'capacity_constrained', 'pinned_overlap', 'pinned_precedence_violation',
-                       'pinned_material_violation', 'pinned_capability_violation', 'pinned_late',
-                       'no_qualified_resource', 'unschedulable_window', 'capacity_overload',
+                       'capacity_constrained', 'locked_overlap', 'locked_precedence_violation',
+                       'locked_material_violation', 'locked_capability_violation', 'locked_late',
+                       'no_qualified_resource', 'no_fit_in_horizon', 'capacity_overload',
                        'late_finish'
                    )),
     reason         text NOT NULL,
-    timestamp_at   timestamptz,
+    occur_at       timestamptz,
     CHECK (resource_id IS NULL OR group_id IS NULL)
 );
-CREATE INDEX sched_exception_run_idx ON sched_exception (sched_run_id);
+CREATE INDEX sched_exception_message_run_idx ON sched_exception_message (sched_run_id);
 
-CREATE TABLE sched_dispatch_record (
+CREATE TABLE sched_assignment_record (
     sched_run_id                       uuid NOT NULL REFERENCES sched_run(id)
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     work_order_operation_id            uuid NOT NULL REFERENCES work_order_operation(id),
@@ -463,9 +463,9 @@ CREATE TRIGGER sched_capacity_load_capability_insert_guard
     AFTER INSERT ON sched_capacity_load_capability REFERENCING NEW TABLE AS inserted
     FOR EACH STATEMENT EXECUTE FUNCTION guard_sched_output();
 
-CREATE TRIGGER sched_exception_write_guard
-    BEFORE UPDATE OR DELETE ON sched_exception
+CREATE TRIGGER sched_exception_message_write_guard
+    BEFORE UPDATE OR DELETE ON sched_exception_message
     FOR EACH ROW EXECUTE FUNCTION guard_sched_output();
-CREATE TRIGGER sched_exception_insert_guard
-    AFTER INSERT ON sched_exception REFERENCING NEW TABLE AS inserted
+CREATE TRIGGER sched_exception_message_insert_guard
+    AFTER INSERT ON sched_exception_message REFERENCING NEW TABLE AS inserted
     FOR EACH STATEMENT EXECUTE FUNCTION guard_sched_output();

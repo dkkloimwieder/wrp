@@ -4,30 +4,30 @@ use chrono::TimeDelta;
 use common::{Fixture, SchedFixture, at, snapshot_at};
 use rust_decimal::Decimal;
 use sched_core::{
-    BookingPhase, CapacityMode, Direction, DispatchPolicy, ExceptionType, ExtKey, LoadTarget,
-    MaterialConstraintMode, OpKey, OperationScheduleStatus, OrderRef, ResourceBooking,
-    ResourceLoadBucket, SchedException, SchedTime, ScheduledOperation, SchedulingResult,
-    fixture::SnapshotBuilder,
+    BookingPhase, CapacityMode, Direction, ExceptionType, ExtKey, LoadTarget,
+    MaterialConstraintMode, OpKey, OperationScheduleStatus, OrderRef, PriorityPolicy,
+    ResourceBooking, ResourceLoadBucket, SchedExceptionMessage, SchedTime, ScheduledOperation,
+    SchedulingResult, fixture::SnapshotBuilder,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
 use wamn_sched::test_util::{admit, complete};
 use wamn_sched::{
-    ExtractOptions, Extracted, PersistSummary, RunKind, RunOptions, RunStatus, WorkOrderInput,
+    ExtractOptions, Extracted, PersistSummary, RunOptions, RunStatus, RunType, WorkOrderInput,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn options() -> RunOptions {
     RunOptions {
-        kind: RunKind::Simulation,
+        run_type: RunType::Simulation,
         extract: ExtractOptions {
-            as_of_at: snapshot_at() + TimeDelta::milliseconds(500),
+            snapshot_at: snapshot_at() + TimeDelta::milliseconds(500),
             horizon_end_at: at(7),
             capacity_mode: CapacityMode::Infinite,
             direction: Direction::Forward,
             material_mode: MaterialConstraintMode::Off,
-            dispatch_policy: DispatchPolicy::Edd,
+            priority_policy: PriorityPolicy::Edd,
             mrp_run_id: None,
         },
     }
@@ -86,7 +86,7 @@ async fn fixture(pool: &PgPool) -> TestResult<Case> {
         op_id: key(other.operation),
     };
     let specific = LoadTarget::Resource(key(resource));
-    let pooled = LoadTarget::Pool {
+    let grouped = LoadTarget::Group {
         group_id: key(group),
         required_capabilities: vec![key(capability)],
     };
@@ -94,23 +94,23 @@ async fn fixture(pool: &PgPool) -> TestResult<Case> {
         operations: vec![
             ScheduledOperation {
                 op_key: op.clone(),
-                scheduled_start_s: Some(SchedTime(-2)),
-                scheduled_end_s: Some(SchedTime(60)),
-                setup_seconds: 12,
-                run_seconds: 50,
-                tardiness_seconds: 7,
-                status: OperationScheduleStatus::Pinned,
-                blocking_reason: None,
+                scheduled_start_at: Some(SchedTime(-2)),
+                scheduled_end_at: Some(SchedTime(60)),
+                setup_s: 12,
+                run_s: 50,
+                late_s: 7,
+                status: OperationScheduleStatus::Locked,
+                status_reason: None,
             },
             ScheduledOperation {
                 op_key: blocked.clone(),
-                scheduled_start_s: None,
-                scheduled_end_s: None,
-                setup_seconds: 0,
-                run_seconds: 25,
-                tardiness_seconds: 0,
+                scheduled_start_at: None,
+                scheduled_end_at: None,
+                setup_s: 0,
+                run_s: 25,
+                late_s: 0,
                 status: OperationScheduleStatus::Unscheduled,
-                blocking_reason: Some(ExceptionType::MaterialUnavailable),
+                status_reason: Some(ExceptionType::MaterialUnavailable),
             },
         ],
         bookings: vec![
@@ -120,17 +120,17 @@ async fn fixture(pool: &PgPool) -> TestResult<Case> {
                 target: specific.clone(),
                 phase: BookingPhase::Setup,
                 quantity: 1,
-                start_s: SchedTime(-2),
-                end_s: SchedTime(10),
+                start_at: SchedTime(-2),
+                end_at: SchedTime(10),
             },
             ResourceBooking {
                 op_key: op.clone(),
                 req_line_number: 2,
-                target: pooled.clone(),
+                target: grouped.clone(),
                 phase: BookingPhase::Run,
                 quantity: 2,
-                start_s: SchedTime(10),
-                end_s: SchedTime(60),
+                start_at: SchedTime(10),
+                end_at: SchedTime(60),
             },
         ],
         // The bucket includes ten setup seconds and two units for fifty run seconds.
@@ -138,43 +138,43 @@ async fn fixture(pool: &PgPool) -> TestResult<Case> {
             ResourceLoadBucket {
                 target: specific.clone(),
                 bucket_id: ExtKey("2026-01-05".into()),
-                bucket_start_s: SchedTime(0),
-                bucket_end_s: SchedTime(3600),
-                capacity_seconds: 3600,
-                load_seconds: 10,
+                bucket_start_at: SchedTime(0),
+                bucket_end_at: SchedTime(3600),
+                capacity_s: 3600,
+                load_s: 10,
             },
             ResourceLoadBucket {
-                target: pooled.clone(),
+                target: grouped.clone(),
                 bucket_id: ExtKey("2026-01-05".into()),
-                bucket_start_s: SchedTime(0),
-                bucket_end_s: SchedTime(3600),
-                capacity_seconds: 90,
-                load_seconds: 100,
+                bucket_start_at: SchedTime(0),
+                bucket_end_at: SchedTime(3600),
+                capacity_s: 90,
+                load_s: 100,
             },
         ],
         exceptions: vec![
-            SchedException {
-                exception_type: ExceptionType::PinnedLate,
+            SchedExceptionMessage {
+                exception_type: ExceptionType::LockedLate,
                 order_ref: None,
                 op_key: Some(op),
                 target: Some(specific),
-                timestamp_s: Some(SchedTime(60)),
+                occur_at: Some(SchedTime(60)),
                 reason: "late".into(),
             },
-            SchedException {
+            SchedExceptionMessage {
                 exception_type: ExceptionType::MaterialUnavailable,
                 order_ref: Some(blocked.order_ref),
                 op_key: None,
                 target: None,
-                timestamp_s: None,
+                occur_at: None,
                 reason: "missing".into(),
             },
-            SchedException {
+            SchedExceptionMessage {
                 exception_type: ExceptionType::CapacityOverload,
                 order_ref: None,
                 op_key: None,
-                target: Some(pooled),
-                timestamp_s: Some(SchedTime(0)),
+                target: Some(grouped),
+                occur_at: Some(SchedTime(0)),
                 reason: "overload".into(),
             },
         ],
@@ -227,13 +227,13 @@ async fn all_ledger_fields_and_links_survive_completion(pool: PgPool) -> TestRes
     assert!(baseline);
     let operations: Vec<bool> = sqlx::query_scalar(
         "SELECT order_type = 'work_order' AND CASE status
-           WHEN 'pinned' THEN order_id = $2 AND operation_id = $3 AND blocking_reason IS NULL
+           WHEN 'locked' THEN order_id = $2 AND operation_id = $3 AND status_reason IS NULL
              AND scheduled_start_at = '2026-01-04 23:59:58Z' AND scheduled_end_at = '2026-01-05 00:01Z'
-             AND setup_seconds = 12 AND run_seconds = 50 AND tardiness_seconds = 7
+             AND setup_s = 12 AND run_s = 50 AND late_s = 7
            WHEN 'unscheduled' THEN order_id = $4 AND operation_id = $5
-             AND blocking_reason = 'material_unavailable'
+             AND status_reason = 'material_unavailable'
              AND scheduled_start_at IS NULL AND scheduled_end_at IS NULL
-             AND setup_seconds = 0 AND run_seconds = 25 AND tardiness_seconds = 0 END
+             AND setup_s = 0 AND run_s = 25 AND late_s = 0 END
          FROM sched_operation_schedule WHERE sched_run_id = $1 ORDER BY status, id",
     ).bind(id).bind(c.work).bind(c.operation).bind(c.other_work).bind(c.other_operation).fetch_all(&pool).await?;
     assert_eq!(operations, [true, true]);
@@ -251,13 +251,13 @@ async fn all_ledger_fields_and_links_survive_completion(pool: PgPool) -> TestRes
         [(1, "setup".into(), 1, true), (2, "run".into(), 2, true)]
     );
     let loads: Vec<(i64, i64, bool)> = sqlx::query_as(
-        "SELECT capacity_seconds, load_seconds, bucket_start_at = '2026-01-05 00:00Z'
+        "SELECT capacity_s, load_s, bucket_start_at = '2026-01-05 00:00Z'
             AND bucket_end_at = '2026-01-05 01:00Z' AND CASE WHEN group_id IS NULL
               THEN resource_id = $2 AND capability_id IS NULL
               ELSE group_id = $3 AND resource_id IS NULL AND capability_id = $4 END
          FROM sched_capacity_load l LEFT JOIN sched_capacity_load_capability c
            ON c.capacity_load_id = l.id
-         WHERE l.sched_run_id = $1 ORDER BY load_seconds, l.id, capability_id",
+         WHERE l.sched_run_id = $1 ORDER BY load_s, l.id, capability_id",
     )
     .bind(id)
     .bind(c.resource)
@@ -268,16 +268,16 @@ async fn all_ledger_fields_and_links_survive_completion(pool: PgPool) -> TestRes
     assert_eq!(loads, [(3600, 10, true), (90, 100, true)]);
     let exceptions: Vec<(String, bool)> = sqlx::query_as(
         "SELECT reason, CASE reason
-           WHEN 'late' THEN exception_type = 'pinned_late' AND order_type = 'work_order'
+           WHEN 'late' THEN exception_type = 'locked_late' AND order_type = 'work_order'
              AND order_id = $2 AND operation_id = $3 AND resource_id = $4 AND group_id IS NULL
-             AND timestamp_at = '2026-01-05 00:01Z'
+             AND occur_at = '2026-01-05 00:01Z'
            WHEN 'missing' THEN exception_type = 'material_unavailable' AND order_type = 'work_order'
              AND order_id = $5 AND operation_id IS NULL AND resource_id IS NULL AND group_id IS NULL
-             AND timestamp_at IS NULL
+             AND occur_at IS NULL
            WHEN 'overload' THEN exception_type = 'capacity_overload' AND order_type IS NULL
              AND order_id IS NULL AND operation_id IS NULL AND resource_id IS NULL AND group_id = $6
-             AND timestamp_at = '2026-01-05 00:00Z' END
-         FROM sched_exception WHERE sched_run_id = $1 ORDER BY reason, id",
+             AND occur_at = '2026-01-05 00:00Z' END
+         FROM sched_exception_message WHERE sched_run_id = $1 ORDER BY reason, id",
     )
     .bind(id)
     .bind(c.work)
@@ -302,7 +302,10 @@ async fn all_ledger_fields_and_links_survive_completion(pool: PgPool) -> TestRes
             .is_err_and(|e| e.is_wrong_run_status())
     );
     for (sql, code) in [
-        ("UPDATE sched_exception SET reason = 'changed'", "SC001"),
+        (
+            "UPDATE sched_exception_message SET reason = 'changed'",
+            "SC001",
+        ),
         (
             "UPDATE sched_capacity_load_capability SET capability_id = capability_id",
             "SC001",
@@ -326,7 +329,7 @@ async fn all_ledger_fields_and_links_survive_completion(pool: PgPool) -> TestRes
 async fn late_insert_failure_rolls_back_every_ledger_and_timezone(pool: PgPool) -> TestResult {
     let c = fixture(&pool).await?;
     sqlx::query(
-        "ALTER TABLE sched_exception ADD CONSTRAINT reject_overload CHECK (reason <> 'overload')",
+        "ALTER TABLE sched_exception_message ADD CONSTRAINT reject_overload CHECK (reason <> 'overload')",
     )
     .execute(&pool)
     .await?;
@@ -345,7 +348,7 @@ async fn late_insert_failure_rolls_back_every_ledger_and_timezone(pool: PgPool) 
             AND NOT EXISTS (SELECT FROM sched_resource_booking)
             AND NOT EXISTS (SELECT FROM sched_capacity_load)
             AND NOT EXISTS (SELECT FROM sched_capacity_load_capability)
-            AND NOT EXISTS (SELECT FROM sched_exception)
+            AND NOT EXISTS (SELECT FROM sched_exception_message)
          FROM sched_run WHERE id = $1 ORDER BY id",
     )
     .bind(handle.run_id())
@@ -360,24 +363,24 @@ async fn late_insert_failure_rolls_back_every_ledger_and_timezone(pool: PgPool) 
 async fn values_must_fit_their_columns_exactly(pool: PgPool) -> TestResult {
     let c = fixture(&pool).await?;
     for column in [
-        "setup_seconds",
-        "run_seconds",
-        "tardiness_seconds",
+        "setup_s",
+        "run_s",
+        "late_s",
         "quantity",
-        "capacity_seconds",
-        "load_seconds",
+        "capacity_s",
+        "load_s",
         "captured_quantity",
         "captured_built_quantity",
     ] {
         let mut result = c.result.clone();
         let mut data = c.extracted.clone();
         match column {
-            "setup_seconds" => result.operations[0].setup_seconds = 2_147_483_648,
-            "run_seconds" => result.operations[0].run_seconds = u64::MAX,
-            "tardiness_seconds" => result.operations[0].tardiness_seconds = u64::MAX,
+            "setup_s" => result.operations[0].setup_s = 2_147_483_648,
+            "run_s" => result.operations[0].run_s = u64::MAX,
+            "late_s" => result.operations[0].late_s = u64::MAX,
             "quantity" => result.bookings[0].quantity = u32::MAX,
-            "capacity_seconds" => result.load_buckets[0].capacity_seconds = u64::MAX,
-            "load_seconds" => result.load_buckets[0].load_seconds = u64::MAX,
+            "capacity_s" => result.load_buckets[0].capacity_s = u64::MAX,
+            "load_s" => result.load_buckets[0].load_s = u64::MAX,
             "captured_quantity" => data.work_order_inputs[0].quantity = Decimal::new(1, 7),
             "captured_built_quantity" => {
                 data.work_order_inputs[0].built_quantity = Decimal::from(1_000_000_000_000_i64)

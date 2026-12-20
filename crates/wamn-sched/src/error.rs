@@ -6,22 +6,22 @@ use std::fmt;
 use sched_core::SchedError;
 use uuid::Uuid;
 
-use crate::RunKind;
+use crate::RunType;
 
 /// An operation failure with a capture-site backtrace.
 #[derive(Debug)]
 pub struct Error {
-    kind: Kind,
+    error_type: ErrorType,
     backtrace: Backtrace,
 }
 
 #[derive(Debug, thiserror::Error)]
-enum Kind {
+enum ErrorType {
     #[error("database operation failed: {0}")]
     Database(sqlx::Error),
     #[error("invalid planning timezone {0:?}")]
     Timezone(String),
-    #[error("scheduling horizon must end after as_of_at and fit the supported time range")]
+    #[error("scheduling horizon must end after snapshot_at and fit the supported time range")]
     Horizon,
     #[error("an authoritative scheduling run is already in progress")]
     RunInProgress,
@@ -32,7 +32,7 @@ enum Kind {
     #[error("scheduling run {0} is {1}, expected running")]
     WrongRunStatus(Uuid, String),
     #[error("scheduling run {0} must be {1}")]
-    RunKindMismatch(Uuid, &'static str),
+    RunTypeMismatch(Uuid, &'static str),
     #[error("cannot schedule from MRP run {0} with status {1}")]
     UnusableMrpRun(Uuid, String),
     #[error("{0} {1} has no active calendar")]
@@ -53,59 +53,62 @@ enum Kind {
     InvalidResult(String),
 }
 
-fn capture(kind: Kind) -> Error {
+fn capture(error_type: ErrorType) -> Error {
     Error {
-        kind,
+        error_type,
         backtrace: Backtrace::capture(),
     }
 }
 
 pub(crate) fn timezone(name: &str) -> Error {
-    capture(Kind::Timezone(name.into()))
+    capture(ErrorType::Timezone(name.into()))
 }
 
 pub(crate) fn horizon() -> Error {
-    capture(Kind::Horizon)
+    capture(ErrorType::Horizon)
 }
 
 pub(crate) fn run_in_progress() -> Error {
-    capture(Kind::RunInProgress)
+    capture(ErrorType::RunInProgress)
 }
 
 pub(crate) fn invalid_run_mode() -> Error {
-    capture(Kind::InvalidRunMode)
+    capture(ErrorType::InvalidRunMode)
 }
 
 pub(crate) fn unknown_run(id: Uuid) -> Error {
-    capture(Kind::UnknownRun(id))
+    capture(ErrorType::UnknownRun(id))
 }
 
 pub(crate) fn wrong_run_status(id: Uuid, status: String) -> Error {
-    capture(Kind::WrongRunStatus(id, status))
+    capture(ErrorType::WrongRunStatus(id, status))
 }
 
-pub(crate) fn wrong_run_kind(id: Uuid, expected: RunKind) -> Error {
+pub(crate) fn wrong_run_type(id: Uuid, expected: RunType) -> Error {
     let expected = match expected {
-        RunKind::Authoritative => "authoritative",
-        RunKind::Simulation => "a simulation",
+        RunType::Authoritative => "authoritative",
+        RunType::Simulation => "a simulation",
     };
-    capture(Kind::RunKindMismatch(id, expected))
+    capture(ErrorType::RunTypeMismatch(id, expected))
 }
 
 pub(crate) fn unusable_mrp_run(id: Uuid, status: String) -> Error {
-    capture(Kind::UnusableMrpRun(id, status))
+    capture(ErrorType::UnusableMrpRun(id, status))
 }
 
 pub(crate) fn missing_calendar(entity: &'static str, code: &str) -> Error {
-    capture(Kind::MissingCalendar(entity, code.into()))
+    capture(ErrorType::MissingCalendar(entity, code.into()))
 }
 
 pub(crate) fn missing_resource(operation: &str, work_center: &str) -> Error {
-    capture(Kind::MissingResource(operation.into(), work_center.into()))
+    capture(ErrorType::MissingResource(
+        operation.into(),
+        work_center.into(),
+    ))
 }
 
 pub(crate) fn invalid_duration(order: &str, operation: &str, reason: impl Into<String>) -> Error {
-    capture(Kind::InvalidDuration(
+    capture(ErrorType::InvalidDuration(
         order.into(),
         operation.into(),
         reason.into(),
@@ -113,123 +116,123 @@ pub(crate) fn invalid_duration(order: &str, operation: &str, reason: impl Into<S
 }
 
 pub(crate) fn wrong_uom(order: &str, operation: &str) -> Error {
-    capture(Kind::WrongUom(order.into(), operation.into()))
+    capture(ErrorType::WrongUom(order.into(), operation.into()))
 }
 
 pub(crate) fn quantity(context: impl fmt::Display) -> Error {
-    capture(Kind::Quantity(context.to_string()))
+    capture(ErrorType::Quantity(context.to_string()))
 }
 
 pub(crate) fn unknown(entity: &'static str, value: impl fmt::Display) -> Error {
-    capture(Kind::Unknown(entity, value.to_string()))
+    capture(ErrorType::Unknown(entity, value.to_string()))
 }
 
 pub(crate) fn invalid_result(detail: impl Into<String>) -> Error {
-    capture(Kind::InvalidResult(detail.into()))
+    capture(ErrorType::InvalidResult(detail.into()))
 }
 
 impl Error {
     /// Returns whether the database driver reported a failure.
     pub fn is_database(&self) -> bool {
-        matches!(self.kind, Kind::Database(_))
+        matches!(self.error_type, ErrorType::Database(_))
     }
 
     /// Returns whether PostgreSQL rejected the planning timezone.
     pub fn is_invalid_timezone(&self) -> bool {
-        matches!(self.kind, Kind::Timezone(_))
+        matches!(self.error_type, ErrorType::Timezone(_))
     }
 
     /// Returns whether the horizon was empty or a time was out of range.
     pub fn is_invalid_horizon(&self) -> bool {
-        matches!(self.kind, Kind::Horizon)
+        matches!(self.error_type, ErrorType::Horizon)
     }
 
     /// Returns whether another session owns the authoritative run lock.
     pub fn is_run_in_progress(&self) -> bool {
-        matches!(self.kind, Kind::RunInProgress)
+        matches!(self.error_type, ErrorType::RunInProgress)
     }
 
     /// Returns whether an authoritative run requested infinite capacity.
     pub fn is_invalid_run_mode(&self) -> bool {
-        matches!(self.kind, Kind::InvalidRunMode)
+        matches!(self.error_type, ErrorType::InvalidRunMode)
     }
 
     /// Returns whether the scheduling run does not exist.
     pub fn is_unknown_run(&self) -> bool {
-        matches!(self.kind, Kind::UnknownRun(_))
+        matches!(self.error_type, ErrorType::UnknownRun(_))
     }
 
     /// Returns whether the run has left the running state.
     pub fn is_wrong_run_status(&self) -> bool {
-        matches!(self.kind, Kind::WrongRunStatus(..))
+        matches!(self.error_type, ErrorType::WrongRunStatus(..))
     }
 
-    /// Returns whether the operation requires the other kind of run.
-    pub fn is_wrong_run_kind(&self) -> bool {
-        matches!(self.kind, Kind::RunKindMismatch(..))
+    /// Returns whether the operation requires the other type of run.
+    pub fn is_wrong_run_type(&self) -> bool {
+        matches!(self.error_type, ErrorType::RunTypeMismatch(..))
     }
 
     /// Returns whether the selected MRP run cannot supply this schedule.
     pub fn is_unusable_mrp_run(&self) -> bool {
-        matches!(self.kind, Kind::UnusableMrpRun(..))
+        matches!(self.error_type, ErrorType::UnusableMrpRun(..))
     }
 
     /// Returns whether a site or resource lacks an active calendar.
     pub fn is_missing_calendar(&self) -> bool {
-        matches!(self.kind, Kind::MissingCalendar(..))
+        matches!(self.error_type, ErrorType::MissingCalendar(..))
     }
 
     /// Returns whether an operation lacks a work center resource or group.
     pub fn is_missing_resource(&self) -> bool {
-        matches!(self.kind, Kind::MissingResource(..))
+        matches!(self.error_type, ErrorType::MissingResource(..))
     }
 
     /// Returns whether an operation has invalid setup or run data.
     pub fn is_invalid_duration(&self) -> bool {
-        matches!(self.kind, Kind::InvalidDuration(..))
+        matches!(self.error_type, ErrorType::InvalidDuration(..))
     }
 
     /// Returns whether a quantity used an incompatible unit.
     pub fn is_wrong_uom(&self) -> bool {
-        matches!(self.kind, Kind::WrongUom(..))
+        matches!(self.error_type, ErrorType::WrongUom(..))
     }
 
     /// Returns whether a quantity was invalid or outside the supported precision.
     pub fn is_invalid_quantity(&self) -> bool {
-        matches!(self.kind, Kind::Quantity(_))
+        matches!(self.error_type, ErrorType::Quantity(_))
     }
 
     /// Returns whether a catalog value was unknown.
     pub fn is_unknown_value(&self) -> bool {
-        matches!(self.kind, Kind::Unknown(..))
+        matches!(self.error_type, ErrorType::Unknown(..))
     }
 
     /// Returns whether the scheduling engine reported a failure.
     pub fn is_scheduling_error(&self) -> bool {
-        matches!(self.kind, Kind::Scheduling(_))
+        matches!(self.error_type, ErrorType::Scheduling(_))
     }
 
     /// Returns whether a scheduling result could not be mapped to ledger rows.
     pub fn is_invalid_result(&self) -> bool {
-        matches!(self.kind, Kind::InvalidResult(_))
+        matches!(self.error_type, ErrorType::InvalidResult(_))
     }
 }
 
 impl From<SchedError> for Error {
     fn from(source: SchedError) -> Self {
-        capture(Kind::Scheduling(Box::new(source)))
+        capture(ErrorType::Scheduling(Box::new(source)))
     }
 }
 
 impl From<sqlx::Error> for Error {
     fn from(source: sqlx::Error) -> Self {
-        capture(Kind::Database(source))
+        capture(ErrorType::Database(source))
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.kind.fmt(f)?;
+        self.error_type.fmt(f)?;
         if self.backtrace.status() == BacktraceStatus::Captured {
             write!(f, "\n{}", self.backtrace)?;
         }
@@ -239,9 +242,9 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match &self.kind {
-            Kind::Database(source) => Some(source),
-            Kind::Scheduling(source) => Some(source.as_ref()),
+        match &self.error_type {
+            ErrorType::Database(source) => Some(source),
+            ErrorType::Scheduling(source) => Some(source.as_ref()),
             _ => None,
         }
     }
@@ -257,7 +260,7 @@ mod tests {
     #[test]
     fn source_errors_keep_their_messages() -> anyhow::Result<()> {
         let mut snapshot = SnapshotBuilder::default().build();
-        snapshot.config.horizon_end_s = SchedTime(0);
+        snapshot.config.horizon_end_at = SchedTime(0);
         let source = schedule(&snapshot)
             .err()
             .ok_or_else(|| anyhow::anyhow!("accepted zero horizon"))?;
@@ -285,7 +288,7 @@ mod tests {
         assert!(super::invalid_run_mode().is_invalid_run_mode());
         assert!(super::unknown_run(id).is_unknown_run());
         assert!(super::wrong_run_status(id, "failed".into()).is_wrong_run_status());
-        assert!(super::wrong_run_kind(id, crate::RunKind::Simulation).is_wrong_run_kind());
+        assert!(super::wrong_run_type(id, crate::RunType::Simulation).is_wrong_run_type());
         let error = super::unusable_mrp_run(id, "failed".into());
         assert!(error.is_unusable_mrp_run());
         assert!(error.to_string().contains(&id.to_string()));

@@ -58,7 +58,7 @@ pub(crate) fn check_run(order_key: &str, op: &SchedOperation) -> Result<(), Sche
 ///
 /// Return invalid duration with both durable keys for an invalid quantity,
 /// invalid rate or unrepresentable arithmetic.
-pub(crate) fn run_seconds(
+pub(crate) fn run_s(
     order_key: &str,
     op: &SchedOperation,
     efficiency_factor: Decimal,
@@ -134,25 +134,25 @@ fn ceil_ratio(numerator: Decimal, denominator: Decimal) -> Option<u64> {
 /// after it. Return the later of finish and selected cutoff, or `None` if
 /// the table runs out. Absence blocks placement without failing the run.
 pub(crate) fn apply_lag(
-    pred_end_s: SchedTime,
+    pred_end_at: SchedTime,
     lag: &EdgeLag,
     days: &[SiteWorkingDay],
-    horizon_end_s: SchedTime,
+    horizon_end_at: SchedTime,
 ) -> Option<SchedTime> {
     let target = match *lag {
         EdgeLag::WallSeconds(seconds) => {
-            let start = SchedTime(pred_end_s.0.checked_add_unsigned(seconds)?);
-            return (start <= horizon_end_s).then_some(start);
+            let start = SchedTime(pred_end_at.0.checked_add_unsigned(seconds)?);
+            return (start <= horizon_end_at).then_some(start);
         }
         EdgeLag::WorkingDays { days: 0, .. } => {
-            days.partition_point(|day| day.day_end_s <= pred_end_s)
+            days.partition_point(|day| day.day_end_at <= pred_end_at)
         }
         EdgeLag::WorkingDays { days: count, .. } => {
-            let first = days.partition_point(|day| day.day_start_s <= pred_end_s);
+            let first = days.partition_point(|day| day.day_start_at <= pred_end_at);
             first.checked_add(usize::try_from(count - 1).ok()?)?
         }
     };
-    Some(pred_end_s.max(days.get(target)?.cutoff_s))
+    Some(pred_end_at.max(days.get(target)?.cutoff_at))
 }
 
 /// Returns the latest nonnegative finish allowed by a successor start (C7).
@@ -168,21 +168,23 @@ pub(crate) fn apply_lag(
 /// horizon, this is the greatest finish whose forward lag is defined and
 /// at most the successor start. Wall subtraction itself has no horizon.
 pub(crate) fn invert_lag(
-    succ_start_s: SchedTime,
+    succ_start_at: SchedTime,
     lag: &EdgeLag,
     days: &[SiteWorkingDay],
 ) -> Option<SchedTime> {
     let finish = match *lag {
-        EdgeLag::WallSeconds(seconds) => succ_start_s.0.checked_sub_unsigned(seconds)?,
+        EdgeLag::WallSeconds(seconds) => succ_start_at.0.checked_sub_unsigned(seconds)?,
         EdgeLag::WorkingDays { days: count, .. } => {
-            let last = days.iter().rposition(|day| day.cutoff_s <= succ_start_s)?;
+            let last = days
+                .iter()
+                .rposition(|day| day.cutoff_at <= succ_start_at)?;
             let boundary = if count == 0 {
-                days[last].day_end_s
+                days[last].day_end_at
             } else {
                 let next = last.checked_sub(usize::try_from(count - 1).ok()?)?;
-                days[next].day_start_s
+                days[next].day_start_at
             };
-            succ_start_s.0.min(boundary.0.checked_sub(1)?)
+            succ_start_at.0.min(boundary.0.checked_sub(1)?)
         }
     };
     (finish >= 0).then_some(SchedTime(finish))
@@ -202,22 +204,22 @@ mod tests {
     const ONE: Decimal = Decimal::ONE;
     const ZERO: Decimal = Decimal::ZERO;
 
-    fn run_seconds(qty: Decimal, run: &RunDuration, factor: Decimal) -> Result<u64, SchedError> {
+    fn run_s(qty: Decimal, run: &RunDuration, factor: Decimal) -> Result<u64, SchedError> {
         let saw = ResourceSelector::Specific(ExtKey("saw".into()));
         let mut op = operation("cut", 1, saw, run.clone());
         op.remaining_qty = qty;
-        super::run_seconds("parts", &op, super::efficiency("saw", factor)?)
+        super::run_s("parts", &op, super::efficiency("saw", factor)?)
     }
 
     #[test]
     fn rate_rounds_once_after_efficiency() -> Result<(), SchedError> {
         let rate = RunDuration::RatePerHour(Decimal::from(7));
-        assert_eq!(run_seconds(Decimal::from(7), &rate, ONE)?, 3600);
-        assert_eq!(run_seconds(ONE, &rate, ONE)?, 515);
+        assert_eq!(run_s(Decimal::from(7), &rate, ONE)?, 3600);
+        assert_eq!(run_s(ONE, &rate, ONE)?, 515);
         // Rounding 3600 / 7 first would give 1030 at half speed.
-        assert_eq!(run_seconds(ONE, &rate, Decimal::new(5, 1))?, 1029);
-        assert_eq!(run_seconds(ONE, &rate, Decimal::new(15, 1))?, 343);
-        assert_eq!(run_seconds(Decimal::new(1, 3), &rate, ONE)?, 1);
+        assert_eq!(run_s(ONE, &rate, Decimal::new(5, 1))?, 1029);
+        assert_eq!(run_s(ONE, &rate, Decimal::new(15, 1))?, 343);
+        assert_eq!(run_s(Decimal::new(1, 3), &rate, ONE)?, 1);
         Ok(())
     }
 
@@ -227,18 +229,18 @@ mod tests {
         // rate is integral. Decimal division still rounds the ratio to 1.
         let qty = Decimal::from(10_u128.pow(25));
         let almost = Decimal::from(36 * 10_u128.pow(27) - 1);
-        assert_eq!(run_seconds(qty, &RunDuration::RatePerHour(almost), ONE)?, 2);
+        assert_eq!(run_s(qty, &RunDuration::RatePerHour(almost), ONE)?, 2);
         let fast = RunDuration::RatePerHour(Decimal::MAX);
-        assert_eq!(run_seconds(Decimal::new(1, 28), &fast, ONE)?, 1);
+        assert_eq!(run_s(Decimal::new(1, 28), &fast, ONE)?, 1);
         Ok(())
     }
 
     #[test]
     fn zero_quantity_skips_rate_but_preserves_fixed_work() -> Result<(), SchedError> {
-        assert_eq!(run_seconds(ZERO, &RunDuration::RatePerHour(ZERO), ONE)?, 0);
+        assert_eq!(run_s(ZERO, &RunDuration::RatePerHour(ZERO), ONE)?, 0);
         let fixed = RunDuration::FixedSeconds(17);
-        assert_eq!(run_seconds(ZERO, &fixed, Decimal::from(2))?, 17);
-        assert_eq!(run_seconds(ONE, &fixed, Decimal::new(5, 1))?, 17);
+        assert_eq!(run_s(ZERO, &fixed, Decimal::from(2))?, 17);
+        assert_eq!(run_s(ONE, &fixed, Decimal::new(5, 1))?, 17);
         Ok(())
     }
 
@@ -246,26 +248,25 @@ mod tests {
     fn invalid_duration_inputs_are_rejected() {
         for bad in [ZERO, -ONE] {
             assert!(
-                run_seconds(ONE, &RunDuration::RatePerHour(bad), ONE)
+                run_s(ONE, &RunDuration::RatePerHour(bad), ONE)
                     .is_err_and(|e| e.is_invalid_duration())
             );
             assert!(
-                run_seconds(ONE, &RunDuration::RatePerHour(ONE), bad)
+                run_s(ONE, &RunDuration::RatePerHour(ONE), bad)
                     .is_err_and(|e| e.is_invalid_duration())
             );
         }
         assert!(
-            run_seconds(-ONE, &RunDuration::FixedSeconds(5), ONE)
-                .is_err_and(|e| e.is_invalid_duration())
+            run_s(-ONE, &RunDuration::FixedSeconds(5), ONE).is_err_and(|e| e.is_invalid_duration())
         );
     }
 
     #[test]
-    fn duration_rejects_product_and_seconds_overflow() -> Result<(), SchedError> {
-        let max_seconds = Decimal::from(u64::MAX);
+    fn duration_rejects_product_and_run_s_overflow() -> Result<(), SchedError> {
+        let max_s = Decimal::from(u64::MAX);
         let per_second = Decimal::from(3600);
         assert_eq!(
-            run_seconds(max_seconds, &RunDuration::RatePerHour(per_second), ONE)?,
+            run_s(max_s, &RunDuration::RatePerHour(per_second), ONE)?,
             u64::MAX
         );
         for (qty, rate, factor) in [
@@ -273,10 +274,10 @@ mod tests {
             (ONE, Decimal::MAX, Decimal::from(2)),
             (ONE, Decimal::MAX, Decimal::new(5, 1)),
             (ONE, Decimal::new(1, 28), Decimal::new(5, 1)),
-            (max_seconds + Decimal::new(1, 1), per_second, ONE),
+            (max_s + Decimal::new(1, 1), per_second, ONE),
         ] {
             assert!(
-                run_seconds(qty, &RunDuration::RatePerHour(rate), factor)
+                run_s(qty, &RunDuration::RatePerHour(rate), factor)
                     .is_err_and(|e| e.is_invalid_duration())
             );
         }
@@ -285,9 +286,9 @@ mod tests {
 
     fn day(start: i64, end: i64, cutoff: i64) -> SiteWorkingDay {
         SiteWorkingDay {
-            day_start_s: SchedTime(start),
-            day_end_s: SchedTime(end),
-            cutoff_s: SchedTime(cutoff),
+            day_start_at: SchedTime(start),
+            day_end_at: SchedTime(end),
+            cutoff_at: SchedTime(cutoff),
         }
     }
 

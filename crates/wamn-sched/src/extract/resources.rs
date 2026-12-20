@@ -85,7 +85,7 @@ pub(super) async fn load(
         if let Some(center) = row.try_get("work_center_id")? {
             centers.insert(
                 center,
-                ResourceSelector::Pool {
+                ResourceSelector::Group {
                     group_id: id.clone(),
                     required_capabilities: Vec::new(),
                 },
@@ -120,28 +120,25 @@ async fn capabilities(
         });
     }
     let rows = sqlx::query(
-        "SELECT id, resource_id, capability_id, effective_from, expires_at
+        "SELECT id, resource_id, capability_id, effective_at, expiration_at
          FROM sched_resource_capability ORDER BY id",
     )
     .fetch_all(db)
     .await?;
     for row in rows {
-        let start: Option<_> = row.try_get("effective_from")?;
-        let end: Option<_> = row.try_get("expires_at")?;
-        let effective_from_s = start.map(|at| clock.to_sched(at)).transpose()?;
-        let expires_at_s = end.map(|at| clock.to_sched(at)).transpose()?;
-        if effective_from_s
-            .zip(expires_at_s)
-            .is_some_and(|(a, b)| a >= b)
-        {
+        let start: Option<_> = row.try_get("effective_at")?;
+        let end: Option<_> = row.try_get("expiration_at")?;
+        let effective_at = start.map(|at| clock.to_sched(at)).transpose()?;
+        let expiration_at = end.map(|at| clock.to_sched(at)).transpose()?;
+        if effective_at.zip(expiration_at).is_some_and(|(a, b)| a >= b) {
             continue;
         }
         snapshot.capability_windows.push(ResourceCapabilityWindow {
             id: key(row.try_get("id")?),
             resource_id: key(row.try_get("resource_id")?),
             capability_id: key(row.try_get("capability_id")?),
-            effective_from_s,
-            expires_at_s,
+            effective_at,
+            expiration_at,
         });
     }
     Ok(())
@@ -153,7 +150,7 @@ async fn setup_matrix(
 ) -> Result<(), Error> {
     let rows = sqlx::query(
         "SELECT coalesce(s.resource_id, r.id) AS target, s.from_type, s.from_setup_family_id,
-                s.to_setup_family_id, s.setup_seconds
+                s.to_setup_family_id, s.setup_s
          FROM sched_setup_matrix s
          LEFT JOIN sched_resource_group_member m ON m.group_id = s.group_id
          LEFT JOIN sched_resource r ON r.id = m.resource_id AND r.active
@@ -168,17 +165,17 @@ async fn setup_matrix(
     .fetch_all(db)
     .await?;
     for row in rows {
-        let seconds: i32 = row.try_get("setup_seconds")?;
+        let seconds: i32 = row.try_get("setup_s")?;
         snapshot.setup_matrix.push(SetupMatrixEntry {
             resource_id: key(row.try_get("target")?),
             from: match row.try_get("from_type")? {
                 "family" => SetupFrom::Family(key(row.try_get("from_setup_family_id")?)),
-                "cold_start" => SetupFrom::ColdStart,
+                "no_prior_setup" => SetupFrom::NoPriorSetup,
                 "any" => SetupFrom::Any,
                 other => return Err(error::unknown("setup matrix source", other)),
             },
             to_family_id: key(row.try_get("to_setup_family_id")?),
-            setup_seconds: u64::try_from(seconds)
+            setup_s: u64::try_from(seconds)
                 .map_err(|_| error::unknown("setup seconds", seconds))?,
         });
     }

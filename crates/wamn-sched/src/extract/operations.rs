@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use rust_decimal::Decimal;
 use sched_core::{
-    Continuity, MaterialStatus, RequirementPhase, ResourceRequirement, ResourceSelector,
+    AssignmentPolicy, MaterialStatus, RequirementPhase, ResourceRequirement, ResourceSelector,
     RunDuration, SchedOperation, SchedTime,
 };
 use sqlx::{PgConnection, Row, postgres::PgRow};
@@ -39,12 +39,12 @@ pub(super) async fn load(
 ) -> Result<Routes, Error> {
     let rows = sqlx::query(
         "SELECT true AS work, work_order_operation_id AS operation_id, setup_family_id,
-                fixed_run_seconds, setup_interruptible, run_interruptible,
-                queue_seconds, move_seconds, wait_seconds
+                fixed_run_s, setup_interruptible, run_interruptible,
+                queue_s, move_s, wait_s
          FROM sched_work_order_operation_policy
          UNION ALL
-         SELECT false, bom_operation_id, setup_family_id, fixed_run_seconds,
-                setup_interruptible, run_interruptible, queue_seconds, move_seconds, wait_seconds
+         SELECT false, bom_operation_id, setup_family_id, fixed_run_s,
+                setup_interruptible, run_interruptible, queue_s, move_s, wait_s
          FROM sched_bom_operation_policy ORDER BY work, operation_id",
     )
     .fetch_all(&mut *db)
@@ -55,13 +55,13 @@ pub(super) async fn load(
     }
     let rows = sqlx::query(
         "SELECT true AS work, work_order_operation_id AS operation_id, line_number,
-                resource_id, group_id, quantity, phase, continuity, is_primary,
+                resource_id, group_id, quantity, phase, assignment_policy, is_primary,
                 ARRAY(SELECT capability_id FROM sched_work_order_operation_req_capability
                       WHERE req_id = r.id ORDER BY capability_id) AS capabilities
          FROM sched_work_order_operation_resource_req r
          UNION ALL
          SELECT false, bom_operation_id, line_number, resource_id, group_id, quantity,
-                phase, continuity, is_primary,
+                phase, assignment_policy, is_primary,
                 ARRAY(SELECT capability_id FROM sched_bom_operation_req_capability
                       WHERE req_id = r.id ORDER BY capability_id)
          FROM sched_bom_operation_resource_req r ORDER BY work, operation_id, line_number",
@@ -93,7 +93,7 @@ fn requirement(row: &PgRow, operation: &str) -> Result<ResourceRequirement, Erro
         }
         ResourceSelector::Specific(key(resource))
     } else {
-        ResourceSelector::Pool {
+        ResourceSelector::Group {
             group_id: key(row.try_get("group_id")?),
             required_capabilities: caps.into_iter().map(key).collect(),
         }
@@ -109,10 +109,10 @@ fn requirement(row: &PgRow, operation: &str) -> Result<ResourceRequirement, Erro
             "setup_and_run" => RequirementPhase::SetupAndRun,
             other => return Err(error::unknown("requirement phase", other)),
         },
-        continuity: match row.try_get("continuity")? {
-            "same_instance" => Continuity::SameInstance,
-            "any_qualified_per_segment" => Continuity::AnyQualifiedPerSegment,
-            other => return Err(error::unknown("requirement continuity", other)),
+        assignment_policy: match row.try_get("assignment_policy")? {
+            "same_resource" => AssignmentPolicy::SameResource,
+            "any_qualified_per_segment" => AssignmentPolicy::AnyQualifiedPerSegment,
+            other => return Err(error::unknown("requirement assignment policy", other)),
         },
         is_primary: row.try_get("is_primary")?,
     })
@@ -124,7 +124,7 @@ impl Routes {
         row: &PgRow,
         order: &str,
         remaining_qty: Decimal,
-        prior_planned_start_s: Option<SchedTime>,
+        prior_planned_start_at: Option<SchedTime>,
     ) -> Result<SchedOperation, Error> {
         let work: Option<Uuid> = row.try_get("work_operation_id")?;
         let bom: Option<Uuid> = row.try_get("bom_operation_id")?;
@@ -140,7 +140,7 @@ impl Routes {
         let invalid = |reason| error::invalid_duration(order, name, reason);
         let seconds = |value: i32| u64::try_from(value).map_err(|_| invalid("negative duration"));
         let setup: Option<Decimal> = row
-            .try_get("setup_seconds")
+            .try_get("setup_s")
             .map_err(|_| invalid("invalid setup time"))?;
         let setup = setup.unwrap_or_default();
         if setup < Decimal::ZERO {
@@ -152,7 +152,7 @@ impl Routes {
             line_number: row.try_get("line_number")?,
             remaining_qty,
             run_duration: match policy
-                .map(|p| p.try_get("fixed_run_seconds"))
+                .map(|p| p.try_get("fixed_run_s"))
                 .transpose()?
                 .flatten()
             {
@@ -168,15 +168,14 @@ impl Routes {
                     RunDuration::RatePerHour(rate)
                 }
             },
-            base_setup_seconds: u64::try_from(setup)
-                .map_err(|_| invalid("setup time exceeds u64"))?,
+            base_setup_s: u64::try_from(setup).map_err(|_| invalid("setup time exceeds u64"))?,
             setup_family_id: None,
-            queue_seconds: 0,
-            move_seconds: 0,
-            wait_seconds: 0,
+            queue_s: 0,
+            move_s: 0,
+            wait_s: 0,
             setup_interruptible: false,
             run_interruptible: true,
-            prior_planned_start_s,
+            prior_planned_start_at,
             material_status: MaterialStatus::NotRequired,
             requirements: match sources.find_map(|s| self.requirements.get(&s)) {
                 Some(lines) => lines
@@ -195,20 +194,20 @@ impl Routes {
                         selector: selector.clone(),
                         quantity: 1,
                         phase: RequirementPhase::SetupAndRun,
-                        continuity: Continuity::SameInstance,
+                        assignment_policy: AssignmentPolicy::SameResource,
                         is_primary: true,
                     }]
                 }
             },
-            pin: None,
+            lock: None,
         };
         if let Some(p) = policy {
             op.setup_family_id = p.try_get::<Option<Uuid>, _>("setup_family_id")?.map(key);
             op.setup_interruptible = p.try_get("setup_interruptible")?;
             op.run_interruptible = p.try_get("run_interruptible")?;
-            op.queue_seconds = seconds(p.try_get("queue_seconds")?)?;
-            op.move_seconds = seconds(p.try_get("move_seconds")?)?;
-            op.wait_seconds = seconds(p.try_get("wait_seconds")?)?;
+            op.queue_s = seconds(p.try_get("queue_s")?)?;
+            op.move_s = seconds(p.try_get("move_s")?)?;
+            op.wait_s = seconds(p.try_get("wait_s")?)?;
         }
         Ok(op)
     }

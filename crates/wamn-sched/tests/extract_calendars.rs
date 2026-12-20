@@ -9,13 +9,13 @@ type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 fn interval(start: i64, end: i64) -> TimeInterval {
     TimeInterval {
-        start_s: SchedTime(start),
-        end_s: SchedTime(end),
+        start_at: SchedTime(start),
+        end_at: SchedTime(end),
     }
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn night_shifts_follow_wall_time_or_elapsed_minutes(pool: PgPool) -> TestResult {
+async fn night_shifts_follow_wall_time_or_elapsed_s(pool: PgPool) -> TestResult {
     wamn_mrp::set_planning_timezone(&pool, "America/Chicago").await?;
     let base = Fixture::new(pool).await?;
     let f = SchedFixture { base: &base };
@@ -23,7 +23,7 @@ async fn night_shifts_follow_wall_time_or_elapsed_minutes(pool: PgPool) -> TestR
     let fixed = f.calendar("fixed").await?;
     f.window(wall, 5, "22:00".parse()?, Some("06:00".parse()?), None)
         .await?;
-    f.window(fixed, 5, "22:00".parse()?, None, Some(480))
+    f.window(fixed, 5, "22:00".parse()?, None, Some(28_800))
         .await?;
 
     // Both horizons start at 22:00 on Saturday in Chicago.
@@ -83,7 +83,8 @@ async fn prior_shifts_are_cut_at_both_horizon_edges(pool: PgPool) -> TestResult 
     let f = SchedFixture { base: &base };
     let id = f.calendar("late").await?;
     // Saturday's 24 elapsed hours reach Monday 00:30 after the short Sunday.
-    f.window(id, 5, "23:30".parse()?, None, Some(1440)).await?;
+    f.window(id, 5, "23:30".parse()?, None, Some(86_400))
+        .await?;
     f.window(id, 6, "23:45".parse()?, Some("00:15".parse()?), None)
         .await?;
     f.window(id, 0, "01:00".parse()?, Some("01:00".parse()?), None)

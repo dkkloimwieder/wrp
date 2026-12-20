@@ -20,9 +20,9 @@ pub struct SchedTime(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct TimeInterval {
     /// Inclusive start.
-    pub start_s: SchedTime,
+    pub start_at: SchedTime,
     /// Exclusive end strictly after the start.
-    pub end_s: SchedTime,
+    pub end_at: SchedTime,
 }
 
 /// An order identity qualified by its source.
@@ -33,9 +33,9 @@ pub enum OrderRef {
         /// Work order identifier.
         ExtKey,
     ),
-    /// An advisory commitment.
-    Commitment(
-        /// Commitment identifier.
+    /// An advisory firm planned order.
+    FirmPlannedOrder(
+        /// Firm planned order identifier.
         ExtKey,
     ),
     /// An advisory planned order.
@@ -99,10 +99,10 @@ pub enum BookingPhase {
 
 /// Resource identity constraint across segments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum Continuity {
-    /// Keep one assigned instance.
-    SameInstance,
-    /// Allow a different qualified instance for each segment.
+pub enum AssignmentPolicy {
+    /// Keep one assigned resource.
+    SameResource,
+    /// Allow a different qualified resource for each segment.
     AnyQualifiedPerSegment,
 }
 
@@ -115,12 +115,12 @@ pub enum SetupFrom {
         ExtKey,
     ),
     /// No previous family.
-    ColdStart,
+    NoPriorSetup,
     /// Fallback for any preceding state.
     Any,
 }
 
-/// The resource or qualified pool charged for a booking.
+/// The resource or qualified group charged for a booking.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum LoadTarget {
     /// An individual resource.
@@ -129,7 +129,7 @@ pub enum LoadTarget {
         ExtKey,
     ),
     /// Combined capacity of eligible group members.
-    Pool {
+    Group {
         /// Group supplying the capacity.
         group_id: ExtKey,
         /// Sorted, deduplicated capability identifiers.

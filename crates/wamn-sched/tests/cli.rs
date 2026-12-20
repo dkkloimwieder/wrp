@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 const RUN: &[&str] = &[
     "run",
-    "--as-of",
+    "--snapshot-at",
     "2026-01-05T01:00:00.123+01:00",
     "--horizon-days",
     "2",
@@ -64,7 +64,7 @@ async fn infinite_simulation_overloads_the_machine_and_finite_publication_serial
     let s = SchedFixture { base: &f };
     let calendar = s.calendar("first hour").await?;
     for weekday in [0, 1] {
-        s.window(calendar, weekday, NaiveTime::MIN, None, Some(60))
+        s.window(calendar, weekday, NaiveTime::MIN, None, Some(3600))
             .await?;
     }
     let machine = s
@@ -93,8 +93,8 @@ async fn infinite_simulation_overloads_the_machine_and_finite_publication_serial
     assert_eq!(authority(&pool).await?, Some(finite));
     let runs: Vec<(Uuid, String, bool, String)> = sqlx::query_as(
         "SELECT id, status, simulation, capacity_mode FROM sched_run
-         WHERE as_of_at = $1 AND horizon_end_at = $2 AND direction = 'forward'
-           AND material_mode = 'on' AND dispatch_policy = 'edd' AND lookahead_seconds IS NULL
+         WHERE snapshot_at = $1 AND horizon_end_at = $2 AND direction = 'forward'
+           AND material_mode = 'on' AND priority_policy = 'edd' AND lookahead_s IS NULL
            AND completed_at IS NOT NULL ORDER BY admission_seq",
     )
     .bind(at(0))
@@ -144,7 +144,7 @@ async fn infinite_simulation_overloads_the_machine_and_finite_publication_serial
     type Load = (Uuid, Uuid, DateTime<Utc>, DateTime<Utc>, i64, i64);
     let loads: Vec<Load> = sqlx::query_as(
         "SELECT l.sched_run_id, l.resource_id, l.bucket_start_at, l.bucket_end_at,
-                l.capacity_seconds, l.load_seconds
+                l.capacity_s, l.load_s
          FROM sched_capacity_load l JOIN sched_run r ON r.id = l.sched_run_id
          ORDER BY r.admission_seq, l.bucket_start_at",
     )
@@ -159,8 +159,8 @@ async fn infinite_simulation_overloads_the_machine_and_finite_publication_serial
         ]
     );
     let overloads: Vec<(Uuid, Uuid, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT sched_run_id, resource_id, timestamp_at FROM sched_exception
-         WHERE exception_type = 'capacity_overload' ORDER BY timestamp_at, id",
+        "SELECT sched_run_id, resource_id, occur_at FROM sched_exception_message
+         WHERE exception_type = 'capacity_overload' ORDER BY occur_at, id",
     )
     .fetch_all(&pool)
     .await?;
@@ -174,24 +174,24 @@ async fn invalid_options_and_unknown_mrp_run_are_refused_before_admission(
 ) -> Result<()> {
     assert!(failure(&pool, &["run", "--capacity-mode", "infinite"])?.contains("simulation"));
     for args in [
-        &["run", "--policy", "setup_aware_edd"][..],
-        &["run", "--lookahead-seconds", "5"],
+        &["run", "--priority-policy", "setup_aware_edd"][..],
+        &["run", "--lookahead-s", "5"],
         &[
             "run",
-            "--policy",
+            "--priority-policy",
             "priority_edd",
-            "--lookahead-seconds",
+            "--lookahead-s",
             "0",
         ],
         &[
             "run",
-            "--policy",
+            "--priority-policy",
             "critical_ratio",
-            "--lookahead-seconds",
+            "--lookahead-s",
             "1",
         ],
     ] {
-        assert!(failure(&pool, args)?.contains("--lookahead-seconds"));
+        assert!(failure(&pool, args)?.contains("--lookahead-s"));
     }
     assert!(failure(&pool, &["run", "--horizon-days", "0"])?.contains("--horizon-days"));
     let missing = Uuid::now_v7().to_string();
@@ -210,9 +210,9 @@ async fn setup_aware_policy_reaches_the_engine_and_failures_go_to_stderr(
 ) -> Result<()> {
     let setup = [
         "run",
-        "--policy",
+        "--priority-policy",
         "setup_aware_edd",
-        "--lookahead-seconds",
+        "--lookahead-s",
         "30",
     ];
     let out = command(&pool).args(setup).output()?;
@@ -220,12 +220,12 @@ async fn setup_aware_policy_reaches_the_engine_and_failures_go_to_stderr(
     assert!(out.stdout.is_empty());
     let message: String = sqlx::query_scalar(
         "SELECT error_message FROM sched_run WHERE status = 'failed'
-         AND dispatch_policy = 'setup_aware_edd' AND lookahead_seconds = 30
-         AND horizon_end_at - as_of_at = interval '4320 hours' ORDER BY id",
+         AND priority_policy = 'setup_aware_edd' AND lookahead_s = 30
+         AND horizon_end_at - snapshot_at = interval '4320 hours' ORDER BY id",
     )
     .fetch_one(&pool)
     .await?;
-    assert!(message.contains("unsupported feature: setup-aware dispatch"));
+    assert!(message.contains("unsupported feature: setup-aware selection"));
     assert!(String::from_utf8(out.stderr)?.contains(&message));
     let output = success(
         &pool,
@@ -245,8 +245,8 @@ async fn setup_aware_policy_reaches_the_engine_and_failures_go_to_stderr(
     )?;
     let stored: Uuid = sqlx::query_scalar(
         "SELECT id FROM sched_run WHERE status = 'completed' AND direction = 'backward'
-         AND material_mode = 'off' AND dispatch_policy = 'setup_aware_edd'
-         AND lookahead_seconds = 30 ORDER BY id",
+         AND material_mode = 'off' AND priority_policy = 'setup_aware_edd'
+         AND lookahead_s = 30 ORDER BY id",
     )
     .fetch_one(&pool)
     .await?;

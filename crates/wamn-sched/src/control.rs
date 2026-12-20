@@ -1,6 +1,6 @@
 //! Admission and completion of scheduling runs.
 
-use sched_core::{CapacityMode, DispatchPolicy, SchedTime, SchedulingResult};
+use sched_core::{CapacityMode, PriorityPolicy, SchedTime, SchedulingResult};
 use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -11,7 +11,7 @@ const AUTHORITATIVE_LOCK: i64 = i64::from_be_bytes(*b"WAMNSCHD");
 
 /// Whether the run competes for publication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunKind {
+pub enum RunType {
     /// A finite schedule eligible for publication.
     Authoritative,
     /// An independent run that cannot publish.
@@ -24,7 +24,7 @@ pub struct RunOptions {
     /// Snapshot parameters and scheduling policy.
     pub extract: ExtractOptions,
     /// Admission and publication policy.
-    pub kind: RunKind,
+    pub run_type: RunType,
 }
 
 /// An admitted run and its optional authoritative lock session.
@@ -61,20 +61,20 @@ impl RunHandle {
 /// Rejects invalid options, unusable MRP runs and concurrent authoritative runs.
 /// Database errors roll back admission.
 pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Error> {
-    let simulation = options.kind == RunKind::Simulation;
+    let simulation = options.run_type == RunType::Simulation;
     let extract = &options.extract;
     if !simulation && extract.capacity_mode == CapacityMode::Infinite {
         return Err(error::invalid_run_mode());
     }
-    let clock = Clock::new(extract.as_of_at);
+    let clock = Clock::new(extract.snapshot_at);
     let horizon = clock.to_sched(extract.horizon_end_at)?;
     if horizon <= SchedTime(0) {
         return Err(error::horizon());
     }
-    let lookahead = match extract.dispatch_policy {
-        DispatchPolicy::SetupAwareEdd { lookahead_seconds } => {
-            Some(i32::try_from(lookahead_seconds).map_err(|_| {
-                error::invalid_result("sched_run.lookahead_seconds exceeds integer range")
+    let lookahead = match extract.priority_policy {
+        PriorityPolicy::SetupAwareEdd { lookahead_s } => {
+            Some(i32::try_from(lookahead_s).map_err(|_| {
+                error::invalid_result("sched_run.lookahead_s exceeds integer range")
             })?)
         }
         _ => None,
@@ -130,8 +130,8 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
     sqlx::query(
         "INSERT INTO sched_run
             (id, mrp_run_id, admission_seq, simulation, status, engine_version, planning_timezone,
-             capacity_mode, direction, material_mode, dispatch_policy, lookahead_seconds,
-             respect_freeze_window, as_of_at, horizon_end_at)
+             capacity_mode, direction, material_mode, priority_policy, lookahead_s,
+             respect_frozen_time_fence, snapshot_at, horizon_end_at)
          SELECT $1, $2, $3, $4, 'running', $5, planning_timezone, $6, $7, $8, $9, $10, false, $11, $12
          FROM mrp_planning_control WHERE singleton_key ORDER BY singleton_key RETURNING id",
     )
@@ -143,9 +143,9 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
     .bind(extract.capacity_mode.code())
     .bind(extract.direction.code())
     .bind(extract.material_mode.code())
-    .bind(extract.dispatch_policy.code())
+    .bind(extract.priority_policy.code())
     .bind(lookahead)
-    .bind(clock.as_of_at)
+    .bind(clock.snapshot_at)
     .bind(clock.to_utc(horizon)?)
     .fetch_one(&mut *tx)
     .await?;
@@ -170,8 +170,8 @@ async fn lock_running(db: &mut PgConnection, run: &RunHandle) -> Result<(), Erro
     if status != "running" {
         return Err(error::wrong_run_status(run.run_id, status));
     }
-    if simulation != (run.options.kind == RunKind::Simulation) {
-        return Err(error::wrong_run_kind(run.run_id, run.options.kind));
+    if simulation != (run.options.run_type == RunType::Simulation) {
+        return Err(error::wrong_run_type(run.run_id, run.options.run_type));
     }
     Ok(())
 }
@@ -216,8 +216,8 @@ pub(crate) async fn finish(
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
-    let (status, prior): (_, Option<Uuid>) = match run.options.kind {
-        RunKind::Authoritative => {
+    let (status, prior): (_, Option<Uuid>) = match run.options.run_type {
+        RunType::Authoritative => {
             let prior = sqlx::query_scalar(
                 "SELECT authoritative_run_id FROM sched_planning_control
                  WHERE singleton_key ORDER BY singleton_key FOR UPDATE",
@@ -226,7 +226,7 @@ pub(crate) async fn finish(
             .await?;
             (RunStatus::Published, prior)
         }
-        RunKind::Simulation => (RunStatus::Completed, None),
+        RunType::Simulation => (RunStatus::Completed, None),
     };
     lock_running(&mut tx, run).await?;
     sqlx::query("UPDATE sched_run SET planning_timezone = $2 WHERE id = $1")

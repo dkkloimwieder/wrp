@@ -16,18 +16,18 @@ use rust_decimal::Decimal;
 use sched_core::fixture::{SnapshotBuilder, frozen, in_progress, op_key, operation};
 use sched_core::{
     BookingPhase::{Run, Setup},
-    CapacityMode, Direction, DispatchPolicy, EdgeLag, ExceptionType, ExtKey, LoadTarget,
-    MaterialConstraintMode, MaterialStatus, OpKey, OperationScheduleStatus, PinnedState,
-    PrecedenceEdge, ResourceSelector, RunDuration, SchedError, SchedException, SchedOperation,
-    SchedTime, SchedulingResult, SchedulingSnapshot, verify_schedule,
+    CapacityMode, Direction, EdgeLag, ExceptionType, ExtKey, LoadTarget, LockedState,
+    MaterialConstraintMode, MaterialStatus, OpKey, OperationScheduleStatus, PrecedenceEdge,
+    PriorityPolicy, ResourceSelector, RunDuration, SchedError, SchedExceptionMessage,
+    SchedOperation, SchedTime, SchedulingResult, SchedulingSnapshot, verify_schedule,
 };
 
 fn operations() -> impl Strategy<Value = SchedOperation> {
     let selector = prop_oneof![
         3 => proptest::sample::select(vec!["a", "b", "c"])
             .prop_map(|id| ResourceSelector::Specific(ExtKey(id.into()))),
-        2 => Just(ResourceSelector::Pool {
-            group_id: ExtKey("pool".into()),
+        2 => Just(ResourceSelector::Group {
+            group_id: ExtKey("group".into()),
             required_capabilities: vec![],
         }),
     ];
@@ -62,25 +62,25 @@ fn operations() -> impl Strategy<Value = SchedOperation> {
             )| {
                 // The containing route assigns unique identities and line numbers.
                 let mut op = operation("", 1, selector, run);
-                op.base_setup_seconds = setup;
+                op.base_setup_s = setup;
                 op.setup_interruptible = split_setup;
                 op.run_interruptible = split_run;
-                op.queue_seconds = queue;
-                op.move_seconds = movement;
-                op.wait_seconds = wait;
+                op.queue_s = queue;
+                op.move_s = movement;
+                op.wait_s = wait;
                 op.material_status = material;
-                op.prior_planned_start_s = prior;
+                op.prior_planned_start_at = prior;
                 op
             },
         )
 }
 
 // In Infinite mode two independent orders fill the same shift and overload their target.
-fn concurrent_orders(b: &mut SnapshotBuilder, pooled: bool, seconds: u32) {
+fn concurrent_orders(b: &mut SnapshotBuilder, grouped: bool, seconds: u32) {
     let split = i64::from(seconds);
     let cal = b.calendar("short", &[(0, split)]);
     let resource = b.resource("bench", &cal);
-    let (selector, due, duration) = if pooled {
+    let (selector, due, duration) = if grouped {
         // Bench [0,n) sorts before lathe [n,3n). The merged calendar could
         // hold 3n seconds. Only lathe can hold 2n, and two such jobs overload 3n.
         let end = seconds
@@ -88,40 +88,40 @@ fn concurrent_orders(b: &mut SnapshotBuilder, pooled: bool, seconds: u32) {
             .unwrap_or_else(|| unreachable!("generated shifts end by second 18"));
         let late = b.calendar("late", &[(split, i64::from(end))]);
         let lathe = b.resource("lathe", &late);
-        let pool = b.pool("small", &[lathe, resource]);
+        let group = b.group("small", &[lathe, resource]);
         let whole = RunDuration::FixedSeconds(u64::from(end));
         b.order(
             "whole-shift",
             i64::from(end),
-            [operation("both-shifts", 1, pool.clone(), whole)],
+            [operation("both-shifts", 1, group.clone(), whole)],
         );
-        (pool, i64::from(end), end.abs_diff(seconds))
+        (group, i64::from(end), end.abs_diff(seconds))
     } else {
         (ResourceSelector::Specific(resource), split, seconds)
     };
     for name in ["left", "right"] {
         let run = RunDuration::FixedSeconds(u64::from(duration));
-        let job = if pooled { "late-only" } else { "bench-only" };
+        let job = if grouped { "late-only" } else { "bench-only" };
         b.order(name, due, [operation(job, 1, selector.clone(), run)]);
     }
 }
 
-// This pair has a dedicated pool so random routes cannot consume its early gap.
+// This pair has a dedicated group so random routes cannot consume its early gap.
 fn parallel_jobs(b: &mut SnapshotBuilder, seconds: u32) {
     let cal = b.calendar("parallel", &[(0, 36)]);
     let left = b.resource("left-machine", &cal);
     let right = b.resource("right-machine", &cal);
-    let pool = b.pool("parallel-pool", &[right, left.clone()]);
+    let group = b.group("parallel-group", &[right, left.clone()]);
     let run = RunDuration::FixedSeconds(u64::from(seconds));
-    let mut pin = operation("reserved", 1, pool.clone(), run.clone());
-    pin.pin = Some(frozen(&left, &[(Setup, 8, 9), (Run, 9, 12)]));
-    b.order("reserved", 12, [pin]);
+    let mut lock = operation("reserved", 1, group.clone(), run.clone());
+    lock.lock = Some(frozen(&left, &[(Setup, 8, 9), (Run, 9, 12)]));
+    b.order("reserved", 12, [lock]);
     // Two jobs fit in parallel. The third misses its due time only in Finite.
     for name in ["one", "two", "three"] {
         b.order(
             name,
             i64::from(seconds),
-            [operation("parallel", 1, pool.clone(), run.clone())],
+            [operation("parallel", 1, group.clone(), run.clone())],
         );
     }
 }
@@ -153,9 +153,9 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
         prop_oneof![
             Just((Direction::Forward, None)),
             Just((Direction::Backward, None)),
-            Just((Direction::Forward, Some(DispatchPolicy::Edd))),
-            Just((Direction::Forward, Some(DispatchPolicy::PriorityEdd))),
-            Just((Direction::Forward, Some(DispatchPolicy::CriticalRatio))),
+            Just((Direction::Forward, Some(PriorityPolicy::Edd))),
+            Just((Direction::Forward, Some(PriorityPolicy::PriorityEdd))),
+            Just((Direction::Forward, Some(PriorityPolicy::CriticalRatio))),
         ],
         prop_oneof![
             Just(MaterialConstraintMode::Off),
@@ -195,7 +195,7 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
                     );
                     members.push(b.resource(name, &cal));
                 }
-                // Pool capacity comes from zero to three working members.
+                // Group capacity comes from zero to three working members.
                 // The subset may be empty or contain only the closed resource.
                 let closed = b.calendar("closed", &[]);
                 members.push(b.resource("offline", &closed));
@@ -204,7 +204,7 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
                     .zip(membership)
                     .filter_map(|(id, include)| include.then_some(id))
                     .collect();
-                b.pool("pool", &selected);
+                b.group("group", &selected);
                 b.site_day_table(
                     "receiving",
                     &[(0, 10, c0), (10, 20, c1), (20, 30, c2), (30, 36, c3)],
@@ -216,46 +216,47 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
                 let mut constraints = Vec::new();
                 for (i, (route, priority, release, due, incoming)) in orders.into_iter().enumerate()
                 {
-                    let route = (1..)
-                        .zip(route)
-                        .map(|(line, (mut op, kind, start, total))| {
-                            op.line_number = line;
-                            // Reuse operation identities across orders to exercise C16 on every shuffle.
-                            op.durable_key = format!("op-{line}");
-                            op.op_id = ExtKey(op.durable_key.clone());
-                            let assigned = match &op.requirements[0].selector {
-                                ResourceSelector::Specific(id) => Some(id),
-                                ResourceSelector::Pool { .. } => {
-                                    selected.iter().find(|id| id.0 != "offline")
+                    let route =
+                        (1..)
+                            .zip(route)
+                            .map(|(line, (mut op, lock_type, start, total))| {
+                                op.line_number = line;
+                                // Reuse operation identities across orders to exercise C16 on every shuffle.
+                                op.durable_key = format!("op-{line}");
+                                op.op_id = ExtKey(op.durable_key.clone());
+                                let assigned = match &op.requirements[0].selector {
+                                    ResourceSelector::Specific(id) => Some(id),
+                                    ResourceSelector::Group { .. } => {
+                                        selected.iter().find(|id| id.0 != "offline")
+                                    }
+                                };
+                                if let Some(id) = assigned {
+                                    if lock_type == 0 {
+                                        // At most four seconds left. Every active first shift
+                                        // includes [4,8), even at minimum availability.
+                                        op.run_duration = RunDuration::FixedSeconds(total);
+                                        op.lock = Some(in_progress(id, -1, 1));
+                                    } else if lock_type == 1 {
+                                        // End <= 33 and every horizon is at least 36.
+                                        let setup_end = start
+                                            .checked_add(1)
+                                            .unwrap_or_else(|| unreachable!("start <= 28"));
+                                        let end = start
+                                            .checked_add(5)
+                                            .unwrap_or_else(|| unreachable!("start <= 28"));
+                                        op.lock = Some(frozen(
+                                            id,
+                                            &[(Setup, start, setup_end), (Run, setup_end, end)],
+                                        ));
+                                    }
                                 }
-                            };
-                            if let Some(id) = assigned {
-                                if kind == 0 {
-                                    // At most four seconds left. Every active first shift
-                                    // includes [4,8), even at minimum availability.
-                                    op.run_duration = RunDuration::FixedSeconds(total);
-                                    op.pin = Some(in_progress(id, -1, 1));
-                                } else if kind == 1 {
-                                    // End <= 33 and every horizon is at least 36.
-                                    let setup_end = start
-                                        .checked_add(1)
-                                        .unwrap_or_else(|| unreachable!("start <= 28"));
-                                    let end = start
-                                        .checked_add(5)
-                                        .unwrap_or_else(|| unreachable!("start <= 28"));
-                                    op.pin = Some(frozen(
-                                        id,
-                                        &[(Setup, start, setup_end), (Run, setup_end, end)],
-                                    ));
-                                }
-                            }
-                            op
-                        });
+                                op
+                            });
                     b.order(&format!("order-{i}"), due, route);
                     constraints.push((priority, release, incoming));
                 }
-                if let Some((pooled, seconds)) = concurrent {
-                    concurrent_orders(&mut b, pooled, seconds);
+                if let Some((grouped, seconds)) = concurrent {
+                    concurrent_orders(&mut b, grouped, seconds);
                 }
                 if let Some(seconds) = parallel {
                     parallel_jobs(&mut b, seconds);
@@ -269,7 +270,7 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
                     snapshot.orders.iter_mut().zip(constraints)
                 {
                     order.priority = priority;
-                    order.earliest_start_s = release;
+                    order.earliest_start_at = release;
                     // Every route is nonempty. Only earlier orders can supply this one.
                     let current: Vec<_> = order
                         .operations
@@ -292,7 +293,7 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
         )
 }
 
-fn non_overload_exceptions(result: &SchedulingResult) -> Vec<&SchedException> {
+fn non_overload_exceptions(result: &SchedulingResult) -> Vec<&SchedExceptionMessage> {
     result
         .exceptions
         .iter()
@@ -317,8 +318,8 @@ fn check_other_direction(
     for (a, b) in result.operations.iter().zip(&other.operations) {
         assert_eq!(a.op_key, b.op_key);
         assert_eq!(
-            (a.status, a.tardiness_seconds, a.blocking_reason),
-            (b.status, b.tardiness_seconds, b.blocking_reason),
+            (a.status, a.late_s, a.status_reason),
+            (b.status, b.late_s, b.status_reason),
             "direction changed the outcome for {:?}",
             a.op_key
         );
@@ -343,13 +344,13 @@ fn check_early_start_mutation(s: &SchedulingSnapshot, result: &SchedulingResult)
             if op.status != OperationScheduleStatus::Scheduled {
                 return None;
             }
-            let start = op.scheduled_start_s?;
+            let start = op.scheduled_start_at?;
             let order = s
                 .orders
                 .iter()
                 .find(|o| o.order_ref == op.op_key.order_ref)?;
             let bound = order
-                .earliest_start_s
+                .earliest_start_at
                 .unwrap_or(SchedTime(0))
                 .max(SchedTime(0));
             Some((index, start, bound))
@@ -371,25 +372,25 @@ fn check_early_start_mutation(s: &SchedulingSnapshot, result: &SchedulingResult)
                 .unwrap_or_else(|| unreachable!("shifted times are at least -1")),
         )
     };
-    op.scheduled_start_s = Some(earlier(start));
-    op.scheduled_end_s = op.scheduled_end_s.map(earlier);
+    op.scheduled_start_at = Some(earlier(start));
+    op.scheduled_end_at = op.scheduled_end_at.map(earlier);
     for booking in &mut changed.bookings {
         if booking.op_key == op.op_key {
-            booking.start_s = earlier(booking.start_s);
-            booking.end_s = earlier(booking.end_s);
+            booking.start_at = earlier(booking.start_at);
+            booking.end_at = earlier(booking.end_at);
         }
     }
     // Finite occupancy is checked before precedence, so a move onto the previous
     // job reports the collision. Every other check comes after order precedence.
     let op = &result.operations[index];
-    let moved = changed.operations[index].scheduled_start_s..op.scheduled_start_s;
+    let moved = changed.operations[index].scheduled_start_at..op.scheduled_start_at;
     let target = result.bookings.iter().find(|b| b.op_key == op.op_key);
     let collides = s.config.capacity_mode == CapacityMode::Finite
         && target.is_some_and(|own| {
             result.operations.iter().any(|o| {
                 o.op_key != op.op_key
-                    && o.scheduled_start_s < moved.end
-                    && o.scheduled_end_s > moved.start
+                    && o.scheduled_start_at < moved.end
+                    && o.scheduled_end_at > moved.start
                     && result
                         .bookings
                         .iter()
@@ -428,28 +429,28 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
         let result = common::checked(&s)?;
         let other = check_other_direction(&s, &result)?;
         for op in s.orders.iter().flat_map(|o| &o.operations) {
-            match op.pin {
-                Some(PinnedState::FrozenSchedule { .. }) => hit("frozen"),
-                Some(PinnedState::InProgress { .. }) => hit("in progress"),
+            match op.lock {
+                Some(LockedState::FrozenSchedule { .. }) => hit("frozen"),
+                Some(LockedState::InProgress { .. }) => hit("in progress"),
                 None => {}
             }
         }
         for e in &result.exceptions {
             match e.exception_type {
-                ExceptionType::PinnedOverlap => hit("pinned overlap"),
-                ExceptionType::PinnedPrecedenceViolation => hit("pinned precedence"),
-                ExceptionType::PinnedMaterialViolation => hit("pinned material"),
-                ExceptionType::PinnedLate => hit("pinned late"),
+                ExceptionType::LockedOverlap => hit("locked overlap"),
+                ExceptionType::LockedPrecedenceViolation => hit("locked precedence"),
+                ExceptionType::LockedMaterialViolation => hit("locked material"),
+                ExceptionType::LockedLate => hit("locked late"),
                 ExceptionType::CapacityConstrained => hit("capacity constrained"),
                 _ => {}
             }
         }
         if s.config.capacity_mode == CapacityMode::Finite {
-            hit(match s.config.dispatch_policy {
-                DispatchPolicy::Edd => "finite Edd",
-                DispatchPolicy::PriorityEdd => "finite PriorityEdd",
-                DispatchPolicy::CriticalRatio => "finite CriticalRatio",
-                DispatchPolicy::SetupAwareEdd { .. } => {
+            hit(match s.config.priority_policy {
+                PriorityPolicy::Edd => "finite Edd",
+                PriorityPolicy::PriorityEdd => "finite PriorityEdd",
+                PriorityPolicy::CriticalRatio => "finite CriticalRatio",
+                PriorityPolicy::SetupAwareEdd { .. } => {
                     unreachable!("unsupported policy generated")
                 }
             });
@@ -462,18 +463,18 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
                 .collect();
             if jobs.iter().any(|a| {
                 jobs.iter()
-                    .any(|b| a.target != b.target && a.start_s < b.end_s && b.start_s < a.end_s)
+                    .any(|b| a.target != b.target && a.start_at < b.end_at && b.start_at < a.end_at)
             }) {
-                hit("parallel pool bookings");
+                hit("parallel group bookings");
             }
-            if result.bookings.iter().any(|pin| {
-                pin.op_key.op_id.0 == "reserved"
-                    && pin.phase == Setup
+            if result.bookings.iter().any(|lock| {
+                lock.op_key.op_id.0 == "reserved"
+                    && lock.phase == Setup
                     && jobs
                         .iter()
-                        .any(|b| b.target == pin.target && b.end_s <= pin.start_s)
+                        .any(|b| b.target == lock.target && b.end_at <= lock.start_at)
             }) {
-                hit("gap before pin");
+                hit("gap before lock");
             }
         }
         if check_early_start_mutation(&s, &result) {
@@ -481,16 +482,16 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
         }
         // Equality alone could be a coincidence, e.g. the calendar opens at release.
         for (i, order) in s.orders.iter().enumerate() {
-            let Some(release) = order.earliest_start_s.filter(|t| t.0 > 0) else {
+            let Some(release) = order.earliest_start_at.filter(|t| t.0 > 0) else {
                 continue;
             };
             let mut relaxed = s.clone();
-            relaxed.orders[i].earliest_start_s = None;
+            relaxed.orders[i].earliest_start_at = None;
             let earlier = common::checked(&relaxed)?;
             for (op, alternative) in result.operations.iter().zip(&earlier.operations) {
                 if op.op_key.order_ref == order.order_ref
-                    && op.scheduled_start_s == Some(release)
-                    && alternative.scheduled_start_s.is_some_and(|t| t < release)
+                    && op.scheduled_start_at == Some(release)
+                    && alternative.scheduled_start_at.is_some_and(|t| t < release)
                 {
                     assert_eq!(op.op_key, alternative.op_key);
                     hit("held by order release");
@@ -501,26 +502,26 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
             // These independent fixed runs have no material or release delay.
             // A start at n proves the 2n run used lathe, second by durable key.
             if op.op_key.op_id.0 == "late-only" && op.status == OperationScheduleStatus::Scheduled {
-                let split = SchedTime(i64::try_from(op.run_seconds / 2)?);
-                assert_eq!(op.scheduled_start_s, Some(split));
-                hit("pool chose second member by durable key");
+                let split = SchedTime(i64::try_from(op.run_s / 2)?);
+                assert_eq!(op.scheduled_start_at, Some(split));
+                hit("group chose second member by durable key");
             }
             if op.status != OperationScheduleStatus::Unscheduled {
                 continue;
             }
-            match op.blocking_reason {
+            match op.status_reason {
                 Some(ExceptionType::MaterialUnavailable) => hit("material"),
                 Some(ExceptionType::PredecessorUnscheduled) => hit("predecessor"),
-                Some(ExceptionType::UnschedulableWindow) => {
+                Some(ExceptionType::NoFitInHorizon) => {
                     hit("window");
                     if op.op_key.op_id.0 == "both-shifts" {
                         hit("merged calendar fits but no single member does");
                     }
                 }
                 Some(ExceptionType::NoQualifiedResource) => {
-                    // Only the randomly populated pool can have no availability.
+                    // Only the randomly populated group can have no availability.
                     if s.resource_groups[0].member_resource_ids.is_empty() {
-                        hit("empty pool");
+                        hit("empty group");
                     } else {
                         hit("every member closed");
                     }
@@ -529,15 +530,15 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         for row in &result.load_buckets {
-            if matches!(row.target, LoadTarget::Pool { .. })
-                && row.capacity_seconds > row.bucket_end_s.0.abs_diff(row.bucket_start_s.0)
+            if matches!(row.target, LoadTarget::Group { .. })
+                && row.capacity_s > row.bucket_end_at.0.abs_diff(row.bucket_start_at.0)
             {
-                hit("parallel pool capacity");
+                hit("parallel group capacity");
             }
-            if row.load_seconds > row.capacity_seconds {
+            if row.load_s > row.capacity_s {
                 match row.target {
                     LoadTarget::Resource(_) => hit("resource overload"),
-                    LoadTarget::Pool { .. } => hit("pool overload"),
+                    LoadTarget::Group { .. } => hit("group overload"),
                 }
             }
         }
@@ -550,7 +551,7 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
             && s.config.direction == Direction::Backward
         {
             for (later, earlier) in result.operations.iter().zip(&other.operations) {
-                if let (Some(b), Some(f)) = (later.scheduled_start_s, earlier.scheduled_start_s)
+                if let (Some(b), Some(f)) = (later.scheduled_start_at, earlier.scheduled_start_at)
                     && b > f
                 {
                     hit("moved backward");
@@ -565,23 +566,23 @@ fn generator_coverage() -> Result<(), Box<dyn std::error::Error>> {
         "finite CriticalRatio",
         "frozen",
         "in progress",
-        "pinned overlap",
-        "pinned precedence",
-        "pinned material",
-        "pinned late",
+        "locked overlap",
+        "locked precedence",
+        "locked material",
+        "locked late",
         "capacity constrained",
-        "parallel pool bookings",
-        "gap before pin",
+        "parallel group bookings",
+        "gap before lock",
         "material",
         "predecessor",
         "window",
-        "empty pool",
+        "empty group",
         "every member closed",
         "merged calendar fits but no single member does",
-        "pool chose second member by durable key",
+        "group chose second member by durable key",
         "resource overload",
-        "pool overload",
-        "parallel pool capacity",
+        "group overload",
+        "parallel group capacity",
         "working days",
         "moved backward",
         "held by order release",

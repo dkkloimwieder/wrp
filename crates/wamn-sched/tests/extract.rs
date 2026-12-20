@@ -2,7 +2,7 @@ mod common;
 
 use chrono::TimeDelta;
 use common::{at, snapshot_at};
-use sched_core::{CapacityMode, Direction, DispatchPolicy, MaterialConstraintMode, SchedTime};
+use sched_core::{CapacityMode, Direction, MaterialConstraintMode, PriorityPolicy, SchedTime};
 use sqlx::PgPool;
 use wamn_sched::{ExtractOptions, extract};
 
@@ -10,12 +10,12 @@ type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 fn options() -> ExtractOptions {
     ExtractOptions {
-        as_of_at: snapshot_at() + TimeDelta::milliseconds(900),
+        snapshot_at: snapshot_at() + TimeDelta::milliseconds(900),
         horizon_end_at: at(1) + TimeDelta::milliseconds(100),
         capacity_mode: CapacityMode::Infinite,
         direction: Direction::Backward,
         material_mode: MaterialConstraintMode::On,
-        dispatch_policy: DispatchPolicy::PriorityEdd,
+        priority_policy: PriorityPolicy::PriorityEdd,
         mrp_run_id: None,
     }
 }
@@ -38,11 +38,11 @@ async fn control_read_requires_both_transaction_settings(pool: PgPool) -> TestRe
     assert_eq!(data.planning_timezone, "America/Chicago");
     let config = data.snapshot.config;
     // Midnight to midnight UTC after dropping both fractions.
-    assert_eq!(config.horizon_end_s, SchedTime(86_400));
+    assert_eq!(config.horizon_end_at, SchedTime(86_400));
     assert_eq!(config.capacity_mode, CapacityMode::Infinite);
     assert_eq!(config.direction, Direction::Backward);
     assert_eq!(config.material_mode, MaterialConstraintMode::On);
-    assert_eq!(config.dispatch_policy, DispatchPolicy::PriorityEdd);
+    assert_eq!(config.priority_policy, PriorityPolicy::PriorityEdd);
     assert!(data.snapshot.orders.is_empty());
     assert!(data.work_order_inputs.is_empty());
     assert!(data.warnings.is_empty());
@@ -54,7 +54,7 @@ async fn horizon_must_advance_by_a_whole_second(pool: PgPool) -> TestResult {
     let mut opts = options();
     for end in [
         at(-1),
-        opts.as_of_at,
+        opts.snapshot_at,
         snapshot_at() + TimeDelta::milliseconds(999),
     ] {
         opts.horizon_end_at = end;

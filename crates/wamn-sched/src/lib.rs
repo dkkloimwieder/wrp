@@ -10,7 +10,7 @@ pub mod extract;
 pub mod persist;
 mod run;
 
-pub use control::{RunKind, RunOptions};
+pub use control::{RunOptions, RunType};
 pub use error::Error;
 pub use extract::{ExtractOptions, Extracted, WorkOrderInput, extract};
 pub use persist::PersistSummary;

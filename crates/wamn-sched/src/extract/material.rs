@@ -16,7 +16,7 @@ use crate::{
 
 #[derive(sqlx::FromRow)]
 struct Input {
-    kind: String,
+    order_type: String,
     order_id: Uuid,
     operation_id: Option<Uuid>,
     line: String,
@@ -53,7 +53,7 @@ async fn inputs(
              LEFT JOIN planned p ON p.demand_id = c.origin_proposal_id AND p.line_number = l.line_number
              WHERE c.status <> 'cancelled' AND l.line_kind = 'component'
          ), inputs AS (
-             SELECT 'work_order' AS kind, o.work_order_id AS order_id, o.id AS operation_id,
+             SELECT 'work_order' AS order_type, o.work_order_id AS order_id, o.id AS operation_id,
                     l.number AS line, coalesce(r.id, c.need_id) AS need_id
              FROM work_order_operation_line l
              JOIN work_order_operation o ON o.id = l.work_order_operation_id
@@ -71,7 +71,7 @@ async fn inputs(
              WHERE o.id = ANY($3) AND t.code = 'input' AND s.open
                AND l.expected_quantity * (1 + l.scrap_allowance_rate) > l.consumed_quantity
              UNION ALL
-             SELECT 'commitment', c.id, b.bom_operation_id, c.id || '/' || c.line_number, c.need_id
+             SELECT 'firm_planned_order', c.id, b.bom_operation_id, c.id || '/' || c.line_number, c.need_id
              FROM components c LEFT JOIN bom_operation_line b ON b.id = c.bom_operation_line_id
              WHERE c.converted_order_id IS NULL
              UNION ALL
@@ -81,7 +81,7 @@ async fn inputs(
          )
          SELECT i.*, r.uncovered_qty > 0 AS uncovered,
                 CASE WHEN c.status = 'converted' THEN c.order_type || '_order'
-                     WHEN c.id IS NOT NULL THEN 'commitment' ELSE p.supply_type END AS supply_type,
+                     WHEN c.id IS NOT NULL THEN 'firm_planned_order' ELSE p.supply_type END AS supply_type,
                 coalesce(c.converted_order_id, c.id, p.supply_id) AS supply_id,
                 (p.supply_uncertain OR c.status = 'cancelled') IS TRUE AS uncertain,
                 (p.effective_avail_date + coalesce(s.receiving_cutoff_time, time '00:00'))
@@ -91,7 +91,7 @@ async fn inputs(
          LEFT JOIN mrp_commitment c ON (p.supply_type = 'commitment' AND c.id = p.supply_id)
                   OR (p.supply_type = 'planned_order' AND c.origin_proposal_id = p.supply_id)
          LEFT JOIN sched_site_policy s ON s.site_location_id = r.site_location_id
-         ORDER BY i.kind, i.order_id, i.operation_id, i.line, i.need_id, p.id",
+         ORDER BY i.order_type, i.order_id, i.operation_id, i.line, i.need_id, p.id",
     )
     .bind(run)
     .bind(timezone)
@@ -100,10 +100,10 @@ async fn inputs(
     .await
 }
 
-fn order_ref(kind: &str, id: Uuid) -> Option<OrderRef> {
-    match kind {
+fn order_ref(order_type: &str, id: Uuid) -> Option<OrderRef> {
+    match order_type {
         "work_order" => Some(OrderRef::WorkOrder(key(id))),
-        "commitment" => Some(OrderRef::Commitment(key(id))),
+        "firm_planned_order" => Some(OrderRef::FirmPlannedOrder(key(id))),
         "planned_order" => Some(OrderRef::PlannedOrder(key(id))),
         _ => None,
     }
@@ -122,7 +122,7 @@ pub(super) async fn load(
     for order in &mut orders.rows {
         if matches!(order.order_ref, OrderRef::WorkOrder(_)) {
             for op in &order.operations {
-                if op.pin.is_none() {
+                if op.lock.is_none() {
                     work_steps.push(uuid(&op.op_id)?);
                 }
             }
@@ -134,8 +134,8 @@ pub(super) async fn load(
     }
     let mut edges = BTreeSet::new();
     for input in inputs(db, mrp_run_id, &data.planning_timezone, &work_steps).await? {
-        let owner = order_ref(&input.kind, input.order_id)
-            .ok_or_else(|| error::unknown("material order type", &input.kind))?;
+        let owner = order_ref(&input.order_type, input.order_id)
+            .ok_or_else(|| error::unknown("material order type", &input.order_type))?;
         let Some(ops) = steps.get_mut(&owner) else {
             continue;
         };
@@ -159,7 +159,7 @@ pub(super) async fn load(
             .supply_type
             .as_deref()
             .zip(input.supply_id)
-            .and_then(|(kind, id)| order_ref(kind, id))
+            .and_then(|(order_type, id)| order_ref(order_type, id))
             && let Some(end) = last.get(&supply)
         {
             edges.insert((
@@ -206,14 +206,14 @@ async fn lags(
 ) -> Result<BTreeMap<OrderRef, EdgeLag>, Error> {
     let mut items = Vec::new();
     let mut sites = Vec::new();
-    let mut commitments = Vec::new();
+    let mut firm_planned_orders = Vec::new();
     let mut refs = Vec::new();
     for order in &orders.rows {
         if supplies.contains(&order.order_ref) {
             items.push(uuid(&order.item_id)?);
             sites.push(uuid(&order.site_location_id)?);
-            commitments.push(match &order.order_ref {
-                OrderRef::Commitment(id) => Some(uuid(id)?),
+            firm_planned_orders.push(match &order.order_ref {
+                OrderRef::FirmPlannedOrder(id) => Some(uuid(id)?),
                 _ => None,
             });
             refs.push(order.order_ref.clone());
@@ -230,16 +230,16 @@ async fn lags(
                            WHERE coalesce(e.working_day,
                                cal.workday_mask & (1 << (extract(isodow FROM d)::int - 1)) <> 0))
                 END AS days
-         FROM unnest($1::uuid[], $2::uuid[], $3::uuid[]) WITH ORDINALITY s(item, site, commitment, n)
+         FROM unnest($1::uuid[], $2::uuid[], $3::uuid[]) WITH ORDINALITY s(item, site, firm_planned_order, n)
          JOIN location l ON l.id = s.site
          LEFT JOIN location_calendar lc ON lc.site_location_id = s.site
          LEFT JOIN calendar cal ON cal.id = lc.calendar_id AND cal.active
          LEFT JOIN item_planning_policy p ON p.item_id = s.item AND p.site_location_id = s.site
-         LEFT JOIN mrp_commitment c ON c.id = s.commitment ORDER BY s.n",
+         LEFT JOIN mrp_commitment c ON c.id = s.firm_planned_order ORDER BY s.n",
     )
     .bind(items)
     .bind(sites)
-    .bind(commitments)
+    .bind(firm_planned_orders)
     .fetch_all(db)
     .await?;
     let mut result = BTreeMap::new();

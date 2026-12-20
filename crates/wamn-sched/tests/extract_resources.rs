@@ -46,10 +46,13 @@ async fn inactive_resources_have_no_capacity_or_membership(pool: PgPool) -> Test
             .iter()
             .any(|c| c.calendar_id == spare.calendar_id && c.intervals.is_empty())
     );
-    let pool = &snap.resource_groups[0];
-    assert_eq!(pool.id.0, group.to_string());
-    assert_eq!(pool.durable_key, "test-site/turn");
-    assert_eq!(pool.member_resource_ids, std::slice::from_ref(&first.id));
+    let resource_group = &snap.resource_groups[0];
+    assert_eq!(resource_group.id.0, group.to_string());
+    assert_eq!(resource_group.durable_key, "test-site/turn");
+    assert_eq!(
+        resource_group.member_resource_ids,
+        std::slice::from_ref(&first.id)
+    );
     Ok(())
 }
 
@@ -102,8 +105,8 @@ async fn qualification_windows_and_resource_specific_changeovers(pool: PgPool) -
     .await?;
     sqlx::query(
         "INSERT INTO sched_setup_matrix VALUES
-                (uuidv7(), NULL, $1, 'cold_start', NULL, $3, 90),
-                (uuidv7(), $2, NULL, 'cold_start', NULL, $3, 20)",
+                (uuidv7(), NULL, $1, 'no_prior_setup', NULL, $3, 90),
+                (uuidv7(), $2, NULL, 'no_prior_setup', NULL, $3, 20)",
     )
     .bind(group)
     .bind(a)
@@ -117,17 +120,17 @@ async fn qualification_windows_and_resource_specific_changeovers(pool: PgPool) -
     let window = &snap.capability_windows[0];
     assert_eq!(window.capability_id.0, cap.to_string());
     assert_eq!(window.resource_id.0, a.to_string());
-    assert_eq!(window.effective_from_s, Some(SchedTime(-1)));
-    assert_eq!(window.expires_at_s, Some(SchedTime(3600)));
+    assert_eq!(window.effective_at, Some(SchedTime(-1)));
+    assert_eq!(window.expiration_at, Some(SchedTime(3600)));
     assert_eq!(snap.setup_matrix.len(), 2);
     for (resource, seconds) in [(a, 20), (b, 90)] {
         assert!(
             snap.setup_matrix
                 .iter()
                 .any(|e| e.resource_id.0 == resource.to_string()
-                    && e.from == SetupFrom::ColdStart
+                    && e.from == SetupFrom::NoPriorSetup
                     && e.to_family_id.0 == family.to_string()
-                    && e.setup_seconds == seconds)
+                    && e.setup_s == seconds)
         );
     }
     // Only a resource override suppresses a group's entry.
@@ -135,7 +138,7 @@ async fn qualification_windows_and_resource_specific_changeovers(pool: PgPool) -
     s.member(other, b).await?;
     sqlx::query(
         "INSERT INTO sched_setup_matrix VALUES
-                 (uuidv7(), NULL, $1, 'cold_start', NULL, $2, 60)",
+                 (uuidv7(), NULL, $1, 'no_prior_setup', NULL, $2, 60)",
     )
     .bind(other)
     .bind(family)
@@ -146,7 +149,7 @@ async fn qualification_windows_and_resource_specific_changeovers(pool: PgPool) -
     assert!(
         snap.setup_matrix
             .iter()
-            .any(|e| e.resource_id.0 == b.to_string() && e.setup_seconds == 60)
+            .any(|e| e.resource_id.0 == b.to_string() && e.setup_s == 60)
     );
     Ok(())
 }

@@ -6,20 +6,20 @@
 //! database access and application of the schedule belong to the caller.
 //!
 //! Milestone 2 covers infinite capacity in both directions and finite forward
-//! dispatch, with pinned work and a single primary requirement.
+//! placement, with locked work and a single primary requirement.
 
 #![warn(missing_docs)]
 
 mod backward;
 mod crp;
-mod dispatch;
 mod duration;
 mod error;
+mod finite;
 #[cfg(feature = "test-util")]
 pub mod fixture;
 mod ids;
 mod intervals;
-mod pin;
+mod locked;
 mod result;
 mod snapshot;
 mod validate;
@@ -29,21 +29,21 @@ mod verify;
 pub use error::SchedError;
 #[doc(inline)]
 pub use ids::{
-    BookingPhase, Continuity, ExtKey, LoadTarget, OpKey, OrderRef, RequirementPhase, ResourceType,
-    SchedTime, SetupFrom, TimeInterval,
+    AssignmentPolicy, BookingPhase, ExtKey, LoadTarget, OpKey, OrderRef, RequirementPhase,
+    ResourceType, SchedTime, SetupFrom, TimeInterval,
 };
 #[doc(inline)]
 pub use result::{
-    ExceptionType, OperationScheduleStatus, ResourceBooking, ResourceLoadBucket, SchedException,
-    ScheduledOperation, SchedulingResult,
+    ExceptionType, OperationScheduleStatus, ResourceBooking, ResourceLoadBucket,
+    SchedExceptionMessage, ScheduledOperation, SchedulingResult,
 };
 #[doc(inline)]
 pub use snapshot::{
-    Capability, CapacityMode, Direction, DispatchPolicy, EdgeLag, LoadBucketDef,
-    MaterialConstraintMode, MaterialStatus, PinnedAssignment, PinnedBooking, PinnedState,
-    PreExpandedCalendar, PrecedenceEdge, Resource, ResourceCapabilityWindow, ResourceGroup,
-    ResourceRequirement, ResourceSelector, RunDuration, SchedOperation, SchedOrder, ScheduleConfig,
-    SchedulingSnapshot, SetupMatrixEntry, SiteDayTable, SiteWorkingDay,
+    Capability, CapacityMode, Direction, EdgeLag, LoadBucketDef, LockedAssignment, LockedBooking,
+    LockedState, MaterialConstraintMode, MaterialStatus, PreExpandedCalendar, PrecedenceEdge,
+    PriorityPolicy, Resource, ResourceCapabilityWindow, ResourceGroup, ResourceRequirement,
+    ResourceSelector, RunDuration, SchedOperation, SchedOrder, ScheduleConfig, SchedulingSnapshot,
+    SetupMatrixEntry, SiteDayTable, SiteWorkingDay,
 };
 
 /// Validates a snapshot and computes its canonical schedule in either mode.
@@ -56,7 +56,7 @@ pub fn schedule(snapshot: &SchedulingSnapshot) -> Result<SchedulingResult, Sched
     let view = validate::validate(snapshot)?;
     match snapshot.config.capacity_mode {
         CapacityMode::Infinite => crp::schedule(snapshot, &view),
-        CapacityMode::Finite => dispatch::schedule(snapshot, &view),
+        CapacityMode::Finite => finite::schedule(snapshot, &view),
     }
 }
 

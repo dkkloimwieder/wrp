@@ -3,24 +3,24 @@ mod common;
 use std::time::Duration;
 
 use common::{at, snapshot_at};
-use sched_core::{CapacityMode, Direction, DispatchPolicy, MaterialConstraintMode};
+use sched_core::{CapacityMode, Direction, MaterialConstraintMode, PriorityPolicy};
 use sqlx::PgPool;
 use tokio::time::timeout;
 use uuid::Uuid;
-use wamn_sched::{ExtractOptions, PersistSummary, RunKind, RunOptions, RunStatus, run};
+use wamn_sched::{ExtractOptions, PersistSummary, RunOptions, RunStatus, RunType, run};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-fn options(kind: RunKind) -> RunOptions {
+fn options(run_type: RunType) -> RunOptions {
     RunOptions {
-        kind,
+        run_type,
         extract: ExtractOptions {
-            as_of_at: snapshot_at(),
+            snapshot_at: snapshot_at(),
             horizon_end_at: at(1),
             capacity_mode: CapacityMode::Finite,
             direction: Direction::Forward,
             material_mode: MaterialConstraintMode::Off,
-            dispatch_policy: DispatchPolicy::PriorityEdd,
+            priority_policy: PriorityPolicy::PriorityEdd,
             mrp_run_id: None,
         },
     }
@@ -38,7 +38,7 @@ async fn control(pool: &PgPool) -> sqlx::Result<(Option<Uuid>, Option<Uuid>, i64
 async fn status(pool: &PgPool, id: Uuid) -> sqlx::Result<String> {
     sqlx::query_scalar(
         "SELECT status FROM sched_run WHERE id = $1 AND completed_at IS NOT NULL
-         AND error_message IS NULL AND lookahead_seconds IS NULL ORDER BY id",
+         AND error_message IS NULL AND lookahead_s IS NULL ORDER BY id",
     )
     .bind(id)
     .fetch_one(pool)
@@ -47,7 +47,7 @@ async fn status(pool: &PgPool, id: Uuid) -> sqlx::Result<String> {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn simulation_completes_without_publishing(pool: PgPool) -> TestResult {
-    let mut opts = options(RunKind::Simulation);
+    let mut opts = options(RunType::Simulation);
     opts.extract.capacity_mode = CapacityMode::Infinite;
     let outcome = run(&pool, &opts).await?;
     assert_eq!(outcome.status, RunStatus::Completed);
@@ -61,7 +61,7 @@ async fn simulation_completes_without_publishing(pool: PgPool) -> TestResult {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn publishing_preserves_applied_and_supersedes_only_published(pool: PgPool) -> TestResult {
-    let opts = options(RunKind::Authoritative);
+    let opts = options(RunType::Authoritative);
     let first = run(&pool, &opts).await?;
     assert_eq!(first.status, RunStatus::Published);
     assert_eq!(first.admission_seq, 1);
@@ -106,7 +106,7 @@ async fn authoritative_run_never_locks_mrp_control(pool: PgPool) -> TestResult {
         .await?;
     let outcome = timeout(
         Duration::from_secs(3),
-        run(&pool, &options(RunKind::Authoritative)),
+        run(&pool, &options(RunType::Authoritative)),
     )
     .await??;
     assert_eq!(outcome.status, RunStatus::Published);
@@ -116,10 +116,8 @@ async fn authoritative_run_never_locks_mrp_control(pool: PgPool) -> TestResult {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn core_failure_is_returned_and_recorded_without_publication(pool: PgPool) -> TestResult {
-    let mut opts = options(RunKind::Authoritative);
-    opts.extract.dispatch_policy = DispatchPolicy::SetupAwareEdd {
-        lookahead_seconds: 30,
-    };
+    let mut opts = options(RunType::Authoritative);
+    opts.extract.priority_policy = PriorityPolicy::SetupAwareEdd { lookahead_s: 30 };
     let error = run(&pool, &opts)
         .await
         .err()
@@ -131,7 +129,7 @@ async fn core_failure_is_returned_and_recorded_without_publication(pool: PgPool)
     )
     .fetch_one(&pool)
     .await?;
-    assert!(message.contains("unsupported feature: setup-aware dispatch"));
+    assert!(message.contains("unsupported feature: setup-aware selection"));
     assert_eq!(message, error.to_string());
     assert_eq!(control(&pool).await?, (None, None, 0, 1));
     Ok(())
@@ -142,7 +140,7 @@ async fn extraction_failure_records_the_bad_timezone(pool: PgPool) -> TestResult
     sqlx::query("UPDATE mrp_planning_control SET planning_timezone = 'Bad/Zone'")
         .execute(&pool)
         .await?;
-    let error = run(&pool, &options(RunKind::Simulation))
+    let error = run(&pool, &options(RunType::Simulation))
         .await
         .err()
         .ok_or("accepted invalid timezone")?;

@@ -22,11 +22,11 @@ pub(super) async fn load(
     let rows = sqlx::query(
         "WITH steps AS (
              SELECT w.id AS work_order_id, w.number, w.item_id, w.site_location_id, w.quantity,
-                    coalesce(w.required_completion_at, w.planned_end_at) AS due,
+                    coalesce(w.required_completion_at, w.planned_end_at) AS due_at,
                     w.built_quantity, w.uom_id AS order_unit, i.uom_type_id,
                     o.id AS work_operation_id, o.number AS operation_number, o.line_number,
                     o.work_center_id, c.number AS center_number, o.bom_operation_id,
-                    CASE WHEN o.setup_time < 0 THEN -1 ELSE ceil(o.setup_time) END AS setup_seconds,
+                    CASE WHEN o.setup_time < 0 THEN -1 ELSE ceil(o.setup_time) END AS setup_s,
                     trunc(o.run_rate, 6) AS run_rate, o.planned_start_at,
                     o.quantity AS target, coalesce(o.uom_id, w.uom_id) AS unit
              FROM work_order w
@@ -37,18 +37,18 @@ pub(super) async fn load(
              JOIN work_center c ON c.id = o.work_center_id
              WHERE ws.open AND os.open
          ), amounts AS (
-             SELECT s.work_operation_id, a.kind, a.qty, a.source
+             SELECT s.work_operation_id, a.quantity_type, a.qty, a.source
              FROM steps s CROSS JOIN LATERAL (VALUES
                  ('target', coalesce(s.target, s.quantity),
                   CASE WHEN s.target IS NULL THEN s.order_unit ELSE s.unit END),
                  ('built', s.built_quantity, s.order_unit)
-             ) AS a(kind, qty, source)
+             ) AS a(quantity_type, qty, source)
              UNION ALL
              SELECT s.work_operation_id, 'completed', e.completed_quantity, coalesce(e.uom_id, s.unit)
              FROM steps s JOIN production_execution_operation e
                ON e.work_order_operation_id = s.work_operation_id
          ), converted AS (
-             SELECT a.work_operation_id, a.kind,
+             SELECT a.work_operation_id, a.quantity_type,
                     u.uom_type_id = s.uom_type_id AND t.uom_type_id = s.uom_type_id AS valid,
                     CASE WHEN a.source = s.unit THEN a.qty
                          ELSE (div(n, t.conversion_rate) + sign(mod(n, t.conversion_rate)))
@@ -59,9 +59,9 @@ pub(super) async fn load(
              CROSS JOIN LATERAL (SELECT a.qty * u.conversion_rate * 1000000 AS n) scaled
          ), progress AS (
              SELECT work_operation_id, bool_and(valid) AS valid,
-                    greatest(0, max(qty) FILTER (WHERE kind = 'target')
-                        - greatest(max(qty) FILTER (WHERE kind = 'built'),
-                                   sum(qty) FILTER (WHERE kind = 'completed'))) AS remaining
+                    greatest(0, max(qty) FILTER (WHERE quantity_type = 'target')
+                        - greatest(max(qty) FILTER (WHERE quantity_type = 'built'),
+                                   sum(qty) FILTER (WHERE quantity_type = 'completed'))) AS remaining
              FROM converted GROUP BY work_operation_id
          )
          SELECT s.*, p.valid, p.remaining FROM steps s JOIN progress p USING (work_operation_id)
@@ -84,7 +84,7 @@ pub(super) async fn load(
         let order = match jobs.entry(id) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let due: Option<_> = row.try_get("due")?;
+                let due_at: Option<_> = row.try_get("due_at")?;
                 entry.insert(SchedOrder {
                     order_ref: OrderRef::WorkOrder(key(id)),
                     durable_key: format!("work:{number}"),
@@ -92,11 +92,11 @@ pub(super) async fn load(
                     item_id: key(row.try_get("item_id")?),
                     quantity: row.try_get("quantity")?,
                     priority: 0,
-                    earliest_start_s: None,
-                    due_s: due
+                    earliest_start_at: None,
+                    due_at: due_at
                         .map(|at| clock.to_sched(at))
                         .transpose()?
-                        .unwrap_or(data.snapshot.config.horizon_end_s),
+                        .unwrap_or(data.snapshot.config.horizon_end_at),
                     operations: Vec::new(),
                 })
             }

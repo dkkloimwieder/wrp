@@ -7,9 +7,9 @@
 use rust_decimal::Decimal;
 
 use crate::{
-    BookingPhase, CapacityMode, Continuity, Direction, DispatchPolicy, EdgeLag, ExtKey,
-    LoadBucketDef, MaterialConstraintMode, MaterialStatus, OpKey, OrderRef, PinnedAssignment,
-    PinnedBooking, PinnedState, PreExpandedCalendar, PrecedenceEdge, RequirementPhase, Resource,
+    AssignmentPolicy, BookingPhase, CapacityMode, Direction, EdgeLag, ExtKey, LoadBucketDef,
+    LockedAssignment, LockedBooking, LockedState, MaterialConstraintMode, MaterialStatus, OpKey,
+    OrderRef, PreExpandedCalendar, PrecedenceEdge, PriorityPolicy, RequirementPhase, Resource,
     ResourceGroup, ResourceRequirement, ResourceSelector, ResourceType, RunDuration, SchedError,
     SchedOperation, SchedOrder, SchedTime, ScheduleConfig, SchedulingSnapshot, SiteDayTable,
     SiteWorkingDay, TimeInterval, error,
@@ -35,56 +35,56 @@ pub fn operation(
         line_number,
         remaining_qty: Decimal::ONE,
         run_duration,
-        base_setup_seconds: 0,
+        base_setup_s: 0,
         setup_family_id: None,
-        queue_seconds: 0,
-        move_seconds: 0,
-        wait_seconds: 0,
+        queue_s: 0,
+        move_s: 0,
+        wait_s: 0,
         setup_interruptible: false,
         run_interruptible: true,
-        prior_planned_start_s: None,
+        prior_planned_start_at: None,
         material_status: MaterialStatus::NotRequired,
         requirements: vec![ResourceRequirement {
             line_number: 1,
             selector,
             quantity: 1,
             phase: RequirementPhase::SetupAndRun,
-            continuity: Continuity::SameInstance,
+            assignment_policy: AssignmentPolicy::SameResource,
             is_primary: true,
         }],
-        pin: None,
+        lock: None,
     }
 }
 
 /// Freezes the given primary bookings on one resource, in the supplied order.
 ///
 /// An empty list gives a zero-length window for validation tests.
-pub fn frozen(resource: &ExtKey, segments: &[(BookingPhase, i64, i64)]) -> PinnedState {
-    PinnedState::FrozenSchedule {
-        start_s: SchedTime(segments.iter().map(|s| s.1).min().unwrap_or_default()),
-        end_s: SchedTime(segments.iter().map(|s| s.2).max().unwrap_or_default()),
+pub fn frozen(resource: &ExtKey, segments: &[(BookingPhase, i64, i64)]) -> LockedState {
+    LockedState::FrozenSchedule {
+        start_at: SchedTime(segments.iter().map(|s| s.1).min().unwrap_or_default()),
+        end_at: SchedTime(segments.iter().map(|s| s.2).max().unwrap_or_default()),
         bookings: segments
             .iter()
-            .map(|&(phase, start, end)| PinnedBooking {
+            .map(|&(phase, start, end)| LockedBooking {
                 req_line_number: 1,
                 resource_id: resource.clone(),
                 phase,
                 quantity: 1,
-                start_s: SchedTime(start),
-                end_s: SchedTime(end),
+                start_at: SchedTime(start),
+                end_at: SchedTime(end),
             })
             .collect(),
     }
 }
 
-/// Pins an operation with completed setup and the given elapsed run time.
-pub fn in_progress(resource: &ExtKey, start: i64, elapsed_run_seconds: u64) -> PinnedState {
-    PinnedState::InProgress {
-        actual_started_at_s: SchedTime(start),
+/// Locks an operation with completed setup and the given elapsed run time.
+pub fn in_progress(resource: &ExtKey, start: i64, elapsed_run_s: u64) -> LockedState {
+    LockedState::InProgress {
+        actual_started_at: SchedTime(start),
         setup_complete: true,
-        elapsed_setup_seconds: 0,
-        elapsed_run_seconds,
-        assignments: vec![PinnedAssignment {
+        elapsed_setup_s: 0,
+        elapsed_run_s,
+        assignments: vec![LockedAssignment {
             req_line_number: 1,
             resource_id: resource.clone(),
         }],
@@ -113,8 +113,8 @@ impl Default for SnapshotBuilder {
                     capacity_mode: CapacityMode::Infinite,
                     direction: Direction::Forward,
                     material_mode: MaterialConstraintMode::Off,
-                    dispatch_policy: DispatchPolicy::Edd,
-                    horizon_end_s: SchedTime(604_800),
+                    priority_policy: PriorityPolicy::Edd,
+                    horizon_end_at: SchedTime(604_800),
                 },
                 calendars: vec![],
                 site_day_tables: vec![],
@@ -138,17 +138,17 @@ impl SnapshotBuilder {
         &mut self,
         direction: Direction,
         material_mode: MaterialConstraintMode,
-        horizon_end_s: i64,
+        horizon_end_at: i64,
     ) {
         self.snapshot.config.direction = direction;
         self.snapshot.config.material_mode = material_mode;
-        self.snapshot.config.horizon_end_s = SchedTime(horizon_end_s);
+        self.snapshot.config.horizon_end_at = SchedTime(horizon_end_at);
     }
 
-    /// Selects finite capacity and its dispatch policy.
-    pub fn finite(&mut self, policy: DispatchPolicy) {
+    /// Selects finite capacity and its priority policy.
+    pub fn finite(&mut self, policy: PriorityPolicy) {
         self.snapshot.config.capacity_mode = CapacityMode::Finite;
-        self.snapshot.config.dispatch_policy = policy;
+        self.snapshot.config.priority_policy = policy;
     }
 
     /// Adds half-open availability windows in the supplied order.
@@ -158,8 +158,8 @@ impl SnapshotBuilder {
             intervals: windows
                 .iter()
                 .map(|&(start, end)| TimeInterval {
-                    start_s: SchedTime(start),
-                    end_s: SchedTime(end),
+                    start_at: SchedTime(start),
+                    end_at: SchedTime(end),
                 })
                 .collect(),
         });
@@ -201,9 +201,9 @@ impl SnapshotBuilder {
             working_days: days
                 .iter()
                 .map(|&(start, end, cutoff)| SiteWorkingDay {
-                    day_start_s: SchedTime(start),
-                    day_end_s: SchedTime(end),
-                    cutoff_s: SchedTime(cutoff),
+                    day_start_at: SchedTime(start),
+                    day_end_at: SchedTime(end),
+                    cutoff_at: SchedTime(cutoff),
                 })
                 .collect(),
         });
@@ -224,14 +224,14 @@ impl SnapshotBuilder {
     }
 
     /// Adds a resource group and returns its unfiltered primary selector.
-    pub fn pool(&mut self, name: &str, members: &[ExtKey]) -> ResourceSelector {
+    pub fn group(&mut self, name: &str, members: &[ExtKey]) -> ResourceSelector {
         self.snapshot.resource_groups.push(ResourceGroup {
             id: key(name),
             durable_key: name.to_owned(),
             site_location_id: key("site"),
             member_resource_ids: members.to_vec(),
         });
-        ResourceSelector::Pool {
+        ResourceSelector::Group {
             group_id: key(name),
             required_capabilities: vec![],
         }
@@ -241,8 +241,8 @@ impl SnapshotBuilder {
     pub fn bucket(&mut self, name: &str, start: i64, end: i64) -> ExtKey {
         self.snapshot.load_buckets.push(LoadBucketDef {
             bucket_id: key(name),
-            start_s: SchedTime(start),
-            end_s: SchedTime(end),
+            start_at: SchedTime(start),
+            end_at: SchedTime(end),
         });
         key(name)
     }
@@ -251,7 +251,7 @@ impl SnapshotBuilder {
     pub fn order(
         &mut self,
         name: &str,
-        due_s: i64,
+        due_at: i64,
         operations: impl IntoIterator<Item = SchedOperation>,
     ) -> OrderRef {
         let order_ref = OrderRef::WhatIf(key(name));
@@ -262,8 +262,8 @@ impl SnapshotBuilder {
             item_id: key("item"),
             quantity: Decimal::ONE,
             priority: 0,
-            earliest_start_s: None,
-            due_s: SchedTime(due_s),
+            earliest_start_at: None,
+            due_at: SchedTime(due_at),
             operations: operations.into_iter().collect(),
         });
         order_ref
@@ -308,7 +308,7 @@ mod tests {
         let pairs: Vec<_> = snapshot.calendars[0]
             .intervals
             .iter()
-            .map(|i| (i.start_s.0, i.end_s.0))
+            .map(|i| (i.start_at.0, i.end_at.0))
             .collect();
         assert_eq!(
             pairs,
@@ -347,7 +347,7 @@ mod tests {
         let days =
             builder.site_day_table("receiving", &[(0, 86_400, 60), (86_400, 172_800, 86_460)]);
         let saw = builder.resource("saw", &cal);
-        let pool = builder.pool("shop", std::slice::from_ref(&saw));
+        let group = builder.group("shop", std::slice::from_ref(&saw));
         builder.bucket("first", 0, 86_400);
         let mut cut = operation(
             "cut",
@@ -355,13 +355,13 @@ mod tests {
             ResourceSelector::Specific(saw),
             RunDuration::FixedSeconds(120),
         );
-        cut.base_setup_seconds = 30;
+        cut.base_setup_s = 30;
         cut.material_status = MaterialStatus::ReadyAt(SchedTime(60));
         let parts = builder.order("parts", 600, [cut]);
         let pack = operation(
             "pack",
             10,
-            pool,
+            group,
             RunDuration::RatePerHour(Decimal::from(60)),
         );
         let goods = builder.order("goods", 100_000, [pack]);

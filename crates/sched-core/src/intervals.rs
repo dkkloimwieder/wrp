@@ -7,22 +7,22 @@ use crate::{Direction, SchedError, SchedTime, TimeInterval, error};
 
 fn append_coalesced(result: &mut Vec<TimeInterval>, window: TimeInterval) {
     if let Some(last) = result.last_mut()
-        && window.start_s <= last.end_s
+        && window.start_at <= last.end_at
     {
-        last.end_s = last.end_s.max(window.end_s);
+        last.end_at = last.end_at.max(window.end_at);
     } else {
         result.push(window);
     }
 }
 
 fn overlap(a: TimeInterval, b: TimeInterval) -> Option<TimeInterval> {
-    let start_s = a.start_s.max(b.start_s);
-    let end_s = a.end_s.min(b.end_s);
-    (start_s < end_s).then_some(TimeInterval { start_s, end_s })
+    let start_at = a.start_at.max(b.start_at);
+    let end_at = a.end_at.min(b.end_at);
+    (start_at < end_at).then_some(TimeInterval { start_at, end_at })
 }
 
 fn length_s(window: TimeInterval) -> u64 {
-    window.end_s.0.abs_diff(window.start_s.0)
+    window.end_at.0.abs_diff(window.start_at.0)
 }
 
 /// Returns the sorted coalesced union of two sorted interval lists (C1).
@@ -33,7 +33,7 @@ pub(crate) fn union(left: &[TimeInterval], right: &[TimeInterval]) -> Vec<TimeIn
     let mut result = Vec::new();
     let mut right = right.iter().copied().peekable();
     for &a in left {
-        while let Some(b) = right.next_if(|b| b.start_s <= a.start_s) {
+        while let Some(b) = right.next_if(|b| b.start_at <= a.start_at) {
             append_coalesced(&mut result, b);
         }
         append_coalesced(&mut result, a);
@@ -62,10 +62,10 @@ pub(crate) fn intersection(left: &[TimeInterval], right: &[TimeInterval]) -> Vec
         if let Some(common) = overlap(a, b) {
             append_coalesced(&mut result, common);
         }
-        if a.end_s <= b.end_s {
+        if a.end_at <= b.end_at {
             left = rest_a;
         }
-        if b.end_s <= a.end_s {
+        if b.end_at <= a.end_at {
             right = rest_b;
         }
     }
@@ -84,9 +84,9 @@ pub(crate) fn project_forward(
     seconds: u64,
     interruptible: bool,
 ) -> Option<Vec<TimeInterval>> {
-    let first = calendar.partition_point(|w| w.end_s <= from);
+    let first = calendar.partition_point(|w| w.end_at <= from);
     let windows = calendar[first..].iter().map(|&w| TimeInterval {
-        start_s: w.start_s.max(from),
+        start_at: w.start_at.max(from),
         ..w
     });
     project(windows, seconds, interruptible, Direction::Forward)
@@ -104,9 +104,9 @@ pub(crate) fn project_backward(
     seconds: u64,
     interruptible: bool,
 ) -> Option<Vec<TimeInterval>> {
-    let limit = calendar.partition_point(|w| w.start_s < until);
+    let limit = calendar.partition_point(|w| w.start_at < until);
     let windows = calendar[..limit].iter().rev().map(|&w| TimeInterval {
-        end_s: w.end_s.min(until),
+        end_at: w.end_at.min(until),
         ..w
     });
     let mut segments = project(windows, seconds, interruptible, Direction::Backward)?;
@@ -128,19 +128,19 @@ fn project(
         // A shift boundary without a gap must not force a split or a delay.
         while length_s(run) < remaining
             && let Some(next) =
-                windows.next_if(|w| w.start_s == run.end_s || w.end_s == run.start_s)
+                windows.next_if(|w| w.start_at == run.end_at || w.end_at == run.start_at)
         {
-            run.start_s = run.start_s.min(next.start_s);
-            run.end_s = run.end_s.max(next.end_s);
+            run.start_at = run.start_at.min(next.start_at);
+            run.end_at = run.end_at.max(next.end_at);
         }
         let available = length_s(run);
         if remaining <= available {
             match direction {
                 Direction::Forward => {
-                    run.end_s = SchedTime(run.start_s.0.checked_add_unsigned(remaining)?);
+                    run.end_at = SchedTime(run.start_at.0.checked_add_unsigned(remaining)?);
                 }
                 Direction::Backward => {
-                    run.start_s = SchedTime(run.end_s.0.checked_sub_unsigned(remaining)?);
+                    run.start_at = SchedTime(run.end_at.0.checked_sub_unsigned(remaining)?);
                 }
             }
             segments.push(run);
@@ -158,10 +158,10 @@ fn project(
 ///
 /// The sorted disjoint calendar bounds the sum by the window length.
 /// Empty or disjoint input contributes zero. No error is possible.
-pub(crate) fn open_seconds(calendar: &[TimeInterval], window: TimeInterval) -> u64 {
-    let first = calendar.partition_point(|w| w.end_s <= window.start_s);
-    let limit = calendar.partition_point(|w| w.start_s < window.end_s);
-    overlap_seconds(&calendar[first..limit], window).unwrap_or_else(|_| {
+pub(crate) fn open_s(calendar: &[TimeInterval], window: TimeInterval) -> u64 {
+    let first = calendar.partition_point(|w| w.end_at <= window.start_at);
+    let limit = calendar.partition_point(|w| w.start_at < window.end_at);
+    overlap_s(&calendar[first..limit], window).unwrap_or_else(|_| {
         unreachable!("disjoint calendar intervals cannot exceed the window length")
     })
 }
@@ -174,7 +174,7 @@ pub(crate) fn open_seconds(calendar: &[TimeInterval], window: TimeInterval) -> u
 /// # Errors
 ///
 /// Return an invalid-duration error if the sum exceeds `u64`.
-pub(crate) fn overlap_seconds(
+pub(crate) fn overlap_s(
     segments: &[TimeInterval],
     bucket: TimeInterval,
 ) -> Result<u64, SchedError> {
@@ -192,14 +192,14 @@ mod tests {
     use proptest::{collection::vec, prop_assert, prop_assert_eq, proptest};
 
     use super::{
-        SchedTime, TimeInterval, intersection, open_seconds, overlap_seconds, project_backward,
+        SchedTime, TimeInterval, intersection, open_s, overlap_s, project_backward,
         project_forward, union,
     };
 
     fn interval(start: i64, end: i64) -> TimeInterval {
         TimeInterval {
-            start_s: SchedTime(start),
-            end_s: SchedTime(end),
+            start_at: SchedTime(start),
+            end_at: SchedTime(end),
         }
     }
 
@@ -239,7 +239,7 @@ mod tests {
     }
 
     #[test]
-    fn forward_uses_the_first_eligible_seconds() {
+    fn forward_uses_the_first_eligible_s() {
         let calendar = [interval(2, 6), interval(9, 13)];
         for interruptible in [false, true] {
             let place = |t, d| project_forward(&calendar, SchedTime(t), d, interruptible);
@@ -255,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn backward_uses_the_last_eligible_seconds() {
+    fn backward_uses_the_last_eligible_s() {
         let calendar = [interval(2, 6), interval(9, 13)];
         for interruptible in [false, true] {
             let place = |t, d| project_backward(&calendar, SchedTime(t), d, interruptible);
@@ -337,12 +337,12 @@ mod tests {
     }
 
     #[test]
-    fn open_seconds_excludes_gaps_and_clips_both_edges() {
+    fn open_s_excludes_gaps_and_clips_both_edges() {
         let calendar = [interval(1, 3), interval(3, 5), interval(8, 12)];
-        assert_eq!(open_seconds(&calendar, interval(2, 10)), 5);
-        assert_eq!(open_seconds(&calendar, interval(5, 8)), 0);
-        assert_eq!(open_seconds(&calendar, interval(0, 13)), 8);
-        assert_eq!(open_seconds(&[], interval(0, 13)), 0);
+        assert_eq!(open_s(&calendar, interval(2, 10)), 5);
+        assert_eq!(open_s(&calendar, interval(5, 8)), 0);
+        assert_eq!(open_s(&calendar, interval(0, 13)), 8);
+        assert_eq!(open_s(&[], interval(0, 13)), 0);
     }
 
     #[test]
@@ -350,21 +350,21 @@ mod tests {
         let bookings = [interval(5, 7), interval(3, 6), interval(1, 5)];
         let left = interval(2, 5);
         let right = interval(5, 8);
-        assert_eq!(overlap_seconds(&bookings, left).ok(), Some(5));
-        assert_eq!(overlap_seconds(&bookings, right).ok(), Some(3));
-        assert_eq!(overlap_seconds(&bookings, interval(7, 8)).ok(), Some(0));
-        assert_eq!(overlap_seconds(&[], left).ok(), Some(0));
+        assert_eq!(overlap_s(&bookings, left).ok(), Some(5));
+        assert_eq!(overlap_s(&bookings, right).ok(), Some(3));
+        assert_eq!(overlap_s(&bookings, interval(7, 8)).ok(), Some(0));
+        assert_eq!(overlap_s(&[], left).ok(), Some(0));
     }
 
     #[test]
     fn overlap_reports_invalid_duration_on_sum_overflow() {
         let bucket = interval(0, i64::MAX);
-        assert!(overlap_seconds(&[bucket; 3], bucket).is_err_and(|e| e.is_invalid_duration()));
+        assert!(overlap_s(&[bucket; 3], bucket).is_err_and(|e| e.is_invalid_duration()));
     }
 
     proptest! {
         #[test]
-        fn projections_preserve_open_seconds_and_round_trip(
+        fn projections_preserve_open_s_and_round_trip(
             mut endpoints in vec(0_i64..=32, 0..=24),
             t in 0_i64..=32,
             seconds in 0_u64..=12,
@@ -375,7 +375,7 @@ mod tests {
                 .filter(|[start, end]| start < end)
                 .map(|&[start, end]| interval(start, end))
                 .collect();
-            let open = |s| calendar.iter().any(|w| w.start_s.0 <= s && s < w.end_s.0);
+            let open = |s| calendar.iter().any(|w| w.start_at.0 <= s && s < w.end_at.0);
             let bound = SchedTime(t);
             for interruptible in [false, true] {
                 let forward = project_forward(&calendar, bound, seconds, interruptible);
@@ -387,16 +387,16 @@ mod tests {
                 }
                 for segments in [&forward, &backward].into_iter().flatten() {
                     prop_assert!(interruptible || segments.len() <= 1);
-                    prop_assert!(segments.windows(2).all(|pair| pair[0].end_s < pair[1].start_s));
-                    prop_assert!(segments.iter().all(|s| s.start_s < s.end_s));
-                    let booked = segments.iter().flat_map(|s| s.start_s.0..s.end_s.0);
+                    prop_assert!(segments.windows(2).all(|pair| pair[0].end_at < pair[1].start_at));
+                    prop_assert!(segments.iter().all(|s| s.start_at < s.end_at));
+                    let booked = segments.iter().flat_map(|s| s.start_at.0..s.end_at.0);
                     prop_assert!(booked.clone().all(open));
                     prop_assert_eq!(u64::try_from(booked.count()), Ok(seconds));
                 }
                 if interruptible && open(t)
                     && let Some(last) = forward.as_ref().and_then(|v| v.last())
                 {
-                    let reverse = project_backward(&calendar, last.end_s, seconds, true);
+                    let reverse = project_backward(&calendar, last.end_at, seconds, true);
                     prop_assert_eq!(reverse, forward);
                 }
             }

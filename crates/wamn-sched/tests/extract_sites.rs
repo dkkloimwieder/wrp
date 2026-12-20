@@ -38,7 +38,7 @@ fn lagged_start(table: &SiteDayTable, finish: i64, days: u32) -> TestResult<Opti
         .iter()
         .find(|r| r.op_key == successor)
         .ok_or("missing demand operation")?;
-    Ok(row.scheduled_start_s)
+    Ok(row.scheduled_start_at)
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -119,18 +119,18 @@ async fn dst_days_keep_local_midnights_and_buckets_clip_both_ends(pool: PgPool) 
         {
             assert_eq!(buckets[i].bucket_id.0, labels[i]);
             assert_eq!(
-                (buckets[i].start_s, buckets[i].end_s),
+                (buckets[i].start_at, buckets[i].end_at),
                 (SchedTime(a), SchedTime(b))
             );
         }
         let days = &data.site_day_tables[0].working_days;
         assert_eq!(days.len(), 3);
-        assert_eq!(days[0].day_start_s, SchedTime(-23 * 3600));
-        assert_eq!(days[1].day_start_s, SchedTime(3600));
-        assert_eq!(days[1].day_end_s, SchedTime(monday));
+        assert_eq!(days[0].day_start_at, SchedTime(-23 * 3600));
+        assert_eq!(days[1].day_start_at, SchedTime(3600));
+        assert_eq!(days[1].day_end_at, SchedTime(monday));
         // Spring 02:30 resolves to 03:30, 2.5 elapsed hours after midnight.
-        assert_eq!(days[1].cutoff_s, SchedTime(3600 + cutoff));
-        assert_eq!(days[2].day_end_s, SchedTime(monday + 86_400));
+        assert_eq!(days[1].cutoff_at, SchedTime(3600 + cutoff));
+        assert_eq!(days[2].day_end_at, SchedTime(monday + 86_400));
     }
     Ok(())
 }
@@ -155,7 +155,7 @@ async fn active_sites_keep_empty_tables_and_the_horizon_date(pool: PgPool) -> Te
     assert!(tables[1].working_days.is_empty());
     // Tuesday midnight belongs to the table but adds no load bucket.
     assert_eq!(tables[0].working_days.len(), 2);
-    assert_eq!(tables[0].working_days[1].cutoff_s, SchedTime(172_800));
+    assert_eq!(tables[0].working_days[1].cutoff_at, SchedTime(172_800));
     assert_eq!(data.load_buckets.len(), 1);
     Ok(())
 }

@@ -94,14 +94,14 @@ async fn shifts_require_one_end_and_positive_intervals(pool: PgPool) -> Result<(
             "weekday = -1",
             "weekday = 7",
             "end_time = NULL",
-            "duration_minutes = 1",
-            "end_time = NULL, duration_minutes = 0",
-            "end_time = NULL, duration_minutes = 1441",
+            "duration_s = 1",
+            "end_time = NULL, duration_s = 0",
+            "end_time = NULL, duration_s = 86401",
         ],
     )
     .await;
     sqlx::query(
-        "UPDATE shift_calendar_window SET weekday = 6, end_time = NULL, duration_minutes = 1440",
+        "UPDATE shift_calendar_window SET weekday = 6, end_time = NULL, duration_s = 86400",
     )
     .execute(&pool)
     .await?;
@@ -157,7 +157,7 @@ async fn resources_require_sites_and_unique_business_keys(pool: PgPool) -> Resul
         )
         .await;
     }
-    invalid_updates(&pool, "sched_site_policy", &["freeze_window_seconds = -1"]).await;
+    invalid_updates(&pool, "sched_site_policy", &["frozen_time_fence_s = -1"]).await;
     invalid_updates(
         &pool,
         "sched_resource",
@@ -181,18 +181,18 @@ async fn resources_require_sites_and_unique_business_keys(pool: PgPool) -> Resul
     ] {
         rejects(&pool, UNIQUE, sql).await;
     }
-    for (kind, table) in [
+    for (resource_type, table) in [
         ("work_center", "work_center"),
         ("operator", "employee"),
         ("equipment", "equipment"),
     ] {
         let sql = format!(
             "INSERT INTO sched_resource (id, site_location_id, resource_type, {table}_id, code, name, shift_calendar_id)
-             SELECT uuidv7(), site_location_id, '{kind}', (SELECT id FROM {table}), $1, name, shift_calendar_id
+             SELECT uuidv7(), site_location_id, '{resource_type}', (SELECT id FROM {table}), $1, name, shift_calendar_id
              FROM sched_resource WHERE code = 'R'"
         );
         sqlx::query(AssertSqlSafe(sql.as_str()))
-            .bind(kind)
+            .bind(resource_type)
             .execute(&pool)
             .await?;
         rejects(&pool, UNIQUE, &sql.replace("$1", "'duplicate'")).await;
@@ -206,21 +206,21 @@ async fn capability_dates_and_setup_keys_are_unambiguous(pool: PgPool) -> Result
     sqlx::raw_sql(
         "INSERT INTO sched_resource_capability
          SELECT uuidv7(), r.id, c.id, now(), NULL FROM sched_resource r CROSS JOIN sched_capability c;
-         INSERT INTO sched_setup_matrix (id, resource_id, from_type, to_setup_family_id, setup_seconds)
+         INSERT INTO sched_setup_matrix (id, resource_id, from_type, to_setup_family_id, setup_s)
          SELECT uuidv7(), r.id, 'any', f.id, 0 FROM sched_resource r CROSS JOIN sched_setup_family f;"
     ).execute(&pool).await?;
     duplicate_rows(&pool, &["sched_resource_capability", "sched_setup_matrix"]).await;
     invalid_updates(
         &pool,
         "sched_resource_capability",
-        &["expires_at = effective_from"],
+        &["expiration_at = effective_at"],
     )
     .await;
     invalid_updates(
         &pool,
         "sched_setup_matrix",
         &[
-            "setup_seconds = -1",
+            "setup_s = -1",
             "from_type = 'unknown'",
             "from_type = 'family'",
             "from_setup_family_id = to_setup_family_id",
@@ -229,7 +229,7 @@ async fn capability_dates_and_setup_keys_are_unambiguous(pool: PgPool) -> Result
         ],
     )
     .await;
-    rejects(&pool, UNIQUE, "INSERT INTO sched_setup_matrix (id, resource_id, from_type, to_setup_family_id, setup_seconds)
+    rejects(&pool, UNIQUE, "INSERT INTO sched_setup_matrix (id, resource_id, from_type, to_setup_family_id, setup_s)
              SELECT uuidv7(), resource_id, from_type, to_setup_family_id, 1 FROM sched_setup_matrix").await;
     Ok(())
 }
@@ -256,10 +256,10 @@ async fn operation_policies_and_requirements_obey_the_same_limits(pool: PgPool) 
             &pool,
             &policy,
             &[
-                "fixed_run_seconds = -1",
-                "queue_seconds = -1",
-                "move_seconds = -1",
-                "wait_seconds = -1",
+                "fixed_run_s = -1",
+                "queue_s = -1",
+                "move_s = -1",
+                "wait_s = -1",
             ],
         )
         .await;
@@ -270,7 +270,7 @@ async fn operation_policies_and_requirements_obey_the_same_limits(pool: PgPool) 
                 "quantity = 0, is_primary = false",
                 "quantity = 2",
                 "phase = 'unknown'",
-                "continuity = 'unknown'",
+                "assignment_policy = 'unknown'",
                 "resource_id = NULL",
                 "group_id = (SELECT id FROM sched_resource_group)",
             ],
@@ -300,7 +300,7 @@ async fn operation_policies_and_requirements_obey_the_same_limits(pool: PgPool) 
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn run_options_and_outcomes_match_the_run_kind(pool: PgPool) -> Result<()> {
+async fn run_options_and_outcomes_match_the_run_type(pool: PgPool) -> Result<()> {
     for (simulation, status) in [
         (false, "completed"),
         (false, "unknown"),
@@ -311,7 +311,7 @@ async fn run_options_and_outcomes_match_the_run_kind(pool: PgPool) -> Result<()>
     ] {
         rejects(&pool, CHECK, &format!(
             "INSERT INTO sched_run (id, simulation, status, engine_version, planning_timezone, capacity_mode,
-                                    direction, material_mode, dispatch_policy, as_of_at, horizon_end_at)
+                                    direction, material_mode, priority_policy, snapshot_at, horizon_end_at)
              VALUES (uuidv7(), {simulation}, '{status}', '1', 'UTC', 'finite', 'forward', 'on', 'due',
                      now(), now() + interval '1 day')"
         )).await;
@@ -325,8 +325,8 @@ async fn run_options_and_outcomes_match_the_run_kind(pool: PgPool) -> Result<()>
             "capacity_mode = 'infinite'",
             "direction = 'unknown'",
             "material_mode = 'unknown'",
-            "lookahead_seconds = -1",
-            "horizon_end_at = as_of_at",
+            "lookahead_s = -1",
+            "horizon_end_at = snapshot_at",
         ],
     )
     .await;
@@ -335,11 +335,11 @@ async fn run_options_and_outcomes_match_the_run_kind(pool: PgPool) -> Result<()>
 
 const INSERT_RUN: &str =
     "INSERT INTO sched_run (id, status, engine_version, planning_timezone, capacity_mode, direction,
-                            material_mode, dispatch_policy, as_of_at, horizon_end_at)
+                            material_mode, priority_policy, snapshot_at, horizon_end_at)
      VALUES (uuidv7(), 'running', '1', 'UTC', 'finite', 'forward', 'on', 'due', now(), now() + interval '1 day')";
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn results_require_valid_kinds_quantities_intervals_and_run_links(
+async fn results_require_valid_types_quantities_intervals_and_run_links(
     pool: PgPool,
 ) -> Result<()> {
     resources(&pool).await?;
@@ -351,22 +351,22 @@ async fn results_require_valid_kinds_quantities_intervals_and_run_links(
                                              phase, segment_start_at, segment_end_at)
          SELECT uuidv7(), sched_run_id, id, 1, (SELECT id FROM sched_resource), 'run', now(), now() + interval '1 hour'
          FROM sched_operation_schedule;
-         INSERT INTO sched_capacity_load (id, sched_run_id, group_id, bucket_start_at, bucket_end_at, capacity_seconds, load_seconds)
-         SELECT uuidv7(), id, (SELECT id FROM sched_resource_group), as_of_at, horizon_end_at, 0, 0 FROM sched_run;
+         INSERT INTO sched_capacity_load (id, sched_run_id, group_id, bucket_start_at, bucket_end_at, capacity_s, load_s)
+         SELECT uuidv7(), id, (SELECT id FROM sched_resource_group), snapshot_at, horizon_end_at, 0, 0 FROM sched_run;
          INSERT INTO sched_capacity_load_capability (capacity_load_id, capability_id)
          SELECT l.id, c.id FROM sched_capacity_load l CROSS JOIN sched_capability c;
-         INSERT INTO sched_exception (id, sched_run_id, exception_type, reason, timestamp_at)
+         INSERT INTO sched_exception_message (id, sched_run_id, exception_type, reason, occur_at)
          SELECT uuidv7(), id, 'late_finish', 'Late', NULL FROM sched_run;
-         UPDATE sched_exception SET timestamp_at = now();"
+         UPDATE sched_exception_message SET occur_at = now();"
     ).execute(&pool).await?;
     invalid_updates(
         &pool,
         "sched_operation_schedule",
         &[
             "order_type = 'unknown'",
-            "setup_seconds = -1",
-            "run_seconds = -1",
-            "tardiness_seconds = -1",
+            "setup_s = -1",
+            "run_s = -1",
+            "late_s = -1",
             "status = 'unknown'",
         ],
     )
@@ -387,21 +387,21 @@ async fn results_require_valid_kinds_quantities_intervals_and_run_links(
         &pool,
         "sched_capacity_load",
         &[
-            "capacity_seconds = -1",
-            "load_seconds = -1",
+            "capacity_s = -1",
+            "load_s = -1",
             "bucket_end_at = bucket_start_at",
             "group_id = NULL",
             "resource_id = (SELECT id FROM sched_resource)",
         ],
     )
     .await;
-    invalid_updates(&pool, "sched_exception", &[
+    invalid_updates(&pool, "sched_exception_message", &[
         "exception_type = 'unknown'",
         "resource_id = (SELECT id FROM sched_resource), group_id = (SELECT id FROM sched_resource_group)",
     ]).await;
     rejects(&pool, UNIQUE,
         "INSERT INTO sched_operation_schedule (id, sched_run_id, order_type, order_id, operation_id, status)
-         SELECT uuidv7(), sched_run_id, order_type, order_id, operation_id, 'pinned' FROM sched_operation_schedule"
+         SELECT uuidv7(), sched_run_id, order_type, order_id, operation_id, 'locked' FROM sched_operation_schedule"
     ).await;
     duplicate_rows(
         &pool,
@@ -411,7 +411,7 @@ async fn results_require_valid_kinds_quantities_intervals_and_run_links(
             "sched_resource_booking",
             "sched_capacity_load",
             "sched_capacity_load_capability",
-            "sched_exception",
+            "sched_exception_message",
         ],
     )
     .await;

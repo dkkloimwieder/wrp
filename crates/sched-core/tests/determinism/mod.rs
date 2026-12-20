@@ -18,8 +18,8 @@ fn shop() -> SchedulingSnapshot {
     let saw = b.resource("saw", &split);
     let mill = b.resource("mill", &full);
     let members = [saw.clone(), mill.clone()];
-    let team = b.pool("team", &members);
-    let crew = b.pool("crew", &members);
+    let team = b.group("team", &members);
+    let crew = b.group("crew", &members);
     let saw = ResourceSelector::Specific(saw);
     let mill = ResourceSelector::Specific(mill);
     b.bucket("whole", 0, 10);
@@ -29,12 +29,12 @@ fn shop() -> SchedulingSnapshot {
 
     // Line numbers deliberately disagree with the operation names.
     let mut cut = fixed("z-cut", 1, &saw, 2);
-    cut.prior_planned_start_s = Some(SchedTime(-1));
-    cut.base_setup_seconds = 1;
+    cut.prior_planned_start_at = Some(SchedTime(-1));
+    cut.base_setup_s = 1;
     cut.setup_family_id = Some(key("blue"));
     let parts = b.order("parts", 5, [cut, fixed("a-trim", 2, &mill, 2)]);
     let mut pack = fixed("y-pack", 1, &team, 2);
-    pack.prior_planned_start_s = Some(SchedTime(-2));
+    pack.prior_planned_start_at = Some(SchedTime(-2));
     let goods = b.order("goods", 9, [pack, fixed("b-ship", 2, &crew, 1)]);
     b.edge(
         op_key(&parts, "a-trim"),
@@ -63,15 +63,15 @@ fn shop() -> SchedulingSnapshot {
             id: key(window),
             resource_id: key(resource),
             capability_id: key(skill),
-            effective_from_s: None,
-            expires_at_s: None,
+            effective_at: None,
+            expiration_at: None,
         });
         s.initial_setup_families.insert(key(resource), key("red"));
         s.setup_matrix.push(SetupMatrixEntry {
             resource_id: key(resource),
             from: SetupFrom::Family(key("red")),
             to_family_id: key("blue"),
-            setup_seconds: 8,
+            setup_s: 8,
         });
     }
     s
@@ -79,12 +79,12 @@ fn shop() -> SchedulingSnapshot {
 
 fn target_name(t: &LoadTarget) -> &str {
     match t {
-        LoadTarget::Resource(id) | LoadTarget::Pool { group_id: id, .. } => &id.0,
+        LoadTarget::Resource(id) | LoadTarget::Group { group_id: id, .. } => &id.0,
     }
 }
 
 fn assert_canonical(result: &SchedulingResult) {
-    use ExceptionType::{CapacityOverload, InsufficientLeadTime, LateFinish, OverdueStart};
+    use ExceptionType::{CapacityOverload, InsufficientLeadTime, LateFinish, PastDueStart};
     let ops: Vec<_> = result
         .operations
         .iter()
@@ -97,7 +97,7 @@ fn assert_canonical(result: &SchedulingResult) {
     let bookings: Vec<_> = result
         .bookings
         .iter()
-        .map(|b| (b.op_key.op_id.0.as_str(), b.start_s.0))
+        .map(|b| (b.op_key.op_id.0.as_str(), b.start_at.0))
         .collect();
     assert_eq!(
         bookings,
@@ -117,7 +117,7 @@ fn assert_canonical(result: &SchedulingResult) {
     let loads: Vec<_> = result
         .load_buckets
         .iter()
-        .map(|b| (target_name(&b.target), b.bucket_end_s.0))
+        .map(|b| (target_name(&b.target), b.bucket_end_at.0))
         .collect();
     assert_eq!(
         loads,
@@ -145,8 +145,8 @@ fn assert_canonical(result: &SchedulingResult) {
     assert_eq!(
         exceptions,
         [
-            (OverdueStart, Some("y-pack")),
-            (OverdueStart, Some("z-cut")),
+            (PastDueStart, Some("y-pack")),
+            (PastDueStart, Some("z-cut")),
             (InsufficientLeadTime, Some("rip")),
             (InsufficientLeadTime, Some("y-pack")),
             (InsufficientLeadTime, Some("b-ship")),
@@ -172,11 +172,11 @@ fn scenario_14_shared_keys_preserve_orders_and_targets() -> Result<(), SchedErro
     let mut b = SnapshotBuilder::default();
     let open = b.calendar("open", &[(0, 10)]);
     let saw = b.resource("cut", &open);
-    let group = b.pool("cut", std::slice::from_ref(&saw));
+    let group = b.group("cut", std::slice::from_ref(&saw));
     let machine = ResourceSelector::Specific(saw.clone());
     let parts = b.order("parts", 10, [fixed("cut", 1, &machine, 2)]);
     let mut finish = fixed("cut", 1, &group, 3);
-    finish.prior_planned_start_s = Some(SchedTime(-1));
+    finish.prior_planned_start_at = Some(SchedTime(-1));
     let cut = b.order("cut", 10, [finish]);
     let first = op_key(&parts, "cut");
     let last = op_key(&cut, "cut");
@@ -185,27 +185,27 @@ fn scenario_14_shared_keys_preserve_orders_and_targets() -> Result<(), SchedErro
 
     let result = check_shuffle_and_replacement(b.build(), [14; 32])?;
     let resource = LoadTarget::Resource(saw);
-    let pool = LoadTarget::Pool {
+    let group = LoadTarget::Group {
         group_id: key("cut"),
         required_capabilities: vec![],
     };
-    // The dependent order sorts first. Resource loads precede pool loads.
+    // The dependent order sorts first. Resource loads precede group loads.
     assert_eq!(super::windows(&result), [Some((3, 6)), Some((0, 2))]);
     let bookings: Vec<_> = result
         .bookings
         .iter()
         .map(|b| (&b.op_key, &b.target))
         .collect();
-    assert_eq!(bookings, [(&last, &pool), (&first, &resource)]);
+    assert_eq!(bookings, [(&last, &group), (&first, &resource)]);
     let loads: Vec<_> = result
         .load_buckets
         .iter()
-        .map(|b| (&b.target, b.load_seconds, b.capacity_seconds))
+        .map(|b| (&b.target, b.load_s, b.capacity_s))
         .collect();
-    assert_eq!(loads, [(&resource, 2, 10), (&pool, 3, 10)]);
+    assert_eq!(loads, [(&resource, 2, 10), (&group, 3, 10)]);
     assert_eq!(
         super::exceptions(&result),
-        [(ExceptionType::OverdueStart, Some(-1))]
+        [(ExceptionType::PastDueStart, Some(-1))]
     );
     assert_eq!(result.exceptions[0].op_key.as_ref(), Some(&last));
     assert_eq!(result.exceptions[0].order_ref.as_ref(), Some(&cut));
@@ -213,12 +213,12 @@ fn scenario_14_shared_keys_preserve_orders_and_targets() -> Result<(), SchedErro
 }
 
 #[test]
-fn scenario_14_finite_ties_use_order_keys_with_shuffled_pins() -> Result<(), SchedError> {
+fn scenario_14_finite_ties_use_order_keys_with_shuffled_locks() -> Result<(), SchedError> {
     use sched_core::fixture::{frozen, in_progress};
     use sched_core::{
         BookingPhase::{Run, Setup},
-        DispatchPolicy::{CriticalRatio, Edd, PriorityEdd},
-        OperationScheduleStatus::{Pinned, Scheduled},
+        OperationScheduleStatus::{Locked, Scheduled},
+        PriorityPolicy::{CriticalRatio, Edd, PriorityEdd},
     };
     for policy in [Edd, PriorityEdd, CriticalRatio] {
         let mut b = SnapshotBuilder::default();
@@ -227,9 +227,9 @@ fn scenario_14_finite_ties_use_order_keys_with_shuffled_pins() -> Result<(), Sch
         let id = b.resource("saw", &cal);
         let machine = ResourceSelector::Specific(id.clone());
         let mut freeze = fixed("freeze", 1, &machine, 9);
-        freeze.pin = Some(frozen(&id, &[(Setup, 6, 7), (Run, 7, 9)]));
+        freeze.lock = Some(frozen(&id, &[(Setup, 6, 7), (Run, 7, 9)]));
         let mut wip = fixed("started", 1, &machine, 3);
-        wip.pin = Some(in_progress(&id, -1, 1));
+        wip.lock = Some(in_progress(&id, -1, 1));
         b.order("D", 20, [freeze]);
         b.order("C", 20, [wip]);
         b.order("B", 10, [fixed("first", 1, &machine, 2)]);
@@ -242,8 +242,8 @@ fn scenario_14_finite_ties_use_order_keys_with_shuffled_pins() -> Result<(), Sch
                 (
                     o.op_key.op_id.0.as_str(),
                     o.status,
-                    o.tardiness_seconds,
-                    o.blocking_reason,
+                    o.late_s,
+                    o.status_reason,
                 )
             })
             .collect();
@@ -252,8 +252,8 @@ fn scenario_14_finite_ties_use_order_keys_with_shuffled_pins() -> Result<(), Sch
             [
                 ("last", Scheduled, 0, None),
                 ("first", Scheduled, 0, None),
-                ("started", Pinned, 0, None),
-                ("freeze", Pinned, 0, None)
+                ("started", Locked, 0, None),
+                ("freeze", Locked, 0, None)
             ]
         );
         assert_eq!(
@@ -266,7 +266,7 @@ fn scenario_14_finite_ties_use_order_keys_with_shuffled_pins() -> Result<(), Sch
             .iter()
             .map(|b| {
                 assert_eq!(b.target, LoadTarget::Resource(id.clone()));
-                (b.op_key.op_id.0.as_str(), b.phase, b.start_s.0, b.end_s.0)
+                (b.op_key.op_id.0.as_str(), b.phase, b.start_at.0, b.end_at.0)
             })
             .collect();
         assert_eq!(
@@ -285,15 +285,15 @@ fn scenario_14_finite_ties_use_order_keys_with_shuffled_pins() -> Result<(), Sch
 
 #[test]
 fn scenario_14_permutation_moves_frozen_segments() {
-    use sched_core::{BookingPhase::Run, PinnedState};
+    use sched_core::{BookingPhase::Run, LockedState};
     let mut s = super::single();
-    s.orders[0].operations[0].pin = Some(sched_core::fixture::frozen(
+    s.orders[0].operations[0].lock = Some(sched_core::fixture::frozen(
         &key("saw"),
         &[(Run, 0, 1), (Run, 2, 4)],
     ));
     shuffle(&mut s, [14; 32]);
-    let Some(PinnedState::FrozenSchedule { bookings, .. }) = &s.orders[0].operations[0].pin else {
+    let Some(LockedState::FrozenSchedule { bookings, .. }) = &s.orders[0].operations[0].lock else {
         unreachable!("missing frozen schedule")
     };
-    assert_eq!(bookings[0].start_s, SchedTime(2));
+    assert_eq!(bookings[0].start_at, SchedTime(2));
 }

@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use sched_core::{
-    CapacityMode, Direction, DispatchPolicy, MaterialConstraintMode, SchedOrder, SchedTime,
+    CapacityMode, Direction, MaterialConstraintMode, PriorityPolicy, SchedOrder, SchedTime,
     ScheduleConfig, SchedulingSnapshot,
 };
 use sqlx::PgPool;
@@ -26,7 +26,7 @@ use crate::{Error, convert::Clock, error};
 #[derive(Debug, Clone)]
 pub struct ExtractOptions {
     /// Start of the schedule, cut to whole seconds.
-    pub as_of_at: DateTime<Utc>,
+    pub snapshot_at: DateTime<Utc>,
     /// Exclusive end of the schedule, cut to whole seconds.
     pub horizon_end_at: DateTime<Utc>,
     /// Whether operations compete for capacity.
@@ -36,7 +36,7 @@ pub struct ExtractOptions {
     /// Whether external material availability constrains placement.
     pub material_mode: MaterialConstraintMode,
     /// Selection rule for ready operations.
-    pub dispatch_policy: DispatchPolicy,
+    pub priority_policy: PriorityPolicy,
     /// Source of advisory orders and material pegs, if any.
     pub mrp_run_id: Option<Uuid>,
 }
@@ -103,14 +103,14 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
     .fetch_one(&mut *tx)
     .await?;
 
-    let clock = Clock::new(options.as_of_at);
-    let horizon_end_s = clock.to_sched(options.horizon_end_at)?;
-    if horizon_end_s <= SchedTime(0) {
+    let clock = Clock::new(options.snapshot_at);
+    let horizon_end_at = clock.to_sched(options.horizon_end_at)?;
+    if horizon_end_at <= SchedTime(0) {
         return Err(error::horizon());
     }
-    let horizon_end_at = clock.to_utc(horizon_end_s)?;
+    let utc_horizon_end_at = clock.to_utc(horizon_end_at)?;
     sqlx::query("SELECT $1::timestamptz AT TIME ZONE $2::text")
-        .bind(clock.as_of_at)
+        .bind(clock.snapshot_at)
         .bind(&planning_timezone)
         .execute(&mut *tx)
         .await
@@ -123,25 +123,31 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
 
     let mut orders = Orders {
         rows: Vec::new(),
-        running: running::load(&mut tx, clock.as_of_at).await?,
+        running: running::load(&mut tx, clock.snapshot_at).await?,
     };
     let start = orders
         .running
         .values()
-        .fold(clock.as_of_at, |start, op| start.min(op.started_at));
+        .fold(clock.snapshot_at, |start, op| start.min(op.started_at));
     let snapshot = SchedulingSnapshot {
         config: ScheduleConfig {
             capacity_mode: options.capacity_mode,
             direction: options.direction,
             material_mode: options.material_mode,
-            dispatch_policy: options.dispatch_policy,
-            horizon_end_s,
+            priority_policy: options.priority_policy,
+            horizon_end_at,
         },
-        calendars: calendars::load(&mut tx, clock, &planning_timezone, start, horizon_end_at)
+        calendars: calendars::load(
+            &mut tx,
+            clock,
+            &planning_timezone,
+            start,
+            utc_horizon_end_at,
+        )
+        .await?,
+        site_day_tables: sites::day_tables(&mut tx, clock, &planning_timezone, utc_horizon_end_at)
             .await?,
-        site_day_tables: sites::day_tables(&mut tx, clock, &planning_timezone, horizon_end_at)
-            .await?,
-        load_buckets: sites::load_buckets(&mut tx, clock, &planning_timezone, horizon_end_at)
+        load_buckets: sites::load_buckets(&mut tx, clock, &planning_timezone, utc_horizon_end_at)
             .await?,
         capabilities: Vec::new(),
         resources: Vec::new(),
@@ -164,8 +170,8 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
     if let Some(run) = options.mrp_run_id {
         advisory::load(&mut tx, clock, run, &routes, &mut orders, &data).await?;
     }
-    running::pin(clock, &mut orders, &mut data)?;
-    calendars::clip(&mut data.snapshot.calendars, horizon_end_s);
+    running::lock(clock, &mut orders, &mut data)?;
+    calendars::clip(&mut data.snapshot.calendars, horizon_end_at);
     if let Some(run) = options.mrp_run_id {
         material::load(&mut tx, clock, run, &mut orders, &mut data).await?;
     }

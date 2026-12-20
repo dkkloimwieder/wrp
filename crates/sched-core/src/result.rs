@@ -9,8 +9,8 @@ use crate::{BookingPhase, ExtKey, LoadTarget, OpKey, OrderRef, SchedTime};
 pub enum OperationScheduleStatus {
     /// Placed by the scheduler.
     Scheduled,
-    /// Preserved from a pin.
-    Pinned,
+    /// Preserved from a lock.
+    Locked,
     /// No placement was made.
     Unscheduled,
 }
@@ -19,7 +19,7 @@ pub enum OperationScheduleStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ExceptionType {
     /// Unstarted work was previously due to start before the origin.
-    OverdueStart,
+    PastDueStart,
     /// Even unconstrained work would finish late.
     InsufficientLeadTime,
     /// External material delayed the start.
@@ -32,20 +32,20 @@ pub enum ExceptionType {
     PredecessorUnscheduled,
     /// Resource contention caused a delay.
     CapacityConstrained,
-    /// Pinned work exceeds available capacity.
-    PinnedOverlap,
-    /// A pin conflicts with a predecessor.
-    PinnedPrecedenceViolation,
-    /// A pin conflicts with material readiness.
-    PinnedMaterialViolation,
-    /// A pin lacks required qualifications.
-    PinnedCapabilityViolation,
-    /// Pinned work ends after its latest finish.
-    PinnedLate,
+    /// Locked work exceeds available capacity.
+    LockedOverlap,
+    /// A lock conflicts with a predecessor.
+    LockedPrecedenceViolation,
+    /// A lock conflicts with material readiness.
+    LockedMaterialViolation,
+    /// A lock lacks required qualifications.
+    LockedCapabilityViolation,
+    /// Locked work ends after its latest finish.
+    LockedLate,
     /// No eligible resource offers availability.
     NoQualifiedResource,
-    /// Work cannot fit in the available window.
-    UnschedulableWindow,
+    /// Work cannot fit within the scheduling horizon.
+    NoFitInHorizon,
     /// Booked load exceeds bucket capacity.
     CapacityOverload,
     /// The final operation finishes after its order is due.
@@ -58,19 +58,19 @@ pub struct ScheduledOperation {
     /// Operation being reported.
     pub op_key: OpKey,
     /// First occupied instant or zero-duration placement, absent if unscheduled.
-    pub scheduled_start_s: Option<SchedTime>,
+    pub scheduled_start_at: Option<SchedTime>,
     /// Exclusive finish, absent if unscheduled.
-    pub scheduled_end_s: Option<SchedTime>,
+    pub scheduled_end_at: Option<SchedTime>,
     /// Computed setup work in seconds.
-    pub setup_seconds: u64,
+    pub setup_s: u64,
     /// Computed production work in seconds.
-    pub run_seconds: u64,
+    pub run_s: u64,
     /// Positive excess over latest finish, otherwise zero.
-    pub tardiness_seconds: u64,
+    pub late_s: u64,
     /// Placement outcome.
     pub status: OperationScheduleStatus,
     /// Cause of lateness or failure to place, if any.
-    pub blocking_reason: Option<ExceptionType>,
+    pub status_reason: Option<ExceptionType>,
 }
 
 /// One contiguous segment of a single phase.
@@ -80,48 +80,48 @@ pub struct ResourceBooking {
     pub op_key: OpKey,
     /// Requirement line being satisfied.
     pub req_line_number: i32,
-    /// Resource or pool charged.
+    /// Resource or group charged.
     pub target: LoadTarget,
     /// Part of the operation being booked.
     pub phase: BookingPhase,
     /// Number of resources booked for this requirement.
     pub quantity: u32,
     /// Inclusive start of occupancy.
-    pub start_s: SchedTime,
+    pub start_at: SchedTime,
     /// Exclusive end of occupancy.
-    pub end_s: SchedTime,
+    pub end_at: SchedTime,
 }
 
 /// Capacity and booked work for one target and reporting interval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceLoadBucket {
-    /// Resource or pool measured.
+    /// Resource or group measured.
     pub target: LoadTarget,
     /// Reporting bucket identifier.
     pub bucket_id: ExtKey,
     /// Inclusive start copied from the bucket.
-    pub bucket_start_s: SchedTime,
+    pub bucket_start_at: SchedTime,
     /// Exclusive end copied from the bucket.
-    pub bucket_end_s: SchedTime,
+    pub bucket_end_at: SchedTime,
     /// Open seconds summed across the target's resources.
-    pub capacity_seconds: u64,
+    pub capacity_s: u64,
     /// Booked seconds weighted by quantity.
-    pub load_seconds: u64,
+    pub load_s: u64,
 }
 
 /// A condition explaining a scheduling outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SchedException {
-    /// Kind of condition.
+pub struct SchedExceptionMessage {
+    /// Type of condition.
     pub exception_type: ExceptionType,
     /// Affected order, when applicable.
     pub order_ref: Option<OrderRef>,
     /// Affected operation, when applicable.
     pub op_key: Option<OpKey>,
-    /// Affected resource or pool, when applicable.
+    /// Affected resource or group, when applicable.
     pub target: Option<LoadTarget>,
     /// Instant associated with the condition, when applicable.
-    pub timestamp_s: Option<SchedTime>,
+    pub occur_at: Option<SchedTime>,
     /// Human-readable explanation independent of external identifiers.
     pub reason: String,
 }
@@ -136,5 +136,5 @@ pub struct SchedulingResult {
     /// Load and capacity by target and interval.
     pub load_buckets: Vec<ResourceLoadBucket>,
     /// Conditions explaining placement and overload.
-    pub exceptions: Vec<SchedException>,
+    pub exceptions: Vec<SchedExceptionMessage>,
 }

@@ -23,7 +23,7 @@ async fn firmed_and_unclaimed_work_use_their_frozen_routes(pool: PgPool) -> Test
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO sched_bom_operation_policy (bom_operation_id, fixed_run_seconds)
+        "INSERT INTO sched_bom_operation_policy (bom_operation_id, fixed_run_s)
                  VALUES ($1, 45)",
     )
     .bind(old.operation)
@@ -85,7 +85,7 @@ async fn firmed_and_unclaimed_work_use_their_frozen_routes(pool: PgPool) -> Test
     )
     .execute(&pool)
     .await?;
-    let commitment: Uuid = sqlx::query_scalar("INSERT INTO mrp_commitment
+    let firm_planned_order: Uuid = sqlx::query_scalar("INSERT INTO mrp_commitment
         (id, origin_run_id, origin_proposal_id, item_id, site_location_id, demand_pool_id,
          item_source_id, order_type, bom_id, bom_revision_id, quantity, release_date, receipt_date, available_date)
         SELECT uuidv7(), mrp_run_id, id, item_id, site_location_id, demand_pool_id, item_source_id,
@@ -102,15 +102,15 @@ async fn firmed_and_unclaimed_work_use_their_frozen_routes(pool: PgPool) -> Test
     assert_eq!(orders.len(), 3);
     for order in orders {
         // Chicago midnight on Jan 6 is 30 hours from Jan 5 midnight UTC.
-        assert_eq!(order.due_s, SchedTime(108_000));
+        assert_eq!(order.due_at, SchedTime(108_000));
         assert_eq!(order.operations.len(), 1);
         let op = &order.operations[0];
-        assert_eq!(op.prior_planned_start_s, None);
+        assert_eq!(op.prior_planned_start_at, None);
         assert_eq!(op.remaining_qty, Decimal::new(25, 1));
-        if order.order_ref == OrderRef::Commitment(ExtKey(commitment.to_string())) {
+        if order.order_ref == OrderRef::FirmPlannedOrder(ExtKey(firm_planned_order.to_string())) {
             assert_eq!(
                 order.durable_key,
-                "commitment:test-part/test-site/COMMON/2026-01-05/2026-01-06/2.5"
+                "firm_planned_order:test-part/test-site/COMMON/2026-01-05/2026-01-06/2.5"
             );
             assert_eq!(op.op_id.0, old.operation.to_string());
             assert_eq!(op.durable_key, "test-old-test-site-A-10");

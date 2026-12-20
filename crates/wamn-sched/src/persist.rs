@@ -80,11 +80,11 @@ ledger!(Operation, "sched_operation_schedule", {
     operation_id: Uuid,
     scheduled_start_at: Option<DateTime<Utc>>,
     scheduled_end_at: Option<DateTime<Utc>>,
-    setup_seconds: i32,
-    run_seconds: i32,
-    tardiness_seconds: i64,
+    setup_s: i32,
+    run_s: i32,
+    late_s: i64,
     status: &'static str,
-    blocking_reason: Option<&'static str>,
+    status_reason: Option<&'static str>,
 });
 
 ledger!(Booking, "sched_resource_booking", {
@@ -107,8 +107,8 @@ ledger!(Load, "sched_capacity_load", {
     group_id: Option<Uuid>,
     bucket_start_at: DateTime<Utc>,
     bucket_end_at: DateTime<Utc>,
-    capacity_seconds: i64,
-    load_seconds: i64,
+    capacity_s: i64,
+    load_s: i64,
 });
 
 ledger!(Capability, "sched_capacity_load_capability", {
@@ -116,7 +116,7 @@ ledger!(Capability, "sched_capacity_load_capability", {
     capability_id: Uuid,
 });
 
-ledger!(Exception, "sched_exception", {
+ledger!(Exception, "sched_exception_message", {
     id: Uuid,
     sched_run_id: Uuid,
     order_type: Option<&'static str>,
@@ -126,13 +126,13 @@ ledger!(Exception, "sched_exception", {
     group_id: Option<Uuid>,
     exception_type: &'static str,
     reason: String,
-    timestamp_at: Option<DateTime<Utc>>,
+    occur_at: Option<DateTime<Utc>>,
 });
 
 fn order_id(order: &OrderRef) -> Result<Uuid, Error> {
     match order {
         OrderRef::WorkOrder(key)
-        | OrderRef::Commitment(key)
+        | OrderRef::FirmPlannedOrder(key)
         | OrderRef::PlannedOrder(key)
         | OrderRef::WhatIf(key) => uuid(key),
     }
@@ -141,7 +141,7 @@ fn order_id(order: &OrderRef) -> Result<Uuid, Error> {
 fn target_ids(target: &LoadTarget) -> Result<(Option<Uuid>, Option<Uuid>), Error> {
     match target {
         LoadTarget::Resource(key) => Ok((Some(uuid(key)?), None)),
-        LoadTarget::Pool { group_id, .. } => Ok((None, Some(uuid(group_id)?))),
+        LoadTarget::Group { group_id, .. } => Ok((None, Some(uuid(group_id)?))),
     }
 }
 
@@ -167,7 +167,7 @@ pub(crate) async fn persist(
     result: &SchedulingResult,
 ) -> Result<PersistSummary, Error> {
     let sched_run_id = run.run_id();
-    let clock = Clock::new(run.options().extract.as_of_at);
+    let clock = Clock::new(run.options().extract.snapshot_at);
     let mut baselines = Vec::with_capacity(inputs.len());
     for r in inputs {
         baselines.push(Baseline {
@@ -197,8 +197,8 @@ pub(crate) async fn persist(
                 (None, None)
             } else {
                 (
-                    r.scheduled_start_s.map(|s| clock.to_utc(s)).transpose()?,
-                    r.scheduled_end_s.map(|s| clock.to_utc(s)).transpose()?,
+                    r.scheduled_start_at.map(|s| clock.to_utc(s)).transpose()?,
+                    r.scheduled_end_at.map(|s| clock.to_utc(s)).transpose()?,
                 )
             };
         operations.push(Operation {
@@ -209,11 +209,11 @@ pub(crate) async fn persist(
             operation_id: uuid(&r.op_key.op_id)?,
             scheduled_start_at,
             scheduled_end_at,
-            setup_seconds: integer("operation setup_seconds", r.setup_seconds)?,
-            run_seconds: integer("operation run_seconds", r.run_seconds)?,
-            tardiness_seconds: integer("operation tardiness_seconds", r.tardiness_seconds)?,
+            setup_s: integer("operation setup_s", r.setup_s)?,
+            run_s: integer("operation run_s", r.run_s)?,
+            late_s: integer("operation late_s", r.late_s)?,
             status: r.status.code(),
-            blocking_reason: r.blocking_reason.as_ref().map(Code::code),
+            status_reason: r.status_reason.as_ref().map(Code::code),
         });
     }
     let operations = Operation::insert(db, operations).await?;
@@ -236,8 +236,8 @@ pub(crate) async fn persist(
             group_id,
             phase: r.phase.code(),
             quantity: integer("booking quantity", u64::from(r.quantity))?,
-            segment_start_at: clock.to_utc(r.start_s)?,
-            segment_end_at: clock.to_utc(r.end_s)?,
+            segment_start_at: clock.to_utc(r.start_at)?,
+            segment_end_at: clock.to_utc(r.end_at)?,
         });
     }
     let bookings = Booking::insert(db, bookings).await?;
@@ -247,7 +247,7 @@ pub(crate) async fn persist(
     for r in &result.load_buckets {
         let id = Uuid::now_v7();
         let (resource_id, group_id) = target_ids(&r.target)?;
-        if let LoadTarget::Pool {
+        if let LoadTarget::Group {
             required_capabilities,
             ..
         } = &r.target
@@ -264,10 +264,10 @@ pub(crate) async fn persist(
             sched_run_id,
             resource_id,
             group_id,
-            bucket_start_at: clock.to_utc(r.bucket_start_s)?,
-            bucket_end_at: clock.to_utc(r.bucket_end_s)?,
-            capacity_seconds: integer("capacity load capacity_seconds", r.capacity_seconds)?,
-            load_seconds: integer("capacity load load_seconds", r.load_seconds)?,
+            bucket_start_at: clock.to_utc(r.bucket_start_at)?,
+            bucket_end_at: clock.to_utc(r.bucket_end_at)?,
+            capacity_s: integer("capacity load capacity_s", r.capacity_s)?,
+            load_s: integer("capacity load load_s", r.load_s)?,
         });
     }
     let load_rows = Load::insert(db, loads).await?;
@@ -294,7 +294,7 @@ pub(crate) async fn persist(
             group_id,
             exception_type: r.exception_type.code(),
             reason: r.reason.clone(),
-            timestamp_at: r.timestamp_s.map(|s| clock.to_utc(s)).transpose()?,
+            occur_at: r.occur_at.map(|s| clock.to_utc(s)).transpose()?,
         });
     }
     let exceptions = Exception::insert(db, exceptions).await?;

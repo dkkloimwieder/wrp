@@ -86,7 +86,7 @@ impl Job {
     async fn peg(
         &self,
         need: Uuid,
-        kind: &str,
+        supply_type: &str,
         id: Option<Uuid>,
         day: Option<i32>,
         uncertain: bool,
@@ -98,7 +98,7 @@ impl Job {
         )
         .bind(self.run)
         .bind(need)
-        .bind(kind)
+        .bind(supply_type)
         .bind(id)
         .bind(day.map(|d| at(d).date_naive()))
         .bind(uncertain)
@@ -107,7 +107,7 @@ impl Job {
         Ok(())
     }
 
-    async fn proposal(&self) -> sqlx::Result<Uuid> {
+    async fn planned_order(&self) -> sqlx::Result<Uuid> {
         let bom = self.f.bom("route", self.part).await?;
         let source = self.f.make(self.part, bom, 1).await?;
         sqlx::query("UPDATE bom_operation SET run_rate = 2")
@@ -131,7 +131,7 @@ impl Job {
         .await
     }
 
-    async fn firm(&self, proposal: Uuid) -> Result<Uuid, wamn_mrp::Error> {
+    async fn firm(&self, planned_order: Uuid) -> Result<Uuid, wamn_mrp::Error> {
         sqlx::query("UPDATE mrp_run SET status = 'published' WHERE id = $1")
             .bind(self.run)
             .execute(&self.f.pool)
@@ -140,7 +140,7 @@ impl Job {
             .bind(self.run)
             .execute(&self.f.pool)
             .await?;
-        Ok(accept_proposal(&self.f.pool, proposal).await?.id)
+        Ok(accept_proposal(&self.f.pool, planned_order).await?.id)
     }
 }
 
@@ -201,7 +201,7 @@ async fn latest_external_receipt_uses_the_local_cutoff(pool: PgPool) -> TestResu
         MaterialStatus::ReadyAt(SchedTime(225_000))
     );
     assert_eq!(
-        schedule(&data.snapshot)?.operations[0].scheduled_start_s,
+        schedule(&data.snapshot)?.operations[0].scheduled_start_at,
         Some(SchedTime(225_000))
     );
     Ok(())
@@ -238,7 +238,7 @@ async fn uncovered_input_only_blocks_its_operation_until_started(pool: PgPool) -
         .await?;
     let data = job.read().await?;
     let running = &data.snapshot.orders[0].operations[1];
-    assert!(running.pin.is_some());
+    assert!(running.lock.is_some());
     assert_eq!(running.material_status, MaterialStatus::NotRequired);
     assert!(data.warnings.is_empty());
     Ok(())
@@ -320,8 +320,8 @@ async fn two_pegs_become_one_edge_even_with_material_off(pool: PgPool) -> TestRe
             .find(|o| o.op_key == edge.successor)
             .ok_or("missing assembly")?;
         // Supply finishes Monday at 01:00. One working day gives Tuesday at 06:00.
-        assert_eq!(pred.scheduled_end_s, Some(SchedTime(3600)));
-        assert_eq!(succ.scheduled_start_s, Some(SchedTime(108_000)));
+        assert_eq!(pred.scheduled_end_at, Some(SchedTime(3600)));
+        assert_eq!(succ.scheduled_start_at, Some(SchedTime(108_000)));
     }
     Ok(())
 }
@@ -329,11 +329,11 @@ async fn two_pegs_become_one_edge_even_with_material_off(pool: PgPool) -> TestRe
 #[sqlx::test(migrations = "../../migrations")]
 async fn edge_requires_an_active_site_calendar(pool: PgPool) -> TestResult {
     let job = Job::new(&pool).await?;
-    let proposal = job.proposal().await?;
+    let planned_order = job.planned_order().await?;
     job.peg(
         job.requirement(0).await?,
         "planned_order",
-        Some(proposal),
+        Some(planned_order),
         None,
         false,
     )
@@ -350,16 +350,16 @@ async fn edge_requires_an_active_site_calendar(pool: PgPool) -> TestResult {
 #[sqlx::test(migrations = "../../migrations")]
 async fn cancelled_claim_blocks_the_original_peg(pool: PgPool) -> TestResult {
     let job = Job::new(&pool).await?;
-    let proposal = job.proposal().await?;
+    let planned_order = job.planned_order().await?;
     job.peg(
         job.requirement(0).await?,
         "planned_order",
-        Some(proposal),
+        Some(planned_order),
         Some(2),
         false,
     )
     .await?;
-    job.firm(proposal).await?;
+    job.firm(planned_order).await?;
     sqlx::query("UPDATE mrp_commitment SET status = 'cancelled'")
         .execute(&pool)
         .await?;
@@ -373,13 +373,13 @@ async fn cancelled_claim_blocks_the_original_peg(pool: PgPool) -> TestResult {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn proposal_follows_firming_and_conversion_on_both_sides(pool: PgPool) -> TestResult {
+async fn planned_order_follows_firming_and_conversion_on_both_sides(pool: PgPool) -> TestResult {
     let job = Job::new(&pool).await?;
-    let proposal = job.proposal().await?;
+    let planned_order = job.planned_order().await?;
     job.peg(
         job.requirement(0).await?,
         "planned_order",
-        Some(proposal),
+        Some(planned_order),
         Some(8),
         false,
     )
@@ -393,7 +393,7 @@ async fn proposal_follows_firming_and_conversion_on_both_sides(pool: PgPool) -> 
                 id, 'planned_order', id, release_date, 1, 1
          FROM mrp_planned_order WHERE id = $1 ORDER BY id RETURNING id",
     )
-    .bind(proposal)
+    .bind(planned_order)
     .bind(raw)
     .fetch_one(&pool)
     .await?;
@@ -408,15 +408,15 @@ async fn proposal_follows_firming_and_conversion_on_both_sides(pool: PgPool) -> 
     sqlx::query("UPDATE calendar SET workday_mask = 31")
         .execute(&pool)
         .await?;
-    let planned = OrderRef::PlannedOrder(ExtKey(proposal.to_string()));
+    let planned = OrderRef::PlannedOrder(ExtKey(planned_order.to_string()));
     let data = job.read().await?;
     assert_eq!(data.snapshot.precedence_edges.len(), 1);
     assert_eq!(
         data.snapshot.precedence_edges[0].predecessor.order_ref,
         planned
     );
-    let commitment = job.firm(proposal).await?;
-    let firmed = OrderRef::Commitment(ExtKey(commitment.to_string()));
+    let firm_planned_order = job.firm(planned_order).await?;
+    let firmed = OrderRef::FirmPlannedOrder(ExtKey(firm_planned_order.to_string()));
     let data = job.read().await?;
     let edge = &data.snapshot.precedence_edges[0];
     assert_eq!(edge.predecessor.order_ref, firmed);
@@ -428,7 +428,7 @@ async fn proposal_follows_firming_and_conversion_on_both_sides(pool: PgPool) -> 
             days: 2
         }
     );
-    let wo = convert_commitment(&pool, commitment).await?;
+    let wo = convert_commitment(&pool, firm_planned_order).await?;
     let converted = OrderRef::WorkOrder(ExtKey(wo.order_id.to_string()));
     let data = job.read().await?;
     assert_eq!(
@@ -450,9 +450,11 @@ async fn proposal_follows_firming_and_conversion_on_both_sides(pool: PgPool) -> 
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn commitment_line_follows_its_bom_operation_into_the_work_order(pool: PgPool) -> TestResult {
+async fn firm_planned_order_line_follows_its_bom_operation_into_the_work_order(
+    pool: PgPool,
+) -> TestResult {
     let mut job = Job::new(&pool).await?;
-    let proposal = job.proposal().await?;
+    let planned_order = job.planned_order().await?;
     let raw = job.f.item("raw").await?;
     let operation: Uuid = sqlx::query_scalar(
         "INSERT INTO bom_operation (bom_revision_id, line_number, number, work_center_id,
@@ -473,14 +475,14 @@ async fn commitment_line_follows_its_bom_operation_into_the_work_order(pool: PgP
     .bind(job.f.uom)
     .fetch_one(&pool)
     .await?;
-    let commitment = job.firm(proposal).await?;
+    let firm_planned_order = job.firm(planned_order).await?;
     // A later run sees the firmed line and pegs it directly.
     let component: Uuid = sqlx::query_scalar(
         "INSERT INTO mrp_commitment_line (id, commitment_id, line_number, line_kind, item_id,
              site_location_id, demand_pool_id, bom_operation_line_id, quantity, need_date)
          VALUES (uuidv7(), $1, 1, 'component', $2, $3, $4, $5, 1, '2026-01-05') RETURNING id",
     )
-    .bind(commitment)
+    .bind(firm_planned_order)
     .bind(raw)
     .bind(job.f.site.id)
     .bind(job.f.demand_pool)
@@ -510,14 +512,14 @@ async fn commitment_line_follows_its_bom_operation_into_the_work_order(pool: PgP
     job.peg(
         job.requirement(0).await?,
         "commitment",
-        Some(commitment),
+        Some(firm_planned_order),
         None,
         true,
     )
     .await?;
     for converted in [false, true] {
         if converted {
-            convert_commitment(&pool, commitment).await?;
+            convert_commitment(&pool, firm_planned_order).await?;
         }
         let data = job.read().await?;
         assert!(data.warnings.is_empty());

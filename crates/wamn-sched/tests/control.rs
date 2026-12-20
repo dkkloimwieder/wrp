@@ -4,25 +4,25 @@ use std::time::Duration;
 
 use chrono::TimeDelta;
 use common::{at, snapshot_at};
-use sched_core::{CapacityMode, Direction, DispatchPolicy, MaterialConstraintMode};
+use sched_core::{CapacityMode, Direction, MaterialConstraintMode, PriorityPolicy};
 use sqlx::PgPool;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 use wamn_sched::test_util::{admit, fail};
-use wamn_sched::{ExtractOptions, RunKind, RunOptions};
+use wamn_sched::{ExtractOptions, RunOptions, RunType};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-fn options(kind: RunKind) -> RunOptions {
+fn options(run_type: RunType) -> RunOptions {
     RunOptions {
-        kind,
+        run_type,
         extract: ExtractOptions {
-            as_of_at: snapshot_at() + TimeDelta::milliseconds(800),
+            snapshot_at: snapshot_at() + TimeDelta::milliseconds(800),
             horizon_end_at: at(1) + TimeDelta::milliseconds(100),
             capacity_mode: CapacityMode::Finite,
             direction: Direction::Forward,
             material_mode: MaterialConstraintMode::On,
-            dispatch_policy: DispatchPolicy::Edd,
+            priority_policy: PriorityPolicy::Edd,
             mrp_run_id: None,
         },
     }
@@ -33,21 +33,19 @@ async fn admission_records_options_and_failure_keeps_the_message(pool: PgPool) -
     sqlx::query("UPDATE mrp_planning_control SET planning_timezone = 'America/Chicago'")
         .execute(&pool)
         .await?;
-    let mut opts = options(RunKind::Simulation);
+    let mut opts = options(RunType::Simulation);
     opts.extract.capacity_mode = CapacityMode::Infinite;
     opts.extract.direction = Direction::Backward;
-    opts.extract.dispatch_policy = DispatchPolicy::SetupAwareEdd {
-        lookahead_seconds: 120,
-    };
+    opts.extract.priority_policy = PriorityPolicy::SetupAwareEdd { lookahead_s: 120 };
     let mut handle = admit(&pool, &opts).await?;
     assert_eq!(handle.admission_seq(), 0);
     let matches: bool = sqlx::query_scalar(
         "SELECT simulation AND admission_seq = 0 AND status = 'running'
             AND capacity_mode = 'infinite' AND direction = 'backward' AND material_mode = 'on'
-            AND dispatch_policy = 'setup_aware_edd' AND lookahead_seconds = 120
-            AND NOT respect_freeze_window AND snapshot_uri IS NULL AND mrp_run_id IS NULL
+            AND priority_policy = 'setup_aware_edd' AND lookahead_s = 120
+            AND NOT respect_frozen_time_fence AND snapshot_uri IS NULL AND mrp_run_id IS NULL
             AND planning_timezone = 'America/Chicago' AND engine_version = $2
-            AND as_of_at = $3 AND horizon_end_at = $4
+            AND snapshot_at = $3 AND horizon_end_at = $4
             AND completed_at IS NULL AND error_message IS NULL
          FROM sched_run WHERE id = $1 ORDER BY id",
     )
@@ -78,7 +76,7 @@ async fn admission_records_options_and_failure_keeps_the_message(pool: PgPool) -
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn invalid_options_leave_no_run_or_admission_number(pool: PgPool) -> TestResult {
-    let mut opts = options(RunKind::Authoritative);
+    let mut opts = options(RunType::Authoritative);
     opts.extract.capacity_mode = CapacityMode::Infinite;
     assert!(
         admit(&pool, &opts)
@@ -86,15 +84,15 @@ async fn invalid_options_leave_no_run_or_admission_number(pool: PgPool) -> TestR
             .is_err_and(|e| e.is_invalid_run_mode())
     );
     opts.extract.capacity_mode = CapacityMode::Finite;
-    opts.extract.dispatch_policy = DispatchPolicy::SetupAwareEdd {
-        lookahead_seconds: 2_147_483_648,
+    opts.extract.priority_policy = PriorityPolicy::SetupAwareEdd {
+        lookahead_s: 2_147_483_648,
     };
     assert!(
         admit(&pool, &opts)
             .await
-            .is_err_and(|e| e.to_string().contains("lookahead_seconds"))
+            .is_err_and(|e| e.to_string().contains("lookahead_s"))
     );
-    opts.extract.dispatch_policy = DispatchPolicy::Edd;
+    opts.extract.priority_policy = PriorityPolicy::Edd;
     for end in [at(-1), snapshot_at() + TimeDelta::milliseconds(999)] {
         opts.extract.horizon_end_at = end;
         assert!(
@@ -115,7 +113,7 @@ async fn invalid_options_leave_no_run_or_admission_number(pool: PgPool) -> TestR
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn next_authoritative_admission_recovers_only_the_lost_session(pool: PgPool) -> TestResult {
-    let opts = options(RunKind::Authoritative);
+    let opts = options(RunType::Authoritative);
     let first = admit(&pool, &opts).await?;
     assert_eq!(first.admission_seq(), 1);
     let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
@@ -128,7 +126,7 @@ async fn next_authoritative_admission_recovers_only_the_lost_session(pool: PgPoo
             .await
             .is_err_and(|e| e.is_run_in_progress())
     );
-    let mut simulation = admit(&pool, &options(RunKind::Simulation)).await?;
+    let mut simulation = admit(&pool, &options(RunType::Simulation)).await?;
     let id = first.run_id();
     drop(first);
     // PostgreSQL may still be processing the disconnect.
@@ -158,7 +156,7 @@ async fn next_authoritative_admission_recovers_only_the_lost_session(pool: PgPoo
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn mrp_source_must_be_usable_for_the_run_kind(pool: PgPool) -> TestResult {
+async fn mrp_source_must_be_usable_for_the_run_type(pool: PgPool) -> TestResult {
     for (status, authoritative, simulation) in [
         ("running", false, false),
         ("failed", false, false),
@@ -181,11 +179,11 @@ async fn mrp_source_must_be_usable_for_the_run_kind(pool: PgPool) -> TestResult 
             .execute(&pool)
             .await?;
         }
-        for (kind, accepted) in [
-            (RunKind::Authoritative, authoritative),
-            (RunKind::Simulation, simulation),
+        for (run_type, accepted) in [
+            (RunType::Authoritative, authoritative),
+            (RunType::Simulation, simulation),
         ] {
-            let mut opts = options(kind);
+            let mut opts = options(run_type);
             opts.extract.mrp_run_id = Some(id);
             let result = admit(&pool, &opts).await;
             if accepted {
@@ -203,7 +201,7 @@ async fn mrp_source_must_be_usable_for_the_run_kind(pool: PgPool) -> TestResult 
                     result.is_err_and(
                         |e| e.is_unusable_mrp_run() && e.to_string().contains(&id.to_string())
                     ),
-                    "{status} for {kind:?}"
+                    "{status} for {run_type:?}"
                 );
             }
         }

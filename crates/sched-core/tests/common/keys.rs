@@ -2,7 +2,7 @@
 
 use super::{checked, shuffle};
 use sched_core::{
-    EdgeLag, ExtKey, LoadTarget, OpKey, OrderRef, PinnedState, ResourceSelector, SchedError,
+    EdgeLag, ExtKey, LoadTarget, LockedState, OpKey, OrderRef, ResourceSelector, SchedError,
     SchedulingResult, SchedulingSnapshot, SetupFrom,
 };
 use std::collections::BTreeMap;
@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 fn order_id(order: &mut OrderRef) -> &mut ExtKey {
     match order {
         OrderRef::WorkOrder(id)
-        | OrderRef::Commitment(id)
+        | OrderRef::FirmPlannedOrder(id)
         | OrderRef::PlannedOrder(id)
         | OrderRef::WhatIf(id) => id,
     }
@@ -71,13 +71,13 @@ fn visit_input(s: &mut SchedulingSnapshot, mut visit: impl FnMut(&mut ExtKey)) {
             if let Some(id) = &mut op.setup_family_id {
                 visit(id);
             }
-            match &mut op.pin {
-                Some(PinnedState::FrozenSchedule { bookings, .. }) => {
+            match &mut op.lock {
+                Some(LockedState::FrozenSchedule { bookings, .. }) => {
                     for booking in bookings {
                         visit(&mut booking.resource_id);
                     }
                 }
-                Some(PinnedState::InProgress { assignments, .. }) => {
+                Some(LockedState::InProgress { assignments, .. }) => {
                     for assignment in assignments {
                         visit(&mut assignment.resource_id);
                     }
@@ -87,7 +87,7 @@ fn visit_input(s: &mut SchedulingSnapshot, mut visit: impl FnMut(&mut ExtKey)) {
             for req in &mut op.requirements {
                 match &mut req.selector {
                     ResourceSelector::Specific(id) => visit(id),
-                    ResourceSelector::Pool {
+                    ResourceSelector::Group {
                         group_id,
                         required_capabilities,
                     } => {
@@ -114,7 +114,7 @@ fn restore(result: &mut SchedulingResult, original: &BTreeMap<ExtKey, ExtKey>) {
     let mut id = |k: &mut ExtKey| *k = original[k].clone();
     let target = move |t: &mut LoadTarget| match t {
         LoadTarget::Resource(resource) => id(resource),
-        LoadTarget::Pool {
+        LoadTarget::Group {
             group_id,
             required_capabilities,
         } => {

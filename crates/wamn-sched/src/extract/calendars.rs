@@ -32,7 +32,7 @@ pub(super) async fn load(
                     (day + w.start_time) AT TIME ZONE $3 AS start_at,
                     CASE WHEN w.end_time IS NULL THEN
                         ((day + w.start_time) AT TIME ZONE $3)
-                            + make_interval(mins => w.duration_minutes)
+                            + make_interval(secs => w.duration_s)
                     ELSE (day + (w.end_time <= w.start_time)::int + w.end_time)
                             AT TIME ZONE $3 END AS end_at
              FROM dates JOIN shift_calendar_window w ON w.weekday = extract(isodow FROM day) - 1
@@ -45,13 +45,13 @@ pub(super) async fn load(
          ), hours AS (
              SELECT shift_calendar_id,
                     range_agg(span) FILTER (WHERE available)
-                    - coalesce(range_agg(span) FILTER (WHERE NOT available), '{}') AS open_time
+                    - coalesce(range_agg(span) FILTER (WHERE NOT available), '{}') AS open_intervals
              FROM windows GROUP BY shift_calendar_id
          )
          SELECT c.id, lower(r) AS start_at, upper(r) AS end_at
          FROM shift_calendar c
          LEFT JOIN hours h ON h.shift_calendar_id = c.id
-         LEFT JOIN LATERAL unnest(h.open_time * tstzmultirange(tstzrange($1, $2))) r ON true
+         LEFT JOIN LATERAL unnest(h.open_intervals * tstzmultirange(tstzrange($1, $2))) r ON true
          WHERE c.active ORDER BY c.id, lower(r), upper(r)",
     )
     .bind(start)
@@ -71,9 +71,9 @@ pub(super) async fn load(
         {
             // A fractional gap can disappear when both ends floor to one second.
             if let Some(last) = calendar.intervals.last_mut()
-                && last.end_s == span.start_s
+                && last.end_at == span.start_at
             {
-                last.end_s = span.end_s;
+                last.end_at = span.end_at;
             } else {
                 calendar.intervals.push(span);
             }
@@ -83,12 +83,12 @@ pub(super) async fn load(
 }
 
 /// Discard history once running operations have counted their open seconds.
-pub(super) fn clip(calendars: &mut [PreExpandedCalendar], horizon_end_s: SchedTime) {
+pub(super) fn clip(calendars: &mut [PreExpandedCalendar], horizon_end_at: SchedTime) {
     for calendar in calendars {
         calendar.intervals.retain_mut(|span| {
-            span.start_s = span.start_s.max(SchedTime(0));
-            span.end_s = span.end_s.min(horizon_end_s);
-            span.start_s < span.end_s
+            span.start_at = span.start_at.max(SchedTime(0));
+            span.end_at = span.end_at.min(horizon_end_at);
+            span.start_at < span.end_at
         });
     }
 }

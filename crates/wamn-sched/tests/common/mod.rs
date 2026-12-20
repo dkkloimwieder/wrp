@@ -32,19 +32,19 @@ impl SchedFixture<'_> {
         Ok(id)
     }
 
-    /// Adds a weekly shift with either a wall-clock end or a duration in minutes.
+    /// Adds a weekly shift with either a wall-clock end or a duration in seconds.
     pub async fn window(
         &self,
         calendar: Uuid,
         weekday: i16,
         start: NaiveTime,
         end: Option<NaiveTime>,
-        duration_minutes: Option<i32>,
+        duration_s: Option<i32>,
     ) -> Result<Uuid> {
         let id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO shift_calendar_window
-             (id, shift_calendar_id, weekday, start_time, end_time, duration_minutes)
+             (id, shift_calendar_id, weekday, start_time, end_time, duration_s)
              VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(id)
@@ -52,7 +52,7 @@ impl SchedFixture<'_> {
         .bind(weekday)
         .bind(start)
         .bind(end)
-        .bind(duration_minutes)
+        .bind(duration_s)
         .execute(&self.base.pool)
         .await?;
         Ok(id)
@@ -158,15 +158,15 @@ impl SchedFixture<'_> {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> std::result::Result<sched_core::SchedulingSnapshot, wamn_sched::Error> {
-        use sched_core::{CapacityMode, Direction, DispatchPolicy, MaterialConstraintMode};
+        use sched_core::{CapacityMode, Direction, MaterialConstraintMode, PriorityPolicy};
 
         let options = wamn_sched::ExtractOptions {
-            as_of_at: start,
+            snapshot_at: start,
             horizon_end_at: end,
             capacity_mode: CapacityMode::Infinite,
             direction: Direction::Forward,
             material_mode: MaterialConstraintMode::Off,
-            dispatch_policy: DispatchPolicy::Edd,
+            priority_policy: PriorityPolicy::Edd,
             mrp_run_id: None,
         };
         Ok(wamn_sched::extract(&self.base.pool, &options)
@@ -177,12 +177,12 @@ impl SchedFixture<'_> {
     /// Schedules four days from midnight UTC.
     pub fn options(&self) -> wamn_sched::ExtractOptions {
         wamn_sched::ExtractOptions {
-            as_of_at: snapshot_at(),
+            snapshot_at: snapshot_at(),
             horizon_end_at: at(4),
             capacity_mode: sched_core::CapacityMode::Finite,
             direction: sched_core::Direction::Forward,
             material_mode: sched_core::MaterialConstraintMode::Off,
-            dispatch_policy: sched_core::DispatchPolicy::Edd,
+            priority_policy: sched_core::PriorityPolicy::Edd,
             mrp_run_id: None,
         }
     }

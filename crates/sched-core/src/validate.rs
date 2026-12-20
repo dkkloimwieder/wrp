@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    Capability, CapacityMode, Continuity, Direction, DispatchPolicy, EdgeLag, ExtKey,
-    LoadBucketDef, LoadTarget, OpKey, OrderRef, PinnedState, PreExpandedCalendar, PrecedenceEdge,
+    AssignmentPolicy, Capability, CapacityMode, Direction, EdgeLag, ExtKey, LoadBucketDef,
+    LoadTarget, LockedState, OpKey, OrderRef, PreExpandedCalendar, PrecedenceEdge, PriorityPolicy,
     RequirementPhase, Resource, ResourceGroup, ResourceRequirement, ResourceSelector, SchedError,
     SchedOperation, SchedOrder, SchedTime, SchedulingSnapshot, SiteDayTable, duration, error,
 };
@@ -25,7 +25,7 @@ pub(crate) struct Validated<'a> {
     pub(crate) capabilities: BTreeMap<ExtKey, &'a Capability>,
     /// Individual resources by resource identifier.
     pub(crate) resources: BTreeMap<ExtKey, &'a Resource>,
-    /// Pools by group identifier.
+    /// Groups by group identifier.
     pub(crate) resource_groups: BTreeMap<ExtKey, &'a ResourceGroup>,
     /// Orders by source-qualified identity.
     pub(crate) orders: BTreeMap<OrderRef, &'a SchedOrder>,
@@ -56,20 +56,20 @@ pub(crate) struct Validated<'a> {
 ///
 /// # Errors
 ///
-/// Reject secondary lines, partial phases, per-segment continuity and
+/// Reject secondary lines, partial phases, per-segment assignment policy and
 /// capability filters as unsupported. Finite mode also rejects backward
-/// direction, setup-aware dispatch and matrix rows. Infinite mode ignores
+/// direction, setup-aware selection and matrix rows. Infinite mode ignores
 /// the policy and the matrix. Both modes ignore setup families (K17).
-/// Check a pin after the other fields of its operation (K16). Its horizon
-/// check needs remaining work and belongs to the pin module (K10).
+/// Check a lock after the other fields of its operation (K16). Its horizon
+/// check needs remaining work and belongs to the `locked` module (K10).
 /// Report duplicate keys, missing references, invalid durations (including
 /// lag sum overflow), other invalid input or a cycle with a readable path.
 pub(crate) fn validate(snapshot: &SchedulingSnapshot) -> Result<Validated<'_>, SchedError> {
     if snapshot.config.capacity_mode == CapacityMode::Finite {
         check_finite(snapshot)?;
     }
-    if snapshot.config.horizon_end_s.0 <= 0 {
-        return Err(error::invalid_snapshot("horizon_end_s must be positive"));
+    if snapshot.config.horizon_end_at.0 <= 0 {
+        return Err(error::invalid_snapshot("horizon_end_at must be positive"));
     }
 
     let mut view = Validated {
@@ -103,7 +103,7 @@ pub(crate) fn validate(snapshot: &SchedulingSnapshot) -> Result<Validated<'_>, S
     check_durable_keys(&snapshot.resources, |r| &r.durable_key)?;
     check_durable_keys(&snapshot.resource_groups, |g| &g.durable_key)?;
     check_durable_keys(&snapshot.capabilities, |c| &c.durable_key)?;
-    check_times(&view, snapshot.config.horizon_end_s)?;
+    check_times(&view, snapshot.config.horizon_end_at)?;
     check_resources(snapshot, &view)?;
     compile_graph(&mut view, &snapshot.precedence_edges)?;
     view.topological_order = topological_order(&view)?;
@@ -129,9 +129,9 @@ pub(crate) fn op_sort_key<'a>(view: &Validated<'a>, op_key: &OpKey) -> (&'a str,
     )
 }
 
-/// Returns the canonical resource or pool projection (section 3.4, C14).
+/// Returns the canonical resource or group projection (section 3.4, C14).
 ///
-/// Resources yield rank zero, durable key and an empty list. Pools yield
+/// Resources yield rank zero, durable key and an empty list. Groups yield
 /// rank one, group durable key and sorted capability durable keys. Infallible
 /// for references in the view. An unknown reference is a caller bug.
 pub(crate) fn target_sort_key<'a>(
@@ -140,7 +140,7 @@ pub(crate) fn target_sort_key<'a>(
 ) -> (u8, &'a str, Vec<&'a str>) {
     match target {
         LoadTarget::Resource(id) => (0, &view.resources[id].durable_key, Vec::new()),
-        LoadTarget::Pool {
+        LoadTarget::Group {
             group_id,
             required_capabilities,
         } => {
@@ -190,9 +190,9 @@ fn disjoint_in_order(intervals: impl Iterator<Item = (SchedTime, SchedTime)>) ->
 fn check_times(view: &Validated<'_>, horizon: SchedTime) -> Result<(), SchedError> {
     for calendar in view.calendars.values() {
         let intervals = &calendar.intervals;
-        if intervals.first().is_some_and(|i| i.start_s.0 < 0)
-            || intervals.last().is_some_and(|i| i.end_s > horizon)
-            || !disjoint_in_order(intervals.iter().map(|i| (i.start_s, i.end_s)))
+        if intervals.first().is_some_and(|i| i.start_at.0 < 0)
+            || intervals.last().is_some_and(|i| i.end_at > horizon)
+            || !disjoint_in_order(intervals.iter().map(|i| (i.start_at, i.end_at)))
         {
             return Err(error::invalid_snapshot(
                 "calendar intervals must be positive, ordered, disjoint and within the horizon",
@@ -204,7 +204,7 @@ fn check_times(view: &Validated<'_>, horizon: SchedTime) -> Result<(), SchedErro
             table
                 .working_days
                 .iter()
-                .map(|d| (d.day_start_s, d.day_end_s)),
+                .map(|d| (d.day_start_at, d.day_end_at)),
         ) {
             return Err(error::invalid_snapshot(
                 "working days must be positive, ordered and disjoint",
@@ -214,14 +214,14 @@ fn check_times(view: &Validated<'_>, horizon: SchedTime) -> Result<(), SchedErro
         if table
             .working_days
             .iter()
-            .any(|day| !(day.day_start_s..=day.day_end_s).contains(&day.cutoff_s))
+            .any(|day| !(day.day_start_at..=day.day_end_at).contains(&day.cutoff_at))
         {
             return Err(error::invalid_snapshot(
                 "working-day cutoff must be within its day, including both endpoints",
             ));
         }
     }
-    if view.load_buckets.values().any(|b| b.start_s >= b.end_s) {
+    if view.load_buckets.values().any(|b| b.start_at >= b.end_at) {
         return Err(error::invalid_snapshot(
             "load bucket must end after it starts",
         ));
@@ -230,7 +230,7 @@ fn check_times(view: &Validated<'_>, horizon: SchedTime) -> Result<(), SchedErro
     if view
         .load_buckets
         .values()
-        .any(|b| !spans.insert((b.start_s, b.end_s)))
+        .any(|b| !spans.insert((b.start_at, b.end_at)))
     {
         return Err(error::duplicate_key("load bucket interval"));
     }
@@ -281,10 +281,10 @@ fn check_finite(snapshot: &SchedulingSnapshot) -> Result<(), SchedError> {
         ));
     }
     if matches!(
-        snapshot.config.dispatch_policy,
-        DispatchPolicy::SetupAwareEdd { .. }
+        snapshot.config.priority_policy,
+        PriorityPolicy::SetupAwareEdd { .. }
     ) {
-        return Err(error::unsupported_feature("setup-aware dispatch"));
+        return Err(error::unsupported_feature("setup-aware selection"));
     }
     if !snapshot.setup_matrix.is_empty() {
         return Err(error::unsupported_feature("setup matrix in finite mode"));
@@ -326,9 +326,9 @@ fn check_operation(view: &Validated<'_>, key: &OpKey) -> Result<(), SchedError> 
             "partial primary phase on {name}"
         )));
     }
-    if primary.continuity == Continuity::AnyQualifiedPerSegment {
+    if primary.assignment_policy == AssignmentPolicy::AnyQualifiedPerSegment {
         return Err(error::unsupported_feature(format!(
-            "per-segment continuity on {name}"
+            "per-segment assignment policy on {name}"
         )));
     }
     match &primary.selector {
@@ -337,7 +337,7 @@ fn check_operation(view: &Validated<'_>, key: &OpKey) -> Result<(), SchedError> 
                 return Err(error::missing_reference(format!("resource for {name}")));
             }
         }
-        ResourceSelector::Pool {
+        ResourceSelector::Group {
             group_id,
             required_capabilities,
         } => {
@@ -347,29 +347,29 @@ fn check_operation(view: &Validated<'_>, key: &OpKey) -> Result<(), SchedError> 
                 )));
             }
             if !view.resource_groups.contains_key(group_id) {
-                return Err(error::missing_reference(format!("pool for {name}")));
+                return Err(error::missing_reference(format!("group for {name}")));
             }
         }
     }
-    if let Some(pin) = &op.pin {
+    if let Some(lock) = &op.lock {
         let label = format!("{}/{name}", order_sort_key(view, &key.order_ref));
-        check_pin(view, &label, primary, pin)?;
+        check_lock(view, &label, primary, lock)?;
     }
     Ok(())
 }
 
-fn check_pin(
+fn check_lock(
     view: &Validated<'_>,
     label: &str,
     primary: &ResourceRequirement,
-    pin: &PinnedState,
+    lock: &LockedState,
 ) -> Result<(), SchedError> {
     let invalid = |problem: &str| Err(error::invalid_snapshot(format!("{label}: {problem}")));
-    // Missing references take precedence over ineligible resources across the whole pin.
+    // Missing references take precedence over ineligible resources across the whole lock.
     let check_reference = |line: i32, id: &ExtKey| {
         if line != primary.line_number || !view.resources.contains_key(id) {
             return Err(error::missing_reference(format!(
-                "requirement line or resource of the pin on {label}"
+                "requirement line or resource of the lock on {label}"
             )));
         }
         Ok(())
@@ -377,19 +377,19 @@ fn check_pin(
     let check_eligibility = |id: &ExtKey| {
         let eligible = match &primary.selector {
             ResourceSelector::Specific(required) => required == id,
-            ResourceSelector::Pool { group_id, .. } => view.resource_groups[group_id]
+            ResourceSelector::Group { group_id, .. } => view.resource_groups[group_id]
                 .member_resource_ids
                 .contains(id),
         };
         if eligible {
             Ok(())
         } else {
-            invalid("the requirement does not allow the pinned resource")
+            invalid("the requirement does not allow the locked resource")
         }
     };
-    match pin {
-        PinnedState::InProgress {
-            actual_started_at_s,
+    match lock {
+        LockedState::InProgress {
+            actual_started_at,
             assignments,
             ..
         } => {
@@ -402,13 +402,13 @@ fn check_pin(
             if assignments.len() != 1 {
                 return invalid("work in progress needs exactly one assignment");
             }
-            if actual_started_at_s.0 > 0 {
+            if actual_started_at.0 > 0 {
                 return invalid("work in progress cannot start after the scheduling origin");
             }
         }
-        PinnedState::FrozenSchedule {
-            start_s,
-            end_s,
+        LockedState::FrozenSchedule {
+            start_at,
+            end_at,
             bookings,
         } => {
             for booking in bookings {
@@ -426,17 +426,17 @@ fn check_pin(
             {
                 return invalid("frozen bookings must stay on one resource");
             }
-            let mut spans: Vec<_> = bookings.iter().map(|b| (b.start_s, b.end_s)).collect();
+            let mut spans: Vec<_> = bookings.iter().map(|b| (b.start_at, b.end_at)).collect();
             spans.sort_unstable();
             if !disjoint_in_order(spans.iter().copied()) {
                 return invalid("frozen bookings must be positive and disjoint");
             }
             // Disjoint spans in start order are also in end order.
             let envelope = spans.first().zip(spans.last()).map(|(a, b)| (a.0, b.1));
-            if envelope != Some((*start_s, *end_s)) {
+            if envelope != Some((*start_at, *end_at)) {
                 return invalid("a frozen schedule must span exactly its bookings");
             }
-            if end_s.0 <= 0 {
+            if end_at.0 <= 0 {
                 return invalid("a frozen schedule must end after the scheduling origin");
             }
         }
@@ -494,9 +494,9 @@ fn compile_graph(view: &mut Validated<'_>, explicit: &[PrecedenceEdge]) -> Resul
         let from = view.operations[pred];
         let to = view.operations[succ];
         let seconds = from
-            .wait_seconds
-            .checked_add(from.move_seconds)
-            .and_then(|sum| sum.checked_add(to.queue_seconds))
+            .wait_s
+            .checked_add(from.move_s)
+            .and_then(|sum| sum.checked_add(to.queue_s))
             .ok_or_else(|| {
                 error::invalid_duration(format!(
                     "lag from {} to {} overflows",
@@ -611,7 +611,7 @@ mod tests {
     use super::*;
     use crate::fixture::{SnapshotBuilder, op_key, operation};
     use crate::{
-        BookingPhase, MaterialConstraintMode, PinnedAssignment, PinnedBooking,
+        BookingPhase, LockedAssignment, LockedBooking, MaterialConstraintMode,
         ResourceCapabilityWindow, RunDuration, SetupFrom, SetupMatrixEntry,
     };
 
@@ -633,15 +633,15 @@ mod tests {
         b.bucket("late", 8, 20);
         let saw = b.resource("saw", &cal);
         let bench = b.resource("bench", &cal);
-        let pool = b.pool("shop", &[saw.clone(), bench]);
+        let group = b.group("shop", &[saw.clone(), bench]);
         let specific = ResourceSelector::Specific(saw);
         let step =
             |name, line| operation(name, line, specific.clone(), RunDuration::FixedSeconds(1));
         let mut cut = step("cut", 1);
-        cut.wait_seconds = 2;
-        cut.move_seconds = 3;
+        cut.wait_s = 2;
+        cut.move_s = 3;
         let mut pack = step("pack", 3);
-        pack.queue_seconds = 4;
+        pack.queue_s = 4;
         b.order("A", 20, [cut, pack]);
         b.order(
             "B",
@@ -649,7 +649,7 @@ mod tests {
             [operation(
                 "coat",
                 1,
-                pool,
+                group,
                 RunDuration::RatePerHour(Decimal::ONE),
             )],
         );
@@ -680,8 +680,8 @@ mod tests {
             id: id("window"),
             resource_id: id("bench"),
             capability_id: id("cap1"),
-            effective_from_s: None,
-            expires_at_s: None,
+            effective_at: None,
+            expiration_at: None,
         });
         s
     }
@@ -700,7 +700,7 @@ mod tests {
     fn positive_horizon() {
         let mut s = SnapshotBuilder::default().build();
         assert!(validate(&s).is_ok());
-        s.config.horizon_end_s = SchedTime(0);
+        s.config.horizon_end_at = SchedTime(0);
         assert!(validate(&s).unwrap_err().is_invalid_snapshot());
     }
 
@@ -711,25 +711,29 @@ mod tests {
 
     #[test]
     fn disjoint_intervals() {
-        assert!(reject(|s| s.calendars[0].intervals[0].end_s = SchedTime(9)).is_invalid_snapshot());
+        assert!(
+            reject(|s| s.calendars[0].intervals[0].end_at = SchedTime(9)).is_invalid_snapshot()
+        );
     }
 
     #[test]
     fn nonempty_intervals() {
-        assert!(reject(|s| s.calendars[0].intervals[0].end_s = SchedTime(0)).is_invalid_snapshot());
+        assert!(
+            reject(|s| s.calendars[0].intervals[0].end_at = SchedTime(0)).is_invalid_snapshot()
+        );
     }
 
     #[test]
     fn interval_before_origin() {
         assert!(
-            reject(|s| s.calendars[0].intervals[0].start_s = SchedTime(-1)).is_invalid_snapshot()
+            reject(|s| s.calendars[0].intervals[0].start_at = SchedTime(-1)).is_invalid_snapshot()
         );
     }
 
     #[test]
     fn interval_after_horizon() {
         assert!(
-            reject(|s| s.calendars[0].intervals[1].end_s = SchedTime(21)).is_invalid_snapshot()
+            reject(|s| s.calendars[0].intervals[1].end_at = SchedTime(21)).is_invalid_snapshot()
         );
     }
 
@@ -746,7 +750,7 @@ mod tests {
     #[test]
     fn disjoint_days() {
         assert!(
-            reject(|s| s.site_day_tables[0].working_days[0].day_end_s = SchedTime(11))
+            reject(|s| s.site_day_tables[0].working_days[0].day_end_at = SchedTime(11))
                 .is_invalid_snapshot()
         );
     }
@@ -756,8 +760,8 @@ mod tests {
         assert!(
             reject(|s| {
                 let day = &mut s.site_day_tables[0].working_days[1];
-                day.day_end_s = day.day_start_s;
-                day.cutoff_s = day.day_start_s;
+                day.day_end_at = day.day_start_at;
+                day.cutoff_at = day.day_start_at;
             })
             .is_invalid_snapshot()
         );
@@ -792,12 +796,12 @@ mod tests {
         assert!(validate(&s).unwrap_err().is_invalid_snapshot());
 
         // The repeated cutoff precedes the third day's start.
-        s.site_day_tables[0].working_days[2].cutoff_s = SchedTime(18);
+        s.site_day_tables[0].working_days[2].cutoff_at = SchedTime(18);
         assert!(validate(&s).is_err_and(|e| e.is_invalid_snapshot()));
 
         // Equal cutoffs are valid at the shared boundary.
-        s.site_day_tables[0].working_days[1].cutoff_s = SchedTime(20);
-        s.site_day_tables[0].working_days[2].cutoff_s = SchedTime(20);
+        s.site_day_tables[0].working_days[1].cutoff_at = SchedTime(20);
+        s.site_day_tables[0].working_days[2].cutoff_at = SchedTime(20);
         assert!(validate(&s).is_ok());
     }
 
@@ -816,15 +820,15 @@ mod tests {
     #[test]
     fn unique_bucket_span() {
         let err = reject(|s| {
-            s.load_buckets[1].start_s = SchedTime(0);
-            s.load_buckets[1].end_s = SchedTime(10);
+            s.load_buckets[1].start_at = SchedTime(0);
+            s.load_buckets[1].end_at = SchedTime(10);
         });
         assert!(err.is_duplicate_key());
     }
 
     #[test]
     fn nonempty_bucket() {
-        assert!(reject(|s| s.load_buckets[1].end_s = SchedTime(8)).is_invalid_snapshot());
+        assert!(reject(|s| s.load_buckets[1].end_at = SchedTime(8)).is_invalid_snapshot());
     }
 
     #[test]
@@ -896,7 +900,7 @@ mod tests {
             cut(&mut s).run_duration = RunDuration::RatePerHour(rate);
             s.resources[0].efficiency_factor = efficiency;
             let result = crate::schedule(&s)?;
-            assert_eq!(result.operations[0].run_seconds, 52);
+            assert_eq!(result.operations[0].run_s, 52);
             crate::verify_schedule(&s, &result)?;
         }
         Ok(())
@@ -1018,11 +1022,11 @@ mod tests {
     }
 
     #[test]
-    fn pool_resource_and_capability_can_share_keys() -> Result<(), SchedError> {
+    fn group_resource_and_capability_can_share_keys() -> Result<(), SchedError> {
         let mut s = snapshot();
         s.resource_groups[0].id = id("saw");
         s.resource_groups[0].durable_key = "saw".into();
-        s.orders[1].operations[0].requirements[0].selector = ResourceSelector::Pool {
+        s.orders[1].operations[0].requirements[0].selector = ResourceSelector::Group {
             group_id: id("saw"),
             required_capabilities: vec![],
         };
@@ -1081,7 +1085,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_pool_member_is_rejected() {
+    fn duplicate_group_member_is_rejected() {
         let mut s = snapshot();
         s.resource_groups[0].member_resource_ids.push(id("saw"));
         assert!(validate(&s).is_err_and(|e| e.is_duplicate_key()));
@@ -1104,7 +1108,7 @@ mod tests {
     }
 
     #[test]
-    fn pool_group() {
+    fn missing_resource_group() {
         assert!(reject(|s| s.resource_groups.clear()).is_missing_reference());
     }
 
@@ -1144,11 +1148,11 @@ mod tests {
         let mut s = snapshot();
         s.config.capacity_mode = CapacityMode::Finite;
         for policy in [
-            DispatchPolicy::Edd,
-            DispatchPolicy::PriorityEdd,
-            DispatchPolicy::CriticalRatio,
+            PriorityPolicy::Edd,
+            PriorityPolicy::PriorityEdd,
+            PriorityPolicy::CriticalRatio,
         ] {
-            s.config.dispatch_policy = policy;
+            s.config.priority_policy = policy;
             assert!(validate(&s).is_ok());
         }
     }
@@ -1157,17 +1161,13 @@ mod tests {
     fn unbuilt_finite_features() {
         let changes: [fn(&mut SchedulingSnapshot); 3] = [
             |s| s.config.direction = Direction::Backward,
-            |s| {
-                s.config.dispatch_policy = DispatchPolicy::SetupAwareEdd {
-                    lookahead_seconds: 0,
-                }
-            },
+            |s| s.config.priority_policy = PriorityPolicy::SetupAwareEdd { lookahead_s: 0 },
             |s| {
                 s.setup_matrix.push(SetupMatrixEntry {
                     resource_id: id("saw"),
                     from: SetupFrom::Any,
                     to_family_id: id("blue"),
-                    setup_seconds: 1,
+                    setup_s: 1,
                 })
             },
         ];
@@ -1180,34 +1180,34 @@ mod tests {
         }
     }
 
-    fn booking(resource: &str, phase: BookingPhase, start: i64, end: i64) -> PinnedBooking {
-        PinnedBooking {
+    fn booking(resource: &str, phase: BookingPhase, start: i64, end: i64) -> LockedBooking {
+        LockedBooking {
             req_line_number: 1,
             resource_id: id(resource),
             phase,
             quantity: 1,
-            start_s: SchedTime(start),
-            end_s: SchedTime(end),
+            start_at: SchedTime(start),
+            end_at: SchedTime(end),
         }
     }
 
-    fn frozen(start: i64, end: i64, bookings: Vec<PinnedBooking>) -> Option<PinnedState> {
-        Some(PinnedState::FrozenSchedule {
-            start_s: SchedTime(start),
-            end_s: SchedTime(end),
+    fn frozen(start: i64, end: i64, bookings: Vec<LockedBooking>) -> Option<LockedState> {
+        Some(LockedState::FrozenSchedule {
+            start_at: SchedTime(start),
+            end_at: SchedTime(end),
             bookings,
         })
     }
 
-    fn in_progress(start: i64, assignments: &[(i32, &str)]) -> Option<PinnedState> {
-        Some(PinnedState::InProgress {
-            actual_started_at_s: SchedTime(start),
+    fn in_progress(start: i64, assignments: &[(i32, &str)]) -> Option<LockedState> {
+        Some(LockedState::InProgress {
+            actual_started_at: SchedTime(start),
             setup_complete: true,
-            elapsed_setup_seconds: 0,
-            elapsed_run_seconds: 0,
+            elapsed_setup_s: 0,
+            elapsed_run_s: 0,
             assignments: assignments
                 .iter()
-                .map(|&(req_line_number, resource)| PinnedAssignment {
+                .map(|&(req_line_number, resource)| LockedAssignment {
                     req_line_number,
                     resource_id: id(resource),
                 })
@@ -1216,13 +1216,13 @@ mod tests {
     }
 
     #[test]
-    fn valid_pins() {
+    fn valid_locks() {
         let mut s = snapshot();
         let setup = booking("saw", BookingPhase::Setup, -3, -1);
         let run = booking("saw", BookingPhase::Run, 1, 2);
-        cut(&mut s).pin = frozen(-3, 2, vec![run, setup]);
-        // The pool holds both resources, so either one can carry its pin.
-        s.orders[1].operations[0].pin = in_progress(0, &[(1, "bench")]);
+        cut(&mut s).lock = frozen(-3, 2, vec![run, setup]);
+        // The group holds both resources, so either one can carry its lock.
+        s.orders[1].operations[0].lock = in_progress(0, &[(1, "bench")]);
         assert!(validate(&s).is_ok());
         s.config.capacity_mode = CapacityMode::Finite;
         assert!(validate(&s).is_ok());
@@ -1233,7 +1233,7 @@ mod tests {
         let run = |start, end| booking("saw", BookingPhase::Run, start, end);
         let mut double = run(0, 2);
         double.quantity = 2;
-        for pin in [
+        for lock in [
             frozen(0, 1, vec![]),
             frozen(-2, 0, vec![run(-2, 0)]),
             frozen(0, 2, vec![run(1, 2)]),
@@ -1242,7 +1242,7 @@ mod tests {
             frozen(0, 2, vec![double]),
             frozen(0, 3, vec![run(0, 2), run(1, 3)]),
         ] {
-            let err = reject(|s| cut(s).pin = pin);
+            let err = reject(|s| cut(s).lock = lock);
             assert!(err.is_invalid_snapshot(), "{err}");
             assert!(err.to_string().contains("A/cut"), "{err}");
         }
@@ -1254,30 +1254,30 @@ mod tests {
             booking("saw", BookingPhase::Setup, 0, 1),
             booking("bench", BookingPhase::Run, 1, 2),
         ];
-        let err = reject(|s| s.orders[1].operations[0].pin = frozen(0, 2, bookings));
+        let err = reject(|s| s.orders[1].operations[0].lock = frozen(0, 2, bookings));
         assert!(err.is_invalid_snapshot());
     }
 
     #[test]
     fn malformed_in_progress() {
-        for pin in [
+        for lock in [
             in_progress(1, &[(1, "saw")]),
             in_progress(0, &[]),
             in_progress(0, &[(1, "saw"), (1, "saw")]),
         ] {
-            assert!(reject(|s| cut(s).pin = pin).is_invalid_snapshot());
+            assert!(reject(|s| cut(s).lock = lock).is_invalid_snapshot());
         }
     }
 
     #[test]
-    fn pinned_resource_outside_the_requirement() {
+    fn locked_resource_outside_the_requirement() {
         let run = || vec![booking("bench", BookingPhase::Run, 0, 1)];
-        for pin in [frozen(0, 1, run()), in_progress(0, &[(1, "bench")])] {
-            assert!(reject(|s| cut(s).pin = pin).is_invalid_snapshot());
+        for lock in [frozen(0, 1, run()), in_progress(0, &[(1, "bench")])] {
+            assert!(reject(|s| cut(s).lock = lock).is_invalid_snapshot());
         }
         let err = reject(|s| {
             s.resource_groups[0].member_resource_ids = vec![id("saw")];
-            s.orders[1].operations[0].pin = frozen(0, 1, run());
+            s.orders[1].operations[0].lock = frozen(0, 1, run());
         });
         assert!(err.is_invalid_snapshot());
     }
@@ -1289,9 +1289,9 @@ mod tests {
             let mut dangling = booking(resource, BookingPhase::Run, 1, 2);
             dangling.req_line_number = line;
             let mut bookings = vec![bench.clone(), dangling];
-            let first = reject(|s| cut(s).pin = frozen(0, 2, bookings.clone()));
+            let first = reject(|s| cut(s).lock = frozen(0, 2, bookings.clone()));
             bookings.reverse();
-            let reversed = reject(|s| cut(s).pin = frozen(0, 2, bookings));
+            let reversed = reject(|s| cut(s).lock = frozen(0, 2, bookings));
             assert!(first.is_missing_reference(), "{first}");
             assert!(reversed.is_missing_reference(), "{reversed}");
         }
@@ -1301,23 +1301,23 @@ mod tests {
     fn assignment_references_precede_eligibility_in_both_orders() {
         for dangling in [(1, "missing"), (2, "saw")] {
             for assignments in [[(1, "bench"), dangling], [dangling, (1, "bench")]] {
-                let err = reject(|s| cut(s).pin = in_progress(0, &assignments));
+                let err = reject(|s| cut(s).lock = in_progress(0, &assignments));
                 assert!(err.is_missing_reference(), "{err}");
             }
         }
     }
 
     #[test]
-    fn dangling_pin_references() {
+    fn dangling_lock_references() {
         let mut other_line = booking("saw", BookingPhase::Run, 0, 1);
         other_line.req_line_number = 2;
-        for pin in [
+        for lock in [
             in_progress(0, &[(2, "saw")]),
             in_progress(0, &[(1, "missing")]),
             frozen(0, 1, vec![other_line]),
             frozen(0, 1, vec![booking("missing", BookingPhase::Run, 0, 1)]),
         ] {
-            assert!(reject(|s| cut(s).pin = pin).is_missing_reference());
+            assert!(reject(|s| cut(s).lock = lock).is_missing_reference());
         }
     }
 
@@ -1336,15 +1336,16 @@ mod tests {
     #[test]
     fn per_segment() {
         assert!(
-            reject(|s| cut(s).requirements[0].continuity = Continuity::AnyQualifiedPerSegment)
-                .is_unsupported_feature()
+            reject(|s| cut(s).requirements[0].assignment_policy =
+                AssignmentPolicy::AnyQualifiedPerSegment)
+            .is_unsupported_feature()
         );
     }
 
     #[test]
     fn capability_filter() {
         let err = reject(|s| {
-            cut(s).requirements[0].selector = ResourceSelector::Pool {
+            cut(s).requirements[0].selector = ResourceSelector::Group {
                 group_id: id("shop"),
                 required_capabilities: vec![id("cap1")],
             }
@@ -1353,36 +1354,32 @@ mod tests {
     }
 
     #[test]
-    fn specific_setup_on_a_pool_member() {
+    fn specific_setup_on_a_group_member() {
         let mut s = snapshot();
-        cut(&mut s).base_setup_seconds = 1;
+        cut(&mut s).base_setup_s = 1;
         assert!(validate(&s).is_ok());
     }
 
     #[test]
-    fn ignored_setup_and_dispatch() {
+    fn ignored_setup_and_priority_policy() {
         let mut s = snapshot();
-        s.orders[1].operations[0].base_setup_seconds = 1;
+        s.orders[1].operations[0].base_setup_s = 1;
         cut(&mut s).setup_family_id = Some(id("blue"));
         s.setup_matrix.push(SetupMatrixEntry {
             resource_id: id("unused"),
             from: SetupFrom::Any,
             to_family_id: id("blue"),
-            setup_seconds: 9,
+            setup_s: 9,
         });
         s.initial_setup_families.insert(id("unused"), id("red"));
-        s.config.dispatch_policy = DispatchPolicy::SetupAwareEdd {
-            lookahead_seconds: 5,
-        };
+        s.config.priority_policy = PriorityPolicy::SetupAwareEdd { lookahead_s: 5 };
         assert!(validate(&s).is_ok());
     }
 
     #[test]
     fn lag_overflow() {
-        assert!(reject(|s| cut(s).wait_seconds = u64::MAX).is_invalid_duration());
-        assert!(
-            reject(|s| s.orders[0].operations[1].queue_seconds = u64::MAX).is_invalid_duration()
-        );
+        assert!(reject(|s| cut(s).wait_s = u64::MAX).is_invalid_duration());
+        assert!(reject(|s| s.orders[0].operations[1].queue_s = u64::MAX).is_invalid_duration());
     }
 
     #[test]
@@ -1487,7 +1484,7 @@ mod tests {
         s.orders[0].durable_key = "order".into();
         cut(&mut s).durable_key = "step".into();
         s.resources[0].durable_key = "machine".into();
-        s.resource_groups[0].durable_key = "pool".into();
+        s.resource_groups[0].durable_key = "group".into();
         let view = validate(&s)?;
         let op = key("A", "cut");
         assert_eq!(order_sort_key(&view, &op.order_ref), "order");
@@ -1496,13 +1493,13 @@ mod tests {
             target_sort_key(&view, &LoadTarget::Resource(id("saw"))),
             (0, "machine", vec![])
         );
-        let pool = LoadTarget::Pool {
+        let group = LoadTarget::Group {
             group_id: id("shop"),
             required_capabilities: vec![id("cap1"), id("cap2")],
         };
         assert_eq!(
-            target_sort_key(&view, &pool),
-            (1, "pool", vec!["drill", "weld"])
+            target_sort_key(&view, &group),
+            (1, "group", vec!["drill", "weld"])
         );
         Ok(())
     }

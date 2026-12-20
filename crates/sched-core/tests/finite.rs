@@ -1,4 +1,4 @@
-//! Milestone 2 dispatch, pins and independent verifier regressions.
+//! Milestone 2 placement, locks and independent verifier regressions.
 mod common;
 
 use common::{checked, keys::check_shuffle_and_replacement};
@@ -7,21 +7,21 @@ use sched_core::fixture::{SnapshotBuilder, frozen, in_progress, op_key, operatio
 use sched_core::{
     BookingPhase::{self, Run, Setup},
     CapacityMode::{Finite, Infinite},
-    Direction,
-    DispatchPolicy::{self, CriticalRatio, Edd, PriorityEdd},
-    EdgeLag,
+    Direction, EdgeLag,
     ExceptionType::{
-        self, CapacityConstrained, CapacityOverload, InsufficientLeadTime, LateFinish,
-        MaterialDelayed, MaterialUnavailable, NoQualifiedResource, OverdueStart, PinnedLate,
-        PinnedMaterialViolation, PinnedOverlap, PinnedPrecedenceViolation, PredecessorDelayed,
-        PredecessorUnscheduled, UnschedulableWindow,
+        self, CapacityConstrained, CapacityOverload, InsufficientLeadTime, LateFinish, LockedLate,
+        LockedMaterialViolation, LockedOverlap, LockedPrecedenceViolation, MaterialDelayed,
+        MaterialUnavailable, NoFitInHorizon, NoQualifiedResource, PastDueStart, PredecessorDelayed,
+        PredecessorUnscheduled,
     },
-    ExtKey, LoadTarget,
+    ExtKey, LoadTarget, LockedState,
     MaterialConstraintMode::{Off, On},
     MaterialStatus, OpKey,
-    OperationScheduleStatus::{self, Pinned, Scheduled, Unscheduled},
-    OrderRef, PinnedState, ResourceBooking, ResourceLoadBucket, ResourceSelector, RunDuration,
-    SchedError, SchedException, SchedOperation, SchedTime, SchedulingResult, SchedulingSnapshot,
+    OperationScheduleStatus::{self, Locked, Scheduled, Unscheduled},
+    OrderRef,
+    PriorityPolicy::{self, CriticalRatio, Edd, PriorityEdd},
+    ResourceBooking, ResourceLoadBucket, ResourceSelector, RunDuration, SchedError,
+    SchedExceptionMessage, SchedOperation, SchedTime, SchedulingResult, SchedulingSnapshot,
     schedule, verify_schedule,
 };
 
@@ -37,7 +37,7 @@ fn machine(name: &str) -> ResourceSelector {
     ResourceSelector::Specific(id(name))
 }
 
-fn shop(policy: DispatchPolicy) -> SnapshotBuilder {
+fn shop(policy: PriorityPolicy) -> SnapshotBuilder {
     let mut b = SnapshotBuilder::default();
     b.config(Direction::Forward, Off, 20);
     b.finite(policy);
@@ -55,9 +55,9 @@ fn key(name: &str) -> OpKey {
     op_key(&OrderRef::WhatIf(id(name)), name)
 }
 
-fn pin(name: &str, start: i64, end: i64) -> SchedOperation {
+fn lock(name: &str, start: i64, end: i64) -> SchedOperation {
     let mut op = work(name, 1);
-    op.pin = Some(frozen(&id("M"), &[(Run, start, end)]));
+    op.lock = Some(frozen(&id("M"), &[(Run, start, end)]));
     op
 }
 
@@ -82,10 +82,10 @@ fn assert_plan(result: &SchedulingResult, rows: &[Outcome<'_>], reports: &[Repor
         assert_eq!(
             (
                 op.status,
-                op.scheduled_start_s,
-                op.scheduled_end_s,
-                op.tardiness_seconds,
-                op.blocking_reason
+                op.scheduled_start_at,
+                op.scheduled_end_at,
+                op.late_s,
+                op.status_reason
             ),
             (
                 status,
@@ -103,12 +103,12 @@ fn assert_plan(result: &SchedulingResult, rows: &[Outcome<'_>], reports: &[Repor
         "{:?}",
         result.exceptions
     );
-    for (e, (kind, name, target, time)) in result.exceptions.iter().zip(reports) {
-        assert_eq!(e.exception_type, *kind);
+    for (e, (exception_type, name, target, time)) in result.exceptions.iter().zip(reports) {
+        assert_eq!(e.exception_type, *exception_type);
         assert_eq!(e.op_key, name.map(key));
         assert_eq!(e.order_ref, name.map(|n| key(n).order_ref));
         assert_eq!(&e.target, target);
-        assert_eq!(e.timestamp_s, time.map(SchedTime));
+        assert_eq!(e.occur_at, time.map(SchedTime));
     }
 }
 
@@ -119,8 +119,8 @@ fn assert_bookings(result: &SchedulingResult, segments: &[(&str, &str, BookingPh
             op_key: key(name),
             target: resource(m),
             phase,
-            start_s: SchedTime(start),
-            end_s: SchedTime(end),
+            start_at: SchedTime(start),
+            end_at: SchedTime(end),
             quantity: 1,
             req_line_number: 1,
         })
@@ -128,7 +128,7 @@ fn assert_bookings(result: &SchedulingResult, segments: &[(&str, &str, BookingPh
     assert_eq!(result.bookings, expected);
 }
 
-fn policies(policy: DispatchPolicy) -> SchedulingSnapshot {
+fn policies(policy: PriorityPolicy) -> SchedulingSnapshot {
     let mut b = shop(policy);
     b.order("A", 10, [work("A", 6)]);
     b.order("B", 8, [work("B", 4)]);
@@ -154,7 +154,7 @@ fn edd_picks_the_earlier_due_date() -> Result<(), SchedError> {
 }
 
 #[test]
-fn priority_and_critical_ratio_delay_b_by_two_seconds() -> Result<(), SchedError> {
+fn priority_and_critical_ratio_delay_b_by_two_s() -> Result<(), SchedError> {
     // 5 < 9 and 10/6 < 8/4. B alone would finish at 4, before its due time of 8.
     for policy in [PriorityEdd, CriticalRatio] {
         let r = checked(&policies(policy))?;
@@ -178,7 +178,7 @@ fn priority_and_critical_ratio_delay_b_by_two_seconds() -> Result<(), SchedError
 fn critical_ratio_counts_setup_and_later_operations() -> Result<(), SchedError> {
     let mut b = shop(CriticalRatio);
     let mut first = work("cut", 1);
-    first.base_setup_seconds = 2;
+    first.base_setup_s = 2;
     let mut second = work("finish", 7);
     second.line_number = 2;
     let a = b.order("A", 18, [first, second]);
@@ -195,10 +195,14 @@ fn critical_ratio_counts_setup_and_later_operations() -> Result<(), SchedError> 
         .iter()
         .map(|op| {
             assert_eq!(
-                (op.status, op.tardiness_seconds, op.blocking_reason),
+                (op.status, op.late_s, op.status_reason),
                 (Scheduled, 0, None)
             );
-            (op.op_key.clone(), op.scheduled_start_s, op.scheduled_end_s)
+            (
+                op.op_key.clone(),
+                op.scheduled_start_at,
+                op.scheduled_end_at,
+            )
         })
         .collect();
     assert_eq!(
@@ -218,7 +222,7 @@ fn critical_ratio_counts_setup_and_later_operations() -> Result<(), SchedError> 
         .iter()
         .map(|b| {
             assert_eq!(b.target, resource("M"));
-            (b.op_key.op_id.0.as_str(), b.phase, b.start_s.0, b.end_s.0)
+            (b.op_key.op_id.0.as_str(), b.phase, b.start_at.0, b.end_at.0)
         })
         .collect();
     assert_eq!(
@@ -234,19 +238,19 @@ fn critical_ratio_counts_setup_and_later_operations() -> Result<(), SchedError> 
 }
 
 #[test]
-fn gap_before_a_pin_must_fit_the_whole_operation() -> Result<(), SchedError> {
+fn gap_before_a_lock_must_fit_the_whole_operation() -> Result<(), SchedError> {
     for (duration, split, start, end) in [(4, true, 0, 4), (6, false, 9, 15), (6, true, 9, 15)] {
         let mut b = shop(Edd);
         let mut a = work("A", duration);
         a.run_interruptible = split;
         b.order("A", 20, [a]);
-        b.order("P", 20, [pin("P", 5, 9)]);
+        b.order("P", 20, [lock("P", 5, 9)]);
         let r = checked(&b.build())?;
         assert_plan(
             &r,
             &[
                 ("A", Scheduled, Some((start, end)), 0, None),
-                ("P", Pinned, Some((5, 9)), 0, None),
+                ("P", Locked, Some((5, 9)), 0, None),
             ],
             &[],
         );
@@ -256,10 +260,10 @@ fn gap_before_a_pin_must_fit_the_whole_operation() -> Result<(), SchedError> {
 }
 
 #[test]
-fn frozen_pin_holds_open_time_between_setup_and_run() -> Result<(), SchedError> {
+fn frozen_lock_holds_open_time_between_setup_and_run() -> Result<(), SchedError> {
     let mut b = shop(Edd);
     let mut p = work("P", 3);
-    p.pin = Some(frozen(&id("M"), &[(Setup, 0, 2), (Run, 5, 8)]));
+    p.lock = Some(frozen(&id("M"), &[(Setup, 0, 2), (Run, 5, 8)]));
     b.order("P", 20, [p]);
     b.order("A", 20, [work("A", 3)]);
     let r = checked(&b.build())?;
@@ -267,7 +271,7 @@ fn frozen_pin_holds_open_time_between_setup_and_run() -> Result<(), SchedError> 
         &r,
         &[
             ("A", Scheduled, Some((8, 11)), 0, None),
-            ("P", Pinned, Some((0, 8)), 0, None),
+            ("P", Locked, Some((0, 8)), 0, None),
         ],
         &[],
     );
@@ -289,7 +293,7 @@ fn zero_work_releases_urgent_successor_before_next_pick() -> Result<(), SchedErr
     b.order("Z", 20, [work("Z", 0)]);
     b.order("A", 3, [work("A", 3)]);
     b.edge(key("Z"), key("A"), EdgeLag::WallSeconds(0));
-    // Z is due after B. A can win only if Z is processed before dispatch.
+    // Z is due after B. A can win only if Z is processed before selection.
     let r = checked(&b.build())?;
     assert_plan(
         &r,
@@ -304,16 +308,16 @@ fn zero_work_releases_urgent_successor_before_next_pick() -> Result<(), SchedErr
     Ok(())
 }
 
-fn pool_shop() -> (SnapshotBuilder, ResourceSelector) {
+fn group_shop() -> (SnapshotBuilder, ResourceSelector) {
     let mut b = shop(Edd);
     let n = b.resource("N", &id("open"));
-    let pool = b.pool("pair", &[n, id("M")]);
-    (b, pool)
+    let group = b.group("pair", &[n, id("M")]);
+    (b, group)
 }
 
 #[test]
-fn pool_runs_two_jobs_together_and_reuses_first_member() -> Result<(), SchedError> {
-    let (mut b, pool) = pool_shop();
+fn group_runs_two_jobs_together_and_reuses_first_member() -> Result<(), SchedError> {
+    let (mut b, group) = group_shop();
     for name in ["C", "B", "A"] {
         b.order(
             name,
@@ -321,7 +325,7 @@ fn pool_runs_two_jobs_together_and_reuses_first_member() -> Result<(), SchedErro
             [operation(
                 name,
                 1,
-                pool.clone(),
+                group.clone(),
                 RunDuration::FixedSeconds(4),
             )],
         );
@@ -347,23 +351,23 @@ fn pool_runs_two_jobs_together_and_reuses_first_member() -> Result<(), SchedErro
     );
     assert_eq!(
         r.load_buckets,
-        [("M", 8), ("N", 4)].map(|(name, load_seconds)| ResourceLoadBucket {
+        [("M", 8), ("N", 4)].map(|(name, load_s)| ResourceLoadBucket {
             target: resource(name),
             bucket_id: id("shift"),
-            bucket_start_s: SchedTime(0),
-            bucket_end_s: SchedTime(20),
-            capacity_seconds: 20,
-            load_seconds
+            bucket_start_at: SchedTime(0),
+            bucket_end_at: SchedTime(20),
+            capacity_s: 20,
+            load_s
         })
     );
     Ok(())
 }
 
 #[test]
-fn pool_uses_the_chosen_members_efficiency_for_the_whole_job() -> Result<(), SchedError> {
-    let (mut b, pool) = pool_shop();
-    let mut op = operation("A", 1, pool, RunDuration::RatePerHour(Decimal::from(400)));
-    op.base_setup_seconds = 1;
+fn group_uses_the_chosen_members_efficiency_for_the_whole_job() -> Result<(), SchedError> {
+    let (mut b, group) = group_shop();
+    let mut op = operation("A", 1, group, RunDuration::RatePerHour(Decimal::from(400)));
+    op.base_setup_s = 1;
     op.setup_family_id = Some(id("blue"));
     b.order("A", 6, [op]);
     let mut s = b.build();
@@ -372,10 +376,7 @@ fn pool_uses_the_chosen_members_efficiency_for_the_whole_job() -> Result<(), Sch
     // M needs 9 run seconds. N needs ceil(3600/800) = 5 plus the base setup.
     let r = checked(&s)?;
     assert_plan(&r, &[("A", Scheduled, Some((0, 6)), 0, None)], &[]);
-    assert_eq!(
-        (r.operations[0].setup_seconds, r.operations[0].run_seconds),
-        (1, 5)
-    );
+    assert_eq!((r.operations[0].setup_s, r.operations[0].run_s), (1, 5));
     assert_bookings(&r, &[("A", "N", Setup, 0, 1), ("A", "N", Run, 1, 6)]);
     Ok(())
 }
@@ -387,7 +388,7 @@ fn setup_holds_open_shift_tail_until_run() -> Result<(), SchedError> {
     let cal = b.calendar("split", &[(0, 4), (7, 20)]);
     b.resource("M", &cal);
     let mut a = work("A", 5);
-    a.base_setup_seconds = 2;
+    a.base_setup_s = 2;
     a.run_interruptible = false;
     b.order("A", 12, [a]);
     b.order("B", 20, [work("B", 2)]);
@@ -410,41 +411,41 @@ fn setup_holds_open_shift_tail_until_run() -> Result<(), SchedError> {
             ("B", "M", Run, 12, 14),
         ],
     );
-    r.operations[1].scheduled_start_s = Some(SchedTime(2));
-    r.operations[1].scheduled_end_s = Some(SchedTime(4));
-    r.bookings[2].start_s = SchedTime(2);
-    r.bookings[2].end_s = SchedTime(4);
+    r.operations[1].scheduled_start_at = Some(SchedTime(2));
+    r.operations[1].scheduled_end_at = Some(SchedTime(4));
+    r.bookings[2].start_at = SchedTime(2);
+    r.bookings[2].end_at = SchedTime(4);
     assert!(matches!(verify_schedule(&s, &r), Err(e) if e.is_concurrency_violation()));
     Ok(())
 }
 
-fn reject_without(s: &SchedulingSnapshot, r: &SchedulingResult, kind: ExceptionType) {
+fn reject_without(s: &SchedulingSnapshot, r: &SchedulingResult, exception_type: ExceptionType) {
     let mut removed = false;
     for (i, event) in r.exceptions.iter().enumerate() {
-        if event.exception_type != kind {
+        if event.exception_type != exception_type {
             continue;
         }
         let mut changed = r.clone();
         changed.exceptions.remove(i);
         let check = verify_schedule(s, &changed);
-        if kind == PinnedOverlap && s.config.capacity_mode == Finite {
+        if exception_type == LockedOverlap && s.config.capacity_mode == Finite {
             assert!(
                 matches!(&check, Err(e) if e.is_concurrency_violation()),
-                "{kind:?}: {check:?}"
+                "{exception_type:?}: {check:?}"
             );
         } else {
             assert!(
                 matches!(&check, Err(e) if e.is_missing_exception()),
-                "{kind:?}: {check:?}"
+                "{exception_type:?}: {check:?}"
             );
         }
         removed = true;
     }
-    assert!(removed, "no {kind:?} to remove");
+    assert!(removed, "no {exception_type:?} to remove");
 }
 
 #[test]
-fn overdue_predecessor_and_unknown_material_cannot_move_a_pin() -> Result<(), SchedError> {
+fn past_due_predecessor_and_unknown_material_cannot_move_a_lock() -> Result<(), SchedError> {
     let mut b = shop(Edd);
     b.config(Direction::Forward, On, 20);
     let n = b.resource("N", &id("open"));
@@ -454,10 +455,10 @@ fn overdue_predecessor_and_unknown_material_cannot_move_a_pin() -> Result<(), Sc
         ResourceSelector::Specific(n),
         RunDuration::FixedSeconds(6),
     );
-    a.prior_planned_start_s = Some(SchedTime(-2));
+    a.prior_planned_start_at = Some(SchedTime(-2));
     b.order("A", 20, [a]);
-    let mut p = pin("P", 4, 7);
-    p.prior_planned_start_s = Some(SchedTime(-3));
+    let mut p = lock("P", 4, 7);
+    p.prior_planned_start_at = Some(SchedTime(-3));
     p.material_status = MaterialStatus::UnknownBlocked;
     b.order("P", 20, [p]);
     b.order("S", 20, [work("S", 2)]);
@@ -470,14 +471,14 @@ fn overdue_predecessor_and_unknown_material_cannot_move_a_pin() -> Result<(), Sc
         &r,
         &[
             ("A", Scheduled, Some((0, 6)), 2, Some(InsufficientLeadTime)),
-            ("P", Pinned, Some((4, 7)), 0, None),
+            ("P", Locked, Some((4, 7)), 0, None),
             ("S", Scheduled, Some((7, 9)), 0, None),
         ],
         &[
-            (OverdueStart, Some("A"), None, Some(-2)),
+            (PastDueStart, Some("A"), None, Some(-2)),
             (InsufficientLeadTime, Some("A"), None, Some(6)),
-            (PinnedPrecedenceViolation, Some("P"), None, Some(4)),
-            (PinnedMaterialViolation, Some("P"), None, Some(4)),
+            (LockedPrecedenceViolation, Some("P"), None, Some(4)),
+            (LockedMaterialViolation, Some("P"), None, Some(4)),
         ],
     );
     assert_bookings(
@@ -488,19 +489,19 @@ fn overdue_predecessor_and_unknown_material_cannot_move_a_pin() -> Result<(), Sc
             ("S", "M", Run, 7, 9),
         ],
     );
-    reject_without(&s, &r, PinnedPrecedenceViolation);
-    reject_without(&s, &r, PinnedMaterialViolation);
+    reject_without(&s, &r, LockedPrecedenceViolation);
+    reject_without(&s, &r, LockedMaterialViolation);
     Ok(())
 }
 
 #[test]
-fn a_pin_stops_unscheduled_propagation() -> Result<(), SchedError> {
+fn a_lock_stops_unscheduled_propagation() -> Result<(), SchedError> {
     let mut b = shop(Edd);
     b.config(Direction::Forward, On, 20);
     let mut a = work("A", 3);
     a.material_status = MaterialStatus::UnknownBlocked;
     b.order("A", 20, [a]);
-    let mut p = pin("P", 4, 7);
+    let mut p = lock("P", 4, 7);
     p.material_status = MaterialStatus::ReadyAt(SchedTime(5));
     b.order("P", 20, [p]);
     b.order("S", 20, [work("S", 2)]);
@@ -511,13 +512,13 @@ fn a_pin_stops_unscheduled_propagation() -> Result<(), SchedError> {
         &r,
         &[
             ("A", Unscheduled, None, 0, Some(MaterialUnavailable)),
-            ("P", Pinned, Some((4, 7)), 0, None),
+            ("P", Locked, Some((4, 7)), 0, None),
             ("S", Scheduled, Some((8, 10)), 0, None),
         ],
         &[
             (MaterialUnavailable, Some("A"), None, None),
-            (PinnedPrecedenceViolation, Some("P"), None, Some(4)),
-            (PinnedMaterialViolation, Some("P"), None, Some(4)),
+            (LockedPrecedenceViolation, Some("P"), None, Some(4)),
+            (LockedMaterialViolation, Some("P"), None, Some(4)),
         ],
     );
     assert_bookings(&r, &[("P", "M", Run, 4, 7), ("S", "M", Run, 8, 10)]);
@@ -525,28 +526,28 @@ fn a_pin_stops_unscheduled_propagation() -> Result<(), SchedError> {
 }
 
 #[test]
-fn overlapping_pins_report_first_nonnegative_overlap_on_both_sides() -> Result<(), SchedError> {
+fn overlapping_locks_report_first_nonnegative_overlap_on_both_sides() -> Result<(), SchedError> {
     for mode in [Infinite, Finite] {
         for (start, overlap) in [(-2, 0), (2, 2)] {
             let mut b = shop(Edd);
-            b.order("A", 20, [pin("A", -4, 4)]);
-            b.order("B", 20, [pin("B", start, 6)]);
+            b.order("A", 20, [lock("A", -4, 4)]);
+            b.order("B", 20, [lock("B", start, 6)]);
             let mut s = b.build();
             s.config.capacity_mode = mode;
             let r = checked(&s)?;
             assert_plan(
                 &r,
                 &[
-                    ("A", Pinned, Some((-4, 4)), 0, None),
-                    ("B", Pinned, Some((start, 6)), 0, None),
+                    ("A", Locked, Some((-4, 4)), 0, None),
+                    ("B", Locked, Some((start, 6)), 0, None),
                 ],
                 &[
-                    (PinnedOverlap, Some("A"), Some(resource("M")), Some(overlap)),
-                    (PinnedOverlap, Some("B"), Some(resource("M")), Some(overlap)),
+                    (LockedOverlap, Some("A"), Some(resource("M")), Some(overlap)),
+                    (LockedOverlap, Some("B"), Some(resource("M")), Some(overlap)),
                 ],
             );
             assert_bookings(&r, &[("A", "M", Run, -4, 4), ("B", "M", Run, start, 6)]);
-            reject_without(&s, &r, PinnedOverlap);
+            reject_without(&s, &r, LockedOverlap);
         }
     }
     Ok(())
@@ -560,38 +561,35 @@ fn non_interruptible_remaining_work_crosses_shift_end() -> Result<(), SchedError
     let m = b.resource("M", &cal);
     let mut p = work("P", 5);
     p.run_interruptible = false;
-    p.base_setup_seconds = 4;
+    p.base_setup_s = 4;
     // Two setup seconds already done. The run starts at 2 and continues past 3.
     let mut wip = in_progress(&m, -2, 0);
-    if let PinnedState::InProgress {
+    if let LockedState::InProgress {
         setup_complete,
-        elapsed_setup_seconds,
+        elapsed_setup_s,
         ..
     } = &mut wip
     {
         *setup_complete = false;
-        *elapsed_setup_seconds = 2;
+        *elapsed_setup_s = 2;
     }
-    p.pin = Some(wip);
+    p.lock = Some(wip);
     b.order("P", 20, [p]);
     let r = checked(&b.build())?;
-    assert_plan(&r, &[("P", Pinned, Some((-2, 7)), 0, None)], &[]);
-    assert_eq!(
-        (r.operations[0].setup_seconds, r.operations[0].run_seconds),
-        (2, 5)
-    );
+    assert_plan(&r, &[("P", Locked, Some((-2, 7)), 0, None)], &[]);
+    assert_eq!((r.operations[0].setup_s, r.operations[0].run_s), (2, 5));
     assert_bookings(&r, &[("P", "M", Setup, 0, 2), ("P", "M", Run, 2, 7)]);
     Ok(())
 }
 
 #[test]
-fn interruptible_pool_wip_uses_assigned_member_across_a_break() -> Result<(), SchedError> {
+fn interruptible_group_wip_uses_assigned_member_across_a_break() -> Result<(), SchedError> {
     let mut b = shop(Edd);
     let cal = b.calendar("split", &[(0, 2), (5, 20)]);
     let n = b.resource("N", &cal);
-    let pool = b.pool("pair", &[id("M"), n.clone()]);
-    let mut p = operation("P", 1, pool, RunDuration::RatePerHour(Decimal::from(400)));
-    p.pin = Some(in_progress(&n, -1, 1));
+    let group = b.group("pair", &[id("M"), n.clone()]);
+    let mut p = operation("P", 1, group, RunDuration::RatePerHour(Decimal::from(400)));
+    p.lock = Some(in_progress(&n, -1, 1));
     b.order("P", 20, [p]);
     let mut s = b.build();
     s.resources[1].efficiency_factor = Decimal::from(2);
@@ -605,24 +603,21 @@ fn interruptible_pool_wip_uses_assigned_member_across_a_break() -> Result<(), Sc
         s.config.capacity_mode = mode;
         s.config.direction = direction;
         let r = checked(&s)?;
-        assert_plan(&r, &[("P", Pinned, Some((-1, 8)), 0, None)], &[]);
-        assert_eq!(
-            (r.operations[0].setup_seconds, r.operations[0].run_seconds),
-            (0, 5)
-        );
+        assert_plan(&r, &[("P", Locked, Some((-1, 8)), 0, None)], &[]);
+        assert_eq!((r.operations[0].setup_s, r.operations[0].run_s), (0, 5));
         assert_bookings(&r, &[("P", "N", Run, 0, 2), ("P", "N", Run, 5, 8)]);
     }
     Ok(())
 }
 
-fn horizon_case(end: i64, pin: PinnedState) -> SchedulingSnapshot {
+fn horizon_case(end: i64, lock: LockedState) -> SchedulingSnapshot {
     let mut b = SnapshotBuilder::default();
     b.finite(Edd);
     b.config(Direction::Forward, Off, end);
     let cal = b.calendar("open", &[(0, end)]);
     b.resource("M", &cal);
     let mut p = work("P", 13);
-    p.pin = Some(pin);
+    p.lock = Some(lock);
     b.order("P", 11, [p]);
     let mut s = b.build();
     s.orders[0].durable_key = "batch".into();
@@ -631,26 +626,23 @@ fn horizon_case(end: i64, pin: PinnedState) -> SchedulingSnapshot {
 }
 
 #[test]
-fn eleven_remaining_seconds_fit_exactly_at_eleven() -> Result<(), SchedError> {
+fn eleven_remaining_s_fit_exactly_at_eleven() -> Result<(), SchedError> {
     let r = checked(&horizon_case(11, in_progress(&id("M"), -2, 2)))?;
-    assert_plan(&r, &[("P", Pinned, Some((-2, 11)), 0, None)], &[]);
-    assert_eq!(
-        (r.operations[0].setup_seconds, r.operations[0].run_seconds),
-        (0, 11)
-    );
+    assert_plan(&r, &[("P", Locked, Some((-2, 11)), 0, None)], &[]);
+    assert_eq!((r.operations[0].setup_s, r.operations[0].run_s), (0, 11));
     assert_bookings(&r, &[("P", "M", Run, 0, 11)]);
     Ok(())
 }
 
 #[test]
-fn a_pin_one_second_beyond_the_horizon_is_rejected() {
-    for pin in [
+fn a_lock_one_second_beyond_the_horizon_is_rejected() {
+    for lock in [
         in_progress(&id("M"), -2, 2),
         frozen(&id("M"), &[(Run, 0, 11)]),
     ] {
-        let s = horizon_case(10, pin);
+        let s = horizon_case(10, lock);
         let Err(e) = schedule(&s) else {
-            unreachable!("pin shortened to fit")
+            unreachable!("lock shortened to fit")
         };
         assert!(e.is_invalid_snapshot(), "{e}");
         let message = e.to_string();
@@ -673,10 +665,10 @@ fn a_pin_one_second_beyond_the_horizon_is_rejected() {
 }
 
 #[test]
-fn late_pin_delays_its_successor_in_both_modes() -> Result<(), SchedError> {
+fn late_lock_delays_its_successor_in_both_modes() -> Result<(), SchedError> {
     for mode in [Infinite, Finite] {
         let mut b = shop(Edd);
-        b.order("P", 5, [pin("P", 3, 10)]);
+        b.order("P", 5, [lock("P", 3, 10)]);
         b.order("S", 11, [work("S", 2)]);
         b.edge(key("P"), key("S"), EdgeLag::WallSeconds(0));
         let mut s = b.build();
@@ -687,44 +679,44 @@ fn late_pin_delays_its_successor_in_both_modes() -> Result<(), SchedError> {
         assert_plan(
             &r,
             &[
-                ("P", Pinned, Some((3, 10)), 5, Some(PinnedLate)),
+                ("P", Locked, Some((3, 10)), 5, Some(LockedLate)),
                 ("S", Scheduled, Some((10, 12)), 1, Some(PredecessorDelayed)),
             ],
             &[
                 (PredecessorDelayed, Some("S"), None, Some(12)),
-                (PinnedLate, Some("P"), None, Some(10)),
+                (LockedLate, Some("P"), None, Some(10)),
                 (LateFinish, Some("P"), None, Some(10)),
                 (LateFinish, Some("S"), None, Some(12)),
             ],
         );
         assert_bookings(&r, &[("P", "M", Run, 3, 10), ("S", "M", Run, 10, 12)]);
-        reject_without(&s, &r, PinnedLate);
+        reject_without(&s, &r, LockedLate);
         // Removing the reason as well cannot hide lateness below the order bound.
         let mut hidden = r.clone();
-        hidden.operations[0].blocking_reason = None;
-        hidden.operations[0].tardiness_seconds = 0;
-        hidden.exceptions.retain(|e| e.exception_type != PinnedLate);
+        hidden.operations[0].status_reason = None;
+        hidden.operations[0].late_s = 0;
+        hidden.exceptions.retain(|e| e.exception_type != LockedLate);
         assert!(matches!(verify_schedule(&s, &hidden), Err(e) if e.is_invalid_result()));
     }
     Ok(())
 }
 
 #[test]
-fn on_time_pin_cannot_fix_insufficient_lead_time() -> Result<(), SchedError> {
+fn on_time_lock_cannot_fix_insufficient_lead_time() -> Result<(), SchedError> {
     for mode in [Infinite, Finite] {
         let mut b = shop(Edd);
-        b.order("P", 5, [pin("P", 3, 5)]);
+        b.order("P", 5, [lock("P", 3, 5)]);
         b.order("S", 11, [work("S", 2)]);
         b.edge(key("P"), key("S"), EdgeLag::WallSeconds(0));
         let mut s = b.build();
         s.config.capacity_mode = mode;
         // Even with P on time, S's release at 10 leaves only one second.
-        s.orders[1].earliest_start_s = Some(SchedTime(10));
+        s.orders[1].earliest_start_at = Some(SchedTime(10));
         let r = checked(&s)?;
         assert_plan(
             &r,
             &[
-                ("P", Pinned, Some((3, 5)), 0, None),
+                ("P", Locked, Some((3, 5)), 0, None),
                 (
                     "S",
                     Scheduled,
@@ -788,10 +780,10 @@ fn capacity_delay_propagates_without_a_second_wait() -> Result<(), SchedError> {
 }
 
 #[test]
-fn unscheduled_reasons_follow_precedence_material_pool_then_window() -> Result<(), SchedError> {
+fn unscheduled_reasons_follow_precedence_material_group_then_window() -> Result<(), SchedError> {
     let mut b = shop(Edd);
     b.config(Direction::Forward, On, 20);
-    let empty = b.pool("empty", &[]);
+    let empty = b.group("empty", &[]);
     for name in ["A", "B", "C"] {
         let mut op = operation(name, 1, empty.clone(), RunDuration::FixedSeconds(3));
         if name != "C" {
@@ -801,7 +793,7 @@ fn unscheduled_reasons_follow_precedence_material_pool_then_window() -> Result<(
     }
     b.edge(key("A"), key("B"), EdgeLag::WallSeconds(0));
     b.order("D", 20, [work("D", 6)]);
-    b.order("P", 20, [pin("P", 5, 16)]);
+    b.order("P", 20, [lock("P", 5, 16)]);
     // Neither [0,5) nor [16,20) holds D, even though the calendar alone fits it.
     let r = checked(&b.build())?;
     assert_plan(
@@ -810,8 +802,8 @@ fn unscheduled_reasons_follow_precedence_material_pool_then_window() -> Result<(
             ("A", Unscheduled, None, 0, Some(MaterialUnavailable)),
             ("B", Unscheduled, None, 0, Some(PredecessorUnscheduled)),
             ("C", Unscheduled, None, 0, Some(NoQualifiedResource)),
-            ("D", Unscheduled, None, 0, Some(UnschedulableWindow)),
-            ("P", Pinned, Some((5, 16)), 0, None),
+            ("D", Unscheduled, None, 0, Some(NoFitInHorizon)),
+            ("P", Locked, Some((5, 16)), 0, None),
         ],
         &[
             (MaterialUnavailable, Some("A"), None, None),
@@ -819,21 +811,18 @@ fn unscheduled_reasons_follow_precedence_material_pool_then_window() -> Result<(
             (
                 NoQualifiedResource,
                 Some("C"),
-                Some(LoadTarget::Pool {
+                Some(LoadTarget::Group {
                     group_id: id("empty"),
                     required_capabilities: vec![],
                 }),
                 None,
             ),
-            (UnschedulableWindow, Some("D"), None, None),
+            (NoFitInHorizon, Some("D"), None, None),
         ],
     );
     assert_bookings(&r, &[("P", "M", Run, 5, 16)]);
     assert_eq!(
-        r.operations
-            .iter()
-            .map(|o| o.run_seconds)
-            .collect::<Vec<_>>(),
+        r.operations.iter().map(|o| o.run_s).collect::<Vec<_>>(),
         [3, 3, 3, 6, 11]
     );
     Ok(())
@@ -841,9 +830,9 @@ fn unscheduled_reasons_follow_precedence_material_pool_then_window() -> Result<(
 
 #[test]
 fn infinite_load_clips_frozen_prefix_but_keeps_concurrent_work() -> Result<(), SchedError> {
-    let (mut b, pool) = pool_shop();
-    let mut p = operation("P", 1, pool, RunDuration::FixedSeconds(1));
-    p.pin = Some(frozen(&id("M"), &[(Setup, -3, 1), (Run, 1, 4)]));
+    let (mut b, group) = group_shop();
+    let mut p = operation("P", 1, group, RunDuration::FixedSeconds(1));
+    p.lock = Some(frozen(&id("M"), &[(Setup, -3, 1), (Run, 1, 4)]));
     b.order("P", 20, [p]);
     b.order("A", 20, [work("A", 3)]);
     b.order("B", 20, [work("B", 2)]);
@@ -856,14 +845,11 @@ fn infinite_load_clips_frozen_prefix_but_keeps_concurrent_work() -> Result<(), S
         &[
             ("A", Scheduled, Some((0, 3)), 0, None),
             ("B", Scheduled, Some((0, 2)), 0, None),
-            ("P", Pinned, Some((-3, 4)), 0, None),
+            ("P", Locked, Some((-3, 4)), 0, None),
         ],
         &[(CapacityOverload, None, Some(resource("M")), Some(-3))],
     );
-    assert_eq!(
-        (r.operations[2].setup_seconds, r.operations[2].run_seconds),
-        (4, 3)
-    );
+    assert_eq!((r.operations[2].setup_s, r.operations[2].run_s), (4, 3));
     assert_bookings(
         &r,
         &[
@@ -879,27 +865,27 @@ fn infinite_load_clips_frozen_prefix_but_keeps_concurrent_work() -> Result<(), S
         [ResourceLoadBucket {
             target: resource("M"),
             bucket_id: id("early"),
-            bucket_start_s: SchedTime(-3),
-            bucket_end_s: SchedTime(5),
-            capacity_seconds: 5,
-            load_seconds: 9
+            bucket_start_at: SchedTime(-3),
+            bucket_end_at: SchedTime(5),
+            capacity_s: 5,
+            load_s: 9
         }]
     );
     Ok(())
 }
 
-fn invalid_pin(pin: PinnedState, selector: ResourceSelector, expected: fn(&SchedError) -> bool) {
-    let (mut b, _) = pool_shop();
+fn invalid_lock(lock: LockedState, selector: ResourceSelector, expected: fn(&SchedError) -> bool) {
+    let (mut b, _) = group_shop();
     b.resource("outside", &id("open"));
     let mut p = operation("P", 1, selector, RunDuration::FixedSeconds(3));
-    p.pin = Some(pin);
+    p.lock = Some(lock);
     b.order("P", 20, [p]);
     let s = b.build();
     let check = schedule(&s);
     assert!(
         matches!(&check, Err(e) if expected(e)),
         "{:?}: {check:?}",
-        s.orders[0].operations[0].pin
+        s.orders[0].operations[0].lock
     );
 }
 
@@ -909,19 +895,19 @@ fn frozen_window_and_bookings_must_agree() {
     let mut wrong_start = frozen(&m, &[(Run, 1, 4)]);
     let mut wrong_end = wrong_start.clone();
     let mut wrong_quantity = wrong_start.clone();
-    if let PinnedState::FrozenSchedule { start_s, .. } = &mut wrong_start {
-        *start_s = SchedTime(0);
+    if let LockedState::FrozenSchedule { start_at, .. } = &mut wrong_start {
+        *start_at = SchedTime(0);
     }
-    if let PinnedState::FrozenSchedule { end_s, .. } = &mut wrong_end {
-        *end_s = SchedTime(5);
+    if let LockedState::FrozenSchedule { end_at, .. } = &mut wrong_end {
+        *end_at = SchedTime(5);
     }
-    if let PinnedState::FrozenSchedule { bookings, .. } = &mut wrong_quantity {
+    if let LockedState::FrozenSchedule { bookings, .. } = &mut wrong_quantity {
         bookings[0].quantity = 2;
     }
-    for pin in [
-        PinnedState::FrozenSchedule {
-            start_s: SchedTime(1),
-            end_s: SchedTime(4),
+    for lock in [
+        LockedState::FrozenSchedule {
+            start_at: SchedTime(1),
+            end_at: SchedTime(4),
             bookings: vec![],
         },
         frozen(&m, &[(Run, -4, 0)]),
@@ -933,52 +919,52 @@ fn frozen_window_and_bookings_must_agree() {
         wrong_end,
         wrong_quantity,
     ] {
-        invalid_pin(pin, machine("M"), SchedError::is_invalid_snapshot);
+        invalid_lock(lock, machine("M"), SchedError::is_invalid_snapshot);
     }
 }
 
 #[test]
-fn pins_require_known_lines_and_resources() {
+fn locks_require_known_lines_and_resources() {
     for missing_line in [true, false] {
         let mut freeze = frozen(&id("M"), &[(Run, 1, 4)]);
         let mut wip = in_progress(&id("M"), -1, 1);
-        if let PinnedState::FrozenSchedule { bookings, .. } = &mut freeze {
+        if let LockedState::FrozenSchedule { bookings, .. } = &mut freeze {
             if missing_line {
                 bookings[0].req_line_number = 2;
             } else {
                 bookings[0].resource_id = id("missing");
             }
         }
-        if let PinnedState::InProgress { assignments, .. } = &mut wip {
+        if let LockedState::InProgress { assignments, .. } = &mut wip {
             if missing_line {
                 assignments[0].req_line_number = 2;
             } else {
                 assignments[0].resource_id = id("missing");
             }
         }
-        for pin in [freeze, wip] {
-            invalid_pin(pin, machine("M"), SchedError::is_missing_reference);
+        for lock in [freeze, wip] {
+            invalid_lock(lock, machine("M"), SchedError::is_missing_reference);
         }
     }
 }
 
 #[test]
-fn pins_require_one_eligible_resource() {
-    let pool = ResourceSelector::Pool {
+fn locks_require_one_eligible_resource() {
+    let group = ResourceSelector::Group {
         group_id: id("pair"),
         required_capabilities: vec![],
     };
     let mut mixed = frozen(&id("M"), &[(Setup, 1, 2), (Run, 2, 4)]);
-    if let PinnedState::FrozenSchedule { bookings, .. } = &mut mixed {
+    if let LockedState::FrozenSchedule { bookings, .. } = &mut mixed {
         bookings[1].resource_id = id("N");
     }
-    invalid_pin(mixed, pool.clone(), SchedError::is_invalid_snapshot);
-    for selector in [machine("M"), pool] {
-        for pin in [
+    invalid_lock(mixed, group.clone(), SchedError::is_invalid_snapshot);
+    for selector in [machine("M"), group] {
+        for lock in [
             frozen(&id("outside"), &[(Run, 1, 4)]),
             in_progress(&id("outside"), -1, 1),
         ] {
-            invalid_pin(pin, selector.clone(), SchedError::is_invalid_snapshot);
+            invalid_lock(lock, selector.clone(), SchedError::is_invalid_snapshot);
         }
     }
 }
@@ -987,90 +973,90 @@ fn pins_require_one_eligible_resource() {
 fn in_progress_requires_one_assignment_and_nonfuture_start() {
     let mut none = in_progress(&id("M"), -1, 1);
     let mut two = none.clone();
-    if let PinnedState::InProgress { assignments, .. } = &mut none {
+    if let LockedState::InProgress { assignments, .. } = &mut none {
         assignments.clear();
     }
-    if let PinnedState::InProgress { assignments, .. } = &mut two {
+    if let LockedState::InProgress { assignments, .. } = &mut two {
         assignments.push(assignments[0].clone());
     }
-    for pin in [none, two, in_progress(&id("M"), 1, 0)] {
-        invalid_pin(pin, machine("M"), SchedError::is_invalid_snapshot);
+    for lock in [none, two, in_progress(&id("M"), 1, 0)] {
+        invalid_lock(lock, machine("M"), SchedError::is_invalid_snapshot);
     }
 }
 
 #[test]
-fn verifier_rejects_overlapping_non_pinned_jobs() -> Result<(), SchedError> {
+fn verifier_rejects_overlapping_unlocked_jobs() -> Result<(), SchedError> {
     let s = policies(Edd);
     let mut r = checked(&s)?;
     // A still runs six seconds and is on time, but collides with B over [3,4).
-    r.operations[0].scheduled_start_s = Some(SchedTime(3));
-    r.operations[0].scheduled_end_s = Some(SchedTime(9));
-    r.bookings[0].start_s = SchedTime(3);
-    r.bookings[0].end_s = SchedTime(9);
+    r.operations[0].scheduled_start_at = Some(SchedTime(3));
+    r.operations[0].scheduled_end_at = Some(SchedTime(9));
+    r.bookings[0].start_at = SchedTime(3);
+    r.bookings[0].end_at = SchedTime(9);
     assert!(matches!(verify_schedule(&s, &r), Err(e) if e.is_concurrency_violation()));
     Ok(())
 }
 
 #[test]
-fn verifier_rejects_a_moved_pin_and_changed_frozen_segmentation() -> Result<(), SchedError> {
+fn verifier_rejects_a_moved_lock_and_changed_frozen_segmentation() -> Result<(), SchedError> {
     let mut b = shop(Edd);
-    b.order("P", 20, [pin("P", 1, 5)]);
+    b.order("P", 20, [lock("P", 1, 5)]);
     let s = b.build();
     let mut r = checked(&s)?;
     let mut moved = r.clone();
-    moved.operations[0].scheduled_start_s = Some(SchedTime(2));
-    moved.operations[0].scheduled_end_s = Some(SchedTime(6));
-    moved.bookings[0].start_s = SchedTime(2);
-    moved.bookings[0].end_s = SchedTime(6);
-    assert!(matches!(verify_schedule(&s, &moved), Err(e) if e.is_pin_violation()));
+    moved.operations[0].scheduled_start_at = Some(SchedTime(2));
+    moved.operations[0].scheduled_end_at = Some(SchedTime(6));
+    moved.bookings[0].start_at = SchedTime(2);
+    moved.bookings[0].end_at = SchedTime(6);
+    assert!(matches!(verify_schedule(&s, &moved), Err(e) if e.is_lock_violation()));
     // Same union and duration, but a frozen booking must survive unchanged.
     r.bookings.push(r.bookings[0].clone());
-    r.bookings[0].end_s = SchedTime(3);
-    r.bookings[1].start_s = SchedTime(3);
-    assert!(matches!(verify_schedule(&s, &r), Err(e) if e.is_pin_violation()));
+    r.bookings[0].end_at = SchedTime(3);
+    r.bookings[1].start_at = SchedTime(3);
+    assert!(matches!(verify_schedule(&s, &r), Err(e) if e.is_lock_violation()));
     Ok(())
 }
 
 #[test]
-fn verifier_rejects_spurious_pin_exceptions() -> Result<(), SchedError> {
+fn verifier_rejects_spurious_lock_exceptions() -> Result<(), SchedError> {
     let mut b = shop(Edd);
     b.config(Direction::Forward, On, 20);
-    b.order("P", 20, [pin("P", 1, 5)]);
+    b.order("P", 20, [lock("P", 1, 5)]);
     let s = b.build();
     let r = checked(&s)?;
-    assert_plan(&r, &[("P", Pinned, Some((1, 5)), 0, None)], &[]);
-    for (kind, target, t) in [
-        (PinnedOverlap, Some(resource("M")), 1),
-        (PinnedPrecedenceViolation, None, 1),
-        (PinnedMaterialViolation, None, 1),
-        (PinnedLate, None, 5),
+    assert_plan(&r, &[("P", Locked, Some((1, 5)), 0, None)], &[]);
+    for (exception_type, target, t) in [
+        (LockedOverlap, Some(resource("M")), 1),
+        (LockedPrecedenceViolation, None, 1),
+        (LockedMaterialViolation, None, 1),
+        (LockedLate, None, 5),
     ] {
         let mut changed = r.clone();
-        changed.exceptions.push(SchedException {
-            exception_type: kind,
+        changed.exceptions.push(SchedExceptionMessage {
+            exception_type,
             order_ref: Some(key("P").order_ref),
             op_key: Some(key("P")),
             target,
-            timestamp_s: Some(SchedTime(t)),
+            occur_at: Some(SchedTime(t)),
             reason: String::new(),
         });
         let check = verify_schedule(&s, &changed);
         assert!(
             matches!(&check, Err(e) if e.is_missing_exception()),
-            "{kind:?}: {check:?}"
+            "{exception_type:?}: {check:?}"
         );
     }
     Ok(())
 }
 
 #[test]
-fn verifier_rejects_outside_pool_booking() -> Result<(), SchedError> {
-    let (mut b, pool) = pool_shop();
+fn verifier_rejects_outside_group_booking() -> Result<(), SchedError> {
+    let (mut b, group) = group_shop();
     b.resource("outside", &id("open"));
     b.order(
         "A",
         20,
-        [operation("A", 1, pool, RunDuration::FixedSeconds(3))],
+        [operation("A", 1, group, RunDuration::FixedSeconds(3))],
     );
     let s = b.build();
     let mut r = checked(&s)?;
@@ -1095,7 +1081,7 @@ fn verifier_rejects_capacity_constrained_in_infinite_mode() -> Result<(), SchedE
             (LateFinish, Some("A"), None, Some(3)),
         ],
     );
-    r.operations[0].blocking_reason = Some(CapacityConstrained);
+    r.operations[0].status_reason = Some(CapacityConstrained);
     r.exceptions[0].exception_type = CapacityConstrained;
     assert!(matches!(verify_schedule(&s, &r), Err(e) if e.is_invalid_result()));
     Ok(())

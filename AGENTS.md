@@ -203,7 +203,7 @@ The repository separates planning, database access, and migrations.
 
 The rule ids refer to the Pragmatic Rust Guidelines.
 
-- An error is a struct with a private kind enum, a `Backtrace`, and `is_*()` helper methods (M-ERRORS-CANONICAL-STRUCTS). `PlanError` follows this rule.
+- An error is a struct with a private enum for the error type, a `Backtrace`, and `is_*()` helper methods (M-ERRORS-CANONICAL-STRUCTS). `PlanError` follows this rule.
 - Bad input is an error. A detected programming bug is a panic with a helpful message (M-PANIC-ON-BUG, M-PANIC-MESSAGE).
 - Use `assert!` with a message for internal invariants. Do not use `unwrap` or `expect` on values that come from input.
 - If the code has no receiver, use a regular function (M-REGULAR-FN).

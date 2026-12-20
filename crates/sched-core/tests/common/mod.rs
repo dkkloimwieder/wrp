@@ -37,12 +37,12 @@ pub fn shuffle(snapshot: &mut SchedulingSnapshot, seed: [u8; 32]) {
     for order in &mut snapshot.orders {
         permute(&mut order.operations, &mut rng);
         for op in &mut order.operations {
-            if let Some(sched_core::PinnedState::FrozenSchedule { bookings, .. }) = &mut op.pin {
+            if let Some(sched_core::LockedState::FrozenSchedule { bookings, .. }) = &mut op.lock {
                 permute(bookings, &mut rng);
             }
             permute(&mut op.requirements, &mut rng);
             for req in &mut op.requirements {
-                if let sched_core::ResourceSelector::Pool {
+                if let sched_core::ResourceSelector::Group {
                     required_capabilities,
                     ..
                 } = &mut req.selector

@@ -3,8 +3,8 @@ mod common;
 use common::{Fixture, SchedFixture, at};
 use rust_decimal::Decimal;
 use sched_core::{
-    Continuity, ExtKey, MaterialStatus, OrderRef, RequirementPhase, ResourceSelector, RunDuration,
-    SchedTime, schedule,
+    AssignmentPolicy, ExtKey, MaterialStatus, OrderRef, RequirementPhase, ResourceSelector,
+    RunDuration, SchedTime, schedule,
 };
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
@@ -46,27 +46,24 @@ async fn default_policy_cuts_rate_and_prefers_group_over_resource(pool: PgPool) 
     let order = &data.snapshot.orders[0];
     assert_eq!(order.durable_key, "work:test-WO");
     assert_eq!(order.priority, 0);
-    assert_eq!(order.earliest_start_s, None);
+    assert_eq!(order.earliest_start_at, None);
     let op = &order.operations[0];
     assert_eq!(op.op_id.0, id.to_string());
     assert_eq!(op.durable_key, "test-WO-10");
-    assert_eq!(op.base_setup_seconds, 3);
+    assert_eq!(op.base_setup_s, 3);
     assert_eq!(
         op.run_duration,
         RunDuration::RatePerHour(Decimal::new(12_345_678, 6))
     );
     assert!(!op.setup_interruptible && op.run_interruptible);
-    assert_eq!(
-        (op.queue_seconds, op.move_seconds, op.wait_seconds),
-        (0, 0, 0)
-    );
+    assert_eq!((op.queue_s, op.move_s, op.wait_s), (0, 0, 0));
     assert_eq!(op.material_status, MaterialStatus::NotRequired);
-    assert_eq!(op.pin, None);
+    assert_eq!(op.lock, None);
     let req = &op.requirements[0];
     assert!(req.is_primary);
     assert_eq!(req.quantity, 1);
     assert_eq!(req.phase, RequirementPhase::SetupAndRun);
-    assert_eq!(req.continuity, Continuity::SameInstance);
+    assert_eq!(req.assignment_policy, AssignmentPolicy::SameResource);
     assert_eq!(
         req.selector,
         ResourceSelector::Specific(ExtKey(r.to_string()))
@@ -76,12 +73,12 @@ async fn default_policy_cuts_rate_and_prefers_group_over_resource(pool: PgPool) 
     sqlx::query("UPDATE work_order_operation SET setup_time = 1.00000000000000000000000000001")
         .execute(&pool)
         .await?;
-    let g = s.group("pool", Some(f.site.work_center)).await?;
+    let g = s.group("group", Some(f.site.work_center)).await?;
     let data = read(&f).await?;
-    assert_eq!(data.snapshot.orders[0].operations[0].base_setup_seconds, 2);
+    assert_eq!(data.snapshot.orders[0].operations[0].base_setup_s, 2);
     assert_eq!(
         data.snapshot.orders[0].operations[0].requirements[0].selector,
-        ResourceSelector::Pool {
+        ResourceSelector::Group {
             group_id: ExtKey(g.to_string()),
             required_capabilities: vec![]
         }
@@ -100,13 +97,13 @@ async fn work_order_replaces_the_whole_bom_policy_and_requirement_set(pool: PgPo
         .execute(&pool)
         .await?;
     sqlx::query("INSERT INTO sched_bom_operation_policy
-        (bom_operation_id, fixed_run_seconds, setup_interruptible, run_interruptible, queue_seconds, move_seconds, wait_seconds)
+        (bom_operation_id, fixed_run_s, setup_interruptible, run_interruptible, queue_s, move_s, wait_s)
         VALUES ($1, 0, true, false, 3, 4, 5)")
         .bind(bom.operation).execute(&pool).await?;
     sqlx::query(
         "INSERT INTO sched_bom_operation_resource_req
-        (id, bom_operation_id, line_number, group_id, is_primary, phase, quantity, continuity)
-        VALUES (uuidv7(), $1, 7, $2, true, 'setup_and_run', 1, 'same_instance'),
+        (id, bom_operation_id, line_number, group_id, is_primary, phase, quantity, assignment_policy)
+        VALUES (uuidv7(), $1, 7, $2, true, 'setup_and_run', 1, 'same_resource'),
                (uuidv7(), $1, 9, $2, false, 'setup_only', 2, 'any_qualified_per_segment')",
     )
     .bind(bom.operation)
@@ -118,19 +115,19 @@ async fn work_order_replaces_the_whole_bom_policy_and_requirement_set(pool: PgPo
     let route = &snap.orders[0].operations[0];
     assert_eq!(route.run_duration, RunDuration::FixedSeconds(0));
     assert!(route.setup_interruptible && !route.run_interruptible);
-    assert_eq!(
-        (route.queue_seconds, route.move_seconds, route.wait_seconds),
-        (3, 4, 5)
-    );
+    assert_eq!((route.queue_s, route.move_s, route.wait_s), (3, 4, 5));
     assert_eq!(route.requirements.len(), 2);
     let secondary = &route.requirements[1];
     assert_eq!((secondary.line_number, secondary.quantity), (9, 2));
     assert_eq!(secondary.phase, RequirementPhase::SetupOnly);
-    assert_eq!(secondary.continuity, Continuity::AnyQualifiedPerSegment);
+    assert_eq!(
+        secondary.assignment_policy,
+        AssignmentPolicy::AnyQualifiedPerSegment
+    );
     assert!(schedule(&snap).is_err_and(|e| e.is_unsupported_feature()));
 
     sqlx::query(
-        "INSERT INTO sched_work_order_operation_policy (work_order_operation_id, wait_seconds)
+        "INSERT INTO sched_work_order_operation_policy (work_order_operation_id, wait_s)
                  VALUES ($1, 8)",
     )
     .bind(op)
@@ -162,14 +159,11 @@ async fn work_order_replaces_the_whole_bom_policy_and_requirement_set(pool: PgPo
         RunDuration::RatePerHour(Decimal::new(12_345_678, 6))
     );
     assert!(!route.setup_interruptible && route.run_interruptible);
-    assert_eq!(
-        (route.queue_seconds, route.move_seconds, route.wait_seconds),
-        (0, 0, 8)
-    );
+    assert_eq!((route.queue_s, route.move_s, route.wait_s), (0, 0, 8));
     assert_eq!(route.requirements.len(), 1);
     assert_eq!(
         route.requirements[0].selector,
-        ResourceSelector::Pool {
+        ResourceSelector::Group {
             group_id: ExtKey(group.to_string()),
             required_capabilities: vec![ExtKey(cap.to_string())]
         }
@@ -202,7 +196,7 @@ async fn bad_duration_and_missing_resource_identify_operation(pool: PgPool) -> T
     assert!(err.to_string().contains("test-WO-10"));
     assert!(err.to_string().contains("test-site-center"));
     SchedFixture { base: &f }
-        .group("pool", Some(f.site.work_center))
+        .group("group", Some(f.site.work_center))
         .await?;
     for change in [
         "run_rate = NULL",
@@ -226,7 +220,7 @@ async fn bad_duration_and_missing_resource_identify_operation(pool: PgPool) -> T
 async fn progress_is_measured_in_the_operation_unit(pool: PgPool) -> TestResult {
     let (f, _, op) = job(&pool).await?;
     SchedFixture { base: &f }
-        .group("pool", Some(f.site.work_center))
+        .group("group", Some(f.site.work_center))
         .await?;
     sqlx::query("UPDATE work_order_operation SET uom_id = $1, quantity = NULL")
         .bind(f.case)
@@ -283,7 +277,7 @@ async fn progress_is_measured_in_the_operation_unit(pool: PgPool) -> TestResult 
 async fn only_open_unfinished_work_has_dates_and_baselines(pool: PgPool) -> TestResult {
     let (mut f, item, _) = job(&pool).await?;
     SchedFixture { base: &f }
-        .group("pool", Some(f.site.work_center))
+        .group("group", Some(f.site.work_center))
         .await?;
     f.work_order("done", item, 1, 2, 0, 2).await?;
     f.operation_status = "closed";
@@ -299,9 +293,9 @@ async fn only_open_unfinished_work_has_dates_and_baselines(pool: PgPool) -> Test
     assert_eq!(data.work_order_inputs.len(), 1);
     assert_eq!(data.snapshot.orders.len(), 1);
     let order = &data.snapshot.orders[0];
-    assert_eq!(order.due_s, SchedTime(172_800));
+    assert_eq!(order.due_at, SchedTime(172_800));
     assert_eq!(
-        order.operations[0].prior_planned_start_s,
+        order.operations[0].prior_planned_start_at,
         Some(SchedTime(-86_400))
     );
     sqlx::raw_sql(
@@ -311,15 +305,18 @@ async fn only_open_unfinished_work_has_dates_and_baselines(pool: PgPool) -> Test
     .execute(&pool)
     .await?;
     let data = read(&f).await?;
-    assert_eq!(data.snapshot.orders[0].due_s, SchedTime(259_200));
+    assert_eq!(data.snapshot.orders[0].due_at, SchedTime(259_200));
     assert_eq!(
-        data.snapshot.orders[0].operations[0].prior_planned_start_s,
+        data.snapshot.orders[0].operations[0].prior_planned_start_at,
         None
     );
     sqlx::query("UPDATE work_order SET planned_end_at = NULL")
         .execute(&pool)
         .await?;
-    assert_eq!(read(&f).await?.snapshot.orders[0].due_s, SchedTime(345_600));
+    assert_eq!(
+        read(&f).await?.snapshot.orders[0].due_at,
+        SchedTime(345_600)
+    );
     Ok(())
 }
 
@@ -327,7 +324,7 @@ async fn only_open_unfinished_work_has_dates_and_baselines(pool: PgPool) -> Test
 async fn digest_tracks_closed_operations_but_ignores_planned_dates(pool: PgPool) -> TestResult {
     let (f, item, _) = job(&pool).await?;
     SchedFixture { base: &f }
-        .group("pool", Some(f.site.work_center))
+        .group("group", Some(f.site.work_center))
         .await?;
     let bom = f.bom("route", item).await?;
     sqlx::query(
