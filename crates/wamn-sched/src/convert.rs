@@ -38,10 +38,6 @@ impl Clock {
             .ok_or_else(error::horizon)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Used by the calendar and site loaders.")
-    )]
     pub(crate) fn interval(
         self,
         start: DateTime<Utc>,
@@ -53,7 +49,6 @@ impl Clock {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "Used by the catalog loaders."))]
 pub(crate) fn key(id: Uuid) -> ExtKey {
     ExtKey(id.to_string())
 }

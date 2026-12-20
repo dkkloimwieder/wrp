@@ -167,6 +167,7 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
         advisory::load(&mut tx, clock, run, &mut orders, &mut data).await?;
     }
     running::pin(&mut tx, clock, &mut orders, &mut data).await?;
+    calendars::clip(&mut data.snapshot.calendars, horizon_end_s);
     if let Some(run) = options.mrp_run_id {
         material::load(&mut tx, clock, run, &mut orders, &mut data).await?;
     }

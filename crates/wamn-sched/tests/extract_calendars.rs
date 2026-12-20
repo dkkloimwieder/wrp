@@ -1,0 +1,141 @@
+mod common;
+
+use chrono::TimeDelta;
+use common::{Fixture, SchedFixture, at, snapshot_at};
+use sched_core::{SchedTime, TimeInterval};
+use sqlx::PgPool;
+
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+fn interval(start: i64, end: i64) -> TimeInterval {
+    TimeInterval {
+        start_s: SchedTime(start),
+        end_s: SchedTime(end),
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn night_shifts_follow_wall_time_or_elapsed_minutes(pool: PgPool) -> TestResult {
+    wamn_mrp::set_planning_timezone(&pool, "America/Chicago").await?;
+    let base = Fixture::new(pool).await?;
+    let f = SchedFixture { base: &base };
+    let wall = f.calendar("wall").await?;
+    let fixed = f.calendar("fixed").await?;
+    f.window(wall, 5, "22:00".parse()?, Some("06:00".parse()?), None)
+        .await?;
+    f.window(fixed, 5, "22:00".parse()?, None, Some(480))
+        .await?;
+
+    // Both horizons start at 22:00 on Saturday in Chicago.
+    for (start, hours) in [("2026-03-08T04:00:00Z", 7), ("2026-11-01T03:00:00Z", 9)] {
+        let start = start.parse()?;
+        let calendars = f
+            .snapshot(start, start + TimeDelta::hours(10))
+            .await?
+            .calendars;
+        assert_eq!(calendars.len(), 2);
+        assert_eq!(calendars[0].calendar_id.0, wall.to_string());
+        assert_eq!(calendars[0].intervals, [interval(0, hours * 3600)]);
+        assert_eq!(calendars[1].calendar_id.0, fixed.to_string());
+        assert_eq!(calendars[1].intervals, [interval(0, 8 * 3600)]);
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn gap_and_repeated_hour_use_postgres_local_times(pool: PgPool) -> TestResult {
+    wamn_mrp::set_planning_timezone(&pool, "America/Chicago").await?;
+    let base = Fixture::new(pool).await?;
+    let f = SchedFixture { base: &base };
+    let id = f.calendar("sunday").await?;
+    f.window(id, 6, "02:45".parse()?, Some("03:15".parse()?), None)
+        .await?;
+    f.window(id, 6, "01:30".parse()?, Some("02:30".parse()?), None)
+        .await?;
+
+    // In spring 02:45 resolves to 03:45, after the wall-clock end.
+    let spring = f
+        .snapshot(
+            "2026-03-08T06:00:00Z".parse()?,
+            "2026-03-08T10:00:00Z".parse()?,
+        )
+        .await?;
+    assert_eq!(spring.calendars.len(), 1);
+    assert_eq!(spring.calendars[0].intervals, [interval(5400, 9000)]);
+    // In fall 01:30 resolves to the second occurrence, 2.5 hours after midnight.
+    let fall = f
+        .snapshot(
+            "2026-11-01T05:00:00Z".parse()?,
+            "2026-11-01T09:00:00Z".parse()?,
+        )
+        .await?;
+    assert_eq!(
+        fall.calendars[0].intervals,
+        [interval(9000, 12600), interval(13500, 14400)]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn prior_shifts_are_cut_at_both_horizon_edges(pool: PgPool) -> TestResult {
+    wamn_mrp::set_planning_timezone(&pool, "America/Chicago").await?;
+    let base = Fixture::new(pool).await?;
+    let f = SchedFixture { base: &base };
+    let id = f.calendar("late").await?;
+    // Saturday's 24 elapsed hours reach Monday 00:30 after the short Sunday.
+    f.window(id, 5, "23:30".parse()?, None, Some(1440)).await?;
+    f.window(id, 6, "23:45".parse()?, Some("00:15".parse()?), None)
+        .await?;
+    f.window(id, 0, "01:00".parse()?, Some("01:00".parse()?), None)
+        .await?;
+    let data = f
+        .snapshot(
+            "2026-03-09T05:00:00Z".parse()?,
+            "2026-03-09T07:00:00Z".parse()?,
+        )
+        .await?;
+    assert_eq!(data.calendars.len(), 1);
+    assert_eq!(
+        data.calendars[0].intervals,
+        [interval(0, 1800), interval(3600, 7200)]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn downtime_wins_and_fractional_gaps_coalesce(pool: PgPool) -> TestResult {
+    let base = Fixture::new(pool).await?;
+    let f = SchedFixture { base: &base };
+    let id = f.calendar("day").await?;
+    let empty = f.calendar("closed").await?;
+    let inactive = f.calendar("inactive").await?;
+    sqlx::query("UPDATE shift_calendar SET active = false WHERE id = $1")
+        .bind(inactive)
+        .execute(&base.pool)
+        .await?;
+    f.window(id, 0, "08:00".parse()?, Some("16:00".parse()?), None)
+        .await?;
+    let hour = |h| snapshot_at() + TimeDelta::hours(h);
+    let fraction = |h, ms| hour(h) + TimeDelta::milliseconds(ms);
+    f.exception(id, hour(14), hour(18), true).await?;
+    f.exception(id, fraction(15, 900), fraction(17, 100), false)
+        .await?;
+    f.exception(id, fraction(10, 100), fraction(10, 800), false)
+        .await?;
+    f.exception(id, fraction(19, 100), fraction(19, 900), true)
+        .await?;
+    let calendars = f.snapshot(snapshot_at(), at(1)).await?.calendars;
+    assert_eq!(calendars.len(), 2);
+    assert_eq!(calendars[0].calendar_id.0, id.to_string());
+    // The 10:00 gap and the 19:00 opening both vanish at whole seconds.
+    assert_eq!(
+        calendars[0].intervals,
+        [
+            interval(8 * 3600, 15 * 3600),
+            interval(17 * 3600, 18 * 3600)
+        ]
+    );
+    assert_eq!(calendars[1].calendar_id.0, empty.to_string());
+    assert!(calendars[1].intervals.is_empty());
+    Ok(())
+}

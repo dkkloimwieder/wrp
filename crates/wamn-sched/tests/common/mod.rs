@@ -1,4 +1,8 @@
 //! Scheduling rows for a site in the MRP database fixture.
+#![expect(
+    dead_code,
+    reason = "Each test binary uses a different subset of scheduling rows."
+)]
 
 #[path = "../../../wamn-mrp/tests/common/mod.rs"]
 mod mrp;
@@ -11,19 +15,11 @@ pub use mrp::{Fixture, at, snapshot_at};
 
 /// Adds scheduling data to an existing fixture's site.
 #[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "Scheduling table tests start with the section 5 migrations."
-)]
 pub struct SchedFixture<'a> {
     /// Operational catalog and site.
     pub base: &'a Fixture,
 }
 
-#[expect(
-    dead_code,
-    reason = "Each test binary uses a different subset of scheduling rows."
-)]
 impl SchedFixture<'_> {
     /// Creates an active shift calendar.
     pub async fn calendar(&self, code: &str) -> Result<Uuid> {
@@ -154,5 +150,27 @@ impl SchedFixture<'_> {
         .execute(&self.base.pool)
         .await?;
         Ok(())
+    }
+
+    /// Extracts a forward schedule for the given horizon.
+    pub async fn snapshot(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> std::result::Result<sched_core::SchedulingSnapshot, wamn_sched::Error> {
+        use sched_core::{CapacityMode, Direction, DispatchPolicy, MaterialConstraintMode};
+
+        let options = wamn_sched::ExtractOptions {
+            as_of_at: start,
+            horizon_end_at: end,
+            capacity_mode: CapacityMode::Infinite,
+            direction: Direction::Forward,
+            material_mode: MaterialConstraintMode::Off,
+            dispatch_policy: DispatchPolicy::Edd,
+            mrp_run_id: None,
+        };
+        Ok(wamn_sched::extract(&self.base.pool, &options)
+            .await?
+            .snapshot)
     }
 }

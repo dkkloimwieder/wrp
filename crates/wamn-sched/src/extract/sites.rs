@@ -1,26 +1,95 @@
-use chrono::{DateTime, Utc};
-use sched_core::{LoadBucketDef, SiteDayTable};
-use sqlx::PgConnection;
+//! Site working days and daily load buckets in the planning timezone.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, NaiveDate, Utc};
+use sched_core::{ExtKey, LoadBucketDef, SiteDayTable, SiteWorkingDay};
+use sqlx::{PgConnection, Row};
+use uuid::Uuid;
 
 use super::Clock;
-use crate::Error;
+use crate::{Error, convert::key};
 
 /// Expand site working days and local receiving cutoffs (S1–S3, S25, S27).
 pub(super) async fn day_tables(
-    _db: &mut PgConnection,
-    _clock: Clock,
-    _timezone: &str,
-    _end: DateTime<Utc>,
+    db: &mut PgConnection,
+    clock: Clock,
+    timezone: &str,
+    end: DateTime<Utc>,
 ) -> Result<Vec<SiteDayTable>, Error> {
-    Ok(Vec::new())
+    let rows = sqlx::query(
+        "SELECT l.site_location_id,
+                d AT TIME ZONE $3 AS day_start,
+                (d + interval '1 day') AT TIME ZONE $3 AS day_end,
+                (d::date + coalesce(p.receiving_cutoff_time, time '00:00')) AT TIME ZONE $3 AS cutoff,
+                coalesce(e.working_day,
+                         c.workday_mask & (1 << (extract(isodow FROM d)::int - 1)) <> 0) AS working
+         FROM location_calendar l
+         JOIN calendar c ON c.id = l.calendar_id AND c.active
+         LEFT JOIN sched_site_policy p ON p.site_location_id = l.site_location_id
+         CROSS JOIN generate_series(
+             date_trunc('day', $1::timestamptz AT TIME ZONE $3::text),
+             date_trunc('day', $2::timestamptz AT TIME ZONE $3::text),
+             interval '1 day') d
+         LEFT JOIN calendar_exception e ON e.calendar_id = c.id AND e.exception_date = d::date
+         ORDER BY l.site_location_id, d",
+    )
+    .bind(clock.as_of_at)
+    .bind(end)
+    .bind(timezone)
+    .fetch_all(db)
+    .await?;
+    let mut tables = BTreeMap::new();
+    for row in rows {
+        let site: Uuid = row.try_get("site_location_id")?;
+        let table = tables.entry(site).or_insert_with(|| SiteDayTable {
+            id: key(site),
+            working_days: Vec::new(),
+        });
+        if row.try_get("working")?
+            && let Some(day) = clock.interval(row.try_get("day_start")?, row.try_get("day_end")?)?
+        {
+            let cutoff = clock.to_sched(row.try_get("cutoff")?)?;
+            table.working_days.push(SiteWorkingDay {
+                day_start_s: day.start_s,
+                day_end_s: day.end_s,
+                cutoff_s: cutoff.clamp(day.start_s, day.end_s),
+            });
+        }
+    }
+    Ok(tables.into_values().collect())
 }
 
 /// Clip local calendar days to the horizon and label them by date (S1–S4).
 pub(super) async fn load_buckets(
-    _db: &mut PgConnection,
-    _clock: Clock,
-    _timezone: &str,
-    _end: DateTime<Utc>,
+    db: &mut PgConnection,
+    clock: Clock,
+    timezone: &str,
+    end: DateTime<Utc>,
 ) -> Result<Vec<LoadBucketDef>, Error> {
-    Ok(Vec::new())
+    let rows = sqlx::query_as::<_, (NaiveDate, DateTime<Utc>, DateTime<Utc>)>(
+        "SELECT d::date, greatest($1, d AT TIME ZONE $3),
+                least($2, (d + interval '1 day') AT TIME ZONE $3)
+         FROM generate_series(
+             date_trunc('day', $1::timestamptz AT TIME ZONE $3::text),
+             date_trunc('day', $2::timestamptz AT TIME ZONE $3::text),
+             interval '1 day') d
+         ORDER BY d",
+    )
+    .bind(clock.as_of_at)
+    .bind(end)
+    .bind(timezone)
+    .fetch_all(db)
+    .await?;
+    let mut buckets = Vec::new();
+    for (date, start, end) in rows {
+        if let Some(span) = clock.interval(start, end)? {
+            buckets.push(LoadBucketDef {
+                bucket_id: ExtKey(date.to_string()),
+                start_s: span.start_s,
+                end_s: span.end_s,
+            });
+        }
+    }
+    Ok(buckets)
 }
