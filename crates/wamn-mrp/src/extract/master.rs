@@ -1,6 +1,6 @@
 //! Ordered catalog reads for the master-data portion of a snapshot.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
 use mrp_core::{
@@ -11,7 +11,7 @@ use rust_decimal::Decimal;
 use sqlx::{PgConnection, Row, postgres::PgRow};
 use uuid::Uuid;
 
-use super::{horizon, key};
+use super::{duration, horizon, key};
 use crate::{Error, error};
 
 pub(super) async fn sites(db: &mut PgConnection) -> Result<Vec<SiteDef>, Error> {
@@ -316,47 +316,11 @@ pub(super) async fn load_routes(
     Ok(())
 }
 
-// Count wall-clock seconds on a repeating week. Intersect the current and
-// preceding week's shifts with [0, 604800) before merging all calendars.
-async fn weekly_seconds(
-    db: &mut PgConnection,
-    centers: Vec<Uuid>,
-) -> Result<BTreeMap<Uuid, Decimal>, Error> {
-    let rows = sqlx::query_as::<_, (Uuid, Decimal)>(
-        "WITH shifts AS (
-             SELECT a.work_center_id,
-                    w.weekday * 86400 + extract(epoch FROM w.start_time) AS start_s,
-                    coalesce(w.duration_s, extract(epoch FROM w.end_time - w.start_time)
-                             + (w.end_time <= w.start_time)::int * 86400) AS length_s
-             FROM work_center_shift_calendar a
-             JOIN shift_calendar c ON c.id = a.shift_calendar_id AND c.active
-             LEFT JOIN shift_calendar_window w ON w.shift_calendar_id = c.id
-             WHERE a.work_center_id = ANY($1)
-         ), hours AS (
-             SELECT work_center_id,
-                    range_agg(numrange(start_s - delta, start_s + length_s - delta)
-                              * numrange(0, 604800)) FILTER (WHERE start_s IS NOT NULL) AS spans
-             FROM shifts CROSS JOIN (VALUES (0), (604800)) weeks(delta)
-             GROUP BY work_center_id
-         )
-         SELECT work_center_id, coalesce(sum(upper(span) - lower(span)), 0)
-         FROM hours LEFT JOIN LATERAL unnest(spans) span ON true
-         GROUP BY work_center_id",
-    )
-    .bind(centers)
-    .fetch_all(db)
-    .await?;
-    Ok(rows.into_iter().collect())
-}
-
 #[derive(sqlx::FromRow)]
 struct Operation {
     bom_revision_id: Uuid,
-    number: String,
-    work_center_id: Uuid,
-    workday_mask: i16,
-    rate: Option<Decimal>,
-    setup: Option<Decimal>,
+    #[sqlx(flatten)]
+    duration: duration::Operation,
 }
 
 async fn load_durations(
@@ -387,35 +351,23 @@ async fn load_durations(
     .bind(revisions)
     .fetch_all(&mut *db)
     .await?;
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let centers: BTreeSet<_> = rows.iter().map(|o| o.work_center_id).collect();
-    let seconds = weekly_seconds(db, centers.into_iter().collect()).await?;
+    let seconds = duration::weekly_seconds(db, rows.iter().map(|o| &o.duration)).await?;
     let mut estimates = BTreeMap::<_, (Decimal, Decimal)>::new();
     for op in rows {
-        let invalid = |reason| error::invalid_duration(&op.number, op.work_center_id, reason);
-        let rate = op.rate.ok_or_else(|| invalid("invalid run_rate"))?;
-        let setup = op.setup.ok_or_else(|| invalid("invalid setup_time"))?;
-        let &week = seconds
-            .get(&op.work_center_id)
-            .ok_or_else(|| invalid("no shift calendar"))?;
-        if week.is_zero() {
-            return Err(invalid("zero weekly seconds of work"));
-        }
-        let days = Decimal::from(op.workday_mask.count_ones());
+        let timing = op.duration.timing(&seconds)?;
         let revision = key(op.bom_revision_id);
         let (fixed, per_unit) = estimates.entry(revision).or_default();
         // Divide by seconds per site day without rounding the daily capacity.
-        let overflow = || invalid("duration out of range");
-        *fixed = setup
-            .checked_mul(days)
-            .and_then(|n| n.checked_div(week))
+        let overflow = || op.duration.invalid("duration out of range");
+        *fixed = timing
+            .setup
+            .checked_mul(timing.workdays)
+            .and_then(|n| n.checked_div(timing.weekly_seconds))
             .and_then(|d| fixed.checked_add(d))
             .ok_or_else(overflow)?;
         *per_unit = Decimal::from(3600)
-            .checked_mul(days)
-            .and_then(|n| n.checked_div(rate.checked_mul(week)?))
+            .checked_mul(timing.workdays)
+            .and_then(|n| n.checked_div(timing.rate.checked_mul(timing.weekly_seconds)?))
             .and_then(|d| per_unit.checked_add(d))
             .ok_or_else(overflow)?;
     }

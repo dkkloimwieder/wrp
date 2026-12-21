@@ -1,6 +1,7 @@
 //! Read a consistent planning snapshot from the operational catalog.
 
 mod allocations;
+mod duration;
 mod firm_planned_orders;
 mod forecasts;
 mod horizon;

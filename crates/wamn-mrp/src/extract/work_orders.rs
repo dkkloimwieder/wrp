@@ -3,15 +3,17 @@
 //! Use the job's own lines, including manual edits. An input is needed at
 //! operation start, falling back to job start and finally the planning date.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
-use mrp_core::{DemandOccurrence, DemandRef, EnabledSupply, PoolNodeKey, SupplyType};
+use mrp_core::{
+    DemandOccurrence, DemandRef, EnabledSupply, PoolNodeKey, SupplyOccurrence, SupplyType,
+};
 use rust_decimal::Decimal;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{Occurrences, key, node, working_days};
+use super::{Occurrences, duration, key, node, working_days};
 use crate::{Error, base_quantity, error};
 
 #[derive(sqlx::FromRow)]
@@ -73,9 +75,10 @@ pub(super) async fn load(
          WHERE s.open ORDER BY w.id",
     )
     .bind(timezone)
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?;
 
+    let mut undated = BTreeMap::new();
     for row in rows {
         // Core requires each input to name an existing supply. A job with
         // no output left can still have material to consume.
@@ -107,10 +110,82 @@ pub(super) async fn load(
                 start.max(out.snapshot.snapshot_date)
             };
             supply.remaining_run_days = Some(working_days(&calendar, run_start, end)?);
+        } else {
+            undated.insert(row.id, out.supplies.len());
         }
         out.supplies.push(supply);
     }
+    if !undated.is_empty() {
+        estimate_durations(db, &undated, &mut out.supplies).await?;
+    }
     Ok(pending)
+}
+
+#[derive(sqlx::FromRow)]
+struct Operation {
+    work_order_id: Uuid,
+    conversion_rate: Option<Decimal>,
+    #[sqlx(flatten)]
+    duration: duration::Operation,
+}
+
+async fn estimate_durations(
+    db: &mut PgConnection,
+    undated: &BTreeMap<Uuid, usize>,
+    supplies: &mut [SupplyOccurrence],
+) -> Result<(), Error> {
+    // As for a routing, a missing rate leaves the entire duration unknown.
+    let rows = sqlx::query_as::<_, Operation>(
+        "WITH operations AS (
+             SELECT o.work_order_id, o.line_number, o.number, o.work_center_id, o.uom_id,
+                    o.run_rate, coalesce(o.setup_time, 0) AS setup_time,
+                    bool_and(o.run_rate IS NOT NULL) OVER (PARTITION BY o.work_order_id) AS rated
+             FROM work_order_operation o JOIN work_order_operation_status s ON s.id = o.status_id
+             WHERE o.work_order_id = ANY($1) AND s.open
+         )
+         SELECT o.work_order_id, o.number, o.work_center_id, c.workday_mask, u.conversion_rate,
+                CASE WHEN o.run_rate > 0 AND o.run_rate < 'Infinity' THEN o.run_rate END AS rate,
+                CASE WHEN o.setup_time >= 0 AND o.setup_time < 'Infinity' THEN o.setup_time END AS setup
+         FROM operations o JOIN work_order w ON w.id = o.work_order_id
+         JOIN item i ON i.id = w.item_id
+         LEFT JOIN unit_of_measure u ON u.id = coalesce(o.uom_id, w.uom_id)
+                                    AND u.uom_type_id = i.uom_type_id
+         JOIN location_calendar lc ON lc.site_location_id = w.site_location_id
+         JOIN calendar c ON c.id = lc.calendar_id AND c.active
+         WHERE o.rated ORDER BY o.work_order_id, o.line_number",
+    )
+    .bind(undated.keys().copied().collect::<Vec<_>>())
+    .fetch_all(&mut *db)
+    .await?;
+    let seconds = duration::weekly_seconds(db, rows.iter().map(|o| &o.duration)).await?;
+    for operations in rows.chunk_by(|a, b| a.work_order_id == b.work_order_id) {
+        let first = &operations[0];
+        let index = undated[&first.work_order_id];
+        let supply = &mut supplies[index];
+        let mut total = Decimal::ZERO;
+        for op in operations {
+            let timing = op.duration.timing(&seconds)?;
+            let conversion = op
+                .conversion_rate
+                .ok_or_else(|| op.duration.invalid("incompatible operation unit"))?;
+            // Divide by base units per operation unit and units per hour together
+            // so a fractional operation quantity is never rounded separately.
+            total = supply
+                .remaining_qty
+                .checked_mul(Decimal::from(3600))
+                .and_then(|n| n.checked_div(conversion.checked_mul(timing.rate)?))
+                .and_then(|n| n.checked_add(timing.setup))
+                .and_then(|n| n.checked_mul(timing.workdays))
+                .and_then(|n| n.checked_div(timing.weekly_seconds))
+                .and_then(|n| total.checked_add(n))
+                .ok_or_else(|| op.duration.invalid("duration out of range"))?;
+        }
+        supply.remaining_run_days = Some(
+            u32::try_from(total.ceil())
+                .map_err(|_| first.duration.invalid("duration out of range"))?,
+        );
+    }
+    Ok(())
 }
 
 async fn load_inputs(

@@ -12,7 +12,7 @@ use rust_decimal::Decimal;
 use sqlx::PgPool;
 use uuid::Uuid;
 use wamn_mrp::ops::{Consumption, PostBuild, post_build};
-use wamn_mrp::{ExtractOptions, extract};
+use wamn_mrp::{ExtractOptions, RunOptions, RunType, extract, run};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -466,6 +466,156 @@ async fn fractional_scrap_survives_until_final_base_unit_rounding(pool: PgPool) 
     assert_eq!(s.demands.len(), 1);
     assert_eq!(s.demands[0].quantity, Decimal::new(4, 6));
     Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn work_order_duration_uses_open_operations_only_when_dates_are_missing(
+    pool: PgPool,
+) -> TestResult {
+    let (mut f, assembly, _) = setup(&pool).await?;
+    let base_unit = f.uom;
+    f.uom = f.case;
+    f.work_order("WO", assembly, 5, 2, 1, 5).await?;
+    sqlx::raw_sql(
+        "UPDATE calendar SET workday_mask = 31;
+         INSERT INTO shift_calendar (id, code, name) VALUES (uuidv7(), 'day', 'Day');
+         INSERT INTO work_center_shift_calendar
+         SELECT w.id, c.id FROM work_center w CROSS JOIN shift_calendar c;
+         INSERT INTO shift_calendar_window
+         SELECT uuidv7(), id, 0, '08:00', '18:00', NULL FROM shift_calendar;
+         INSERT INTO work_order_operation_status (code, name, open)
+         VALUES ('started', 'Started', true);
+         UPDATE work_order_operation SET run_rate = 2, setup_time = 3600,
+                status_id = (SELECT id FROM work_order_operation_status WHERE code = 'started');
+         INSERT INTO work_order_operation
+             (work_order_id, line_number, number, work_center_id, type_id, status_id, run_rate)
+         SELECT work_order_id, 20, 'finish', work_center_id, type_id, status_id, 16
+         FROM work_order_operation;
+         INSERT INTO work_order_operation
+             (work_order_id, line_number, number, work_center_id, type_id, status_id)
+         SELECT work_order_id, 30, 'closed', work_center_id, type_id,
+                (SELECT id FROM work_order_operation_status WHERE code = 'closed')
+         FROM work_order_operation WHERE line_number = 10;",
+    )
+    .execute(&pool)
+    .await?;
+
+    // Three cases (36 base units) remain. Ten weekly hours / five site days = 2 h/day.
+    // With no unit on line 20, its rate is in cases per hour like the order.
+    // ceil((1 + 3/2) / 2 + (3/16) / 2) = ceil(1.34375) = 2 days.
+    for (start, end, days) in [
+        (None, None, 2),
+        (Some(1), None, 2),
+        (None, Some(4), 2),
+        (Some(1), Some(7), 4), // Tuesday to the following Monday.
+    ] {
+        sqlx::query("UPDATE work_order SET planned_start_at = $1, planned_end_at = $2")
+            .bind(start.map(at))
+            .bind(end.map(at))
+            .execute(&pool)
+            .await?;
+        let snapshot = extract(&pool, &options()).await?.snapshot;
+        let supply = &snapshot.supplies[0];
+        assert_eq!(supply.remaining_run_days, Some(days));
+        assert_eq!(supply.start_date, start.map(day));
+        assert_eq!(supply.fixed_receipt_date, Some(day(end.unwrap_or(5))));
+    }
+    // An explicit base unit on line 20 gives ceil((1 + 3/2) / 2 + (36/16) / 2) = 3 days.
+    sqlx::query("UPDATE work_order SET planned_end_at = NULL")
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE work_order_operation SET uom_id = $1 WHERE line_number = 20")
+        .bind(base_unit)
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        extract(&pool, &options()).await?.snapshot.supplies[0].remaining_run_days,
+        Some(3)
+    );
+    sqlx::query("UPDATE work_order_operation SET run_rate = NULL WHERE line_number = 20")
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        extract(&pool, &options()).await?.snapshot.supplies[0].remaining_run_days,
+        None
+    );
+    Ok(())
+}
+
+async fn assert_work_duration_error(pool: &PgPool, center: Uuid, reason: &str) -> TestResult {
+    let opts = RunOptions {
+        extract: options(),
+        run_type: RunType::Simulation,
+        snapshot_uri: None,
+    };
+    let error = run(pool, &opts)
+        .await
+        .err()
+        .ok_or("accepted invalid duration")?;
+    let message = error.to_string();
+    assert!(error.is_invalid_duration(), "{message}");
+    assert!(message.contains("test-WO-10"), "{message}");
+    assert!(message.contains(&center.to_string()), "{message}");
+    assert!(message.contains(reason), "{message}");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn work_order_duration_rejects_invalid_rates_and_setup_times(pool: PgPool) -> TestResult {
+    let (f, assembly, _) = setup(&pool).await?;
+    f.work_order("WO", assembly, 5, 0, 1, 5).await?;
+    sqlx::query("UPDATE work_order SET planned_start_at = NULL")
+        .execute(&pool)
+        .await?;
+    for (rate, setup, field) in [
+        ("0", "0", "run_rate"),
+        ("-1", "0", "run_rate"),
+        ("NaN", "0", "run_rate"),
+        ("Infinity", "0", "run_rate"),
+        ("1", "-1", "setup_time"),
+        ("1", "NaN", "setup_time"),
+        ("1", "Infinity", "setup_time"),
+    ] {
+        sqlx::query(
+            "UPDATE work_order_operation SET run_rate = $1::text::numeric, setup_time = $2::text::numeric",
+        )
+        .bind(rate)
+        .bind(setup)
+        .execute(&pool)
+        .await?;
+        assert_work_duration_error(&pool, f.site.work_center, field).await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn work_order_duration_requires_active_shifts_with_working_time(pool: PgPool) -> TestResult {
+    let (f, assembly, _) = setup(&pool).await?;
+    f.work_order("WO", assembly, 5, 0, 1, 5).await?;
+    sqlx::query("UPDATE work_order_operation SET run_rate = 1")
+        .execute(&pool)
+        .await?;
+    // Both dates are present, so the missing calendar does not matter.
+    assert_eq!(
+        extract(&pool, &options()).await?.snapshot.supplies[0].remaining_run_days,
+        Some(4)
+    );
+    sqlx::query("UPDATE work_order SET planned_end_at = NULL")
+        .execute(&pool)
+        .await?;
+    assert_work_duration_error(&pool, f.site.work_center, "no shift calendar").await?;
+    sqlx::raw_sql(
+        "INSERT INTO shift_calendar VALUES (uuidv7(), 'off', 'Off', false);
+         INSERT INTO work_center_shift_calendar
+         SELECT w.id, c.id FROM work_center w CROSS JOIN shift_calendar c;",
+    )
+    .execute(&pool)
+    .await?;
+    assert_work_duration_error(&pool, f.site.work_center, "no shift calendar").await?;
+    sqlx::query("UPDATE shift_calendar SET active = true")
+        .execute(&pool)
+        .await?;
+    assert_work_duration_error(&pool, f.site.work_center, "zero weekly seconds of work").await
 }
 
 #[sqlx::test(migrations = "../../migrations")]

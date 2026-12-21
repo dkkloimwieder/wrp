@@ -1,0 +1,87 @@
+//! Operation times and weekly capacity shared by routings and existing work orders.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rust_decimal::Decimal;
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use crate::{Error, error};
+
+// Count wall-clock seconds on a repeating week. Intersect the current and
+// preceding week's shifts with [0, 604800) before merging all calendars.
+pub(super) async fn weekly_seconds<'a>(
+    db: &mut PgConnection,
+    operations: impl Iterator<Item = &'a Operation>,
+) -> Result<BTreeMap<Uuid, Decimal>, Error> {
+    let centers: BTreeSet<_> = operations.map(|o| o.work_center_id).collect();
+    if centers.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let rows = sqlx::query_as::<_, (Uuid, Decimal)>(
+        "WITH shifts AS (
+             SELECT a.work_center_id,
+                    w.weekday * 86400 + extract(epoch FROM w.start_time) AS start_s,
+                    coalesce(w.duration_s, extract(epoch FROM w.end_time - w.start_time)
+                             + (w.end_time <= w.start_time)::int * 86400) AS length_s
+             FROM work_center_shift_calendar a
+             JOIN shift_calendar c ON c.id = a.shift_calendar_id AND c.active
+             LEFT JOIN shift_calendar_window w ON w.shift_calendar_id = c.id
+             WHERE a.work_center_id = ANY($1)
+         ), hours AS (
+             SELECT work_center_id,
+                    range_agg(numrange(start_s - delta, start_s + length_s - delta)
+                              * numrange(0, 604800)) FILTER (WHERE start_s IS NOT NULL) AS spans
+             FROM shifts CROSS JOIN (VALUES (0), (604800)) weeks(delta)
+             GROUP BY work_center_id
+         )
+         SELECT work_center_id, coalesce(sum(upper(span) - lower(span)), 0)
+         FROM hours LEFT JOIN LATERAL unnest(spans) span ON true
+         GROUP BY work_center_id",
+    )
+    .bind(centers.into_iter().collect::<Vec<_>>())
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+#[derive(sqlx::FromRow)]
+pub(super) struct Operation {
+    number: String,
+    work_center_id: Uuid,
+    workday_mask: i16,
+    rate: Option<Decimal>,
+    setup: Option<Decimal>,
+}
+
+pub(super) struct Timing {
+    pub(super) rate: Decimal,
+    pub(super) setup: Decimal,
+    pub(super) workdays: Decimal,
+    pub(super) weekly_seconds: Decimal,
+}
+
+impl Operation {
+    pub(super) fn invalid(&self, reason: &'static str) -> Error {
+        error::invalid_duration(&self.number, self.work_center_id, reason)
+    }
+
+    pub(super) fn timing(&self, seconds: &BTreeMap<Uuid, Decimal>) -> Result<Timing, Error> {
+        let rate = self.rate.ok_or_else(|| self.invalid("invalid run_rate"))?;
+        let setup = self
+            .setup
+            .ok_or_else(|| self.invalid("invalid setup_time"))?;
+        let &week = seconds
+            .get(&self.work_center_id)
+            .ok_or_else(|| self.invalid("no shift calendar"))?;
+        if week.is_zero() {
+            return Err(self.invalid("zero weekly seconds of work"));
+        }
+        Ok(Timing {
+            rate,
+            setup,
+            workdays: Decimal::from(self.workday_mask.count_ones()),
+            weekly_seconds: week,
+        })
+    }
+}
