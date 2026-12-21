@@ -31,6 +31,37 @@ fn node(f: &Fixture, item: Uuid) -> PoolNodeKey {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn purchase_receipts_use_the_order_vendors_calendar(pool: PgPool) -> TestResult {
+    let mut f = Fixture::new(pool.clone()).await?;
+    let item = f.item("part").await?;
+    f.buy(item, 2).await?;
+    let job = f.work_order("job", item, 1, 0, 1, 3).await?;
+    // The order's vendor is no longer the item's source.
+    let calendar = f.calendar("weekdays", 31).await?;
+    f.vendor = f.vendor("other", Some(calendar)).await?;
+    let po = f.purchase_order("po").await?;
+    let line = f.purchase_line(po, 1, item, 10, 0, 4).await?;
+    let release = f.purchase_release(line, 1, 4, 2).await?;
+
+    let s = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(s.supplies.len(), 3);
+    for (id, expected) in [
+        (line, Some(calendar)),
+        (release, Some(calendar)),
+        (job.id, None),
+    ] {
+        let receipt = s
+            .supplies
+            .iter()
+            .find(|r| r.id == key(id))
+            .ok_or("missing receipt")?;
+        assert_eq!(receipt.vendor_calendar_id, expected.map(key));
+    }
+    assert!(s.calendars.iter().any(|c| c.id == key(calendar)));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn closed_releases_absorb_first_then_open_releases_then_residual(pool: PgPool) -> TestResult {
     let mut f = Fixture::new(pool.clone()).await?;
     f.demand_pool = f.project_pool("project").await?;

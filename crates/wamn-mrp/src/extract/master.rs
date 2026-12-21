@@ -40,7 +40,13 @@ pub(super) async fn calendars(db: &mut PgConnection) -> Result<Vec<CalendarDef>,
          WHERE c.active AND (
              EXISTS (SELECT 1 FROM location_calendar lc WHERE lc.calendar_id = c.id)
              OR EXISTS (SELECT 1 FROM vendor_calendar vc JOIN item_source s ON s.vendor_id = vc.vendor_id
-                        WHERE vc.calendar_id = c.id AND s.active))
+                        WHERE vc.calendar_id = c.id AND s.active)
+             OR EXISTS (SELECT 1 FROM vendor_calendar vc
+                        JOIN purchase_order h ON h.vendor_id = vc.vendor_id
+                        JOIN purchase_order_status hs ON hs.id = h.status_id
+                        JOIN purchase_order_line l ON l.purchase_order_id = h.id
+                        JOIN purchase_order_line_status ls ON ls.id = l.status_id
+                        WHERE vc.calendar_id = c.id AND hs.open AND ls.open))
          ORDER BY c.id, e.exception_date",
     )
     .fetch_all(db)

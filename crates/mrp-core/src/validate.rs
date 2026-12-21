@@ -435,6 +435,9 @@ fn supply_balances<'a>(
         ) {
             return Err(error::invalid_snapshot("supply type", id));
         }
+        if let Some(id) = &receipt.vendor_calendar_id {
+            calendars.calendar(id)?;
+        }
         let transfer = matches!(
             supply_type,
             SupplyType::TransferInTransit | SupplyType::TransferAwaitingDispatch

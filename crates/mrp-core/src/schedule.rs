@@ -101,10 +101,12 @@ impl<'a> CalendarIndex<'a> {
         let site = &source.site_location_id;
         let destination = self.site(site)?;
         let release = match source.source_type {
-            SourceType::Buy => match &source.vendor_calendar_id {
-                Some(id) => self.calendar(id)?,
-                None => self.site(site)?,
-            },
+            SourceType::Buy => {
+                if let Some(id) = &source.vendor_calendar_id {
+                    return self.purchase(id, destination, source.lead_time_days);
+                }
+                self.site(site)?
+            }
             SourceType::Make => self.site(site)?,
             SourceType::Transfer => {
                 let origin = source
@@ -119,6 +121,22 @@ impl<'a> CalendarIndex<'a> {
             source_type: source.source_type,
             lead: source.lead_time_days,
             release,
+            destination,
+        })
+    }
+
+    /// Use the vendor and receiving calendars for a new or existing purchase.
+    pub(crate) fn purchase(
+        &self,
+        vendor_calendar_id: &ExtKey,
+        destination: Calendar<'a>,
+        lead: u32,
+    ) -> Result<Route<'a>, PlanError> {
+        Ok(Route {
+            snapshot_date: self.snapshot_date,
+            source_type: SourceType::Buy,
+            lead,
+            release: self.calendar(vendor_calendar_id)?,
             destination,
         })
     }
@@ -151,6 +169,29 @@ pub struct Route<'a> {
 }
 
 impl Route<'_> {
+    /// Existing purchases must be received on a day both parties work.
+    pub(crate) fn purchase_advice(
+        &self,
+        need_date: NaiveDate,
+        gr_days: u32,
+    ) -> Result<NaiveDate, PlanError> {
+        let receipt = self.schedule(need_date, gr_days)?.receipt_date;
+        if self.release.is_working_day(receipt) {
+            return Ok(receipt);
+        }
+        // A planned purchase can wait for receiving to open after the vendor
+        // finishes. For advice, move back to a shared day or recover from Day 0.
+        if let Some(day) = self
+            .release
+            .prev_common_working_day(&self.destination, receipt)
+            && day >= self.snapshot_date
+        {
+            return Ok(day);
+        }
+        self.release
+            .common_working_day(&self.destination, self.snapshot_date)
+    }
+
     /// Schedules as late as possible, recovering forward from day zero if needed.
     pub fn schedule(&self, need_date: NaiveDate, gr_days: u32) -> Result<Schedule, PlanError> {
         self.schedule_release(self.backward(need_date, gr_days)?, gr_days, 0)

@@ -81,6 +81,7 @@ pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Re
             gr_processing_days,
             firm_planned_order_type: Some(order_type),
             src_site_location_id: row.src_site_location_id.map(key),
+            vendor_calendar_id: None,
         });
     }
 

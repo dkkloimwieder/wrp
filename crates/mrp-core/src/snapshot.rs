@@ -318,6 +318,9 @@ pub struct SupplyOccurrence {
     pub firm_planned_order_type: Option<OrderType>,
     /// Original dispatch site for transfer scheduling, including firmed transfers.
     pub src_site_location_id: Option<ExtKey>,
+    /// Vendor calendar for rescheduling a purchase order line or release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_calendar_id: Option<ExtKey>,
 }
 
 impl SupplyOccurrence {

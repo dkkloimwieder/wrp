@@ -14,6 +14,7 @@ use crate::{Error, base_quantity, error};
 #[derive(sqlx::FromRow)]
 struct ScheduleRow {
     purchase: bool,
+    vendor_calendar_id: Option<Uuid>,
     order_key: String,
     line_number: i32,
     release_number: Option<i32>,
@@ -86,17 +87,20 @@ pub(super) async fn load(
                     CASE WHEN EXISTS (
                         SELECT 1 FROM mrp_firm_planned_order c
                         WHERE c.converted_purchase_order_id = h.id
-                    ) THEN h.issued_at END AS start_at
+                    ) THEN h.issued_at END AS start_at,
+                    cal.id AS vendor_calendar_id
              FROM purchase_order_line l
              JOIN purchase_order h ON h.id = l.purchase_order_id
              JOIN purchase_order_status hs ON hs.id = h.status_id
              JOIN purchase_order_line_status ls ON ls.id = l.status_id
+             LEFT JOIN vendor_calendar vc ON vc.vendor_id = h.vendor_id
+             LEFT JOIN calendar cal ON cal.id = vc.calendar_id AND cal.active
              WHERE hs.open AND ls.open
              UNION ALL
              SELECT false, NULL, h.number, l.line_number, l.id, l.item_id, h.site_location_id, l.demand_pool_id, l.uom_id,
                     CASE WHEN hs.open AND ls.open THEN l.ordered_quantity ELSE 0 END,
                     l.fulfilled_quantity, coalesce(l.promised_at, l.requested_at),
-                    NULL
+                    NULL, NULL
              FROM sales_order_line l
              JOIN sales_order h ON h.id = l.sales_order_id
              JOIN sales_order_status hs ON hs.id = h.status_id
@@ -136,7 +140,7 @@ pub(super) async fn load(
              WHERE s.open OR s.closed
          )
          SELECT l.purchase, l.order_key, l.line_number, r.release_number, l.line_id, l.item_id, l.site_location_id, l.demand_pool_id,
-                u.conversion_rate, l.cumulative,
+                l.vendor_calendar_id, u.conversion_rate, l.cumulative,
                 a.line_id IS NOT NULL AS line_eligible, b.release_id IS NOT NULL AS release_eligible,
                 CASE WHEN l.ordered_quantity IS NOT NULL
                      THEN greatest(0, l.ordered_quantity - l.cumulative) END AS line_open,
@@ -287,6 +291,7 @@ fn emit(
         )?;
         // Only conversion defines the PO issue date as the frozen release date.
         supply.start_date = line.start_date;
+        supply.vendor_calendar_id = line.vendor_calendar_id.map(key);
         out.supplies.push(supply);
     } else {
         out.push_demand(DemandOccurrence {

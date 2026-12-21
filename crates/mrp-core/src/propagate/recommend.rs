@@ -429,6 +429,17 @@ fn receipt_dates(
             .ok()?;
         let order = route.schedule(need, processing).ok()?;
         (order.available_date <= need).then_some(order.receipt_date)?
+    } else if matches!(
+        receipt.supply_type,
+        SupplyType::PurchaseOrderLine | SupplyType::PurchaseOrderLineRelease
+    ) && let Some(vendor) = &receipt.vendor_calendar_id
+    {
+        // Advice for an existing purchase is independent of procurement lead time.
+        calendars
+            .purchase(vendor, site, 0)
+            .ok()?
+            .purchase_advice(need, processing)
+            .ok()?
     } else {
         let deadline = receipt_by(&site, need, processing).ok()?;
         site.next_working_day(deadline.max(snapshot_date)).ok()?

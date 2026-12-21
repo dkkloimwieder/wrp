@@ -1183,6 +1183,35 @@ fn row_25_hard_safety_stock_reports_the_breach_and_recovery_separately() -> Resu
 }
 
 #[test]
+fn row_26_purchase_moves_to_a_day_both_vendor_and_site_work() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 12);
+    let po = b.po(&item, 10, 8);
+    b.sale(&item, 10, 7);
+    let weekdays = b.calendar(0b001_1111);
+    let mut s = b.build();
+    s.supplies[0].vendor_calendar_id = Some(weekdays);
+    s.calendars[0].exceptions.insert(day(4), false);
+    // Monday demand needs one day of processing. The site is closed Friday
+    // and the vendor is closed all weekend, so receive on Thursday.
+    s.policies[0].gr_processing_days = 1;
+    s.supplies[0].gr_processing_days = 1;
+    s.supplies[0].available_date = Some(day(9));
+    let result = plan_in_both_orders(&s)?;
+    assert_eq!(result.actions.len(), 1);
+    assert_action(
+        &result.actions[0],
+        ActionType::RescheduleIn,
+        ActionTarget::PurchaseOrderLine(external_id(&po)),
+        10,
+        Some(8),
+        Some(3),
+    );
+    Ok(())
+}
+
+#[test]
 fn row_26_reschedule_in_only_beyond_the_in_dampener() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
@@ -1389,6 +1418,52 @@ fn reschedule_out_messages_share_only_free_stock_above_the_floor() -> Result<(),
         Some(0),
         Some(2),
     );
+    Ok(())
+}
+
+#[test]
+fn row_27_friday_purchase_needs_no_move_for_sunday_demand() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 8);
+    b.po(&item, 10, 4);
+    b.sale(&item, 10, 6);
+    let weekdays = b.calendar(0b001_1111);
+    let mut s = b.build();
+    s.supplies[0].vendor_calendar_id = Some(weekdays);
+
+    let result = plan_in_both_orders(&s)?;
+    assert!(result.actions.is_empty(), "{:?}", result.actions);
+    Ok(())
+}
+
+#[test]
+fn row_27_purchase_release_uses_vendor_workdays_or_site_alone() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 8);
+    let release = b.po_release(&item, 10, 2);
+    b.sale(&item, 10, 7);
+    let weekdays = b.calendar(0b001_1111);
+    let mut s = b.build();
+    for (vendor, need, suggested) in [
+        (Some(weekdays.clone()), 7, 7),
+        (None, 6, 6),
+        (Some(weekdays), 6, 4),
+    ] {
+        s.supplies[0].vendor_calendar_id = vendor;
+        s.demands[0].need_date = day(need);
+        let result = plan_in_both_orders(&s)?;
+        assert_eq!(result.actions.len(), 1);
+        assert_action(
+            &result.actions[0],
+            ActionType::RescheduleOut,
+            ActionTarget::PurchaseOrderLineRelease(external_id(&release)),
+            10,
+            Some(2),
+            Some(suggested),
+        );
+    }
     Ok(())
 }
 

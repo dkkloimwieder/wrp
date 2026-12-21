@@ -136,6 +136,7 @@ impl<'a> Occurrences<'a> {
             gr_processing_days,
             firm_planned_order_type: None,
             src_site_location_id: None,
+            vendor_calendar_id: None,
         })
     }
 

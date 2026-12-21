@@ -212,6 +212,13 @@ fn missing_vendor_calendar() {
 }
 
 #[test]
+fn missing_purchase_receipt_vendor_calendar() {
+    let mut s = reservations();
+    s.supplies[0].vendor_calendar_id = Some(key("lost"));
+    assert!(failure(&s).is_missing_calendar());
+}
+
+#[test]
 fn even_an_unplanned_policy_needs_a_known_site() {
     let mut s = purchase();
     s.policies[0].planning_method = PlanningMethod::None;

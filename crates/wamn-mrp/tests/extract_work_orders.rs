@@ -182,6 +182,7 @@ async fn partial_job_uses_site_workdays_and_input_line_pool(pool: PgPool) -> Tes
             gr_processing_days: 2,
             firm_planned_order_type: None,
             src_site_location_id: None,
+            vendor_calendar_id: None,
         }]
     );
     assert_eq!(
