@@ -453,6 +453,97 @@ fn row_140_poq_keeps_both_splits_on_time_for_the_first_need() -> Result<(), Plan
 }
 
 #[test]
+fn shortened_poq_window_falls_back_when_the_resized_lot_misses_a_cutoff() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("pump");
+    let bom = b.bom(&item);
+    let make = b.make(&item, &bom, 1);
+    let buy = b.buy(&item, 1);
+    b.sale(&item, 4, 1);
+    let second = b.sale(&item, 6, 2);
+    b.sale(&item, 2, 3);
+    let mut s = b.build();
+    s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[0].period_order_days = Some(5);
+    s.sources[0].lead_time_fixed_days = Some(0.into());
+    s.sources[0].lead_time_per_unit_days = Some(1.into());
+    s.sources[0].min_order_qty = 6.into();
+    s.sources[0].max_order_qty = Some(10.into());
+    s.sources[1].effective_date = Some(day(3));
+
+    // Dropping D3 would turn two sixes into a single ten, past D2's D6 cutoff.
+    let result = plan(&s)?;
+    let lots: Vec<_> = result
+        .planned_orders
+        .iter()
+        .map(|order| (&order.item_source_id, order.quantity, order.available_date))
+        .collect();
+    assert_eq!(
+        lots,
+        [
+            (&make, 6.into(), day(6)),
+            (&make, 6.into(), day(6)),
+            (&buy, 2.into(), day(3)),
+        ]
+    );
+    assert_eq!(
+        result
+            .requirement(&second)
+            .and_then(|r| r.projected_coverage_date),
+        Some(day(6))
+    );
+    Ok(())
+}
+
+#[test]
+fn shortened_poq_window_checks_the_first_need_after_merging_splits() -> Result<(), PlanError> {
+    // Removing D3 changes two lots of 6 to one of 9.
+    check_first_need_cutoff(2)
+}
+
+#[test]
+fn shortened_poq_window_checks_the_first_need_with_unchanged_lots() -> Result<(), PlanError> {
+    // Removing D3 leaves a lot of 9 because the order multiple is 3.
+    check_first_need_cutoff(1)
+}
+
+fn check_first_need_cutoff(third_qty: i32) -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("pump");
+    let bom = b.bom(&item);
+    let make = b.make(&item, &bom, 1);
+    let buy = b.buy(&item, 1);
+    b.sale(&item, 1, 1);
+    b.sale(&item, 7, 2);
+    b.sale(&item, third_qty, 3);
+    let mut s = b.build();
+    s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[0].period_order_days = Some(5);
+    s.sources[0].lead_time_fixed_days = Some(0.into());
+    s.sources[0].lead_time_per_unit_days = Some(1.into());
+    s.sources[0].min_order_qty = 6.into();
+    s.sources[0].max_order_qty = Some(9.into());
+    s.sources[0].order_multiple = Some(3.into());
+    s.sources[1].effective_date = Some(day(3));
+
+    // A lot of 9 meets the second need's D9 cutoff but misses the first one's D6 cutoff.
+    let orders = plan(&s)?.planned_orders;
+    let lots: Vec<_> = orders
+        .iter()
+        .map(|order| (&order.item_source_id, order.quantity, order.available_date))
+        .collect();
+    assert_eq!(
+        lots,
+        [
+            (&make, 6.into(), day(6)),
+            (&make, 6.into(), day(6)),
+            (&buy, third_qty.into(), day(3)),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn fastest_source_sets_the_cutoff_for_a_late_receipt() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");

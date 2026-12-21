@@ -66,7 +66,7 @@ impl Routes<'_> {
         let mut candidates = Vec::with_capacity(sources.len());
         for source in sources {
             let route = &self.by_id[&source.id];
-            let quantities = route.lots(trigger, pool, None)?;
+            let (quantities, _) = route.lots(trigger, pool, None)?;
             let lots = route.schedule_lots(trigger.trigger_type, day, quantities)?;
             let available = latest_available(&lots);
             candidates.push((source, (lots, available)));
@@ -82,9 +82,18 @@ impl Routes<'_> {
             && next.need_date < available
         {
             let route = &self.by_id[&source.id];
-            let quantities = route.lots(trigger, pool, Some((self, available)))?;
-            if quantities.iter().ne(lots.iter().map(|(qty, _)| qty)) {
-                lots = route.schedule_lots(trigger.trigger_type, day, quantities)?;
+            let (quantities, shortened_cutoff) =
+                route.lots(trigger, pool, Some((self, available)))?;
+            // Rounding can leave the same lots even when a cutoff shortened the window.
+            if let Some(cutoff) = shortened_cutoff {
+                if quantities.iter().ne(lots.iter().map(|(qty, _)| qty)) {
+                    lots = route.schedule_lots(trigger.trigger_type, day, quantities)?;
+                }
+                if latest_available(&lots) > cutoff {
+                    let target = qty::checked_add(trigger.target, trigger.floor)?;
+                    let quantities = route.split_target(target)?;
+                    lots = route.schedule_lots(trigger.trigger_type, day, quantities)?;
+                }
             }
         }
         Ok((source, lots))
@@ -262,7 +271,7 @@ pub(super) fn run(
         if need.open.is_zero() {
             continue;
         }
-        need.consume(pool, SupplyPass::Free(routes))?;
+        let cutoff = need.consume(pool, SupplyPass::Free(routes))?;
         if !need.open.is_zero()
             && let Some(routes) = routes
         {
@@ -273,6 +282,7 @@ pub(super) fn run(
                     trigger_type: TriggerType::MrpShortage,
                     day: date,
                     target: need.open,
+                    cutoff,
                     floor: floor.map_or(Decimal::ZERO, |_| routes.policy.safety_stock_qty),
                     following: &result.requirements[i + 1..requirements.end],
                     counted: 0,
@@ -323,7 +333,11 @@ struct Need<'a> {
 }
 
 impl Need<'_> {
-    fn consume(&mut self, pool: &mut PoolState<'_>, pass: SupplyPass<'_>) -> Result<(), PlanError> {
+    fn consume(
+        &mut self,
+        pool: &mut PoolState<'_>,
+        pass: SupplyPass<'_>,
+    ) -> Result<Option<NaiveDate>, PlanError> {
         let queue = if matches!(pass, SupplyPass::Retained) {
             &mut pool.beyond_horizon
         } else {
@@ -385,7 +399,7 @@ impl Need<'_> {
                 queue.remove(index);
             }
         }
-        Ok(())
+        Ok(attainable_day)
     }
 
     fn take(&mut self, key: &SupplyRef, supply: &mut SupplyBalance<'_>) -> Result<(), PlanError> {
@@ -418,6 +432,8 @@ struct Trigger<'a> {
     trigger_type: TriggerType,
     day: NaiveDate,
     target: Decimal,
+    // Late receipts may have reduced the target after this cutoff was set.
+    cutoff: Option<NaiveDate>,
     floor: Decimal,
     following: &'a [Requirement],
     counted: usize,
@@ -518,6 +534,7 @@ impl Routes<'_> {
                 trigger_type: TriggerType::RopTrigger,
                 day: plan.snapshot_date,
                 target,
+                cutoff: None,
                 floor: Decimal::ZERO,
                 following: &[],
                 counted: 0,
@@ -569,6 +586,7 @@ impl Routes<'_> {
                 trigger_type: TriggerType::SafetyStockRefill,
                 day,
                 target: gap,
+                cutoff: refill_day,
                 floor: Decimal::ZERO,
                 following: &plan.result.requirements[following],
                 counted,
@@ -599,15 +617,17 @@ impl Replenishment<'_> {
         }
     }
 
+    // Return the earliest retained cutoff only if a cutoff shortened the window.
     fn lots(
         &self,
         trigger: &Trigger<'_>,
         pool: &PoolState<'_>,
         chosen: Option<(&Routes<'_>, NaiveDate)>,
-    ) -> Result<Vec<Decimal>, PlanError> {
+    ) -> Result<(Vec<Decimal>, Option<NaiveDate>), PlanError> {
         if trigger.trigger_type == TriggerType::RopTrigger {
-            return self.bounds.split(trigger.target);
+            return Ok((self.bounds.split(trigger.target)?, None));
         }
+        let mut shortened_cutoff = None;
         let policy = self.policy;
         let target = match policy.lot_sizing_rule {
             LotSizingRule::Poq => {
@@ -625,6 +645,7 @@ impl Replenishment<'_> {
                 // Stock counted toward a refill is still free for demand in consume.
                 let mut free = supply.map(|s| (s, s.remaining_qty)).peekable();
                 let mut unmet = Decimal::ZERO;
+                let mut earliest_cutoff = None;
                 for row in trigger.following {
                     if (row.need_date - trigger.day).num_days() >= i64::from(days) {
                         break;
@@ -657,15 +678,28 @@ impl Replenishment<'_> {
                             }
                             free.next();
                         }
-                        if unmet > Decimal::ZERO
-                            && available
-                                > routes.attainable_day(
-                                    TriggerType::MrpShortage,
-                                    row.need_date,
-                                    open.min(unmet),
-                                )?
-                        {
-                            break;
+                        if unmet > Decimal::ZERO {
+                            let cutoff = routes.attainable_day(
+                                TriggerType::MrpShortage,
+                                row.need_date,
+                                open.min(unmet),
+                            )?;
+                            if available > cutoff {
+                                let first = match trigger.cutoff {
+                                    Some(date) => date,
+                                    None => routes.attainable_day(
+                                        trigger.trigger_type,
+                                        trigger.day,
+                                        trigger.target,
+                                    )?,
+                                };
+                                shortened_cutoff =
+                                    Some(earliest_cutoff.map_or(first, |date| first.min(date)));
+                                break;
+                            }
+                            if earliest_cutoff.is_none_or(|date| cutoff < date) {
+                                earliest_cutoff = Some(cutoff);
+                            }
                         }
                     }
                     // Only demand can raise the peak. Count each receipt once, before
@@ -683,7 +717,7 @@ impl Replenishment<'_> {
             }
             _ => trigger.target,
         };
-        self.split_target(target)
+        Ok((self.split_target(target)?, shortened_cutoff))
     }
 }
 
