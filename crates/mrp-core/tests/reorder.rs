@@ -51,6 +51,22 @@ fn fixed_lot_below_the_reorder_level_is_kept() -> Result<(), PlanError> {
 }
 
 #[test]
+fn mrp_keeps_the_full_purchase_as_excess_inside_the_fence() -> Result<(), PlanError> {
+    let mut snapshot = purchase(10, None);
+    snapshot.policies[0].planning_method = PlanningMethod::Mrp;
+    let result = plan_with_receipt_checks(&snapshot)?;
+    assert!(result.planned_orders.is_empty());
+    assert_eq!(
+        result.actions,
+        [ActionMessage {
+            reason: "The receipt for item gear has 10 unassigned units.".into(),
+            ..excess(&snapshot, 10)
+        }]
+    );
+    Ok(())
+}
+
+#[test]
 fn fixed_lot_protects_the_reorder_point_plus_one_lot() -> Result<(), PlanError> {
     let snapshot = purchase(30, None);
     let result = plan_with_receipt_checks(&snapshot)?;

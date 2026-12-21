@@ -299,9 +299,10 @@ fn classify(
     let mut sources = BTreeMap::new();
     for source in &snapshot.sources {
         if source.active && graph::intersects_horizon(source, snapshot) {
-            // Nodes without automatic replenishment need not have a unique route.
+            // Only routes that fit the same receipt can make its limits ambiguous.
+            let key = (&source.item_id, &source.site_location_id);
             sources
-                .entry((&source.item_id, &source.site_location_id))
+                .entry((key, source.source_type))
                 .and_modify(|entry| *entry = None)
                 .or_insert(Some(source));
         }
@@ -317,7 +318,6 @@ fn classify(
         let pool = pools.remove(node).unwrap_or_default();
         let margin = margins.get(node);
         let fence_days = policies[&key].planning_time_fence_days;
-        let source = sources.get(&key).copied().flatten();
         let quantities = receipt_quantities(group, dates, &pool, margin)?;
         let mut reviews = Vec::new();
         for (balance, (amount, excess)) in group.iter().zip(quantities) {
@@ -348,7 +348,7 @@ fn classify(
                         (ActionType::Cancel, remaining, Some(Decimal::ZERO))
                     }
                     Some(route) => {
-                        let matching = source.filter(|s| s.source_type == route);
+                        let matching = sources.get(&(key, route)).copied().flatten();
                         let suggested = decreased_quantity(receipt, excess, matching)?;
                         if suggested >= remaining {
                             continue;

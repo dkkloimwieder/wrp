@@ -4,7 +4,8 @@ mod common;
 
 use common::plan_with_receipt_checks;
 use mrp_core::{
-    ActionMessage, ActionTarget, ActionType, ExtKey, OrderType, PlanError, PlanningSnapshot,
+    ActionMessage, ActionTarget, ActionType, ExtKey, OrderType, PlanError, PlanningMethod,
+    PlanningSnapshot,
     fixture::{SnapshotBuilder, day},
 };
 
@@ -108,6 +109,27 @@ fn decrease_rounds_the_total_before_deducting_received_units() -> Result<(), Pla
 fn minimum_that_keeps_the_full_balance_suppresses_advice() -> Result<(), PlanError> {
     let result = plan_with_receipt_checks(&partial_purchase(100))?;
     assert!(result.actions.is_empty(), "{:?}", result.actions);
+    Ok(())
+}
+
+#[test]
+fn purchase_keeps_the_buy_minimum_when_a_make_source_is_also_active() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 1);
+    let revision = b.bom(&item);
+    b.make(&item, &revision, 1);
+    b.po(&item, 10, 3);
+    b.sale(&item, 4, 3);
+    let mut snapshot = b.build();
+    snapshot.policies[0].planning_method = PlanningMethod::None;
+    snapshot.sources[0].min_order_qty = 10.into();
+
+    for _ in 0..2 {
+        let result = plan_with_receipt_checks(&snapshot)?;
+        assert!(result.actions.is_empty(), "{:?}", result.actions);
+        snapshot.sources.reverse();
+    }
     Ok(())
 }
 

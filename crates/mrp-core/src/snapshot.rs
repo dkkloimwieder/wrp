@@ -178,7 +178,7 @@ impl ItemPlanningPolicy {
 }
 
 /// Route used to replenish an item at a site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceType {
     /// Procure from a vendor.
