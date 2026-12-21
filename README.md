@@ -485,18 +485,18 @@ The integration test in [tests/flow.rs](crates/wamn-mrp/tests/flow.rs) runs the 
 
 | Stage | Run 1 | Run 2 |
 |---|---:|---:|
-| Extraction | 264.796 ms | 1.122 s |
-| Planning | 536.916 ms | 1.124 s |
-| Persistence and publication | 9.588 s | 3.750 s |
+| Extraction | 285.738 ms | 484.071 ms |
+| Planning | 701.563 ms | 704.581 ms |
+| Persistence and publication | 8.226 s | 2.861 s |
 
-Firming took 524.637 s in total. Conversion took 236.319 s.
+Firming took 472.033 s in total. Conversion took 251.949 s.
 Each stage made one call per order.
 
 | Order type | Orders | Total quantity | Firming total (s) | Firming median (ms/call) | Conversion total (s) | Conversion median (ms/call) |
 |---|---:|---:|---:|---:|---:|---:|
-| Purchase | 20,999 | 133,948 | 224.764 | 8.885 | 98.841 | 4.189 |
-| Transfer | 13,930 | 141,448 | 152.135 | 9.121 | 65.962 | 4.183 |
-| Work | 13,430 | 68,724 | 147.737 | 9.139 | 71.516 | 4.582 |
+| Purchase | 20,999 | 133,948 | 202.968 | 8.122 | 107.943 | 4.310 |
+| Transfer | 13,930 | 141,448 | 137.239 | 8.298 | 69.679 | 4.277 |
+| Work | 13,430 | 68,724 | 131.826 | 8.233 | 74.326 | 4.646 |
 
 ## Decisions and defaults
 
