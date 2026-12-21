@@ -450,3 +450,144 @@ fn phantom_explodes_the_bom_on_each_need_date() -> Result<(), PlanError> {
     }
     Ok(())
 }
+
+#[test]
+fn purchase_advice_matches_the_vendor_on_the_receipt_day() -> Result<(), PlanError> {
+    for (scheduled, quantity, suggested) in [(8, 3, 13), (10, 8, 11)] {
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("gear");
+        b.buy(&item, 1);
+        b.buy(&item, 2);
+        b.po(&item, 12, scheduled);
+        b.sale(&item, 3, 13);
+        let fridays = b.calendar(0b001_0000);
+        let mut s = change_on_day_ten(b);
+        s.sources[0].vendor_id = Some(ExtKey("A".into()));
+        s.sources[1].vendor_id = Some(ExtKey("B".into()));
+        s.supplies[0].vendor_id = s.sources[1].vendor_id.clone();
+        s.sources[0].min_order_qty = 10.into();
+        s.sources[1].min_order_qty = 5.into();
+        s.sources[1].order_multiple = Some(4.into());
+        s.sources[1].vendor_calendar_id = Some(fridays.clone());
+        s.supplies[0].vendor_calendar_id = Some(fridays);
+
+        let result = plan(&s)?;
+        assert_eq!(result.actions.len(), 2);
+        assert_eq!(result.actions[0].suggested_qty, Some(quantity.into()));
+        assert_eq!(result.actions[1].suggested_date, Some(day(suggested)));
+        s.sources.reverse();
+        assert_eq!(plan(&s)?, result);
+    }
+    Ok(())
+}
+
+#[test]
+fn expired_make_source_keeps_the_firm_dates_and_frozen_component()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut b = SnapshotBuilder::default();
+    let pump = b.item("pump");
+    let gear = b.item("gear");
+    let bom = b.bom(&pump);
+    b.component(&bom, &gear, 99);
+    let expired = b.make(&pump, &bom, 2);
+    b.buy(&pump, 1);
+    b.buy(&gear, 1);
+    let firm = b.firm_planned_order(&pump, 2, 6, OrderType::Work);
+    let frozen = b.firm_planned_order_line(&firm, &gear, 5, 4);
+    let sale = b.sale(&pump, 2, 6);
+    let mut s = b.build();
+    s.sources[0].expiration_date = Some(day(-1));
+    s.supplies[0].start_date = Some(day(4));
+    s.supplies[0].remaining_run_days = Some(2);
+    s.supplies[0].item_source_id = Some(expired.clone());
+    let restored: PlanningSnapshot = serde_json::from_value(serde_json::to_value(&s)?)?;
+    assert_eq!(restored.supplies[0].item_source_id, Some(expired));
+
+    let result = plan(&restored)?;
+    let demand = result.requirement(&sale).ok_or("missing sale")?;
+    assert_eq!(demand.projected_coverage_date, Some(day(6)));
+    assert_eq!(
+        result.pegs(demand.id).next().map(|p| &p.supply),
+        Some(&firm)
+    );
+    let input = result.requirement(&frozen).ok_or("missing frozen line")?;
+    assert_eq!((input.required_qty, input.need_date), (5.into(), day(4)));
+    assert_eq!(result.planned_orders.len(), 1);
+    assert_eq!(result.planned_orders[0].node, gear);
+    Ok(())
+}
+
+#[test]
+fn receipt_limits_and_calendar_follow_physical_arrival_before_processing() -> Result<(), PlanError>
+{
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 1);
+    b.buy(&item, 1);
+    b.po(&item, 12, 9);
+    b.sale(&item, 3, 13);
+    let fridays = b.calendar(0b001_0000);
+    let mut s = change_on_day_ten(b);
+    s.sources[0].vendor_calendar_id = Some(fridays);
+    s.sources[0].min_order_qty = 7.into();
+    s.sources[1].vendor_id = Some(ExtKey("other".into()));
+    s.policies[0].planning_time_fence_days = 10;
+    s.policies[0].gr_processing_days = 1;
+    s.supplies[0].gr_processing_days = 1;
+    s.supplies[0].available_date = Some(day(10));
+
+    for revised in [false, true] {
+        if revised {
+            s.supplies[0].fixed_receipt_date = Some(day(10));
+            s.supplies[0].available_date = Some(day(11));
+            s.supplies[0].revised_eta_date = Some(day(9));
+        }
+        let result = plan(&s)?;
+        assert_eq!(result.actions.len(), 2);
+        assert_eq!(result.actions[0].scheduled_date, Some(day(10)));
+        assert_eq!(result.actions[0].suggested_qty, Some(7.into()));
+        assert_eq!(result.actions[1].suggested_date, Some(day(11)));
+    }
+    Ok(())
+}
+
+#[test]
+fn unplanned_node_uses_only_the_matching_vendor_for_purchase_limits() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 1);
+    b.buy(&item, 2);
+    b.po(&item, 12, 3);
+    b.sale(&item, 3, 3);
+    let mut s = b.build();
+    s.policies[0].planning_method = PlanningMethod::None;
+    s.sources[0].vendor_id = Some(ExtKey("A".into()));
+    s.sources[1].vendor_id = Some(ExtKey("B".into()));
+    s.supplies[0].vendor_id = s.sources[1].vendor_id.clone();
+    s.sources[1].min_order_qty = 7.into();
+    assert_eq!(plan(&s)?.actions[0].suggested_qty, Some(7.into()));
+    s.sources[0].vendor_id = s.sources[1].vendor_id.clone();
+    assert_eq!(plan(&s)?.actions[0].suggested_qty, Some(3.into()));
+    Ok(())
+}
+
+#[test]
+fn reserved_purchase_after_the_horizon_uses_its_own_vendor_calendar() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 1);
+    b.buy(&item, 2);
+    let po = b.po(&item, 3, 12);
+    let sale = b.sale(&item, 3, 6);
+    b.hard_allocation(&po, &sale, 3);
+    let fridays = b.calendar(0b001_0000);
+    let mut s = change_on_day_ten(b);
+    s.display_horizon_date = day(8);
+    s.calc_horizon_date = day(9);
+    s.sources[0].vendor_id = Some(ExtKey("other".into()));
+    s.sources[1].vendor_calendar_id = Some(fridays);
+    let result = plan(&s)?;
+    assert_eq!(result.actions[0].scheduled_date, Some(day(12)));
+    assert_eq!(result.actions[0].suggested_date, Some(day(4)));
+    Ok(())
+}

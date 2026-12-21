@@ -1,6 +1,6 @@
 //! Ordered catalog reads for the master-data portion of a snapshot.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
 use mrp_core::{
@@ -146,7 +146,7 @@ async fn sources(db: &mut PgConnection, timezone: &str) -> Result<Vec<ItemSource
     // Non-inventory parents, including nonstock phantoms, have no stock
     // UOM. Their production unit is the family base unit, with rate 1.
     let rows = sqlx::query(
-        "SELECT s.id, s.item_id, s.site_location_id, s.source_type, s.vendor_id,
+        "SELECT s.id, s.item_id, s.site_location_id, s.source_type, s.vendor_id, s.active,
                 c.id AS vendor_calendar_id, s.bom_id, s.src_site_location_id,
                 CASE WHEN s.source_type = 'make' AND i.stock_uom_id IS NULL THEN 1
                      ELSE stock.conversion_rate END AS parent_stock_rate,
@@ -155,9 +155,12 @@ async fn sources(db: &mut PgConnection, timezone: &str) -> Result<Vec<ItemSource
                 s.lead_time_days, s.min_order_qty, s.max_order_qty, s.order_multiple
          FROM item_source s JOIN item i ON i.id = s.item_id
          LEFT JOIN unit_of_measure stock ON s.source_type = 'make' AND stock.id = i.stock_uom_id
-         LEFT JOIN vendor_calendar vc ON vc.vendor_id = s.vendor_id
+         LEFT JOIN vendor_calendar vc ON vc.vendor_id = s.vendor_id AND s.active
          LEFT JOIN calendar c ON c.id = vc.calendar_id AND c.active
-         WHERE s.active ORDER BY s.id",
+         WHERE s.active OR EXISTS (
+             SELECT 1 FROM mrp_firm_planned_order f
+             WHERE f.status = 'firmed' AND f.item_source_id = s.id
+         ) ORDER BY s.id",
     )
     .bind(timezone)
     .fetch_all(db)
@@ -190,7 +193,7 @@ async fn sources(db: &mut PgConnection, timezone: &str) -> Result<Vec<ItemSource
                 min_order_qty: row.try_get("min_order_qty")?,
                 max_order_qty: row.try_get("max_order_qty")?,
                 order_multiple: row.try_get("order_multiple")?,
-                active: true,
+                active: row.try_get("active")?,
             })
         })
         .collect()
@@ -210,6 +213,7 @@ async fn candidates(
     db: &mut PgConnection,
     timezone: &str,
     start: NaiveDate,
+    end: NaiveDate,
 ) -> Result<BTreeMap<ExtKey, Vec<Candidate>>, Error> {
     let rows = sqlx::query_as::<_, Candidate>(
         "SELECT s.id AS source_id, r.id, r.bom_id, r.site_location_id,
@@ -221,12 +225,15 @@ async fn candidates(
          JOIN bom_revision r ON r.bom_id = b.bom_id AND r.site_location_id = b.site_location_id
          JOIN bom_revision_status rs ON rs.id = r.status_id
          WHERE s.active AND s.source_type = 'make' AND b.active AND rs.code = 'active'
+           AND (s.expiration_at IS NULL OR (s.expiration_at AT TIME ZONE $1::text)::date >= $2)
+           AND (s.effective_at IS NULL OR (s.effective_at AT TIME ZONE $1::text)::date <= $3)
            AND (s.bom_revision_id IS NULL OR s.bom_revision_id = r.id)
            AND (r.expiration_at IS NULL OR (r.expiration_at AT TIME ZONE $1::text)::date >= $2)
          ORDER BY s.id, r.id",
     )
     .bind(timezone)
     .bind(start)
+    .bind(end)
     .fetch_all(db)
     .await?;
     let mut by_source = BTreeMap::<_, Vec<_>>::new();
@@ -261,46 +268,65 @@ pub(super) async fn load_routes(
     snapshot: &mut PlanningSnapshot,
 ) -> Result<(), Error> {
     let start = snapshot.snapshot_date;
-    snapshot.sources = sources(db, timezone).await?;
-    let candidates = candidates(db, timezone, start).await?;
-    let mut revisions = BTreeMap::new();
-    // Exclude revisions already ambiguous within the display horizon
-    // before their components can introduce edges into the sourcing graph.
-    for source in &mut snapshot.sources {
-        if let Some(rows) = candidates.get(&source.id)
-            && let Some(r) = select(rows, start, snapshot.display_horizon_date)
-        {
-            source.bom_revision_id = Some(key(r.id));
-            revisions.entry(r.id).or_insert_with(|| BomRevisionDef {
-                id: key(r.id),
-                bom_id: key(r.bom_id),
-                site_location_id: key(r.site_location_id),
-                components: Vec::new(),
-            });
+    let mut pending = sources(db, timezone).await?;
+    let mut unresolved = Vec::new();
+    let mut by_source = BTreeMap::new();
+    let mut loaded = BTreeSet::new();
+    // A longer lead can bring another source into the calculation interval.
+    loop {
+        let end = snapshot.calc_horizon_date;
+        let entering: Vec<_> = pending
+            .extract_if(.., |s| {
+                s.active
+                    && s.effective_date.is_none_or(|d| d <= end)
+                    && s.expiration_date.is_none_or(|d| d >= start)
+            })
+            .collect();
+        if entering.is_empty() {
+            break;
         }
+        if entering.iter().any(|s| s.source_type == SourceType::Make) {
+            by_source = candidates(db, timezone, start, end).await?;
+        }
+        let mut revisions = BTreeMap::new();
+        for mut source in entering {
+            if source.source_type == SourceType::Make {
+                let Some(r) = by_source
+                    .get(&source.id)
+                    .and_then(|rows| select(rows, start, end))
+                else {
+                    // Keep unresolved routes for validation without following their edges.
+                    unresolved.push(source);
+                    continue;
+                };
+                source.bom_revision_id = Some(key(r.id));
+                if loaded.insert(r.id) {
+                    revisions.insert(
+                        r.id,
+                        BomRevisionDef {
+                            id: key(r.id),
+                            bom_id: key(r.bom_id),
+                            site_location_id: key(r.site_location_id),
+                            components: Vec::new(),
+                        },
+                    );
+                }
+            }
+            snapshot.sources.push(source);
+        }
+        if !revisions.is_empty() {
+            load_components(db, &mut revisions).await?;
+            snapshot.boms.extend(revisions.into_values());
+        }
+        snapshot.calc_horizon_date = horizon::calculate(snapshot)?;
     }
-    load_components(db, &mut revisions).await?;
-    snapshot.boms = revisions.into_values().collect();
-
-    // A legal route must already be effective on Day 0. Use those routes
-    // provisionally to compute the horizon, then check the entire interval.
-    // Keep unresolved sources for validation, but never follow their edges.
-    let unresolved: Vec<_> = snapshot
-        .sources
-        .extract_if(.., |s| {
-            s.effective_date.is_some_and(|date| date > start)
-                || s.expiration_date.is_some_and(|date| date < start)
-                || (s.source_type == SourceType::Make && s.bom_revision_id.is_none())
-        })
-        .collect();
-    snapshot.calc_horizon_date = horizon::calculate(snapshot)?;
-    if !unresolved.is_empty() {
-        snapshot.sources.extend(unresolved);
-        snapshot.sources.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-    }
+    snapshot.sources.extend(unresolved);
+    snapshot.sources.extend(pending);
+    snapshot.sources.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    snapshot.boms.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     let mut selected = BTreeMap::new();
     for source in &mut snapshot.sources {
-        source.bom_revision_id = candidates
+        source.bom_revision_id = by_source
             .get(&source.id)
             .and_then(|rows| select(rows, start, snapshot.calc_horizon_date))
             .map(|r| {

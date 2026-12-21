@@ -374,3 +374,60 @@ async fn source_expiring_before_fenced_release_cannot_cover_the_horizon(
     assert!(plan(&snapshot).is_err_and(|e| e.is_missing_route()));
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn longer_source_starting_at_the_first_horizon_extends_it(pool: PgPool) -> TestResult {
+    let f = receiving(&pool, 127).await?;
+    let item = f.item("gear").await?;
+    let first = f.buy(item, 3).await?;
+    let next = f.buy(item, 6).await?;
+    sqlx::query("UPDATE item_source SET expiration_at = $2 WHERE id = $1")
+        .bind(first)
+        .bind(common::at(9))
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE item_source SET effective_at = $2 WHERE id = $1")
+        .bind(next)
+        .bind(common::at(10))
+        .execute(&pool)
+        .await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 1, 0, 13)
+        .await?;
+
+    let mut options = ExtractOptions::new(snapshot_at());
+    options.display_horizon_days = 7;
+    let snapshot = extract(&pool, &options).await?.snapshot;
+    assert_eq!(snapshot.calc_horizon_date, day(13));
+    let result = plan(&snapshot)?;
+    assert_eq!(result.planned_orders[0].release_date, day(7));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn purchase_lead_does_not_follow_a_later_make_sources_components(pool: PgPool) -> TestResult {
+    let f = receiving(&pool, 127).await?;
+    let pump = f.item("pump").await?;
+    let gear = f.item("gear").await?;
+    let buy = f.buy(pump, 10).await?;
+    let bom = f.bom("pump", pump).await?;
+    f.component(bom, 1, gear, 1, 0).await?;
+    let make = f.make(pump, bom, 1).await?;
+    f.buy(gear, 10).await?;
+    sqlx::query("UPDATE item_source SET expiration_at = $2 WHERE id = $1")
+        .bind(buy)
+        .bind(common::at(7))
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE item_source SET effective_at = $2, expiration_at = $3 WHERE id = $1")
+        .bind(make)
+        .bind(common::at(8))
+        .bind(common::at(18))
+        .execute(&pool)
+        .await?;
+    let mut options = ExtractOptions::new(snapshot_at());
+    options.display_horizon_days = 7;
+    let s = extract(&pool, &options).await?.snapshot;
+    assert_eq!(s.calc_horizon_date, day(18));
+    plan(&s)?;
+    Ok(())
+}

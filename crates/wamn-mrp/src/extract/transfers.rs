@@ -58,7 +58,8 @@ pub(super) async fn load(
     let today = out.snapshot.snapshot_date;
     let mut lead_times = BTreeMap::new();
     for source in &out.snapshot.sources {
-        if source.source_type == SourceType::Transfer
+        if source.active
+            && source.source_type == SourceType::Transfer
             && source.effective_date.is_none_or(|d| d <= today)
             && source.expiration_date.is_none_or(|d| d >= today)
             && let Some(origin) = &source.src_site_location_id

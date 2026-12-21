@@ -9,7 +9,7 @@ use super::{Assignments, Dates, Projected, Timing, peg_date, safety::Margin};
 use crate::{
     ActionMessage, ActionType, ExtKey, ItemSource, PeggingType, PlanError, PlanningResult,
     PlanningSnapshot, PoolNodeKey, ReqId, SafetyStockPolicy, SourceType, SupplyOccurrence,
-    SupplyRef, SupplyType, graph, net, qty,
+    SupplyRef, SupplyType, net, qty,
     schedule::{CalendarIndex, add_gr_days, receipt_by},
 };
 
@@ -116,9 +116,13 @@ pub(super) fn run(
             find_alternatives(group, dates, pool)?;
         }
     }
+    if earliest.is_empty() && pools.is_empty() {
+        return Ok(());
+    }
+    let sources = ReceiptSources::new(snapshot);
     if !earliest.is_empty() {
         reschedule(
-            snapshot,
+            &sources,
             calendars,
             earliest,
             &mut margins,
@@ -128,7 +132,7 @@ pub(super) fn run(
     }
     if !pools.is_empty() {
         classify(
-            snapshot,
+            &sources,
             unassigned,
             dates,
             pools,
@@ -139,14 +143,88 @@ pub(super) fn run(
     Ok(())
 }
 
+fn receipt_route(supply_type: SupplyType) -> Option<SourceType> {
+    match supply_type {
+        SupplyType::PurchaseOrderLine | SupplyType::PurchaseOrderLineRelease => {
+            Some(SourceType::Buy)
+        }
+        SupplyType::WorkOrder => Some(SourceType::Make),
+        SupplyType::TransferAwaitingDispatch => Some(SourceType::Transfer),
+        _ => None,
+    }
+}
+
+struct ReceiptSources<'a> {
+    snapshot: &'a PlanningSnapshot,
+    by_receipt: BTreeMap<(SupplyType, &'a ExtKey), &'a ItemSource>,
+}
+
+impl<'a> ReceiptSources<'a> {
+    fn new(snapshot: &'a PlanningSnapshot) -> Self {
+        let mut routes = BTreeMap::<_, Vec<_>>::new();
+        for source in snapshot.sources.iter().filter(|s| s.active) {
+            routes
+                .entry((
+                    &source.item_id,
+                    &source.site_location_id,
+                    source.source_type,
+                ))
+                .or_default()
+                .push(source);
+        }
+        // The same physical receipt governs both recommendations, even outside the horizon.
+        let mut by_receipt = BTreeMap::new();
+        for receipt in &snapshot.supplies {
+            let Some(route) = receipt_route(receipt.supply_type) else {
+                continue;
+            };
+            let Some(day) = receipt.revised_eta_date.or(receipt.fixed_receipt_date) else {
+                continue;
+            };
+            let node = &receipt.node;
+            let Some(candidates) = routes.get(&(&node.item_id, &node.site_location_id, route))
+            else {
+                continue;
+            };
+            let mut matches = candidates.iter().copied().filter(|s| {
+                s.effective_date.is_none_or(|start| start <= day)
+                    && s.expiration_date.is_none_or(|end| day <= end)
+                    && match route {
+                        SourceType::Buy => s.vendor_id == receipt.vendor_id,
+                        SourceType::Make => s.bom_id == receipt.bom_id,
+                        SourceType::Transfer => {
+                            s.src_site_location_id == receipt.src_site_location_id
+                        }
+                    }
+            });
+            if let Some(source) = matches.next()
+                && matches.next().is_none()
+            {
+                by_receipt.insert((receipt.supply_type, &receipt.id), source);
+            }
+        }
+        Self {
+            snapshot,
+            by_receipt,
+        }
+    }
+
+    fn matching(&self, receipt: &SupplyOccurrence) -> Option<&'a ItemSource> {
+        self.by_receipt
+            .get(&(receipt.supply_type, &receipt.id))
+            .copied()
+    }
+}
+
 fn reschedule(
-    snapshot: &PlanningSnapshot,
+    sources: &ReceiptSources<'_>,
     calendars: &CalendarIndex<'_>,
     earliest: BTreeMap<(SupplyType, &ExtKey), (NaiveDate, NaiveDate, Decimal)>,
     margins: &mut BTreeMap<&PoolNodeKey, Margin>,
     pools: &mut BTreeMap<&PoolNodeKey, PoolDemand>,
     actions: &mut Vec<ActionMessage>,
 ) -> Result<(), PlanError> {
+    let snapshot = sources.snapshot;
     let policies: BTreeMap<_, _> = snapshot
         .policies
         .iter()
@@ -156,13 +234,7 @@ fn reschedule(
     receipts.sort_unstable_by_key(|s| (&s.durable_key, s.supply_type, &s.id));
     for receipt in receipts {
         // Firm planned orders are frozen. Only the undispatched leg of a transfer can move.
-        if !matches!(
-            receipt.supply_type,
-            SupplyType::PurchaseOrderLine
-                | SupplyType::PurchaseOrderLineRelease
-                | SupplyType::WorkOrder
-                | SupplyType::TransferAwaitingDispatch
-        ) {
+        if receipt_route(receipt.supply_type).is_none() {
             continue;
         }
         let Some(&(need, available, reserved)) = earliest.get(&(receipt.supply_type, &receipt.id))
@@ -173,7 +245,7 @@ fn reschedule(
             continue;
         }
         let Some((scheduled, suggested, netting_date)) =
-            receipt_dates(receipt, snapshot.snapshot_date, calendars, available, need)
+            receipt_dates(receipt, sources, calendars, available, need)
         else {
             continue;
         };
@@ -242,11 +314,11 @@ fn reschedule(
 }
 
 // A receipt can still be reduced when its original route is no longer in use.
-fn eligible_source_type(
+fn eligible_date(
     snapshot: &PlanningSnapshot,
     balance: &net::UnassignedReceipt<'_>,
     fence_days: u32,
-) -> Option<SourceType> {
+) -> Option<NaiveDate> {
     let scheduled = balance.scheduled_date?;
     if balance.uncertain
         || balance.receipt.started
@@ -256,14 +328,8 @@ fn eligible_source_type(
     {
         return None;
     }
-    match balance.receipt.supply_type {
-        SupplyType::PurchaseOrderLine | SupplyType::PurchaseOrderLineRelease => {
-            Some(SourceType::Buy)
-        }
-        SupplyType::WorkOrder => Some(SourceType::Make),
-        SupplyType::TransferAwaitingDispatch => Some(SourceType::Transfer),
-        _ => None,
-    }
+    receipt_route(balance.receipt.supply_type)?;
+    Some(scheduled)
 }
 
 fn decreased_quantity(
@@ -285,29 +351,19 @@ fn decreased_quantity(
 
 // Keep the documented pool order even though the decision waits for projection.
 fn classify(
-    snapshot: &PlanningSnapshot,
+    sources: &ReceiptSources<'_>,
     unassigned: &[net::UnassignedReceipt<'_>],
     dates: &Dates,
     mut pools: BTreeMap<&PoolNodeKey, PoolDemand>,
     margins: &BTreeMap<&PoolNodeKey, Margin>,
     actions: &mut Vec<ActionMessage>,
 ) -> Result<(), PlanError> {
+    let snapshot = sources.snapshot;
     let policies: BTreeMap<_, _> = snapshot
         .policies
         .iter()
         .map(|p| ((&p.item_id, &p.site_location_id), p))
         .collect();
-    let mut sources = BTreeMap::new();
-    for source in &snapshot.sources {
-        if source.active && graph::intersects_horizon(source, snapshot) {
-            // Only routes that fit the same receipt can make its limits ambiguous.
-            let key = (&source.item_id, &source.site_location_id);
-            sources
-                .entry((key, source.source_type))
-                .and_modify(|entry| *entry = None)
-                .or_insert(Some(source));
-        }
-    }
     let mut previous = std::mem::take(actions).into_iter();
     let mut copied = 0;
     for group in unassigned.chunk_by(|a, b| a.receipt.node == b.receipt.node) {
@@ -341,16 +397,16 @@ fn classify(
                     format!("The uncertain receipt for item {item} could not cover demand."),
                 )
             } else if !excess.is_zero() {
-                let route = eligible_source_type(snapshot, balance, fence_days);
+                let date = eligible_date(snapshot, balance, fence_days);
                 let remaining = receipt.remaining_qty;
-                let (action, scheduled, suggested) = match route {
+                let (action, scheduled, suggested) = match date {
                     None => (ActionType::ExcessWithinHorizon, excess, None),
                     Some(_) if excess == remaining && receipt.withheld_qty.is_zero() => {
                         (ActionType::Cancel, remaining, Some(Decimal::ZERO))
                     }
-                    Some(route) => {
+                    Some(_) => {
                         let whole = qty::checked_add(remaining, receipt.withheld_qty)?;
-                        let matching = sources.get(&(key, route)).copied().flatten();
+                        let matching = sources.matching(receipt);
                         let suggested = decreased_quantity(receipt, excess, matching)?;
                         if suggested >= whole {
                             continue;
@@ -498,11 +554,12 @@ fn receipt_quantities(
 /// A bounded calendar search can fail without invalidating settled coverage.
 fn receipt_dates(
     receipt: &SupplyOccurrence,
-    snapshot_date: NaiveDate,
+    sources: &ReceiptSources<'_>,
     calendars: &CalendarIndex<'_>,
     available: NaiveDate,
     need: NaiveDate,
 ) -> Option<(NaiveDate, NaiveDate, NaiveDate)> {
+    let snapshot_date = sources.snapshot.snapshot_date;
     let physical = receipt.revised_eta_date.or(receipt.fixed_receipt_date)?;
     let site = calendars.site(&receipt.node.site_location_id).ok()?;
     let processing = receipt.gr_processing_days;
@@ -523,7 +580,9 @@ fn receipt_dates(
     } else if matches!(
         receipt.supply_type,
         SupplyType::PurchaseOrderLine | SupplyType::PurchaseOrderLineRelease
-    ) && let Some(vendor) = &receipt.vendor_calendar_id
+    ) && let Some(vendor) = sources
+        .matching(receipt)
+        .and_then(|s| s.vendor_calendar_id.as_ref())
     {
         // Advice for an existing purchase is independent of procurement lead time.
         let deadline = receipt_by(&site, need, processing).ok()?;

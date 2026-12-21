@@ -17,6 +17,7 @@ struct FirmPlannedOrder {
     item_id: Uuid,
     site_location_id: Uuid,
     demand_pool_id: Uuid,
+    item_source_id: Uuid,
     order_type: String,
     src_site_location_id: Option<Uuid>,
     quantity: Decimal,
@@ -40,7 +41,7 @@ struct Line {
 
 pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Result<(), Error> {
     let rows = sqlx::query_as::<_, FirmPlannedOrder>(
-        "SELECT id, item_id, site_location_id, demand_pool_id, order_type, src_site_location_id,
+        "SELECT id, item_id, site_location_id, demand_pool_id, item_source_id, order_type, src_site_location_id,
                 quantity, release_date, receipt_date, available_date
          FROM mrp_firm_planned_order WHERE status = 'firmed' ORDER BY id",
     )
@@ -84,6 +85,9 @@ pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Re
             gr_processing_days,
             firm_planned_order_type: Some(order_type),
             src_site_location_id: row.src_site_location_id.map(key),
+            item_source_id: Some(key(row.item_source_id)),
+            vendor_id: None,
+            bom_id: None,
             vendor_calendar_id: None,
         });
     }

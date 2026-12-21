@@ -971,3 +971,66 @@ async fn conversion_waits_for_firm_planned_order_and_observes_cancellation(
     assert_eq!(totals(&pool).await?, (1, 0));
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn dated_purchases_keep_each_source_through_firming_and_conversion(
+    pool: PgPool,
+) -> TestResult {
+    let mut f = Fixture::new(pool.clone()).await?;
+    let item = f.item("gear").await?;
+    let vendor = f.vendor;
+    let first = f.buy(item, 1).await?;
+    f.vendor = f.vendor("second", None).await?;
+    let second = f.buy(item, 3).await?;
+    sqlx::query("UPDATE item_source SET expiration_at = $2 WHERE id = $1")
+        .bind(first)
+        .bind(at(9))
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE item_source SET effective_at = $2 WHERE id = $1")
+        .bind(second)
+        .bind(at(10))
+        .execute(&pool)
+        .await?;
+    let sale = f.sales_order("sale").await?;
+    f.sales_line(sale, 1, item, 2, 0, 8).await?;
+    f.sales_line(sale, 2, item, 3, 0, 12).await?;
+
+    let opts = options();
+    let snapshot = extract(&pool, &opts.extract).await?.snapshot;
+    assert_eq!(snapshot.sources.len(), 2);
+    let published = run(&pool, &opts).await?;
+    let orders: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT id, item_source_id FROM mrp_planned_order
+         WHERE mrp_run_id = $1 ORDER BY available_date",
+    )
+    .bind(published.run_id)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(orders.len(), 2);
+    for ((id, source), (expected, supplier)) in orders
+        .into_iter()
+        .zip([(first, vendor), (second, f.vendor)])
+    {
+        assert_eq!(source, expected);
+        let frozen = firm_planned_order(&pool, id).await?;
+        assert_eq!(frozen.item_source_id, expected);
+        assert_eq!(frozen.vendor_id, Some(supplier));
+        let converted = convert_firm_planned_order(&pool, frozen.id).await?;
+        let actual: Uuid = sqlx::query_scalar("SELECT vendor_id FROM purchase_order WHERE id = $1")
+            .bind(converted.order_id)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(actual, supplier);
+    }
+    let after = extract(&pool, &opts.extract).await?.snapshot;
+    for (offset, supplier) in [(8, vendor), (12, f.vendor)] {
+        let receipt = after
+            .supplies
+            .iter()
+            .find(|s| s.fixed_receipt_date == Some(at(offset).date_naive()))
+            .ok_or("missing converted receipt")?;
+        assert_eq!(receipt.vendor_id, Some(ExtKey(supplier.to_string())));
+    }
+    Ok(())
+}

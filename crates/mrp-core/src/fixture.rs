@@ -325,6 +325,13 @@ impl SnapshotBuilder {
             gr_processing_days: 0,
             firm_planned_order_type: None,
             src_site_location_id: None,
+            item_source_id: None,
+            vendor_id: matches!(
+                supply_type,
+                SupplyType::PurchaseOrderLine | SupplyType::PurchaseOrderLineRelease
+            )
+            .then(|| key("vendor")),
+            bom_id: None,
             vendor_calendar_id: None,
         })
     }

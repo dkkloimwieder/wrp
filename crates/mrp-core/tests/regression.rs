@@ -1205,7 +1205,7 @@ fn friday_vendor_purchase(
     b.sale(&item, 10, need);
     let fridays = b.calendar(0b001_0000);
     let mut s = b.build();
-    s.supplies[0].vendor_calendar_id = Some(fridays);
+    s.sources[0].vendor_calendar_id = Some(fridays);
     s.policies[0].gr_processing_days = processing;
     s.supplies[0].gr_processing_days = processing;
     s.supplies[0].available_date = Some(day(available));
@@ -1239,7 +1239,7 @@ fn row_26_purchase_moves_to_a_day_both_vendor_and_site_work() -> Result<(), Plan
     b.sale(&item, 10, 7);
     let weekdays = b.calendar(0b001_1111);
     let mut s = b.build();
-    s.supplies[0].vendor_calendar_id = Some(weekdays);
+    s.sources[0].vendor_calendar_id = Some(weekdays);
     s.calendars[0].exceptions.insert(day(4), false);
     // Monday demand needs one day of processing. The site is closed Friday
     // and the vendor is closed all weekend, so receive on Thursday.
@@ -1485,7 +1485,7 @@ fn row_27_friday_purchase_needs_no_move_for_sunday_demand() -> Result<(), PlanEr
     b.sale(&item, 10, 6);
     let weekdays = b.calendar(0b001_1111);
     let mut s = b.build();
-    s.supplies[0].vendor_calendar_id = Some(weekdays);
+    s.sources[0].vendor_calendar_id = Some(weekdays);
 
     let result = plan_in_both_orders(&s)?;
     assert!(result.actions.is_empty(), "{:?}", result.actions);
@@ -1506,7 +1506,7 @@ fn row_27_purchase_release_uses_vendor_workdays_or_site_alone() -> Result<(), Pl
         (None, 6, 6),
         (Some(weekdays), 6, 4),
     ] {
-        s.supplies[0].vendor_calendar_id = vendor;
+        s.sources[0].vendor_calendar_id = vendor;
         s.demands[0].need_date = day(need);
         let result = plan_in_both_orders(&s)?;
         assert_eq!(result.actions.len(), 1);

@@ -1,9 +1,9 @@
-//! Extend the display boundary along the Day 0 sourcing graph.
+//! Extend the display boundary along the sourcing graph for the current interval.
 
 use std::collections::BTreeMap;
 
 use chrono::{Days, NaiveDate};
-use mrp_core::{LotSizingRule, NodeKey, PlanningSnapshot, graph, schedule::CalendarIndex};
+use mrp_core::{LotSizingRule, PlanningSnapshot, graph, schedule::CalendarIndex};
 
 use crate::{Error, error};
 
@@ -37,6 +37,7 @@ pub(super) fn calculate(snapshot: &PlanningSnapshot) -> Result<NaiveDate, Error>
         .filter(|p| p.replenishes_stock())
         .map(|p| ((&p.item_id, &p.site_location_id), p))
         .collect();
+    let revisions: BTreeMap<_, _> = snapshot.boms.iter().map(|r| (&r.id, r)).collect();
     let mut sources = BTreeMap::new();
     for source in &snapshot.sources {
         sources
@@ -56,21 +57,30 @@ pub(super) fn calculate(snapshot: &PlanningSnapshot) -> Result<NaiveDate, Error>
     };
     // Component availability gates production, and origin availability gates
     // dispatch. Reverse graph order visits every child before its parents.
-    let mut horizons = BTreeMap::<NodeKey, Dates>::new();
+    let mut horizons = BTreeMap::new();
     let mut latest = boundary;
-    for node in graph.order.into_iter().rev() {
-        let start = graph.nodes[&node]
-            .children
-            .iter()
-            .map(|child| horizons[child])
-            .fold(boundary, Dates::latest);
-        let mut end = start;
+    for node in graph.order.iter().rev() {
         let key = (&node.item_id, &node.site_location_id);
-        // Phantoms pass their component dates straight through. Bound every
-        // candidate for replenished items and leave ambiguity to validation.
+        let mut end = boundary;
         if let (Some(policy), Some(routes)) = (policies.get(&key), sources.get(&key)) {
             let processing = policy.gr_processing_days;
             for source in routes {
+                // Only the inputs of this route can delay its release.
+                let start = if let Some(origin) = &source.src_site_location_id {
+                    // An origin outside the planning scope has no local dependencies.
+                    horizons
+                        .get(&(&node.item_id, origin))
+                        .copied()
+                        .unwrap_or(boundary)
+                } else if let Some(id) = &source.bom_revision_id {
+                    revisions[id]
+                        .components
+                        .iter()
+                        .map(|line| horizons[&(&line.component_item_id, &node.site_location_id)])
+                        .fold(boundary, Dates::latest)
+                } else {
+                    boundary
+                };
                 let route = calendars.for_source(source).map_err(error::scheduling)?;
                 let order = route
                     .schedule_release(
@@ -100,9 +110,16 @@ pub(super) fn calculate(snapshot: &PlanningSnapshot) -> Result<NaiveDate, Error>
                     .after_boundary_date
                     .and_then(|date| date.checked_add_days(extra));
             }
+        } else {
+            // Phantoms pass component dates through without scheduling a lot.
+            end = graph.nodes[node]
+                .children
+                .iter()
+                .map(|child| horizons[&(&child.item_id, &child.site_location_id)])
+                .fold(boundary, Dates::latest);
         }
         latest = latest.latest(end);
-        horizons.insert(node, end);
+        horizons.insert(key, end);
     }
     // Apply the inclusive cutoff only once. Passing a weekend deadline to
     // the next route as a start would move it to the next working week.

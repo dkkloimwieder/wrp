@@ -1368,3 +1368,28 @@ fn split_allocation_errors_are_stable_when_portions_are_reversed() {
         s.demands.reverse();
     }
 }
+
+#[test]
+fn stored_receipt_source_must_exist_at_the_same_item_and_site() -> Result<(), PlanError> {
+    let mut f = SnapshotBuilder::default();
+    let item = f.item("bolt");
+    let other = f.item("gear");
+    let calendar = f.calendar(127);
+    let site = f.site(&calendar);
+    let remote = f.item_at("bolt", &site);
+    let old = f.buy(&item, 1);
+    f.buy(&item, 2);
+    let wrong_item = f.buy(&other, 1);
+    let wrong_site = f.buy(&remote, 1);
+    f.firm_planned_order(&item, 1, 2, OrderType::Purchase);
+    let mut s = f.build();
+    s.sources[0].active = false;
+    s.sources[0].expiration_date = Some(day(-1));
+    s.supplies[0].item_source_id = Some(old);
+    validate(&s)?;
+    for id in [key("missing"), wrong_item, wrong_site] {
+        s.supplies[0].item_source_id = Some(id);
+        invalid(&s, "item_source_id");
+    }
+    Ok(())
+}

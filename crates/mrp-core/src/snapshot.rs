@@ -364,7 +364,16 @@ pub struct SupplyOccurrence {
     pub firm_planned_order_type: Option<OrderType>,
     /// Original dispatch site for transfer scheduling, including firmed transfers.
     pub src_site_location_id: Option<ExtKey>,
-    /// Vendor calendar for rescheduling a purchase order line or release.
+    /// Source stored when the planned order was firmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_source_id: Option<ExtKey>,
+    /// Vendor of the purchase order owning this line or release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_id: Option<ExtKey>,
+    /// BOM of the existing work order, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bom_id: Option<ExtKey>,
+    /// Calendar recorded for the purchase order's vendor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vendor_calendar_id: Option<ExtKey>,
 }

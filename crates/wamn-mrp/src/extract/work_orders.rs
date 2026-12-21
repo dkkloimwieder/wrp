@@ -40,6 +40,7 @@ struct Output {
     item_id: Uuid,
     site_location_id: Uuid,
     demand_pool_id: Uuid,
+    bom_id: Option<Uuid>,
     remaining: Decimal,
     built_quantity: Decimal,
     uom_id: Uuid,
@@ -58,7 +59,7 @@ pub(super) async fn load(
     let mut pending = Vec::new();
     let jobs_with_inputs = load_inputs(db, timezone, out, &mut pending).await?;
     let rows = sqlx::query_as::<_, Output>(
-        "SELECT w.id, w.number, w.item_id, w.site_location_id, w.demand_pool_id, w.uom_id,
+        "SELECT w.id, w.number, w.item_id, w.site_location_id, w.demand_pool_id, w.uom_id, w.bom_id,
                 greatest(0, w.quantity - w.built_quantity) AS remaining, w.built_quantity, u.conversion_rate,
                 w.built_quantity = 0 AND NOT EXISTS (
                     SELECT 1 FROM work_order_operation o
@@ -97,6 +98,7 @@ pub(super) async fn load(
             base_quantity(row.remaining, rate)?,
             row.planned_end_date.or(row.required_completion_date),
         )?;
+        supply.bom_id = row.bom_id.map(key);
         supply.received_qty = base_quantity(row.built_quantity, rate)?;
         supply.started = !row.unstarted;
         supply.start_date = row.planned_start_date;

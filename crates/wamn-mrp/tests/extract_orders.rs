@@ -1072,3 +1072,105 @@ async fn forecast_consumes_fulfilled_releases_and_residual_once_in_base_units(
     assert_eq!(forecast.required_qty, 16.into());
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn inactive_source_stays_with_its_firm_order_only(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("gear").await?;
+    let old = f.buy(item, 300).await?;
+    let firm = firm_planned_order(&f, old, "firmed").await?;
+    sqlx::query("UPDATE item_source SET active = false WHERE id = $1")
+        .bind(old)
+        .execute(&pool)
+        .await?;
+    let current = f.buy(item, 2).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 12, 0, 9)
+        .await?;
+
+    let s = extract(&pool, &options()).await?.snapshot;
+    assert!(s.sources.iter().any(|r| r.id == key(old) && !r.active));
+    assert_eq!(s.calc_horizon_date, day(182));
+    assert_eq!(s.supplies[0].id, key(firm));
+    assert_eq!(s.supplies[0].item_source_id, Some(key(old)));
+    let result = plan(&s)?;
+    assert_eq!(result.planned_orders.len(), 1);
+    assert_eq!(result.planned_orders[0].item_source_id, key(current));
+    assert_eq!(result.planned_orders[0].quantity, 2.into());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn inactive_firm_transfer_source_never_supplies_a_fallback_duration(
+    pool: PgPool,
+) -> TestResult {
+    let (dest, src, item) = transfer_sites(&pool).await?;
+    let old = sqlx::query_scalar(
+        "UPDATE item_source SET active = false WHERE item_id = $1 AND site_location_id = $2 RETURNING id",
+    )
+    .bind(item)
+    .bind(dest.site.id)
+    .fetch_one(&pool)
+    .await?;
+    firm_planned_order(&dest, old, "firmed").await?;
+    let order = dest.transfer_order("to", src.site.id, 1, 3).await?;
+    let line = dest.transfer_line(order, 1, item, 5, 0, 0).await?;
+    sqlx::query("UPDATE transfer_order SET delivery_at = NULL WHERE id = $1")
+        .bind(order)
+        .execute(&pool)
+        .await?;
+
+    let duration = async || -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+        let s = extract(&pool, &options()).await?.snapshot;
+        let leg = s
+            .supplies
+            .iter()
+            .find(|r| r.id == key(line))
+            .ok_or("missing dispatch")?;
+        Ok(leg.remaining_run_days)
+    };
+    let alone = duration().await?;
+    dest.transfer(item, src.site.id, 3).await?;
+    let replaced = duration().await?;
+    assert_eq!((alone, replaced), (None, Some(3)));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn expired_firm_make_needs_no_current_shift_calendar(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let pump = f.item("pump").await?;
+    let gear = f.item("gear").await?;
+    let bom = f.bom("pump", pump).await?;
+    let line = f.component(bom, 1, gear, 99, 0).await?;
+    let old = f.make(pump, bom, 4).await?;
+    let firm = firm_planned_order(&f, old, "firmed").await?;
+    let input = frozen_line(&f, firm, 1, gear, Some(line), 4).await?;
+    sqlx::query("UPDATE item_source SET expiration_at = $2 WHERE id = $1")
+        .bind(old)
+        .bind(at(-1))
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE bom_operation SET run_rate = 1")
+        .execute(&pool)
+        .await?;
+    f.buy(pump, 1).await?;
+    f.buy(gear, 1).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, pump, 10, 0, 9)
+        .await?;
+
+    let s = extract(&pool, &options()).await?.snapshot;
+    assert!(s.boms.is_empty());
+    let receipt = &s.supplies[0];
+    assert_eq!(receipt.item_source_id, Some(key(old)));
+    assert_eq!(receipt.start_date, Some(day(4)));
+    assert_eq!(receipt.fixed_receipt_date, Some(day(8)));
+    assert_eq!(receipt.available_date, Some(day(9)));
+    let result = plan(&s)?;
+    let frozen = result
+        .requirement(&DemandRef::FirmPlannedOrderLine(key(input)))
+        .ok_or("missing frozen component")?;
+    assert_eq!((frozen.required_qty, frozen.need_date), (5.into(), day(4)));
+    assert_eq!(result.planned_orders.len(), 1);
+    assert_eq!(result.planned_orders[0].node, node(&f, gear));
+    Ok(())
+}

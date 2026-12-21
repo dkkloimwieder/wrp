@@ -116,6 +116,25 @@ fn validate_master_data(
         validate_policy(key, policy)?;
     }
 
+    // A stored source identifies a historical order, independent of current coverage.
+    if let Some(id) = snapshot
+        .supplies
+        .iter()
+        .filter_map(|receipt| {
+            let source_id = receipt.item_source_id.as_ref()?;
+            sources
+                .get(source_id)
+                .is_none_or(|s| {
+                    s.item_id != receipt.node.item_id
+                        || s.site_location_id != receipt.node.site_location_id
+                })
+                .then_some(&receipt.id)
+        })
+        .min()
+    {
+        return Err(error::invalid_snapshot("item_source_id", id));
+    }
+
     let mut routes = BTreeMap::<NodeKey, Vec<&ItemSource>>::new();
     for source in sources.into_values() {
         validate_source(source, calendars)?;
