@@ -38,6 +38,9 @@ For eligible stock, keep reservations in `hard_inventory` by inventory ID. Do no
 Keep the planning constraints from migration 0002. Planning records require actual sites, including both ends of transfers.
 Planned orders and firm planned orders must match their order type using their own frozen fields.
 Later source edits cannot change those fields.
+Keep the existing `item_source` columns and constraints. Convert `effective_at` and
+`expiration_at` to dates in the planning time zone. Both days count. The planner checks
+daily coverage during each run.
 
 Attach each work center to one or more shift calendars. Work centers can share a calendar.
 MRP combines weekly windows across active calendars and counts overlaps once.
@@ -86,13 +89,13 @@ Production callers can still read results with `persist::load_run`.
 1. Snapshot. A snapshot captures planning inputs at one instant. Pass only a reference to `PlanningSnapshot` into `mrp-core`.
 2. Extraction. Adapt [extract.rs](../crates/wamn-mrp/src/extract.rs) and its [queries](../crates/wamn-mrp/src/extract/) to the catalog in one `REPEATABLE READ READ ONLY` transaction. Preserve release identity and convert quantities to base units before aggregation.
 3. Persistence and publication. Map [persist.rs](../crates/wamn-mrp/src/persist.rs) to the module tables. Keep output immutable. Keep the counter comparisons and publication in one transaction in [control.rs](../crates/wamn-mrp/src/control.rs).
-4. Firming. When a planner firms a planned order, the engine freezes its quantity, dates and inputs.
+4. Firming. Keep each order's `item_source_id`, route, quantity, dates and inputs.
    Keep the unique `origin_planned_order_id` claim and frozen component and dispatch inputs in
    [firm.rs](../crates/wamn-mrp/src/firm.rs). A retry returns the same firm planned order even after
    a newer publication.
 5. Conversion. Route [convert.rs](../crates/wamn-mrp/src/convert.rs) through WAMN order creation in
-   the transaction that changes the status of the firm planned order. Reject cancelled firm planned
-   orders and return the original order on retry.
+   the transaction that changes the status of the firm planned order. Use its frozen route.
+   Reject cancelled firm planned orders and return the original order on retry.
 
 Under default 37, firming uses the published snapshot without revalidating live demand. The next run
 reflects operational changes.
@@ -104,16 +107,39 @@ If the commit outcome remains uncertain, keep the file because the run can alrea
 If you build a `PlanningSnapshot` directly, supply complete period order quantity (POQ) windows and full forecast history.
 The planner cannot recover rows that the caller omits.
 
+- Dated sources. Include all active sources, even outside the calculation interval.
+  For each node that needs a route, provide exactly one valid source per day from
+  `snapshot_date` through `calc_horizon_date`. There is no priority or quota.
+  A phantom needs a make source. For sources that touch the interval, include
+  each transfer origin and each make source's BOM revision and components.
+  The graph combines their links even when the sources never share a day.
+- New orders. Use the shortage need date, the first need date for POQ, Day 0 for a reorder
+  and the refill day for safety stock. Clamp only the source lookup to the calculation interval.
+  Keep the source if a fence moves release past expiry.
+- Firm planned orders. Copy `mrp_firm_planned_order.item_source_id` to `SupplyOccurrence.item_source_id`.
+  Include the source for the same item and site even after expiry or deactivation.
+  For an inactive source, set `active = false` and omit its vendor calendar. Use the frozen dates and lines.
+  The stored ID alone gives no coverage for new orders.
 - Opening stock. Sum free units by item, site and pool. Use `OpeningStock.free_qty` for stock
   without a lot or with no expiry. Put each expiring lot in `OpeningStock.expiring` by lot ID.
   Give it a positive `free_qty` in base units and the same `last_usable_date` across all pools and sites.
   Version 2 snapshots can omit the map when empty. Receipts and planned orders never expire.
 - POQ. A window of W days covers demand and receipts through the first need date plus `W - 1` calendar days.
+  A change of source never splits the lot. A faster source can still trigger a second order
+  for a later need if the first lot arrives too late. See row 100 in
+  [the regression suite](plan/wamn_mrp_v2_3.md#5-phased-delivery-sequence--mandatory-regression-suite).
   Refill sizing counts stock on the check day and misses any loss from expiry later in the window.
 - Receipts. Set `SupplyOccurrence.received_qty` in base units. Count each purchase receipt once.
   Give each release its named receipts and its share of unnamed receipts. Leave the rest on the line.
   Use built output for work orders and the quantity already dispatched for transfers awaiting dispatch.
   Use zero for transfers in transit and firm planned orders.
+- Receipt advice. Copy `purchase_order.vendor_id` to `SupplyOccurrence.vendor_id` for lines
+  and releases. Copy `work_order.bom_id` to `SupplyOccurrence.bom_id`. For transfers awaiting
+  dispatch, supply `src_site_location_id`. Match active sources by item, site, route type
+  and vendor, BOM or origin on the physical receipt date. Use `revised_eta_date` first,
+  then `fixed_receipt_date`, without a horizon cutoff. Exactly one match supplies the
+  minimum and multiple. For purchases, use the matched source's vendor calendar.
+  With no unique match, apply no minimum or multiple and use the site calendar.
 - Withheld units. Set `SupplyOccurrence.withheld_qty` to the base units reserved for demand
   beyond the calculation horizon that you omit from the snapshot. Exclude these units from
   `remaining_qty`. Both `received_qty` and `withheld_qty` default to zero and must be nonnegative.
@@ -122,6 +148,11 @@ The planner cannot recover rows that the caller omits.
   The default is false.
 - Make sources. Set both `ItemSource` fields `lead_time_fixed_days` and `lead_time_per_unit_days` or leave both empty. Only make sources accept these estimates. See [section 4.1](plan/wamn_mrp_v2_3.md#41-scheduling-calendars--precision-contract).
 - Calculation bounds. Use `lead_time_days` even for a make source with an estimate. Start at the display horizon and the following day. Carry both dates through each route and add `W - 1` calendar days at each POQ level.
+  Use only the dependencies of each source. Purchases and transfers from outside the scope
+  start at the display dates. Other transfers use their origin's bounds.
+  Production starts at the latest bounds of its own components.
+  Take the latest of each bound across sources at the node. Repeat when the longer horizon
+  reaches another active source's start date.
 - Forecast history. A bucket holds a forecast for one date. Include all earlier common pool buckets and eligible sales, including fulfilled sales. Competing sales can link multiple windows.
 - Forecast matching. Default 40 anchors the window on the sale date `s`. Match buckets in `[s - back, s + fwd]` backward from `s` first, then forward.
 - Future dates. Include buckets and sales through `calc_horizon_date + forecast_consume_back_days`. Later sales can consume earlier buckets and prefer nearer ones.
