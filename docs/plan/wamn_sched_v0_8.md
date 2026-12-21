@@ -41,7 +41,11 @@ into UTC [start_at, end_at) intervals      SchedError>
 
 * **Planning time zone.** MRP and scheduling share `system_setting.timezone`. The scheduler records the zone each run used in `sched_run.planning_timezone`.
 
-* **Order sources.** A run can schedule work orders without an MRP run. With an MRP run, it can also schedule firm planned orders and unclaimed planned orders. Both types of planned order are advisory.
+* **Order sources.** A run can schedule work orders without an MRP run. With an MRP run, the extractor also reads two types of advisory orders for work. It takes firm planned orders from all runs and unclaimed planned orders from the selected run.
+
+* **MRP run status.** An authoritative scheduling run checks that the selected MRP run has status `published` at admission. It repeats the check at the start of the `REPEATABLE READ READ ONLY` extraction transaction, before reading any advisory orders. The check takes no extra lock. If the MRP run is no longer published, the scheduling run fails. The error names the selected MRP run. The previous schedule stays authoritative.
+
+  A simulation accepts `published`, `completed`, `superseded` or `stale` at admission. Simulations and standalone extractions skip the second check.
 
 * **Deterministic Business-Result Equivalence:** Given equivalent normalized inputs (regardless of input row ordering or database UUIDs), `sched-core` produces identical start/end timestamps, resource assignments, changeover durations, load profiles, and exceptions in defined UUID-independent canonical sort orders.
 
@@ -67,13 +71,27 @@ into UTC [start_at, end_at) intervals      SchedError>
 
 4. **Material Constraint Toggle (`MaterialConstraintMode::Off | On`):**
 
-   * **`Off`:** Material readiness is ignored (pure capacity/precedence scheduling).
+   * **`Off`.** Ignore external material readiness. All precedence edges still apply.
 
-   * **`On`:** An operation must wait for `external_material_ready_at` and satisfy all precedence constraints from other orders. If required material is uncovered or has an unknown arrival (`MaterialStatus::UnknownBlocked`), the operation is held unscheduled (`MaterialUnavailable`, or `PredecessorUnscheduled` if a direct predecessor is `Unscheduled`), and successors are held unscheduled (`PredecessorUnscheduled`).
+   * **`On`.** An operation must wait for `external_material_ready_at` and satisfy all precedence edges. An operation with `MaterialStatus::UnknownBlocked` stays unscheduled. The reason is `MaterialUnavailable` unless a direct predecessor is unscheduled. Then the reason is `PredecessorUnscheduled`. Successors also stay unscheduled with `PredecessorUnscheduled`.
 
-   * **No Double-Counting with MRP:** When fed by `wamn-mrp`, the extractor computes `external_material_ready_at` strictly from **non-scheduled pegs** (`inventory`, `purchase_order_line*`, `transfer_*`, or out-of-scope orders) using peg-level `effective_avail_date` mapped to `sched_site_policy.receiving_cutoff_time` in the planning timezone. Pegs whose supply **is** a scheduled `SchedOrder` in the snapshot are omitted from `external_material_ready_at` and enforced solely as dynamic inter-order precedence edges.
+   * **Work order inputs.** MRP and scheduling use the same calculation for the remaining quantity on an open input line with an item. Lines without an item, such as labor, require no material. MRP checks the ratio on every open input line. Scheduling checks it only on operations the extractor keeps (§2, point 10).
 
-     After resolving firming and conversion, the extractor checks for an ejected supply order before it checks the peg for uncertainty. For an ejected supply, it sets `MaterialStatus::UnknownBlocked` on the waiting operation. It adds no precedence edge or `ReadyAt` date for that peg. With material constraints on, this blocks the operation. When the engine reports `material_unavailable`, `wamn-sched` appends one sentence to the stored reason. It names each ejected supply order once, in durable key order.
+     Compute `gross = expected_quantity × (1 + scrap_allowance_rate)` in the line unit. If `consumed_quantity` reaches or exceeds `gross`, the input is used up. Otherwise convert the balance to the base unit and round half-up once to six decimal places.
+
+     `remaining = round((gross - consumed_quantity) × conversion_rate, 6)`
+
+     A positive balance after rounding keeps the input open. If the balance rounds to zero but the gross quantity rounds to a positive value in base units, the input is used up. For outstanding inputs it retains for planning, MRP rejects an incompatible unit or a positive gross quantity that rounds to zero in base units. It skips these checks for inputs beyond the calculation horizon that it does not retain. Scheduling keeps inputs with either fault for the material check.
+
+   * **Unassigned quantity.** With an MRP run, check each material requirement separately. Count only leaves with at least one peg or a positive `uncovered_qty`. A phantom parent gets its coverage from its children and cannot block the operation on its own. An empty phantom expansion has neither pegs nor uncovered units and adds no constraint. If an open material input has no matching requirement at all, the extractor warns and sets `UnknownBlocked`.
+
+     Compute `unassigned = required_qty - sum(pegged_qty)` for each such leaf. Include uncertain pegs. With no pegs, the sum is zero. A positive unassigned quantity sets `UnknownBlocked`. MRP includes uncertain pegs in `uncovered_qty`, so that total alone cannot tell whether any units are unassigned.
+
+   * **Supply in the snapshot.** Resolve firming and conversion before checking each peg. If the supply order is in the snapshot, add a precedence edge from its last operation to the consuming operation. The edge alone determines readiness for those units, even for an uncertain peg. Several pegs between the same two operations give one edge.
+
+   * **Ejected supply.** The extractor checks for an ejected supply order before it checks the peg for uncertainty. For an ejected supply, it sets `MaterialStatus::UnknownBlocked` on the waiting operation. It adds no precedence edge or `ReadyAt` date for that peg. With material constraints on, this blocks the operation. When the engine reports `material_unavailable`, `wamn-sched` appends one sentence to the stored reason. It names each ejected supply order once, in durable key order.
+
+   * **External supply.** An uncertain peg to a purchase receipt, a transfer receipt or any other supply outside the snapshot sets `UnknownBlocked`. A cancelled firm planned order also sets `UnknownBlocked`. For each certain external peg with an `effective_avail_date`, use `sched_site_policy.receiving_cutoff_time` on that date in the planning time zone. The cutoff defaults to midnight. The latest of these times gives `external_material_ready_at`. Stock on hand adds no time limit.
 
 5. **Past-due starts.** An unstarted operation with `prior_planned_start_at < 0` emits `PastDueStart` even if it cannot be scheduled. If scheduled, it starts at or after `0`.
 
@@ -102,6 +120,7 @@ into UTC [start_at, end_at) intervals      SchedError>
     | Order or route tables | Order failures |
     | --- | --- |
     | `work_order`, `work_order_operation` | The order or operation unit falls outside the quantity family of the item. The extractor cannot decode `work_order.required_completion_at` or `work_order_operation.planned_start_at`. |
+    | `work_order_operation_line` | An open input line has a positive `quantity_per_unit` and no `expected_quantity`. A positive ratio requires an absolute quantity even on a line without an item. MRP fails the run and names the line. Before checking ratios, scheduling skips operations with an open execution and operations with valid units and no remaining quantity. For a fault on an operation it keeps, scheduling ejects the order by default, even without an MRP run. The `invalid_data` message on the operation names the line, gives the ratio and identifies the missing quantity. |
     | `production_execution_operation` | `uom_id` falls outside the quantity family of the item. The extractor reports the fault on the operation and uses zero remaining quantity, as for an invalid operation unit. A null execution unit inherits the operation unit. |
     | `mrp_firm_planned_order`, `mrp_planned_order` | `release_date`, `receipt_date` or `quantity` is not finite. The stored row then uses no earliest start, the horizon end or quantity 0. Each advisory order inherits faults in its BOM route. If its BOM revision has no active operation, the extractor reports a fault on the order and names the BOM. |
     | `bom_operation`, `work_order_operation` | Setup time is negative, nonfinite or above the cap after the extractor rounds it up to whole seconds. Without `fixed_run_s`, the run rate is missing, invalid or nonpositive after truncation to six decimal places. The run time exceeds the cap or the engine cannot represent it for at least one candidate. |
@@ -543,6 +562,15 @@ Fields that each `ExceptionType` fills in `SchedExceptionMessage` (`reason` is a
 | `CapacityConstrained` | order | operation | `None` | `scheduled_end_at` |
 
 ### 3.4 UUID-Independent Canonical Result Sort Orders
+
+The extractor builds durable keys for resources, resource groups and advisory orders one part at a time. In each part, replace `\` with `\\` first, then `/` with `\/`. Join the parts with `/`.
+
+* A resource or group uses the site number and code. Site `A/B` with code `C` gives `A\/B/C`. Site `A` with code `B/C` gives `A/B\/C`.
+* An advisory order uses the item number, site number, demand pool number, release date, receipt date and quantity. Write the quantity without trailing fractional zeros. Prefix the result with `firm_planned_order:` or `planned:`. The first occurrence has no suffix. Append `#2`, `#3` and so on to later occurrences.
+
+To number occurrences in SQL, partition by the order type and the six separate columns before joining the text. Within each partition, sort by `split_index`, the origin run's `mrp_run.admission_seq`, `origin_run_id` and `origin_planned_order_id`, in that order. Missing values sort last.
+
+An unclaimed order uses its own `mrp_planned_order.mrp_run_id` and `mrp_planned_order.id` as the two origin IDs. MRP assigns UUIDv7 values in planner order. Firming preserves that order in `mrp_firm_planned_order.origin_run_id` and `mrp_firm_planned_order.origin_planned_order_id`. Use these IDs to look up the original `split_index`. Keep the firm planned order even if the origin run is gone. The ID of the firm planned order never breaks a tie.
 
 Define three deterministic sort projections strictly over `durable_key`s (never raw `ExtKey` UUIDs):
 
@@ -1155,6 +1183,20 @@ CREATE INDEX sched_exception_message_run_idx ON sched_exception_message (sched_r
   15. Read back orders, operations, bookings, loads and messages for all three order sources. Compare the stored rows with the snapshot and `SchedulingResult`. Include an order with no operations. Check that the database rejects missing parents, links to another run, duplicate sources and lines and changes to finished runs. Accept a message that names only the order. Reject a message that names an operation without its order or with the wrong order.
 
   16. Run a valid work order alongside one with a missing run rate and a second fault. With `fail_fast = false`, check that the run publishes the valid schedule. For the ejected order, check the unscheduled rows, both `invalid_data` faults and the absence of bookings and load. Peg a third order to the ejected order with material constraints on. Check that the waiting operation reports `material_unavailable` and the stored reason names the ejected supply order. Repeat with `fail_fast = true` and check that the run fails without result rows.
+
+  17. Run MRP for an assembly that needs two units. Put one in stock and make a hard reservation for the other against an overdue work order with no input constraints. Check that MRP reports one uncovered unit and that both units have pegs. With material checks on, the assembly starts when the supplying operation ends. Check separately that missing supply, an uncertain purchase receipt and an ejected supplier each block the assembly.
+
+  18. Expand a phantom kit with all components in stock. Check that the assembly starts immediately. For an empty kit, check that the assembly requires no material. Neither case gives a missing input warning.
+
+  19. Set `expected_quantity` to 1.000001, scrap to 10% and `consumed_quantity` to 1.100001. At conversion rates 1 and 4, MRP has no requirement and scheduling needs no material. At rates 5 and 12, both keep 0.000001 base units open. Without supply, the input blocks the operation. Check separately that a labor line without an item needs no material.
+
+  20. Give an input a positive `quantity_per_unit` and leave `expected_quantity` null. MRP fails. Scheduling without an MRP run ejects the order and records `invalid_data` on the operation. Both messages name the input line.
+
+  21. Admit an authoritative schedule with MRP run A. Before extraction, publish run B and firm a planned order for work from B. Check that scheduling fails, the error names A and the previous schedule stays published. A simulation can still read A.
+
+  22. Give two assemblies identical component orders due on the same day with `split_index = 1`. Use one machine. Check that each assembly and its component keep the same start and end times after firming both orders and again after swapping only the firm planned order IDs.
+
+  23. Check that both resources in the example in §3.4 have distinct keys and can enter the same snapshot. Include group codes with a backslash. Put a slash in the item number of one advisory order and in the pool number of another so that joining the parts without escaping would give the same text. Each order starts its own sequence of occurrences.
 
 ## 7. `sched-core` Crate Layout & Error Contract
 

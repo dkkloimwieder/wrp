@@ -328,7 +328,8 @@ source records do not exist. It does not perform a purge.
 - Timezone. Which timezone belongs in `system_setting.timezone`? A change affects later reads and conversions. Does historical replay require a copy on each MRP run?
 - Locks. Which WAMN commands share the advisory lock key or lock the same operational rows? Which lock order prevents conflicts?
 - Arrival estimates. A revised ETA is an updated physical arrival estimate. The stand-in lacks this column. Which WAMN source can supply a credible `revised_eta` before the planner adds receiving time?
-- Business keys. A durable key preserves business identity across database copies. Firm planned
-  orders without a business number use the UUID as the final tie-breaker. Which item, site, order,
-  line and release numbers stay stable across copies?
+- Business keys. A durable key preserves business identity across database copies. In MRP, firm planned
+  orders without a business number use their UUID as the final tie-breaker. For advisory orders,
+  scheduling breaks ties after `split_index` by the origin run's admission sequence, the origin run ID
+  and the original planned order ID. Which item, site, order, line and release numbers stay stable across copies?
 - Quantities. Which unit stores inventory balances? What precision preserves exact base quantities after conversion?
