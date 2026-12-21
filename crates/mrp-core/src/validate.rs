@@ -468,6 +468,7 @@ fn supply_balances<'a>(
         }
         nonnegative("remaining_qty", receipt.remaining_qty)?;
         nonnegative("received_qty", receipt.received_qty)?;
+        nonnegative("withheld_qty", receipt.withheld_qty)?;
         if receipt.started && supply_type != SupplyType::WorkOrder {
             return Err(error::invalid_snapshot("started", id));
         }

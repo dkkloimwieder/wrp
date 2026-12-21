@@ -457,6 +457,48 @@ async fn run_stores_cancel_and_decrease_qty_and_show_keeps_reschedule_out_first(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn row_57_run_stores_decrease_for_a_future_sale(pool: PgPool) -> Result<()> {
+    use common::allocation::{Demand, Supply};
+
+    let f = common::Fixture::new(pool.clone()).await?;
+    let item = f.item("motor").await?;
+    f.buy(item, 1).await?;
+    let purchase = f.purchase_order("purchase").await?;
+    let line = f.purchase_line(purchase, 1, item, 10, 0, 3).await?;
+    let sale = f
+        .sales_line(f.sales_order("sale").await?, 1, item, 6, 0, 300)
+        .await?;
+    f.lock(
+        f.allocation("locks").await?,
+        1,
+        item,
+        Supply::Purchase(line, None),
+        Demand::Sales(sale, None),
+        6,
+    )
+    .await?;
+
+    let run = id(&success(
+        &pool,
+        &["run", "--snapshot-at", &common::snapshot_at().to_rfc3339()],
+    )?)?;
+    let stored: Vec<(String, Uuid, Decimal, Decimal)> = sqlx::query_as(
+        "SELECT a.action_type, s.purchase_order_line_id, a.scheduled_qty, a.suggested_qty
+         FROM mrp_action_message a
+         JOIN mrp_supply s ON s.mrp_run_id = a.mrp_run_id AND s.id = a.supply_id
+         WHERE a.mrp_run_id = $1",
+    )
+    .bind(run)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        stored,
+        [("decrease_qty".into(), line, Decimal::TEN, 6.into())]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn show_counts_uncertain_pegs_within_uncovered_demand(pool: PgPool) -> Result<()> {
     use common::allocation::{Demand, Supply};
 

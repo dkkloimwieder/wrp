@@ -242,3 +242,57 @@ fn work_order_ignores_purchase_limits() -> Result<(), PlanError> {
     assert_quantity(&result.actions[0], ActionType::DecreaseQty, 10, Some(4));
     Ok(())
 }
+
+#[test]
+fn row_50_decrease_keeps_withheld_units_without_current_demand() -> Result<(), PlanError> {
+    let mut snapshot = purchase(4, 3, None);
+    snapshot.supplies[0].withheld_qty = 6.into();
+    let result = plan_with_receipt_checks(&snapshot)?;
+    assert_eq!(result.actions.len(), 1);
+    assert_quantity(&result.actions[0], ActionType::DecreaseQty, 10, Some(6));
+    Ok(())
+}
+
+#[test]
+fn row_51_decrease_keeps_withheld_units_and_current_demand() -> Result<(), PlanError> {
+    let mut snapshot = purchase(14, 3, Some((4, 3)));
+    snapshot.supplies[0].withheld_qty = 6.into();
+    let result = plan_with_receipt_checks(&snapshot)?;
+    assert_eq!(result.actions.len(), 1);
+    assert_quantity(&result.actions[0], ActionType::DecreaseQty, 20, Some(10));
+    Ok(())
+}
+
+#[test]
+fn row_52_minimum_keeps_the_whole_purchase_with_withheld_units() -> Result<(), PlanError> {
+    let mut snapshot = purchase(4, 3, None);
+    snapshot.supplies[0].withheld_qty = 6.into();
+    snapshot.sources[0].min_order_qty = 10.into();
+    let result = plan_with_receipt_checks(&snapshot)?;
+    assert!(result.actions.is_empty(), "{:?}", result.actions);
+    Ok(())
+}
+
+#[test]
+fn row_53_decrease_counts_withheld_units_before_rounding() -> Result<(), PlanError> {
+    let mut snapshot = purchase(50, 3, Some((2, 3)));
+    snapshot.supplies[0].received_qty = 40.into();
+    snapshot.supplies[0].withheld_qty = 10.into();
+    snapshot.sources[0].min_order_qty = 50.into();
+    snapshot.sources[0].order_multiple = Some(25.into());
+    let result = plan_with_receipt_checks(&snapshot)?;
+    assert_eq!(result.actions.len(), 1);
+    assert_quantity(&result.actions[0], ActionType::DecreaseQty, 60, Some(35));
+    Ok(())
+}
+
+#[test]
+fn row_54_excess_inside_the_fence_excludes_withheld_units() -> Result<(), PlanError> {
+    let mut snapshot = purchase(4, 3, None);
+    snapshot.supplies[0].withheld_qty = 6.into();
+    snapshot.policies[0].planning_time_fence_days = 10;
+    let result = plan_with_receipt_checks(&snapshot)?;
+    assert_eq!(result.actions.len(), 1);
+    assert_quantity(&result.actions[0], ActionType::ExcessWithinHorizon, 4, None);
+    Ok(())
+}

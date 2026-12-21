@@ -607,12 +607,17 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
    * Split open transfers into `transfer_in_transit` (`fulfilled_quantity - received_quantity`, no origin dependency) and `transfer_awaiting_dispatch` (`quantity - fulfilled_quantity`, linked to the origin dispatch requirement at `src_site` via `EnabledSupply::TransferAwaitingDispatch(tol.id)`).
    * For the leg awaiting dispatch, set `received_qty` to `transfer_order_line.fulfilled_quantity`
      in base units. This counts all units the origin has dispatched.
-   * For these purchases, work orders and transfers awaiting dispatch, `received_qty + remaining_qty`
-     gives the total for that line, release or order. Set `received_qty` to zero for transfers
-     in transit and firm planned orders. Set `started` to false for all receipts except work orders.
+   * For these purchases, work orders and transfers awaiting dispatch,
+     `received_qty + remaining_qty + withheld_qty` gives the total for that line, release or order.
+     Set `received_qty` to zero for transfers in transit and firm planned orders.
+     Set `started` to false for all receipts except work orders.
    * Load each `mrp_firm_planned_order` with `status = 'firmed'` as fixed supply and its frozen
      lines as demands with `EnabledSupply::FirmPlannedOrder(firm_planned_order.id)`.
    * Load active, unexpired `allocation_line`s (active header + active line, `quantity > consumed_quantity`, `expires_at IS NULL OR expires_at > snapshot_at`). Apply explicit `*_release_id` allocations to their named releases first, then distribute parent-line (`*_release_id IS NULL`) allocations deterministically FIFO across remaining unreserved release quantities `(scheduled_at, release_number, id)`. For `transfer_order_line` allocations, apply **transit-first** splitting (`transfer_in_transit` before `transfer_awaiting_dispatch`).
+   * For each receipt, sum the base units allocated to demand beyond the calculation horizon
+     that extraction leaves out of the snapshot. Subtract this sum from `remaining_qty` and
+     record it in `withheld_qty`. Use zero when no units are withheld. Reservations for retained
+     demand stay in the hard allocations.
 5. **Route & Policy Validation:** Require one unambiguous effective route and BOM revision per auto-planned node over the calculation interval (distinguishing `none` items and `requires_engineering_def` holds from missing master data). Validate selected BOM revisions against item and site. Effective and expiration dates are inclusive. Sources sharing even one eligible planning date overlap.
 
 ### 4.3 Per-Node Netting, Iterative Late-Supply Reconciliation & Explosion (`mrp-core`)
@@ -777,20 +782,21 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
      in calendar days. A zero fence blocks nothing.
    * If the receipt fails any of these checks, report `excess_within_horizon` with the excess in `scheduled_qty`.
      This includes firm planned orders, transfers in transit and started work orders.
-   * For an eligible receipt, compare the excess with `remaining_qty`. If they match,
-     recommend `cancel` with `suggested_qty = 0`. For a partial excess, calculate the
-     smallest legal remaining quantity as follows.
-     1. Find the active sources for the item and site that overlap the calculation horizon.
-        Use the source only if there is exactly one.
+   * For an eligible receipt, set `whole = remaining_qty + withheld_qty` and
+     `needed = remaining_qty - excess + withheld_qty`.
+     1. If `needed = 0`, recommend `cancel` with `scheduled_qty = remaining_qty` and
+        `suggested_qty = 0`. A receipt with withheld units can never qualify for cancellation.
+     2. Otherwise set `total = received_qty + needed`. Find the active sources for the item
+        and site that overlap the calculation horizon. Use the source only if there is exactly one.
         It must match the receipt. Use `buy` for a purchase line or release, `make` for a
         work order and `transfer` for a transfer awaiting dispatch. If the source is missing,
         ambiguous or of the wrong type, use a minimum of zero and no multiple.
-     2. Set `needed = remaining_qty - excess` and `total = received_qty + needed`.
         Raise `total` to at least `min_order_qty`. If the source sets `order_multiple`,
         round the total up to a multiple of that value.
-     3. Set `suggested_qty = total - received_qty`. If `suggested_qty >= remaining_qty`,
-        issue no message for this balance. Otherwise recommend `decrease_qty`.
-   * For both `cancel` and `decrease_qty`, set `scheduled_qty = remaining_qty` and leave
+     3. Set `suggested_qty = total - received_qty`. If `suggested_qty >= whole`,
+        issue no message for this balance. Otherwise recommend `decrease_qty` with
+        `scheduled_qty = whole`. Both quantities include the withheld units.
+   * Only `cancel` and `decrease_qty` use the whole outstanding receipt. Leave
      `suggested_date` empty. A receipt can have one date message (`reschedule_in` or
      `reschedule_out`) and one `decrease_qty`. Date dampeners do not limit decreases.
      Keep quantity advice in the same place as the excess message it replaces.
@@ -896,6 +902,14 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
 | 47. Check each receipt in the tests in `reorder.rs` and `advice.rs` with the shared helper `plan_with_receipt_checks`. | In these cases, `cancel` stands alone. No receipt gets both `decrease_qty` and `excess_within_horizon`. Every decrease has `0 < suggested_qty < scheduled_qty`. |
 | 48. Extract partial receipts and work in progress. `purchase_receipts_count_once_in_base_units`, `partial_transfer_receipts_missing_dates_and_dispatch_horizon` and `either_built_output_or_consumed_input_counts_as_progress` | Count each received unit once across the purchase line and releases. Set `received_qty` to built output for work orders and dispatched units for the leg awaiting dispatch. Built output or consumed input sets `started`. |
 | 49. Run and show two POs of 10 and 8 on D2 with a sale of 4 on D6. `run_stores_cancel_and_decrease_qty_and_show_keeps_reschedule_out_first` | Store `cancel` for the 8 and `decrease_qty` from 10 to 4. The `show` command prints `reschedule_out`, `cancel`, then `decrease_qty`. |
+| 50. PO with 4 remaining, 6 withheld and no current demand. `row_50_decrease_keeps_withheld_units_without_current_demand` | Recommend only `decrease_qty` from 10 to 6. |
+| 51. PO with 14 remaining, 6 withheld and a sale of 4. `row_51_decrease_keeps_withheld_units_and_current_demand` | Recommend `decrease_qty` from 20 to 10. |
+| 52. Repeat row 50 with a minimum of 10. `row_52_minimum_keeps_the_whole_purchase_with_withheld_units` | Issue no quantity or excess message. |
+| 53. PO with 40 received, 50 remaining, 10 withheld and a sale of 2. Minimum 50 and multiple 25. `row_53_decrease_counts_withheld_units_before_rounding` | Round 52 up to 75. Recommend `decrease_qty` from 60 to 35. |
+| 54. Repeat row 50 inside the fence. `row_54_excess_inside_the_fence_excludes_withheld_units` | Report `excess_within_horizon` for 4. |
+| 55. Negative `withheld_qty`. `row_55_withheld_quantity_cannot_be_negative` | Reject the snapshot. |
+| 56. Allocate 6 of a PO of 10 to a sale beyond the calculation horizon. `future_sale_withholds_inbound_and_blocked_quantities` | Extract `remaining_qty = 4` and `withheld_qty = 6`. |
+| 57. Run with the purchase and reservation from row 56 and no other demand. `row_57_run_stores_decrease_for_a_future_sale` | Store one `decrease_qty` from 10 to 6 and no `cancel`. |
 
 The forecast consumption window is anchored on the sale date `s`. Search `[s - back, s + fwd]` backward first, as rows 20 and 21 show.
 
@@ -926,8 +940,8 @@ crates/mrp-core/
 
 ### 6.2 Core Types & Public Entrypoint
 
-When a snapshot omits `SupplyOccurrence.received_qty` or `SupplyOccurrence.started`, Serde
-uses zero or false, respectively. The planner rejects a negative `received_qty` and rejects
+For `SupplyOccurrence`, Serde defaults missing `received_qty` and `withheld_qty` to zero and
+`started` to false. The planner rejects negative values for either quantity and rejects
 `started = true` on any supply other than a work order.
 
 If an internal check fails, the planner returns a `PlanError` through `error::internal_invariant`.
@@ -989,6 +1003,8 @@ pub struct SupplyOccurrence {
     pub remaining_qty: Decimal,
     #[serde(default, skip_serializing_if = "Decimal::is_zero")]
     pub received_qty: Decimal,
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub withheld_qty: Decimal,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub started: bool,
     pub fixed_receipt_date: Option<NaiveDate>,

@@ -130,6 +130,7 @@ impl<'a> Occurrences<'a> {
             node,
             remaining_qty,
             received_qty: Decimal::ZERO,
+            withheld_qty: Decimal::ZERO,
             started: false,
             fixed_receipt_date,
             revised_eta_date: None,

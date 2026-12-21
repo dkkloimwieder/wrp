@@ -963,6 +963,13 @@ fn received_quantity_cannot_be_negative() {
 }
 
 #[test]
+fn row_55_withheld_quantity_cannot_be_negative() {
+    let mut s = reservations();
+    s.supplies[0].withheld_qty = Decimal::NEGATIVE_ONE;
+    invalid_qty(&s, "withheld_qty", Decimal::NEGATIVE_ONE);
+}
+
+#[test]
 fn purchase_cannot_be_started() {
     let mut s = reservations();
     s.supplies[0].started = true;

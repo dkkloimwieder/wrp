@@ -510,6 +510,7 @@ pub(super) async fn load(
         };
         if let Some(&reserved) = future_receipts.get(&id) {
             row.remaining_qty = subtract(row.remaining_qty, reserved)?;
+            row.withheld_qty = reserved;
         }
     }
     // Creation order decides competing claims. Keep the snapshot in line

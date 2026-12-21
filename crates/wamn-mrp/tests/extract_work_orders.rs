@@ -178,6 +178,7 @@ async fn partial_job_uses_site_workdays_and_input_line_pool(pool: PgPool) -> Tes
             node: node(&project, assembly),
             remaining_qty: 7.into(),
             received_qty: 3.into(),
+            withheld_qty: Decimal::ZERO,
             started: true,
             fixed_receipt_date: Some(day(4)),
             revised_eta_date: None,

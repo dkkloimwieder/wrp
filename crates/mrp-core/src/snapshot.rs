@@ -306,11 +306,15 @@ pub struct SupplyOccurrence {
     pub id: ExtKey,
     /// Destination item, site and pool.
     pub node: PoolNodeKey,
-    /// Outstanding quantity before hard matching.
+    /// Outstanding base units before hard matching, excluding withheld units.
     pub remaining_qty: Decimal,
     /// Base units already received, built or dispatched for this occurrence.
+    /// The order total is `received_qty + remaining_qty + withheld_qty`.
     #[serde(default, skip_serializing_if = "Decimal::is_zero")]
     pub received_qty: Decimal,
+    /// Base units reserved for demand beyond the calculation horizon.
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub withheld_qty: Decimal,
     /// True only for a work order with built output or consumed input.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub started: bool,

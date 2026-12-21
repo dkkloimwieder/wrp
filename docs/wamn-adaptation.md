@@ -102,9 +102,12 @@ The planner cannot recover rows that the caller omits.
   Give each release its named receipts and its share of unnamed receipts. Leave the rest on the line.
   Use built output for work orders and the quantity already dispatched for transfers awaiting dispatch.
   Use zero for transfers in transit and firm planned orders.
+- Withheld units. Set `SupplyOccurrence.withheld_qty` to the base units reserved for demand
+  beyond the calculation horizon that you omit from the snapshot. Exclude these units from
+  `remaining_qty`. Both `received_qty` and `withheld_qty` default to zero and must be nonnegative.
 - Work in progress. Set `SupplyOccurrence.started` to true only for a work order with built output
-  or consumed input. The planner rejects any negative `received_qty`. It also rejects
-  `started = true` on any other receipt type. Missing fields default to zero and false.
+  or consumed input. The planner rejects `started = true` on any other receipt type.
+  The default is false.
 - Make sources. Set both `ItemSource` fields `lead_time_fixed_days` and `lead_time_per_unit_days` or leave both empty. Only make sources accept these estimates. See [section 4.1](plan/wamn_mrp_v2_3.md#41-scheduling-calendars--precision-contract).
 - Calculation bounds. Use `lead_time_days` even for a make source with an estimate. Start at the display horizon and the following day. Carry both dates through each route and add `W - 1` calendar days at each POQ level.
 - Forecast history. A bucket holds a forecast for one date. Include all earlier common pool buckets and eligible sales, including fulfilled sales. Competing sales can link multiple windows.
@@ -133,8 +136,9 @@ Only free stock uses the item, site and demand pool as its key.
 If a source row disappears between extraction and persistence, the foreign key rejects the write and the run fails.
 
 Keep `cancel` and `decrease_qty` as advice. Neither changes an order.
-Both give the remaining quantity in `scheduled_qty` and leave `suggested_date` empty.
-Read `suggested_qty` as the new balance. A cancellation suggests zero.
+Both give the whole outstanding balance in `scheduled_qty` and leave `suggested_date` empty.
+Read `suggested_qty` as the new balance. Both balances include withheld units.
+A cancellation suggests zero and requires zero withheld units.
 A receipt can have a separate date message and a `decrease_qty` message.
 
 Conversion records the header in `converted_purchase_order_id`, `converted_work_order_id` or `converted_transfer_order_id`.

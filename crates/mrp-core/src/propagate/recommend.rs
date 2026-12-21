@@ -271,7 +271,8 @@ fn decreased_quantity(
     excess: Decimal,
     source: Option<&ItemSource>,
 ) -> Result<Decimal, PlanError> {
-    let needed = qty::checked_sub(receipt.remaining_qty, excess)?;
+    let in_horizon = qty::checked_sub(receipt.remaining_qty, excess)?;
+    let needed = qty::checked_add(in_horizon, receipt.withheld_qty)?;
     let mut total = qty::checked_add(receipt.received_qty, needed)?;
     if let Some(source) = source {
         total = total.max(source.min_order_qty);
@@ -344,16 +345,17 @@ fn classify(
                 let remaining = receipt.remaining_qty;
                 let (action, scheduled, suggested) = match route {
                     None => (ActionType::ExcessWithinHorizon, excess, None),
-                    Some(_) if excess == remaining => {
+                    Some(_) if excess == remaining && receipt.withheld_qty.is_zero() => {
                         (ActionType::Cancel, remaining, Some(Decimal::ZERO))
                     }
                     Some(route) => {
+                        let whole = qty::checked_add(remaining, receipt.withheld_qty)?;
                         let matching = sources.get(&(key, route)).copied().flatten();
                         let suggested = decreased_quantity(receipt, excess, matching)?;
-                        if suggested >= remaining {
+                        if suggested >= whole {
                             continue;
                         }
-                        (ActionType::DecreaseQty, remaining, Some(suggested))
+                        (ActionType::DecreaseQty, whole, Some(suggested))
                     }
                 };
                 (

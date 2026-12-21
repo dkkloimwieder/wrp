@@ -876,6 +876,7 @@ async fn future_sale_withholds_inbound_and_blocked_quantities(pool: PgPool) -> T
     assert!(s.hard_allocations.is_empty());
     assert_eq!(s.supplies.len(), 1);
     assert_eq!(s.supplies[0].remaining_qty, 4.into());
+    assert_eq!(s.supplies[0].withheld_qty, 6.into());
     assert_eq!(s.blocked_inventory.len(), 1);
     assert_eq!(s.blocked_inventory[0].inventory_id, ExtKey(hold));
     assert_eq!(s.blocked_inventory[0].quantity, 4.into());

@@ -258,6 +258,7 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Orders. A scheduled release sets a date for part of an order line. Extraction reconciles all releases against the open line total and keeps any remainder on the line.
 - Receipt progress. Each receipt carries `received_qty` in base units. Count purchases once across lines and releases, built output for work orders and units already dispatched for transfers awaiting dispatch. Only a work order with built output or consumed input has `started = true`.
 - Reservations. A hard allocation reserves supply for specific demand. Even during inspection or a delivery delay, active and unexpired reservations take precedence.
+- Future reservations. Extraction records receipt units reserved for demand outside the calculation horizon in `withheld_qty` and excludes them from `remaining_qty`. Reservations for retained demand stay in hard allocations.
 - Allocation order. Named releases take precedence over parent line claims. Other claims use remaining quantities in schedule order, with goods in transit first for transfers.
 - Netting. Netting subtracts eligible supply from demand in date order. After on-time supply, the engine checks each late receipt against the date it can get new supply for the quantity still to cover.
 - Purchases. The vendor calendar controls lead time (time from release to receipt). If the vendor lacks a calendar, the destination site supplies one.
@@ -332,7 +333,7 @@ These groups cover the first external review and the final corrections.
 - Run control. `publish` covers timezone changes and lock loss. `control` covers snapshot files after an uncertain commit. Four documentation tests in `run.rs` make sure that production callers cannot compile code that bypasses `run()`.
 - Schema. `schema_sites`, `schema_order_types` and `schema_mrp` cover site references, frozen order fields, immediate foreign keys and output insert guards.
 
-The table below covers the first 29 scenarios. [Section 5 of the MRP document](docs/plan/wamn_mrp_v2_3.md#5-phased-delivery-sequence--mandatory-regression-suite) names the tests for receipt advice in rows 30 to 49.
+The table below covers the first 29 scenarios. [Section 5 of the MRP document](docs/plan/wamn_mrp_v2_3.md#5-phased-delivery-sequence--mandatory-regression-suite) names the tests for receipt advice in rows 30 to 57.
 Tests for the first 29 scenarios use `row_NN_` names.
 Each cell names one representative test in [mrp-core](crates/mrp-core/tests/) or [wamn-mrp](crates/wamn-mrp/tests/). A dash means that crate has no named test for the row.
 
@@ -614,7 +615,7 @@ The MRP document or an explicit user decision sets these rules.
 | 46a | Displaced receipts | For late or uncertain soft pegs on delayed or unknown supply, `review_displaced_receipt` identifies strictly earlier dependable alternatives. This covers planned orders, firm planned orders, work orders and transfers awaiting dispatch. If any part of a receipt is an earlier alternative, keep the review and omit `reschedule_out` for the whole receipt. Unknown dates sort last. Equal dates never displace supply. Hard allocations and independent `reschedule_in` advice stay intact. | none |
 | 46b | Protected stock | Protect common pool safety stock under both policies. For ROP, protect at least the reorder level even when safety stock is zero. Keep earlier receipts and account for later needs and proposed date changes. Only the surplus counts as excess. A pure safety refill has no customer peg. | none |
 | 46c | Quantity advice | Consider purchase lines and releases, unstarted work orders and transfers awaiting dispatch. The balance must be certain. Its scheduled date must fall on or after the fence boundary and on or before the display horizon. A zero fence blocks nothing. Other receipts with excess through the calculation horizon get `excess_within_horizon` after the review checks. | none |
-| 46d | Legal quantity | Recommend `cancel` if the whole remaining quantity is excess. Otherwise add `received_qty` to the units still needed. Apply the matching source's minimum and multiple to the total, then subtract `received_qty`. Recommend `decrease_qty` only if this leaves a smaller balance. Otherwise issue no quantity message. | none |
+| 46d | Legal quantity | Count withheld units as needed. Recommend `cancel` only if no units are needed. Otherwise add `received_qty` to the units still needed. Apply the matching source's minimum and multiple to the total, then subtract `received_qty`. Recommend `decrease_qty` only if the result is below `remaining_qty + withheld_qty`. Otherwise issue no quantity message. | none |
 | 47 | Review outcomes | Method `none` skips floor reports. `reschedule_in` and `reschedule_out` show eligible outstanding quantities. Dates suggested by `reschedule_in` never precede Day 0. Postings protect active reservations. At adoption, WAMN enforces work center site membership. | quantities, dates, coverage, allocation, firm planned orders |
 
 ### temporary POC limitation
