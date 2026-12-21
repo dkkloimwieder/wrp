@@ -5,6 +5,7 @@ use common::mrp::allocation::{Demand, Supply};
 use common::mrp::manufacturing::WorkOrder;
 use common::mrp::planning::Policy;
 use common::{Fixture, SchedFixture, at, snapshot_at};
+use rust_decimal::Decimal;
 use sched_core::{
     EdgeLag, ExtKey, MaterialConstraintMode, MaterialStatus, OrderRef, SchedTime, schedule,
 };
@@ -231,6 +232,194 @@ async fn assembly_order(f: &Fixture) -> sqlx::Result<WorkOrder> {
     let item = f.item("assembly").await?;
     f.make(item, f.bom("route", item).await?, 1).await?;
     f.work_order("assembly", item, 1, 0, 0, 1).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn issuing_the_rounded_gross_input_allows_the_operation_to_start(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let (job, build) = f.rounded_gross_build().await?;
+    let s = SchedFixture { base: &f };
+    let cal = s.calendar("shift").await?;
+    s.exception(cal, at(0), at(4), true).await?;
+    s.resource("machine", cal, "work_center", Some(f.site.work_center))
+        .await?;
+    wamn_mrp::ops::post_build(&pool, build).await?;
+    let mrp = run_mrp(&pool).await?;
+    assert_eq!(mrp.counts.requirements, 0);
+    let data = extract(
+        &pool,
+        &ExtractOptions {
+            mrp_run_id: Some(mrp.run_id),
+            material_mode: MaterialConstraintMode::On,
+            ..s.options()
+        },
+    )
+    .await?;
+    let op = &schedule(&data.snapshot)?.operations[0];
+    assert_eq!(op.op_key.op_id.0, job.operation.to_string());
+    assert_eq!(op.scheduled_start_at, Some(SchedTime(0)));
+    assert!(data.warnings.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn converted_input_blocks_only_when_a_base_unit_balance_remains(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let job = assembly_order(&f).await?;
+    sqlx::query("UPDATE work_order_operation SET run_rate = 1")
+        .execute(&pool)
+        .await?;
+    let part = f.item("part").await?;
+    f.buy(part, 1).await?;
+    f.policy(
+        part,
+        Policy {
+            requires_engineering_def: true,
+            ..Policy::default()
+        },
+    )
+    .await?;
+    let mut cases = f.clone();
+    cases.uom = f.case;
+    let input = cases
+        .work_order_input(
+            job,
+            1,
+            part,
+            Decimal::new(1_000_001, 6),
+            Decimal::new(1_100_001, 6),
+            Decimal::new(1, 1),
+        )
+        .await?;
+    // A tenth of a millionth in line units rounds up at 5 and down at 4.
+    for rate in [5, 12, 4] {
+        sqlx::query("UPDATE unit_of_measure SET conversion_rate = $1 WHERE id = $2")
+            .bind(Decimal::from(rate))
+            .bind(f.case)
+            .execute(&pool)
+            .await?;
+        let mrp = run_mrp(&pool).await?;
+        let qty: Option<Decimal> = sqlx::query_scalar(
+            "SELECT required_qty FROM mrp_requirement
+             WHERE mrp_run_id = $1 AND demand_work_order_operation_line_id = $2",
+        )
+        .bind(mrp.run_id)
+        .bind(input)
+        .fetch_optional(&pool)
+        .await?;
+        let data = extract(
+            &pool,
+            &ExtractOptions {
+                mrp_run_id: Some(mrp.run_id),
+                material_mode: MaterialConstraintMode::On,
+                ..SchedFixture { base: &f }.options()
+            },
+        )
+        .await?;
+        let status = data.snapshot.orders[0].operations[0].material_status;
+        if rate == 4 {
+            assert_eq!(qty, None);
+            assert_eq!(status, MaterialStatus::NotRequired);
+        } else {
+            assert_eq!(qty, Some(Decimal::new(1, 6)));
+            assert_eq!(mrp.counts.peggings, 0);
+            assert_eq!(status, MaterialStatus::UnknownBlocked);
+        }
+        assert!(data.warnings.is_empty());
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn itemless_labor_requires_no_material(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    sqlx::query(
+        "UPDATE work_order_operation_line
+         SET item_id = NULL, uom_id = NULL, expected_quantity = 1,
+             requirement_id = (SELECT id FROM operation_requirement WHERE code = 'labor')
+         WHERE id = $1",
+    )
+    .bind(job.input)
+    .execute(&pool)
+    .await?;
+    let data = job.read().await?;
+    assert_eq!(
+        data.snapshot.orders[0].operations[0].material_status,
+        MaterialStatus::NotRequired,
+        "{:?}",
+        data.warnings
+    );
+    assert!(data.warnings.is_empty());
+    assert!(
+        schedule(&data.snapshot)?.operations[0]
+            .scheduled_start_at
+            .is_some()
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ratio_without_expected_quantity_ejects_the_order_and_names_the_input(
+    pool: PgPool,
+) -> TestResult {
+    let job = Job::new(&pool).await?;
+    let number: String = sqlx::query_scalar(
+        "UPDATE work_order_operation_line SET expected_quantity = NULL, quantity_per_unit = 1
+         WHERE id = $1 RETURNING number",
+    )
+    .bind(job.input)
+    .fetch_one(&pool)
+    .await?;
+    let data = job.read().await?;
+    assert!(data.snapshot.orders.is_empty());
+    assert_eq!(data.ejected_orders.len(), 1);
+    // A failed MRP run cannot supply a new plan to scheduling.
+    let options = SchedFixture { base: &job.f }.options();
+    let outcome = run(
+        &pool,
+        &RunOptions {
+            extract: options.clone(),
+            run_type: RunType::Authoritative,
+        },
+    )
+    .await?;
+    let reason: String = sqlx::query_scalar(
+        "SELECT m.reason FROM sched_operation_schedule s
+         JOIN sched_exception_message m
+           ON (m.sched_run_id, m.operation_schedule_id) = (s.sched_run_id, s.id)
+         WHERE s.sched_run_id = $1 AND s.work_order_operation_id = $2
+           AND s.status = 'unscheduled' AND s.status_reason = 'invalid_data'
+           AND m.exception_type = 'invalid_data'",
+    )
+    .bind(outcome.run_id)
+    .bind(job.op)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        reason,
+        format!(
+            "work_order_operation_line.expected_quantity is missing. \
+             A positive ratio requires an absolute quantity. \
+             On input {number}, work_order_operation_line.quantity_per_unit is 1.000000."
+        )
+    );
+    // A positive ratio still requires an absolute quantity on an itemless line.
+    sqlx::query("UPDATE work_order_operation_line SET item_id = NULL WHERE id = $1")
+        .bind(job.input)
+        .execute(&pool)
+        .await?;
+    let err = extract(
+        &pool,
+        &ExtractOptions {
+            fail_fast: true,
+            ..options
+        },
+    )
+    .await
+    .err()
+    .ok_or("fail-fast accepted a ratio without a quantity")?;
+    assert!(err.to_string().contains(&reason), "{err}");
+    Ok(())
 }
 
 async fn phantom_assembly(

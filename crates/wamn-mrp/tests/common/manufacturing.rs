@@ -4,6 +4,7 @@ use super::{Fixture, at, snapshot_at};
 use rust_decimal::Decimal;
 use sqlx::Result;
 use uuid::Uuid;
+use wamn_mrp::ops::{Consumption, PostBuild};
 
 /// Keys for a single-operation BOM.
 #[derive(Debug, Clone, Copy)]
@@ -191,5 +192,46 @@ impl Fixture {
         .bind(self.order_status)
         .fetch_one(&self.pool)
         .await
+    }
+
+    /// Prepares a partial build that issues the entire rounded input including scrap.
+    pub async fn rounded_gross_build(&self) -> Result<(WorkOrder, PostBuild)> {
+        let pump = self.item("pump").await?;
+        let motor = self.item("motor").await?;
+        self.buy(pump, 0).await?;
+        self.buy(motor, 0).await?;
+        let job = self.work_order("job", pump, 2, 0, 0, 2).await?;
+        let input = self
+            .work_order_input(
+                job,
+                1,
+                motor,
+                Decimal::new(1_000_001, 6),
+                0,
+                Decimal::new(1, 1),
+            )
+            .await?;
+        let gross = Decimal::new(1_100_001, 6);
+        let stock = self.stock("motors", motor, gross).await?;
+        sqlx::query("UPDATE work_order_operation SET run_rate = 1 WHERE id = $1")
+            .bind(job.operation)
+            .execute(&self.pool)
+            .await?;
+        Ok((
+            job,
+            PostBuild {
+                work_order_id: job.id,
+                completed_quantity: Decimal::ONE,
+                uom_id: self.uom,
+                location_id: self.site.bin,
+                completed_at: at(0),
+                consumptions: vec![Consumption {
+                    input_line_id: input,
+                    inventory_id: stock,
+                    quantity: gross,
+                    uom_id: self.uom,
+                }],
+            },
+        ))
     }
 }

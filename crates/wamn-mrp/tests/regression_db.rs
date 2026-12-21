@@ -1798,45 +1798,15 @@ async fn issuing_the_rounded_gross_input_exhausts_demand_with_output_still_open(
     pool: PgPool,
 ) -> Result<()> {
     let f = Fixture::new(pool.clone()).await?;
-    let pump = f.item("pump").await?;
-    let motor = f.item("motor").await?;
-    f.buy(pump, 0).await?;
-    f.buy(motor, 0).await?;
-    let job = f.work_order("job", pump, 2, 0, 0, 2).await?;
-    let input = f
-        .work_order_input(
-            job,
-            1,
-            motor,
-            Decimal::new(1_000_001, 6),
-            0,
-            Decimal::new(1, 1),
-        )
-        .await?;
+    let (job, build) = f.rounded_gross_build().await?;
+    let input = build.consumptions[0].input_line_id;
     let gross = Decimal::new(1_100_001, 6);
-    let stock = f.stock("motors", motor, gross).await?;
     let demand = DemandRef::WorkOrderOperationLine(key(input));
     let first = published(&pool).await?;
     let need = first.result.requirement(&demand).context("missing input")?;
     assert_eq!(need.required_qty, gross);
 
-    post_build(
-        &pool,
-        PostBuild {
-            work_order_id: job.id,
-            completed_quantity: Decimal::ONE,
-            uom_id: f.uom,
-            location_id: f.site.bin,
-            completed_at: at(0),
-            consumptions: vec![Consumption {
-                input_line_id: input,
-                inventory_id: stock,
-                quantity: gross,
-                uom_id: f.uom,
-            }],
-        },
-    )
-    .await?;
+    post_build(&pool, build).await?;
 
     // The raw balance of 0.0000001 rounds to zero in the base unit.
     let after = published(&pool)
@@ -1846,6 +1816,39 @@ async fn issuing_the_rounded_gross_input_exhausts_demand_with_output_still_open(
     assert!(after.result.requirement(&demand).is_none());
     assert_eq!(after.snapshot.supplies[0].id, key(job.id));
     assert_eq!(after.snapshot.supplies[0].remaining_qty, Decimal::ONE);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ratio_without_expected_quantity_fails_the_run_and_names_the_input(
+    pool: PgPool,
+) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let pump = f.item("pump").await?;
+    let motor = f.item("motor").await?;
+    f.buy(pump, 0).await?;
+    f.buy(motor, 0).await?;
+    let job = f.work_order("job", pump, 2, 0, 0, 2).await?;
+    let input = f.work_order_input(job, 1, motor, 1, 0, 0).await?;
+    let number: String = sqlx::query_scalar(
+        "UPDATE work_order_operation_line SET expected_quantity = NULL, quantity_per_unit = 1
+         WHERE id = $1 RETURNING number",
+    )
+    .bind(input)
+    .fetch_one(&pool)
+    .await?;
+    let err = run(&pool, &options())
+        .await
+        .err()
+        .context("MRP accepted a ratio without a quantity")?;
+    assert!(
+        err.is_invalid_quantity() && err.to_string().contains(&number),
+        "{err}"
+    );
+    let status: String = sqlx::query_scalar("SELECT status FROM mrp_run")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(status, "failed");
     Ok(())
 }
 

@@ -73,6 +73,9 @@ async fn inputs(
              JOIN work_order_operation o ON o.id = l.work_order_operation_id
              JOIN work_order_operation_line_type t ON t.id = l.type_id
              JOIN work_order_operation_line_status s ON s.id = l.status_id
+             LEFT JOIN item i ON i.id = l.item_id
+             LEFT JOIN unit_of_measure u ON u.id = l.uom_id AND u.uom_type_id = i.uom_type_id
+             CROSS JOIN LATERAL (SELECT l.expected_quantity * (1 + l.scrap_allowance_rate) AS gross) g
              LEFT JOIN needs r ON r.demand_work_order_operation_line_id = l.id
              LEFT JOIN components c ON c.converted_work_order_id = o.work_order_id
                   AND c.line_number = l.line_number AND c.item_id = l.item_id
@@ -83,7 +86,10 @@ async fn inputs(
                               WHERE step.work_order_id = c.converted_work_order_id
                               ORDER BY b.id NULLS LAST, step.line_number LIMIT 1)
              WHERE o.id = ANY($3) AND t.code = 'input' AND s.open
-               AND l.expected_quantity * (1 + l.scrap_allowance_rate) > l.consumed_quantity
+               AND l.item_id IS NOT NULL AND g.gross > l.consumed_quantity
+               -- Match MRP. Only a representable gross can be exhausted by rounding.
+               AND (round((g.gross - l.consumed_quantity) * u.conversion_rate, 6) IS DISTINCT FROM 0
+                    OR round(g.gross * u.conversion_rate, 6) = 0)
              UNION ALL
              SELECT 'firm_planned_order', c.id, b.bom_operation_id,
                     c.id || '/' || c.line_number, c.need_id

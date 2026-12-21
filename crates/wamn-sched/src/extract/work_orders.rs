@@ -97,6 +97,15 @@ async fn open_steps(db: &mut PgConnection, clock: Clock) -> sqlx::Result<Vec<PgR
              FROM converted GROUP BY work_operation_id
          )
          SELECT s.*, p.bad_execution_units,
+                ARRAY(
+                    SELECT (l.number, l.quantity_per_unit::text) FROM work_order_operation_line l
+                    JOIN work_order_operation_line_type t ON t.id = l.type_id
+                    JOIN work_order_operation_line_status ls ON ls.id = l.status_id
+                    WHERE l.work_order_operation_id = s.work_operation_id
+                      AND t.code = 'input' AND ls.open
+                      AND l.expected_quantity IS NULL AND l.quantity_per_unit > 0
+                    ORDER BY l.line_number
+                ) AS ratio_lines,
                 (div(n, t.conversion_rate) + sign(mod(n, t.conversion_rate))) * 0.000001 AS remaining
          FROM steps s JOIN progress p USING (work_operation_id)
          JOIN unit_of_measure t ON t.id = s.unit
@@ -143,6 +152,14 @@ pub(super) async fn load(
         }
         faults.fail_fast = fail_fast;
         faults.line_number = row.try_get("line_number")?;
+        for (line, ratio) in row.try_get::<Vec<(String, String)>, _>("ratio_lines")? {
+            let reason = format!(
+                "work_order_operation_line.expected_quantity is missing. \
+                 A positive ratio requires an absolute quantity. \
+                 On input {line}, work_order_operation_line.quantity_per_unit is {ratio}."
+            );
+            faults.report(error::invalid_requirements(number, op, &reason), reason)?;
+        }
         for code in bad_execution_units {
             faults.report(
                 error::wrong_uom(number, op),

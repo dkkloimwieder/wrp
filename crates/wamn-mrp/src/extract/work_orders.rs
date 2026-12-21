@@ -10,7 +10,7 @@ use mrp_core::{
     DemandOccurrence, DemandRef, EnabledSupply, PoolNodeKey, SupplyOccurrence, SupplyType,
 };
 use rust_decimal::{Decimal, RoundingStrategy};
-use sqlx::PgConnection;
+use sqlx::{FromRow, PgConnection, Row};
 use uuid::Uuid;
 
 use super::{Occurrences, duration, key, node, working_days};
@@ -206,7 +206,7 @@ async fn load_inputs(
 ) -> Result<BTreeSet<Uuid>, Error> {
     // Physical issues already include scrap. Subtract them from gross demand
     // in the line unit, then round only the final base-unit requirement.
-    let rows = sqlx::query_as::<_, Input>(
+    let rows = sqlx::query(
         "WITH inputs AS (
              SELECT w.number AS order_number, o.line_number AS operation_number, l.line_number,
                     l.id, o.work_order_id, l.item_id, w.site_location_id,
@@ -214,6 +214,8 @@ async fn load_inputs(
                     coalesce((coalesce(o.planned_start_at, w.planned_start_at)
                               AT TIME ZONE $1::text)::date, $2::date) AS need_date,
                     l.expected_quantity * (1 + l.scrap_allowance_rate) AS gross,
+                    CASE WHEN l.expected_quantity IS NULL AND l.quantity_per_unit > 0
+                         THEN l.number END AS ratio_line,
                     l.consumed_quantity, u.conversion_rate, EXISTS (
                         SELECT 1 FROM allocation_line a WHERE a.demand_work_order_operation_line_id = l.id
                     ) AS referenced
@@ -224,13 +226,14 @@ async fn load_inputs(
              JOIN work_order_operation_line l ON l.work_order_operation_id = o.id
              JOIN work_order_operation_line_status ls ON ls.id = l.status_id
              JOIN work_order_operation_line_type t ON t.id = l.type_id
-             JOIN item i ON i.id = l.item_id
+             LEFT JOIN item i ON i.id = l.item_id
              LEFT JOIN unit_of_measure u ON u.id = l.uom_id AND u.uom_type_id = i.uom_type_id
              WHERE ws.open AND os.open AND ls.open AND t.code = 'input'
          ), balances AS (
              SELECT i.*, round((i.gross - i.consumed_quantity) * i.conversion_rate, 6) AS quantity
              FROM inputs i
-             WHERE i.gross > i.consumed_quantity
+             WHERE i.ratio_line IS NOT NULL
+                OR (i.item_id IS NOT NULL AND i.gross > i.consumed_quantity)
          )
          -- Skip a rounded zero only when the original gross was representable.
          -- Keep missing conversions and initially vanishing inputs for validation.
@@ -245,6 +248,13 @@ async fn load_inputs(
 
     let mut jobs_with_inputs = BTreeSet::new();
     for row in rows {
+        // A ratio alone is invalid even if the line also lacks an item.
+        if let Some(line) = row.try_get::<Option<&str>, _>("ratio_line")? {
+            return Err(error::posting_quantity(format!(
+                "input {line} has positive quantity_per_unit but no expected_quantity"
+            )));
+        }
+        let row = Input::from_row(&row)?;
         if row.need_date <= out.snapshot.calc_horizon_date {
             jobs_with_inputs.insert(row.work_order_id);
         } else if !row.referenced || row.quantity == Some(Decimal::ZERO) {
