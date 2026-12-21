@@ -272,6 +272,7 @@ pub(super) async fn load_routes(
 ) -> Result<(), Error> {
     let start = snapshot.snapshot_date;
     let mut pending = sources(db, timezone).await?;
+    let gaps = horizon::gaps(snapshot, &pending);
     let mut unresolved = Vec::new();
     let mut by_source = BTreeMap::new();
     let mut loaded = BTreeSet::new();
@@ -321,7 +322,7 @@ pub(super) async fn load_routes(
             load_components(db, &mut revisions).await?;
             snapshot.boms.extend(revisions.into_values());
         }
-        snapshot.calc_horizon_date = horizon::calculate(snapshot)?;
+        snapshot.calc_horizon_date = horizon::calculate(snapshot, &gaps)?;
     }
     snapshot.sources.extend(unresolved);
     snapshot.sources.extend(pending);

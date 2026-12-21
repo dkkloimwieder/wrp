@@ -189,7 +189,7 @@ impl ItemPlanningPolicy {
     }
 
     /// Whether planning needs a route to replenish or expand this node.
-    pub(crate) fn requires_route(&self) -> bool {
+    pub fn requires_route(&self) -> bool {
         !self.requires_engineering_def
             && (self.phantom || self.planning_method != PlanningMethod::None)
     }

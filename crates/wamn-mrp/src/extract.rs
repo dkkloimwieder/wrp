@@ -11,7 +11,7 @@ mod stock;
 mod transfers;
 mod work_orders;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use mrp_core::{
@@ -249,6 +249,33 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
     } = rows;
     data.snapshot.supplies = supplies;
     data.snapshot.demands = demands;
+    // Collect independently of reservation retention and forecast matching.
+    let estimates = horizon::coverage(&data.snapshot, &mut data.warnings);
+    let estimated_nodes: BTreeSet<_> = data
+        .snapshot
+        .sources
+        .iter()
+        .filter(|s| estimates.contains_key(&s.id))
+        .map(|s| (&s.item_id, &s.site_location_id))
+        .collect();
+    let mut candidates: Vec<_> = future_demands
+        .iter()
+        .filter(|d| {
+            d.quantity > Decimal::ZERO
+                && estimated_nodes.contains(&(&d.node.item_id, &d.node.site_location_id))
+        })
+        .cloned()
+        .collect();
+    if !estimated_nodes.is_empty() {
+        for input in &pending_inputs {
+            let node = input.node();
+            if input.has_open_quantity()
+                && estimated_nodes.contains(&(&node.item_id, &node.site_location_id))
+            {
+                candidates.push(input.clone().into_demand()?);
+            }
+        }
+    }
     let reserved = allocations::load(
         &mut tx,
         options.snapshot_at,
@@ -266,8 +293,11 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
         common_pool,
         future_demands,
         &mut data.snapshot,
+        &estimates,
+        &mut candidates,
     )
     .await?;
+    horizon::warnings(&data.snapshot, &estimates, &candidates, &mut data.warnings)?;
     tx.commit().await?;
     Ok(data)
 }

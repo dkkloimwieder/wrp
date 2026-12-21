@@ -1,9 +1,12 @@
 mod common;
 
+use common::allocation::{Demand, Supply};
 use common::planning::Policy;
 use common::{Fixture, snapshot_at};
 use mrp_core::fixture::day;
-use mrp_core::{ActionType, OrderType, PlanningResult, plan};
+use mrp_core::{
+    ActionType, DemandRef, ExtKey, OrderType, PeggingType, PlanningResult, SupplyRef, plan,
+};
 use sqlx::PgPool;
 use wamn_mrp::{ExtractOptions, extract};
 
@@ -433,5 +436,437 @@ async fn purchase_lead_does_not_follow_a_later_make_sources_components(pool: PgP
     let s = extract(&pool, &options).await?.snapshot;
     assert_eq!(s.calc_horizon_date, day(18));
     plan(&s)?;
+    Ok(())
+}
+
+fn display(days: u32) -> ExtractOptions {
+    let mut options = ExtractOptions::new(snapshot_at());
+    options.display_horizon_days = days;
+    options
+}
+
+async fn expiring_purchase(f: &Fixture, item: uuid::Uuid) -> sqlx::Result<uuid::Uuid> {
+    let source = f.buy(item, 1).await?;
+    sqlx::query("UPDATE item_source SET expiration_at = $2 WHERE id = $1")
+        .bind(source)
+        .bind(common::at(3))
+        .execute(&f.pool)
+        .await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 1, 0, 8)
+        .await?;
+    Ok(source)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn gap_keeps_the_sale_that_needs_an_early_purchase(pool: PgPool) -> TestResult {
+    let f = receiving(&pool, 127).await?;
+    let item = f.item("gear").await?;
+    let first = expiring_purchase(&f, item).await?;
+    let next = f.buy(item, 1).await?;
+    sqlx::query("UPDATE item_source SET effective_at = $2 WHERE id = $1")
+        .bind(next)
+        .bind(common::at(20))
+        .execute(&pool)
+        .await?;
+
+    let data = extract(&pool, &display(5)).await?;
+    let result = plan(&data.snapshot)?;
+    assert_eq!(result.planned_orders.len(), 1);
+    let order = &result.planned_orders[0];
+    assert_eq!(order.item_source_id.0, first.to_string());
+    assert_eq!(order.available_date, day(3));
+    assert_eq!(order.release_date, day(2));
+    assert_eq!(data.snapshot.calc_horizon_date, day(20));
+    assert!(data.warnings.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn last_source_ending_early_warns_without_extending_the_horizon(pool: PgPool) -> TestResult {
+    let f = receiving(&pool, 127).await?;
+    let item = f.item("gear").await?;
+    expiring_purchase(&f, item).await?;
+
+    let data = extract(&pool, &display(5)).await?;
+    assert_eq!(data.snapshot.calc_horizon_date, day(6));
+    assert!(plan(&data.snapshot)?.planned_orders.is_empty());
+    assert_eq!(data.warnings.len(), 1);
+    let warning = &data.warnings[0];
+    assert!(warning.contains(&item.to_string()));
+    assert!(warning.contains(&f.site.id.to_string()));
+    assert!(warning.contains(&day(3).to_string()));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn dropped_sale_warns_when_estimated_make_release_is_inside_display(
+    pool: PgPool,
+) -> TestResult {
+    let f = receiving(&pool, 127).await?;
+    let item = f.item("gear").await?;
+    daily_make(&f, item).await?;
+    let sale = f.sales_order("sale").await?;
+    let line = f.sales_line(sale, 1, item, 40, 0, 12).await?;
+    f.sales_line(sale, 2, item, 8, 0, 12).await?;
+
+    let data = extract(&pool, &display(10)).await?;
+    assert_eq!(data.snapshot.calc_horizon_date, day(11));
+    assert!(data.snapshot.demands.is_empty());
+    assert_eq!(data.warnings.len(), 1);
+    let warning = &data.warnings[0];
+    assert!(warning.contains(&line.to_string()));
+    assert!(warning.contains(&item.to_string()));
+    assert!(warning.contains(&f.site.id.to_string()));
+    assert!(warning.contains(&day(7).to_string()));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_source_through_the_calculation_end_preserves_the_plan(pool: PgPool) -> TestResult {
+    let f = receiving(&pool, 127).await?;
+    let item = f.item("gear").await?;
+    let source = f.buy(item, 1).await?;
+    let sale = f.sales_order("sale").await?;
+    let due = f.sales_line(sale, 1, item, 2, 0, 6).await?;
+    let later = f.sales_line(sale, 2, item, 3, 0, 7).await?;
+    sqlx::query("UPDATE item_source SET expiration_at = $2 WHERE id = $1")
+        .bind(source)
+        .bind(common::at(6))
+        .execute(&pool)
+        .await?;
+    let data = extract(&pool, &display(5)).await?;
+    assert_eq!(data.snapshot.calc_horizon_date, day(6));
+    let demands = &data.snapshot.demands;
+    assert_eq!(demands.len(), 1);
+    assert_eq!(
+        demands[0].demand,
+        DemandRef::SalesOrderLine(ExtKey(due.to_string()))
+    );
+    assert_eq!(demands[0].quantity, 2.into());
+    assert_eq!(demands[0].need_date, day(6));
+    let excluded = DemandRef::SalesOrderLine(ExtKey(later.to_string()));
+    assert!(!demands.iter().any(|d| d.demand == excluded));
+
+    let result = plan(&data.snapshot)?;
+    assert_eq!(result.planned_orders.len(), 1);
+    let order = &result.planned_orders[0];
+    assert_eq!(order.quantity, 2.into());
+    assert_eq!(order.item_source_id.0, source.to_string());
+    assert_eq!(order.release_date, day(5));
+    assert_eq!(order.available_date, day(6));
+    assert_eq!(result.requirements.len(), 1);
+    assert_eq!(result.requirements[0].demand, demands[0].demand);
+    assert_eq!(result.peggings.len(), 1);
+    let peg = &result.peggings[0];
+    assert_eq!(peg.requirement_id, result.requirements[0].id);
+    assert_eq!(peg.supply, SupplyRef::Planned(order.id));
+    assert_eq!(peg.pegging_type, PeggingType::Soft);
+    assert_eq!(peg.pegged_qty, 2.into());
+    assert_eq!(peg.effective_avail_date, Some(day(6)));
+    assert!(data.warnings.is_empty());
+    Ok(())
+}
+
+async fn daily_make(f: &Fixture, item: uuid::Uuid) -> sqlx::Result<()> {
+    let bom = f.bom("gear", item).await?;
+    f.make(item, bom, 1).await?;
+    sqlx::raw_sql(
+        "UPDATE bom_operation SET run_rate = 1;
+         INSERT INTO shift_calendar VALUES (uuidv7(), 'daily', 'Daily', true);
+         INSERT INTO work_center_shift_calendar
+         SELECT c.id, s.id FROM work_center c CROSS JOIN shift_calendar s;
+         INSERT INTO shift_calendar_window
+         SELECT uuidv7(), id, d, '08:00', '16:00', NULL
+         FROM shift_calendar CROSS JOIN generate_series(0, 6) d;",
+    )
+    .execute(&f.pool)
+    .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn dropped_forecast_and_work_input_warn_on_the_display_boundary(pool: PgPool) -> TestResult {
+    let f = receiving(&pool, 127).await?;
+    let item = f.item("gear").await?;
+    daily_make(&f, item).await?;
+    sqlx::query("UPDATE item_planning_policy SET forecast_consume_back_days = 0")
+        .execute(&pool)
+        .await?;
+    let bucket = f.forecast(item, "baseline", 16, 12).await?;
+    let parent = f.item("pump").await?;
+    f.buy(parent, 1).await?;
+    let job = f.work_order("pump", parent, 1, 0, 13, 14).await?;
+    let input = f.work_order_input(job, 1, item, 24, 0, 0).await?;
+
+    let data = extract(&pool, &display(10)).await?;
+    assert!(data.snapshot.demands.is_empty());
+    assert_eq!(data.warnings.len(), 2);
+    for id in [bucket, input] {
+        assert!(
+            data.warnings
+                .iter()
+                .any(|w| w.contains(&id.to_string()) && w.contains(&day(10).to_string()))
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn forecast_matching_keeps_the_future_sale_release_warning(pool: PgPool) -> TestResult {
+    let f = receiving(&pool, 127).await?;
+    let item = f.item("gear").await?;
+    daily_make(&f, item).await?;
+    f.forecast(item, "baseline", 1, 10).await?;
+    let line = f
+        .sales_line(f.sales_order("sale").await?, 1, item, 40, 0, 12)
+        .await?;
+
+    let data = extract(&pool, &display(10)).await?;
+    assert_eq!(data.snapshot.demands.len(), 2);
+    assert!(plan(&data.snapshot)?.requirements.is_empty());
+    assert_eq!(data.warnings.len(), 1);
+    assert!(data.warnings[0].contains(&line.to_string()));
+    assert!(data.warnings[0].contains(&day(7).to_string()));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn unconsumed_future_forecast_warns_inside_the_lookback(pool: PgPool) -> TestResult {
+    let f = receiving(&pool, 127).await?;
+    let item = f.item("gear").await?;
+    daily_make(&f, item).await?;
+    let bucket = f.forecast(item, "baseline", 40, 12).await?;
+
+    let data = extract(&pool, &display(10)).await?;
+    assert_eq!(data.snapshot.demands.len(), 1);
+    assert!(plan(&data.snapshot)?.requirements.is_empty());
+    assert_eq!(data.warnings.len(), 1);
+    assert!(data.warnings[0].contains(&bucket.to_string()));
+    assert!(data.warnings[0].contains(&day(7).to_string()));
+    Ok(())
+}
+
+async fn fenced_gap(pool: &PgPool, last: i32, expected: i32) -> TestResult {
+    let f = receiving(pool, 127).await?;
+    let item = f.item("gear").await?;
+    let first = f.buy(item, 1).await?;
+    let next = f.buy(item, 1).await?;
+    sqlx::query("UPDATE item_planning_policy SET planning_time_fence_days = 10")
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE item_source SET expiration_at = $2 WHERE id = $1")
+        .bind(first)
+        .bind(common::at(last))
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE item_source SET effective_at = $2 WHERE id = $1")
+        .bind(next)
+        .bind(common::at(20))
+        .execute(pool)
+        .await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 1, 0, 15)
+        .await?;
+
+    let data = extract(pool, &display(5)).await?;
+    assert_eq!(data.snapshot.calc_horizon_date, day(expected));
+    assert_eq!(data.snapshot.demands.len(), usize::from(expected == 20));
+    assert!(data.warnings.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn fence_does_not_extend_the_gap_threshold(pool: PgPool) -> TestResult {
+    fenced_gap(&pool, 8, 11).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn gap_starting_at_the_lead_time_threshold_extends_the_horizon(pool: PgPool) -> TestResult {
+    fenced_gap(&pool, 5, 20).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn gap_starting_one_day_after_the_threshold_keeps_the_fenced_horizon(
+    pool: PgPool,
+) -> TestResult {
+    fenced_gap(&pool, 6, 11).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn phantom_coverage_ends_with_its_last_make_source(pool: PgPool) -> TestResult {
+    let f = receiving(&pool, 127).await?;
+    let item = f.item("kit").await?;
+    f.policy(
+        item,
+        Policy {
+            phantom: true,
+            ..Policy::default()
+        },
+    )
+    .await?;
+    daily_make(&f, item).await?;
+    sqlx::query("UPDATE item_source SET expiration_at = $1")
+        .bind(common::at(3))
+        .execute(&pool)
+        .await?;
+    f.buy(item, 1).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 40, 0, 12)
+        .await?;
+
+    let data = extract(&pool, &display(10)).await?;
+    assert_eq!(data.warnings.len(), 1);
+    assert!(data.warnings[0].contains(&item.to_string()));
+    assert!(data.warnings[0].contains(&f.site.id.to_string()));
+    assert!(data.warnings[0].contains(&day(3).to_string()));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn retained_input_order_is_independent_of_make_estimates(pool: PgPool) -> TestResult {
+    let f = receiving(&pool, 127).await?;
+    let pump = f.item("pump").await?;
+    f.buy(pump, 1).await?;
+    let sale = f
+        .sales_line(f.sales_order("sale").await?, 1, pump, 1, 0, 5)
+        .await?;
+    let job = f.work_order("pump", pump, 1, 0, 12, 13).await?;
+    let a = f.item("shaft").await?;
+    let b = f.item("gear").await?;
+    let mut inputs = [
+        (f.work_order_input(job, 1, a, 1, 0, 0).await?, a),
+        (f.work_order_input(job, 2, b, 1, 0, 0).await?, b),
+    ];
+    inputs.sort_unstable();
+    // Both unreferenced inputs must stay in the loader's UUID order.
+    daily_make(&f, inputs[0].1).await?;
+    f.buy(inputs[1].1, 1).await?;
+    f.lock(
+        f.allocation("lock").await?,
+        1,
+        pump,
+        Supply::Work(job.id),
+        Demand::Sales(sale, None),
+        1,
+    )
+    .await?;
+
+    let data = extract(&pool, &display(10)).await?;
+    let demands = &data.snapshot.demands;
+    assert_eq!(demands.len(), 3);
+    for (row, (id, _)) in demands[1..].iter().zip(inputs) {
+        assert_eq!(
+            row.demand,
+            DemandRef::WorkOrderOperationLine(ExtKey(id.to_string()))
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn continuous_coverage_only_schedules_the_fenced_transfer(pool: PgPool) -> TestResult {
+    let dest = receiving(&pool, 2).await?;
+    let item = monday_dispatch(&dest).await?;
+    dest.buy(item, 1).await?;
+    sqlx::query(
+        "UPDATE item_planning_policy SET planning_time_fence_days = 21 WHERE site_location_id = $1",
+    )
+    .bind(dest.site.id)
+    .execute(&pool)
+    .await?;
+    // The only common day is within 366 days of the fence but beyond the
+    // search window from the display date.
+    sqlx::query(
+        "INSERT INTO calendar_exception (calendar_id, exception_date, working_day)
+         VALUES ($1, $2, true)",
+    )
+    .bind(dest.site.calendar)
+    .bind(day(378))
+    .execute(&pool)
+    .await?;
+
+    let data = extract(&pool, &display(7)).await?;
+    assert_eq!(data.snapshot.calc_horizon_date, day(378));
+    assert!(data.warnings.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn phantom_gap_extends_to_the_next_make_and_uses_the_earlier_bom(pool: PgPool) -> TestResult {
+    let f = receiving(&pool, 127).await?;
+    let kit = f.item("kit").await?;
+    f.policy(
+        kit,
+        Policy {
+            phantom: true,
+            ..Policy::default()
+        },
+    )
+    .await?;
+    let part = f.item("part").await?;
+    f.buy(part, 0).await?;
+    let first = f.bom("early", kit).await?;
+    let line = f.component(first, 1, part, 2, 0).await?;
+    let last = f.bom("late", kit).await?;
+    f.component(last, 1, part, 3, 0).await?;
+    sqlx::query("UPDATE item_source SET expiration_at = $2 WHERE id = $1")
+        .bind(f.make(kit, first, 1).await?)
+        .bind(common::at(3))
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE item_source SET effective_at = $2 WHERE id = $1")
+        .bind(f.make(kit, last, 1).await?)
+        .bind(common::at(20))
+        .execute(&pool)
+        .await?;
+    f.sales_line(f.sales_order("sale").await?, 1, kit, 1, 0, 8)
+        .await?;
+
+    let data = extract(&pool, &display(5)).await?;
+    assert_eq!(data.snapshot.calc_horizon_date, day(20));
+    assert!(data.warnings.is_empty());
+    let result = plan(&data.snapshot)?;
+    assert_eq!(result.planned_orders.len(), 1);
+    assert_eq!(result.planned_orders[0].node.item_id.0, part.to_string());
+    assert_eq!(result.planned_orders[0].quantity, 2.into());
+    assert!(
+        result
+            .requirements
+            .iter()
+            .any(|r| r.bom_operation_line_id == Some(ExtKey(line.to_string())))
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn phantom_forecast_outside_the_consumption_window_skips_unit_validation(
+    pool: PgPool,
+) -> TestResult {
+    let mut f = receiving(&pool, 127).await?;
+    let kit = f.item("kit").await?;
+    f.policy(
+        kit,
+        Policy {
+            phantom: true,
+            ..Policy::default()
+        },
+    )
+    .await?;
+    daily_make(&f, kit).await?;
+    (f.uom, _) = f.units("length").await?;
+    let bucket = f.forecast(kit, "baseline", 40, 30).await?;
+
+    let data = extract(&pool, &display(10)).await?;
+    assert!(data.snapshot.demands.is_empty());
+    assert!(data.warnings.is_empty());
+
+    sqlx::query("UPDATE demand_forecast SET bucket_date = $2 WHERE id = $1")
+        .bind(bucket)
+        .bind(day(17))
+        .execute(&pool)
+        .await?;
+    assert!(
+        extract(&pool, &display(10))
+            .await
+            .is_err_and(|e| e.is_wrong_uom())
+    );
     Ok(())
 }

@@ -16,7 +16,7 @@ use uuid::Uuid;
 use super::{Occurrences, duration, key, node, working_days};
 use crate::{Error, base_quantity, error};
 
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 pub(super) struct Input {
     order_number: String,
     operation_number: i32,
@@ -261,6 +261,10 @@ async fn load_inputs(
 impl Input {
     pub(super) fn node(&self) -> PoolNodeKey {
         node(self.item_id, self.site_location_id, self.demand_pool_id)
+    }
+
+    pub(super) fn has_open_quantity(&self) -> bool {
+        self.quantity.is_some_and(|q| q > Decimal::ZERO)
     }
 
     pub(super) fn into_demand(self) -> Result<DemandOccurrence, Error> {

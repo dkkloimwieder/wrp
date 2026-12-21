@@ -127,7 +127,11 @@ impl<'a> CalendarIndex<'a> {
     }
 
     /// Resolve the lead for an open shortage or a sized order on a validated source.
-    pub(crate) fn for_quantity(
+    ///
+    /// # Errors
+    ///
+    /// Returns a planning error for missing calendars or an out-of-range estimate.
+    pub fn for_quantity(
         &self,
         source: &ItemSource,
         quantity: Decimal,

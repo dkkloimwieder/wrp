@@ -1,9 +1,12 @@
 //! Extend the display boundary along the sourcing graph for the current interval.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{Days, NaiveDate};
-use mrp_core::{LotSizingRule, PlanningSnapshot, graph, schedule::CalendarIndex};
+use mrp_core::{
+    DemandOccurrence, DemandRef, ExtKey, ItemSource, LotSizingRule, NodeKey, PlanningSnapshot,
+    SourceType, graph, schedule::CalendarIndex,
+};
 
 use crate::{Error, error};
 
@@ -28,7 +31,68 @@ impl Dates {
     }
 }
 
-pub(super) fn calculate(snapshot: &PlanningSnapshot) -> Result<NaiveDate, Error> {
+/// A break in source coverage with a known next effective date.
+#[derive(Debug)]
+pub(super) struct Gap {
+    start: NaiveDate,
+    next: NaiveDate,
+}
+
+// Merge overlapping and consecutive periods before scheduling any route.
+pub(super) fn gaps(
+    snapshot: &PlanningSnapshot,
+    sources: &[ItemSource],
+) -> BTreeMap<NodeKey, Vec<Gap>> {
+    let mut periods = BTreeMap::new();
+    for source in sources {
+        if source.active
+            && source
+                .expiration_date
+                .is_none_or(|end| end >= snapshot.snapshot_date)
+        {
+            periods
+                .entry((&source.item_id, &source.site_location_id))
+                .or_insert_with(Vec::new)
+                .push(source);
+        }
+    }
+    let mut gaps = BTreeMap::new();
+    for policy in snapshot.policies.iter().filter(|p| p.requires_route()) {
+        let Some(routes) = periods.get_mut(&(&policy.item_id, &policy.site_location_id)) else {
+            continue;
+        };
+        if policy.phantom {
+            routes.retain(|s| s.source_type == SourceType::Make);
+        }
+        if routes.len() < 2 {
+            continue;
+        }
+        routes.sort_unstable_by_key(|s| s.effective_date);
+        let mut through = routes[0].expiration_date;
+        for source in &routes[1..] {
+            let Some(end) = through else { break };
+            if let Some(start) = end.succ_opt()
+                && let Some(next) = source.effective_date
+                && start < next
+            {
+                let node = NodeKey {
+                    item_id: policy.item_id.clone(),
+                    site_location_id: policy.site_location_id.clone(),
+                };
+                gaps.entry(node)
+                    .or_insert_with(Vec::new)
+                    .push(Gap { start, next });
+            }
+            through = source.expiration_date.map(|date| date.max(end));
+        }
+    }
+    gaps
+}
+
+pub(super) fn calculate(
+    snapshot: &PlanningSnapshot,
+    gaps: &BTreeMap<NodeKey, Vec<Gap>>,
+) -> Result<NaiveDate, Error> {
     let graph = graph::build(snapshot).map_err(error::scheduling)?;
     let calendars = CalendarIndex::new(snapshot).map_err(error::scheduling)?;
     let policies: BTreeMap<_, _> = snapshot
@@ -45,7 +109,6 @@ pub(super) fn calculate(snapshot: &PlanningSnapshot) -> Result<NaiveDate, Error>
             .or_insert_with(Vec::new)
             .push(source);
     }
-
     let boundary = Dates {
         at_boundary_date: snapshot.display_horizon_date,
         after_boundary_date: Some(
@@ -62,6 +125,8 @@ pub(super) fn calculate(snapshot: &PlanningSnapshot) -> Result<NaiveDate, Error>
     for node in graph.order.iter().rev() {
         let key = (&node.item_id, &node.site_location_id);
         let mut end = boundary;
+        let mut gap_limit = snapshot.display_horizon_date;
+        let node_gaps = gaps.get(node);
         if let (Some(policy), Some(routes)) = (policies.get(&key), sources.get(&key)) {
             let processing = policy.gr_processing_days;
             for source in routes {
@@ -82,6 +147,14 @@ pub(super) fn calculate(snapshot: &PlanningSnapshot) -> Result<NaiveDate, Error>
                     boundary
                 };
                 let route = calendars.for_source(source).map_err(error::scheduling)?;
+                // Only this node's lead from the display date qualifies a gap.
+                // The ordinary horizon still includes dependencies and the fence.
+                if node_gaps.is_some() {
+                    let unfenced = route
+                        .forward(snapshot.display_horizon_date, 0)
+                        .map_err(error::scheduling)?;
+                    gap_limit = gap_limit.max(unfenced.receipt_date);
+                }
                 let order = route
                     .schedule_release(
                         start.at_boundary_date,
@@ -118,6 +191,12 @@ pub(super) fn calculate(snapshot: &PlanningSnapshot) -> Result<NaiveDate, Error>
                 .map(|child| horizons[&(&child.item_id, &child.site_location_id)])
                 .fold(boundary, Dates::latest);
         }
+        // A phantom has no lead of its own, so its limit stays at the display date.
+        if let Some(gaps) = node_gaps {
+            for gap in gaps.iter().take_while(|g| g.start <= gap_limit) {
+                end.at_boundary_date = end.at_boundary_date.max(gap.next);
+            }
+        }
         latest = latest.latest(end);
         horizons.insert(key, end);
     }
@@ -128,4 +207,117 @@ pub(super) fn calculate(snapshot: &PlanningSnapshot) -> Result<NaiveDate, Error>
         .and_then(|date| date.pred_opt())
         .unwrap_or(NaiveDate::MAX);
     Ok(latest.at_boundary_date.max(last_need))
+}
+
+// Check the final coverage and index processing days by eligible make source.
+// Forecast extraction and release warnings must use exactly the same sources.
+pub(super) fn coverage(
+    snapshot: &PlanningSnapshot,
+    warnings: &mut Vec<String>,
+) -> BTreeMap<ExtKey, u32> {
+    let sites: BTreeSet<_> = snapshot
+        .sites
+        .iter()
+        .filter(|s| {
+            snapshot
+                .scope_subsidiary_id
+                .as_ref()
+                .is_none_or(|id| id == &s.subsidiary_id)
+        })
+        .map(|s| &s.site_location_id)
+        .collect();
+    let policies: BTreeMap<_, _> = snapshot
+        .policies
+        .iter()
+        .filter(|p| p.requires_route() && sites.contains(&p.site_location_id))
+        .map(|p| ((&p.item_id, &p.site_location_id), p))
+        .collect();
+    let mut ends = BTreeMap::new();
+    let mut estimates = BTreeMap::new();
+    for source in &snapshot.sources {
+        let key = (&source.item_id, &source.site_location_id);
+        let Some(policy) = policies.get(&key) else {
+            continue;
+        };
+        if !source.active || (policy.phantom && source.source_type != SourceType::Make) {
+            continue;
+        }
+        let end = source.expiration_date.unwrap_or(NaiveDate::MAX);
+        let last = ends.entry(key).or_insert(end);
+        *last = (*last).max(end);
+        if policy.replenishes_stock() && source.lead_time_per_unit_days.is_some() {
+            estimates.insert(source.id.clone(), policy.gr_processing_days);
+        }
+    }
+    for ((item, site), end) in ends {
+        if end < snapshot.calc_horizon_date {
+            warnings.push(format!(
+                "Last source for item {} at site {} ends on {end}",
+                item.0, site.0
+            ));
+        }
+    }
+    estimates
+}
+
+pub(super) fn warnings(
+    snapshot: &PlanningSnapshot,
+    estimates: &BTreeMap<ExtKey, u32>,
+    candidates: &[DemandOccurrence],
+    warnings: &mut Vec<String>,
+) -> Result<(), Error> {
+    if estimates.is_empty() || candidates.is_empty() {
+        return Ok(());
+    }
+    let calendars = CalendarIndex::new(snapshot).map_err(error::scheduling)?;
+    let mut by_node = BTreeMap::new();
+    for source in &snapshot.sources {
+        if let Some(&processing) = estimates.get(&source.id) {
+            by_node
+                .entry((&source.item_id, &source.site_location_id))
+                .or_insert_with(Vec::new)
+                .push((source, processing));
+        }
+    }
+    for demand in candidates {
+        if demand.quantity.is_zero()
+            || demand
+                .enables_supply
+                .as_ref()
+                .is_some_and(|order| snapshot.retained_orders.contains(order))
+        {
+            continue;
+        }
+        let item = &demand.node.item_id;
+        let site = &demand.node.site_location_id;
+        let key = (item, site);
+        let Some(routes) = by_node.get(&key) else {
+            continue;
+        };
+        // Report the earliest required start once, even for overlapping sources.
+        let mut earliest = NaiveDate::MAX;
+        for &(source, processing) in routes {
+            let order = calendars
+                .for_quantity(source, demand.quantity)
+                .and_then(|route| route.schedule(demand.need_date, processing))
+                .map_err(error::scheduling)?;
+            earliest = earliest.min(order.required_release_date);
+        }
+        if earliest <= snapshot.display_horizon_date {
+            let (label, id) = match &demand.demand {
+                DemandRef::SalesOrderLine(id) => ("Sales line", id),
+                DemandRef::SalesOrderLineRelease(id) => ("Sales release", id),
+                DemandRef::WorkOrderOperationLine(id) => ("Work order input", id),
+                DemandRef::TransferOrderLine(id) => ("Transfer line", id),
+                DemandRef::FirmPlannedOrderLine(id) => ("Firm planned order line", id),
+                DemandRef::Forecast(id) => ("Forecast", id),
+                DemandRef::PlannedWorkOrder(_) | DemandRef::PlannedTransferOrder(_) => continue,
+            };
+            warnings.push(format!(
+                "{label} {} for item {} at site {} falls beyond the calculation horizon, estimated release {earliest}",
+                id.0, item.0, site.0
+            ));
+        }
+    }
+    Ok(())
 }
