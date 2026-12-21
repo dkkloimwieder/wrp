@@ -130,7 +130,7 @@ fn gap_uses_the_last_earlier_source() -> Result<(), PlanError> {
 }
 
 #[test]
-fn overlap_names_both_sources_on_the_only_shared_day() -> Result<(), PlanError> {
+fn overlap_uses_the_lower_source_id_on_the_only_shared_day() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     let sources = [b.buy(&item, 1), b.buy(&item, 2)];
@@ -138,16 +138,10 @@ fn overlap_names_both_sources_on_the_only_shared_day() -> Result<(), PlanError> 
     let mut s = b.build();
     s.sources[0].expiration_date = Some(day(10));
     s.sources[1].effective_date = Some(day(10));
-    let expected = NodeKey {
-        item_id: item.item_id,
-        site_location_id: item.site_location_id,
-    };
+    let expected = sources[0].clone().min(sources[1].clone());
     for _ in 0..2 {
         validate(&s)?;
-        let error = plan(&s).unwrap_err();
-        assert!(error.is_ambiguous_route(), "{error}");
-        assert_eq!(error.node(), Some(&expected));
-        assert_route_context(&error, 10, &sources);
+        assert_eq!(plan(&s)?.planned_orders[0].item_source_id, expected);
         s.sources.reverse();
     }
     Ok(())

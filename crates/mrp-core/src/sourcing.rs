@@ -49,7 +49,6 @@ pub(crate) fn sources_for<'a>(
 ///
 /// For an order, timing gives whether every lot can release on time and
 /// the available date. For a phantom it returns None and only make sources qualify.
-#[expect(dead_code, reason = "Netting still requires a single source until Q2")]
 pub(crate) fn choose<'a, T>(
     candidates: impl IntoIterator<Item = (&'a ItemSource, T)>,
     timing: impl Fn(&T) -> Option<(bool, NaiveDate)>,

@@ -1,0 +1,245 @@
+//! Source choice for new orders.
+
+use mrp_core::{
+    DemandRef, LotSizingRule, OrderType, PlanError, PlanningMethod, TriggerType,
+    fixture::{SnapshotBuilder, day},
+    plan,
+};
+
+#[test]
+fn preferred_purchase_for_day_fifteen_and_backup_for_day_five() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    let preferred = b.buy(&item, 10);
+    let backup = b.buy(&item, 2);
+    b.sale(&item, 1, 15);
+    b.sale(&item, 1, 5);
+    let mut s = b.build();
+    s.sources[1].priority = 2;
+    let result = plan(&s)?;
+    let orders = &result.planned_orders;
+    assert_eq!(orders.len(), 2);
+    assert_eq!(orders[0].item_source_id, backup);
+    assert_eq!(orders[0].release_date, day(3));
+    assert_eq!(orders[1].item_source_id, preferred);
+    assert_eq!(orders[1].release_date, day(5));
+    s.sources.reverse();
+    assert_eq!(plan(&s)?, result);
+    Ok(())
+}
+
+#[test]
+fn earliest_availability_wins_when_both_are_late() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 10);
+    let backup = b.buy(&item, 5);
+    b.sale(&item, 1, 1);
+    let mut s = b.build();
+    s.sources[1].priority = 2;
+    let order = &plan(&s)?.planned_orders[0];
+    assert_eq!(order.item_source_id, backup);
+    assert_eq!(order.available_date, day(5));
+    Ok(())
+}
+
+#[test]
+fn equal_priority_prefers_earlier_availability_then_lower_id() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    let daily = b.buy(&item, 1);
+    let weekly = b.buy(&item, 1);
+    let mondays = b.calendar(1);
+    b.sale(&item, 1, 10);
+    let mut s = b.build();
+    s.sources[1].vendor_calendar_id = Some(mondays);
+    let order = &plan(&s)?.planned_orders[0];
+    assert_eq!(order.item_source_id, weekly);
+    assert_eq!(order.available_date, day(7));
+    s.sources[1].vendor_calendar_id = None;
+    s.sources.reverse();
+    assert_eq!(
+        plan(&s)?.planned_orders[0].item_source_id,
+        daily.min(weekly)
+    );
+    Ok(())
+}
+
+#[test]
+fn release_before_the_fence_loses_to_an_on_time_backup() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 7);
+    let backup = b.buy(&item, 2);
+    b.sale(&item, 1, 10);
+    let mut s = b.build();
+    s.policies[0].planning_time_fence_days = 7;
+    s.sources[1].priority = 2;
+    let order = &plan(&s)?.planned_orders[0];
+    assert_eq!(order.item_source_id, backup);
+    assert_eq!(order.release_date, day(8));
+    Ok(())
+}
+
+#[test]
+fn production_lead_uses_the_uncovered_quantity_and_the_selected_bom() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("pump");
+    let part = b.item("gear");
+    let bom = b.bom(&item);
+    b.component(&bom, &part, 2);
+    let make = b.make(&item, &bom, 1);
+    let buy = b.buy(&item, 2);
+    b.buy(&part, 8);
+    b.free_stock(&item, 4);
+    b.sale(&item, 7, 5);
+    b.sale(&item, 7, 6);
+    let mut s = b.build();
+    s.sources[0].lead_time_fixed_days = Some(0.into());
+    s.sources[0].lead_time_per_unit_days = Some(1.into());
+    s.sources[1].priority = 2;
+    let result = plan(&s)?;
+    let orders: Vec<_> = result.planned_orders_for_node(&item).collect();
+    assert_eq!(orders.len(), 2);
+    let work = orders[0];
+    assert_eq!(work.item_source_id, make);
+    assert_eq!(work.bom_revision_id, Some(bom));
+    assert_eq!((work.quantity, work.release_date), (3.into(), day(2)));
+    let input = result.requirement(&DemandRef::PlannedWorkOrder(work.id));
+    assert_eq!(
+        input.map(|r| (&r.node, r.required_qty)),
+        Some((&part, 6.into()))
+    );
+    assert_eq!(work.projected_available_date, Some(day(11)));
+    assert_eq!(orders[1].item_source_id, buy);
+    assert_eq!(orders[1].order_type, OrderType::Purchase);
+    assert_eq!(orders[1].quantity, 7.into());
+    Ok(())
+}
+
+#[test]
+fn all_three_splits_use_one_source_even_when_only_the_smallest_fits() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("pump");
+    let bom = b.bom(&item);
+    let make = b.make(&item, &bom, 1);
+    let buy = b.buy(&item, 1);
+    b.sale(&item, 10, 4);
+    let mut s = b.build();
+    s.sources[0].lead_time_fixed_days = Some(0.into());
+    s.sources[0].lead_time_per_unit_days = Some(1.into());
+    s.sources[0].max_order_qty = Some(4.into());
+    s.sources[1].priority = 2;
+    s.sources[1].max_order_qty = Some(4.into());
+    for (date, source) in [(4, make), (3, buy)] {
+        s.demands[0].need_date = day(date);
+        let orders = plan(&s)?.planned_orders;
+        assert_eq!(orders.len(), 3);
+        for (order, quantity) in orders.iter().zip([4, 4, 2]) {
+            assert_eq!(order.item_source_id, source);
+            assert_eq!(order.quantity, quantity.into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn gap_schedules_for_the_last_earlier_day() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    let first = b.buy(&item, 2);
+    b.buy(&item, 1);
+    b.sale(&item, 1, 10);
+    let mut s = b.build();
+    s.sources[0].expiration_date = Some(day(9));
+    s.sources[1].effective_date = Some(day(12));
+    let order = &plan(&s)?.planned_orders[0];
+    assert_eq!(order.item_source_id, first);
+    assert_eq!((order.release_date, order.available_date), (day(7), day(9)));
+    Ok(())
+}
+
+#[test]
+fn initial_gap_schedules_for_the_first_later_day() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    let first = b.buy(&item, 1);
+    b.sale(&item, 1, 2);
+    let mut s = b.build();
+    s.sources[0].effective_date = Some(day(5));
+    let result = plan(&s)?;
+    let order = &result.planned_orders[0];
+    assert_eq!(order.item_source_id, first);
+    assert_eq!((order.release_date, order.available_date), (day(4), day(5)));
+    assert!(result.peggings[0].late);
+    Ok(())
+}
+
+#[test]
+fn reorder_selects_on_snapshot_day() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    let preferred = b.buy(&item, 10);
+    b.buy(&item, 2);
+    b.sale(&item, 3, 12);
+    let mut s = b.build();
+    s.sources[0].expiration_date = Some(day(0));
+    s.sources[0].min_order_qty = 5.into();
+    s.sources[1].priority = 2;
+    let policy = &mut s.policies[0];
+    policy.planning_method = PlanningMethod::Rop;
+    policy.lot_sizing_rule = LotSizingRule::MinMax;
+    policy.reorder_point_qty = Some(1.into());
+    policy.max_stock_qty = Some(3.into());
+    let order = &plan(&s)?.planned_orders[0];
+    assert_eq!(order.trigger_type, TriggerType::RopTrigger);
+    assert_eq!(order.item_source_id, preferred);
+    assert_eq!((order.quantity, order.available_date), (5.into(), day(10)));
+    Ok(())
+}
+
+#[test]
+fn refill_selects_on_the_day_stock_falls_below_the_floor() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 1);
+    let preferred = b.buy(&item, 3);
+    b.free_stock(&item, 3);
+    b.sale(&item, 3, 12);
+    let mut s = b.build();
+    s.sources[0].priority = 2;
+    s.sources[1].effective_date = Some(day(12));
+    s.sources[1].order_multiple = Some(4.into());
+    s.policies[0].safety_stock_qty = 3.into();
+    let order = &plan(&s)?.planned_orders[0];
+    assert_eq!(order.trigger_type, TriggerType::SafetyStockRefill);
+    assert_eq!(order.item_source_id, preferred);
+    assert_eq!((order.quantity, order.release_date), (4.into(), day(9)));
+    Ok(())
+}
+
+#[test]
+fn period_choice_times_each_sources_lot_at_the_first_need() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("pump");
+    let bom = b.bom(&item);
+    let make = b.make(&item, &bom, 1);
+    let buy = b.buy(&item, 2);
+    b.sale(&item, 2, 5);
+    b.sale(&item, 4, 7);
+    let mut s = b.build();
+    s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[0].period_order_days = Some(5);
+    s.sources[0].lead_time_fixed_days = Some(0.into());
+    s.sources[0].lead_time_per_unit_days = Some(1.into());
+    s.sources[1].priority = 2;
+    s.sources[1].expiration_date = Some(day(5));
+    // Making six would be late for day five. The purchase can only cover the first need.
+    let orders = plan(&s)?.planned_orders;
+    assert_eq!(orders.len(), 2);
+    assert_eq!(orders[0].item_source_id, buy);
+    assert_eq!(orders[0].quantity, 2.into());
+    assert_eq!(orders[1].item_source_id, make);
+    assert_eq!(orders[1].quantity, 4.into());
+    Ok(())
+}

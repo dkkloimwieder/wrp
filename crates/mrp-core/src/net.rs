@@ -217,12 +217,7 @@ pub(crate) fn run<'a>(
                 if policy.planning_method == PlanningMethod::Rop
                     && let (Some(routes), Some(node)) = (&routes, &common)
                 {
-                    routes.on(snapshot.snapshot_date)?.reorder(
-                        &mut plan,
-                        &mut pool,
-                        requirements.clone(),
-                        node,
-                    )?;
+                    routes.reorder(&mut plan, &mut pool, requirements.clone(), node)?;
                 }
                 let floor = common
                     .as_ref()
