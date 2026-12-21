@@ -111,7 +111,7 @@ impl Routes<'_> {
         }
     }
 
-    // Compare the open quantity before lot sizing, for both shortages and refills.
+    // Size only the open quantity at each source, without POQ lookahead.
     fn attainable_day(
         &self,
         trigger: TriggerType,
@@ -121,9 +121,10 @@ impl Routes<'_> {
         let (day, sources) = self.for_schedule(day);
         let mut earliest = None;
         for source in sources {
-            let available = self.by_id[&source.id]
-                .schedule(trigger, day, quantity)?
-                .available_date;
+            let route = &self.by_id[&source.id];
+            let quantities = route.split_target(quantity)?;
+            let lots = route.schedule_lots(trigger, day, quantities)?;
+            let available = latest_available(&lots);
             if earliest.is_none_or(|date| available < date) {
                 earliest = Some(available);
             }
@@ -580,27 +581,35 @@ impl Routes<'_> {
 }
 
 impl Replenishment<'_> {
-    fn lots(
-        &self,
-        trigger: &Trigger<'_>,
-        pool: &PoolState<'_>,
-        chosen: Option<(&Routes<'_>, NaiveDate)>,
-    ) -> Result<Vec<Decimal>, PlanError> {
-        let target = trigger.target;
-        if trigger.trigger_type == TriggerType::RopTrigger {
-            return self.bounds.split(target);
-        }
-        let policy = self.policy;
-        match policy.lot_sizing_rule {
-            LotSizingRule::L4l => self.bounds.split(target),
+    // Cutoffs use the open quantity. New POQ orders use the window's target.
+    fn split_target(&self, target: Decimal) -> Result<Vec<Decimal>, PlanError> {
+        match self.policy.lot_sizing_rule {
+            LotSizingRule::L4l | LotSizingRule::Poq => self.bounds.split(target),
             LotSizingRule::Foq => {
-                let Some(fixed) = policy.fixed_order_qty else {
+                let Some(fixed) = self.policy.fixed_order_qty else {
                     return Err(error::internal_invariant(
                         "validated FOQ policy must have a fixed quantity",
                     ));
                 };
                 self.bounds.split_fixed(target, fixed)
             }
+            LotSizingRule::MinMax => Err(error::internal_invariant(
+                "min/max requires reorder-point planning",
+            )),
+        }
+    }
+
+    fn lots(
+        &self,
+        trigger: &Trigger<'_>,
+        pool: &PoolState<'_>,
+        chosen: Option<(&Routes<'_>, NaiveDate)>,
+    ) -> Result<Vec<Decimal>, PlanError> {
+        if trigger.trigger_type == TriggerType::RopTrigger {
+            return self.bounds.split(trigger.target);
+        }
+        let policy = self.policy;
+        let target = match policy.lot_sizing_rule {
             LotSizingRule::Poq => {
                 let Some(days) = policy.period_order_days else {
                     return Err(error::internal_invariant(
@@ -609,7 +618,7 @@ impl Replenishment<'_> {
                 };
                 // The target already accounts for free stock and receipts
                 // through the attainable date, including any pending refill.
-                let mut deficit = target;
+                let mut deficit = trigger.target;
                 let mut peak = deficit;
                 let supply = pool.queue.iter().map(|key| &pool.supplies[key]);
                 let mut receipts = supply.clone().skip(trigger.counted).peekable();
@@ -670,12 +679,11 @@ impl Replenishment<'_> {
                     peak = peak.max(deficit);
                 }
                 // The constant floor shifts the whole window by the same amount.
-                self.bounds.split(qty::checked_add(peak, trigger.floor)?)
+                qty::checked_add(peak, trigger.floor)?
             }
-            LotSizingRule::MinMax => Err(error::internal_invariant(
-                "min/max requires reorder-point planning",
-            )),
-        }
+            _ => trigger.target,
+        };
+        self.split_target(target)
     }
 }
 
