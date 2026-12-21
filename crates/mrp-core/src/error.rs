@@ -3,6 +3,7 @@
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
 
+use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use crate::{ExtKey, NodeKey};
@@ -37,10 +38,10 @@ enum ErrorType {
         source_calendar: ExtKey,
         destination_calendar: ExtKey,
     },
-    #[error("missing effective route for {0:?}")]
-    MissingRoute(NodeKey),
-    #[error("ambiguous effective route for {0:?}")]
-    AmbiguousRoute(NodeKey),
+    #[error("missing effective route for {0:?} on {1} with sources {2:?}")]
+    MissingRoute(NodeKey, NaiveDate, Box<[ExtKey]>),
+    #[error("ambiguous effective route for {0:?} on {1} with sources {2:?}")]
+    AmbiguousRoute(NodeKey, NaiveDate, Box<[ExtKey]>),
     #[error("missing planning policy for {0:?}")]
     MissingPolicy(NodeKey),
     #[error("invalid {field} for {key}")]
@@ -115,12 +116,12 @@ pub(crate) fn scheduling_conflict(
 }
 
 /// Report an auto-planned item and site with no effective route.
-pub(crate) fn missing_route(node: NodeKey) -> PlanError {
-    capture(ErrorType::MissingRoute(node))
+pub(crate) fn missing_route(node: NodeKey, day: NaiveDate, sources: Box<[ExtKey]>) -> PlanError {
+    capture(ErrorType::MissingRoute(node, day, sources))
 }
 
-pub(crate) fn ambiguous_route(node: NodeKey) -> PlanError {
-    capture(ErrorType::AmbiguousRoute(node))
+pub(crate) fn ambiguous_route(node: NodeKey, day: NaiveDate, sources: Box<[ExtKey]>) -> PlanError {
+    capture(ErrorType::AmbiguousRoute(node, day, sources))
 }
 
 pub(crate) fn missing_policy(node: NodeKey) -> PlanError {
@@ -256,12 +257,12 @@ impl PlanError {
 
     /// Whether an effective route is missing.
     pub fn is_missing_route(&self) -> bool {
-        matches!(self.error_type, ErrorType::MissingRoute(_))
+        matches!(self.error_type, ErrorType::MissingRoute(..))
     }
 
-    /// Whether more than one route covers the calculation interval.
+    /// Whether more than one route covers the same day.
     pub fn is_ambiguous_route(&self) -> bool {
-        matches!(self.error_type, ErrorType::AmbiguousRoute(_))
+        matches!(self.error_type, ErrorType::AmbiguousRoute(..))
     }
 
     /// Whether a required item and site have no planning policy.
@@ -293,8 +294,8 @@ impl PlanError {
     /// Item and site with a policy, route selection or lot sizing error.
     pub fn node(&self) -> Option<&NodeKey> {
         match &self.error_type {
-            ErrorType::MissingRoute(node)
-            | ErrorType::AmbiguousRoute(node)
+            ErrorType::MissingRoute(node, ..)
+            | ErrorType::AmbiguousRoute(node, ..)
             | ErrorType::MissingPolicy(node) => Some(node),
             _ => None,
         }
@@ -334,7 +335,7 @@ mod tests {
         assert_eq!(cycle.cycle_path(), Some(path.as_slice()));
         assert!(!cycle.is_missing_route());
 
-        let missing = super::missing_route(node.clone());
+        let missing = super::missing_route(node.clone(), crate::fixture::day(0), Box::new([]));
         assert!(missing.is_missing_route());
         assert_eq!(missing.node(), Some(&node));
         assert_eq!(missing.cycle_path(), None);

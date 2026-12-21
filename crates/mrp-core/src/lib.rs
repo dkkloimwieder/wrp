@@ -25,6 +25,7 @@ pub mod qty;
 mod result;
 pub mod schedule;
 mod snapshot;
+mod sourcing;
 mod validate;
 
 #[doc(inline)]

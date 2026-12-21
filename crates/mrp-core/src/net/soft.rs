@@ -11,17 +11,19 @@ use super::{
     state::{DemandRank, PoolState, SupplyBalance},
 };
 use crate::{
-    EnabledSupply, ExtKey, ItemPlanningPolicy, ItemSource, LotSizingRule, OrderType, Pegging,
-    PeggingType, PlanError, PlannedOrder, PlannedOrderId, PoolNodeKey, Requirement, SourceType,
-    SupplyRef, TriggerType, error,
+    EnabledSupply, ExtKey, ItemPlanningPolicy, ItemSource, LotSizingRule, NodeKey, OrderType,
+    Pegging, PeggingType, PlanError, PlannedOrder, PlannedOrderId, PlanningSnapshot, PoolNodeKey,
+    Requirement, SourceType, SupplyRef, TriggerType, error,
     lot_sizing::{self, LotBounds},
     qty,
     schedule::{CalendarIndex, Schedule},
+    sourcing::source_on,
 };
 
 /// The selected route and legal lot sizes shared by the pools of a node.
 #[derive(Debug)]
 pub(super) struct Replenishment<'a> {
+    snapshot: &'a PlanningSnapshot,
     source: &'a ItemSource,
     calendars: &'a CalendarIndex<'a>,
     bounds: LotBounds,
@@ -31,6 +33,7 @@ pub(super) struct Replenishment<'a> {
 
 /// Resolve the route for orders triggered by demand, a reorder point or safety stock.
 pub(super) fn replenishment<'a>(
+    snapshot: &'a PlanningSnapshot,
     policy: &'a ItemPlanningPolicy,
     source: Option<&'a ItemSource>,
     calendars: &'a CalendarIndex<'a>,
@@ -51,6 +54,7 @@ pub(super) fn replenishment<'a>(
         .as_ref()
         .is_some_and(|origin| subsidiaries[origin] != subsidiaries[&source.site_location_id]);
     Ok(Some(Replenishment {
+        snapshot,
         source,
         calendars,
         bounds: lot_sizing::validate(source)?,
@@ -499,7 +503,12 @@ impl Replenishment<'_> {
         next: &mut PlannedOrderId,
         orders: &mut Vec<PlannedOrder>,
     ) -> Result<(), PlanError> {
-        let source = self.source;
+        // A fence can move the release past expiry without changing the source.
+        let node = NodeKey {
+            item_id: trigger.node.item_id.clone(),
+            site_location_id: trigger.node.site_location_id.clone(),
+        };
+        let source = source_on(&[self.source], &node, trigger.day, self.snapshot)?;
         let order_type = match source.source_type {
             SourceType::Buy => OrderType::Purchase,
             SourceType::Make => OrderType::Work,
@@ -507,8 +516,6 @@ impl Replenishment<'_> {
         };
         for (split_index, quantity) in (1..).zip(lots) {
             let schedule = self.schedule(trigger.trigger_type, trigger.day, quantity)?;
-            // A fence can push the release beyond a supplied snapshot's horizon.
-            crate::validate::route_dates(source, schedule.release_date, schedule.release_date)?;
             let id = *next;
             next.0 += 1;
             orders.push(PlannedOrder {
@@ -583,6 +590,7 @@ mod tests {
             unreachable!("fixture needs one pool");
         };
         let route = replenishment(
+            snapshot,
             &snapshot.policies[0],
             snapshot.sources.first(),
             &calendars,

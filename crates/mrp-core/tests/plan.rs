@@ -2069,17 +2069,23 @@ fn revised_eta_date_and_physical_receipt_use_calendar_day_dampeners() -> Result<
 }
 
 #[test]
-fn fenced_release_cannot_use_an_expired_source_on_a_short_snapshot() {
+fn fenced_release_after_expiry_keeps_the_need_date_source() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
-    b.buy(&item, 2);
+    let source = b.buy(&item, 2);
     b.sale(&item, 10, 3);
     let mut s = b.build();
     s.display_horizon_date = day(5);
     s.calc_horizon_date = day(7);
     s.sources[0].expiration_date = Some(day(7));
     s.policies[0].planning_time_fence_days = 8;
-    assert!(plan(&s).is_err_and(|e| e.is_missing_route()));
+    let result = plan(&s)?;
+    assert_eq!(result.planned_orders.len(), 1);
+    let order = &result.planned_orders[0];
+    assert_eq!(order.item_source_id, source);
+    assert_eq!(order.release_date, day(8));
+    assert_eq!(order.available_date, day(10));
+    Ok(())
 }
 
 #[test]

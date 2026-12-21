@@ -787,14 +787,14 @@ fn partial_alternative_overlapping_either_boundary_or_the_interior_is_ambiguous(
 }
 
 #[test]
-fn adjacent_partial_routes_cannot_be_combined() {
+fn adjacent_dated_routes_are_accepted() -> Result<(), PlanError> {
     let mut s = purchase();
     let mut second = s.sources[0].clone();
     second.id = key("successor");
     s.sources[0].expiration_date = Some(day(90));
     second.effective_date = Some(day(91));
     s.sources.push(second);
-    assert!(failure(&s).is_ambiguous_route());
+    validate(&s)
 }
 
 #[test]

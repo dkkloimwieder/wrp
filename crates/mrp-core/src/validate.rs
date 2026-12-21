@@ -9,6 +9,7 @@ use crate::{
     BomRevisionDef, DemandRef, EnabledSupply, ExtKey, ItemPlanningPolicy, ItemSource,
     LotSizingRule, NodeKey, OrderType, PlanError, PlanningMethod, PlanningSnapshot, PoolNodeKey,
     SourceType, SupplyRef, SupplyType, error, graph, lot_sizing, qty, schedule::CalendarIndex,
+    sourcing::source_on,
 };
 
 /// Validates a snapshot and checks its sourcing graph for cycles.
@@ -118,7 +119,8 @@ fn validate_master_data(
     let mut routes = BTreeMap::<NodeKey, Vec<&ItemSource>>::new();
     for source in sources.into_values() {
         validate_source(source, calendars)?;
-        if source.active && graph::intersects_horizon(source, snapshot) {
+        // Retain neighboring sources outside the horizon for gap diagnostics.
+        if source.active {
             let key = node(&source.item_id, &source.site_location_id);
             routes.entry(key).or_default().push(source);
         }
@@ -139,21 +141,28 @@ fn validate_master_data(
             continue;
         }
         let candidates = routes.get(key).map(Vec::as_slice).unwrap_or_default();
-        let source = select_route(snapshot, key, policy.phantom, candidates)?;
-        if let Some(origin) = &source.src_site_location_id {
-            required.insert(node(&key.item_id, origin));
-        }
-        if source.source_type == SourceType::Make {
-            // A shared revision can serve parents with different stock rates.
-            let revision = validate_make(key, source, &revisions)?;
-            if checked_revisions.insert(&revision.id) {
-                validate_components(revision)?;
-                required.extend(
-                    revision
-                        .components
-                        .iter()
-                        .map(|line| node(&line.component_item_id, &revision.site_location_id)),
-                );
+        validate_coverage(snapshot, key, policy.phantom, candidates)?;
+        for &source in candidates {
+            if !graph::intersects_horizon(source, snapshot) {
+                continue;
+            }
+            if let Some(origin) = &source.src_site_location_id {
+                required.insert(node(&key.item_id, origin));
+            }
+            if source.source_type == SourceType::Make {
+                // A shared revision can serve parents with different stock rates.
+                let first = snapshot.snapshot_date;
+                let day = first.max(source.effective_date.unwrap_or(first));
+                let revision = validate_make(key, source, day, &revisions)?;
+                if checked_revisions.insert(&revision.id) {
+                    validate_components(revision)?;
+                    required.extend(
+                        revision
+                            .components
+                            .iter()
+                            .map(|line| node(&line.component_item_id, &revision.site_location_id)),
+                    );
+                }
             }
         }
     }
@@ -166,38 +175,34 @@ fn validate_master_data(
     Ok(())
 }
 
-fn select_route<'a>(
+fn validate_coverage(
     snapshot: &PlanningSnapshot,
     key: &NodeKey,
     phantom: bool,
-    candidates: &[&'a ItemSource],
-) -> Result<&'a ItemSource, PlanError> {
-    // Even a single shared day with another route makes selection ambiguous.
-    let source = match candidates {
-        [] => return Err(error::missing_route(key.clone())),
-        [one] => *one,
-        _ => return Err(error::ambiguous_route(key.clone())),
-    };
-    if phantom && source.source_type != SourceType::Make {
-        return Err(error::missing_route(key.clone()));
-    }
-    route_dates(source, snapshot.snapshot_date, snapshot.calc_horizon_date)?;
-    Ok(source)
-}
-
-/// A selected source must cover the entire interval, including both endpoints.
-pub(super) fn route_dates(
-    source: &ItemSource,
-    first: NaiveDate,
-    last: NaiveDate,
+    candidates: &[&ItemSource],
 ) -> Result<(), PlanError> {
-    if source.effective_date.is_some_and(|start| start > first)
-        || source.expiration_date.is_some_and(|end| end < last)
-    {
-        return Err(error::missing_route(node(
-            &source.item_id,
-            &source.site_location_id,
-        )));
+    // Coverage changes only on the first effective day or the day after expiry.
+    let first = snapshot.snapshot_date;
+    let mut days = Vec::new();
+    for source in candidates {
+        let after = source.expiration_date.and_then(|end| end.succ_opt());
+        for day in [source.effective_date, after].into_iter().flatten() {
+            if first < day && day <= snapshot.calc_horizon_date {
+                days.push(day);
+            }
+        }
+    }
+    days.sort_unstable();
+    days.dedup();
+    for day in std::iter::once(first).chain(days) {
+        let source = source_on(candidates, key, day, snapshot)?;
+        if phantom && source.source_type != SourceType::Make {
+            return Err(error::missing_route(
+                key.clone(),
+                day,
+                Box::new([source.id.clone()]),
+            ));
+        }
     }
     Ok(())
 }
@@ -292,13 +297,14 @@ fn validate_source(s: &ItemSource, calendars: &CalendarIndex<'_>) -> Result<(), 
 fn validate_make<'a>(
     key: &NodeKey,
     source: &ItemSource,
+    day: NaiveDate,
     revisions: &BTreeMap<&ExtKey, &'a BomRevisionDef>,
 ) -> Result<&'a BomRevisionDef, PlanError> {
     let revision = source
         .bom_revision_id
         .as_ref()
         .and_then(|id| revisions.get(id))
-        .ok_or_else(|| error::missing_route(key.clone()))?;
+        .ok_or_else(|| error::missing_route(key.clone(), day, Box::new([source.id.clone()])))?;
     if Some(&revision.bom_id) != source.bom_id.as_ref()
         || revision.site_location_id != key.site_location_id
     {

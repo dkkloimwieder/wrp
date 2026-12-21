@@ -13,6 +13,7 @@ use crate::{
     graph::{self, SourcingGraph},
     qty,
     schedule::CalendarIndex,
+    sourcing::source_on,
 };
 
 mod actions;
@@ -50,19 +51,32 @@ struct Catalog<'a> {
 }
 
 impl<'a> Catalog<'a> {
-    fn new(snapshot: &'a PlanningSnapshot) -> Self {
-        let policies = snapshot
+    fn new(snapshot: &'a PlanningSnapshot, graph: &SourcingGraph) -> Result<Self, PlanError> {
+        let policies: BTreeMap<_, _> = snapshot
             .policies
             .iter()
             .map(|p| ((&p.item_id, &p.site_location_id), p))
             .collect();
-        // Validation guarantees one effective source per node requiring a route.
-        let sources = snapshot
-            .sources
-            .iter()
-            .filter(|s| s.active && graph::intersects_horizon(s, snapshot))
-            .map(|s| ((&s.item_id, &s.site_location_id), s))
-            .collect();
+        let mut candidates = BTreeMap::<_, Vec<_>>::new();
+        for source in &snapshot.sources {
+            if source.active && graph::intersects_horizon(source, snapshot) {
+                candidates
+                    .entry((&source.item_id, &source.site_location_id))
+                    .or_default()
+                    .push(source);
+            }
+        }
+        // Until netting resolves each order separately, share the snapshot day's
+        // source with explosion, independent of the input row order.
+        let mut sources = BTreeMap::new();
+        for node in &graph.order {
+            let key = (&node.item_id, &node.site_location_id);
+            if policies.get(&key).is_some_and(|p| p.requires_route()) {
+                let routes = candidates.get(&key).map(Vec::as_slice).unwrap_or_default();
+                let source = source_on(routes, node, snapshot.snapshot_date, snapshot)?;
+                sources.insert((&source.item_id, &source.site_location_id), source);
+            }
+        }
         let components = snapshot
             .boms
             .iter()
@@ -81,12 +95,12 @@ impl<'a> Catalog<'a> {
                 (&revision.id, lines)
             })
             .collect();
-        Self {
+        Ok(Self {
             policies,
             sources,
             components,
             common_pool_id: &snapshot.common_pool_id,
-        }
+        })
     }
 }
 
@@ -150,7 +164,7 @@ pub(crate) fn run<'a>(
     calendars: &CalendarIndex<'_>,
 ) -> Result<(PlanningResult, ProjectionInputs<'a>), PlanError> {
     let mut plan = PlanState::new(snapshot, graph, calendars)?;
-    let catalog = Catalog::new(snapshot);
+    let catalog = Catalog::new(snapshot, graph)?;
     let mut safety_floors = Vec::new();
     let mut receipts = Vec::new();
     let subsidiaries: BTreeMap<_, _> = snapshot
@@ -186,6 +200,7 @@ pub(crate) fn run<'a>(
             continue;
         }
         let route = soft::replenishment(
+            snapshot,
             policy,
             catalog.sources.get(&key).copied(),
             calendars,

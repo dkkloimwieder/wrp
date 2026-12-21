@@ -55,12 +55,12 @@ fn required<'a, T>(
     index: &BTreeMap<&ExtKey, Option<&'a T>>,
     entity: &'static str,
     id: &ExtKey,
-    parent: &NodeKey,
+    missing: impl FnOnce() -> PlanError,
 ) -> Result<&'a T, PlanError> {
     match index.get(id) {
         Some(Some(row)) => Ok(row),
         Some(None) => Err(error::duplicate_key(entity, id)),
-        None => Err(error::missing_route(parent.clone())),
+        None => Err(missing()),
     }
 }
 
@@ -164,13 +164,18 @@ pub fn build(snapshot: &PlanningSnapshot) -> Result<SourcingGraph, PlanError> {
         if !source.active || !intersects_horizon(source, snapshot) || !expand.contains(&parent) {
             continue;
         }
+        let missing = || {
+            let first = snapshot.snapshot_date;
+            let day = first.max(source.effective_date.unwrap_or(first));
+            error::missing_route(parent.clone(), day, Box::new([source.id.clone()]))
+        };
         match source.source_type {
             SourceType::Buy => {}
             SourceType::Make => {
                 let Some(id) = &source.bom_revision_id else {
-                    return Err(error::missing_route(parent));
+                    return Err(missing());
                 };
-                let bom = required(&revisions, "BOM revision", id, &parent)?;
+                let bom = required(&revisions, "BOM revision", id, missing)?;
                 deps.children.extend(
                     bom.components
                         .iter()
@@ -179,10 +184,10 @@ pub fn build(snapshot: &PlanningSnapshot) -> Result<SourcingGraph, PlanError> {
             }
             SourceType::Transfer => {
                 let Some(origin) = &source.src_site_location_id else {
-                    return Err(error::missing_route(parent));
+                    return Err(missing());
                 };
                 if let Some(scope) = &snapshot.scope_subsidiary_id
-                    && &required(&sites, "site", origin, &parent)?.subsidiary_id != scope
+                    && &required(&sites, "site", origin, missing)?.subsidiary_id != scope
                 {
                     deps.external_sources.insert(source.id.clone());
                 } else {
