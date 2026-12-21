@@ -310,6 +310,7 @@ CREATE TABLE mrp_supply (
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     supply_type                    text NOT NULL,
     inventory_id                   text REFERENCES inventory(id),
+    lot_id                         text REFERENCES lot(id),
     purchase_order_line_id         uuid REFERENCES purchase_order_line(id),
     purchase_order_line_release_id uuid REFERENCES purchase_order_line_release(id),
     work_order_id                  uuid REFERENCES work_order(id),
@@ -323,14 +324,15 @@ CREATE TABLE mrp_supply (
     CONSTRAINT mrp_supply_identity UNIQUE NULLS NOT DISTINCT (
         mrp_run_id, supply_type, inventory_id, purchase_order_line_id, purchase_order_line_release_id,
         work_order_id, transfer_order_line_id, firm_planned_order_id, planned_order_id,
-        item_id, site_location_id, demand_pool_id
+        item_id, site_location_id, demand_pool_id, lot_id
     ),
     FOREIGN KEY (mrp_run_id, planned_order_id) REFERENCES mrp_planned_order (mrp_run_id, id)
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     CONSTRAINT mrp_supply_site_fk
         FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
     CONSTRAINT mrp_supply_source_check CHECK (
-        -- Free stock uses the item, site and pool together as one key.
+        -- Free stock is identified by item, site, pool and optional lot.
+        (lot_id IS NULL OR (supply_type = 'inventory' AND inventory_id IS NULL)) AND
         num_nonnulls(item_id, site_location_id, demand_pool_id) IN (0, 3) AND
         num_nonnulls(inventory_id, purchase_order_line_id, purchase_order_line_release_id,
                      work_order_id, transfer_order_line_id, firm_planned_order_id,
@@ -426,7 +428,7 @@ CREATE TABLE mrp_action_message (
                           'blocked_allocation', 'dependency_cycle',
                           'reschedule_in', 'reschedule_out',
                           'excess_within_horizon', 'cancel', 'decrease_qty',
-                          'review_displaced_receipt'
+                          'review_displaced_receipt', 'expiring_stock'
                       )),
     scheduled_date    date,
     suggested_date    date,

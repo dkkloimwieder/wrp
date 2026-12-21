@@ -553,6 +553,84 @@ async fn empty_commit_rejects_both_empty_and_nonempty_retries(pool: PgPool) -> T
     Ok(())
 }
 
+async fn lot_peg(pool: &PgPool) -> TestResult<(RunHandle, PlanningResult)> {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("part").await?;
+    f.buy(item, 1).await?;
+    f.lot_stock("LOT-A", item, 1, 6).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 1, 0, 2)
+        .await?;
+    let (run, result) = simulate(pool).await?;
+    assert!(matches!(
+        result.peggings[0].supply,
+        SupplyRef::LotInventory { .. }
+    ));
+    Ok((run, result))
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn load_run_rejects_a_lot_message_from_another_pool(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("part").await?;
+    f.buy(item, 1).await?;
+    f.lot_stock("LOT-A", item, 1, 6).await?;
+    let (run, _) = round_trip(&pool).await?;
+    let changed = sqlx::query(
+        "UPDATE mrp_action_message SET demand_pool_id = $2
+         WHERE mrp_run_id = $1 AND action_type = 'expiring_stock'",
+    )
+    .bind(run)
+    .bind(f.project_pool("other").await?)
+    .execute(&pool)
+    .await?;
+    assert_eq!(changed.rows_affected(), 1);
+    assert!(
+        load_run(&pool, run)
+            .await
+            .is_err_and(|e| e.is_invalid_result()),
+        "expected an invalid result for a lot message in a different pool"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn lot_inventory_rejects_a_hard_peg(pool: PgPool) -> TestResult {
+    let (run, mut result) = lot_peg(&pool).await?;
+    result.peggings[0].pegging_type = mrp_core::PeggingType::Hard;
+    let error = persist(&pool, &run, &result)
+        .await
+        .err()
+        .ok_or("accepted a hard peg on lot inventory")?;
+    assert!(error.is_invalid_result());
+    assert!(
+        error
+            .to_string()
+            .contains("hard stock peg requires an inventory row"),
+        "{error}"
+    );
+    assert!(output_ids(&pool, run.run_id()).await?.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn lot_inventory_must_match_the_requirement_node(pool: PgPool) -> TestResult {
+    let (run, mut result) = lot_peg(&pool).await?;
+    result.requirements[0].node.demand_pool_id = ExtKey(Uuid::nil().to_string());
+    let error = persist(&pool, &run, &result)
+        .await
+        .err()
+        .ok_or("accepted lot inventory from another node")?;
+    assert!(error.is_invalid_result());
+    assert!(
+        error
+            .to_string()
+            .contains("inventory node differs from requirement"),
+        "{error}"
+    );
+    assert!(output_ids(&pool, run.run_id()).await?.is_empty());
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn aggregated_inventory_must_match_the_requirement_node(pool: PgPool) -> TestResult {
     two_sites(&pool).await?;

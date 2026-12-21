@@ -67,7 +67,8 @@ pub(super) async fn display(pool: &PgPool, requested: Option<Uuid>) -> Result<()
     let requirements = sqlx::query(
         "WITH pegs AS (
              SELECT requirement_id, sum(pegged_qty) FILTER (WHERE supply_uncertain) AS uncertain,
-                    string_agg(DISTINCT supply_type, ', ' ORDER BY supply_type) AS supply
+                    string_agg(DISTINCT concat_ws(' ', u.supply_type, u.lot_id), ', '
+                               ORDER BY concat_ws(' ', u.supply_type, u.lot_id)) AS supply
              FROM mrp_pegging g JOIN mrp_supply u ON u.mrp_run_id = g.mrp_run_id AND u.id = g.supply_id
              WHERE g.mrp_run_id = $1 GROUP BY requirement_id
          )
@@ -102,8 +103,10 @@ pub(super) async fn display(pool: &PgPool, requested: Option<Uuid>) -> Result<()
         "SELECT i.number, concat_ws(' ', s.number, s.name), a.action_type,
                 CASE WHEN a.requirement_id IS NOT NULL THEN 'requirement'
                      ELSE coalesce(u.supply_type, 'item_site_pool') END,
-                coalesce(a.requirement_id, u.purchase_order_line_id, u.purchase_order_line_release_id,
-                         u.work_order_id, u.transfer_order_line_id, u.firm_planned_order_id, u.planned_order_id)::text, a.scheduled_date::text, a.suggested_date::text,
+                coalesce(u.lot_id, coalesce(a.requirement_id, u.purchase_order_line_id,
+                         u.purchase_order_line_release_id, u.work_order_id, u.transfer_order_line_id,
+                         u.firm_planned_order_id, u.planned_order_id)::text),
+                a.scheduled_date::text, a.suggested_date::text,
                 trim_scale(a.scheduled_qty)::text, trim_scale(a.suggested_qty)::text, a.reason
          FROM mrp_action_message a JOIN item i ON i.id = a.item_id
          JOIN location s ON s.id = a.site_location_id
@@ -116,7 +119,7 @@ pub(super) async fn display(pool: &PgPool, requested: Option<Uuid>) -> Result<()
                       'blocked_allocation', 'reschedule_out', 'dependency_cycle', 'engineering_hold',
                       'excess_within_horizon', 'cancel', 'decrease_qty',
                       'reschedule_in', 'late_component', 'past_due_release',
-                      'review_displaced_receipt', 'shortage'
+                      'review_displaced_receipt', 'expiring_stock', 'shortage'
                   ], a.action_type), a.id",
     )
     .bind(run)

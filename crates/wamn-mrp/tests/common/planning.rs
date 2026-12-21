@@ -161,6 +161,26 @@ impl Fixture {
             .await
     }
 
+    /// Adds active stock in a lot expiring at the start of the given day.
+    pub async fn lot_stock(&self, lot: &str, item: Uuid, qty: i32, expiry: i32) -> Result<()> {
+        let stock = self.stock(lot, item, qty).await?;
+        sqlx::query(
+            "WITH added AS (
+                 INSERT INTO lot (id, item_id, status_id, expiration_at)
+                 VALUES ($1, $2, (SELECT id FROM lot_status WHERE code = 'active'), $3)
+                 RETURNING id
+             )
+             UPDATE inventory SET lot_id = added.id FROM added WHERE inventory.id = $4",
+        )
+        .bind(lot)
+        .bind(item)
+        .bind(super::at(expiry))
+        .bind(stock)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Adds stock awaiting inspection in the non-nettable location.
     pub async fn inspection_stock(
         &self,

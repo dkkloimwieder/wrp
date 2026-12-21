@@ -53,15 +53,22 @@ impl LocalIds {
         let missing = || error::invalid_result("missing supply key");
         let source = match supply_type {
             SupplyType::Inventory => {
-                return Ok(match r.inventory_id {
-                    Some(id) => SupplyRef::HardInventory {
+                if let Some(id) = r.inventory_id {
+                    return Ok(SupplyRef::HardInventory {
                         inventory_id: ExtKey(id),
+                    });
+                }
+                let node = node(
+                    r.item_id.ok_or_else(missing)?,
+                    r.site_location_id.ok_or_else(missing)?,
+                    r.demand_pool_id.ok_or_else(missing)?,
+                );
+                return Ok(match r.lot_id {
+                    Some(id) => SupplyRef::LotInventory {
+                        node,
+                        lot_id: ExtKey(id),
                     },
-                    None => SupplyRef::AggregatedInventory(node(
-                        r.item_id.ok_or_else(missing)?,
-                        r.site_location_id.ok_or_else(missing)?,
-                        r.demand_pool_id.ok_or_else(missing)?,
-                    )),
+                    None => SupplyRef::AggregatedInventory(node),
                 });
             }
             SupplyType::PlannedOrder => {
@@ -162,10 +169,19 @@ impl LocalIds {
     }
 
     fn message(&self, r: Message) -> Result<ActionMessage, Error> {
+        let message_node = node(r.item_id, r.site_location_id, r.demand_pool_id);
         let target = match (r.requirement_id, r.supply_id) {
             (None, None) => ActionTarget::ItemSitePool,
             (Some(id), None) => ActionTarget::Requirement(lookup(&self.needs, id)?),
             (None, Some(id)) => match lookup(&self.supplies, id)? {
+                SupplyRef::LotInventory { node, lot_id } => {
+                    if node != message_node {
+                        return Err(error::invalid_result(
+                            "lot inventory node differs from message node",
+                        ));
+                    }
+                    ActionTarget::LotInventory(lot_id)
+                }
                 SupplyRef::Planned(id) => ActionTarget::PlannedOrder(id),
                 SupplyRef::External { supply_type, id } => match supply_type {
                     SupplyType::PurchaseOrderLine => ActionTarget::PurchaseOrderLine(id),
@@ -182,14 +198,14 @@ impl LocalIds {
                 },
                 _ => {
                     return Err(error::invalid_result(
-                        "inventory cannot be a message target",
+                        "an inventory message target requires a lot",
                     ));
                 }
             },
             _ => return Err(error::invalid_result("invalid action target")),
         };
         Ok(ActionMessage {
-            node: node(r.item_id, r.site_location_id, r.demand_pool_id),
+            node: message_node,
             target,
             action_type: ActionType::parse(&r.action_type)?,
             scheduled_date: r.scheduled_date,

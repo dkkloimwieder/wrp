@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
 use mrp_core::{
-    ActionTarget, ActionType, DemandRef, EnabledSupply, ExtKey, OrderType, PeggingType,
-    PlannedOrderId, PlanningResult, ReqId, SupplyRef, SupplyType, TriggerType,
+    ActionMessage, ActionTarget, ActionType, DemandRef, EnabledSupply, ExtKey, OrderType,
+    PeggingType, PlannedOrderId, PlanningResult, ReqId, SupplyRef, SupplyType, TriggerType,
 };
 use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
@@ -102,6 +102,7 @@ ledger!(Supply, "mrp_supply", {
     id: Uuid,
     supply_type: String,
     inventory_id: Option<String>,
+    lot_id: Option<String>,
     purchase_order_line_id: Option<Uuid>,
     purchase_order_line_release_id: Option<Uuid>,
     work_order_id: Option<Uuid>,
@@ -263,13 +264,13 @@ impl Ids {
         *self.supplies.entry(supply).or_insert_with(Uuid::now_v7)
     }
 
-    fn target(&mut self, target: &ActionTarget) -> Result<(Option<Uuid>, Option<Uuid>), Error> {
-        let supply = match target {
+    fn target(&mut self, message: &ActionMessage) -> Result<(Option<Uuid>, Option<Uuid>), Error> {
+        let supply = match &message.target {
             ActionTarget::ItemSitePool => return Ok((None, None)),
-            // Temporary until C4 adds lot targets and expiring_stock to the schema.
-            ActionTarget::LotInventory(_) => {
-                return Err(error::invalid_result("cannot store lot inventory yet"));
-            }
+            ActionTarget::LotInventory(lot_id) => SupplyRef::LotInventory {
+                node: message.node.clone(),
+                lot_id: lot_id.clone(),
+            },
             ActionTarget::Requirement(id) => return Ok((Some(lookup(&self.needs, *id)?), None)),
             ActionTarget::PurchaseOrderLine(k) => external(SupplyType::PurchaseOrderLine, k),
             ActionTarget::PurchaseOrderLineRelease(k) => {
@@ -292,15 +293,14 @@ impl Ids {
             ..Supply::default()
         };
         let ty = match source {
-            SupplyRef::AggregatedInventory(node) => {
+            SupplyRef::AggregatedInventory(node) | SupplyRef::LotInventory { node, .. } => {
                 row.item_id = Some(uuid(&node.item_id)?);
                 row.site_location_id = Some(uuid(&node.site_location_id)?);
                 row.demand_pool_id = Some(uuid(&node.demand_pool_id)?);
+                if let SupplyRef::LotInventory { lot_id, .. } = source {
+                    row.lot_id = Some(lot_id.0.clone());
+                }
                 SupplyType::Inventory
-            }
-            // Temporary until C4 adds mrp_supply.lot_id.
-            SupplyRef::LotInventory { .. } => {
-                return Err(error::invalid_result("cannot store lot inventory yet"));
             }
             SupplyRef::HardInventory { inventory_id } => {
                 row.inventory_id = Some(inventory_id.0.clone());
@@ -386,18 +386,19 @@ fn validate_result(result: &PlanningResult) -> Result<(), Error> {
     }
     for peg in &result.peggings {
         check_quantity("mrp_pegging.pegged_qty", peg.pegged_qty)?;
-        if peg.pegging_type == PeggingType::Hard
-            && matches!(peg.supply, SupplyRef::AggregatedInventory(_))
-        {
+        let (SupplyRef::AggregatedInventory(node) | SupplyRef::LotInventory { node, .. }) =
+            &peg.supply
+        else {
+            continue;
+        };
+        if peg.pegging_type == PeggingType::Hard {
             return Err(error::invalid_result(
                 "a hard stock peg requires an inventory row",
             ));
         }
-        if let SupplyRef::AggregatedInventory(node) = &peg.supply
-            && node != lookup(&nodes, peg.requirement_id)?
-        {
+        if node != lookup(&nodes, peg.requirement_id)? {
             return Err(error::invalid_result(format!(
-                "aggregated inventory node differs from requirement {:?}",
+                "free inventory node differs from requirement {:?}",
                 peg.requirement_id
             )));
         }
@@ -556,7 +557,7 @@ pub(crate) async fn persist(
 
     let mut messages = Vec::with_capacity(result.actions.len());
     for r in &result.actions {
-        let (requirement_id, supply_id) = ids.target(&r.target)?;
+        let (requirement_id, supply_id) = ids.target(r)?;
         messages.push(Message {
             id: Uuid::now_v7(),
             item_id: uuid(&r.node.item_id)?,

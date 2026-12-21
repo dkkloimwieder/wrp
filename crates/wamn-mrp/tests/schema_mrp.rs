@@ -868,6 +868,33 @@ async fn completed_failed_and_stale_runs_cannot_receive_output(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn lot_id_rejected_on_planned_supply(pool: PgPool) -> sqlx::Result<()> {
+    running_outputs(&pool).await?;
+    rejects(
+        &pool,
+        CHECK,
+        "mrp_supply_source_check",
+        "UPDATE mrp_supply SET lot_id = 'LOT-A'",
+    )
+    .await;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn lot_id_rejected_with_inventory_id(pool: PgPool) -> sqlx::Result<()> {
+    running_outputs(&pool).await?;
+    rejects(
+        &pool,
+        CHECK,
+        "mrp_supply_source_check",
+        "UPDATE mrp_supply SET supply_type = 'inventory', planned_order_id = NULL,
+                inventory_id = 'STOCK', lot_id = 'LOT-A'",
+    )
+    .await;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn supply_identity_and_source_keys(pool: PgPool) -> sqlx::Result<()> {
     running_outputs(&pool).await?;
     // The primary key also rules out duplicates of the run and ID pair.

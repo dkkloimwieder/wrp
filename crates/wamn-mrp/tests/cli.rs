@@ -499,6 +499,97 @@ async fn row_57_run_stores_decrease_for_a_future_sale(pool: PgPool) -> Result<()
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn run_and_show_link_the_lot_peg_and_expiring_stock(pool: PgPool) -> Result<()> {
+    use mrp_core::fixture::day;
+    use mrp_core::{ActionTarget, SupplyRef};
+
+    let f = common::Fixture::new(pool.clone()).await?;
+    let item = f.item("motor").await?;
+    f.buy(item, 1).await?;
+    f.lot_stock("LOT-A", item, 10, 6).await?;
+    f.stock("free", item, 4).await?;
+    let sale = f.sales_order("sale").await?;
+    let early = f.sales_line(sale, 1, item, 4, 0, 3).await?;
+    // After expiry, the same node also needs an aggregate supply row.
+    let late = f.sales_line(sale, 2, item, 4, 0, 7).await?;
+    let run = id(&success(
+        &pool,
+        &["run", "--snapshot-at", &common::snapshot_at().to_rfc3339()],
+    )?)?;
+    type StoredPeg = (
+        Uuid,
+        chrono::NaiveDate,
+        Option<String>,
+        Decimal,
+        Option<Decimal>,
+    );
+    let stored: Vec<StoredPeg> = sqlx::query_as(
+        "SELECT r.demand_sales_order_line_id, r.need_date, s.lot_id, p.pegged_qty, a.scheduled_qty
+         FROM mrp_supply s
+         JOIN mrp_pegging p ON p.mrp_run_id = s.mrp_run_id AND p.supply_id = s.id
+         JOIN mrp_requirement r ON r.mrp_run_id = p.mrp_run_id AND r.id = p.requirement_id
+         LEFT JOIN mrp_action_message a ON a.mrp_run_id = s.mrp_run_id AND a.supply_id = s.id
+                                       AND a.action_type = 'expiring_stock'
+         WHERE s.mrp_run_id = $1 AND s.supply_type = 'inventory' AND s.inventory_id IS NULL
+           AND p.pegging_type = 'soft'
+         ORDER BY r.need_date",
+    )
+    .bind(run)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        stored,
+        [
+            (
+                early,
+                day(3),
+                Some("LOT-A".into()),
+                4.into(),
+                Some(6.into())
+            ),
+            (late, day(7), None, 4.into(), None),
+        ]
+    );
+
+    let loaded = wamn_mrp::persist::load_run(&pool, run).await?;
+    let lot = ExtKey("LOT-A".into());
+    assert_eq!(
+        loaded.actions[0].target,
+        ActionTarget::LotInventory(lot.clone())
+    );
+    assert!(loaded.peggings.iter().any(|peg| matches!(
+        &peg.supply, SupplyRef::LotInventory { node, lot_id }
+            if node == &loaded.actions[0].node && lot_id == &lot
+    )));
+    assert!(loaded.peggings.iter().any(|peg| matches!(
+        &peg.supply, SupplyRef::AggregatedInventory(node) if node == &loaded.actions[0].node
+    )));
+    let shown = success(&pool, &["show"])?;
+    for (sale_line, date, supply) in [
+        (early, day(3), "inventory LOT-A"),
+        (late, day(7), "inventory"),
+    ] {
+        let sale_line = sale_line.to_string();
+        let date = date.to_string();
+        assert!(
+            shown.lines().any(|line| line.contains(&sale_line)
+                && line.contains(&date)
+                && line.ends_with(supply)),
+            "{shown}"
+        );
+    }
+    assert!(
+        shown
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains("expiring_stock inventory LOT-A 2026-01-10 - 6"),
+        "{shown}"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn show_counts_uncertain_pegs_within_uncovered_demand(pool: PgPool) -> Result<()> {
     use common::allocation::{Demand, Supply};
 
