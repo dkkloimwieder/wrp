@@ -422,7 +422,7 @@ It drops and restores the guards only in the scratch database and drops that dat
 Both variants keep the immediate foreign key checks from migration 0002.
 The timers exclude setup, admission and changes to the guards.
 
-Both PostgreSQL benchmarks ran on 2026-12-20 at commit `4fb1409`.
+The pipeline benchmark ran on 2026-12-20 at commit `4fb1409`.
 The machine had an Intel Core i7-1185G7 at 3.00 GHz with 4 cores, 8 threads and 60 GiB of memory.
 The machine ran Linux `7.0.0-44-generic` and `rustc 1.100.1 (20ddd0171 2026-11-25)`.
 PostgreSQL `19.0 (Debian 19.0-2.pgdg13+1)` ran in Docker.
@@ -458,7 +458,9 @@ DATABASE_URL=postgres://wamn:wamn@127.0.0.1:55432/wamn cargo bench -p wamn-mrp -
 3. Call `convert_firm_planned_order` for every firm planned order in ID order.
 4. Run MRP again with the same `snapshot_at` and horizon. Publish the authoritative plan (run 2).
 
-The following results come from one benchmark with 500 families.
+The following results come from one benchmark with 500 families on 2026-12-21 at commit `0af3d85`.
+The machine is the same as for the pipeline benchmark. The benchmark used `rustc 1.97.0 (2d8144b78 2026-07-07)` from `rust-toolchain.toml`.
+No other build or database work ran on the machine during the benchmark.
 
 | Check | What the benchmark checks | Result | Failures |
 |---|---|---|---:|
@@ -478,6 +480,8 @@ The integration test in [tests/flow.rs](crates/wamn-mrp/tests/flow.rs) runs the 
 
 | Message (`action_type`) | Run 1 | Run 2 |
 |---|---:|---:|
+| `cancel` | 0 | 0 |
+| `decrease_qty` | 0 | 0 |
 | `late_component` | 4,503 | 4,503 |
 | `past_due_release` | 3,506 | 0 |
 | `reschedule_in` | 571 | 4,572 |
@@ -495,18 +499,18 @@ The integration test in [tests/flow.rs](crates/wamn-mrp/tests/flow.rs) runs the 
 
 | Stage | Run 1 | Run 2 |
 |---|---:|---:|
-| Extraction | 93.254 ms | 400.967 ms |
-| Planning | 226.672 ms | 498.413 ms |
-| Persistence and publication | 2.888 s | 2.024 s |
+| Extraction | 95.048 ms | 412.206 ms |
+| Planning | 226.913 ms | 495.211 ms |
+| Persistence and publication | 2.921 s | 2.014 s |
 
-Firming took 323.958 s in total. Conversion took 201.005 s.
+Firming took 218.538 s in total. Conversion took 145.747 s.
 Each stage made one call per order.
 
 | Order type | Orders | Total quantity | Firming total (s) | Firming median (ms/call) | Conversion total (s) | Conversion median (ms/call) |
 |---|---:|---:|---:|---:|---:|---:|
-| Purchase | 21,715 | 133,948 | 141.631 | 6.319 | 87.060 | 3.861 |
-| Transfer | 13,930 | 141,448 | 92.749 | 6.411 | 55.639 | 3.860 |
-| Work | 13,430 | 68,724 | 89.578 | 6.438 | 58.306 | 4.207 |
+| Purchase | 21,715 | 133,948 | 95.851 | 4.713 | 62.893 | 2.550 |
+| Transfer | 13,930 | 141,448 | 62.411 | 4.792 | 40.271 | 2.552 |
+| Work | 13,430 | 68,724 | 60.276 | 4.815 | 42.583 | 2.906 |
 
 ### Render a plan as a Gantt page
 
