@@ -509,6 +509,7 @@ Each stage made one call per order.
 
 `scripts/render-plan.sh` writes one MRP run to a single HTML file that a browser opens without a server.
 Each row is one item at one site. Bars run from release to availability, and diamonds mark sales and forecasts.
+A dashed bar marked “date unknown” means the planner cannot tell when the supply will be available.
 Curves connect each supply to the order or demand that it covers. Click a bar or a diamond to show only its supply chain.
 
 ```bash

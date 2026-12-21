@@ -33,8 +33,8 @@ __DATA__
 ;
 const day = s => Math.round(Date.parse(s + 'T00:00:00Z') / 864e5);
 const fmt = d => new Date(d * 864e5).toISOString().slice(0, 10);
-document.getElementById('rid').textContent = D.run.id.slice(0, 13) + '…, snapshot ' + D.run.snapshot_at.slice(0, 10);
-const t0 = day(D.run.snapshot_at.slice(0, 10));
+document.getElementById('rid').textContent = D.run.id.slice(0, 13) + '…, snapshot ' + D.run.planning_date;
+const t0 = day(D.run.planning_date);
 // Nodes: planned orders and existing supplies are bars; requirements of sales and forecasts are diamonds.
 const supplyById = new Map(D.supplies.map(s => [s.id, s]));
 const plannedById = new Map(D.planned.map(p => [p.id, p]));
@@ -45,10 +45,16 @@ const nodes = [];
 const nodeOfPlanned = new Map(), nodeOfSupply = new Map();
 for (const p of D.planned) { const n = {kind: 'planned', p, row: p.item + ' @ ' + p.site, a: day(p.release), b: day(p.available), proj: p.projected ? day(p.projected) : null}; nodes.push(n); nodeOfPlanned.set(p.id, n); }
 for (const s of D.supplies) {
-  if (s.planned) { nodeOfSupply.set(s.id, nodeOfPlanned.get(s.planned)); continue; }
-  const dates = (pegsBySupply.get(s.id) || []).map(g => g.avail).filter(Boolean).map(day);
-  const d = dates.length ? Math.min(...dates) : t0;
-  const n = {kind: 'existing', s, row: s.item + ' @ ' + s.site, a: d, b: d}; nodes.push(n); nodeOfSupply.set(s.id, n);
+  const pegs = pegsBySupply.get(s.id) || [];
+  let n = nodeOfPlanned.get(s.planned);
+  if (!n) {
+    const dates = pegs.map(g => g.avail).filter(Boolean).map(day);
+    const d = dates.length ? Math.min(...dates) : t0;
+    n = {kind: 'existing', s, row: s.item + ' @ ' + s.site, a: d, b: d};
+    nodes.push(n);
+  }
+  if (pegs.some(g => g.supply_uncertain)) n.b = null;
+  nodeOfSupply.set(s.id, n);
 }
 const demandNode = new Map();
 for (const r of D.reqs) if (r.source === 'sale' || r.source === 'forecast') { const n = {kind: 'demand', r, row: r.item + ' @ ' + r.site, a: day(r.need), b: day(r.need)}; nodes.push(n); demandNode.set(r.id, n); }
@@ -69,36 +75,41 @@ const lanes = {};
 for (const row of rows) {
   const list = nodes.filter(n => n.row === row).sort((x, y) => x.a - y.a || x.b - y.b);
   const ends = [];
-  for (const n of list) { const end = Math.max(n.b, n.proj || 0) + 0.6; let k = ends.findIndex(e => e <= n.a); if (k < 0) { k = ends.length; ends.push(0); } ends[k] = end; n.lane = k; }
+  for (const n of list) { const end = Math.max(n.b ?? Infinity, n.proj || 0) + 0.6; let k = ends.findIndex(e => e <= n.a); if (k < 0) { k = ends.length; ends.push(0); } ends[k] = end; n.lane = k; }
   lanes[row] = Math.max(1, ends.length);
 }
-const allDays = nodes.flatMap(n => [n.a, n.b, n.proj || n.a]);
-const d0 = Math.min(...allDays, t0) - 2, d1 = Math.max(...allDays) + 3;
+const allDays = nodes.flatMap(n => [n.a, n.b ?? n.a, n.proj ?? n.a]);
+const d0 = Math.min(...allDays, t0) - 2, d1 = Math.max(...allDays, t0) + 3;
 const LH = 9, PAD = 8, NAMEW = 120, HEAD = 34;
 const ns = 'http://www.w3.org/2000/svg';
 const el = (tag, attrs, parent) => { const e = document.createElementNS(ns, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); parent && parent.appendChild(e); return e; };
 const color = {purchase: 'var(--buy)', work: 'var(--make)', transfer: 'var(--move)'};
 const tip = document.getElementById('tip');
 function text(n) {
-  if (n.kind === 'planned') { const p = n.p; return 'Planned ' + p.type + ' ' + p.item + ' @ ' + p.site + (p.src ? ' from ' + p.src : '') + '\nqty ' + p.qty + ', trigger ' + p.trigger + '\nrelease ' + p.release + (p.past_due ? ' (required ' + p.required_release + ', past due)' : '') + '\nreceipt ' + p.receipt + ', available ' + p.available + (p.projected && p.projected !== p.available ? '\nprojected available ' + p.projected : '') + '\nid ' + p.id; }
-  if (n.kind === 'existing') return 'Existing ' + n.s.type.replace(/_/g, ' ') + ' ' + n.s.label + '\n' + n.row + ', available ' + fmt(n.a);
+  if (n.kind === 'planned') { const p = n.p; return 'Planned ' + p.type + ' ' + p.item + ' @ ' + p.site + (p.src ? ' from ' + p.src : '') + '\nqty ' + p.qty + ', trigger ' + p.trigger + '\nrelease ' + p.release + (p.past_due ? ' (required ' + p.required_release + ', past due)' : '') + '\nreceipt ' + p.receipt + ', available ' + (n.b === null ? 'date unknown' : p.available) + (p.projected && p.projected !== p.available ? '\nprojected available ' + p.projected : '') + '\nid ' + p.id; }
+  if (n.kind === 'existing') return 'Existing ' + n.s.type.replace(/_/g, ' ') + ' ' + n.s.label + '\n' + n.row + ', available ' + (n.b === null ? 'date unknown' : fmt(n.b));
   const r = n.r; return (r.source === 'sale' ? 'Sale ' + r.label : 'Forecast') + ' ' + n.row + '\nneed ' + r.need + ', qty ' + r.qty + '\nlate ' + r.late_qty + ', uncovered ' + r.uncovered + (r.coverage ? '\ncovered by ' + r.coverage : '');
 }
 let X, Y;
 function draw() {
+  if (!nodes.length) {
+    document.getElementById('wrap').innerHTML = '<p style="margin:10px 14px">No orders in this run</p>';
+    return;
+  }
   const W = +document.getElementById('zoom').value;
   X = d => (d - d0) * W;
+  const width = X(d1) + (nodes.some(n => n.b === null) ? 100 : 0);
   let y = HEAD; const rowY = {};
   for (const r of rows) { rowY[r] = y; y += lanes[r] * LH + PAD * 2; }
   Y = n => rowY[n.row] + PAD + n.lane * LH;
   const H = y + 10, chart = document.getElementById('chart'), names = document.getElementById('names');
   chart.innerHTML = names.innerHTML = '';
-  chart.setAttribute('width', X(d1)); chart.setAttribute('height', H); names.setAttribute('width', NAMEW); names.setAttribute('height', H);
+  chart.setAttribute('width', width); chart.setAttribute('height', H); names.setAttribute('width', NAMEW); names.setAttribute('height', H);
   const defs = el('defs', {}, chart);
   const pat = el('pattern', {id: 'hatch', width: 4, height: 4, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)'}, defs); el('rect', {width: 2, height: 4, fill: '#bbb'}, pat);
   const mk = el('marker', {id: 'arr', viewBox: '0 0 6 6', refX: 5, refY: 3, markerWidth: 5, markerHeight: 5, orient: 'auto'}, defs); el('path', {d: 'M0,0L6,3L0,6z', fill: '#9a9a94'}, mk);
   for (const r of rows) {
-    el('rect', {x: 0, y: rowY[r], width: X(d1), height: lanes[r] * LH + PAD * 2, fill: rows.indexOf(r) % 2 ? '#f4f3ef' : 'transparent'}, chart);
+    el('rect', {x: 0, y: rowY[r], width, height: lanes[r] * LH + PAD * 2, fill: rows.indexOf(r) % 2 ? '#f4f3ef' : 'transparent'}, chart);
     el('text', {x: 8, y: rowY[r] + PAD + 9, fill: '#333'}, names).textContent = r;
   }
   for (let d = d0; d <= d1; d++) {
@@ -110,7 +121,7 @@ function draw() {
   el('text', {x: X(t0) + 3, y: 28, fill: 'var(--late)'}, chart).textContent = 'snapshot';
   const linkLayer = el('g', {id: 'linkLayer'}, chart), barLayer = el('g', {}, chart);
   for (const e of edges) {
-    const x1 = X(e.from.b + 1), y1 = Y(e.from) + LH / 2 - 1, x2 = X(e.to.a) + (e.to.kind === 'demand' ? W / 2 - 4 : 0), y2 = Y(e.to) + LH / 2 - 1;
+    const x1 = e.from.b === null ? X(d1) : X(e.from.b + 1), y1 = Y(e.from) + LH / 2 - 1, x2 = X(e.to.a) + (e.to.kind === 'demand' ? W / 2 - 4 : 0), y2 = Y(e.to) + LH / 2 - 1;
     const mx = Math.max(24, Math.abs(x2 - x1) / 2);
     e.path = el('path', {class: 'link' + (e.g.late ? ' late' : ''), d: 'M' + x1 + ',' + y1 + ' C' + (x1 + mx) + ',' + y1 + ' ' + (x2 - mx) + ',' + y2 + ' ' + x2 + ',' + y2, 'marker-end': 'url(#arr)'}, linkLayer);
   }
@@ -119,6 +130,10 @@ function draw() {
     if (n.kind === 'demand') {
       const cx = X(n.a) + W / 2, cy = y0 + LH / 2 - 1, s = 4.5, late = n.r.late_qty > 0 || n.r.uncovered > 0;
       el('path', {d: 'M' + cx + ',' + (cy - s) + 'L' + (cx + s) + ',' + cy + 'L' + cx + ',' + (cy + s) + 'L' + (cx - s) + ',' + cy + 'z', fill: n.r.source === 'sale' ? 'var(--sale)' : 'var(--fc)', stroke: late ? 'var(--late)' : 'none', 'stroke-width': 1.5}, g);
+    } else if (n.b === null) {
+      const stroke = n.kind === 'existing' ? 'var(--ex)' : color[n.p.type];
+      el('rect', {x: X(n.a), y: y0, width: X(d1) - X(n.a), height: LH - 2, fill: 'transparent', stroke, 'stroke-dasharray': '4 3'}, g);
+      el('text', {x: X(d1) + 5, y: y0 + 7, fill: stroke}, g).textContent = 'date unknown';
     } else {
       const fill = n.kind === 'existing' ? 'var(--ex)' : color[n.p.type];
       if (n.proj && n.proj > n.b) el('rect', {x: X(n.b + 1), y: y0, width: X(n.proj) - X(n.b), height: LH - 2, fill: 'url(#hatch)'}, g);
