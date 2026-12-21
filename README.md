@@ -304,7 +304,7 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Later receipts. When a receipt moves to a later date, the destination calendar and receiving time
   determine when the units can support the hard safety stock floor again.
 - Dampeners. A dampener suppresses small date changes. Only shifts beyond the directional threshold in calendar days trigger advice, at most once per eligible receipt or release.
-- Excess. The engine excludes units needed for the hard floor from excess advice. After delay propagation, it highlights better alternatives for review without moving assignments or cancelling orders.
+- Excess. The engine excludes units needed for soft or hard safety stock from excess advice. After delay propagation, it highlights better alternatives for review without moving assignments or cancelling orders.
 
 If you build a snapshot directly for `mrp_core::plan`, supply complete POQ windows and full forecast history.
 Include matching sales and buckets through the calculation cutoff plus each policy's lookback. See the [snapshot requirements](docs/wamn-adaptation.md#direct-snapshots).
@@ -453,49 +453,48 @@ The following results come from one benchmark with 500 families.
 |---|---|---|---:|
 | a | Converted orders match the count and total quantity of planned orders from run 1 for each order type. | Pass | 0 |
 | b | Run 2 creates no planned orders. | Pass | 0 |
-| c | No `excess_within_horizon` message in run 2 names a converted order. | Fail | 500 |
-| d | Compare 6,786 demand keys for sales order lines, sales order line releases and forecasts. Each requirement keeps the same pegged quantity, uncovered quantity and latest availability date of pegged supply. | Fail | 428 |
+| c | No `excess_within_horizon` message in run 2 names a converted order. | Pass | 0 |
+| d | Across 6,786 demand keys for sales lines, releases and forecasts, each requirement keeps the same pegged quantity, uncovered quantity and latest availability date of pegged supply. | Pass | 0 |
 | e | Total requirement quantities match across runs for all 2,000 item and site pairs. | Pass | 0 |
 | f | None of the 48,359 conversions returns an `availability_change` or a `fallback_assignment`. | Pass | 0 |
 
-The benchmark exits with status 1 because of findings c and d in epic `wrp-9dz`.
+Both safety stock policies now protect the reserve from excess and `reschedule_out` advice, and purchase advice uses working days that the vendor and receiving site share.
+The planner breaks ties by lot sequence for new orders and by creation time for existing orders, so the benchmark preserves the tie order through firming and conversion.
 
-- Finding c: 500 converted purchase orders refill soft safety stock at the depot, but run 2 reports them as excess.
-- Finding d: the latest supply date moves later for 143 forecasts and earlier for 285 sales lines without a change in quantities.
+The integration test in [tests/flow.rs](crates/wamn-mrp/tests/flow.rs) runs the same flow with 3 families and requires all six checks to pass.
 
-The integration test in [tests/flow.rs](crates/wamn-mrp/tests/flow.rs) runs the same flow with 3 families and expects both findings.
-
-| Message (`action_type`) | Run 1 | Run 2 |
-|---|---:|---:|
-| `excess_within_horizon` | 0 | 500 |
-| `late_component` | 4,645 | 4,645 |
-| `past_due_release` | 3,506 | 0 |
-| `reschedule_in` | 571 | 4,569 |
-| `reschedule_out` | 357 | 13,495 |
+| Message (`action_type`) | Earlier run 1 | Run 1 | Earlier run 2 | Run 2 |
+|---|---:|---:|---:|---:|
+| `excess_within_horizon` | 0 | 0 | 500 | 0 |
+| `late_component` | 4,645 | 4,645 | 4,645 | 4,645 |
+| `past_due_release` | 3,506 | 3,506 | 0 | 0 |
+| `reschedule_in` | 571 | 571 | 4,569 | 4,569 |
+| `reschedule_out` | 357 | 357 | 13,495 | 357 |
+| Total | 9,079 | 9,079 | 23,209 | 9,571 |
 
 | Table | Rows in run 1 | Rows in run 2 |
 |---|---:|---:|
 | `mrp_run` | 1 | 1 |
 | `mrp_planned_order` | 48,359 | 0 |
-| `mrp_supply` | 48,859 | 49,359 |
+| `mrp_supply` | 48,859 | 48,859 |
 | `mrp_requirement` | 41,432 | 41,432 |
-| `mrp_pegging` | 51,076 | 51,291 |
-| `mrp_action_message` | 9,079 | 23,209 |
+| `mrp_pegging` | 51,147 | 51,147 |
+| `mrp_action_message` | 9,079 | 9,571 |
 
 | Stage | Run 1 | Run 2 |
 |---|---:|---:|
-| Extraction (ms) | 145.868 | 711.404 |
-| Planning (ms) | 592.416 | 802.252 |
-| Persistence and publication (s) | 5.410 | 4.673 |
+| Extraction | 264.796 ms | 1.122 s |
+| Planning | 536.916 ms | 1.124 s |
+| Persistence and publication | 9.588 s | 3.750 s |
 
-Firming took 384.249 s in total. Conversion took 270.286 s.
+Firming took 524.637 s in total. Conversion took 236.319 s.
 Each stage made one call per order.
 
 | Order type | Orders | Total quantity | Firming total (s) | Firming median (ms/call) | Conversion total (s) | Conversion median (ms/call) |
 |---|---:|---:|---:|---:|---:|---:|
-| Purchase | 20,999 | 133,948 | 165.032 | 6.958 | 112.602 | 4.798 |
-| Transfer | 13,930 | 141,448 | 110.888 | 7.111 | 74.568 | 4.795 |
-| Work | 13,430 | 68,724 | 108.329 | 7.111 | 83.116 | 5.561 |
+| Purchase | 20,999 | 133,948 | 224.764 | 8.885 | 98.841 | 4.189 |
+| Transfer | 13,930 | 141,448 | 152.135 | 9.121 | 65.962 | 4.183 |
+| Work | 13,430 | 68,724 | 147.737 | 9.139 | 71.516 | 4.582 |
 
 ## Decisions and defaults
 
@@ -545,7 +544,7 @@ The MRP document or an explicit user decision sets these rules.
 | 8 | Phantom rows | Each phantom keeps an intermediate requirement without pegs. Its children inherit demand and supply links, its leaves determine coverage and risk, and firming freezes only the leaves. | coverage, firm planned orders |
 | 9 | Planned order surplus | Planned order surplus stays available from its attainable date, even beyond the cutoff. Hard allocations from demand inside the horizon retain work order inputs and transfer dispatches. Planned orders pegged to these needs retain their inputs too. Each retained need takes eligible receipts after the cutoff before free stock or other ordinary supply. Only dependable free receipts available by the need date qualify. Eligible receipts include purchase receipts, firm planned purchase orders and goods in transit. Firm planned orders for production or transfer, open work orders and transfers awaiting dispatch qualify only after extraction loads all their outstanding inputs. Work order input lines, firm planned order lines and dispatch requirements at the origin site become retained needs. Apply the same rule to those needs at each level. At a node with no retained need, the planner excludes these receipts after the cutoff. These receipts stay out of ordinary matching, safety stock and ROP. | quantities, dates, coverage |
 | 10 | Distant receipts | Extraction retains open receipts beyond the cutoff for review. The planner issues no excess advice for unused balances beyond the cutoff. | none |
-| 11 | Uncertain balances | If the pool generates planned orders or leaves demand unassigned, unused uncertain supply gets `review_displaced_receipt`. Otherwise normal excess rules apply, including hard floor protection. | none |
+| 11 | Uncertain balances | If the pool generates planned orders or leaves demand unassigned, unused uncertain supply gets `review_displaced_receipt`. Otherwise normal excess rules protect both soft and hard safety stock. | none |
 | 12 | Engineering and reservations | Blocked allocations remain uncovered and trigger `blocked_allocation`. Only unassigned demand enters `engineering_hold`, so uncertain hard assignments receive no duplicate hold. | coverage, allocation |
 | 13 | Unknown duration | Unknown input coverage makes completion unknown. Without a known duration, an input delay makes completion unknown, but on-time inputs or no inputs preserve the scheduled date. | dates, coverage |
 | 14 | Earliest projection | Opening stock counts from Day 0 for operation delays, but its pegs stay undated. Work orders use the later of attainable completion and scheduled completion plus the largest working-day delay. Receiving time applies once, and dependent supply respects both original and revised availability floors. | dates, coverage |
@@ -566,8 +565,8 @@ The MRP document or an explicit user decision sets these rules.
 | 29 | Intercompany transfers | For transfers between subsidiaries, conversion creates one transfer order. The firm planned order retains the intercompany flag, and both the catalog and the stand-in omit it from `transfer_order`. | firm planned orders |
 | 30 | Order availability | With zero built quantity and no material consumption, manual and converted orders keep their full known production interval. Firm planned orders keep frozen receiving time. If current processing changes availability at conversion, the command reports the frozen and new dates. | dates, coverage, firm planned orders |
 | 31 | Planning timezone | One database timezone defaults to UTC, and `set-timezone` fails during an authoritative run. After publication, a timezone change affects later reads and conversions of frozen dates. | dates, firm planned orders |
-| 32a | Stable ties | The planner uses durable business keys to break ties before database identifiers. Order, line and release numbers distinguish order records. | allocation |
-| 32b | Firm planned order ties | For firm planned orders without a business number, the UUID breaks the final tie. Within a firm planned order, the planner sorts frozen lines by line number. | allocation, firm planned orders |
+| 32a | Stable ties | For tied requirements and receipts, the planner sorts existing work, transfer, purchase and firm planned orders by UUIDv7 in creation order. New lots follow in planning sequence. Sales and forecasts keep their business keys. | allocation |
+| 32b | Firm planned order ties | If a planner firms or converts lots in a different sequence, the tie order can change once to follow the new order IDs. Within a firm planned order, the planner sorts frozen lines by line number. | allocation, firm planned orders |
 | 33 | Boundary dates | Extraction schedules from the display boundary and the next day, carrying both bounds and each POQ extension through parent routes. The cutoff includes the first bound and all dates before the second bound. | dates, quantities |
 | 34 | Partial consumption | In the line unit, remaining input equals `max(0, expected_quantity × (1 + scrap_allowance_rate) - consumed_quantity)`. Extraction converts this balance to base units and rounds half-up once to six places. Exhaustion of a previously representable gross input leaves zero demand even with unfinished output. | quantities |
 | 35 | Incompatible units | Extraction rejects incompatible units on retained outstanding inputs and identifies the work order, operation and input line. This includes future inputs with allocation references and every required level of a future dependency chain. | quantities, coverage, allocation |
@@ -586,7 +585,7 @@ The MRP document or an explicit user decision sets these rules.
 | 45b | Forecast cutoff | Matching uses the full forecast history. It includes sales and buckets through `calc_horizon_date + forecast_consume_back_days`. Only eligible positive residuals from `snapshot_date - forecast_consume_back_days` through `calc_horizon_date` create forecast requirements. | quantities, dates |
 | 45c | Policy units | Section 3.1 defines policy quantities in the base unit of each item family. | quantities |
 | 46a | Displaced receipts | For late or uncertain soft pegs on delayed or unknown supply, `review_displaced_receipt` identifies strictly earlier dependable alternatives. This covers planned orders, firm planned orders, work orders and transfers awaiting dispatch. If any part of a receipt is an earlier alternative, keep the review and omit `reschedule_out` for the whole receipt. Unknown dates sort last. Equal dates never displace supply. Hard allocations and independent `reschedule_in` advice stay intact. | none |
-| 46b | Hard safety stock | If an unassigned receipt protects or restores the hard floor, only the surplus counts as excess. The planner keeps earlier receipts for the floor and accounts for later needs and suggested moves to later dates. A pure safety refill has no customer peg. | none |
+| 46b | Safety stock | If an unassigned receipt protects or restores soft or hard safety stock, only the surplus counts as excess. The planner keeps earlier receipts for the floor and accounts for later needs and suggested moves to later dates. A pure safety refill has no customer peg. | none |
 | 47 | Review outcomes | Method `none` skips floor reports. `reschedule_in` and `reschedule_out` show eligible outstanding quantities. Dates suggested by `reschedule_in` never precede Day 0. Postings protect active reservations. At adoption, WAMN enforces work center site membership. | quantities, dates, coverage, allocation, firm planned orders |
 
 ### temporary POC limitation
@@ -630,7 +629,7 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 - PostgreSQL rounds excess fractional digits on assignment to `numeric(18, 6)`. Before writing, the persistence layer of `wamn-mrp` rejects any planning result with a quantity that the type cannot store exactly.
 - Extraction reads the full forecast history for each planned node. Until WAMN archives old buckets, that history grows without limit.
 - The stand-in stores cumulative fulfillment on the sales line. Extraction attributes it to closed releases first, then open releases in schedule order, then the line remainder.
-- A firm refill later than the attainable refill date cannot prevent a new refill. If the alternative receipt protects the hard floor, the planner excludes those units from excess advice.
+- A firm refill later than the attainable refill date cannot prevent a new refill. If the alternative receipt protects soft or hard safety stock, the planner excludes those units from excess advice.
 - `reschedule_in` and `reschedule_out` show eligible outstanding supply in `scheduled_qty`. This
   excludes quantities reserved beyond the horizon and can differ from the full open receipt. Advice
   leaves `suggested_qty` empty.

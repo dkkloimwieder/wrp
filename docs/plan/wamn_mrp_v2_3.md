@@ -25,12 +25,14 @@ Build in-memory PlanningSnapshot     -> Result<PlanningResult,            Assign
 
 ### Snapshot & Determinism Guarantees
 * **Zero DB Coupling & Zero Mandatory In-Process Serialization:** In a single process, `wamn_mrp` passes `&PlanningSnapshot` directly to `mrp-core` in memory. `PlanningSnapshot` derives `serde::{Serialize, Deserialize}` so developers and operators can optionally serialize/retain snapshots for synthetic test fixtures, benchmarking, method comparison, and incident replay.
-* **Deterministic Business-Result Equivalence:** Given equivalent normalized inputs (regardless of
-  input row ordering or database UUIDs where durable business keys exist), `mrp-core` produces
-  identical business quantities, dates, pegs, planned orders, and exceptions using deterministic
-  run-local IDs; database UUIDs are assigned only during persistence. Use durable business keys
-  wherever available. For a firm planned order without a business number, use its UUID as the final
-  tie-breaker and order frozen lines by line number within that order.
+* **Deterministic Business-Result Equivalence.** For the same normalized inputs, `mrp-core` produces
+  identical quantities, dates, pegs, planned orders and exceptions in any input row order.
+  The engine uses sequential IDs within each run. When it writes the plan, `wamn_mrp` assigns
+  increasing UUIDs to planned orders in `PlannedOrderId` order.
+  The keys in section 4.3 break ties between requirements and between receipts.
+  UUIDv7 puts existing orders in creation order. New lots follow in planning sequence.
+  If a planner firms or converts lots in a different sequence, the tie order can change once
+  to match the creation order of the new records.
 
 ### What an Authoritative Run Promises (Infinite Capacity, Fixed Lead Times)
 1. **Need:** How much is needed, by whom, in which `demand_pool`, and on which date?
@@ -55,7 +57,12 @@ Build in-memory PlanningSnapshot     -> Result<PlanningResult,            Assign
    It creates the operational PO, WO or TO once and changes the status from `firmed` to `converted`.
 2. **Stock Ownership & Hard Allocation (`demand_pool` + `allocation_line`):** Every individual `inventory` row, `inv_trx_line` (`src_demand_pool_id?` / `dst_demand_pool_id?`), and order line carries `demand_pool_id` (single seeded `'common'` pool in POC). Active, unexpired `allocation_line` rows are pre-matched before soft netting. Posting must preserve active reservations.
 3. **Scrap Convention (Allowance):** $\text{gross} = \text{net} \times (1 + \text{scrap\_allowance\_rate})$, where `scrap_allowance_rate >= 0`.
-4. **Safety Stock (Phase 2 — `soft` | `hard`, default `soft`):** Evaluated against **unreserved (free) balance** in the `'common'` pool (never applied independently per project pool; never double-ordered alongside ROP). Under `soft`, a dip below `safety_stock_qty` flags no customer/work order as short and schedules a refill due at $\max(t, \text{Day 0} + LT)$; under `hard`, it is treated as a dated shortage on day $t$.
+4. **Safety Stock (Phase 2).** Compare the free balance in the `'common'` pool with `safety_stock_qty`.
+   Do not apply the floor to project pools or order a separate refill alongside ROP.
+   If free stock falls below the floor on day $t$, schedule the refill for $\max(t, \text{Day 0} + LT)$.
+   Both `soft` (the default) and `hard` protect the safety stock quantity from excess and
+   `reschedule_out` advice. Only `hard` reports a separate shortage on day $t$.
+   The planner keeps customer and work order coverage intact.
 5. **Extended Calculation Horizon (Working-Calendar Aware):** Extend `calc_horizon_date` beyond
    `display_horizon_date` by the maximum cumulative working-day lead time using actual site/vendor
    calendars. Calculate the longest supply path including receipt handoffs, processing and release
@@ -571,8 +578,33 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
    outstanding inputs. Work order input lines, firm planned order lines and dispatch requirements at
    the origin site become retained needs. Apply the same rule to those needs at each level. At a
    node with no retained need, the planner excludes these receipts after the cutoff. Exclude these
-   later receipts from ordinary matching, safety stock and ROP. Sort remaining open demands by
-   `(need_date ASC, priority ASC, durable_input_key ASC)`:
+   later receipts from ordinary matching, safety stock and ROP.
+
+   Sort open requirements by need date, priority, rank and `durable_key`, all in ascending order.
+   At equal dates and priorities, regular demand precedes pure safety stock refills.
+   In the ordinary queue, use free stock first. Sort receipts by availability date, then by
+   `durable_key`. On the same day, existing receipts precede planned lots.
+
+   | Requirement or receipt | `durable_key` |
+   |---|---|
+   | Work order input | `order:<work_order.id>/<operation line_number>/<line_number>` |
+   | Work order receipt | `order:<work_order.id>` |
+   | Transfer line demand and both receipt legs | `order:<transfer_order.id>/<line_number>` |
+   | Firm planned order line | `order:<firm_planned_order.id>/<line_number>` |
+   | Firm planned order receipt | `order:<firm_planned_order.id>` |
+   | Purchase line receipt | `order:<purchase_order.id>/<line_number>` |
+   | Purchase release receipt | `order:<purchase_order.id>/<line_number>/<release_number>` |
+   | Planned lot receipt and planned transfer dispatch | `order:planned:<PlannedOrderId>` |
+   | Planned component | `order:planned:<PlannedOrderId>` followed by the component path |
+
+   Write UUIDs in lowercase with hyphens. Pad line and release numbers with leading zeros to
+   10 digits and `PlannedOrderId` to 20 digits. Use the lot sequence for shortages, reorder
+   points and safety stock refills alike. For each nonempty BOM line key along the component
+   path, append a null byte, `component:` and the line key.
+   The text `planned` sorts after every UUID. Sales and forecasts keep their
+   `sale:` and `forecast:` keys. The shared `order:` prefix keeps tied order requirements
+   after forecasts and before sales through firming and conversion.
+
    * Consume on-time supplies (`supply.day <= need_date` and `!supply_uncertain`) in stable order until `remaining == 0`.
    * While `remaining > 0`:
      * Compute `attainable_day` for a new planned order (`+∞` for `none`/`rop`).
@@ -624,13 +656,15 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
    * `sum(all pegs for requirement) <= required_qty`, and `sum(all pegs for supply) <= supply.available_qty`.
    * Emit `late_component` for dependent supply projected late or unknown. A `dependency_cycle` message can replace the duplicate component warning for the same supply.
    * If the pool generates planned orders or has unassigned demand, flag unused uncertain supply for
-     `review_displaced_receipt`. Otherwise apply ordinary excess treatment subject to hard-floor
-     protection.
+     `review_displaced_receipt`. Otherwise apply the ordinary excess rules for both safety stock
+     policies.
    * For late or uncertain soft pegs on delayed or unknown supply, flag strictly earlier dependable
      alternatives for `review_displaced_receipt`. Apply this rule before firming, after firming and
      after conversion. Equal dates do not displace supply. Never substitute a hard allocation.
      Preserve independently valid `reschedule_in` advice.
-   * A pure delayed safety refill needs no customer peg. Exclude quantities needed to restore or protect the hard floor from excess advice.
+   * A pure safety stock refill needs no customer peg. Under both `soft` and `hard`, exclude
+     units that protect or restore `safety_stock_qty` from `excess_within_horizon`.
+     Only the surplus can count as excess. Only `hard` reports a safety stock shortage.
    * For `reschedule_in` and `reschedule_out`, include reserved needs in the earliest assigned date
      and report eligible outstanding quantity excluding supply withheld for out-of-horizon
      reservations. Dates suggested by `reschedule_in` cannot precede Day 0. Without a working
@@ -639,9 +673,14 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
      duration do not limit these requests. For a transfer awaiting dispatch, the route calendars
      must allow dispatch, transit and receiving to finish by the need date. Otherwise the planner
      omits `reschedule_in` advice.
-   * Protect the hard floor cumulatively across all suggested moves to later dates using only free
-     quantities from original availability through the day before the new availability date.
-     Preserve actual assignments and netting dates.
+   * For a purchase line or release, find the suggested receipt date as for a planned purchase
+     with the same need date, receiving time and zero lead time. Choose a day when both the
+     vendor and the receiving site work. If the receipt has no vendor calendar, use the site
+     calendar alone. Omit the message if the suggested date equals the scheduled date.
+   * Under both policies, protect the safety stock quantity across all `reschedule_out` suggestions.
+     Check each move together with all earlier suggestions. Count only free units from original
+     availability through the day before the new availability date. Preserve actual assignments
+     and netting dates.
 
 ### 4.5 Persistence, Serialized Publication & Idempotent Firming (`wamn_mrp`)
 * **Output references.** Write the planned orders, then collect distinct supplies from pegs, enabled supplies and message targets in a stable order.
@@ -876,7 +915,8 @@ pub struct PlanningResult {
 pub fn plan(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
     // 1. Validate calendars, policies, positive lot feasibility, and unique active routes.
     // 2. Build snapshot sourcing DAG and compute Kahn topological order (fail with cycle path).
-    // 3. Normalize & group supplies/demands/hard allocations by PoolNodeKey with stable tie keys.
+    // 3. Normalize and group supplies, demands and hard allocations by PoolNodeKey.
+    //    Use the tie keys in section 4.3.
     // 4. For each NodeKey in topological order, run net::plan_node across its pools:
     //      phantom expansion -> hard pre-match -> engineering hold -> iterative netting -> explosion.
     // 5. Run propagate::propagate_and_reconcile over actual enables_supply/pegging edges.
