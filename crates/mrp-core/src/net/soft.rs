@@ -32,6 +32,17 @@ pub(super) struct Routes<'a> {
 
 type ScheduledLots = Vec<(Decimal, Schedule)>;
 
+// The full need is covered only when the last split is available.
+fn latest_available(lots: &[(Decimal, Schedule)]) -> NaiveDate {
+    assert!(
+        !lots.is_empty(),
+        "a positive order target must produce a lot"
+    );
+    lots.iter().fold(lots[0].1.available_date, |date, (_, s)| {
+        date.max(s.available_date)
+    })
+}
+
 impl Routes<'_> {
     fn for_schedule(&self, day: NaiveDate) -> (NaiveDate, Vec<&ItemSource>) {
         let (choice_day, sources) = sources_for(self.sources, day, self.snapshot);
@@ -55,40 +66,45 @@ impl Routes<'_> {
         let mut candidates = Vec::with_capacity(sources.len());
         for source in sources {
             let route = &self.by_id[&source.id];
-            let quantities = route.lots(trigger, pool)?;
-            let mut lots = Vec::with_capacity(quantities.len());
-            for quantity in quantities {
-                let schedule = route.schedule(trigger.trigger_type, day, quantity)?;
-                lots.push((quantity, schedule));
-            }
-            candidates.push((source, lots));
+            let quantities = route.lots(trigger, pool, None)?;
+            let lots = route.schedule_lots(trigger.trigger_type, day, quantities)?;
+            let available = latest_available(&lots);
+            candidates.push((source, (lots, available)));
         }
-        choose(candidates, |lots| {
-            Some(self.timing(trigger.trigger_type, lots))
+        let (source, (mut lots, available)) = choose(candidates, |(lots, available)| {
+            Some(self.timing(trigger.trigger_type, lots, *available))
         })
-        .ok_or_else(|| error::missing_route(self.node.clone(), day, Box::new([])))
+        .ok_or_else(|| error::missing_route(self.node.clone(), day, Box::new([])))?;
+
+        // Only the chosen window can shrink. On-time receipts never need a cutoff.
+        if self.policy.lot_sizing_rule == LotSizingRule::Poq
+            && let Some(next) = trigger.following.first()
+            && next.need_date < available
+        {
+            let route = &self.by_id[&source.id];
+            let quantities = route.lots(trigger, pool, Some((self, available)))?;
+            if quantities.iter().ne(lots.iter().map(|(qty, _)| qty)) {
+                lots = route.schedule_lots(trigger.trigger_type, day, quantities)?;
+            }
+        }
+        Ok((source, lots))
     }
 
-    fn timing(&self, trigger: TriggerType, lots: &[(Decimal, Schedule)]) -> Timing {
-        assert!(
-            !lots.is_empty(),
-            "a positive order target must produce a lot"
-        );
+    fn timing(
+        &self,
+        trigger: TriggerType,
+        lots: &[(Decimal, Schedule)],
+        available: NaiveDate,
+    ) -> Timing {
+        if trigger == TriggerType::RopTrigger {
+            return Timing::Reorder(available);
+        }
         let start = self.snapshot.snapshot_date;
         let fence = i64::from(self.policy.planning_time_fence_days);
-        let reorder = trigger == TriggerType::RopTrigger;
-        // The full need is covered only when the last split is available.
-        let mut available = lots[0].1.available_date;
-        let mut on_time = true;
-        for (_, schedule) in lots {
-            if !reorder {
-                on_time &= (schedule.required_release_date - start).num_days() >= fence;
-            }
-            available = available.max(schedule.available_date);
-        }
-        if reorder {
-            Timing::Reorder(available)
-        } else if on_time {
+        if lots
+            .iter()
+            .all(|(_, schedule)| (schedule.required_release_date - start).num_days() >= fence)
+        {
             Timing::OnTime(available)
         } else {
             Timing::Late(available)
@@ -407,6 +423,18 @@ struct Trigger<'a> {
 }
 
 impl Replenishment<'_> {
+    fn schedule_lots(
+        &self,
+        trigger: TriggerType,
+        day: NaiveDate,
+        quantities: Vec<Decimal>,
+    ) -> Result<ScheduledLots, PlanError> {
+        quantities
+            .into_iter()
+            .map(|quantity| Ok((quantity, self.schedule(trigger, day, quantity)?)))
+            .collect()
+    }
+
     fn schedule(
         &self,
         trigger: TriggerType,
@@ -552,7 +580,12 @@ impl Routes<'_> {
 }
 
 impl Replenishment<'_> {
-    fn lots(&self, trigger: &Trigger<'_>, pool: &PoolState<'_>) -> Result<Vec<Decimal>, PlanError> {
+    fn lots(
+        &self,
+        trigger: &Trigger<'_>,
+        pool: &PoolState<'_>,
+        chosen: Option<(&Routes<'_>, NaiveDate)>,
+    ) -> Result<Vec<Decimal>, PlanError> {
         let target = trigger.target;
         if trigger.trigger_type == TriggerType::RopTrigger {
             return self.bounds.split(target);
@@ -578,12 +611,11 @@ impl Replenishment<'_> {
                 // through the attainable date, including any pending refill.
                 let mut deficit = target;
                 let mut peak = deficit;
-                let mut receipts = pool
-                    .queue
-                    .iter()
-                    .skip(trigger.counted)
-                    .map(|key| &pool.supplies[key])
-                    .peekable();
+                let supply = pool.queue.iter().map(|key| &pool.supplies[key]);
+                let mut receipts = supply.clone().skip(trigger.counted).peekable();
+                // Stock counted toward a refill is still free for demand in consume.
+                let mut free = supply.map(|s| (s, s.remaining_qty)).peekable();
+                let mut unmet = Decimal::ZERO;
                 for row in trigger.following {
                     if (row.need_date - trigger.day).num_days() >= i64::from(days) {
                         break;
@@ -592,6 +624,41 @@ impl Replenishment<'_> {
                     if !sources.iter().any(|s| s.id == self.source.id) {
                         break;
                     }
+                    let open = pool.open_qty[&row.id];
+                    if let Some((routes, available)) = chosen
+                        && available > row.need_date
+                        && open > Decimal::ZERO
+                    {
+                        // Earlier needs have first claim on receipts through this day.
+                        unmet = qty::checked_add(unmet, open)?;
+                        while let Some((receipt, left)) = free.peek_mut() {
+                            if receipt.netting_date > Some(row.need_date) {
+                                break;
+                            }
+                            if receipt
+                                .last_usable_date
+                                .is_none_or(|last| last >= row.need_date)
+                            {
+                                if *left >= unmet {
+                                    *left = qty::checked_sub(*left, unmet)?;
+                                    unmet = Decimal::ZERO;
+                                    break;
+                                }
+                                unmet = qty::checked_sub(unmet, *left)?;
+                            }
+                            free.next();
+                        }
+                        if unmet > Decimal::ZERO
+                            && available
+                                > routes.attainable_day(
+                                    TriggerType::MrpShortage,
+                                    row.need_date,
+                                    open.min(unmet),
+                                )?
+                        {
+                            break;
+                        }
+                    }
                     // Only demand can raise the peak. Count each receipt once, before
                     // same-day demand, and carry any negative deficit forward as stock.
                     while let Some(receipt) =
@@ -599,7 +666,7 @@ impl Replenishment<'_> {
                     {
                         deficit = qty::checked_sub(deficit, receipt.remaining_qty)?;
                     }
-                    deficit = qty::checked_add(deficit, pool.open_qty[&row.id])?;
+                    deficit = qty::checked_add(deficit, open)?;
                     peak = peak.max(deficit);
                 }
                 // The constant floor shifts the whole window by the same amount.

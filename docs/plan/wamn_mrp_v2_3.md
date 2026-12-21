@@ -700,9 +700,10 @@ lateness against the original need date.
 
 **Source for a new order.** Choose once per need for the quantity still to cover.
 For each source valid on the chosen day, size the lots with its own minimum, maximum and multiple.
-For POQ, work out each source's window first. Use `Replenishment::schedule` for each
-lot with its own quantity, lead time and calendars. The source's available date is the
-latest `available_date` of its lots.
+For POQ, use the period and the source lists to size each candidate before checking
+receipt cutoffs. Use `Replenishment::schedule` for each lot with its own quantity,
+lead time and calendars. The source's available date is the latest `available_date`
+of its lots.
 
 For a shortage or safety stock refill, a source is on time if every lot's
 unfenced `required_release_date` falls on or
@@ -800,22 +801,35 @@ the same on-time check and the same ranking on its refill day.
    * For `planning_method = 'mrp'`, split the target into legal lots. Phase 1 uses `l4l` for the
      remaining shortage. Phase 2 also supports `foq` and `poq`. For `foq`, repeat the complete
      legal split of the fixed quantity until the actual total covers the shortage. For `poq`,
-     use the peak cumulative deficit
+     use the peak cumulative deficit over the needs and receipts in the window
      $\max_{k \in [t, e)} \max(0, \text{Floor}_k + \sum_{j=t}^k D_j - \text{Open}_t - \sum_{j=t}^k R_j)$.
-     Start with $e = t + W$ for each candidate. For each following need in the window,
-     call `sources_for` on its need date. Continue while the candidate is in the list,
-     even if another source would win on that date. Do not choose again within the window.
-     At the first need for which the candidate is absent, set $e$ to that need date.
-     Exclude demand and receipts from that date onward from the POQ lookahead.
+     The period ends at $e = t + W$. For each candidate, take needs in netting order.
+     Call `sources_for` on each following need date. Stop before the first need whose
+     list excludes the candidate. Size and schedule each candidate over its window.
+     Choose the source once.
+
+     Check the window again for the chosen source only. Use the latest available date
+     of its splits from the choice. A lot on time for its first need passes the date
+     check for every later need. If the lot arrives after a need date, count existing
+     free supply through that date in netting order. For any quantity still open,
+     call `attainable_day` as in `consume`. Keep the need if the lot arrives on the
+     cutoff day or earlier. Stop before the first need whose cutoff the lot misses.
+     Keep the needs that already joined, including earlier needs on the same date.
+     If the window shrinks, size and schedule the lots again with the chosen source.
+     Do not repeat the choice or the cutoff check.
      Receipts already matched through the attainable date still reduce the shortage.
      Apply the same rule to POQ safety stock refills.
      Count each receipt once. POQ refill sizing counts stock usable on the check day.
      It misses the loss of unused stock when a lot expires later in the window. This is a known limit.
-   * A later need can still trigger a new lot if the first lot's surplus arrives too late.
-     For example, A takes 15 days and stays valid throughout. B starts on D10 and takes one day.
-     A five-day POQ window includes 2 units on D8 and 3 on D12. Order 5 from A for D15.
-     When netting D12, B can deliver on D12. The 3 surplus units from A miss that cutoff,
-     so order 3 from B for D12.
+   * For example, A takes 15 days and stays valid throughout. B starts on D10 and takes one day.
+     Demand is 2 units on D8 and 3 on D12. The five-day POQ window starts on D8.
+     B can deliver on D12, so the cutoff for the second need is D12. A arrives on D15.
+     Stop before D12. Order 2 from A for D15 and 3 from B for D12, for a total of 5.
+   * **Known limit.** The POQ window counts only existing supply. When lead time
+     depends on quantity, `consume` can use an earlier split of the new lot or
+     another new lot before it computes the cutoff. A smaller open quantity can
+     give `consume` an earlier cutoff than the window used. The planner can then
+     order a second lot. With fixed lead times the cutoff dates agree.
    * Schedule each new make lot with its own quantity, including ROP and safety stock lots.
      Lots for one need can have different release and availability dates.
      Assign the new lots through the latest new availability date until they cover the full shortage.
@@ -1165,6 +1179,10 @@ the same on-time check and the same ranking on its refill day.
 | 134. ROP with a seven-day fence. A has priority 1 and takes 10 days. B has priority 2 and takes 2 days. `row_134_fenced_reorder_uses_the_preferred_source` | Release one lot from A on D7 for D17 availability. |
 | 135. Repeat row 134 with both priorities set to 1. Then set both lead times to 2 days. `row_135_fenced_reorder_breaks_ties_by_availability_then_id` | Choose B for D9 availability. With equal dates, choose the lower source ID even with the sources in reverse order. |
 | 136. Safety stock is below the floor on D0. Use the sources and fence from row 134. `row_136_immediate_refill_uses_the_fastest_source_when_both_are_late` | Neither source is on time. Release one refill from B on D7 for D9 availability. |
+| 137. Five-day POQ. Demand is 2 on D8 and 3 on D12. A takes 15 days and stays valid. B takes one day from D10. `row_137_poq_stops_when_a_faster_source_can_cover_the_later_need` | Stop before D12. Order 2 from A for D15 and 3 from B for D12. Order 5 in total. |
+| 138. Add 1 on D9 to row 137. Set the lead for A to 8, 12 and 13 days in turn. `row_138_poq_keeps_later_needs_through_the_cutoff` | Order one lot of 6 from A on time for D8. Keep all 6 if A arrives on the D12 cutoff. If A arrives on D13, keep only the 3 units for D8 and D9 in that lot. |
+| 139. Five-day POQ refill. Stock is 1 and the floor is 3. Demand is 5 on D4. A takes 5 days. B starts on D3 and takes one day per unit. `row_139_poq_refill_checks_only_the_quantity_left_after_stock` | Stock leaves 4 units open. B can make 4 by D4. Order only the 2 missing units from A for the D5 refill. |
+| 140. Five-day POQ on a daily calendar. One make source takes one day per unit with no fixed lead. The minimum is 6 and the maximum is 10. Demand is 10 on D8 and 2 on D9. `row_140_poq_keeps_both_splits_on_time_for_the_first_need` | Split 12 into two lots of 6. Both are available on D8. Keep both needs in the window. |
 
 Two earlier tests also cover dated sources. `adjacent_dated_routes_are_accepted` accepts a
 change from D90 to D91. `fenced_release_after_expiry_keeps_the_need_date_source` keeps the

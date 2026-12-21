@@ -347,6 +347,112 @@ fn period_keeps_later_needs_while_the_chosen_source_is_valid() -> Result<(), Pla
 }
 
 #[test]
+fn row_137_poq_stops_when_a_faster_source_can_cover_the_later_need() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    let slow = b.buy(&item, 15);
+    let fast = b.buy(&item, 1);
+    b.sale(&item, 2, 8);
+    b.sale(&item, 3, 12);
+    let mut s = b.build();
+    s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[0].period_order_days = Some(5);
+    s.sources[1].effective_date = Some(day(10));
+
+    let orders = plan(&s)?.planned_orders;
+    let lots: Vec<_> = orders
+        .iter()
+        .map(|order| (&order.item_source_id, order.quantity, order.available_date))
+        .collect();
+    assert_eq!(
+        lots,
+        [(&slow, 2.into(), day(15)), (&fast, 3.into(), day(12))]
+    );
+    Ok(())
+}
+
+#[test]
+fn row_139_poq_refill_checks_only_the_quantity_left_after_stock() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("pump");
+    let slow = b.buy(&item, 5);
+    let bom = b.bom(&item);
+    b.make(&item, &bom, 1);
+    b.free_stock(&item, 1);
+    b.sale(&item, 5, 4);
+    let mut s = b.build();
+    s.policies[0].safety_stock_qty = 3.into();
+    s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[0].period_order_days = Some(5);
+    s.sources[1].effective_date = Some(day(3));
+    s.sources[1].lead_time_fixed_days = Some(0.into());
+    s.sources[1].lead_time_per_unit_days = Some(1.into());
+
+    // Four units can be made by D4. The D5 refill covers only the gap in stock.
+    let refill = &plan(&s)?.planned_orders[0];
+    assert_eq!(refill.trigger_type, TriggerType::SafetyStockRefill);
+    assert_eq!(refill.item_source_id, slow);
+    assert_eq!(refill.quantity, 2.into());
+    Ok(())
+}
+
+#[test]
+fn row_138_poq_keeps_later_needs_through_the_cutoff() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    let first = b.buy(&item, 8);
+    b.buy(&item, 1);
+    b.sale(&item, 2, 8);
+    b.sale(&item, 1, 9);
+    b.sale(&item, 3, 12);
+    let mut s = b.build();
+    s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[0].period_order_days = Some(5);
+    s.sources[1].effective_date = Some(day(10));
+
+    for (lead, available) in [(8, day(8)), (12, day(12))] {
+        s.sources[0].lead_time_days = lead;
+        let orders = plan(&s)?.planned_orders;
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].item_source_id, first);
+        assert_eq!(orders[0].quantity, 6.into());
+        assert_eq!(orders[0].available_date, available);
+    }
+
+    // One day past the D12 cutoff, only D9 still joins the D8 lot.
+    s.sources[0].lead_time_days = 13;
+    let orders = plan(&s)?.planned_orders;
+    assert_eq!(orders[0].quantity, 3.into());
+    Ok(())
+}
+
+#[test]
+fn row_140_poq_keeps_both_splits_on_time_for_the_first_need() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("pump");
+    let bom = b.bom(&item);
+    b.make(&item, &bom, 1);
+    b.sale(&item, 10, 8);
+    b.sale(&item, 2, 9);
+    let mut s = b.build();
+    s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[0].period_order_days = Some(5);
+    let source = &mut s.sources[0];
+    source.lead_time_fixed_days = Some(0.into());
+    source.lead_time_per_unit_days = Some(1.into());
+    source.min_order_qty = 6.into();
+    source.max_order_qty = Some(10.into());
+
+    let orders = plan(&s)?.planned_orders;
+    let lots: Vec<_> = orders
+        .iter()
+        .map(|order| (order.quantity, order.available_date))
+        .collect();
+    assert_eq!(lots, [(6.into(), day(8)), (6.into(), day(8))]);
+    Ok(())
+}
+
+#[test]
 fn fastest_source_sets_the_cutoff_for_a_late_receipt() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");

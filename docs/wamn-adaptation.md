@@ -151,11 +151,13 @@ The planner cannot recover rows that the caller omits.
   Give it a positive `free_qty` in base units and the same `last_usable_date` across all pools and sites.
   Version 2 snapshots can omit the map when empty. Receipts and planned orders never expire.
 - POQ. A window of W days runs at most through the first need date plus `W - 1` calendar days.
-  For each candidate, stop before the first following need whose list of valid sources
-  excludes that candidate. Apply the gap rule to each list. Do not choose again in the window.
-  Only the POQ lookahead excludes demand and receipts from that date onward.
+  Apply the gap rule to each later need. Stop each candidate's window before the first
+  need that excludes it. Size and schedule each candidate and choose the source once.
+  Check the latest available date of the chosen splits against each later need's cutoff.
+  Stop before the first need that the lot reaches after the cutoff. Keep earlier needs
+  on the same date. Size and schedule the shorter window with the same source.
   Receipts already matched through the attainable date still reduce the shortage.
-  Use the same cutoff for POQ refills. See rows 99, 100, 116 through 118 and 127 in
+  Use the same rule for POQ refills. See rows 99, 100, 116 through 118, 127 and 137 through 140 in
   [the regression suite](plan/wamn_mrp_v2_3.md#5-phased-delivery-sequence--mandatory-regression-suite).
   Refill sizing counts stock on the check day and misses any loss from expiry later in the window.
 - Receipts. Set `SupplyOccurrence.received_qty` in base units. Count each purchase receipt once.

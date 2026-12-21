@@ -7,7 +7,7 @@ Material requirements planning (MRP) determines what to buy, make or move and on
 ## Status
 
 This proof of concept (POC) implements Phase 1 and Phase 2 of the [MRP document](docs/plan/wamn_mrp_v2_3.md). Phase 3 and WASM fall outside its scope. PostgreSQL tables stand in for the [WAMN base catalog](docs/plan/wamn_schema_v0_101.md).
-The MRP [regression suite](#regression-suite) covers 136 numbered scenarios and the fixes from the first external review and its follow-up.
+The MRP [regression suite](#regression-suite) covers 140 numbered scenarios and the fixes from the first external review and its follow-up.
 Milestone 3 adds [production scheduling](docs/plan/wamn_sched_v0_8.md) with PostgreSQL and the [wamn-sched command](#the-wamn-sched-command).
 
 ## Quick start
@@ -347,10 +347,12 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Forecast boundaries. Older buckets and sales beyond the calculation cutoff can affect matching. Extraction withholds reserved supply for those later sales, and the planner creates no requirements for them.
 - Fixed order quantity (FOQ). The engine repeats the legal split of one fixed quantity until supply covers the shortage. Later demand can use the surplus.
 - Period order quantity (POQ). The engine sizes the order for the largest cumulative deficit within the period starting on the need date. Each eligible receipt counts once.
-  The planner compares sources at the first need. For each later need, it checks the
-  list of valid sources after applying the gap rule. It does not choose again within the window.
-  Each candidate's window stops before the first need that excludes that source.
-  The POQ lookahead excludes demand and receipts from that date onward.
+  Each source's window stops before the first need whose source list excludes it
+  after the gap rule. The planner sizes and schedules these lots and chooses one source.
+  It then checks the latest available date of the chosen splits against the cutoff
+  for each later need. It stops before the first need that the lot reaches too late.
+  Earlier needs on the same date stay in the lot. The planner sizes and schedules
+  the shorter window with the same source.
   Receipts already matched through the attainable date still reduce the shortage.
 - Reorder point (ROP). This threshold triggers one common pool decision after hard allocations and before free supply assignment. Inventory position equals free stock plus dependable open supply minus remaining demand due through Day 0.
   Free stock includes all lot lines usable on Day 0. Source selection starts on Day 0.
@@ -401,7 +403,7 @@ These groups cover the first external review and the final corrections.
 - Run control. `publish` covers timezone changes and lock loss. `control` covers snapshot files after an uncertain commit. Four documentation tests in `run.rs` make sure that production callers cannot compile code that bypasses `run()`.
 - Schema. `schema_sites`, `schema_order_types` and `schema_mrp` cover site references, frozen order fields, immediate foreign keys and output insert guards.
 
-The table below covers the first 29 scenarios. [Section 5 of the MRP document](docs/plan/wamn_mrp_v2_3.md#5-phased-delivery-sequence--mandatory-regression-suite) names the tests for receipt advice in rows 30 to 57, lot stock in rows 58 to 85, dated sources in rows 86 to 118 and source priority in rows 119 to 136.
+The table below covers the first 29 scenarios. [Section 5 of the MRP document](docs/plan/wamn_mrp_v2_3.md#5-phased-delivery-sequence--mandatory-regression-suite) names the tests for receipt advice in rows 30 to 57, lot stock in rows 58 to 85, dated sources in rows 86 to 118 and source priority in rows 119 to 140.
 Tests for the first 29 scenarios use `row_NN_` names.
 Each cell names one representative test in [mrp-core](crates/mrp-core/tests/) or [wamn-mrp](crates/wamn-mrp/tests/). A dash means that crate has no named test for the row.
 
@@ -673,7 +675,7 @@ The MRP document or an explicit user decision sets these rules.
 | 36a | Run control | Successful simulations use `completed`, and all sites share one database timezone. Release statuses cannot mean both open and closed. | dates, coverage |
 | 37 | Snapshot firming | Under v2.3, firming uses the published snapshot without revalidating live demand. Cancellation after publication does not prevent a planner from firming the order, and the next run reflects the change. | firm planned orders |
 | 38a | Unsupported policies | During Phase 2 development, the engine had to reject active policies that required unavailable features. The error named the item, site and policy. | none |
-| 39a | Period lots | POQ covers the peak cumulative deficit and counts each eligible receipt once. Each candidate's window stops before the first need whose source list excludes it. | quantities |
+| 39a | Period lots | POQ covers the peak cumulative deficit and counts each eligible receipt once. Check source lists before the choice. Then stop the chosen window before the first need whose cutoff the lot misses. | quantities |
 | 39b | Fixed lots | FOQ repeats the complete legal split until its actual cumulative quantity covers the shortage. If a target of ten yields two legal lots of six, one repetition covers eleven. | quantities |
 | 40 | Forecast window | A sale on `s` consumes `[s - back, s + fwd]` backward from `s`, then forward, nearest first in each direction. Section 5 rows 20 and 21 govern. | quantities, dates |
 | 41 | Residual forecast | Eligible positive residual forecasts in the common pool keep their original dates and ordinary late reporting. Matching history outside the demand window, zero residuals, project forecasts and fulfilled sales create no requirements. | quantities, dates |
@@ -728,8 +730,9 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 - Scrap exhaustion. An order calls for 10 outputs and 11 gross input units. After the plant builds 5 outputs and consumes all 11 input units, the remaining 5 outputs show zero input demand. If the job needs more material, record it on the work order.
 - The lot splitter rejects more than 10,000 lots per split.
 - POQ refill sizing counts free stock on the check day. It misses the loss of unused units when a lot expires later in the window.
-- A POQ lot can include a later need even when its surplus will arrive too late. If another
-  source can deliver sooner for that need, the planner can order those units again.
+- The POQ window counts only existing supply. With a lead time per unit, an earlier
+  split of the new lot can reduce the open quantity and move the cutoff earlier
+  during netting. The planner can then order a second lot.
 - Extreme conversion rates. A whole reservation can convert exactly even though one part cannot. If either part needs rounding, the posting names the allocation line and rolls back. For example, a rate of `1.0000000000000000000000000001` prevents a withdrawal of `0.1` base units from one reserved unit.
 - Decimal limits in the stand-in postings. Both the quantity and the rate determine how many digits the product needs. A large quantity times a rate with eleven decimal places can exceed the precision of `rust_decimal`. For example, `999999999999.999999 * 0.99999999999 = 999999999989.99999900000000001`. The posting rejects this inexact conversion. An intermediate balance can exceed the limit despite a representable total. The order of withdrawals can affect success, and a later extraction can reject a posted balance. WAMN replaces the stand-in postings.
 - PostgreSQL rounds excess fractional digits on assignment to `numeric(18, 6)`. Before writing, the persistence layer of `wamn-mrp` rejects any planning result with a quantity that the type cannot store exactly.
