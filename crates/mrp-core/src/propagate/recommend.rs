@@ -273,14 +273,15 @@ fn classify(
                     ActionType::ExcessWithinHorizon,
                     excess,
                     if let Some(margin) = margin
-                        && excess < balance.quantity
+                        && (margin.protects_reorder_level || excess < balance.quantity)
                     {
-                        let policy = match margin.policy {
-                            SafetyStockPolicy::Soft => "soft",
-                            SafetyStockPolicy::Hard => "hard",
+                        let floor = match (margin.protects_reorder_level, margin.policy) {
+                            (true, _) => "reorder level",
+                            (false, SafetyStockPolicy::Soft) => "soft safety stock floor",
+                            (false, SafetyStockPolicy::Hard) => "hard safety stock floor",
                         };
                         format!(
-                            "Of the unassigned units for item {item}, {excess} exceed the {policy} safety stock floor."
+                            "Of the unassigned units for item {item}, {excess} exceed the {floor}."
                         )
                     } else {
                         format!("The receipt for item {item} has {excess} unassigned units.")

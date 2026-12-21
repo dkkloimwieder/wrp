@@ -7,10 +7,11 @@ use chrono::{Days, NaiveDate};
 use rust_decimal::Decimal;
 
 use crate::{
-    BomComponentLine, DemandRef, EnabledSupply, ExtKey, ItemPlanningPolicy, ItemSource, PlanError,
-    PlannedOrderId, PlanningMethod, PlanningResult, PlanningSnapshot, PoolNodeKey, ReqId,
-    Requirement, SafetyStockPolicy, SupplyOccurrence, SupplyRef,
+    BomComponentLine, DemandRef, EnabledSupply, ExtKey, ItemPlanningPolicy, ItemSource,
+    LotSizingRule, PlanError, PlannedOrderId, PlanningMethod, PlanningResult, PlanningSnapshot,
+    PoolNodeKey, ReqId, Requirement, SafetyStockPolicy, SupplyOccurrence, SupplyRef, error,
     graph::{self, SourcingGraph},
+    qty,
     schedule::CalendarIndex,
 };
 
@@ -108,14 +109,36 @@ pub(crate) struct UnassignedReceipt<'a> {
     pub(crate) after_actions: usize,
 }
 
-/// Ordinary free supply includes soft assignments until their need date.
+/// Common pool thresholds and balances for projection after netting.
+///
+/// Hard shortages use safety stock alone. Receipt advice uses the higher
+/// of safety stock and the reorder level, even when safety stock is zero.
 #[derive(Debug)]
 pub(crate) struct SafetyFloor {
     pub(crate) node: PoolNodeKey,
     pub(crate) policy: SafetyStockPolicy,
-    pub(crate) quantity: Decimal,
+    pub(crate) safety_stock_qty: Decimal,
+    pub(crate) protected_qty: Decimal,
     pub(crate) requirements: Range<usize>,
     pub(crate) unassigned: Vec<(SupplyRef, Decimal)>,
+}
+
+// Receipt advice protects the order level even when no reorder was triggered.
+fn protected_qty(policy: &ItemPlanningPolicy) -> Result<Decimal, PlanError> {
+    if policy.planning_method != PlanningMethod::Rop {
+        return Ok(policy.safety_stock_qty);
+    }
+    let level = match (
+        policy.lot_sizing_rule,
+        policy.reorder_point_qty,
+        policy.fixed_order_qty,
+        policy.max_stock_qty,
+    ) {
+        (LotSizingRule::Foq, Some(point), Some(fixed), _) => qty::checked_add(point, fixed)?,
+        (LotSizingRule::MinMax, _, _, Some(max)) => max,
+        _ => return Err(error::invalid_snapshot("reorder level", &policy.item_id)),
+    };
+    Ok(level.max(policy.safety_stock_qty))
 }
 
 /// Nets a validated snapshot in graph order, then pool order within each node.
@@ -145,16 +168,13 @@ pub(crate) fn run<'a>(
             );
             continue;
         };
-        // Zero inventory can trigger a reorder or refill without any input rows.
-        let plan_stock = policy.replenishes_stock()
-            && (policy.planning_method == PlanningMethod::Rop
-                || policy.safety_stock_qty > Decimal::ZERO);
-        // Engineering holds block new orders but leave the safety floor in force.
+        // Engineering holds block new orders but leave the common floor in force.
         let protect_floor = !policy.phantom
             && policy.planning_method != PlanningMethod::None
-            && policy.safety_stock_qty > Decimal::ZERO;
-        let evaluate_stock = plan_stock || protect_floor;
-        if evaluate_stock {
+            && (policy.planning_method == PlanningMethod::Rop
+                || policy.safety_stock_qty > Decimal::ZERO);
+        if protect_floor {
+            // Zero inventory can trigger a reorder or refill without any input rows.
             pools.entry(snapshot.common_pool_id.clone()).or_default();
         }
         if pools.is_empty() {
@@ -170,7 +190,7 @@ pub(crate) fn run<'a>(
             let requirements = plan.prepare_pool(&mut pool, policy)?;
             let first_order = plan.result.planned_orders.len();
             let common =
-                (evaluate_stock && pool_id == snapshot.common_pool_id).then(|| PoolNodeKey {
+                (protect_floor && pool_id == snapshot.common_pool_id).then(|| PoolNodeKey {
                     item_id: node.item_id.clone(),
                     site_location_id: node.site_location_id.clone(),
                     demand_pool_id: pool_id,
@@ -198,11 +218,12 @@ pub(crate) fn run<'a>(
                 let new_orders = first_order..plan.result.planned_orders.len();
                 explode::run(&mut plan, &pool, new_orders, &catalog, &graph.nodes[node])?;
             }
-            if protect_floor && let Some(node) = common {
+            if let Some(node) = common {
                 safety_floors.push(SafetyFloor {
                     node,
                     policy: policy.safety_stock_policy,
-                    quantity: policy.safety_stock_qty,
+                    safety_stock_qty: policy.safety_stock_qty,
+                    protected_qty: protected_qty(policy)?,
                     requirements: requirements.clone(),
                     unassigned: pool
                         .queue

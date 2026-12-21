@@ -1,4 +1,4 @@
-//! Protect safety stock and report hard floor breaches using settled dates.
+//! Protect safety stock and reorder levels using settled dates.
 
 use std::collections::BTreeMap;
 
@@ -11,10 +11,11 @@ use crate::{
     PlanningSnapshot, ReqId, SafetyStockPolicy, SupplyRef, net::SafetyFloor, qty,
 };
 
-/// Free stock above the safety floor after each day's needs.
+/// Free stock above the protected quantity after each day's needs.
 #[derive(Debug)]
 pub(super) struct Margin {
     pub(super) policy: SafetyStockPolicy,
+    pub(super) protects_reorder_level: bool,
     pub(super) by_date: BTreeMap<NaiveDate, Decimal>,
 }
 
@@ -67,17 +68,17 @@ pub(super) fn report(
     for (&date, change) in &mut changes {
         free = qty::checked_add(free, *change)?;
         let decreased = *change < Decimal::ZERO;
-        *change = qty::checked_sub(free, floor.quantity)?;
+        *change = qty::checked_sub(free, floor.protected_qty)?;
         if floor.policy == SafetyStockPolicy::Soft {
             continue;
         }
-        if free >= floor.quantity {
+        if free >= floor.safety_stock_qty {
             for message in &mut result.actions[pending..] {
                 message.suggested_date = Some(date);
             }
             pending = result.actions.len();
         } else if date == snapshot_date || decreased {
-            let gap = qty::checked_sub(floor.quantity, free)?;
+            let gap = qty::checked_sub(floor.safety_stock_qty, free)?;
             result.actions.push(ActionMessage {
                 node: floor.node.clone(),
                 target: ActionTarget::ItemSitePool,
@@ -92,6 +93,7 @@ pub(super) fn report(
     }
     Ok(Margin {
         policy: floor.policy,
+        protects_reorder_level: floor.protected_qty > floor.safety_stock_qty,
         by_date: changes,
     })
 }

@@ -1063,11 +1063,13 @@ fn row_22_rop_at_the_point_orders_one_fixed_lot_once() -> Result<(), PlanError> 
     assert_pegs(&result, row, &[(&stock, 2, OnHand, None)]);
     let assigned: Decimal = result.peggings.iter().map(|p| p.pegged_qty).sum();
     assert_eq!(assigned, row.required_qty);
-    let excess: Decimal = result
-        .actions_by_type(ActionType::ExcessWithinHorizon)
-        .filter_map(|a| a.scheduled_qty)
-        .sum();
-    assert_eq!(excess, Decimal::from(4));
+    // A1 protects stock up to the order level of 16 (10 + 6).
+    assert_eq!(
+        result
+            .actions_by_type(ActionType::ExcessWithinHorizon)
+            .count(),
+        0
+    );
 
     // IP 11 is above the point. Back at IP 10, firming adds six open units.
     snapshot.opening_stock[0].free_qty = 9.into();
