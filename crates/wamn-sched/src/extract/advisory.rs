@@ -9,7 +9,11 @@ use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use super::{Clock, Extracted, Faults, operations::Routes};
-use crate::{Error, convert::key, error};
+use crate::{
+    Error,
+    convert::{joined_key, key},
+    error,
+};
 
 #[derive(sqlx::FromRow)]
 struct Advisory {
@@ -42,22 +46,25 @@ pub(super) async fn load(
     data: &mut Extracted,
 ) -> Result<(), Error> {
     // Rank splits separately so fail_fast still decodes headers in the original order.
+    // MRP assigns planned UUIDv7s in run-local order. Firming preserves both
+    // origin IDs even when the original run is later removed.
     let rows = sqlx::query_as::<_, Advisory>(
         "WITH advisory AS (
              SELECT 'firm_planned_order' AS order_type, id, item_id, site_location_id, demand_pool_id,
-                    release_date, receipt_date, quantity, bom_revision_id,
+                    release_date, receipt_date, quantity, bom_revision_id, origin_run_id, origin_planned_order_id,
                     (SELECT p.split_index FROM mrp_planned_order p
                      WHERE p.mrp_run_id = f.origin_run_id AND p.id = f.origin_planned_order_id) AS split_index
              FROM mrp_firm_planned_order f WHERE status = 'firmed' AND order_type = 'work'
              UNION ALL
              SELECT 'planned', id, item_id, site_location_id, demand_pool_id,
-                    release_date, receipt_date, quantity, bom_revision_id, split_index
+                    release_date, receipt_date, quantity, bom_revision_id, mrp_run_id, id, split_index
              FROM mrp_planned_order p
              WHERE mrp_run_id = $1 AND order_type = 'work'
                AND NOT EXISTS (SELECT 1 FROM mrp_firm_planned_order c
                                WHERE c.origin_run_id = p.mrp_run_id AND c.origin_planned_order_id = p.id)
          ), headers AS (
              SELECT order_type, id, item_id, site_location_id, demand_pool_id, bom_revision_id, split_index,
+                    origin_run_id, origin_planned_order_id,
                     CASE WHEN $3 OR isfinite(release_date) THEN release_date END AS release_date,
                     CASE WHEN $3 OR isfinite(receipt_date) THEN receipt_date END AS receipt_date,
                     CASE WHEN $3 OR abs(quantity) < 'Infinity' THEN quantity END AS quantity,
@@ -68,13 +75,14 @@ pub(super) async fn load(
          SELECT a.*, i.number AS item_number, l.number AS site_number, p.number AS pool_number,
                 b.number AS bom_number,
                 row_number() OVER (
-                    PARTITION BY a.order_type, i.number || '/' || l.number || '/' || p.number,
+                    PARTITION BY a.order_type, i.number, l.number, p.number,
                                  a.raw_release_date, a.raw_receipt_date, a.raw_quantity
-                    ORDER BY a.split_index, a.id
+                    ORDER BY a.split_index, origin.admission_seq, a.origin_run_id, a.origin_planned_order_id
                 ) AS occurrence,
                 a.release_date::timestamp AT TIME ZONE $2::text AS earliest_start_at,
                 a.receipt_date::timestamp AT TIME ZONE $2::text AS due_at
          FROM headers a JOIN item i ON i.id = a.item_id
+         LEFT JOIN mrp_run origin ON origin.id = a.origin_run_id
          JOIN bom_revision r ON r.id = a.bom_revision_id
          JOIN bom b ON b.id = r.bom_id
          JOIN location l ON l.id = a.site_location_id
@@ -137,10 +145,15 @@ pub(super) async fn load(
             .quantity
             .map(|q| q.normalize().to_string())
             .unwrap_or_else(|| invalid("quantity", row.raw_quantity, "quantity"));
-        let mut durable_key = format!(
-            "{}:{}/{}/{}/{release_date}/{receipt_date}/{quantity_text}",
-            row.order_type, row.item_number, row.site_number, row.pool_number
-        );
+        let parts = joined_key(&[
+            &row.item_number,
+            &row.site_number,
+            &row.pool_number,
+            &release_date,
+            &receipt_date,
+            &quantity_text,
+        ]);
+        let mut durable_key = format!("{}:{parts}", row.order_type);
         if row.occurrence > 1 {
             durable_key = format!("{durable_key}#{}", row.occurrence);
         }

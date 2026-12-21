@@ -3,7 +3,7 @@ mod common;
 use chrono::{DateTime, TimeDelta, Utc};
 use common::{Fixture, SchedFixture, at};
 use rust_decimal::Decimal;
-use sched_core::{ExtKey, OrderRef, RunDuration, SchedTime};
+use sched_core::{ExtKey, MaterialConstraintMode, OrderRef, RunDuration, SchedTime, schedule};
 use sqlx::PgPool;
 use uuid::Uuid;
 use wamn_sched::{ExtractOptions, RunOptions, RunType, extract, run};
@@ -287,6 +287,114 @@ async fn split_keys_follow_split_index_after_swapping_ids(pool: PgPool) -> TestR
                 .await?;
         }
     }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn swapping_firm_ids_keeps_each_assembly_and_its_component_on_schedule(
+    pool: PgPool,
+) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let s = SchedFixture { base: &f };
+    let calendar = s.calendar("shift").await?;
+    s.exception(calendar, at(0), at(4), true).await?;
+    s.resource("machine", calendar, "work_center", Some(f.site.work_center))
+        .await?;
+    let part = f.item("part").await?;
+    f.make(part, f.bom("route", part).await?, 1).await?;
+    let product = f.item("product").await?;
+    f.make(product, f.bom("assembly", product).await?, 1)
+        .await?;
+    for name in ["A", "B"] {
+        let assembly = f.work_order(name, product, 1, 0, 1, 2).await?;
+        f.work_order_input(assembly, 1, part, 1, 0, 0).await?;
+    }
+    let mrp = wamn_mrp::run(
+        &pool,
+        &wamn_mrp::RunOptions {
+            extract: wamn_mrp::ExtractOptions::new(at(0)),
+            run_type: wamn_mrp::RunType::Authoritative,
+            snapshot_uri: None,
+        },
+    )
+    .await?;
+    let orders: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1 AND item_id = $2
+         AND quantity = 1 AND split_index = 1 ORDER BY id",
+    )
+    .bind(mrp.run_id)
+    .bind(part)
+    .fetch_all(&pool)
+    .await?;
+    let [first, second] = orders.as_slice() else {
+        return Err("expected two identical component orders".into());
+    };
+    sqlx::raw_sql(
+        "UPDATE bom_operation SET run_rate = 1; UPDATE work_order_operation SET run_rate = 1",
+    )
+    .execute(&pool)
+    .await?;
+    let options = ExtractOptions {
+        mrp_run_id: Some(mrp.run_id),
+        material_mode: MaterialConstraintMode::On,
+        ..s.options()
+    };
+    let placements = async || -> anyhow::Result<_> {
+        let snap = extract(&pool, &options).await?.snapshot;
+        assert_eq!(snap.precedence_edges.len(), 2);
+        let result = schedule(&snap)?;
+        let mut times = std::collections::BTreeMap::new();
+        for edge in &snap.precedence_edges {
+            let pair = [&edge.predecessor, &edge.successor].map(|key| {
+                result
+                    .operations
+                    .iter()
+                    .find(|op| &op.op_key == key)
+                    .and_then(|op| op.scheduled_start_at.zip(op.scheduled_end_at))
+            });
+            assert!(pair.iter().all(Option::is_some));
+            times.insert(edge.successor.clone(), pair);
+        }
+        Ok(times)
+    };
+    let before_firming = placements().await?;
+    let a = wamn_mrp::firm_planned_order(&pool, *first).await?.id;
+    let b = wamn_mrp::firm_planned_order(&pool, *second).await?.id;
+    assert_eq!(placements().await?, before_firming);
+
+    for (old, new) in [(a, Uuid::nil()), (b, a), (Uuid::nil(), b)] {
+        sqlx::query("UPDATE mrp_firm_planned_order SET id = $2 WHERE id = $1")
+            .bind(old)
+            .bind(new)
+            .execute(&pool)
+            .await?;
+    }
+    assert_eq!(placements().await?, before_firming);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn slashes_in_item_and_pool_numbers_start_separate_occurrences(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let mut options = SchedFixture { base: &f }.options();
+    options.mrp_run_id = Some(splits(&f).await?);
+    sqlx::query("UPDATE mrp_planned_order SET demand_pool_id = $1 WHERE split_index = 1")
+        .bind(f.project_pool("site/COMMON").await?)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE mrp_planned_order SET item_id = $1 WHERE split_index = 2")
+        .bind(f.item("part/test-site").await?)
+        .execute(&pool)
+        .await?;
+    let orders = extract(&pool, &options).await?.snapshot.orders;
+    let keys: Vec<_> = orders.iter().map(|o| o.durable_key.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            r"planned:test-part/test-site/test-site\/COMMON/2026-01-05/2026-01-06/2",
+            r"planned:test-part\/test-site/test-site/COMMON/2026-01-05/2026-01-06/2",
+        ]
+    );
     Ok(())
 }
 

@@ -10,7 +10,11 @@ use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use super::Clock;
-use crate::{Error, convert::key, error};
+use crate::{
+    Error,
+    convert::{joined_key, key},
+    error,
+};
 
 pub(super) async fn load(
     db: &mut PgConnection,
@@ -20,7 +24,7 @@ pub(super) async fn load(
     let mut centers = BTreeMap::new();
     let mut inactive = false;
     let rows = sqlx::query(
-        "SELECT r.id, r.site_location_id, l.number || '/' || r.code AS durable_key,
+        "SELECT r.id, r.site_location_id, l.number AS site_number, r.code,
                 r.resource_type, r.work_center_id, r.efficiency_factor, r.active,
                 c.id AS calendar_id, c.active AS calendar_active
          FROM sched_resource r JOIN location l ON l.id = r.site_location_id
@@ -30,7 +34,7 @@ pub(super) async fn load(
     .await?;
     for row in rows {
         let id = key(row.try_get("id")?);
-        let durable_key: String = row.try_get("durable_key")?;
+        let durable_key = joined_key(&[row.try_get("site_number")?, row.try_get("code")?]);
         let calendar_id = if !row.try_get::<bool, _>("active")? {
             inactive = true;
             ExtKey("inactive".into())
@@ -72,7 +76,7 @@ pub(super) async fn load(
 
     // Groups replace individual resources for the same work center.
     let rows = sqlx::query(
-        "SELECT g.id, g.site_location_id, g.work_center_id, l.number || '/' || g.code AS durable_key,
+        "SELECT g.id, g.site_location_id, g.work_center_id, l.number AS site_number, g.code,
                 ARRAY(SELECT r.id FROM sched_resource_group_member m
                       JOIN sched_resource r ON r.id = m.resource_id
                       WHERE m.group_id = g.id AND r.active ORDER BY r.id) AS members
@@ -94,7 +98,7 @@ pub(super) async fn load(
         let members: Vec<Uuid> = row.try_get("members")?;
         snapshot.resource_groups.push(ResourceGroup {
             id,
-            durable_key: row.try_get("durable_key")?,
+            durable_key: joined_key(&[row.try_get("site_number")?, row.try_get("code")?]),
             site_location_id: key(row.try_get("site_location_id")?),
             member_resource_ids: members.into_iter().map(key).collect(),
         });

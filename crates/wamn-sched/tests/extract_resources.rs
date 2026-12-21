@@ -9,6 +9,39 @@ use wamn_sched::extract;
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn resource_keys_distinguish_slashes_in_sites_and_codes(pool: PgPool) -> TestResult {
+    let first = Fixture::new(pool.clone()).await?;
+    let second = Fixture::named(pool.clone(), "second").await?;
+    let s = SchedFixture { base: &first };
+    let calendar = s.calendar("shift").await?;
+    for (site, number, code) in [(&first, "A/B", "C"), (&second, "A", "B/C")] {
+        sqlx::query("UPDATE location SET number = $1 WHERE id = $2")
+            .bind(number)
+            .bind(site.site.id)
+            .execute(&pool)
+            .await?;
+        let fixture = SchedFixture { base: site };
+        fixture.resource(code, calendar, "other", None).await?;
+        fixture.group(&format!(r"{code}\group"), None).await?;
+    }
+    let snapshot = extract(&pool, &s.options()).await?.snapshot;
+    sched_core::schedule(&snapshot)?;
+    let resources: Vec<_> = snapshot
+        .resources
+        .iter()
+        .map(|r| r.durable_key.as_str())
+        .collect();
+    let groups: Vec<_> = snapshot
+        .resource_groups
+        .iter()
+        .map(|g| g.durable_key.as_str())
+        .collect();
+    assert_eq!(resources, [r"A\/B/C", r"A/B\/C"]);
+    assert_eq!(groups, [r"A\/B/C\\group", r"A/B\/C\\group"]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn inactive_resources_have_no_capacity_or_membership(pool: PgPool) -> TestResult {
     let f = Fixture::new(pool.clone()).await?;
     let s = SchedFixture { base: &f };

@@ -53,6 +53,23 @@ pub(crate) fn key(id: Uuid) -> ExtKey {
     ExtKey(id.to_string())
 }
 
+/// Joins durable key parts, escaping literal backslashes and separators.
+pub(crate) fn joined_key(parts: &[&str]) -> String {
+    let mut key = String::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            key.push('/');
+        }
+        for ch in part.chars() {
+            if matches!(ch, '\\' | '/') {
+                key.push('\\');
+            }
+            key.push(ch);
+        }
+    }
+    key
+}
+
 pub(crate) fn uuid(key: &ExtKey) -> Result<Uuid, Error> {
     Uuid::parse_str(&key.0)
         .map_err(|_| error::invalid_result(format!("expected a UUID for external key {:?}", key.0)))
