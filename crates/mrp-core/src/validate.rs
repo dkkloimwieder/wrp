@@ -241,6 +241,16 @@ fn validate_policy(key: &NodeKey, p: &ItemPlanningPolicy) -> Result<(), PlanErro
 }
 
 fn validate_source(s: &ItemSource, calendars: &CalendarIndex<'_>) -> Result<(), PlanError> {
+    let valid_estimate = match (s.lead_time_fixed_days, s.lead_time_per_unit_days) {
+        (None, None) => true,
+        (Some(fixed), Some(per_unit)) => {
+            s.source_type == SourceType::Make && fixed >= Decimal::ZERO && per_unit >= Decimal::ZERO
+        }
+        _ => false,
+    };
+    if !valid_estimate {
+        return Err(error::invalid_snapshot("lead time estimate", &s.id));
+    }
     if s.expiration_date
         .zip(s.effective_date)
         .is_some_and(|(end, start)| end < start)

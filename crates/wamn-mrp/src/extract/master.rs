@@ -7,6 +7,7 @@ use mrp_core::{
     BomComponentLine, BomRevisionDef, CalendarDef, ExtKey, ItemPlanningPolicy, ItemSource,
     LotSizingRule, PlanningMethod, PlanningSnapshot, SafetyStockPolicy, SiteDef, SourceType,
 };
+use rust_decimal::Decimal;
 use sqlx::{PgConnection, Row, postgres::PgRow};
 use uuid::Uuid;
 
@@ -184,6 +185,8 @@ async fn sources(db: &mut PgConnection, timezone: &str) -> Result<Vec<ItemSource
                 effective_date: row.try_get("effective_date")?,
                 expiration_date: row.try_get("expiration_date")?,
                 lead_time_days: days("lead_time_days", row.try_get("lead_time_days")?)?,
+                lead_time_fixed_days: None,
+                lead_time_per_unit_days: None,
                 min_order_qty: row.try_get("min_order_qty")?,
                 max_order_qty: row.try_get("max_order_qty")?,
                 order_multiple: row.try_get("order_multiple")?,
@@ -295,17 +298,135 @@ pub(super) async fn load_routes(
         snapshot.sources.extend(unresolved);
         snapshot.sources.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     }
-    let mut selected = BTreeSet::new();
+    let mut selected = BTreeMap::new();
     for source in &mut snapshot.sources {
         source.bom_revision_id = candidates
             .get(&source.id)
             .and_then(|rows| select(rows, start, snapshot.calc_horizon_date))
-            .map(|r| key(r.id));
-        if let Some(id) = &source.bom_revision_id {
-            selected.insert(id.clone());
+            .map(|r| {
+                let id = key(r.id);
+                selected.insert(id.clone(), r.id);
+                id
+            });
+    }
+    snapshot.boms.retain(|r| selected.contains_key(&r.id));
+    if !selected.is_empty() {
+        load_durations(db, selected.into_values().collect(), &mut snapshot.sources).await?;
+    }
+    Ok(())
+}
+
+// Count wall-clock seconds on a repeating week. Intersect the current and
+// preceding week's shifts with [0, 604800) before merging all calendars.
+async fn weekly_seconds(
+    db: &mut PgConnection,
+    centers: Vec<Uuid>,
+) -> Result<BTreeMap<Uuid, Decimal>, Error> {
+    let rows = sqlx::query_as::<_, (Uuid, Decimal)>(
+        "WITH shifts AS (
+             SELECT a.work_center_id,
+                    w.weekday * 86400 + extract(epoch FROM w.start_time) AS start_s,
+                    coalesce(w.duration_s, extract(epoch FROM w.end_time - w.start_time)
+                             + (w.end_time <= w.start_time)::int * 86400) AS length_s
+             FROM work_center_shift_calendar a
+             JOIN shift_calendar c ON c.id = a.shift_calendar_id AND c.active
+             LEFT JOIN shift_calendar_window w ON w.shift_calendar_id = c.id
+             WHERE a.work_center_id = ANY($1)
+         ), hours AS (
+             SELECT work_center_id,
+                    range_agg(numrange(start_s - delta, start_s + length_s - delta)
+                              * numrange(0, 604800)) FILTER (WHERE start_s IS NOT NULL) AS spans
+             FROM shifts CROSS JOIN (VALUES (0), (604800)) weeks(delta)
+             GROUP BY work_center_id
+         )
+         SELECT work_center_id, coalesce(sum(upper(span) - lower(span)), 0)
+         FROM hours LEFT JOIN LATERAL unnest(spans) span ON true
+         GROUP BY work_center_id",
+    )
+    .bind(centers)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+#[derive(sqlx::FromRow)]
+struct Operation {
+    bom_revision_id: Uuid,
+    number: String,
+    work_center_id: Uuid,
+    workday_mask: i16,
+    rate: Option<Decimal>,
+    setup: Option<Decimal>,
+}
+
+async fn load_durations(
+    db: &mut PgConnection,
+    revisions: Vec<Uuid>,
+    sources: &mut [ItemSource],
+) -> Result<(), Error> {
+    // A missing rate disables the whole revision before any input checks.
+    // Each selected revision belongs to the producing site of its sources.
+    // Turn invalid numbers into NULL so even non-finite values can be
+    // reported with the operation number before decimal conversion.
+    let rows = sqlx::query_as::<_, Operation>(
+        "WITH operations AS (
+             SELECT o.bom_revision_id, o.line_number, o.number, o.work_center_id,
+                    o.run_rate, coalesce(o.setup_time, 0) AS setup_time,
+                    bool_and(o.run_rate IS NOT NULL) OVER (PARTITION BY o.bom_revision_id) AS rated
+             FROM bom_operation o JOIN bom_operation_status s ON s.id = o.status_id
+             WHERE o.bom_revision_id = ANY($1) AND s.code = 'active'
+         )
+         SELECT o.bom_revision_id, o.number, o.work_center_id, c.workday_mask,
+                CASE WHEN o.run_rate > 0 AND o.run_rate < 'Infinity' THEN o.run_rate END AS rate,
+                CASE WHEN o.setup_time >= 0 AND o.setup_time < 'Infinity' THEN o.setup_time END AS setup
+         FROM operations o JOIN bom_revision r ON r.id = o.bom_revision_id
+         JOIN location_calendar lc ON lc.site_location_id = r.site_location_id
+         JOIN calendar c ON c.id = lc.calendar_id AND c.active
+         WHERE o.rated ORDER BY o.bom_revision_id, o.line_number",
+    )
+    .bind(revisions)
+    .fetch_all(&mut *db)
+    .await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let centers: BTreeSet<_> = rows.iter().map(|o| o.work_center_id).collect();
+    let seconds = weekly_seconds(db, centers.into_iter().collect()).await?;
+    let mut estimates = BTreeMap::<_, (Decimal, Decimal)>::new();
+    for op in rows {
+        let invalid = |reason| error::invalid_duration(&op.number, op.work_center_id, reason);
+        let rate = op.rate.ok_or_else(|| invalid("invalid run_rate"))?;
+        let setup = op.setup.ok_or_else(|| invalid("invalid setup_time"))?;
+        let &week = seconds
+            .get(&op.work_center_id)
+            .ok_or_else(|| invalid("no shift calendar"))?;
+        if week.is_zero() {
+            return Err(invalid("zero weekly seconds of work"));
+        }
+        let days = Decimal::from(op.workday_mask.count_ones());
+        let revision = key(op.bom_revision_id);
+        let (fixed, per_unit) = estimates.entry(revision).or_default();
+        // Divide by seconds per site day without rounding the daily capacity.
+        let overflow = || invalid("duration out of range");
+        *fixed = setup
+            .checked_mul(days)
+            .and_then(|n| n.checked_div(week))
+            .and_then(|d| fixed.checked_add(d))
+            .ok_or_else(overflow)?;
+        *per_unit = Decimal::from(3600)
+            .checked_mul(days)
+            .and_then(|n| n.checked_div(rate.checked_mul(week)?))
+            .and_then(|d| per_unit.checked_add(d))
+            .ok_or_else(overflow)?;
+    }
+    for source in sources {
+        if let Some(id) = &source.bom_revision_id
+            && let Some(&(fixed, per_unit)) = estimates.get(id)
+        {
+            source.lead_time_fixed_days = Some(fixed);
+            source.lead_time_per_unit_days = Some(per_unit);
         }
     }
-    snapshot.boms.retain(|r| selected.contains(&r.id));
     Ok(())
 }
 

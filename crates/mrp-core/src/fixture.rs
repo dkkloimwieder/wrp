@@ -185,6 +185,8 @@ impl SnapshotBuilder {
             effective_date: None,
             expiration_date: None,
             lead_time_days,
+            lead_time_fixed_days: None,
+            lead_time_per_unit_days: None,
             min_order_qty: Decimal::ZERO,
             max_order_qty: None,
             order_multiple: None,

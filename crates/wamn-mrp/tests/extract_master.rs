@@ -11,7 +11,7 @@ use mrp_core::{
 use rust_decimal::Decimal;
 use sqlx::PgPool;
 use uuid::Uuid;
-use wamn_mrp::{ExtractOptions, extract};
+use wamn_mrp::{ExtractOptions, RunOptions, RunType, extract, run};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -454,6 +454,169 @@ fn assert_missing_route(s: &PlanningSnapshot) {
     assert_eq!(s.sources[0].bom_revision_id, None);
     assert!(s.boms.is_empty());
     assert!(validate(s).is_err_and(|e| e.is_missing_route()));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn duration_uses_the_union_of_weekly_shifts_per_work_center(pool: PgPool) -> TestResult {
+    make_route(&pool).await?;
+    sqlx::raw_sql(
+        "UPDATE calendar SET workday_mask = 31;
+         INSERT INTO work_center (site_location_id, number, name, type_id, status_id)
+         SELECT site_location_id, n, n, type_id, status_id
+         FROM work_center CROSS JOIN (VALUES ('press'), ('mill')) AS centers(n);
+         UPDATE bom_operation SET setup_time = 900.000009, run_rate = 4;
+         INSERT INTO bom_operation (bom_revision_id, line_number, number, type_id, status_id,
+                                    work_center_id, optional, setup_time, run_rate)
+         SELECT o.bom_revision_id, v.line, v.n, o.type_id, o.status_id,
+                c.id, true, v.setup, v.rate
+         FROM bom_operation o CROSS JOIN (VALUES (20, 'press', NULL, 8),
+                                                  (30, 'mill', 1800, 256)) v(line, n, setup, rate)
+         JOIN work_center c ON c.number = v.n;
+         INSERT INTO shift_calendar (id, code, name)
+         VALUES (uuidv7(), 'shared', 'Shared'), (uuidv7(), 'extra', 'Extra');
+         INSERT INTO work_center_shift_calendar
+         SELECT c.id, s.id FROM work_center c CROSS JOIN shift_calendar s
+         WHERE s.code = 'shared' OR c.number = 'mill';
+         INSERT INTO shift_calendar_window
+         SELECT uuidv7(), id, 6, '22:00', '02:00', NULL FROM shift_calendar WHERE code = 'shared';
+         INSERT INTO shift_calendar_window
+         SELECT uuidv7(), id, 0, '01:00', NULL, 7200 FROM shift_calendar WHERE code = 'shared';
+         INSERT INTO shift_calendar_window
+         SELECT uuidv7(), id, 0, '02:00', '08:00', NULL FROM shift_calendar WHERE code = 'extra';",
+    )
+    .execute(&pool)
+    .await?;
+    let snapshot = extract(&pool, &options()).await?.snapshot;
+    let source = &snapshot.sources[0];
+    // Sunday 22 to Monday 03 gives 5 h/week, or 3600 s/day over five site days.
+    // The mill extends to Monday 08 for 10 h/week, or 7200 s/day.
+    // Setup = 900.000009/3600 + 0 + 1800/7200 = 0.5000000025 days.
+    // Per unit = 1/4 + 1/8 + 1/512 = 0.376953125 days.
+    assert_eq!(source.lead_time_fixed_days, Some("0.5000000025".parse()?));
+    assert_eq!(source.lead_time_per_unit_days, Some("0.376953125".parse()?));
+    assert_eq!(source.lead_time_days, 5);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn duration_falls_back_for_the_whole_revision_with_a_missing_rate(
+    pool: PgPool,
+) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("motor").await?;
+    let bom = f.bom("motor", item).await?;
+    f.make(item, bom, 5).await?;
+    let sale = f.sales_order("sale").await?;
+    f.sales_line(sale, 1, item, 10, 0, 15).await?;
+    let before = extract(&pool, &options()).await?.snapshot;
+    let original_plan = plan(&before)?;
+    assert_eq!(original_plan.planned_orders.len(), 1);
+
+    sqlx::raw_sql(
+        "INSERT INTO shift_calendar VALUES (uuidv7(), 'all', 'All', true);
+         INSERT INTO work_center_shift_calendar
+         SELECT c.id, s.id FROM work_center c CROSS JOIN shift_calendar s;
+         INSERT INTO shift_calendar_window
+         SELECT uuidv7(), id, 0, '00:00', '00:00', NULL FROM shift_calendar;
+         UPDATE bom_operation SET run_rate = 10;
+         INSERT INTO bom_operation (bom_revision_id, line_number, number, type_id, status_id,
+                                    work_center_id, run_rate)
+         SELECT bom_revision_id, 20, 'finish', type_id, status_id, work_center_id, 20
+         FROM bom_operation;",
+    )
+    .execute(&pool)
+    .await?;
+    let rated = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(rated.sources[0].lead_time_fixed_days, Some(Decimal::ZERO));
+    // One 24-hour shift spread over seven site days, at 10 and 20 units/hour.
+    assert_eq!(
+        rated.sources[0].lead_time_per_unit_days,
+        Some("0.04375".parse()?)
+    );
+    sqlx::query("UPDATE bom_operation SET run_rate = NULL WHERE number = 'finish'")
+        .execute(&pool)
+        .await?;
+    let after = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(after.sources[0].lead_time_fixed_days, None);
+    assert_eq!(after.sources[0].lead_time_per_unit_days, None);
+    assert_eq!(after, before);
+    assert_eq!(plan(&after)?, original_plan);
+    sqlx::query("UPDATE bom_operation SET run_rate = 0 WHERE id = $1")
+        .bind(bom.operation)
+        .execute(&pool)
+        .await?;
+    assert_eq!(extract(&pool, &options()).await?.snapshot, before);
+    Ok(())
+}
+
+async fn assert_duration_error(
+    pool: &PgPool,
+    number: &str,
+    center: Uuid,
+    reason: &str,
+) -> TestResult {
+    let opts = RunOptions {
+        extract: options(),
+        run_type: RunType::Simulation,
+        snapshot_uri: None,
+    };
+    let error = run(pool, &opts)
+        .await
+        .err()
+        .ok_or("accepted invalid duration")?;
+    assert!(error.is_invalid_duration(), "{error}");
+    let message = error.to_string();
+    assert!(message.contains(number), "{message}");
+    assert!(message.contains(&center.to_string()), "{message}");
+    assert!(message.contains(reason), "{message}");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn duration_rejects_invalid_rates_and_setup_times(pool: PgPool) -> TestResult {
+    make_route(&pool).await?;
+    for (rate, setup, field) in [
+        ("0", "0", "run_rate"),
+        ("-1", "0", "run_rate"),
+        ("NaN", "0", "run_rate"),
+        ("Infinity", "0", "run_rate"),
+        ("1", "-1", "setup_time"),
+        ("1", "NaN", "setup_time"),
+        ("1", "Infinity", "setup_time"),
+    ] {
+        let (number, center): (String, Uuid) = sqlx::query_as(
+            "UPDATE bom_operation SET run_rate = $1::text::numeric, setup_time = $2::text::numeric
+             RETURNING number, work_center_id",
+        )
+        .bind(rate)
+        .bind(setup)
+        .fetch_one(&pool)
+        .await?;
+        assert_duration_error(&pool, &number, center, field).await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn duration_requires_an_active_shift_calendar_with_working_time(pool: PgPool) -> TestResult {
+    make_route(&pool).await?;
+    let (number, center): (String, Uuid) =
+        sqlx::query_as("UPDATE bom_operation SET run_rate = 1 RETURNING number, work_center_id")
+            .fetch_one(&pool)
+            .await?;
+    assert_duration_error(&pool, &number, center, "no shift calendar").await?;
+    sqlx::raw_sql(
+        "INSERT INTO shift_calendar VALUES (uuidv7(), 'off', 'Off', false);
+         INSERT INTO work_center_shift_calendar
+         SELECT c.id, s.id FROM work_center c CROSS JOIN shift_calendar s;",
+    )
+    .execute(&pool)
+    .await?;
+    assert_duration_error(&pool, &number, center, "no shift calendar").await?;
+    sqlx::query("UPDATE shift_calendar SET active = true")
+        .execute(&pool)
+        .await?;
+    assert_duration_error(&pool, &number, center, "zero weekly seconds of work").await
 }
 
 #[sqlx::test(migrations = "../../migrations")]

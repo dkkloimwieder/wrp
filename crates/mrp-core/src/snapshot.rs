@@ -221,6 +221,12 @@ pub struct ItemSource {
     pub expiration_date: Option<NaiveDate>,
     /// Working days for procurement or production, elapsed days for transfer.
     pub lead_time_days: u32,
+    /// Setup time for a make order in producing site working days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_time_fixed_days: Option<Decimal>,
+    /// Run time per base unit in producing site working days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_time_per_unit_days: Option<Decimal>,
     /// Minimum quantity per order.
     pub min_order_qty: Decimal,
     /// Maximum quantity per order, if capped.

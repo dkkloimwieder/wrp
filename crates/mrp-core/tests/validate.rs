@@ -189,6 +189,33 @@ fn blocked_stock_cannot_share_a_hard_inventory_key() {
 }
 
 #[test]
+fn duration_estimates_require_a_nonnegative_pair_on_a_make_source() -> Result<(), PlanError> {
+    let mut s = assembly();
+    let zero = Some(Decimal::ZERO);
+    let negative = Some(-Decimal::ONE);
+    for (fixed, per_unit) in [
+        (zero, None),
+        (None, zero),
+        (negative, zero),
+        (zero, negative),
+    ] {
+        s.sources[0].lead_time_fixed_days = fixed;
+        s.sources[0].lead_time_per_unit_days = per_unit;
+        invalid(&s, "lead time estimate");
+    }
+    s.sources[0].lead_time_fixed_days = zero;
+    s.sources[0].lead_time_per_unit_days = zero;
+    validate(&s)?;
+
+    for mut s in [purchase(), transfer()] {
+        s.sources[0].lead_time_fixed_days = zero;
+        s.sources[0].lead_time_per_unit_days = zero;
+        invalid(&s, "lead time estimate");
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_workday_masks() {
     for mask in [0, 128] {
         let mut s = purchase();

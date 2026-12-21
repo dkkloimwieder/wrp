@@ -63,6 +63,8 @@ enum ErrorType {
     Timezone(String),
     #[error("site {0} has no working calendar")]
     MissingCalendar(uuid::Uuid),
+    #[error("cannot estimate duration for operation {0} at work center {1}: {2}")]
+    InvalidDuration(String, uuid::Uuid, &'static str),
     #[error("planning horizon is out of range")]
     Horizon,
     #[error("cannot compute planning horizon: {0}")]
@@ -218,6 +220,10 @@ pub(crate) fn missing_calendar(site: uuid::Uuid) -> Error {
     capture(ErrorType::MissingCalendar(site))
 }
 
+pub(crate) fn invalid_duration(operation: &str, center: uuid::Uuid, reason: &'static str) -> Error {
+    capture(ErrorType::InvalidDuration(operation.into(), center, reason))
+}
+
 pub(crate) fn horizon() -> Error {
     capture(ErrorType::Horizon)
 }
@@ -347,6 +353,10 @@ impl Error {
     /// Returns whether a site lacks a calendar assignment.
     pub fn is_missing_calendar(&self) -> bool {
         matches!(self.error_type, ErrorType::MissingCalendar(_))
+    }
+    /// Returns whether an operation or its shifts prevented a duration estimate.
+    pub fn is_invalid_duration(&self) -> bool {
+        matches!(self.error_type, ErrorType::InvalidDuration(..))
     }
     /// Returns whether date arithmetic, a cycle or a calendar prevented horizon calculation.
     pub fn is_invalid_horizon(&self) -> bool {
