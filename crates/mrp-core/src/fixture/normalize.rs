@@ -248,6 +248,7 @@ fn describe_action(row: &ActionMessage, orders: &Orders, needs: &Needs) -> Messa
         node: row.node.clone(),
         target: match &row.target {
             ActionTarget::ItemSitePool => Reference::ItemSitePool,
+            ActionTarget::LotInventory(id) => Reference::LotInventory(row.node.clone(), id.clone()),
             ActionTarget::Requirement(id) => Reference::Requirement(needs[id].clone()),
             ActionTarget::PurchaseOrderLine(id) => {
                 Reference::External(SupplyType::PurchaseOrderLine, id.clone())

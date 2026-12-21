@@ -74,6 +74,8 @@ pub enum ActionTarget {
     ItemSitePool,
     /// Requirement in this run.
     Requirement(ReqId),
+    /// Free inventory from this lot in the message's item, site and pool.
+    LotInventory(ExtKey),
     /// Existing purchase line.
     PurchaseOrderLine(ExtKey),
     /// Scheduled purchase release.
@@ -119,6 +121,8 @@ pub enum ActionType {
     DecreaseQty,
     /// Review an existing receipt displaced by other supply.
     ReviewDisplacedReceipt,
+    /// Free stock remains unused at the end of the lot's last usable day.
+    ExpiringStock,
 }
 
 /// Complete business result of one planning run.
@@ -148,7 +152,8 @@ pub struct PlanningResult {
     ///
     /// Each pool emits blocked allocations in hard peg order, holds or
     /// shortages by [ReqId], past-due releases by [PlannedOrderId], then quantity
-    /// advice and displaced receipt reviews, each by [SupplyRef]. Propagation
+    /// advice and displaced receipt reviews, each by [SupplyRef]. Expiring
+    /// stock follows the reviews in ascending lot ID order. Propagation
     /// appends dependency cycles first and late components second, each by
     /// [SupplyRef]. Cycles with the same target use the other end of the back
     /// edge as the tie breaker. Hard safety stock shortages follow in pool

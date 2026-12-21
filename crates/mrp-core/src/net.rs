@@ -105,7 +105,7 @@ pub(crate) struct UnassignedReceipt<'a> {
     pub(crate) quantity: Decimal,
     pub(crate) scheduled_date: Option<NaiveDate>,
     pub(crate) uncertain: bool,
-    /// Position after this pool's other messages in the action ledger.
+    /// Position after past-due releases and before lot expiries in this pool.
     pub(crate) after_actions: usize,
 }
 
@@ -121,6 +121,8 @@ pub(crate) struct SafetyFloor {
     pub(crate) protected_qty: Decimal,
     pub(crate) requirements: Range<usize>,
     pub(crate) unassigned: Vec<(SupplyRef, Decimal)>,
+    /// Unused lot quantities by last usable day, including lots removed from the queue.
+    pub(crate) expiring: Vec<(NaiveDate, Decimal)>,
 }
 
 // Receipt advice protects the order level even when no reorder was triggered.
@@ -231,7 +233,16 @@ pub(crate) fn run<'a>(
                     unassigned: pool
                         .queue
                         .iter()
+                        .filter(|key| !matches!(key, SupplyRef::LotInventory { .. }))
                         .map(|key| (key.clone(), pool.supplies[key].remaining_qty))
+                        .collect(),
+                    expiring: pool
+                        .supplies
+                        .values()
+                        .filter(|balance| !balance.remaining_qty.is_zero())
+                        .filter_map(|balance| {
+                            Some((balance.last_usable_date?, balance.remaining_qty))
+                        })
                         .collect(),
                 });
             }
@@ -240,7 +251,7 @@ pub(crate) fn run<'a>(
                 policy,
                 &plan.result.requirements[requirements],
                 &plan.result.planned_orders[first_order..],
-                snapshot.calc_horizon_date,
+                snapshot,
                 &mut plan.result.actions,
                 &mut receipts,
             );

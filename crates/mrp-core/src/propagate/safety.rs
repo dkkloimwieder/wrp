@@ -39,7 +39,17 @@ pub(super) fn report(
         let change = changes.entry(date).or_default();
         *change = qty::checked_add(*change, *amount)?;
     }
-    // The queue contains only leftovers. Add each soft peg for just the
+    let mut expiries = BTreeMap::new();
+    for &(last, amount) in &floor.expiring {
+        let opening = changes.entry(snapshot_date).or_default();
+        *opening = qty::checked_add(*opening, amount)?;
+        if let Some(date) = last.succ_opt() {
+            let loss = expiries.entry(date).or_default();
+            *loss = qty::checked_add(*loss, amount)?;
+            changes.entry(date).or_default();
+        }
+    }
+    // The balances contain only leftovers. Add each soft peg for just the
     // interval when it was free. Hard reservations never enter the balance.
     for row in &result.requirements[floor.requirements.clone()] {
         for &i in &assignments[&row.id].pegs {
@@ -66,19 +76,25 @@ pub(super) fn report(
     let mut free = Decimal::ZERO;
     let mut pending = result.actions.len();
     for (&date, change) in &mut changes {
+        // Expiry takes effect before the day's refill. Report even a gap
+        // recovered the same day, but protect the closing balance for advice.
+        let previous = free;
+        if let Some(&loss) = expiries.get(&date) {
+            free = qty::checked_sub(free, loss)?;
+        }
+        let opening = free;
         free = qty::checked_add(free, *change)?;
-        let decreased = *change < Decimal::ZERO;
         *change = qty::checked_sub(free, floor.protected_qty)?;
         if floor.policy == SafetyStockPolicy::Soft {
             continue;
         }
-        if free >= floor.safety_stock_qty {
-            for message in &mut result.actions[pending..] {
-                message.suggested_date = Some(date);
-            }
-            pending = result.actions.len();
-        } else if date == snapshot_date || decreased {
-            let gap = qty::checked_sub(floor.safety_stock_qty, free)?;
+        let low = if opening < previous {
+            opening.min(free)
+        } else {
+            free
+        };
+        if low < floor.safety_stock_qty && (date == snapshot_date || low < previous) {
+            let gap = qty::checked_sub(floor.safety_stock_qty, low)?;
             result.actions.push(ActionMessage {
                 node: floor.node.clone(),
                 target: ActionTarget::ItemSitePool,
@@ -89,6 +105,12 @@ pub(super) fn report(
                 suggested_qty: None,
                 reason: format!("Free stock is {gap} units below the hard safety stock floor."),
             });
+        }
+        if free >= floor.safety_stock_qty {
+            for message in &mut result.actions[pending..] {
+                message.suggested_date = Some(date);
+            }
+            pending = result.actions.len();
         }
     }
     Ok(Margin {

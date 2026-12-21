@@ -87,15 +87,38 @@ pub(super) fn run(
     // ROP alone controls orders at a reorder-point node, even with a hard floor.
     let route = route.filter(|r| r.policy.mrp_enabled());
     let refill = route.zip(floor);
-    let mut day = plan.snapshot_date;
+    // Snapshot and requirement days always need a check. Other days depend
+    // on the balances left in the expiring lots after earlier needs.
+    let mut refill_days = BTreeMap::new();
+    if refill.is_some() {
+        refill_days.insert(plan.snapshot_date, Vec::new());
+        for key in &pool.queue {
+            // Expiring lots come first, in expiry order.
+            let Some(day) = pool.supplies[key]
+                .last_usable_date
+                .and_then(|last| last.succ_opt())
+            else {
+                break;
+            };
+            if day > plan.calc_horizon_date {
+                break;
+            }
+            refill_days.entry(day).or_default().push(key.clone());
+        }
+    }
     for i in requirements.clone() {
         let date = plan.result.requirements[i].need_date;
         // Give all requirements due through that day first claim on the free stock.
-        if let Some((route, node)) = refill
-            && date > day
-        {
-            route.refill(plan, pool, node, day, i..requirements.end)?;
-            day = date;
+        if let Some((route, node)) = refill {
+            while let Some(entry) = refill_days.first_entry()
+                && *entry.key() < date
+            {
+                let (day, lots) = entry.remove_entry();
+                if refill_due(pool, &lots) {
+                    route.refill(plan, pool, node, day, i..requirements.end)?;
+                }
+            }
+            refill_days.insert(date.max(plan.snapshot_date), Vec::new());
         }
         let result = &mut plan.result;
         let requirement = &result.requirements[i];
@@ -141,9 +164,21 @@ pub(super) fn run(
         pool.open_qty.insert(requirement.id, need.open);
     }
     if let Some((route, node)) = refill {
-        route.refill(plan, pool, node, day, requirements.end..requirements.end)?;
+        for (day, lots) in refill_days {
+            if refill_due(pool, &lots) {
+                route.refill(plan, pool, node, day, requirements.end..requirements.end)?;
+            }
+        }
     }
     Ok(())
+}
+
+// An empty list marks an unconditional check on the snapshot or a need date.
+fn refill_due(pool: &PoolState<'_>, lots: &[SupplyRef]) -> bool {
+    lots.is_empty()
+        || lots
+            .iter()
+            .any(|key| pool.supplies[key].remaining_qty > Decimal::ZERO)
 }
 
 enum SupplyPass<'a> {

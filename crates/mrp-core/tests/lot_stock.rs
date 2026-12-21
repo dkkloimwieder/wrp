@@ -1,8 +1,8 @@
 //! Free lot stock in chronological netting.
 
 use mrp_core::{
-    ExpiringStock, ExtKey, LotSizingRule, PeggingType, PlanError, PlanningMethod, PlanningSnapshot,
-    SupplyRef,
+    ActionTarget, ActionType, ExpiringStock, ExtKey, LotSizingRule, PeggingType, PlanError,
+    PlanningMethod, PlanningSnapshot, SafetyStockPolicy, SupplyRef, TriggerType,
     fixture::{SnapshotBuilder, day},
     plan,
 };
@@ -76,7 +76,7 @@ fn sale_after_last_usable_day_needs_a_planned_order() -> Result<(), PlanError> {
 }
 
 #[test]
-fn only_the_early_sale_uses_the_lot() -> Result<(), PlanError> {
+fn only_the_early_sale_uses_the_lot() -> Result<(), Box<dyn std::error::Error>> {
     let mut s = snapshot(0, &[(4, 3), (4, 7)]);
     let lot = add_lot(&mut s, "A", 10, 5);
     let result = plan(&s)?;
@@ -95,6 +95,147 @@ fn only_the_early_sale_uses_the_lot() -> Result<(), PlanError> {
         assert_eq!(peg.pegged_qty, 4.into());
         assert_eq!(peg.pegging_type, PeggingType::Soft);
     }
+    assert_eq!(result.actions.len(), 1);
+    let message = &result.actions[0];
+    assert_eq!(message.node, s.opening_stock[0].node);
+    assert_eq!(serde_json::to_value(message.action_type)?, "expiring_stock");
+    assert_eq!(
+        message.target,
+        ActionTarget::LotInventory(ExtKey("A".into()))
+    );
+    assert_eq!(message.scheduled_date, Some(day(5)));
+    assert_eq!(message.scheduled_qty, Some(6.into()));
+    assert_eq!(message.suggested_date, None);
+    assert_eq!(message.suggested_qty, None);
+    assert!(message.reason.contains("Lot A"));
+    assert!(message.reason.contains("6 units"));
+    assert!(message.reason.contains(&day(5).to_string()));
+    Ok(())
+}
+
+#[test]
+fn expiry_triggers_a_hard_shortage_and_refill_without_demand() -> Result<(), PlanError> {
+    let mut s = snapshot(0, &[]);
+    add_lot(&mut s, "A", 10, 5);
+    s.policies[0].safety_stock_policy = SafetyStockPolicy::Hard;
+    s.policies[0].safety_stock_qty = 10.into();
+    for (lead, recovery) in [(1, 6), (8, 8)] {
+        s.sources[0].lead_time_days = lead;
+        let result = plan(&s)?;
+        let shortages: Vec<_> = result.actions_by_type(ActionType::Shortage).collect();
+        assert_eq!(shortages.len(), 1);
+        let shortage = shortages[0];
+        assert_eq!(shortage.target, ActionTarget::ItemSitePool);
+        assert_eq!(shortage.scheduled_date, Some(day(6)));
+        assert_eq!(shortage.scheduled_qty, Some(10.into()));
+        assert_eq!(shortage.suggested_date, Some(day(recovery)));
+        assert_eq!(result.planned_orders.len(), 1);
+        let refill = &result.planned_orders[0];
+        assert_eq!(refill.trigger_type, TriggerType::SafetyStockRefill);
+        assert_eq!(refill.quantity, 10.into());
+        assert_eq!(refill.available_date, day(recovery));
+        assert_eq!(refill.projected_available_date, Some(day(recovery)));
+    }
+    Ok(())
+}
+
+#[test]
+fn fully_consumed_lot_does_not_reopen_the_refill_cutoff() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("part");
+    let bom = b.bom(&item);
+    b.make(&item, &bom, 1);
+    b.free_stock(&item, 0);
+    b.sale(&item, 10, 0);
+    b.po(&item, 9, 1);
+    b.po(&item, 1, 10);
+    let mut s = b.build();
+    let lot = add_lot(&mut s, "A", 10, 0);
+    s.policies[0].safety_stock_policy = SafetyStockPolicy::Hard;
+    s.policies[0].safety_stock_qty = 10.into();
+    s.sources[0].lead_time_fixed_days = Some(0.into());
+    s.sources[0].lead_time_per_unit_days = Some(1.into());
+
+    // On day 0 both receipts fall within the ten-day lead time. Rechecking
+    // on day 1 would shorten the cutoff to one day and duplicate the last unit.
+    let result = plan(&s)?;
+    assert_eq!(result.peggings[0].supply, lot);
+    assert_eq!(result.peggings[0].pegged_qty, 10.into());
+    assert_eq!(result.planned_orders, []);
+    assert_eq!(result.actions.len(), 1);
+    assert_eq!(result.actions[0].action_type, ActionType::Shortage);
+    assert_eq!(result.actions[0].suggested_date, Some(day(10)));
+    Ok(())
+}
+
+#[test]
+fn phantom_reports_unused_lot_without_shortage_or_receipt_advice() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let kit = b.item("kit");
+    let part = b.item("part");
+    let bom = b.bom(&kit);
+    b.component(&bom, &part, 1);
+    b.make(&kit, &bom, 1);
+    b.buy(&part, 1);
+    b.free_stock(&kit, 0);
+    b.sale(&kit, 2, 3);
+    b.po(&kit, 4, 1);
+    let mut s = b.build();
+    s.policies[0].phantom = true;
+    add_lot(&mut s, "A", 7, 5);
+
+    let result = plan(&s)?;
+    assert_eq!(result.actions.len(), 1);
+    let message = &result.actions[0];
+    assert_eq!(message.node, kit);
+    assert_eq!(message.action_type, ActionType::ExpiringStock);
+    assert_eq!(
+        message.target,
+        ActionTarget::LotInventory(ExtKey("A".into()))
+    );
+    assert_eq!(message.scheduled_date, Some(day(5)));
+    assert_eq!(message.scheduled_qty, Some(7.into()));
+    Ok(())
+}
+
+#[test]
+fn expiry_on_the_display_horizon_is_reported_but_one_day_later_is_silent() -> Result<(), PlanError>
+{
+    let mut s = snapshot(0, &[]);
+    s.display_horizon_date = day(6);
+    add_lot(&mut s, "A", 2, 5);
+    add_lot(&mut s, "B", 3, 6);
+    let result = plan(&s)?;
+    assert_eq!(result.actions.len(), 1);
+    assert_eq!(result.actions[0].action_type, ActionType::ExpiringStock);
+    assert_eq!(result.actions[0].scheduled_date, Some(day(5)));
+    assert_eq!(result.actions[0].scheduled_qty, Some(2.into()));
+    Ok(())
+}
+
+#[test]
+fn expiry_protects_the_receipt_even_after_the_lot_leaves_the_queue() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("part");
+    b.buy(&item, 1);
+    b.free_stock(&item, 0);
+    b.po(&item, 16, 3);
+    b.sale(&item, 4, 7);
+    let mut s = b.build();
+    add_lot(&mut s, "A", 10, 5);
+    s.policies[0].safety_stock_policy = SafetyStockPolicy::Hard;
+    s.policies[0].safety_stock_qty = 10.into();
+    let result = plan(&s)?;
+    assert!(result.planned_orders.is_empty());
+    assert_eq!(result.actions.len(), 2);
+    assert_eq!(result.actions[0].action_type, ActionType::DecreaseQty);
+    assert!(matches!(
+        result.actions[0].target,
+        ActionTarget::PurchaseOrderLine(_)
+    ));
+    assert_eq!(result.actions[0].suggested_qty, Some(14.into()));
+    assert_eq!(result.actions[1].action_type, ActionType::ExpiringStock);
+    assert_eq!(result.actions[1].scheduled_date, Some(day(5)));
     Ok(())
 }
 

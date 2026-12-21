@@ -206,6 +206,7 @@ codes!(ActionType {
     Cancel => "cancel",
     DecreaseQty => "decrease_qty",
     ReviewDisplacedReceipt => "review_displaced_receipt",
+    ExpiringStock => "expiring_stock",
 });
 codes!(SupplyType {
     Inventory => "inventory",
@@ -265,6 +266,10 @@ impl Ids {
     fn target(&mut self, target: &ActionTarget) -> Result<(Option<Uuid>, Option<Uuid>), Error> {
         let supply = match target {
             ActionTarget::ItemSitePool => return Ok((None, None)),
+            // Temporary until C4 adds lot targets and expiring_stock to the schema.
+            ActionTarget::LotInventory(_) => {
+                return Err(error::invalid_result("cannot store lot inventory yet"));
+            }
             ActionTarget::Requirement(id) => return Ok((Some(lookup(&self.needs, *id)?), None)),
             ActionTarget::PurchaseOrderLine(k) => external(SupplyType::PurchaseOrderLine, k),
             ActionTarget::PurchaseOrderLineRelease(k) => {

@@ -1,71 +1,93 @@
 //! Messages and unassigned receipts from the final balances of one pool.
 
-use chrono::NaiveDate;
-
 use super::{UnassignedReceipt, state::PoolState};
 use crate::{
     ActionMessage, ActionTarget, ActionType, ItemPlanningPolicy, PlanError, PlannedOrder,
-    Requirement, SupplyOccurrence, SupplyType, error,
+    PlanningSnapshot, Requirement, SupplyOccurrence, SupplyRef, SupplyType, error,
 };
 
-/// Emit shortages and overdue releases. Leave receipt advice to propagation.
+/// Emit shortages, overdue releases and lot expiries. Leave receipt advice to propagation.
 pub(super) fn run<'a>(
     pool: &PoolState<'a>,
     policy: &ItemPlanningPolicy,
     requirements: &[Requirement],
     orders: &[PlannedOrder],
-    horizon: NaiveDate,
+    snapshot: &PlanningSnapshot,
     actions: &mut Vec<ActionMessage>,
     receipts: &mut Vec<UnassignedReceipt<'a>>,
 ) {
-    if policy.phantom {
-        return;
-    }
     let item = &policy.item_id.0;
-    for row in requirements {
-        let open = pool.open_qty[&row.id];
-        if open.is_zero() || policy.requires_engineering_def {
-            continue;
+    if !policy.phantom && !policy.requires_engineering_def {
+        for row in requirements {
+            let open = pool.open_qty[&row.id];
+            if open.is_zero() {
+                continue;
+            }
+            actions.push(ActionMessage {
+                node: row.node.clone(),
+                target: ActionTarget::Requirement(row.id),
+                action_type: ActionType::Shortage,
+                scheduled_date: Some(row.need_date),
+                suggested_date: None,
+                scheduled_qty: Some(open),
+                suggested_qty: None,
+                reason: format!("Demand for item {item} has {open} units without assigned supply."),
+            });
         }
-        actions.push(ActionMessage {
-            node: row.node.clone(),
-            target: ActionTarget::Requirement(row.id),
-            action_type: ActionType::Shortage,
-            scheduled_date: Some(row.need_date),
-            suggested_date: None,
-            scheduled_qty: Some(open),
-            suggested_qty: None,
-            reason: format!("Demand for item {item} has {open} units without assigned supply."),
-        });
     }
-    for order in orders.iter().filter(|order| order.past_due) {
-        actions.push(ActionMessage {
-            node: order.node.clone(),
-            target: ActionTarget::PlannedOrder(order.id),
-            action_type: ActionType::PastDueRelease,
-            scheduled_date: Some(order.required_release_date),
-            suggested_date: Some(order.release_date),
-            scheduled_qty: Some(order.quantity),
-            suggested_qty: None,
-            reason: format!(
-                "The required release date for item {item} precedes the planning date."
-            ),
-        });
+    if !policy.phantom {
+        for order in orders.iter().filter(|order| order.past_due) {
+            actions.push(ActionMessage {
+                node: order.node.clone(),
+                target: ActionTarget::PlannedOrder(order.id),
+                action_type: ActionType::PastDueRelease,
+                scheduled_date: Some(order.required_release_date),
+                suggested_date: Some(order.release_date),
+                scheduled_qty: Some(order.quantity),
+                suggested_qty: None,
+                reason: format!(
+                    "The required release date for item {item} precedes the planning date."
+                ),
+            });
+        }
     }
-    for balance in pool.supplies.values() {
-        let Some(receipt) = balance.receipt else {
-            continue;
-        };
+    // Propagation inserts this pool's receipt advice before its expiry messages.
+    let after_actions = actions.len();
+    for (key, balance) in &pool.supplies {
         let remaining = balance.remaining_qty;
         if remaining.is_zero() {
             continue;
         }
+        if let (SupplyRef::LotInventory { node, lot_id }, Some(last)) =
+            (key, balance.last_usable_date)
+            && last < snapshot.display_horizon_date
+        {
+            actions.push(ActionMessage {
+                node: node.clone(),
+                target: ActionTarget::LotInventory(lot_id.clone()),
+                action_type: ActionType::ExpiringStock,
+                scheduled_date: Some(last),
+                suggested_date: None,
+                scheduled_qty: Some(remaining),
+                suggested_qty: None,
+                reason: format!(
+                    "Lot {} has {remaining} units unused on its last usable day, {last}.",
+                    lot_id.0
+                ),
+            });
+        }
+        if policy.phantom {
+            continue;
+        }
+        let Some(receipt) = balance.receipt else {
+            continue;
+        };
         let scheduled_date = if balance.uncertain {
             receipt.fixed_receipt_date
         } else {
             balance.netting_date
         };
-        if scheduled_date.is_some_and(|date| date > horizon) {
+        if scheduled_date.is_some_and(|date| date > snapshot.calc_horizon_date) {
             continue;
         }
         receipts.push(UnassignedReceipt {
@@ -73,7 +95,7 @@ pub(super) fn run<'a>(
             quantity: remaining,
             scheduled_date,
             uncertain: balance.uncertain,
-            after_actions: actions.len(),
+            after_actions,
         });
     }
 }
