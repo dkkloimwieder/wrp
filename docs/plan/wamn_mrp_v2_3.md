@@ -288,7 +288,9 @@ CREATE INDEX mrp_firm_planned_order_line_node_idx
 
 A requirement, a peg and a message can all refer to the same supply.
 `mrp_supply` gives them one key in the run and links the supply to its source.
-It distinguishes the two legs of a transfer line and identifies free stock by item, site and demand pool.
+It distinguishes the two legs of a transfer line. Free stock uses the item, site and demand pool.
+For each expiring lot, `mrp_supply_identity` also includes `lot_id`. This lets the same pool
+hold one aggregate row and a separate row for each expiring lot. Only reserved stock uses `inventory_id`.
 
 A requirement names exactly one demand source. The order type distinguishes planned work from a planned transfer.
 A message names at most one requirement or supply. If both keys are null, the message concerns the whole item, site and pool.
@@ -371,6 +373,7 @@ CREATE TABLE mrp_supply (
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     supply_type                    text NOT NULL,
     inventory_id                   text REFERENCES inventory(id),
+    lot_id                         text REFERENCES lot(id),
     purchase_order_line_id         uuid REFERENCES purchase_order_line(id),
     purchase_order_line_release_id uuid REFERENCES purchase_order_line_release(id),
     work_order_id                  uuid REFERENCES work_order(id),
@@ -384,14 +387,15 @@ CREATE TABLE mrp_supply (
     CONSTRAINT mrp_supply_identity UNIQUE NULLS NOT DISTINCT (
         mrp_run_id, supply_type, inventory_id, purchase_order_line_id, purchase_order_line_release_id,
         work_order_id, transfer_order_line_id, firm_planned_order_id, planned_order_id,
-        item_id, site_location_id, demand_pool_id
+        item_id, site_location_id, demand_pool_id, lot_id
     ),
     FOREIGN KEY (mrp_run_id, planned_order_id) REFERENCES mrp_planned_order (mrp_run_id, id)
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     CONSTRAINT mrp_supply_site_fk
         FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
     CONSTRAINT mrp_supply_source_check CHECK (
-        -- Free stock uses the item, site and pool together as one key.
+        -- Free stock is identified by item, site, pool and optional lot.
+        (lot_id IS NULL OR (supply_type = 'inventory' AND inventory_id IS NULL)) AND
         num_nonnulls(item_id, site_location_id, demand_pool_id) IN (0, 3) AND
         num_nonnulls(inventory_id, purchase_order_line_id, purchase_order_line_release_id,
                      work_order_id, transfer_order_line_id, firm_planned_order_id,
@@ -487,7 +491,7 @@ CREATE TABLE mrp_action_message (
                           'blocked_allocation', 'dependency_cycle',
                           'reschedule_in', 'reschedule_out',
                           'excess_within_horizon', 'cancel', 'decrease_qty',
-                          'review_displaced_receipt'
+                          'review_displaced_receipt', 'expiring_stock'
                       )),
     scheduled_date    date,
     suggested_date    date,
@@ -567,13 +571,24 @@ CREATE INDEX mrp_action_run_idx
 ### 4.2 Normative Snapshot Extraction (`wamn_mrp` $\to$ `PlanningSnapshot`)
 Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** quantities (inventory, releases, WO lines, allocations, forecasts) to each item's UOM family base unit before aggregation:
 1. **Control Counter:** Read `mrp_planning_control.last_firming_seq` into `base_firming_seq`.
-2. **Nettable Opening Stock & Blocked Inspection Stock:** Select individual `inventory`
-   (`composite = false`, `inventory_status.active = true`, `location_type.nettable = true`), keeping
-   quantities reserved by `allocation_line.supply_inventory_id` separate from aggregated free stock per
-   `(item_id, site_location_id, demand_pool_id)`. Separately load any **hard-allocated
-   non-nettable/inspection inventory** as undated locked supply (blocks substitution and duplicate
-   buying, counted as uncovered for dated coverage with `blocked_allocation`).
-   Until the lot module is in place, MRP does not read lots, so it still counts otherwise eligible stock from a lot on hold.
+2. **Opening stock and blocked inventory.** Select individual `inventory` rows with `composite = false`
+   and `quantity > 0`. Use `LEFT JOIN lot ON lot.id = inventory.lot_id` and
+   `LEFT JOIN lot_status ON lot_status.id = lot.status_id`.
+   * A row needs `inventory_status.active` and `location_type.nettable` to count as nettable.
+     If the row has a lot, also require `lot_status.active` and a lot that has not expired.
+     Lots on hold and closed lots fail the status check.
+   * Convert a finite `lot.expiration_at` to a date in `system_setting.timezone`. Subtract one calendar day
+     to get `last_usable_date`. The lot has expired on the planning day if `last_usable_date < snapshot_date`.
+     A null value or `+infinity` means the lot never expires. Treat `-infinity` as expired.
+   * Keep reservations by `allocation_line.supply_inventory_id`. For a non-nettable row, keep only
+     the reserved units in `blocked_inventory`. This undated supply blocks substitution and duplicate
+     buying. Report `blocked_allocation` and count the units as uncovered for dated coverage.
+     For a nettable row, put reserved units in `hard_inventory` by inventory ID.
+     Do not check lot expiry against the reserved demand date.
+   * Group free units by `(item_id, site_location_id, demand_pool_id)`. Add stock without a lot
+     and stock in lots that never expire to `OpeningStock.free_qty`. For each lot with a finite
+     expiry, sum its free units across rows in the group. Store the sum and last usable day in
+     `OpeningStock.expiring` under the lot ID. Omit lots with no free units.
 3. **Open Work Orders (Output & Remaining Inputs):** Extract each open `work_order`'s remaining good output `GREATEST(0, wo.quantity - wo.built_quantity)`, fixed dates, and remaining duration (if known). Extract every open `work_order_operation_line` input, including manually added ETO lines, linked directly to `EnabledSupply::WorkOrder(wo.id)`. Never re-explode a BOM for an existing work order.
    * Read the start from `planned_start_at`. Use `planned_end_at` for the receipt date or
      `required_completion_at` if the end is missing. A duration estimate supplies neither date.
@@ -629,10 +644,10 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
    allocation without explicit release.
 3. **Engineering-Hold Gate:** If `requires_engineering_def = true`, after matching valid committed supply and hard allocations, place only remaining unassigned demand on `engineering_hold` (`projected_coverage_date = NULL`, `at_risk = true`) without resolving a generic BOM. Uncertain hard assignments remain uncovered without a duplicate engineering hold.
 4. **Iterative Chronological Netting & Late-Supply Reconciliation:**
-   Maintain one deterministically sorted queue of eligible remaining free dated supplies (existing
-   receipts **and** surplus from earlier planned orders, tagged with provenance and stable source
-   keys). Planned order surplus remains reusable on its attainable date beyond the ordinary
-   calculation cutoff. Hard allocations from demand inside the horizon retain work order inputs and
+   Keep free stock, eligible receipts and surplus from earlier planned orders in one ordered queue.
+   Keep the source and stable key of each entry. Receipts and planned orders never expire.
+   Planned order surplus remains reusable on its attainable date beyond the ordinary calculation cutoff.
+   Hard allocations from demand inside the horizon retain work order inputs and
    transfer dispatches. Include their planned descendants. For each retained need, first assign
    dependable unreserved receipts after the cutoff and available by its need date. Then draw from
    the ordinary queue, including free stock. Eligible receipts include purchase receipts, firm
@@ -645,8 +660,10 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
 
    Sort open requirements by need date, priority, rank and `durable_key`, all in ascending order.
    At equal dates and priorities, regular demand precedes pure safety stock refills.
-   In the ordinary queue, use free stock first. Sort receipts by availability date, then by
-   `durable_key`. On the same day, existing receipts precede planned lots.
+   In the ordinary queue, keep one free stock line per expiring lot in each item, site and pool.
+   Use the lot with the earliest last usable day first. Break ties by ascending lot ID.
+   Next use the aggregate free stock, then receipts by availability date.
+   On the same day, existing receipts precede planned orders. Use `durable_key` to break ties.
 
    | Requirement or receipt | `durable_key` |
    |---|---|
@@ -670,7 +687,10 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
    A component of a pure safety stock refill ranks after regular demand while the lot is planned.
    Once the planner firms the lot, the component ranks as regular demand.
 
-   * Consume on-time supplies (`supply.day <= need_date` and `!supply_uncertain`) in stable order until `remaining == 0`.
+   * In `consume`, use a lot line only for a soft peg with `need_date <= last_usable_date`.
+     When the need date passes the last usable day, drop the line from the queue.
+     Keep its unused balance for reporting.
+   * Consume free stock and on-time receipts (`supply.day <= need_date` and `!supply_uncertain`) in stable order until `remaining == 0`.
    * If any quantity remains, compute `attainable_day` once for that quantity (`+∞` for `none`/`rop`).
      Keep that date fixed as late receipts reduce the need.
    * While `remaining > 0`:
@@ -682,7 +702,8 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
      legal split of the fixed quantity until the actual total covers the shortage. For `poq`,
      use the peak cumulative deficit
      $\max_{k \in [t, t+W)} \max(0, \text{Floor}_k + \sum_{j=t}^k D_j - \text{Open}_t - \sum_{j=t}^k R_j)$.
-     Count each receipt once.
+     Count each receipt once. POQ refill sizing counts stock usable on the check day.
+     It misses the loss of unused stock when a lot expires later in the window. This is a known limit.
    * Schedule each new make lot with its own quantity, including ROP and safety stock lots.
      Lots for one need can have different release and availability dates.
      Assign the new lots through the latest new availability date until they cover the full shortage.
@@ -698,7 +719,12 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
        their original need dates and ordinary late reporting. Matching-only history, zero residuals
        and fulfilled sales create no requirements.
      * *ROP:* Evaluate **once** from balances after hard matches and *before* any soft assignment: $IP = \text{FreeOnHand} + \text{FreeOpenSupply} - \text{RemainingDueDemand} \le ROP$, sizing via `foq` or `min_max` (`max_stock_qty - IP`) through the lot splitter. Use free opening stock plus dependable eligible unreserved receipts through `calc_horizon_date` less remaining demand due through Day 0. Exclude uncertain, undated and out-of-window receipts. Do not create a separate safety-stock order.
+       Count every lot line in free opening stock. Each lot is usable on `snapshot_date`.
      * **Safety stock.** Check the free `'common'` balance. Skip separate refills for ROP.
+       Check on `snapshot_date` and on each later need date after serving demand for the day.
+       Also check the day after a lot's last usable day if the lot still has free units
+       and the check falls on or before `calc_horizon_date`. In `refill`, skip any lot
+       whose last usable day falls before the day under review.
        Count dependable free receipts and pending refills once through the attainable refill date.
        Set that date once using the gap left after counting receipts and pending refills due on or before the refill day.
        Method `none` is exempt from floor reports.
@@ -735,6 +761,8 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
    * `covered_late_qty == sum(known_late pegs)`
    * `uncovered_qty == required_qty - covered_on_time_qty - covered_late_qty == unassigned_qty + sum(uncertain pegs)`
    * `sum(all pegs for requirement) <= required_qty`, and `sum(all pegs for supply) <= supply.available_qty`.
+   * Treat a lot line as immediately available and leave its peg undated.
+     Check its pegs against the sum of its free units for that item, site, pool and lot ID.
    * Emit `late_component` for dependent supply projected late or unknown. A `dependency_cycle` message can replace the duplicate component warning for the same supply.
    * If the pool generates planned orders or has unassigned demand, flag unused uncertain supply for
      `review_displaced_receipt`. Otherwise apply the ordinary excess rules for both safety stock
@@ -748,12 +776,17 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
      For method `rop`, protect the larger of `safety_stock_qty` and the reorder level,
      even when safety stock is zero. For `min_max`, the level is `max_stock_qty`.
      For `foq`, it is `reorder_point_qty + fixed_order_qty`.
-   * The margin is free stock after each day's needs minus the protected quantity.
+   * For both lot and aggregate stock, count soft-pegged units as free from `snapshot_date`
+     until the need date. Add unused lot units to free stock on `snapshot_date`.
+     Remove them on the day after the last usable day, before any refill that day.
+   * The margin is the day's closing free stock minus the protected quantity.
      Keep earlier receipts to protect that quantity. Count only the surplus that remains
      after later needs and proposed date changes as excess. When the reorder level exceeds
      safety stock, name the reorder level in the reason for the quantity advice.
    * A pure safety stock refill needs no customer peg. Only `hard` reports a safety stock shortage.
      Use `safety_stock_qty` alone to measure the shortfall and determine the recovery date.
+     Report a shortage from expiry even if a refill restores the floor that day.
+     In that case set both `scheduled_date` and `suggested_date` to that day.
 5. Recommend receipt dates.
    * For `reschedule_in` and `reschedule_out`, include reserved needs in the earliest assigned date
      and report eligible outstanding quantity excluding supply withheld for out-of-horizon
@@ -800,6 +833,14 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
      `suggested_date` empty. A receipt can have one date message (`reschedule_in` or
      `reschedule_out`) and one `decrease_qty`. Date dampeners do not limit decreases.
      Keep quantity advice in the same place as the excess message it replaces.
+7. Report expiring stock.
+   * After netting, emit one `expiring_stock` message per lot line with unused quantity above zero
+     and `last_usable_date < display_horizon_date`. Include phantom pools.
+     Put these messages after the pool's receipt advice and displaced receipt reviews, in ascending lot ID order.
+   * Target the lot in the message's item, site and pool. Set `scheduled_date` to the last usable day
+     and `scheduled_qty` to the unused quantity. Leave `suggested_date` and `suggested_qty` empty.
+     Name the lot, unused quantity and last usable day in the reason.
+   * Never target a lot line with `excess_within_horizon`, `cancel` or `decrease_qty`.
 
 ### 4.5 Persistence, Serialized Publication & Idempotent Firming (`wamn_mrp`)
 * **Output references.** Write the planned orders, then collect distinct supplies from pegs, enabled supplies and message targets in a stable order.
@@ -808,6 +849,10 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
   If a source row disappears after extraction, the foreign key rejects the write. Roll back the output and fail the run.
   The insert guard and the update and delete guard protect all five output tables.
   Before the write, reject a hard stock peg without an inventory row and planned demand that disagrees with the order type.
+  For both aggregate and lot stock, reject a peg if its item, site or pool differs from the requirement.
+  Store a lot line as `supply_type = 'inventory'` with `lot_id` and no `inventory_id`.
+  Link its pegs and expiry message to the same supply row. `load_run` rejects a lot target
+  if its item, site or pool differs from the message.
   Only work orders, transfers awaiting dispatch, firm planned orders and planned orders can depend on a requirement.
   `EnabledSupply` limits the writer to these types. `load_run` rejects any other type in this link.
 * **Serialized Authoritative Runs (Phase 1):** Only one authoritative run executes at a time (`mrp_planning_control`), while `simulation = true` runs execute concurrently. Each authoritative run receives a monotonically increasing `admission_seq` (`next_admission_seq += 1`) at admission.
@@ -844,12 +889,13 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
 1. **Phase 1 — Core Material Planning (Correctness Gate):** Pure `mrp-core` crate (`l4l` +
    positive-feasibility lot splitting, calendars, `buy`/`make`/`transfer` with two-leg
    discrimination, existing WOs/TOs, `demand_pool`, `allocation_line` pre-matching,
+   use of free stock in order of earliest expiry,
    `mrp_firm_planned_order` + frozen lines, actual-dependency delay propagation, uncertain-peg
    reconciliation) + `wamn_mrp` extraction/persistence/firming.
 2. **Phase 2 — Repetitive Manufacturing:** Forecast consumption, `soft`/`hard` safety stock on free
    `'common'` stock, `rop` (`foq`/`min_max` pre-soft-assignment), `foq`/`poq` (peak-deficit into lot
    splitter), and advice on receipt dates and quantities.
-3. **Phase 3 — Separate Future Initiatives:** DDMRP, multi-sourcing, revision-sensitive inventory, FEFO lot netting, and finite capacity scheduling.
+3. **Phase 3 (Separate Future Initiatives)** includes DDMRP, multi-sourcing, revision-sensitive inventory and finite capacity scheduling.
 
 | Regression Scenario | Required Result |
 | :--- | :--- |
@@ -910,6 +956,34 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
 | 55. Negative `withheld_qty`. `row_55_withheld_quantity_cannot_be_negative` | Reject the snapshot. |
 | 56. Allocate 6 of a PO of 10 to a sale beyond the calculation horizon. `future_sale_withholds_inbound_and_blocked_quantities` | Extract `remaining_qty = 4` and `withheld_qty = 6`. |
 | 57. Run with the purchase and reservation from row 56 and no other demand. `row_57_run_stores_decrease_for_a_future_sale` | Store one `decrease_qty` from 10 to 6 and no `cancel`. |
+| 58. One lot on hold and one closed lot. Reserve 3 of 10 in each. `held_and_closed_lots_keep_only_blocked_reservations` | Exclude both lots from opening stock. Keep only the 3 reserved units per lot in `blocked_inventory`. |
+| 59. Lots expire at midnight and noon on D0. `expired_lot_keeps_only_blocked_reservations` | Exclude both lots for all of D0. Keep only their reservations in `blocked_inventory`. |
+| 60. Active lots with `-infinity` and `+infinity` expiry and a lot on hold with `+infinity`. `infinite_lot_expirations_preserve_free_and_blocked_stock` | Block reservations on the expired and held lots. Add 10 units from the active lot that never expires to `free_qty`. |
+| 61. Lots expire at 03:00 and 12:00 UTC on D10. Take the snapshot on D8 in `America/New_York`. `lot_expiration_uses_the_planning_timezone` | Keep both lots. Their last usable days are D8 and D9. |
+| 62. One case of 12 and 3 pieces in a lot that expires on D5. Another lot has 7 pieces and no expiry. `lot_rows_sum_in_base_units_and_undated_stock_stays_in_free_qty` | Store one `expiring` entry for 15 through D4 and `free_qty = 7`. |
+| 63. Reserve 4 of 10 in an expiring lot, then reserve the rest. `expiring_lot_keeps_reserved_units_in_hard_inventory` | Keep 4 in `hard_inventory` and 6 in `expiring`. Then keep all 10 in `hard_inventory` and omit the lot from `expiring`. |
+| 64. Lot with zero or negative free units. `expiring_stock_requires_positive_free_qty` | Reject the snapshot. |
+| 65. Lot with a last usable day before D0. `expiring_stock_must_be_usable_on_the_snapshot_date` | Reject the snapshot. |
+| 66. One lot in two pools. `expiring_stock_requires_one_last_usable_date_across_pools` | Accept matching last usable days. Reject different days in either input order. |
+| 67. Hard allocation against a free lot line. `a_free_lot_cannot_back_a_hard_allocation` | Reject the allocation source. |
+| 68. Sale of 7 on D3. Lots of 2 and 3 plus 10 in aggregate stock. `soft_pegs_use_expiry_then_lot_id_then_aggregate` | Use the earliest expiry first and break ties by lot ID. Take 2, 3 and 2 in three undated soft pegs. |
+| 69. Lot of 10 usable through D5. Sale of 10 on D7, then repeat on D5. `sale_after_last_usable_day_needs_a_planned_order` | Plan 10 for D7. On D5 the lot covers all 10. |
+| 70. Lot of 10 usable through D5. Sales of 4 on D3 and D7. `only_the_early_sale_uses_the_lot` | Take 4 from the lot on D3 and plan 4 for D7. Report `expiring_stock` for 6 with `scheduled_date` D5. |
+| 71. Hard floor 10, lot of 10 usable through D5 and no demand. `expiry_triggers_a_hard_shortage_and_refill_without_demand` | Report a shortage of 10 on D6. Refill and report recovery on D6 with one day of lead time or D8 with eight days. |
+| 72. Floor 3, lot of 3 usable through D5 and a fully reserved sale on D6. `refill_excludes_expired_stock_even_when_a_sale_is_fully_reserved` | Refill 3 on D6. |
+| 73. Sale uses all 10 lot units on D0. Hard floor 10. POs of 9 on D1 and 1 on D10. `fully_consumed_lot_does_not_reopen_the_refill_cutoff` | Skip the extra D1 check. Plan no order and report recovery on D10. |
+| 74. Hard floor 10, lot of 10 usable through D5, PO 16 on D3 and sale of 4 on D7. `expiry_protects_the_receipt_even_after_the_lot_leaves_the_queue` | Recommend `decrease_qty` to 14. Then report `expiring_stock` for the lot with last usable day D5. |
+| 75. ROP 5, maximum 10 and 6 lot units usable through D0. `reorder_counts_lot_stock_on_the_snapshot_date` | Count all 6 on D0. Create no order. |
+| 76. Display horizon D6. Lots of 2 and 3 usable through D5 and D6. `expiry_on_the_display_horizon_is_reported_but_one_day_later_is_silent` | Report `expiring_stock` only for the 2 units usable through D5. |
+| 77. Phantom with 7 unused lot units, a sale and a PO. `phantom_reports_unused_lot_without_shortage_or_receipt_advice` | Report only `expiring_stock` for 7 on D5. |
+| 78. Stock 3 and sale of 7 on D3. Omit `expiring` from the snapshot. `missing_expiring_field_plans_like_an_empty_map` | Get the same plan as with an empty map. Use 3 from stock, buy 4 for D3 and issue no messages. |
+| 79. Read and write a version 2 snapshot with two expiring lots. `snapshot_file_preserves_expiring_stock` | Preserve the full JSON document, including both lot IDs, dates and quantities. |
+| 80. Run with 10 in LOT-A through D5, 4 in aggregate stock and sales of 4 on D3 and D7. `run_and_show_link_the_lot_peg_and_expiring_stock` | Link the D3 soft peg and `expiring_stock` for 6 to one supply row. Show `inventory LOT-A` for D3 and `inventory` for D7. |
+| 81. Set `lot_id` on a planned supply. `lot_id_rejected_on_planned_supply` | Reject the row under `mrp_supply_source_check`. |
+| 82. Set both `lot_id` and `inventory_id` on inventory supply. `lot_id_rejected_with_inventory_id` | Reject the row under `mrp_supply_source_check`. |
+| 83. Write a hard peg on a free lot line. `lot_inventory_rejects_a_hard_peg` | Reject the result and write no output. |
+| 84. Write a lot peg for a requirement in another pool. `lot_inventory_must_match_the_requirement_node` | Reject the result and write no output. |
+| 85. Change the pool of a stored expiry message. `load_run_rejects_a_lot_message_from_another_pool` | Reject the result when `load_run` reads the message. |
 
 The forecast consumption window is anchored on the sale date `s`. Search `[s - back, s + fwd]` backward first, as rows 20 and 21 show.
 
@@ -940,6 +1014,11 @@ crates/mrp-core/
 
 ### 6.2 Core Types & Public Entrypoint
 
+Snapshot format version 2 keeps `OpeningStock.expiring` optional. Serde reads a missing field
+as an empty map and omits an empty map on write. Each lot needs a positive `free_qty` and
+one `last_usable_date` on or after `snapshot_date` across all nodes. For a lot split across
+opening rows at one node, sum the quantities in ascending order.
+
 For `SupplyOccurrence`, Serde defaults missing `received_qty` and `withheld_qty` to zero and
 `started` to false. The planner rejects negative values for either quantity and rejects
 `started = true` on any supply other than a work order.
@@ -950,7 +1029,7 @@ The error keeps the message and the values that failed the check. Call
 that use more than the available supply.
 
 ```rust
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -994,6 +1073,21 @@ pub enum SupplyType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpeningStock {
+    pub node: PoolNodeKey,
+    pub free_qty: Decimal,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expiring: BTreeMap<ExtKey, ExpiringStock>,
+    pub hard_inventory: BTreeMap<ExtKey, Decimal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpiringStock {
+    pub last_usable_date: NaiveDate,
+    pub free_qty: Decimal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupplyOccurrence {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub durable_key: String,
@@ -1023,6 +1117,7 @@ pub struct SupplyOccurrence {
 #[serde(rename_all = "snake_case")]
 pub enum SupplyRef {
     AggregatedInventory(PoolNodeKey),
+    LotInventory { node: PoolNodeKey, lot_id: ExtKey },
     HardInventory { inventory_id: ExtKey },
     External { supply_type: SupplyType, id: ExtKey },
     Planned(PlannedOrderId),
@@ -1055,6 +1150,7 @@ pub enum EnabledSupply {
 pub enum ActionTarget {
     ItemSitePool,
     Requirement(ReqId),
+    LotInventory(ExtKey),
     PurchaseOrderLine(ExtKey),
     PurchaseOrderLineRelease(ExtKey),
     WorkOrder(ExtKey),
@@ -1079,6 +1175,7 @@ pub enum ActionType {
     Cancel,
     DecreaseQty,
     ReviewDisplacedReceipt,
+    ExpiringStock,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

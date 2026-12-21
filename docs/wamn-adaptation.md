@@ -23,10 +23,17 @@ Purchase and sales lines retain unit prices in `unit_price`. Allocation headers 
 
 Allocation indexes select nonnull references. Inventory identifiers exclude spaces, and a trigger supplies the common pool for individual stock.
 Use the WAMN inventory numbering service in place of `inventory_id_seq`.
-The stand-in uses `lot_id_seq` to generate lot numbers such as `LOT1`. Neither MRP nor the scheduler reads lots yet.
+The stand-in uses `lot_id_seq` to generate lot numbers such as `LOT1`.
+MRP reads `lot` and `lot_status` through `inventory.lot_id`. The scheduler does not read stock.
 Resolve lookup identifiers by code. Give each status family one meaning for open, closed and cancelled states.
 The stand-ins add `open` to purchase and sales release statuses and to work operation and operation line statuses.
 Releases also use `closed`. A cancelled release has neither flag.
+
+Keep rows without lots when joining inventory to lots. For rows with a lot, require `lot_status.active`.
+Convert `lot.expiration_at` to a date in `system_setting.timezone` and subtract one calendar day.
+This last usable day must fall on or after `snapshot_date`. Null and `+infinity` mean no expiry.
+Treat `-infinity` as expired. For held, closed or expired lots, keep only reserved units in `blocked_inventory`.
+For eligible stock, keep reservations in `hard_inventory` by inventory ID. Do not check expiry against the reserved need date.
 
 Keep the planning constraints from migration 0002. Planning records require actual sites, including both ends of transfers.
 Planned orders and firm planned orders must match their order type using their own frozen fields.
@@ -97,7 +104,12 @@ If the commit outcome remains uncertain, keep the file because the run can alrea
 If you build a `PlanningSnapshot` directly, supply complete period order quantity (POQ) windows and full forecast history.
 The planner cannot recover rows that the caller omits.
 
+- Opening stock. Sum free units by item, site and pool. Use `OpeningStock.free_qty` for stock
+  without a lot or with no expiry. Put each expiring lot in `OpeningStock.expiring` by lot ID.
+  Give it a positive `free_qty` in base units and the same `last_usable_date` across all pools and sites.
+  Version 2 snapshots can omit the map when empty. Receipts and planned orders never expire.
 - POQ. A window of W days covers demand and receipts through the first need date plus `W - 1` calendar days.
+  Refill sizing counts stock on the check day and misses any loss from expiry later in the window.
 - Receipts. Set `SupplyOccurrence.received_qty` in base units. Count each purchase receipt once.
   Give each release its named receipts and its share of unnamed receipts. Leave the rest on the line.
   Use built output for work orders and the quantity already dispatched for transfers awaiting dispatch.
@@ -132,8 +144,14 @@ A planned work order and a planned transfer share `demand_planned_order_id`.
 Read the order type from the planned order in the same run.
 Use `mrp_supply` for the supply that a requirement enables, a peg assigns or a message names.
 Keep transfer legs separate even when they share a line.
-Only free stock uses the item, site and demand pool as its key.
+Free stock uses `supply_type = 'inventory'` with the item, site and demand pool.
+Include `lot_id` in `mrp_supply_identity` so each expiring lot has its own row alongside the aggregate.
+Keep the foreign key to `lot(id)`. Allow `lot_id` only on inventory supply with no `inventory_id`.
 If a source row disappears between extraction and persistence, the foreign key rejects the write and the run fails.
+
+Link the lot's soft pegs and `expiring_stock` message to the same supply row.
+The message gives the last usable day in `scheduled_date` and the unused units in `scheduled_qty`.
+Both suggested fields stay empty. `load_run` rejects a lot target if its item, site or pool differs from the message.
 
 Keep `cancel` and `decrease_qty` as advice. Neither changes an order.
 Both give the whole outstanding balance in `scheduled_qty` and leave `suggested_date` empty.

@@ -7,7 +7,7 @@ Material requirements planning (MRP) determines what to buy, make or move and on
 ## Status
 
 This proof of concept (POC) implements Phase 1 and Phase 2 of the [MRP document](docs/plan/wamn_mrp_v2_3.md). Phase 3 and WASM fall outside its scope. PostgreSQL tables stand in for the [WAMN base catalog](docs/plan/wamn_schema_v0_101.md).
-The MRP [regression suite](#regression-suite) covers 49 numbered scenarios and the fixes from the first external review and its follow-up.
+The MRP [regression suite](#regression-suite) covers 85 numbered scenarios and the fixes from the first external review and its follow-up.
 Milestone 3 adds [production scheduling](docs/plan/wamn_sched_v0_8.md) with PostgreSQL and the [wamn-sched command](#the-wamn-sched-command).
 
 ## Quick start
@@ -223,9 +223,12 @@ A finished MRP run cannot reopen. A published MRP run can only become `supersede
 
 Each run stores one `mrp_supply` row for each supply that a requirement, peg or message names.
 A transfer line can supply two legs. Each leg has its own row.
-Free stock uses the item, site and demand pool. A hard stock peg identifies one inventory row.
+Free stock uses the item, site and demand pool. Each expiring lot also has a `lot_id`.
+Its soft pegs and `expiring_stock` message share one supply row. A hard stock peg identifies one inventory row.
 A message can refer to a requirement or a supply in the run. With neither link, `show` displays `item_site_pool`.
 For a transfer, it displays `transfer_in_transit` or `transfer_awaiting_dispatch` and the line ID.
+For a lot, `show` prints the lot ID beside `inventory` and in the message target.
+For the same date, item and site, it lists `expiring_stock` after `review_displaced_receipt` and before `shortage`.
 
 When a statement inserts MRP output, the guard locks each run once in ascending ID order.
 Row guards protect updates and deletes.
@@ -255,6 +258,15 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Sources. Each automatic route needs one effective source across the calculation period. A make route also needs one eligible bill of materials (BOM), the list of production inputs, and its revision.
 - Horizons. The display horizon marks the end of the requested period. The calculation horizon extends it along supply routes so later demand can trigger releases inside the display period.
 - Stock. Extraction converts quantities to each item family's base unit before adding them. Only active individual stock in eligible locations contributes free inventory.
+- Lot status. MRP excludes stock in held, closed or expired lots. It keeps any reserved units as blocked stock.
+  For eligible lots, MRP keeps reservations by inventory ID without checking expiry against the reserved need date.
+- Lot expiry. The last usable day is the day before the local date of `expiration_at` in the planning timezone.
+  Free units can cover needs through that day. Receipts and planned orders never expire. The scheduler does not read stock.
+- Stock order. The ordinary queue uses expiring lots first, by last usable day and then by lot ID.
+  Next it uses all other free stock as one total per item, site and pool. Receipts follow in date order.
+- Expiry messages. For each lot line with unused units and a last usable day before the display horizon,
+  `expiring_stock` gives the last usable day and unused quantity. This includes phantom pools.
+  Lot lines never receive `excess_within_horizon`, `cancel` or `decrease_qty`.
 - Orders. A scheduled release sets a date for part of an order line. Extraction reconciles all releases against the open line total and keeps any remainder on the line.
 - Receipt progress. Each receipt carries `received_qty` in base units. Count purchases once across lines and releases, built output for work orders and units already dispatched for transfers awaiting dispatch. Only a work order with built output or consumed input has `started = true`.
 - Reservations. A hard allocation reserves supply for specific demand. Even during inspection or a delivery delay, active and unexpired reservations take precedence.
@@ -272,7 +284,7 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Scheduling. The engine works backward from need through destination processing and lead time. A required order start before Day 0 triggers `past_due_release` and forward scheduling from Day 0.
 - Availability. The physical receipt date marks arrival. Stock becomes usable after the destination calendar allows the required processing days.
 - Missing dates. Undated demand uses Day 0. For reservation transfers to stock, the local posting date serves as Day 0. Missing receipt dates stay unknown.
-- Lot sizes. A lot is one order quantity. Lot-for-lot (`l4l`) covers the remaining shortage subject to minimum, maximum and multiple constraints.
+- Lot sizes. For order sizing, a lot is one order quantity. Lot-for-lot (`l4l`) covers the remaining shortage subject to minimum, maximum and multiple constraints.
 - Splitting. The engine rejects impossible positive lot sizes before netting. It schedules each lot separately. It covers the shortage through the last new lot and reuses surplus from each lot on its availability date.
 - Components. Gross demand includes a scrap allowance for expected loss. The engine multiplies before division and rounds each final requirement half-up once to six decimal places.
 - Consumption. Actual consumption includes scrap. The planner applies no second allowance to frozen gross inputs.
@@ -302,9 +314,13 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Fixed order quantity (FOQ). The engine repeats the legal split of one fixed quantity until supply covers the shortage. Later demand can use the surplus.
 - Period order quantity (POQ). The engine sizes the order for the largest cumulative deficit within the period starting on the need date. Each eligible receipt counts once.
 - Reorder point (ROP). This threshold triggers one common pool decision after hard allocations and before free supply assignment. Inventory position equals free stock plus dependable open supply minus remaining demand due through Day 0.
+  Free stock includes all lot lines usable on Day 0.
 - Reorder size. At or below the threshold, `foq` orders one fixed quantity and `min_max` orders the gap to maximum stock. Both apply lot constraints.
 - Safety stock. This reserve targets a minimum free balance in the common pool after demand. Soft policy requests a refill without a shortage, and hard policy also reports the dated shortfall and recovery.
 - Reserve refills. The planner counts each dependable receipt once. It updates the attainable refill date as the gap shrinks. Hard safety stock reports include items on engineering hold.
+- Expiry and safety stock. Unused units leave free stock the day after the last usable day, before any refill.
+  The planner checks for a refill that day within the calculation horizon. The protected margin reflects the loss.
+  Hard safety stock reports a shortage even when a refill restores the floor that day.
 - Time fence. This interval blocks new releases before Day 0 plus the configured calendar days. Existing orders stay in place and lateness still uses the original need date.
 - Reschedule in or out. The engine subtracts processing time from the earliest assigned need,
   including hard reservations, to suggest a receipt date. It leaves assignments and coverage intact.
@@ -333,7 +349,7 @@ These groups cover the first external review and the final corrections.
 - Run control. `publish` covers timezone changes and lock loss. `control` covers snapshot files after an uncertain commit. Four documentation tests in `run.rs` make sure that production callers cannot compile code that bypasses `run()`.
 - Schema. `schema_sites`, `schema_order_types` and `schema_mrp` cover site references, frozen order fields, immediate foreign keys and output insert guards.
 
-The table below covers the first 29 scenarios. [Section 5 of the MRP document](docs/plan/wamn_mrp_v2_3.md#5-phased-delivery-sequence--mandatory-regression-suite) names the tests for receipt advice in rows 30 to 57.
+The table below covers the first 29 scenarios. [Section 5 of the MRP document](docs/plan/wamn_mrp_v2_3.md#5-phased-delivery-sequence--mandatory-regression-suite) names the tests for receipt advice in rows 30 to 57 and lot stock in rows 58 to 85.
 Tests for the first 29 scenarios use `row_NN_` names.
 Each cell names one representative test in [mrp-core](crates/mrp-core/tests/) or [wamn-mrp](crates/wamn-mrp/tests/). A dash means that crate has no named test for the row.
 
@@ -658,6 +674,7 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 - Overdue operations. Opening stock counts as on time for input coverage, and its peg stays undated. For job completion, the planner counts working days from the input need date to Day 0 as delay.
 - Scrap exhaustion. An order calls for 10 outputs and 11 gross input units. After the plant builds 5 outputs and consumes all 11 input units, the remaining 5 outputs show zero input demand. If the job needs more material, record it on the work order.
 - The lot splitter rejects more than 10,000 lots per split.
+- POQ refill sizing counts free stock on the check day. It misses the loss of unused units when a lot expires later in the window.
 - Extreme conversion rates. A whole reservation can convert exactly even though one part cannot. If either part needs rounding, the posting names the allocation line and rolls back. For example, a rate of `1.0000000000000000000000000001` prevents a withdrawal of `0.1` base units from one reserved unit.
 - Decimal limits in the stand-in postings. Both the quantity and the rate determine how many digits the product needs. A large quantity times a rate with eleven decimal places can exceed the precision of `rust_decimal`. For example, `999999999999.999999 * 0.99999999999 = 999999999989.99999900000000001`. The posting rejects this inexact conversion. An intermediate balance can exceed the limit despite a representable total. The order of withdrawals can affect success, and a later extraction can reject a posted balance. WAMN replaces the stand-in postings.
 - PostgreSQL rounds excess fractional digits on assignment to `numeric(18, 6)`. Before writing, the persistence layer of `wamn-mrp` rejects any planning result with a quantity that the type cannot store exactly.
