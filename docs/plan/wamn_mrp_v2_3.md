@@ -646,8 +646,9 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
    Once the planner firms the lot, the component ranks as regular demand.
 
    * Consume on-time supplies (`supply.day <= need_date` and `!supply_uncertain`) in stable order until `remaining == 0`.
+   * If any quantity remains, compute `attainable_day` once for that quantity (`+∞` for `none`/`rop`).
+     Keep that date fixed as late receipts reduce the need.
    * While `remaining > 0`:
-     * Compute `attainable_day` for the quantity still to cover (`+∞` for `none`/`rop`). Recalculate it after each late receipt.
      * Peek at the earliest remaining dated future supply `s` (`s.day > need_date` and `!supply_uncertain`).
      * **If `s.day <= attainable_day`:** Match `take = min(remaining, s.qty)` as late coverage, decrement both, and repeat.
      * If no receipt qualifies, stop taking existing receipts.
@@ -674,7 +675,8 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
      * *ROP:* Evaluate **once** from balances after hard matches and *before* any soft assignment: $IP = \text{FreeOnHand} + \text{FreeOpenSupply} - \text{RemainingDueDemand} \le ROP$, sizing via `foq` or `min_max` (`max_stock_qty - IP`) through the lot splitter. Use free opening stock plus dependable eligible unreserved receipts through `calc_horizon_date` less remaining demand due through Day 0. Exclude uncertain, undated and out-of-window receipts. Do not create a separate safety-stock order.
      * **Safety stock.** Check the free `'common'` balance. Skip separate refills for ROP.
        Count dependable free receipts and pending refills once through the attainable refill date.
-       Recalculate that date for the gap still to cover. Method `none` is exempt from floor reports.
+       Set that date once using the gap left after counting receipts and pending refills due on or before the refill day.
+       Method `none` is exempt from floor reports.
 5. **Explosion:**
    * Before explosion, each split lot serving regular demand inherits the priority and rank of its first actual regular peg. Pure reserve lots rank last at equal date and priority.
    * **`make` planned orders:** Explode child requirements from the final lot-sized quantity at

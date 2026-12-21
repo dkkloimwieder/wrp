@@ -164,6 +164,7 @@ impl Need<'_> {
             &mut pool.queue
         };
         let day = self.requirement.need_date;
+        let mut attainable_day = None;
         let mut index = 0;
         while self.open > Decimal::ZERO {
             let Some(key) = queue.get(index) else { break };
@@ -173,9 +174,12 @@ impl Need<'_> {
             match pass {
                 SupplyPass::Retained if balance.netting_date > Some(day) => break,
                 SupplyPass::Free(Some(route)) if balance.netting_date > Some(day) => {
-                    // Each late receipt reduces the quantity we could make instead.
-                    let schedule = route.schedule(TriggerType::MrpShortage, day, self.open)?;
-                    if balance.netting_date > Some(schedule.available_date) {
+                    // Only on-time supply reduces the quantity used to set the cutoff.
+                    if attainable_day.is_none() {
+                        let schedule = route.schedule(TriggerType::MrpShortage, day, self.open)?;
+                        attainable_day = Some(schedule.available_date);
+                    }
+                    if balance.netting_date > attainable_day {
                         break;
                     }
                 }
@@ -344,11 +348,15 @@ impl Replenishment<'_> {
         // available to subsequent needs and out of the POQ lookahead.
         let mut gap = policy.safety_stock_qty;
         let mut counted = 0;
+        let mut refill_day = None;
         for key in &pool.queue {
             let balance = &pool.supplies[key];
             if balance.netting_date > Some(day) {
-                let refill = self.schedule(TriggerType::SafetyStockRefill, day, gap)?;
-                if balance.netting_date > Some(refill.available_date) {
+                if refill_day.is_none() {
+                    let refill = self.schedule(TriggerType::SafetyStockRefill, day, gap)?;
+                    refill_day = Some(refill.available_date);
+                }
+                if balance.netting_date > refill_day {
                     break;
                 }
             }

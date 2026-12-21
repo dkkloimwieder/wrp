@@ -162,18 +162,53 @@ fn late_input_moves_completion_by_the_planned_quantity() -> Result<(), PlanError
     Ok(())
 }
 
+fn two_late_receipts(
+    mut b: SnapshotBuilder,
+    item: &PoolNodeKey,
+) -> (PlanningSnapshot, SupplyRef, SupplyRef) {
+    let first = b.po(item, 2, 1);
+    let second = b.po(item, 6, 2);
+    let mut s = estimated(b);
+    // With 0.25 days of setup, six units take 1.15 days (D2) and four take 0.85 (D1).
+    s.sources[0].lead_time_per_unit_days = Some(Decimal::new(15, 2));
+    (s, first, second)
+}
+
 #[test]
-fn each_late_receipt_reduces_the_wait_for_existing_supply() -> Result<(), PlanError> {
+fn late_receipts_keep_the_six_unit_need_cutoff() -> Result<(), PlanError> {
+    let (mut b, item, _) = assembly();
+    b.sale(&item, 6, 0);
+    let (s, first, second) = two_late_receipts(b, &item);
+    let result = plan(&s)?;
+    assert_eq!(result.planned_orders.len(), 0);
+    assert_eq!(result.peggings.len(), 2);
+    assert_eq!(result.peggings[0].supply, first);
+    assert_eq!(result.peggings[0].pegged_qty, 2.into());
+    assert_eq!(result.peggings[1].supply, second);
+    assert_eq!(result.peggings[1].pegged_qty, 4.into());
+    Ok(())
+}
+
+#[test]
+fn late_receipts_keep_the_six_unit_refill_cutoff() -> Result<(), PlanError> {
+    let (b, item, _) = assembly();
+    let (mut s, _, _) = two_late_receipts(b, &item);
+    s.policies[0].safety_stock_qty = 6.into();
+    assert_eq!(plan(&s)?.planned_orders.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_large_late_receipt_still_leaves_time_for_the_next_receipt() -> Result<(), PlanError> {
     let (mut b, item, _) = assembly();
     b.sale(&item, 100, 0);
     let first = b.po(&item, 90, 2);
-    b.po(&item, 10, 4);
+    let second = b.po(&item, 10, 4);
     let result = plan(&estimated(b))?;
-    // D2 fits ceil(0.25 + 0.05 * 100) = 6. D4 exceeds ceil(0.25 + 0.05 * 10) = 1.
+    // Both receipts fall within the six days needed to make 100 units.
     assert!(result.peggings.iter().any(|peg| peg.supply == first));
-    assert_eq!(result.planned_orders.len(), 1);
-    assert_eq!(result.planned_orders[0].quantity, 10.into());
-    assert_eq!(result.planned_orders[0].available_date, day(1));
+    assert!(result.peggings.iter().any(|peg| peg.supply == second));
+    assert!(result.planned_orders.is_empty());
     Ok(())
 }
 
