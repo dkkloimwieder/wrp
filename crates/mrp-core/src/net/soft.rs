@@ -115,7 +115,11 @@ pub(super) fn run(
         {
             let first = plan.next_planned_order;
             route.plan_lots(
-                route.trigger(&requirement.node, TriggerType::MrpShortage, date, need.open)?,
+                Trigger {
+                    node: &requirement.node,
+                    trigger_type: TriggerType::MrpShortage,
+                    day: date,
+                },
                 route.lots(
                     need.open,
                     floor.map_or(Decimal::ZERO, |_| route.policy.safety_stock_qty),
@@ -241,27 +245,9 @@ struct Trigger<'a> {
     node: &'a PoolNodeKey,
     trigger_type: TriggerType,
     day: NaiveDate,
-    target: Decimal,
-    schedule: Schedule,
 }
 
 impl Replenishment<'_> {
-    fn trigger<'a>(
-        &self,
-        node: &'a PoolNodeKey,
-        trigger_type: TriggerType,
-        day: NaiveDate,
-        target: Decimal,
-    ) -> Result<Trigger<'a>, PlanError> {
-        Ok(Trigger {
-            node,
-            trigger_type,
-            day,
-            target,
-            schedule: self.schedule(trigger_type, day, target)?,
-        })
-    }
-
     fn schedule(
         &self,
         trigger: TriggerType,
@@ -327,7 +313,11 @@ impl Replenishment<'_> {
             _ => unreachable!("validated ROP policy must use FOQ or min/max"),
         };
         self.plan_lots(
-            self.trigger(node, TriggerType::RopTrigger, plan.snapshot_date, target)?,
+            Trigger {
+                node,
+                trigger_type: TriggerType::RopTrigger,
+                day: plan.snapshot_date,
+            },
             self.bounds.split(target)?,
             pool,
             &mut plan.next_planned_order,
@@ -367,7 +357,11 @@ impl Replenishment<'_> {
             gap = qty::checked_sub(gap, balance.remaining_qty)?;
         }
         self.plan_lots(
-            self.trigger(node, TriggerType::SafetyStockRefill, day, gap)?,
+            Trigger {
+                node,
+                trigger_type: TriggerType::SafetyStockRefill,
+                day,
+            },
             self.lots(
                 gap,
                 Decimal::ZERO,
@@ -450,12 +444,7 @@ impl Replenishment<'_> {
             SourceType::Transfer => OrderType::Transfer,
         };
         for (split_index, quantity) in (1..).zip(lots) {
-            let schedule = if quantity == trigger.target || source.lead_time_per_unit_days.is_none()
-            {
-                trigger.schedule
-            } else {
-                self.schedule(trigger.trigger_type, trigger.day, quantity)?
-            };
+            let schedule = self.schedule(trigger.trigger_type, trigger.day, quantity)?;
             // A fence can push the release beyond a supplied snapshot's horizon.
             crate::validate::route_dates(source, schedule.release_date, schedule.release_date)?;
             let id = *next;

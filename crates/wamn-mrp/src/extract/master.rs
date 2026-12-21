@@ -328,25 +328,26 @@ async fn load_durations(
     revisions: Vec<Uuid>,
     sources: &mut [ItemSource],
 ) -> Result<(), Error> {
-    // A missing rate disables the whole revision before any input checks.
-    // Each selected revision belongs to the producing site of its sources.
-    // Turn invalid numbers into NULL so even non-finite values can be
-    // reported with the operation number before decimal conversion.
+    // Keep invalid rows even when a missing rate rules out an estimate.
+    // Return NULL for invalid numbers so sqlx never decodes nonfinite decimals.
     let rows = sqlx::query_as::<_, Operation>(
         "WITH operations AS (
              SELECT o.bom_revision_id, o.line_number, o.number, o.work_center_id,
-                    o.run_rate, coalesce(o.setup_time, 0) AS setup_time,
+                    o.run_rate IS NOT NULL AS has_rate,
+                    CASE WHEN o.run_rate > 0 AND o.run_rate < 'Infinity' THEN o.run_rate END AS rate,
+                    CASE WHEN o.setup_time IS NULL THEN 0
+                         WHEN o.setup_time >= 0 AND o.setup_time < 'Infinity' THEN o.setup_time END AS setup,
                     bool_and(o.run_rate IS NOT NULL) OVER (PARTITION BY o.bom_revision_id) AS rated
              FROM bom_operation o JOIN bom_operation_status s ON s.id = o.status_id
              WHERE o.bom_revision_id = ANY($1) AND s.code = 'active'
          )
          SELECT o.bom_revision_id, o.number, o.work_center_id, c.workday_mask,
-                CASE WHEN o.run_rate > 0 AND o.run_rate < 'Infinity' THEN o.run_rate END AS rate,
-                CASE WHEN o.setup_time >= 0 AND o.setup_time < 'Infinity' THEN o.setup_time END AS setup
+                o.rate, o.setup
          FROM operations o JOIN bom_revision r ON r.id = o.bom_revision_id
          JOIN location_calendar lc ON lc.site_location_id = r.site_location_id
          JOIN calendar c ON c.id = lc.calendar_id AND c.active
-         WHERE o.rated ORDER BY o.bom_revision_id, o.line_number",
+         WHERE o.rated OR (o.has_rate AND o.rate IS NULL) OR o.setup IS NULL
+         ORDER BY o.bom_revision_id, o.line_number",
     )
     .bind(revisions)
     .fetch_all(&mut *db)

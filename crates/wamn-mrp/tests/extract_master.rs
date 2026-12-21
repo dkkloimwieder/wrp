@@ -541,12 +541,12 @@ async fn duration_falls_back_for_the_whole_revision_with_a_missing_rate(
     assert_eq!(after.sources[0].lead_time_per_unit_days, None);
     assert_eq!(after, before);
     assert_eq!(plan(&after)?, original_plan);
-    sqlx::query("UPDATE bom_operation SET run_rate = 0 WHERE id = $1")
-        .bind(bom.operation)
-        .execute(&pool)
-        .await?;
-    assert_eq!(extract(&pool, &options()).await?.snapshot, before);
-    Ok(())
+    let number: String =
+        sqlx::query_scalar("UPDATE bom_operation SET run_rate = 0 WHERE id = $1 RETURNING number")
+            .bind(bom.operation)
+            .fetch_one(&pool)
+            .await?;
+    assert_duration_error(&pool, &number, f.site.work_center, "run_rate").await
 }
 
 async fn assert_duration_error(

@@ -67,10 +67,11 @@ impl Operation {
     }
 
     pub(super) fn timing(&self, seconds: &BTreeMap<Uuid, Decimal>) -> Result<Timing, Error> {
-        let rate = self.rate.ok_or_else(|| self.invalid("invalid run_rate"))?;
+        // An invalid setup can be the only reason a row with a missing rate was selected.
         let setup = self
             .setup
             .ok_or_else(|| self.invalid("invalid setup_time"))?;
+        let rate = self.rate.ok_or_else(|| self.invalid("invalid run_rate"))?;
         let &week = seconds
             .get(&self.work_center_id)
             .ok_or_else(|| self.invalid("no shift calendar"))?;

@@ -24,6 +24,22 @@ fn estimated(b: SnapshotBuilder) -> PlanningSnapshot {
 }
 
 #[test]
+fn twenty_four_units_at_three_per_hour_take_one_eight_hour_day() -> Result<(), PlanError> {
+    let (mut b, item, _) = assembly();
+    b.sale(&item, 24, 1);
+    let mut s = b.build();
+    let workdays = 7;
+    let weekly_seconds = workdays * 8 * 3600;
+    s.sources[0].lead_time_fixed_days = Some(Decimal::ZERO);
+    s.sources[0].lead_time_per_unit_days =
+        Decimal::from(3600 * workdays).checked_div(Decimal::from(3 * weekly_seconds));
+    let orders = plan(&s)?.planned_orders;
+    assert_eq!(orders[0].release_date, day(0));
+    assert_eq!(orders[0].receipt_date, day(1));
+    Ok(())
+}
+
+#[test]
 fn same_deadline_counts_each_lots_working_days() -> Result<(), PlanError> {
     let (mut b, item, _) = assembly();
     b.sale(&item, 10, 14);
@@ -103,6 +119,29 @@ fn capped_lots_explode_at_their_own_release_dates() -> Result<(), PlanError> {
     }
     assert_eq!(result.requirements[0].covered_on_time_qty, 30.into());
     assert_eq!(result.requirements[0].covered_late_qty, 200.into());
+    Ok(())
+}
+
+#[test]
+fn split_reorder_lots_finish_before_the_shutdown() -> Result<(), PlanError> {
+    let mut s = assembly().0.build();
+    let policy = &mut s.policies[0];
+    policy.planning_method = PlanningMethod::Rop;
+    policy.reorder_point_qty = Some(Decimal::ZERO);
+    policy.lot_sizing_rule = LotSizingRule::Foq;
+    policy.fixed_order_qty = Some(4.into());
+    s.sources[0].max_order_qty = Some(2.into());
+    s.sources[0].lead_time_fixed_days = Some(Decimal::ZERO);
+    s.sources[0].lead_time_per_unit_days = Some(Decimal::ONE);
+    for d in 3..=368 {
+        s.calendars[0].exceptions.insert(day(d), false);
+    }
+    let orders = plan(&s)?.planned_orders;
+    assert_eq!(orders.len(), 2);
+    for order in orders {
+        assert_eq!(order.quantity, 2.into());
+        assert_eq!(order.available_date, day(2));
+    }
     Ok(())
 }
 

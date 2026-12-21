@@ -9,7 +9,7 @@ use chrono::NaiveDate;
 use mrp_core::{
     DemandOccurrence, DemandRef, EnabledSupply, PoolNodeKey, SupplyOccurrence, SupplyType,
 };
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -134,25 +134,29 @@ async fn estimate_durations(
     undated: &BTreeMap<Uuid, usize>,
     supplies: &mut [SupplyOccurrence],
 ) -> Result<(), Error> {
-    // As for a routing, a missing rate leaves the entire duration unknown.
+    // Keep invalid rows even when a missing rate rules out an estimate.
+    // Return NULL for invalid numbers so sqlx never decodes nonfinite decimals.
     let rows = sqlx::query_as::<_, Operation>(
         "WITH operations AS (
              SELECT o.work_order_id, o.line_number, o.number, o.work_center_id, o.uom_id,
-                    o.run_rate, coalesce(o.setup_time, 0) AS setup_time,
+                    o.run_rate IS NOT NULL AS has_rate,
+                    CASE WHEN o.run_rate > 0 AND o.run_rate < 'Infinity' THEN o.run_rate END AS rate,
+                    CASE WHEN o.setup_time IS NULL THEN 0
+                         WHEN o.setup_time >= 0 AND o.setup_time < 'Infinity' THEN o.setup_time END AS setup,
                     bool_and(o.run_rate IS NOT NULL) OVER (PARTITION BY o.work_order_id) AS rated
              FROM work_order_operation o JOIN work_order_operation_status s ON s.id = o.status_id
              WHERE o.work_order_id = ANY($1) AND s.open
          )
          SELECT o.work_order_id, o.number, o.work_center_id, c.workday_mask, u.conversion_rate,
-                CASE WHEN o.run_rate > 0 AND o.run_rate < 'Infinity' THEN o.run_rate END AS rate,
-                CASE WHEN o.setup_time >= 0 AND o.setup_time < 'Infinity' THEN o.setup_time END AS setup
+                o.rate, o.setup
          FROM operations o JOIN work_order w ON w.id = o.work_order_id
          JOIN item i ON i.id = w.item_id
          LEFT JOIN unit_of_measure u ON u.id = coalesce(o.uom_id, w.uom_id)
                                     AND u.uom_type_id = i.uom_type_id
          JOIN location_calendar lc ON lc.site_location_id = w.site_location_id
          JOIN calendar c ON c.id = lc.calendar_id AND c.active
-         WHERE o.rated ORDER BY o.work_order_id, o.line_number",
+         WHERE o.rated OR (o.has_rate AND o.rate IS NULL) OR o.setup IS NULL
+         ORDER BY o.work_order_id, o.line_number",
     )
     .bind(undated.keys().copied().collect::<Vec<_>>())
     .fetch_all(&mut *db)
@@ -180,6 +184,7 @@ async fn estimate_durations(
                 .and_then(|n| total.checked_add(n))
                 .ok_or_else(|| op.duration.invalid("duration out of range"))?;
         }
+        let total = total.round_dp_with_strategy(9, RoundingStrategy::MidpointAwayFromZero);
         supply.remaining_run_days = Some(
             u32::try_from(total.ceil())
                 .map_err(|_| first.duration.invalid("duration out of range"))?,

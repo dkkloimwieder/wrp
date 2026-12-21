@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{Days, NaiveDate};
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 
 use crate::{
     Calendar, CalendarDef, ExtKey, ItemSource, PlanError, PlanningSnapshot, SourceType, error,
@@ -139,6 +139,7 @@ impl<'a> CalendarIndex<'a> {
             route.lead = per_unit
                 .checked_mul(quantity)
                 .and_then(|run| fixed.checked_add(run))
+                .map(|days| days.round_dp_with_strategy(9, RoundingStrategy::MidpointAwayFromZero))
                 .and_then(|days| u32::try_from(days.ceil()).ok())
                 .ok_or_else(|| error::invalid_snapshot("lead time estimate", &source.id))?;
         }

@@ -524,7 +524,7 @@ CREATE INDEX mrp_action_run_idx
   day_s = weekly seconds of work at the operation's work center / working days per site week
   lead_time_fixed_days = sum(setup_time / day_s)
   lead_time_per_unit_days = sum((3600 / run_rate) / day_s)
-  lead days for a lot of q base units = ceil(lead_time_fixed_days + lead_time_per_unit_days * q)
+  lead days for q base units = ceil(round_half_up(lead_time_fixed_days + lead_time_per_unit_days * q, 9))
   ```
 
   * Count the working days in the producing site's `workday_mask`. For each work center, combine
@@ -533,14 +533,17 @@ CREATE INDEX mrp_action_run_idx
     or until `end_time`. An end at or before the start falls on the next day.
     Ignore exceptions and daylight saving changes when counting weekly seconds.
   * Use seconds for `setup_time` and zero for a missing value. The `run_rate` gives base units
-    of the item per hour. Round up once after adding setup and run time for the whole lot.
+    of the item per hour. Round the total for the whole lot half-up to nine decimal places
+    in days, then round up to a whole working day.
+  * Before applying the fallback, check every active operation of the selected revision.
+    Reject any supplied rate that is zero, negative or nonfinite and any negative or nonfinite
+    setup time, even when another rate is missing.
   * If the revision has no active operation or any active operation lacks a rate, leave both
     fields empty and use `lead_time_days`. Buy and transfer sources always use `lead_time_days`.
     Reject a snapshot with only one field, a negative value or an estimate on a buy or transfer source.
-  * For operations used in an estimate, reject zero, negative or nonfinite rates and negative or
-    nonfinite setup times. Reject a work center with no active shift calendar or zero weekly
-    seconds. Fail the run and name the operation and work center. If the lead in days does not fit in
-    `u32`, fail planning and name the source.
+  * Only when making an estimate, reject a work center with no active shift calendar or zero
+    weekly seconds. For invalid operation or work center data, fail the run and name the operation
+    and work center. If the lead in days does not fit in `u32`, fail planning and name the source.
 * **Backward Scheduling, Forward Recovery & Child Need Dates:**
   * Work backward from `need_date` through `gr_processing_days` to `receipt_date`. Subtract the lot's lead time to get `required_release_date`.
   * Define `next_working_day(d)` as **inclusive** when `d` is open.
@@ -577,10 +580,12 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
    * If either planned date is missing, use only open `work_order_operation` rows.
      Convert the order's remaining output to each operation's unit. An empty operation unit
      means the work order unit. Use that quantity as `q` and the rate in that unit per hour.
-     Use `day_s`, setup seconds and the validation rules from section 4.1 for each operation.
-     Reject an incompatible unit. Round up once after adding all operations.
-     `remaining_run_days = ceil(sum((setup_time + q * 3600 / run_rate) / day_s))`.
+     Check all supplied rates and setup times on every open operation under section 4.1.
      With no open operation or any missing rate, leave the duration unknown.
+     Otherwise check the work centers, use `day_s` and setup seconds from section 4.1,
+     and reject an incompatible unit. Sum all operations, round the total days half-up to
+     nine decimal places, then round up once to whole days.
+     `remaining_run_days = ceil(round_half_up(sum((setup_time + q * 3600 / run_rate) / day_s), 9))`.
    * In the line unit, compute `remaining = max(0, expected * (1 + scrap) - consumed)`. Apply `scrap_allowance_rate` once to `expected_quantity` before subtracting actual `consumed_quantity`. Convert the balance to base units, then round half-up once to 6 decimal places.
    * Material can be issued in advance. Once all gross input is issued, remaining input is zero even with unfinished output. If the original gross requirement rounds to a positive base quantity and the remaining balance rounds to zero, treat the input as exhausted. Never infer consumption from remaining output. Record additional requirements explicitly.
    * Reject incompatible units on every retained outstanding input, including required future dependency chains. Identify the work order, operation and input line.
