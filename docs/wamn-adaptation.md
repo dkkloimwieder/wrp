@@ -124,9 +124,11 @@ The planner cannot recover rows that the caller omits.
   without a lot or with no expiry. Put each expiring lot in `OpeningStock.expiring` by lot ID.
   Give it a positive `free_qty` in base units and the same `last_usable_date` across all pools and sites.
   Version 2 snapshots can omit the map when empty. Receipts and planned orders never expire.
-- POQ. A window of W days covers demand and receipts through the first need date plus `W - 1` calendar days.
-  A change of source never splits the lot. A faster source can still trigger a second order
-  for a later need if the first lot arrives too late. See row 100 in
+- POQ. A window of W days runs at most through the first need date plus `W - 1` calendar days.
+  Stop before the first following need whose source differs from the lot's source.
+  Only the POQ lookahead excludes demand and receipts from that date onward.
+  Receipts already matched through the attainable date still reduce the shortage.
+  Use the same cutoff for POQ refills. See rows 99, 100 and 116 through 118 in
   [the regression suite](plan/wamn_mrp_v2_3.md#5-phased-delivery-sequence--mandatory-regression-suite).
   Refill sizing counts stock on the check day and misses any loss from expiry later in the window.
 - Receipts. Set `SupplyOccurrence.received_qty` in base units. Count each purchase receipt once.

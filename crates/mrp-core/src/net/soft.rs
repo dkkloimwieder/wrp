@@ -45,6 +45,9 @@ impl Routes<'_> {
 #[derive(Debug)]
 pub(super) struct Replenishment<'a> {
     source: &'a ItemSource,
+    sources: &'a [&'a ItemSource],
+    node: &'a NodeKey,
+    snapshot: &'a PlanningSnapshot,
     calendars: &'a CalendarIndex<'a>,
     bounds: LotBounds,
     policy: &'a ItemPlanningPolicy,
@@ -74,6 +77,9 @@ pub(super) fn replenishment<'a>(
             &source.id,
             Replenishment {
                 source,
+                sources,
+                node,
+                snapshot,
                 calendars,
                 bounds: lot_sizing::validate(source)?,
                 policy,
@@ -510,6 +516,10 @@ impl Replenishment<'_> {
                     .peekable();
                 for row in following {
                     if (row.need_date - day).num_days() >= i64::from(days) {
+                        break;
+                    }
+                    let source = source_on(self.sources, self.node, row.need_date, self.snapshot)?;
+                    if source.id != self.source.id {
                         break;
                     }
                     // Only demand can raise the peak. Count each receipt once, before

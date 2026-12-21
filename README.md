@@ -7,7 +7,7 @@ Material requirements planning (MRP) determines what to buy, make or move and on
 ## Status
 
 This proof of concept (POC) implements Phase 1 and Phase 2 of the [MRP document](docs/plan/wamn_mrp_v2_3.md). Phase 3 and WASM fall outside its scope. PostgreSQL tables stand in for the [WAMN base catalog](docs/plan/wamn_schema_v0_101.md).
-The MRP [regression suite](#regression-suite) covers 115 numbered scenarios and the fixes from the first external review and its follow-up.
+The MRP [regression suite](#regression-suite) covers 118 numbered scenarios and the fixes from the first external review and its follow-up.
 Milestone 3 adds [production scheduling](docs/plan/wamn_sched_v0_8.md) with PostgreSQL and the [wamn-sched command](#the-wamn-sched-command).
 
 ## Quick start
@@ -326,7 +326,9 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Forecast boundaries. Older buckets and sales beyond the calculation cutoff can affect matching. Extraction withholds reserved supply for those later sales, and the planner creates no requirements for them.
 - Fixed order quantity (FOQ). The engine repeats the legal split of one fixed quantity until supply covers the shortage. Later demand can use the surplus.
 - Period order quantity (POQ). The engine sizes the order for the largest cumulative deficit within the period starting on the need date. Each eligible receipt counts once.
-  The first need sets the source for the whole lot. A source change never splits it.
+  The first need sets the lot's source. The period ends early if a later need uses a different source.
+  The POQ lookahead excludes demand and receipts from that need date onward.
+  Receipts already matched through the attainable date still reduce the shortage.
 - Reorder point (ROP). This threshold triggers one common pool decision after hard allocations and before free supply assignment. Inventory position equals free stock plus dependable open supply minus remaining demand due through Day 0.
   Free stock includes all lot lines usable on Day 0. The order uses the Day 0 source.
 - Reorder size. At or below the threshold, `foq` orders one fixed quantity and `min_max` orders the gap to maximum stock. Both apply lot constraints.
@@ -370,7 +372,7 @@ These groups cover the first external review and the final corrections.
 - Run control. `publish` covers timezone changes and lock loss. `control` covers snapshot files after an uncertain commit. Four documentation tests in `run.rs` make sure that production callers cannot compile code that bypasses `run()`.
 - Schema. `schema_sites`, `schema_order_types` and `schema_mrp` cover site references, frozen order fields, immediate foreign keys and output insert guards.
 
-The table below covers the first 29 scenarios. [Section 5 of the MRP document](docs/plan/wamn_mrp_v2_3.md#5-phased-delivery-sequence--mandatory-regression-suite) names the tests for receipt advice in rows 30 to 57, lot stock in rows 58 to 85 and dated sources in rows 86 to 115.
+The table below covers the first 29 scenarios. [Section 5 of the MRP document](docs/plan/wamn_mrp_v2_3.md#5-phased-delivery-sequence--mandatory-regression-suite) names the tests for receipt advice in rows 30 to 57, lot stock in rows 58 to 85 and dated sources in rows 86 to 118.
 Tests for the first 29 scenarios use `row_NN_` names.
 Each cell names one representative test in [mrp-core](crates/mrp-core/tests/) or [wamn-mrp](crates/wamn-mrp/tests/). A dash means that crate has no named test for the row.
 
@@ -697,9 +699,6 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 - Scrap exhaustion. An order calls for 10 outputs and 11 gross input units. After the plant builds 5 outputs and consumes all 11 input units, the remaining 5 outputs show zero input demand. If the job needs more material, record it on the work order.
 - The lot splitter rejects more than 10,000 lots per split.
 - POQ refill sizing counts free stock on the check day. It misses the loss of unused units when a lot expires later in the window.
-- A faster source can trigger a second order for demand already in a POQ lot. In row 100,
-  the first lot includes 2 units for D8 and 3 for D12 but arrives on D15. The new source
-  can supply D12, so the planner orders another 3 units.
 - Extreme conversion rates. A whole reservation can convert exactly even though one part cannot. If either part needs rounding, the posting names the allocation line and rolls back. For example, a rate of `1.0000000000000000000000000001` prevents a withdrawal of `0.1` base units from one reserved unit.
 - Decimal limits in the stand-in postings. Both the quantity and the rate determine how many digits the product needs. A large quantity times a rate with eleven decimal places can exceed the precision of `rust_decimal`. For example, `999999999999.999999 * 0.99999999999 = 999999999989.99999900000000001`. The posting rejects this inexact conversion. An intermediate balance can exceed the limit despite a representable total. The order of withdrawals can affect success, and a later extraction can reject a posted balance. WAMN replaces the stand-in postings.
 - PostgreSQL rounds excess fractional digits on assignment to `numeric(18, 6)`. Before writing, the persistence layer of `wamn-mrp` rejects any planning result with a quantity that the type cannot store exactly.

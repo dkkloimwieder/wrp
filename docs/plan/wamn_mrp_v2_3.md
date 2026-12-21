@@ -682,7 +682,7 @@ Use `source_on` in `sourcing.rs` to select the source for each lot.
 | Lot | Day for source selection |
 | :--- | :--- |
 | Shortage | The shortage need date |
-| Period order quantity (POQ) | The first need date in the window. A source change never splits the lot. |
+| Period order quantity (POQ) | The first need date. End the window before the first following need whose source differs from the lot's source. |
 | Reorder point (ROP) | `snapshot_date` |
 | Safety stock refill | The day of the refill check |
 
@@ -758,14 +758,14 @@ If a fence pushes release past the source's expiration date, keep that source.
      remaining shortage. Phase 2 also supports `foq` and `poq`. For `foq`, repeat the complete
      legal split of the fixed quantity until the actual total covers the shortage. For `poq`,
      use the peak cumulative deficit
-     $\max_{k \in [t, t+W)} \max(0, \text{Floor}_k + \sum_{j=t}^k D_j - \text{Open}_t - \sum_{j=t}^k R_j)$.
+     $\max_{k \in [t, e)} \max(0, \text{Floor}_k + \sum_{j=t}^k D_j - \text{Open}_t - \sum_{j=t}^k R_j)$.
+     Start with $e = t + W$. For each following need in the window, call `source_on` for its
+     need date. At the first different source ID, set $e$ to that date and stop the POQ
+     lookahead before counting receipts or demand for that need. Receipts already matched
+     through the attainable date still reduce the shortage. Apply the same cutoff to POQ safety stock refills.
+     Size any remaining shortage at the new source even if its longer lead makes the order late.
      Count each receipt once. POQ refill sizing counts stock usable on the check day.
      It misses the loss of unused stock when a lot expires later in the window. This is a known limit.
-   * **Known POQ limit at a change to a faster source.** The first lot can include a later
-     need in its quantity but arrive after the new source can meet that need. The planner
-     then orders again. For example, A takes 15 days through D9 and B takes one day from D10.
-     A five-day window covers 2 units on D8 and 3 on D12. The planner orders 5 from A for D15
-     and 3 from B for D12.
    * Schedule each new make lot with its own quantity, including ROP and safety stock lots.
      Lots for one need can have different release and availability dates.
      Assign the new lots through the latest new availability date until they cover the full shortage.
@@ -1074,8 +1074,8 @@ If a fence pushes release past the source's expiration date, keep that source.
 | 96. Need 2 on D8 and 9 on D12. B replaces A on D10. `shortages_use_the_lead_and_lot_limits_of_each_vendor` | Release 2 from A on D7 and two lots of 6 from B on D8. Reversing the sources leaves the plan unchanged. |
 | 97. A new purchase for D12 takes 15 days. `late_receipt_beats_the_purchase_attainable_with_the_new_lead` | Use the D14 receipt and place no new order. |
 | 98. Transfer 3 for D8 and make 5 for D12. `transfer_then_make_creates_separate_dispatch_and_component_needs` | Require 3 at the origin on D7 and 10 components at the plant on D8. |
-| 99. A five-day POQ window covers 2 on D12 and 3 on D15. The multiple changes from 4 to 10 on D14. `poq_keeps_one_lot_from_the_first_need_across_a_change` | Release one lot of 8 on D10 from the D12 source. Peg both needs to it. |
-| 100. The lead drops from 15 days to one on D10. `poq_records_current_behavior_at_a_changeover_to_a_shorter_lead` | Record the known limit in section 4.3. Order 5 from the first source for D15 and another 3 from the second for D12. |
+| 99. Five-day POQ. Demand is 2 on D12 and 3 on D15. The source changes on D14 and the multiple rises from 4 to 10. `poq_uses_each_sources_multiple_and_reuses_surplus` | Release 4 on D10 for D12. Use the 2 surplus units on D15 and order 10 from the second source for the remaining unit. |
+| 100. Five-day POQ. Demand is 2 on D8 and 3 on D12. The lead drops from 15 days to one on D10. `poq_lot_ends_at_a_changeover_to_a_shorter_lead` | Order 2 from the first source for D15 and 3 from the second for D12. |
 | 101. Compare ROP and a refill after D12 demand. `reorder_uses_snapshot_day_and_safety_stock_uses_refill_day` | ROP uses the D0 source for D13 availability. The refill uses the D12 source for D12 availability. |
 | 102. Components for two orders arrive on D15. `late_component_delays_work_by_the_selected_production_lead` | Project availability on D16 and D19 using the respective leads of one and four days. |
 | 103. A phantom changes BOM on D10. `phantom_explodes_the_bom_on_each_need_date` | Order 2 gears for D9 and 3 bolts for D10. |
@@ -1091,6 +1091,9 @@ If a fence pushes release past the source's expiration date, keep that source.
 | 113. A firm purchase of 10 keeps an inactive 300-day source. `inactive_source_stays_with_its_firm_order_only` | Extend D180 to D182 with the current source. Buy only the remaining 2 from it. |
 | 114. A transfer lacks a delivery date. `inactive_firm_transfer_source_never_supplies_a_fallback_duration` | Leave the duration unknown with only an inactive source. Use three days once an active source supplies that lead. |
 | 115. A firm make source expired before D0. `expired_firm_make_needs_no_current_shift_calendar` | Load no live BOM for it. Keep D4 release, D8 receipt, D9 availability and the frozen input of 5 on D4. |
+| 116. Five-day POQ. Demand is 2 on D8 and 3 on D12. The lead rises from one day to 15 on D10. `row_116_poq_lot_ends_at_a_changeover_to_a_longer_lead` | Order 2 from the first source for D8. Release 3 from the second on D0 for D15. Peg all D12 demand to the second lot. |
+| 117. Five-day POQ. Demand is 2 on D2 and 3 on D4. The source changes on D10. `row_117_poq_keeps_one_lot_when_the_source_changes_after_the_period` | Order one lot of 5 from the first source for D2. |
+| 118. Five-day POQ. Demand is 2 on D8, 1 on D9 and 3 on D12. B replaces A on D10. Both leads are one day. `row_118_poq_combines_needs_until_the_source_changes` | Order one lot of 3 from A for D8 to cover D8 and D9, and one lot of 3 from B for D12. |
 
 Two earlier tests also cover dated sources. `adjacent_dated_routes_are_accepted` accepts a
 change from D90 to D91. `fenced_release_after_expiry_keeps_the_need_date_source` keeps the
