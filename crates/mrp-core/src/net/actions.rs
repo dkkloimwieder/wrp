@@ -4,8 +4,8 @@ use chrono::NaiveDate;
 
 use super::{UnassignedReceipt, state::PoolState};
 use crate::{
-    ActionMessage, ActionTarget, ActionType, ItemPlanningPolicy, PlannedOrder, Requirement,
-    SupplyOccurrence, SupplyType,
+    ActionMessage, ActionTarget, ActionType, ItemPlanningPolicy, PlanError, PlannedOrder,
+    Requirement, SupplyOccurrence, SupplyType, error,
 };
 
 /// Emit shortages and overdue releases. Leave receipt advice to propagation.
@@ -79,9 +79,9 @@ pub(super) fn run<'a>(
 }
 
 /// Identifies an existing receipt in both netting and propagation messages.
-pub(crate) fn receipt_target(receipt: &SupplyOccurrence) -> ActionTarget {
+pub(crate) fn receipt_target(receipt: &SupplyOccurrence) -> Result<ActionTarget, PlanError> {
     let id = receipt.id.clone();
-    match receipt.supply_type {
+    Ok(match receipt.supply_type {
         SupplyType::PurchaseOrderLine => ActionTarget::PurchaseOrderLine(id),
         SupplyType::PurchaseOrderLineRelease => ActionTarget::PurchaseOrderLineRelease(id),
         SupplyType::WorkOrder => ActionTarget::WorkOrder(id),
@@ -89,9 +89,11 @@ pub(crate) fn receipt_target(receipt: &SupplyOccurrence) -> ActionTarget {
         SupplyType::TransferAwaitingDispatch => ActionTarget::TransferAwaitingDispatch(id),
         SupplyType::FirmPlannedOrder => ActionTarget::FirmPlannedOrder(id),
         SupplyType::Inventory | SupplyType::PlannedOrder => {
-            unreachable!("invalid type for a validated receipt {receipt:?}")
+            return Err(error::internal_invariant(format!(
+                "invalid type for a validated receipt {receipt:?}"
+            )));
         }
-    }
+    })
 }
 
 #[cfg(test)]

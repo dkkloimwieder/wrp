@@ -9,6 +9,7 @@ use rust_decimal::Decimal;
 use crate::{
     DemandOccurrence, DemandRef, EnabledSupply, ExtKey, HardAllocation, NodeKey, PlanError,
     PlannedOrderId, PlanningSnapshot, PoolNodeKey, ReqId, SupplyOccurrence, SupplyRef, SupplyType,
+    error,
     graph::SourcingGraph,
     qty,
     schedule::{CalendarIndex, add_gr_days},
@@ -156,7 +157,11 @@ impl<'a> PoolState<'a> {
     }
 
     /// Retain the lot balance and make any surplus available in chronological order.
-    pub(super) fn add_lot(&mut self, key: SupplyRef, balance: SupplyBalance<'a>) {
+    pub(super) fn add_lot(
+        &mut self,
+        key: SupplyRef,
+        balance: SupplyBalance<'a>,
+    ) -> Result<(), PlanError> {
         // The calculation horizon limits existing receipts only.
         if balance.remaining_qty > Decimal::ZERO {
             let position = balance.queue_key(&key);
@@ -166,10 +171,12 @@ impl<'a> PoolState<'a> {
             self.queue.insert(index, key.clone());
         }
         let previous = self.supplies.insert(key, balance);
-        assert!(
-            previous.is_none(),
-            "each planned order must have a unique supply key"
-        );
+        if previous.is_some() {
+            return Err(error::internal_invariant(
+                "each planned order must have a unique supply key",
+            ));
+        }
+        Ok(())
     }
 }
 

@@ -7,7 +7,7 @@ use rust_decimal::Decimal;
 use super::state::PoolState;
 use crate::{
     ActionMessage, ActionTarget, ActionType, Pegging, PeggingType, PlanError, Requirement,
-    SupplyRef, qty,
+    SupplyRef, error, qty,
 };
 
 /// Deduct each validated allocation portion from both balances in allocation order.
@@ -28,24 +28,33 @@ pub(super) fn pre_match(
         .collect();
     for allocation in &pool.allocations {
         let Some(&requirement) = by_demand.get(&allocation.demand) else {
-            unreachable!("missing requirement for validated allocation {allocation:?}");
+            return Err(error::internal_invariant(format!(
+                "missing requirement for validated allocation {allocation:?}"
+            )));
         };
         let Some(open) = pool.open_qty.get_mut(&requirement.id) else {
-            unreachable!("missing open balance for requirement {:?}", requirement.id);
+            return Err(error::internal_invariant(format!(
+                "missing open balance for requirement {:?}",
+                requirement.id
+            )));
         };
         let Some(supply) = pool.supplies.get_mut(&allocation.supply) else {
-            unreachable!("missing supply for validated allocation {allocation:?}");
+            return Err(error::internal_invariant(format!(
+                "missing supply for validated allocation {allocation:?}"
+            )));
         };
         let quantity = allocation.open_qty;
-        assert!(
-            quantity <= *open,
-            "validated allocation {allocation:?} exceeds open demand {open}"
-        );
-        assert!(
-            quantity <= supply.remaining_qty,
-            "validated allocation {allocation:?} exceeds remaining supply {}",
-            supply.remaining_qty
-        );
+        if quantity > *open {
+            return Err(error::internal_invariant(format!(
+                "validated allocation {allocation:?} exceeds open demand {open}"
+            )));
+        }
+        if quantity > supply.remaining_qty {
+            return Err(error::internal_invariant(format!(
+                "validated allocation {allocation:?} exceeds remaining supply {}",
+                supply.remaining_qty
+            )));
+        }
         *open = qty::checked_sub(*open, quantity)?;
         supply.remaining_qty = qty::checked_sub(supply.remaining_qty, quantity)?;
 

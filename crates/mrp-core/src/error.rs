@@ -16,6 +16,8 @@ pub struct PlanError {
 
 #[derive(Debug, thiserror::Error)]
 enum ErrorType {
+    #[error("{0}")]
+    InternalInvariant(String),
     #[error("sourcing cycle through {0:?}")]
     Cycle(Vec<NodeKey>),
     #[error("no positive lot satisfies the constraints of source {0:?}")]
@@ -58,6 +60,10 @@ fn capture(error_type: ErrorType) -> PlanError {
         error_type,
         backtrace: Backtrace::capture(),
     }
+}
+
+pub(crate) fn internal_invariant(message: impl Into<String>) -> PlanError {
+    capture(ErrorType::InternalInvariant(message.into()))
 }
 
 /// Report a cycle in the sourcing graph with its ordered path.
@@ -145,6 +151,11 @@ pub(crate) fn requirement_rounds_to_zero() -> PlanError {
 }
 
 impl PlanError {
+    /// Whether an internal planner invariant failed.
+    pub fn is_internal_invariant(&self) -> bool {
+        matches!(self.error_type, ErrorType::InternalInvariant(_))
+    }
+
     /// Whether a quantity calculation exceeded decimal capacity.
     pub fn is_arithmetic_overflow(&self) -> bool {
         matches!(self.error_type, ErrorType::ArithmeticOverflow(_))

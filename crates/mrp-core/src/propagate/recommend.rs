@@ -229,7 +229,7 @@ fn reschedule(
             };
         actions.push(ActionMessage {
             node: node.clone(),
-            target: net::receipt_target(receipt),
+            target: net::receipt_target(receipt)?,
             action_type,
             scheduled_date: Some(scheduled),
             suggested_date: Some(suggested),
@@ -380,7 +380,7 @@ fn classify(
             };
             let message = ActionMessage {
                 node: receipt.node.clone(),
-                target: net::receipt_target(receipt),
+                target: net::receipt_target(receipt)?,
                 action_type,
                 scheduled_date: balance.scheduled_date,
                 suggested_date: None,

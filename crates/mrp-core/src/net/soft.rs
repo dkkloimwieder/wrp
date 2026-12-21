@@ -13,7 +13,7 @@ use super::{
 use crate::{
     EnabledSupply, ExtKey, ItemPlanningPolicy, ItemSource, LotSizingRule, OrderType, Pegging,
     PeggingType, PlanError, PlannedOrder, PlannedOrderId, PoolNodeKey, Requirement, SourceType,
-    SupplyRef, TriggerType,
+    SupplyRef, TriggerType, error,
     lot_sizing::{self, LotBounds},
     qty,
     schedule::{CalendarIndex, Schedule},
@@ -41,10 +41,10 @@ pub(super) fn replenishment<'a>(
         return Ok(None);
     }
     let Some(source) = source else {
-        unreachable!(
+        return Err(error::internal_invariant(format!(
             "validated replenishment node has no source: {:?}",
             policy.item_id
-        );
+        )));
     };
     let intercompany = source
         .src_site_location_id
@@ -133,10 +133,11 @@ pub(super) fn run(
                 &mut result.planned_orders,
             )?;
             need.consume(pool, SupplyPass::NewLots(first))?;
-            assert!(
-                need.open.is_zero(),
-                "lot split must cover the entire shortage"
-            );
+            if !need.open.is_zero() {
+                return Err(error::internal_invariant(
+                    "lot split must cover the entire shortage",
+                ));
+            }
         }
         pool.open_qty.insert(requirement.id, need.open);
     }
@@ -173,7 +174,9 @@ impl Need<'_> {
         while self.open > Decimal::ZERO {
             let Some(key) = queue.get(index) else { break };
             let Some(balance) = pool.supplies.get_mut(key) else {
-                unreachable!("queued supply {key:?} has no balance");
+                return Err(error::internal_invariant(format!(
+                    "queued supply {key:?} has no balance"
+                )));
             };
             match pass {
                 SupplyPass::Retained if balance.netting_date > Some(day) => break,
@@ -219,10 +222,11 @@ impl Need<'_> {
 
     fn take(&mut self, key: &SupplyRef, supply: &mut SupplyBalance<'_>) -> Result<(), PlanError> {
         let quantity = self.open.min(supply.remaining_qty);
-        assert!(
-            quantity > Decimal::ZERO && !supply.uncertain,
-            "soft match requires positive demand and usable supply {key:?}"
-        );
+        if quantity <= Decimal::ZERO || supply.uncertain {
+            return Err(error::internal_invariant(format!(
+                "soft match requires positive demand and usable supply {key:?}"
+            )));
+        }
         self.open = qty::checked_sub(self.open, quantity)?;
         supply.remaining_qty = qty::checked_sub(supply.remaining_qty, quantity)?;
         self.pegs.push(Pegging {
@@ -280,7 +284,9 @@ impl Replenishment<'_> {
     ) -> Result<(), PlanError> {
         let policy = self.policy;
         let Some(point) = policy.reorder_point_qty else {
-            unreachable!("validated ROP policy must have a reorder point");
+            return Err(error::internal_invariant(
+                "validated ROP policy must have a reorder point",
+            ));
         };
         // After hard matches the queue contains only free stock and dependable
         // receipts within the calculation horizon. Future needs have no claim yet.
@@ -300,17 +306,25 @@ impl Replenishment<'_> {
         let target = match policy.lot_sizing_rule {
             LotSizingRule::Foq => {
                 let Some(fixed) = policy.fixed_order_qty else {
-                    unreachable!("validated FOQ policy must have a fixed quantity");
+                    return Err(error::internal_invariant(
+                        "validated FOQ policy must have a fixed quantity",
+                    ));
                 };
                 fixed
             }
             LotSizingRule::MinMax => {
                 let Some(max) = policy.max_stock_qty else {
-                    unreachable!("validated min/max policy must have a stock maximum");
+                    return Err(error::internal_invariant(
+                        "validated min/max policy must have a stock maximum",
+                    ));
                 };
                 qty::checked_sub(max, position)?
             }
-            _ => unreachable!("validated ROP policy must use FOQ or min/max"),
+            _ => {
+                return Err(error::internal_invariant(
+                    "validated ROP policy must use FOQ or min/max",
+                ));
+            }
         };
         self.plan_lots(
             Trigger {
@@ -390,13 +404,17 @@ impl Replenishment<'_> {
             LotSizingRule::L4l => self.bounds.split(target),
             LotSizingRule::Foq => {
                 let Some(fixed) = policy.fixed_order_qty else {
-                    unreachable!("validated FOQ policy must have a fixed quantity");
+                    return Err(error::internal_invariant(
+                        "validated FOQ policy must have a fixed quantity",
+                    ));
                 };
                 self.bounds.split_fixed(target, fixed)
             }
             LotSizingRule::Poq => {
                 let Some(days) = policy.period_order_days else {
-                    unreachable!("validated POQ policy must have a period length");
+                    return Err(error::internal_invariant(
+                        "validated POQ policy must have a period length",
+                    ));
                 };
                 // The target already accounts for free stock and receipts
                 // through the attainable date, including any pending refill.
@@ -425,7 +443,9 @@ impl Replenishment<'_> {
                 // The constant floor shifts the whole window by the same amount.
                 self.bounds.split(qty::checked_add(peak, floor)?)
             }
-            LotSizingRule::MinMax => unreachable!("min/max requires reorder-point planning"),
+            LotSizingRule::MinMax => Err(error::internal_invariant(
+                "min/max requires reorder-point planning",
+            )),
         }
     }
 
@@ -477,7 +497,7 @@ impl Replenishment<'_> {
                 netting_date: Some(schedule.available_date),
                 uncertain: false,
             };
-            pool.add_lot(key, balance);
+            pool.add_lot(key, balance)?;
         }
         Ok(())
     }
@@ -904,7 +924,7 @@ mod tests {
                     netting_date: Some(day(3)),
                     uncertain: false,
                 },
-            );
+            )?;
         }
         assert_eq!(pool.queue, [po, first, second]);
         Ok(())

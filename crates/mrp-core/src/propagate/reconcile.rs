@@ -7,7 +7,7 @@ use rust_decimal::Decimal;
 
 use super::Assignments;
 use crate::{
-    Pegging, PlanError, PlanningResult, PlanningSnapshot, ReqId, Requirement, SupplyRef, qty,
+    Pegging, PlanError, PlanningResult, PlanningSnapshot, ReqId, Requirement, SupplyRef, error, qty,
 };
 
 /// Classify settled pegs, roll up nonstock needs, then verify both sides of the ledger.
@@ -175,27 +175,31 @@ fn check_requirement(
     }
     let id = row.id;
     let required = row.required_qty;
-    assert!(
-        total <= required,
-        "requirement {id:?} has {total} pegged but requires {required}"
-    );
-    assert!(
-        row.covered_on_time_qty == on_time,
-        "requirement {id:?} has {} on time but on-time pegs total {on_time}",
-        row.covered_on_time_qty
-    );
-    assert!(
-        row.covered_late_qty == late,
-        "requirement {id:?} has {} late but late pegs total {late}",
-        row.covered_late_qty
-    );
+    if total > required {
+        return Err(error::internal_invariant(format!(
+            "requirement {id:?} has {total} pegged but requires {required}"
+        )));
+    }
+    if row.covered_on_time_qty != on_time {
+        return Err(error::internal_invariant(format!(
+            "requirement {id:?} has {} on time but on-time pegs total {on_time}",
+            row.covered_on_time_qty
+        )));
+    }
+    if row.covered_late_qty != late {
+        return Err(error::internal_invariant(format!(
+            "requirement {id:?} has {} late but late pegs total {late}",
+            row.covered_late_qty
+        )));
+    }
     let unassigned = qty::checked_sub(required, total)?;
     let residual = qty::checked_sub(qty::checked_sub(required, on_time)?, late)?;
-    assert!(
-        row.uncovered_qty == residual && residual == qty::checked_add(unassigned, uncertain)?,
-        "requirement {id:?} has {} uncovered but {residual} remaining, {unassigned} unassigned and {uncertain} uncertain",
-        row.uncovered_qty
-    );
+    if row.uncovered_qty != residual || residual != qty::checked_add(unassigned, uncertain)? {
+        return Err(error::internal_invariant(format!(
+            "requirement {id:?} has {} uncovered but {residual} remaining, {unassigned} unassigned and {uncertain} uncertain",
+            row.uncovered_qty
+        )));
+    }
     Ok(())
 }
 
@@ -250,10 +254,55 @@ fn check_supplies(snapshot: &PlanningSnapshot, result: &PlanningResult) -> Resul
         }
     }
     for (key, Balance { pegged, available }) in balances {
-        assert!(
-            pegged <= available,
-            "supply {key:?} has {pegged} pegged but only {available} available"
-        );
+        if pegged > available {
+            return Err(error::internal_invariant(format!(
+                "supply {key:?} has {pegged} pegged but only {available} available"
+            )));
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{PlanError, PlanningMethod, fixture::SnapshotBuilder, net, propagate, validate};
+
+    fn corrupt_last_peg(stock: i32, needs: &[i32], amount: i32) -> Result<(), PlanError> {
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("part");
+        b.free_stock(&item, stock);
+        for &need in needs {
+            b.sale(&item, need, 2);
+        }
+        let mut snapshot = b.build();
+        snapshot.policies[0].planning_method = PlanningMethod::None;
+        let (calendars, graph) = validate::prepare(&snapshot)?;
+        let (mut result, inputs) = net::run(&snapshot, &graph, &calendars)?;
+        let Some(peg) = result.peggings.last_mut() else {
+            unreachable!("expected a stock peg to corrupt");
+        };
+        peg.pegged_qty = amount.into();
+        propagate::run(&snapshot, &calendars, &inputs, &mut result)
+    }
+
+    #[test]
+    fn excess_assignment_names_the_requirement() {
+        let error = corrupt_last_peg(6, &[5], 6).unwrap_err();
+        assert!(error.is_internal_invariant());
+        assert!(
+            error
+                .to_string()
+                .contains("requirement ReqId(1) has 6 pegged but requires 5")
+        );
+    }
+
+    #[test]
+    fn excess_assignment_names_the_supply() {
+        // Each sale can take three, but the pool has only five between them.
+        let error = corrupt_last_peg(5, &[3, 3], 3).unwrap_err();
+        assert!(error.is_internal_invariant());
+        let message = error.to_string();
+        assert!(message.contains("supply AggregatedInventory"));
+        assert!(message.contains("has 6 pegged but only 5 available"));
+    }
 }

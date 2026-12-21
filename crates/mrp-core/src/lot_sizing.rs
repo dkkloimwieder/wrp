@@ -102,14 +102,14 @@ impl LotBounds {
     /// # Errors
     /// Returns a [lot limit error](PlanError::is_lot_limit_exceeded) before
     /// allocating the output if the shortage requires more than 10,000 lots.
-    ///
-    /// # Panics
-    /// Panics if the caller supplies a zero or negative shortage.
+    /// Returns an [invariant error](PlanError::is_internal_invariant) for a
+    /// zero or negative shortage or if lot capacity cannot cover the total.
     pub fn split(&self, shortage: Decimal) -> Result<Vec<Decimal>, PlanError> {
-        assert!(
-            shortage > Decimal::ZERO,
-            "lot splitting requires a positive shortage"
-        );
+        if shortage <= Decimal::ZERO {
+            return Err(error::internal_invariant(
+                "lot splitting requires a positive shortage",
+            ));
+        }
 
         let required = match self.multiple {
             None => shortage,
@@ -147,10 +147,11 @@ impl LotBounds {
             lots.push(checked_add(self.lower, extra)?);
             remaining = checked_sub(remaining, extra)?;
         }
-        assert!(
-            remaining.is_zero(),
-            "lot capacity must cover the order total"
-        );
+        if !remaining.is_zero() {
+            return Err(error::internal_invariant(
+                "lot capacity must cover the order total",
+            ));
+        }
         Ok(lots)
     }
 }
@@ -282,19 +283,31 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "lot splitting requires a positive shortage")]
     fn zero_shortage_is_a_caller_bug() {
-        let _ = validate(&source(0, None, None))
+        let error = validate(&source(0, None, None))
             .unwrap()
-            .split(Decimal::ZERO);
+            .split(Decimal::ZERO)
+            .unwrap_err();
+        assert!(error.is_internal_invariant());
+        assert!(
+            error
+                .to_string()
+                .contains("lot splitting requires a positive shortage")
+        );
     }
 
     #[test]
-    #[should_panic(expected = "lot splitting requires a positive shortage")]
     fn negative_shortage_is_a_caller_bug() {
-        let _ = validate(&source(0, None, None))
+        let error = validate(&source(0, None, None))
             .unwrap()
-            .split(-Decimal::ONE);
+            .split(-Decimal::ONE)
+            .unwrap_err();
+        assert!(error.is_internal_invariant());
+        assert!(
+            error
+                .to_string()
+                .contains("lot splitting requires a positive shortage")
+        );
     }
 
     proptest! {

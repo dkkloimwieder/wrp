@@ -6,10 +6,15 @@
 //! and controls publication. Extraction and persistence belong to `wamn-mrp`.
 
 #![warn(missing_docs)]
+#![cfg_attr(not(test), warn(clippy::unreachable, clippy::panic_in_result_fn))]
 
 mod calendar;
 mod error;
 #[cfg(feature = "test-util")]
+#[cfg_attr(
+    not(test),
+    expect(clippy::unreachable, reason = "Fixtures reject inconsistent test data")
+)]
 pub mod fixture;
 pub mod graph;
 mod ids;
@@ -56,13 +61,9 @@ pub use validate::validate;
 ///
 /// Returns [PlanError] if validation fails (including a sourcing cycle),
 /// a lot cannot be sized, a date cannot be scheduled or a quantity cannot
-/// be computed safely. Cycles in actual assignments produce unknown coverage
+/// be computed safely. An [internal invariant failure](PlanError::is_internal_invariant)
+/// also stops planning. Cycles in actual assignments produce unknown coverage
 /// and a [dependency cycle action](ActionType::DependencyCycle).
-///
-/// # Panics
-///
-/// Panics only if an internal invariant fails, such as assigning more
-/// supply than is available.
 pub fn plan(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
     // Section 6.2 steps 1–2 validate and build the calendar index and sourcing graph.
     let (calendars, graph) = validate::prepare(snapshot)?;

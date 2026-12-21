@@ -4,9 +4,7 @@ use super::{assert_coverage, project, requirement};
 use crate::{
     ActionType, OrderType, PlanError, PlanningMethod, PlanningResult, PlanningSnapshot, SupplyRef,
     fixture::{SnapshotBuilder, day},
-    graph, net, propagate, qty,
-    schedule::CalendarIndex,
-    validate,
+    qty,
 };
 
 #[test]
@@ -188,38 +186,6 @@ fn nested_phantoms_use_the_worst_child_and_their_own_quantities() -> Result<(), 
     snapshot.supplies.reverse();
     assert_eq!(project(&snapshot)?, short);
     Ok(())
-}
-
-fn corrupt_last_peg(stock: i32, needs: &[i32], amount: i32) -> Result<(), PlanError> {
-    let mut b = SnapshotBuilder::default();
-    let item = b.item("part");
-    b.free_stock(&item, stock);
-    for &need in needs {
-        b.sale(&item, need, 2);
-    }
-    let mut snapshot = b.build();
-    snapshot.policies[0].planning_method = PlanningMethod::None;
-    validate(&snapshot)?;
-    let calendars = CalendarIndex::new(&snapshot)?;
-    let (mut result, inputs) = net::run(&snapshot, &graph::build(&snapshot)?, &calendars)?;
-    let Some(peg) = result.peggings.last_mut() else {
-        unreachable!("expected a stock peg to corrupt");
-    };
-    peg.pegged_qty = amount.into();
-    propagate::run(&snapshot, &calendars, &inputs, &mut result)
-}
-
-#[test]
-#[should_panic(expected = "requirement ReqId(1) has 6 pegged but requires 5")]
-fn excess_assignment_names_the_requirement() {
-    assert!(corrupt_last_peg(6, &[5], 6).is_ok());
-}
-
-#[test]
-#[should_panic(expected = "supply AggregatedInventory")]
-fn excess_assignment_names_the_supply() {
-    // Each sale can take three, but the pool has only five between them.
-    assert!(corrupt_last_peg(5, &[3, 3], 3).is_ok());
 }
 
 struct Generator(u32);

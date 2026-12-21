@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 use crate::{
     ActionMessage, ActionTarget, ActionType, EnabledSupply, ItemSource, OrderType, Pegging,
     PlanError, PlannedOrder, PlanningResult, PlanningSnapshot, PoolNodeKey, ReqId, Requirement,
-    SourceType, SupplyOccurrence, SupplyRef, SupplyType, net, qty,
+    SourceType, SupplyOccurrence, SupplyRef, SupplyType, error, net, qty,
     schedule::{CalendarIndex, add_gr_days, add_run_days},
 };
 
@@ -179,7 +179,9 @@ fn index<'a>(
     }
     for (i, peg) in result.peggings.iter().enumerate() {
         let Some(row) = assignments.get_mut(&peg.requirement_id) else {
-            unreachable!("peg must belong to a stock requirement: {peg:?}");
+            return Err(error::internal_invariant(format!(
+                "peg must belong to a stock requirement: {peg:?}"
+            )));
         };
         row.unassigned = qty::checked_sub(row.unassigned, peg.pegged_qty)?;
         row.pegs.push(i);
@@ -330,7 +332,7 @@ fn walk(
             ActionType::DependencyCycle,
             None,
             format!("A dependency cycle through item {via} blocks item {item}."),
-        ));
+        )?);
     }
     for key in delayed {
         let timing = &supplies[key].timing;
@@ -350,7 +352,7 @@ fn walk(
             }
             (None, _) => format!("An input prevents a reliable availability date for item {item}."),
         };
-        actions.push(timing.message(ActionType::LateComponent, date, reason));
+        actions.push(timing.message(ActionType::LateComponent, date, reason)?);
     }
     Ok((dates, actions))
 }
@@ -383,12 +385,12 @@ impl Timing<'_> {
         action_type: ActionType,
         suggested_date: Option<NaiveDate>,
         reason: String,
-    ) -> ActionMessage {
+    ) -> Result<ActionMessage, PlanError> {
         let (target, quantity) = match self {
-            Self::Existing(receipt) => (net::receipt_target(receipt), receipt.remaining_qty),
+            Self::Existing(receipt) => (net::receipt_target(receipt)?, receipt.remaining_qty),
             Self::Planned { order, .. } => (ActionTarget::PlannedOrder(order.id), order.quantity),
         };
-        ActionMessage {
+        Ok(ActionMessage {
             node: self.node().clone(),
             target,
             action_type,
@@ -397,7 +399,7 @@ impl Timing<'_> {
             scheduled_qty: Some(quantity),
             suggested_qty: None,
             reason,
-        }
+        })
     }
 
     fn project(
@@ -464,9 +466,11 @@ fn existing(
             };
             order_type
         }
-        _ => unreachable!(
-            "only jobs, dispatches and firm planned orders can have inputs: {receipt:?}"
-        ),
+        _ => {
+            return Err(error::internal_invariant(format!(
+                "only jobs, dispatches and firm planned orders can have inputs: {receipt:?}"
+            )));
+        }
     };
     let dest = &receipt.node.site_location_id;
     let (source_type, origin) = match order_type {
@@ -474,7 +478,9 @@ fn existing(
         OrderType::Purchase => (SourceType::Buy, dest),
         OrderType::Transfer => {
             let Some(origin) = &receipt.src_site_location_id else {
-                unreachable!("validated transfer must have a dispatch site: {receipt:?}");
+                return Err(error::internal_invariant(format!(
+                    "validated transfer must have a dispatch site: {receipt:?}"
+                )));
             };
             (SourceType::Transfer, origin)
         }

@@ -1,6 +1,5 @@
 //! Derive component and dispatch needs from new lots in creation order (section 4.3).
 
-use std::collections::btree_map::Entry;
 use std::ops::Range;
 
 use chrono::NaiveDate;
@@ -12,7 +11,7 @@ use super::{
 };
 use crate::{
     DemandOccurrence, DemandRef, EnabledSupply, NodeKey, OrderType, PlanError, PlannedOrder,
-    PoolNodeKey, ReqId, SupplyRef, TriggerType, graph::Dependencies, qty,
+    PoolNodeKey, ReqId, SupplyRef, TriggerType, error, graph::Dependencies, qty,
 };
 
 /// Expand only orders created by this pool, once per lot regardless of peg count.
@@ -54,7 +53,7 @@ pub(super) fn run(
                     .external_sources
                     .contains(&order.item_source_id)
                 {
-                    dispatch(&mut plan.pending, order, key, priority);
+                    dispatch(&mut plan.pending, order, key, priority)?;
                 }
             }
         }
@@ -86,10 +85,10 @@ pub(super) fn components(
     let source = catalog.sources[&(&parent.node.item_id, site)];
     let (Some(revision), Some(stock_rate)) = (&source.bom_revision_id, source.parent_stock_rate)
     else {
-        unreachable!(
+        return Err(error::internal_invariant(format!(
             "make source {:?} requires a revision and parent stock rate",
             source.id
-        );
+        )));
     };
     for line in &catalog.components[revision] {
         let child = catalog.policies[&(&line.component_item_id, site)];
@@ -131,7 +130,7 @@ pub(super) fn components(
             rank,
             parent.phantom_parent,
             basis,
-        );
+        )?;
     }
     Ok(())
 }
@@ -141,12 +140,12 @@ fn dispatch(
     order: &PlannedOrder,
     key: &str,
     (priority, rank): Priority,
-) {
+) -> Result<(), PlanError> {
     let Some(origin) = &order.src_site_location_id else {
-        unreachable!(
+        return Err(error::internal_invariant(format!(
             "planned transfer order {:?} requires an origin site",
             order.id
-        );
+        )));
     };
     enqueue(
         pending,
@@ -168,7 +167,7 @@ fn dispatch(
         rank,
         None,
         order.quantity.into(),
-    );
+    )
 }
 
 fn enqueue(
@@ -177,18 +176,17 @@ fn enqueue(
     rank: DemandRank,
     phantom_parent: Option<ReqId>,
     basis: qty::RequirementBasis,
-) {
-    let node = pending.entry(NodeKey {
+) -> Result<(), PlanError> {
+    let Some(node) = pending.get_mut(&NodeKey {
         item_id: demand.node.item_id.clone(),
         site_location_id: demand.node.site_location_id.clone(),
-    });
-    assert!(
-        matches!(node, Entry::Occupied(_)),
-        "explosion must target a pending child node, got {:?}",
-        demand.node
-    );
-    node.or_default()
-        .entry(demand.node.demand_pool_id.clone())
+    }) else {
+        return Err(error::internal_invariant(format!(
+            "explosion must target a pending child node, got {:?}",
+            demand.node
+        )));
+    };
+    node.entry(demand.node.demand_pool_id.clone())
         .or_default()
         .demands
         .push(PendingDemand {
@@ -197,6 +195,7 @@ fn enqueue(
             phantom_parent,
             basis,
         });
+    Ok(())
 }
 
 #[cfg(test)]

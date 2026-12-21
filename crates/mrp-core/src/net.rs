@@ -158,14 +158,17 @@ pub(crate) fn run<'a>(
         .collect();
     for node in &graph.order {
         let Some(mut pools) = plan.pending.remove(node) else {
-            unreachable!("each graph node must have exactly one turn in netting: {node:?}");
+            return Err(error::internal_invariant(format!(
+                "each graph node must have exactly one turn in netting: {node:?}"
+            )));
         };
         let key = (&node.item_id, &node.site_location_id);
         let Some(&policy) = catalog.policies.get(&key) else {
-            assert!(
-                pools.is_empty(),
-                "validated pool must have a policy for {node:?}"
-            );
+            if !pools.is_empty() {
+                return Err(error::internal_invariant(format!(
+                    "validated pool must have a policy for {node:?}"
+                )));
+            }
             continue;
         };
         // Engineering holds block new orders but leave the common floor in force.

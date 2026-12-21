@@ -224,7 +224,9 @@ fn kahn(nodes: &BTreeMap<NodeKey, Dependencies>) -> Result<Vec<NodeKey>, PlanErr
         order.push(parent.clone());
         for child in &nodes[parent].children {
             let Some(pending) = parents.get_mut(child) else {
-                unreachable!("unprocessed edge to {child:?} must have a pending parent");
+                return Err(error::internal_invariant(format!(
+                    "unprocessed edge to {child:?} must have a pending parent"
+                )));
             };
             pending.remove(parent);
             if pending.is_empty() {
@@ -234,12 +236,15 @@ fn kahn(nodes: &BTreeMap<NodeKey, Dependencies>) -> Result<Vec<NodeKey>, PlanErr
         }
     }
     if let Some((&start, _)) = parents.first_key_value() {
-        return Err(error::cycle(cycle_path(start, &parents)));
+        return Err(error::cycle(cycle_path(start, &parents)?));
     }
     Ok(order)
 }
 
-fn cycle_path<'a>(mut current: &'a NodeKey, parents: &Parents<'a>) -> Vec<NodeKey> {
+fn cycle_path<'a>(
+    mut current: &'a NodeKey,
+    parents: &Parents<'a>,
+) -> Result<Vec<NodeKey>, PlanError> {
     // Every remaining node has a remaining parent, even if it is downstream
     // of a cycle. Follow the smallest parent until a node repeats.
     let mut positions = BTreeMap::new();
@@ -249,8 +254,10 @@ fn cycle_path<'a>(mut current: &'a NodeKey, parents: &Parents<'a>) -> Vec<NodeKe
             break first;
         }
         path.push(current.clone());
-        let Some(&parent) = parents[current].first() else {
-            unreachable!("a blocked node must have a pending parent");
+        let Some(&parent) = parents.get(current).and_then(BTreeSet::first) else {
+            return Err(error::internal_invariant(
+                "a blocked node must have a pending parent",
+            ));
         };
         current = parent;
     };
@@ -258,11 +265,13 @@ fn cycle_path<'a>(mut current: &'a NodeKey, parents: &Parents<'a>) -> Vec<NodeKe
     path.drain(..first);
     path.reverse();
     let Some((start, _)) = path.iter().enumerate().min_by_key(|(_, key)| *key) else {
-        unreachable!("a repeated node must yield a nonempty cycle");
+        return Err(error::internal_invariant(
+            "a repeated node must yield a nonempty cycle",
+        ));
     };
     path.rotate_left(start);
     path.push(path[0].clone());
-    path
+    Ok(path)
 }
 
 #[cfg(test)]
