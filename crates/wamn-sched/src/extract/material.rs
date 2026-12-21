@@ -20,7 +20,7 @@ struct Input {
     order_id: Uuid,
     operation_id: Option<Uuid>,
     line: String,
-    uncovered: Option<bool>,
+    has_unassigned: Option<bool>,
     supply_type: Option<String>,
     supply_id: Option<Uuid>,
     uncertain: bool,
@@ -37,17 +37,26 @@ async fn inputs(
 ) -> Result<Vec<Input>, sqlx::Error> {
     sqlx::query_as(
         "WITH needs AS (
-             SELECT r.* FROM mrp_requirement r
+             -- MRP counts uncertain pegs as uncovered. For scheduled supplies
+             -- the precedence edge determines when those units are ready.
+             SELECT r.*, (
+                 SELECT sum(p.pegged_qty) FROM mrp_pegging p
+                 WHERE p.mrp_run_id = r.mrp_run_id AND p.requirement_id = r.id
+             ) AS assigned_qty
+             FROM mrp_requirement r
              LEFT JOIN mrp_planned_order o ON o.mrp_run_id = r.mrp_run_id AND o.id = r.demand_planned_order_id
              WHERE r.mrp_run_id = $1
                AND (r.demand_work_order_operation_line_id IS NOT NULL
                     OR r.demand_firm_planned_order_line_id IS NOT NULL OR o.order_type = 'work')
+         ), leaves AS (
+             -- Phantom parents roll up their children. An empty expansion
+             -- has neither pegs nor an uncovered quantity.
+             SELECT r.* FROM needs r
+             WHERE NOT EXISTS (SELECT 1 FROM needs child WHERE child.parent_requirement_id = r.id)
+               AND (r.uncovered_qty > 0 OR r.assigned_qty IS NOT NULL)
          ), planned AS (
              SELECT r.*, row_number() OVER (PARTITION BY demand_planned_order_id ORDER BY id) AS line_number
-             FROM needs r WHERE demand_planned_order_id IS NOT NULL
-               AND NOT EXISTS (SELECT 1 FROM needs child WHERE child.parent_requirement_id = r.id)
-               AND (uncovered_qty > 0 OR EXISTS (
-                   SELECT 1 FROM mrp_pegging p WHERE p.mrp_run_id = $1 AND p.requirement_id = r.id))
+             FROM leaves r WHERE demand_planned_order_id IS NOT NULL
          ), components AS (
              SELECT c.id, c.converted_work_order_id, l.line_number, l.item_id, l.bom_operation_line_id,
                     coalesce(r.id, p.id) AS need_id
@@ -86,7 +95,7 @@ async fn inputs(
              WHERE NOT EXISTS (SELECT 1 FROM mrp_firm_planned_order c
                                WHERE c.origin_run_id = p.mrp_run_id AND c.origin_planned_order_id = p.demand_planned_order_id)
          )
-         SELECT i.*, r.uncovered_qty > 0 AS uncovered,
+         SELECT i.*, r.required_qty > coalesce(r.assigned_qty, 0) AS has_unassigned,
                 CASE WHEN c.status = 'converted' THEN c.order_type || '_order'
                      WHEN c.id IS NOT NULL THEN 'firm_planned_order'
                      ELSE u.supply_type END AS supply_type,
@@ -96,13 +105,15 @@ async fn inputs(
                 (p.supply_uncertain OR c.status = 'cancelled') IS TRUE AS uncertain,
                 (p.effective_avail_date + coalesce(s.receiving_cutoff_time, time '00:00'))
                     AT TIME ZONE $2::text AS ready_at
-         FROM inputs i LEFT JOIN needs r ON r.id = i.need_id
+         FROM inputs i LEFT JOIN leaves r ON r.id = i.need_id
          LEFT JOIN mrp_pegging p ON p.mrp_run_id = $1 AND p.requirement_id = r.id
          LEFT JOIN mrp_supply u ON u.mrp_run_id = p.mrp_run_id AND u.id = p.supply_id
          LEFT JOIN mrp_firm_planned_order c
               ON c.id = u.firm_planned_order_id
               OR (c.origin_run_id = u.mrp_run_id AND c.origin_planned_order_id = u.planned_order_id)
          LEFT JOIN sched_site_policy s ON s.site_location_id = r.site_location_id
+         -- Keep missing inputs for the warning and block, but skip non-material requirements.
+         WHERE i.need_id IS NULL OR r.id IS NOT NULL
          ORDER BY i.order_type, i.order_id, i.operation_id, i.line, i.need_id, p.id",
     )
     .bind(run)
@@ -160,13 +171,13 @@ pub(super) async fn load(
             .unwrap_or(0);
         let op = &mut ops[index];
         let status = &mut op.material_status;
-        if input.uncovered.is_none() {
+        if input.has_unassigned.is_none() {
             data.warnings.push(format!(
                 "Input {} of operation {} is missing from MRP run {mrp_run_id}.",
                 input.line, op.durable_key
             ));
         }
-        if input.uncovered != Some(false) {
+        if input.has_unassigned != Some(false) {
             *status = MaterialStatus::UnknownBlocked;
         }
         if let Some(supply) = input

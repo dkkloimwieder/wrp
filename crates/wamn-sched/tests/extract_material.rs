@@ -1,7 +1,10 @@
 mod common;
 
 use chrono::{DateTime, Utc};
-use common::{Fixture, SchedFixture, at};
+use common::mrp::allocation::{Demand, Supply};
+use common::mrp::manufacturing::WorkOrder;
+use common::mrp::planning::Policy;
+use common::{Fixture, SchedFixture, at, snapshot_at};
 use sched_core::{
     EdgeLag, ExtKey, MaterialConstraintMode, MaterialStatus, OrderRef, SchedTime, schedule,
 };
@@ -207,6 +210,204 @@ impl Job {
     }
 }
 
+async fn run_mrp(pool: &PgPool) -> Result<wamn_mrp::RunOutcome, wamn_mrp::Error> {
+    wamn_mrp::run(
+        pool,
+        &wamn_mrp::RunOptions {
+            extract: wamn_mrp::ExtractOptions::new(snapshot_at()),
+            run_type: wamn_mrp::RunType::Authoritative,
+            snapshot_uri: None,
+        },
+    )
+    .await
+}
+
+async fn assembly_order(f: &Fixture) -> sqlx::Result<WorkOrder> {
+    let s = SchedFixture { base: f };
+    let cal = s.calendar("shift").await?;
+    s.exception(cal, at(0), at(4), true).await?;
+    s.resource("machine", cal, "work_center", Some(f.site.work_center))
+        .await?;
+    let item = f.item("assembly").await?;
+    f.make(item, f.bom("route", item).await?, 1).await?;
+    f.work_order("assembly", item, 1, 0, 0, 1).await
+}
+
+async fn phantom_assembly(
+    pool: &PgPool,
+    with_bolts: bool,
+) -> TestResult<(wamn_mrp::PersistSummary, Extracted)> {
+    let f = Fixture::new(pool.clone()).await?;
+    let assembly = assembly_order(&f).await?;
+    sqlx::query("UPDATE work_order_operation SET run_rate = 1")
+        .execute(pool)
+        .await?;
+    let kit = f.item("kit").await?;
+    f.policy(
+        kit,
+        Policy {
+            phantom: true,
+            ..Policy::default()
+        },
+    )
+    .await?;
+    let bom = f.bom("kit", kit).await?;
+    f.make(kit, bom, 1).await?;
+    f.work_order_input(assembly, 1, kit, 1, 0, 0).await?;
+    if with_bolts {
+        let bolt = f.item("bolt").await?;
+        f.buy(bolt, 1).await?;
+        f.component(bom, 1, bolt, 2, 0).await?;
+        f.stock("bolts", bolt, 2).await?;
+    }
+    let mrp = run_mrp(pool).await?;
+    let options = ExtractOptions {
+        mrp_run_id: Some(mrp.run_id),
+        material_mode: MaterialConstraintMode::On,
+        ..SchedFixture { base: &f }.options()
+    };
+    Ok((mrp.counts, extract(pool, &options).await?))
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn stocked_phantom_kit_allows_assembly_to_start(pool: PgPool) -> TestResult {
+    let (counts, data) = phantom_assembly(&pool, true).await?;
+    assert_eq!((counts.requirements, counts.peggings), (2, 1));
+    assert_eq!(counts.planned_orders, 0);
+    assert!(data.warnings.is_empty());
+    assert_eq!(
+        schedule(&data.snapshot)?.operations[0].scheduled_start_at,
+        Some(SchedTime(0))
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn empty_phantom_kit_requires_no_material(pool: PgPool) -> TestResult {
+    let (counts, data) = phantom_assembly(&pool, false).await?;
+    assert_eq!((counts.requirements, counts.peggings), (1, 0));
+    assert!(data.warnings.is_empty());
+    assert_eq!(
+        data.snapshot.orders[0].operations[0].material_status,
+        MaterialStatus::NotRequired
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn overdue_reserved_work_order_precedes_assembly(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let assembly = assembly_order(&f).await?;
+    let part = f.item("part").await?;
+    f.buy(part, 1).await?;
+    let input = f.work_order_input(assembly, 1, part, 2, 0, 0).await?;
+    f.stock("stock", part, 1).await?;
+    let supply = f.work_order("supply", part, 1, 0, -2, -1).await?;
+    sqlx::query("UPDATE work_order_operation SET run_rate = 1")
+        .execute(&pool)
+        .await?;
+    f.lock(
+        f.allocation("reserved").await?,
+        1,
+        part,
+        Supply::Work(supply.id),
+        Demand::WorkInput(input),
+        1,
+    )
+    .await?;
+    let mrp = run_mrp(&pool).await?;
+    sqlx::query(
+        "SELECT r.id FROM mrp_requirement r
+         JOIN mrp_pegging p ON p.mrp_run_id = r.mrp_run_id AND p.requirement_id = r.id
+         JOIN mrp_supply s ON s.mrp_run_id = p.mrp_run_id AND s.id = p.supply_id
+         WHERE r.mrp_run_id = $1 AND r.demand_work_order_operation_line_id = $2
+           AND r.required_qty = 2 AND r.uncovered_qty = 1 AND p.pegged_qty = 1
+         GROUP BY r.id
+         HAVING bool_or(s.supply_type = 'inventory' AND NOT p.supply_uncertain)
+            AND bool_or(p.pegging_type = 'hard' AND p.supply_uncertain AND s.work_order_id = $3)",
+    )
+    .bind(mrp.run_id)
+    .bind(input)
+    .bind(supply.id)
+    .fetch_one(&pool)
+    .await?;
+
+    let options = ExtractOptions {
+        mrp_run_id: Some(mrp.run_id),
+        material_mode: MaterialConstraintMode::On,
+        ..SchedFixture { base: &f }.options()
+    };
+    let snap = extract(&pool, &options).await?.snapshot;
+    assert_eq!(snap.precedence_edges.len(), 1);
+    let edge = &snap.precedence_edges[0];
+    assert_eq!(edge.predecessor.op_id.0, supply.operation.to_string());
+    assert_eq!(edge.successor.op_id.0, assembly.operation.to_string());
+    let result = schedule(&snap)?;
+    let supplier = result
+        .operations
+        .iter()
+        .find(|op| op.op_key == edge.predecessor)
+        .ok_or("missing supplier")?;
+    let consumer = result
+        .operations
+        .iter()
+        .find(|op| op.op_key == edge.successor)
+        .ok_or("missing assembly")?;
+    assert_eq!(supplier.scheduled_end_at, Some(SchedTime(3600)));
+    assert_eq!(consumer.scheduled_start_at, supplier.scheduled_end_at);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn missing_supply_blocks_assembly(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    job.requirement(2).await?;
+    assert_eq!(
+        job.read().await?.snapshot.orders[0].operations[0].material_status,
+        MaterialStatus::UnknownBlocked
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn uncertain_purchase_receipt_blocks_assembly(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    let need = job.requirement(1).await?;
+    for (day, uncertain) in [(Some(1), false), (None, true)] {
+        job.peg(
+            need,
+            "purchase_order_line",
+            Some(job.purchase_line().await?),
+            day,
+            uncertain,
+        )
+        .await?;
+    }
+    assert_eq!(
+        job.read().await?.snapshot.orders[0].operations[0].material_status,
+        MaterialStatus::UnknownBlocked
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ejected_supplier_blocks_assembly_with_stock(pool: PgPool) -> TestResult {
+    let job = Job::new(&pool).await?;
+    let supply = job.f.work_order("supply", job.part, 1, 0, 0, 1).await?;
+    let need = job.requirement(0).await?;
+    job.peg(need, "inventory", None, None, false).await?;
+    job.peg(need, "work_order", Some(supply.id), Some(1), false)
+        .await?;
+    let data = job.read().await?;
+    assert_eq!(data.ejected_orders.len(), 1);
+    assert!(data.snapshot.precedence_edges.is_empty());
+    assert_eq!(
+        data.snapshot.orders[0].operations[0].material_status,
+        MaterialStatus::UnknownBlocked
+    );
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn ejected_supply_blocks_assembly_only_with_material_on(pool: PgPool) -> TestResult {
     let job = Job::new(&pool).await?;
@@ -302,7 +503,7 @@ async fn planned_peg_names_the_ejected_firm_order(pool: PgPool) -> TestResult {
 #[sqlx::test(migrations = "../../migrations")]
 async fn ejected_supplies_include_uncertain_pegs_in_durable_key_order(pool: PgPool) -> TestResult {
     let job = Job::new(&pool).await?;
-    let need = job.requirement(0).await?;
+    let need = job.requirement(1).await?;
     for (name, uncertain) in [("Z", true), ("A", false)] {
         let supply = job.f.work_order(name, job.part, 1, 0, 0, 1).await?;
         job.peg(need, "work_order", Some(supply.id), Some(1), uncertain)
@@ -323,8 +524,10 @@ async fn completed_supply_keeps_the_mrp_date_until_reopened_with_bad_data(
     let job = Job::new(&pool).await?;
     let supply = job.f.work_order("supply", job.part, 2, 2, 0, 1).await?;
     let need = job.requirement(0).await?;
-    job.peg(need, "work_order", Some(supply.id), Some(2), false)
-        .await?;
+    for _ in 0..2 {
+        job.peg(need, "work_order", Some(supply.id), Some(2), false)
+            .await?;
+    }
     let snap = job.read().await?.snapshot;
     assert!(snap.precedence_edges.is_empty());
     assert_eq!(
@@ -488,10 +691,19 @@ async fn stock_adds_no_limit_but_uncertain_supply_blocks(pool: PgPool) -> TestRe
     let job = Job::new(&pool).await?;
     let need = job.requirement(0).await?;
     job.peg(need, "inventory", None, None, false).await?;
+    sqlx::query("UPDATE mrp_pegging SET pegged_qty = 2")
+        .execute(&pool)
+        .await?;
     assert_eq!(
         job.read().await?.snapshot.orders[0].operations[0].material_status,
         MaterialStatus::NotRequired
     );
+    sqlx::raw_sql(
+        "UPDATE mrp_pegging SET pegged_qty = 1;
+         UPDATE mrp_requirement SET covered_on_time_qty = 1, uncovered_qty = 1;",
+    )
+    .execute(&pool)
+    .await?;
     job.peg(
         need,
         "purchase_order_line",
@@ -522,7 +734,7 @@ async fn two_pegs_become_one_edge_even_with_material_off(pool: PgPool) -> TestRe
     SchedFixture { base: &job.f }
         .site_policy("06:00".parse()?)
         .await?;
-    let need = job.requirement(0).await?;
+    let need = job.requirement(1).await?;
     job.peg(need, "work_order", Some(supply.id), Some(3), false)
         .await?;
     job.peg(need, "work_order", Some(supply.id), None, true)
@@ -590,14 +802,10 @@ async fn edge_requires_an_active_site_calendar(pool: PgPool) -> TestResult {
 async fn cancelled_claim_blocks_the_original_peg(pool: PgPool) -> TestResult {
     let job = Job::new(&pool).await?;
     let planned_order = job.planned_order().await?;
-    job.peg(
-        job.requirement(0).await?,
-        "planned_order",
-        Some(planned_order),
-        Some(2),
-        false,
-    )
-    .await?;
+    let need = job.requirement(0).await?;
+    job.peg(need, "inventory", None, None, false).await?;
+    job.peg(need, "planned_order", Some(planned_order), Some(2), false)
+        .await?;
     job.firm(planned_order).await?;
     sqlx::query("UPDATE mrp_firm_planned_order SET status = 'cancelled'")
         .execute(&pool)
@@ -759,7 +967,7 @@ async fn firm_planned_order_line_follows_its_bom_operation_into_the_work_order(
     .execute(&pool)
     .await?;
     job.peg(
-        job.requirement(0).await?,
+        job.requirement(2).await?,
         "firm_planned_order",
         Some(firm_planned_order),
         None,

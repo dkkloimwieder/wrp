@@ -5,7 +5,7 @@
 )]
 
 #[path = "../../../wamn-mrp/tests/common/mod.rs"]
-mod mrp;
+pub(crate) mod mrp;
 
 use chrono::{DateTime, NaiveTime, Utc};
 use sqlx::Result;
