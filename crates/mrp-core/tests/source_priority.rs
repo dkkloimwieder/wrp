@@ -1,10 +1,13 @@
 //! Source priority in netting and phantom expansion.
 
 use mrp_core::{
-    DemandRef, LotSizingRule, OrderType, PlanError, PlanningMethod, PlanningSnapshot, TriggerType,
+    ActionTarget, ActionType, DemandRef, ExtKey, LotSizingRule, OrderType, PlanError,
+    PlanningMethod, PlanningResult, PlanningSnapshot, TriggerType,
     fixture::{SnapshotBuilder, day},
     plan,
 };
+use proptest::{prelude::*, test_runner::RngSeed};
+use rust_decimal::Decimal;
 
 #[test]
 fn preferred_purchase_for_day_fifteen_and_backup_for_day_five() -> Result<(), PlanError> {
@@ -260,6 +263,212 @@ fn row_136_immediate_refill_uses_the_fastest_source_when_both_are_late() -> Resu
     assert_eq!(order.trigger_type, TriggerType::SafetyStockRefill);
     assert_eq!(order.item_source_id, backup);
     assert_eq!((order.release_date, order.available_date), (day(7), day(9)));
+    Ok(())
+}
+
+#[test]
+fn immediate_refill_uses_the_fastest_source_without_a_fence() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 25);
+    let backup = b.buy(&item, 2);
+    let mut s = b.build();
+    s.sources[1].priority = 2;
+    s.policies[0].safety_stock_qty = 3.into();
+
+    let orders = plan(&s)?.planned_orders;
+    assert_eq!(orders.len(), 1);
+    let refill = &orders[0];
+    assert_eq!(refill.trigger_type, TriggerType::SafetyStockRefill);
+    assert_eq!(refill.item_source_id, backup);
+    assert_eq!((refill.quantity, refill.available_date), (3.into(), day(2)));
+    Ok(())
+}
+
+fn order_summary(result: &PlanningResult) -> Vec<(&ExtKey, Decimal, i64)> {
+    result
+        .planned_orders
+        .iter()
+        .map(|order| {
+            let days = (order.available_date - day(0)).num_days();
+            (&order.item_source_id, order.quantity, days)
+        })
+        .collect()
+}
+
+fn replan_with_purchases(
+    mut s: PlanningSnapshot,
+    first: &PlanningResult,
+) -> Result<PlanningResult, PlanError> {
+    let mut b = SnapshotBuilder::default();
+    for order in &first.planned_orders {
+        let days = (order.available_date - s.snapshot_date).num_days();
+        let Ok(offset) = i32::try_from(days) else {
+            unreachable!("fixture date must fit in a day offset");
+        };
+        b.po(&order.node, order.quantity, offset);
+    }
+    for (mut purchase, order) in b.build().supplies.into_iter().zip(&first.planned_orders) {
+        purchase.id = ExtKey(format!("planned-{}", order.id.0));
+        if let Some(vendor) = &order.vendor_id {
+            purchase.vendor_id = Some(vendor.clone());
+        }
+        s.supplies.push(purchase);
+    }
+    plan(&s)
+}
+
+#[test]
+fn immediate_refill_makes_the_later_purchase_redundant_on_both_runs() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 25);
+    b.buy(&item, 2);
+    b.po(&item, 3, 25);
+    let mut s = b.build();
+    s.sources[1].vendor_id = Some(ExtKey("backup".into()));
+    s.sources[1].priority = 2;
+    s.policies[0].safety_stock_qty = 3.into();
+    let later = ActionTarget::PurchaseOrderLine(s.supplies[0].id.clone());
+    let result = plan(&s)?;
+    assert_eq!(result.planned_orders.len(), 1);
+    let refill = &result.planned_orders[0];
+    assert_eq!(refill.trigger_type, TriggerType::SafetyStockRefill);
+    assert_eq!(refill.item_source_id, s.sources[1].id);
+    assert_eq!((refill.quantity, refill.available_date), (3.into(), day(2)));
+
+    let second = replan_with_purchases(s, &result)?;
+    assert_eq!(order_summary(&second), []);
+    for run in [&result, &second] {
+        let cancels: Vec<_> = run
+            .actions_by_type(ActionType::Cancel)
+            .map(|a| &a.target)
+            .collect();
+        assert_eq!(cancels, [&later]);
+    }
+    Ok(())
+}
+
+#[test]
+fn refill_cutoff_allows_one_maximum_lot_after_a_partial_receipt() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("pump");
+    let bom = b.bom(&item);
+    b.make(&item, &bom, 1);
+    let backup = b.buy(&item, 8);
+    b.po(&item, 1, 1);
+    let mut s = b.build();
+    s.sources[0].lead_time_fixed_days = Some(0.into());
+    s.sources[0].lead_time_per_unit_days = Some(1.into());
+    s.sources[0].min_order_qty = 6.into();
+    s.sources[0].max_order_qty = Some(10.into());
+    s.sources[1].priority = 2;
+    s.policies[0].safety_stock_qty = 11.into();
+
+    let first = plan(&s)?;
+    assert_eq!(first.planned_orders.len(), 1);
+    let refill = &first.planned_orders[0];
+    assert_eq!(refill.trigger_type, TriggerType::SafetyStockRefill);
+    assert_eq!(refill.item_source_id, backup);
+    assert_eq!(
+        (refill.quantity, refill.available_date),
+        (10.into(), day(8))
+    );
+    let second = replan_with_purchases(s, &first)?;
+    assert_eq!(order_summary(&second), []);
+    assert!(second.actions.is_empty(), "{:?}", second.actions);
+    Ok(())
+}
+
+#[test]
+fn later_refill_uses_the_source_that_can_restore_stock_on_the_sale_day() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 25);
+    let backup = b.buy(&item, 2);
+    b.free_stock(&item, 3);
+    b.sale(&item, 2, 5);
+    let mut s = b.build();
+    s.sources[1].priority = 2;
+    s.policies[0].safety_stock_qty = 3.into();
+
+    let first = plan(&s)?;
+    assert_eq!(first.planned_orders.len(), 1);
+    let refill = &first.planned_orders[0];
+    assert_eq!(refill.trigger_type, TriggerType::SafetyStockRefill);
+    assert_eq!(refill.item_source_id, backup);
+    assert_eq!((refill.quantity, refill.available_date), (2.into(), day(5)));
+    let second = replan_with_purchases(s, &first)?;
+    assert_eq!(order_summary(&second), []);
+    assert!(second.actions.is_empty(), "{:?}", second.actions);
+    Ok(())
+}
+
+#[test]
+fn poq_purchases_cover_the_floor_and_sale_on_the_next_run() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("pump");
+    let bom = b.bom(&item);
+    b.make(&item, &bom, 1);
+    b.sale(&item, 2, 2);
+    let mut s = b.build();
+    s.sources[0].lead_time_fixed_days = Some(0.into());
+    s.sources[0].lead_time_per_unit_days = Some(Decimal::new(5, 1));
+    s.sources[0].min_order_qty = 6.into();
+    s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[0].period_order_days = Some(6);
+    s.policies[0].safety_stock_qty = 8.into();
+
+    let first = plan(&s)?;
+    let second = replan_with_purchases(s, &first)?;
+    assert_eq!(order_summary(&second), []);
+    Ok(())
+}
+
+#[test]
+fn poq_compares_sources_again_when_the_window_misses_the_first_cutoff() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("pump");
+    let bom = b.bom(&item);
+    let make = b.make(&item, &bom, 1);
+    b.buy(&item, 3);
+    b.sale(&item, 2, 1);
+    b.sale(&item, 4, 4);
+    let mut s = b.build();
+    s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[0].period_order_days = Some(5);
+    s.sources[0].lead_time_fixed_days = Some(0.into());
+    s.sources[0].lead_time_per_unit_days = Some(1.into());
+
+    // Buying six wins the window on D3, but making just two meets the D2 cutoff.
+    let orders = plan(&s)?.planned_orders;
+    assert_eq!(orders[0].item_source_id, make);
+    assert_eq!(
+        (orders[0].quantity, orders[0].available_date),
+        (2.into(), day(2))
+    );
+    Ok(())
+}
+
+#[test]
+fn immediate_refill_breaks_availability_ties_by_priority_then_id() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 25);
+    let first = b.buy(&item, 2);
+    let second = b.buy(&item, 2);
+    let mut s = b.build();
+    s.policies[0].safety_stock_qty = 3.into();
+    s.sources[1].priority = 3;
+    s.sources[2].priority = 2;
+    assert_eq!(plan(&s)?.planned_orders[0].item_source_id, second);
+
+    s.sources[1].priority = 2;
+    s.sources.reverse();
+    assert_eq!(
+        plan(&s)?.planned_orders[0].item_source_id,
+        first.min(second)
+    );
     Ok(())
 }
 
@@ -621,4 +830,75 @@ fn phantom_explodes_the_preferred_make_bom_then_breaks_ties_by_id() -> Result<()
     assert_eq!(orders[0].node, gear);
     assert_eq!(orders[0].quantity, 2.into());
     Ok(())
+}
+
+#[derive(Debug)]
+struct BuySource {
+    lead: u32,
+    priority: u32,
+    minimum: u32,
+    maximum: Option<u32>,
+}
+
+fn buy_source() -> impl Strategy<Value = BuySource> {
+    let bounds = prop::sample::select(vec![0u32, 3, 6])
+        .prop_flat_map(|min| (Just(min), prop::option::of(min.max(1)..=12)));
+    (1u32..=12, 1u32..=2, bounds).prop_map(|(lead, priority, (minimum, maximum))| BuySource {
+        lead,
+        priority,
+        minimum,
+        maximum,
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        rng_seed: RngSeed::Fixed(137),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn planned_purchases_prevent_new_orders_on_the_next_run(
+        sources in prop::collection::vec(buy_source(), 1..=3),
+        sizing in prop_oneof![
+            Just((LotSizingRule::L4l, None, None)),
+            (1u32..=6).prop_map(|days| (LotSizingRule::Poq, None, Some(days))),
+            (1u32..=12).prop_map(|qty| (LotSizingRule::Foq, Some(qty), None)),
+        ],
+        floor in 0u32..=12,
+        fence in 0u32..=3,
+        sales in prop::collection::vec((1u32..=12, 0i32..=18), 0..=3),
+        purchases in prop::collection::vec((1u32..=12, 0i32..=18), 0..=2),
+    ) {
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("gear");
+        for source in &sources {
+            b.buy(&item, source.lead);
+        }
+        for (qty, date) in sales {
+            b.sale(&item, qty, date);
+        }
+        for (qty, date) in purchases {
+            b.po(&item, qty, date);
+        }
+        let mut s = b.build();
+        for (source, input) in s.sources.iter_mut().zip(sources) {
+            source.priority = input.priority;
+            source.min_order_qty = input.minimum.into();
+            source.max_order_qty = input.maximum.map(Into::into);
+        }
+        let policy = &mut s.policies[0];
+        policy.lot_sizing_rule = sizing.0;
+        policy.fixed_order_qty = sizing.1.map(Into::into);
+        policy.period_order_days = sizing.2;
+        policy.safety_stock_qty = floor.into();
+        policy.planning_time_fence_days = fence;
+
+        let first = plan(&s)?;
+        let second = replan_with_purchases(s, &first)?;
+        prop_assert!(second.planned_orders.is_empty(),
+            "orders (source, quantity, day) on first run {:?}, second run {:?}",
+            order_summary(&first), order_summary(&second));
+    }
 }

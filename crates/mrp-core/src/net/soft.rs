@@ -63,27 +63,36 @@ impl Routes<'_> {
         pool: &PoolState<'_>,
     ) -> Result<(&ItemSource, ScheduledLots), PlanError> {
         let (day, sources) = self.for_schedule(trigger.day);
-        let mut candidates = Vec::with_capacity(sources.len());
-        for source in sources {
-            let route = &self.by_id[&source.id];
-            let (quantities, _) = route.lots(trigger, pool, None)?;
-            let lots = route.schedule_lots(trigger.trigger_type, day, quantities)?;
-            let available = latest_available(&lots);
-            candidates.push((source, (lots, available)));
+        let select = |request: &Trigger<'_>| {
+            let mut candidates = Vec::with_capacity(sources.len());
+            for &source in &sources {
+                let route = &self.by_id[&source.id];
+                let (quantities, _) = route.lots(request, pool, None)?;
+                let lots = route.schedule_lots(request.trigger_type, day, quantities)?;
+                let available = latest_available(&lots);
+                candidates.push((source, (lots, available)));
+            }
+            choose(candidates, |(lots, available)| {
+                Some(self.timing(request, lots, *available))
+            })
+            .ok_or_else(|| error::missing_route(self.node.clone(), day, Box::new([])))
+        };
+        let (source, (mut lots, available)) = select(trigger)?;
+        if self.policy.lot_sizing_rule != LotSizingRule::Poq || available <= trigger.day {
+            return Ok((source, lots));
         }
-        let (source, (mut lots, available)) = choose(candidates, |(lots, available)| {
-            Some(self.timing(trigger.trigger_type, lots, *available))
-        })
-        .ok_or_else(|| error::missing_route(self.node.clone(), day, Box::new([])))?;
 
-        // Only the chosen window can shrink. On-time receipts never need a cutoff.
-        if self.policy.lot_sizing_rule == LotSizingRule::Poq
-            && let Some(next) = trigger.following.first()
+        let first_cutoff = match trigger.cutoff {
+            Some(date) => date,
+            None => self.attainable_day(trigger.trigger_type, trigger.day, trigger.target)?,
+        };
+        // Shorten the chosen window on the same source before checking the trigger alone.
+        if let Some(next) = trigger.following.first()
             && next.need_date < available
         {
             let route = &self.by_id[&source.id];
             let (quantities, shortened_cutoff) =
-                route.lots(trigger, pool, Some((self, available)))?;
+                route.lots(trigger, pool, Some((self, available, first_cutoff)))?;
             // Rounding can leave the same lots even when a cutoff shortened the window.
             if let Some(cutoff) = shortened_cutoff {
                 if quantities.iter().ne(lots.iter().map(|(qty, _)| qty)) {
@@ -96,17 +105,31 @@ impl Routes<'_> {
                 }
             }
         }
+        // If the final lots still miss the trigger, compare all sources for its target alone.
+        let available = latest_available(&lots);
+        if available > first_cutoff && available > trigger.day {
+            let (source, (lots, _)) = select(&Trigger {
+                following: &[],
+                floor: Decimal::ZERO,
+                ..*trigger
+            })?;
+            return Ok((source, lots));
+        }
         Ok((source, lots))
     }
 
     fn timing(
         &self,
-        trigger: TriggerType,
+        trigger: &Trigger<'_>,
         lots: &[(Decimal, Schedule)],
         available: NaiveDate,
     ) -> Timing {
-        if trigger == TriggerType::RopTrigger {
+        if trigger.trigger_type == TriggerType::RopTrigger {
             return Timing::Reorder(available);
+        }
+        // A refill can release at the fence and still miss the day stock falls short.
+        if trigger.trigger_type == TriggerType::SafetyStockRefill && available > trigger.day {
+            return Timing::Late(available);
         }
         let start = self.snapshot.snapshot_date;
         let fence = i64::from(self.policy.planning_time_fence_days);
@@ -120,7 +143,8 @@ impl Routes<'_> {
         }
     }
 
-    // Size only the open quantity at each source, without POQ lookahead.
+    // For L4L and POQ, one maximum lot can take longer than several smaller
+    // splits. Keep that time in the cutoff even if a late receipt reduces the gap.
     fn attainable_day(
         &self,
         trigger: TriggerType,
@@ -131,7 +155,14 @@ impl Routes<'_> {
         let mut earliest = None;
         for source in sources {
             let route = &self.by_id[&source.id];
-            let quantities = route.split_target(quantity)?;
+            let target = match self.policy.lot_sizing_rule {
+                LotSizingRule::L4l | LotSizingRule::Poq => route
+                    .bounds
+                    .upper()
+                    .map_or(quantity, |max| quantity.min(max)),
+                LotSizingRule::Foq | LotSizingRule::MinMax => quantity,
+            };
+            let quantities = route.split_target(target)?;
             let lots = route.schedule_lots(trigger, day, quantities)?;
             let available = latest_available(&lots);
             if earliest.is_none_or(|date| available < date) {
@@ -462,7 +493,7 @@ impl Replenishment<'_> {
         let gr = self.policy.gr_processing_days;
         let fence = self.policy.planning_time_fence_days;
         if trigger != TriggerType::MrpShortage {
-            // ROP and immediate refills have no earlier requested release.
+            // ROP and refills never request a release before the earliest one.
             let earliest = route.earliest(gr)?;
             if day <= earliest.available_date {
                 if fence == 0 {
@@ -599,7 +630,7 @@ impl Routes<'_> {
 }
 
 impl Replenishment<'_> {
-    // Cutoffs use the open quantity. New POQ orders use the window's target.
+    // Apply the source's lot limits after choosing the target for a cutoff or order.
     fn split_target(&self, target: Decimal) -> Result<Vec<Decimal>, PlanError> {
         match self.policy.lot_sizing_rule {
             LotSizingRule::L4l | LotSizingRule::Poq => self.bounds.split(target),
@@ -622,7 +653,7 @@ impl Replenishment<'_> {
         &self,
         trigger: &Trigger<'_>,
         pool: &PoolState<'_>,
-        chosen: Option<(&Routes<'_>, NaiveDate)>,
+        chosen: Option<(&Routes<'_>, NaiveDate, NaiveDate)>,
     ) -> Result<(Vec<Decimal>, Option<NaiveDate>), PlanError> {
         if trigger.trigger_type == TriggerType::RopTrigger {
             return Ok((self.bounds.split(trigger.target)?, None));
@@ -655,7 +686,7 @@ impl Replenishment<'_> {
                         break;
                     }
                     let open = pool.open_qty[&row.id];
-                    if let Some((routes, available)) = chosen
+                    if let Some((routes, available, first)) = chosen
                         && available > row.need_date
                         && open > Decimal::ZERO
                     {
@@ -685,14 +716,6 @@ impl Replenishment<'_> {
                                 open.min(unmet),
                             )?;
                             if available > cutoff {
-                                let first = match trigger.cutoff {
-                                    Some(date) => date,
-                                    None => routes.attainable_day(
-                                        trigger.trigger_type,
-                                        trigger.day,
-                                        trigger.target,
-                                    )?,
-                                };
                                 shortened_cutoff =
                                     Some(earliest_cutoff.map_or(first, |date| first.min(date)));
                                 break;
