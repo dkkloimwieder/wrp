@@ -228,7 +228,11 @@ fn reconcile(
             .max(Decimal::ZERO);
         let (remaining, absorbed) =
             crate::reconcile_release(qty, row.closed, &mut unassigned, &mut residual)?;
-        let fulfilled = if row.release_eligible {
+        let fulfilled = if line.purchase {
+            row.named_base
+                .checked_add(absorbed)
+                .ok_or_else(error::quantity)?
+        } else if row.release_eligible {
             absorbed
         } else {
             Decimal::ZERO
@@ -243,7 +247,8 @@ fn reconcile(
             index.entry(line.line_id).or_default().push(id);
         }
     }
-    let fulfilled = if line.line_eligible {
+    // The residual line owns only receipts that no release absorbed.
+    let fulfilled = if line.purchase || line.line_eligible {
         unassigned
     } else {
         Decimal::ZERO
@@ -266,7 +271,7 @@ fn emit(
     quantity: Decimal,
     fulfilled_qty: Decimal,
 ) -> Result<(), Error> {
-    if quantity.is_zero() && fulfilled_qty.is_zero() {
+    if quantity.is_zero() && (line.purchase || fulfilled_qty.is_zero()) {
         return Ok(());
     }
     let node = node(line.item_id, line.site_location_id, line.demand_pool_id);
@@ -289,6 +294,7 @@ fn emit(
             quantity,
             date,
         )?;
+        supply.received_qty = fulfilled_qty;
         // Only conversion defines the PO issue date as the frozen release date.
         supply.start_date = line.start_date;
         supply.vendor_calendar_id = line.vendor_calendar_id.map(key);

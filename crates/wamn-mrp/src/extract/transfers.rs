@@ -21,6 +21,7 @@ struct Transfer {
     dst_site_location_id: Uuid,
     demand_pool_id: Uuid,
     in_transit: Decimal,
+    fulfilled_quantity: Decimal,
     awaiting: Decimal,
     conversion_rate: Option<Decimal>,
     dispatch_date: Option<NaiveDate>,
@@ -35,7 +36,7 @@ pub(super) async fn load(
 ) -> Result<(), Error> {
     let rows = sqlx::query_as::<_, Transfer>(
         "SELECT l.transfer_order_id, l.line_number, l.id, l.item_id, h.src_site_location_id, h.dst_site_location_id, l.demand_pool_id,
-                l.fulfilled_quantity - l.received_quantity AS in_transit,
+                l.fulfilled_quantity - l.received_quantity AS in_transit, l.fulfilled_quantity,
                 greatest(0, l.quantity - l.fulfilled_quantity) AS awaiting, u.conversion_rate,
                 (h.dispatch_at AT TIME ZONE $1::text)::date AS dispatch_date,
                 (h.delivery_at AT TIME ZONE $1::text)::date AS delivery_date
@@ -110,6 +111,7 @@ pub(super) async fn load(
                 quantity,
                 row.delivery_date,
             )?;
+            leg.received_qty = base_quantity(row.fulfilled_quantity, rate)?;
             leg.src_site_location_id = Some(origin);
             leg.start_date = row.dispatch_date;
             leg.remaining_run_days = days;

@@ -129,6 +129,8 @@ impl<'a> Occurrences<'a> {
             id: key(id),
             node,
             remaining_qty,
+            received_qty: Decimal::ZERO,
+            started: false,
             fixed_receipt_date,
             revised_eta_date: None,
             available_date,

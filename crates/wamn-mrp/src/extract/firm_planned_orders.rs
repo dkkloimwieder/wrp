@@ -73,6 +73,8 @@ pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Re
             id: key(row.id),
             node,
             remaining_qty: row.quantity,
+            received_qty: Decimal::ZERO,
+            started: false,
             fixed_receipt_date: Some(row.receipt_date),
             revised_eta_date: None,
             available_date: Some(row.available_date),

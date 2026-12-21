@@ -313,6 +313,8 @@ impl SnapshotBuilder {
             id,
             node: node.clone(),
             remaining_qty: qty,
+            received_qty: Decimal::ZERO,
+            started: false,
             fixed_receipt_date: Some(day(receipt)),
             revised_eta_date: None,
             available_date: (receipt >= 0).then(|| day(receipt)),

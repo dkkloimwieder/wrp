@@ -62,6 +62,47 @@ async fn purchase_receipts_use_the_order_vendors_calendar(pool: PgPool) -> TestR
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn purchase_receipts_count_once_in_base_units(pool: PgPool) -> TestResult {
+    let mut f = Fixture::new(pool.clone()).await?;
+    let item = f.item("part").await?;
+    f.buy(item, 1).await?;
+    let po = f.purchase_order("po").await?;
+    let each = f.uom;
+    f.uom = f.case;
+    let single = f.purchase_line(po, 1, item, 5, 2, 3).await?;
+    let line = f.purchase_line(po, 2, item, 5, 1, 4).await?;
+    let release = f.purchase_release(line, 1, 3, 2).await?;
+    // The release gets six named units and the earlier unnamed case of twelve.
+    receive_po_line(
+        &pool,
+        ReceivePoLine {
+            line_id: line,
+            release_id: Some(release),
+            quantity: 6.into(),
+            uom_id: each,
+            location_id: f.site.bin,
+            inspection: false,
+            receipt_at: snapshot_at(),
+        },
+    )
+    .await?;
+
+    let s = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(s.supplies.len(), 3);
+    for (id, received, remaining) in [(release, 18, 18), (line, 0, 24), (single, 24, 36)] {
+        let row = s
+            .supplies
+            .iter()
+            .find(|r| r.id == key(id))
+            .ok_or("missing purchase")?;
+        assert_eq!(row.received_qty, received.into());
+        assert_eq!(row.remaining_qty, remaining.into());
+        assert!(!row.started);
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn closed_releases_absorb_first_then_open_releases_then_residual(pool: PgPool) -> TestResult {
     let mut f = Fixture::new(pool.clone()).await?;
     f.demand_pool = f.project_pool("project").await?;
@@ -488,8 +529,12 @@ async fn partial_transfer_receipts_missing_dates_and_dispatch_horizon(pool: PgPo
     let transit = legs.next().ok_or("missing transit")?;
     assert_eq!(transit.supply_type, SupplyType::TransferInTransit);
     assert_eq!(transit.remaining_qty, 12.into());
+    assert_eq!(transit.received_qty, Decimal::ZERO);
+    assert!(!transit.started);
     let awaiting = legs.next().ok_or("missing dispatch")?;
     assert_eq!(awaiting.remaining_qty, 24.into());
+    assert_eq!(awaiting.received_qty, 36.into());
+    assert!(!awaiting.started);
     assert_eq!(awaiting.fixed_receipt_date, None);
     assert_eq!(awaiting.available_date, None);
     assert_eq!(awaiting.remaining_run_days, Some(8));

@@ -107,18 +107,21 @@ async fn unstarted_manual_job_keeps_its_full_production_day(pool: PgPool) -> Tes
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn either_built_output_or_consumed_input_counts_as_progress(pool: PgPool) -> TestResult {
-    let (f, assembly, motor) = setup(&pool).await?;
+    let (mut f, assembly, motor) = setup(&pool).await?;
+    f.uom = f.case;
     let built = f.work_order("built", assembly, 2, 1, -1, 1).await?;
     let issued = f.work_order("issued", assembly, 2, 0, -1, 1).await?;
     f.work_order_input(issued, 1, motor, 1, 1, 0).await?;
     let snapshot = extract(&pool, &options()).await?.snapshot;
-    for job in [built, issued] {
+    for (job, received) in [(issued, 0), (built, 12)] {
         let output = snapshot
             .supplies
             .iter()
             .find(|s| s.id == key(job.id))
             .ok_or("missing job")?;
         assert_eq!(output.remaining_run_days, Some(1));
+        assert_eq!(output.received_qty, received.into());
+        assert!(output.started);
     }
     Ok(())
 }
@@ -174,6 +177,8 @@ async fn partial_job_uses_site_workdays_and_input_line_pool(pool: PgPool) -> Tes
             id: key(job.id),
             node: node(&project, assembly),
             remaining_qty: 7.into(),
+            received_qty: 3.into(),
+            started: true,
             fixed_receipt_date: Some(day(4)),
             revised_eta_date: None,
             available_date: Some(day(8)),

@@ -956,6 +956,20 @@ fn receipt_cannot_be_negative() {
 }
 
 #[test]
+fn received_quantity_cannot_be_negative() {
+    let mut s = reservations();
+    s.supplies[0].received_qty = Decimal::NEGATIVE_ONE;
+    invalid_qty(&s, "received_qty", Decimal::NEGATIVE_ONE);
+}
+
+#[test]
+fn purchase_cannot_be_started() {
+    let mut s = reservations();
+    s.supplies[0].started = true;
+    invalid(&s, "started");
+}
+
+#[test]
 fn demand_must_be_positive() {
     let mut s = reservations();
     s.demands[0].quantity = Decimal::ZERO;

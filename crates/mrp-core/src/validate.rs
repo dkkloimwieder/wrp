@@ -467,6 +467,10 @@ fn supply_balances<'a>(
             return Err(error::missing_calendar("dispatch site", id));
         }
         nonnegative("remaining_qty", receipt.remaining_qty)?;
+        nonnegative("received_qty", receipt.received_qty)?;
+        if receipt.started && supply_type != SupplyType::WorkOrder {
+            return Err(error::invalid_snapshot("started", id));
+        }
         balances.insert(
             SupplyRef::External {
                 supply_type,

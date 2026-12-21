@@ -308,6 +308,12 @@ pub struct SupplyOccurrence {
     pub node: PoolNodeKey,
     /// Outstanding quantity before hard matching.
     pub remaining_qty: Decimal,
+    /// Base units already received, built or dispatched for this occurrence.
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub received_qty: Decimal,
+    /// True only for a work order with built output or consumed input.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub started: bool,
     /// Scheduled physical receipt before goods processing, if known.
     pub fixed_receipt_date: Option<NaiveDate>,
     /// Revised receipt estimate, if supplied for an overdue order.
