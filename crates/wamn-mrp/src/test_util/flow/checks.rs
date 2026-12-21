@@ -1,31 +1,51 @@
-use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::Report;
+use super::{Case, CheckResult, Report};
 use crate::{ConvertedOrder, Error, error};
 
-#[derive(Default)]
-struct Cases(BTreeMap<String, (usize, String)>);
-
-impl Cases {
-    fn add(&mut self, case: String, example: String) {
-        self.0.entry(case).or_insert((0, example)).0 += 1;
+impl CheckResult {
+    fn add(&mut self, label: String, item: Option<String>, example: String) {
+        self.cases
+            .entry(label)
+            .or_insert(Case {
+                count: 0,
+                item,
+                example,
+            })
+            .count += 1;
     }
 
-    fn report(self, report: &mut Report, label: &str, counts: &str) -> std::fmt::Result {
-        let failures: usize = self.0.values().map(|(n, _)| n).sum();
+    fn report(
+        self,
+        report: &mut Report,
+        letter: char,
+        order_type: Option<&str>,
+        counts: &str,
+    ) -> std::fmt::Result {
+        let failures = self.failures();
         report.passed &= failures == 0;
         let status = if failures == 0 { "PASS" } else { "FAIL" };
-        writeln!(
-            report.details,
-            "{label} {status} {counts} failures={failures}"
-        )?;
-        for (case, (n, example)) in self.0 {
-            writeln!(report.details, "  {case} count={n} example {example}")?;
+        write!(report.details, "{letter} ")?;
+        if let Some(order_type) = order_type {
+            write!(report.details, "{order_type} ")?;
         }
+        writeln!(report.details, "{status} {counts} failures={failures}")?;
+        for (label, case) in &self.cases {
+            writeln!(
+                report.details,
+                "  {label} count={} example {}",
+                case.count, case.example
+            )?;
+        }
+        report
+            .checks
+            .entry(letter)
+            .or_default()
+            .cases
+            .extend(self.cases);
         Ok(())
     }
 }
@@ -35,7 +55,7 @@ pub(super) struct Notices {
     calls: usize,
     changes: usize,
     assignments: usize,
-    cases: Cases,
+    cases: CheckResult,
 }
 
 impl Notices {
@@ -65,6 +85,7 @@ impl Notices {
             self.changes += 1;
             self.cases.add(
                 format!("availability_change {:?} {site}", order.order_type),
+                None,
                 format!(
                     "{ids} run1={} run2={}",
                     change.frozen_date, change.operational_date
@@ -75,6 +96,7 @@ impl Notices {
             self.assignments += 1;
             self.cases.add(
                 format!("fallback_assignment {site}"),
+                None,
                 format!(
                     "{ids} run1=firm_line:{} line={} run2=operation:{}",
                     line.firm_planned_order_line_id, line.line_number, line.operation_number
@@ -98,41 +120,44 @@ pub(super) async fn evaluate(
             .fetch_all(pool)
             .await?;
     for (order_type, totals, equal, example) in orders {
-        let mut cases = Cases::default();
+        let mut cases = CheckResult::default();
         if !equal {
-            cases.add(order_type.clone(), example.unwrap_or_default());
+            cases.add(order_type.clone(), None, example.unwrap_or_default());
         }
         cases
-            .report(report, &format!("a {order_type}"), &totals)
+            .report(report, 'a', Some(&order_type), &totals)
             .map_err(error::flow)?;
     }
 
     // A null case denotes a matching pair. Keep it in the comparison count.
     for (label, unit, sql) in [
-        ("b", "new_orders", NEW_ORDERS),
-        ("c", "converted_excess_messages", EXCESS),
-        ("d", "demand_keys", COVERAGE),
-        ("e", "item_sites", TOTALS),
+        ('b', "new_orders", NEW_ORDERS),
+        ('c', "converted_excess_messages", EXCESS),
+        ('d', "demand_keys", COVERAGE),
+        ('e', "item_sites", TOTALS),
     ] {
-        let rows = sqlx::query_as::<_, (Option<String>, String)>(sql)
+        let rows = sqlx::query_as::<_, (Option<String>, String, String)>(sql)
             .bind(first)
             .bind(second)
             .fetch_all(pool)
             .await?;
         let counts = format!("{unit}={}", rows.len());
-        let mut cases = Cases::default();
-        for (case, example) in rows {
+        let mut cases = CheckResult::default();
+        for (case, item, example) in rows {
             if let Some(case) = case {
-                cases.add(case, example);
+                cases.add(case, Some(item), example);
             }
         }
-        cases.report(report, label, &counts).map_err(error::flow)?;
+        cases
+            .report(report, label, None, &counts)
+            .map_err(error::flow)?;
     }
     notices
         .cases
         .report(
             report,
-            "f",
+            'f',
+            None,
             &format!(
                 "calls={} availability_change={} fallback_assignment={}",
                 notices.calls, notices.changes, notices.assignments
@@ -143,6 +168,7 @@ pub(super) async fn evaluate(
 
 const NEW_ORDERS: &str = "
     SELECT concat_ws(' ', p.order_type, p.trigger_type, l.number, rtrim(i.number, '0123456789')),
+           i.number,
            format('item=%s site=%s run1=(planned=%s qty=%s) run2=(planned=%s qty=%s available=%s)',
                   i.number, l.number, prev.ids, coalesce(prev.qty, 0), p.id, p.quantity, p.available_date)
     FROM mrp_planned_order p
@@ -156,6 +182,7 @@ const NEW_ORDERS: &str = "
 const EXCESS: &str = "
     SELECT DISTINCT ON (m.id)
            concat_ws(' ', s.supply_type, l.number, rtrim(i.number, '0123456789'), po.trigger_type),
+           i.number,
            format('item=%s site=%s run1=(planned=%s qty=%s available=%s) firm=%s converted=%s run2=(message=%s supply=%s scheduled=%s suggested=%L date=%s)',
                   i.number, l.number, f.origin_planned_order_id, f.quantity, f.available_date,
                   f.id, coalesce(f.converted_purchase_order_id, f.converted_work_order_id, f.converted_transfer_order_id),
@@ -218,6 +245,7 @@ const COVERAGE: &str = "
                     CASE WHEN b.latest > a.latest THEN 'later' WHEN b.latest < a.latest THEN 'earlier'
                          WHEN a.latest IS DISTINCT FROM b.latest THEN 'date changed to/from null' END)
            END,
+           i.number,
            format('item=%s site=%s demand=%s run1=%s run2=%s', i.number, l.number, demand, a.example, b.example)
     FROM (SELECT * FROM grouped WHERE mrp_run_id = $1) a
     FULL JOIN (SELECT * FROM grouped WHERE mrp_run_id = $2) b USING (source, demand, item_id, site_location_id)
@@ -233,6 +261,7 @@ const TOTALS: &str = "
     )
     SELECT CASE WHEN qty1 IS DISTINCT FROM qty2 THEN concat_ws(' ', rtrim(i.number, '0123456789'), l.number,
                   CASE WHEN coalesce(qty1, 0) < coalesce(qty2, 0) THEN 'increase' ELSE 'decrease' END) END,
+           i.number,
            format('item=%s (%s) site=%s (%s) run1=%s run2=%s',
                   i.number, t.item_id, l.number, t.site_location_id, coalesce(qty1, 0), coalesce(qty2, 0))
     FROM totals t JOIN item i ON i.id = t.item_id JOIN location l ON l.id = t.site_location_id

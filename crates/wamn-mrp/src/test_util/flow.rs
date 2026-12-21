@@ -20,8 +20,34 @@ use crate::{
 pub struct Report {
     /// True when all six checks passed.
     pub passed: bool,
+    /// Results by check letter, combining all three order types for check a.
+    pub checks: BTreeMap<char, CheckResult>,
     /// Printable output for the benchmark or a failing assertion.
     pub details: String,
+}
+
+/// Failures grouped by stable case label.
+#[derive(Debug, Default)]
+pub struct CheckResult {
+    /// Each distinct case and its frequency.
+    pub cases: BTreeMap<String, Case>,
+}
+
+impl CheckResult {
+    /// Total failures across all cases.
+    pub fn failures(&self) -> usize {
+        self.cases.values().map(|case| case.count).sum()
+    }
+}
+
+/// One distinct failure and its first example.
+#[derive(Debug)]
+pub struct Case {
+    /// Number of failures with this label.
+    pub count: usize,
+    /// Item number for the example from checks b through e.
+    pub item: Option<String>,
+    example: String,
 }
 
 /// Loads the pipeline workload into an empty migrated database and checks conversion.
@@ -51,6 +77,7 @@ pub async fn run(pool: &PgPool, families: i32) -> Result<Report, Error> {
 
     let mut report = Report {
         passed: true,
+        checks: BTreeMap::new(),
         details: String::new(),
     };
     let first = measure(pool, &options, 1, &mut report.details).await?;
