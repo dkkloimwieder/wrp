@@ -90,8 +90,7 @@ pub(super) fn run(
     let mut day = plan.snapshot_date;
     for i in requirements.clone() {
         let date = plan.result.requirements[i].need_date;
-        // A breach can start only at opening or after consumption. Give all
-        // requirements due through that day first claim on the free stock.
+        // Give all requirements due through that day first claim on the free stock.
         if let Some((route, node)) = refill
             && date > day
         {
@@ -178,6 +177,11 @@ impl Need<'_> {
                     "queued supply {key:?} has no balance"
                 )));
             };
+            if balance.last_usable_date.is_some_and(|last| last < day) {
+                // Needs are chronological. Keep the unused balance for reporting.
+                queue.remove(index);
+                continue;
+            }
             match pass {
                 SupplyPass::Retained if balance.netting_date > Some(day) => break,
                 SupplyPass::Free(Some(route)) if balance.netting_date > Some(day) => {
@@ -364,6 +368,10 @@ impl Replenishment<'_> {
                 }
             }
             counted += 1;
+            // Skip expired stock in both the refill and the POQ lookahead.
+            if balance.last_usable_date.is_some_and(|last| last < day) {
+                continue;
+            }
             if balance.remaining_qty >= gap {
                 return Ok(());
             }
@@ -494,6 +502,7 @@ impl Replenishment<'_> {
                 receipt: None,
                 remaining_qty: quantity,
                 netting_date: Some(schedule.available_date),
+                last_usable_date: None,
                 uncertain: false,
             };
             pool.add_lot(key, balance)?;
@@ -921,6 +930,7 @@ mod tests {
                     receipt: None,
                     remaining_qty: Decimal::ONE,
                     netting_date: Some(day(3)),
+                    last_usable_date: None,
                     uncertain: false,
                 },
             )?;

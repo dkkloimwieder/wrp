@@ -42,7 +42,9 @@ fn peg_date(peg: &Pegging, dates: &Dates) -> Projected {
         return Projected::Unknown;
     }
     match peg.supply {
-        SupplyRef::AggregatedInventory(_) | SupplyRef::HardInventory { .. } => Projected::Immediate,
+        SupplyRef::AggregatedInventory(_)
+        | SupplyRef::LotInventory { .. }
+        | SupplyRef::HardInventory { .. } => Projected::Immediate,
         SupplyRef::External { .. } | SupplyRef::Planned(_) => dates[&peg.supply],
     }
 }

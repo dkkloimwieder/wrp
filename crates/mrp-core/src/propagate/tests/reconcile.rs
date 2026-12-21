@@ -328,6 +328,15 @@ fn check_supply_bounds(
                     .map(|stock| stock.free_qty)
                     .try_fold(Decimal::ZERO, qty::checked_add)?,
             ),
+            SupplyRef::LotInventory { node, lot_id } => Some(
+                snapshot
+                    .opening_stock
+                    .iter()
+                    .filter(|stock| &stock.node == node)
+                    .filter_map(|stock| stock.expiring.get(lot_id))
+                    .map(|lot| lot.free_qty)
+                    .try_fold(Decimal::ZERO, qty::checked_add)?,
+            ),
             SupplyRef::HardInventory { inventory_id } => snapshot
                 .opening_stock
                 .iter()

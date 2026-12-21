@@ -293,6 +293,10 @@ impl Ids {
                 row.demand_pool_id = Some(uuid(&node.demand_pool_id)?);
                 SupplyType::Inventory
             }
+            // Temporary until C4 adds mrp_supply.lot_id.
+            SupplyRef::LotInventory { .. } => {
+                return Err(error::invalid_result("cannot store lot inventory yet"));
+            }
             SupplyRef::HardInventory { inventory_id } => {
                 row.inventory_id = Some(inventory_id.0.clone());
                 SupplyType::Inventory

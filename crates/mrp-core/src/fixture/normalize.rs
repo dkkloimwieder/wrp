@@ -56,6 +56,7 @@ enum Reference {
     PlannedWorkOrder(Arc<Order>),
     PlannedTransferOrder(Arc<Order>),
     AggregatedInventory(PoolNodeKey),
+    LotInventory(PoolNodeKey, ExtKey),
     HardInventory(ExtKey),
     External(SupplyType, ExtKey),
     PlannedOrder(Arc<Order>),
@@ -224,6 +225,9 @@ fn describe_peg(row: &Pegging, orders: &Orders, needs: &Needs) -> Peg {
         allocation_line_id: row.allocation_line_id.clone(),
         supply: match &row.supply {
             SupplyRef::AggregatedInventory(node) => Reference::AggregatedInventory(node.clone()),
+            SupplyRef::LotInventory { node, lot_id } => {
+                Reference::LotInventory(node.clone(), lot_id.clone())
+            }
             SupplyRef::HardInventory { inventory_id } => {
                 Reference::HardInventory(inventory_id.clone())
             }

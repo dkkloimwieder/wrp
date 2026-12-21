@@ -30,7 +30,7 @@ pub(super) fn report(
     let snapshot_date = snapshot.snapshot_date;
     let mut changes = BTreeMap::from([(snapshot_date, Decimal::ZERO)]);
     let available = |key: &SupplyRef| match key {
-        SupplyRef::AggregatedInventory(_) => Some(snapshot_date),
+        SupplyRef::AggregatedInventory(_) | SupplyRef::LotInventory { .. } => Some(snapshot_date),
         SupplyRef::HardInventory { .. } => None,
         _ => dates[key].date().map(|date| date.max(snapshot_date)),
     };

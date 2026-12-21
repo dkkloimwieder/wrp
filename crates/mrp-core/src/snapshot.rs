@@ -53,6 +53,24 @@ pub struct PlanningSnapshot {
     pub retained_orders: BTreeSet<EnabledSupply>,
 }
 
+impl PlanningSnapshot {
+    /// Return split lot balances in ascending quantity order for netting and reconciliation.
+    pub(crate) fn expiring_stock(&self) -> Vec<(&PoolNodeKey, &ExtKey, &ExpiringStock)> {
+        let mut lots: Vec<_> = self
+            .opening_stock
+            .iter()
+            .flat_map(|stock| {
+                stock
+                    .expiring
+                    .iter()
+                    .map(|(id, lot)| (&stock.node, id, lot))
+            })
+            .collect();
+        lots.sort_unstable_by_key(|&(node, id, lot)| (node, id, lot.free_qty));
+        lots
+    }
+}
+
 /// Site ownership and calendar used for scheduling and transfer scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteDef {

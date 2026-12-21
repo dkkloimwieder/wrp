@@ -233,6 +233,14 @@ fn check_supplies(snapshot: &PlanningSnapshot, result: &PlanningResult) -> Resul
             }
         }
     }
+    for (node, lot_id, lot) in snapshot.expiring_stock() {
+        if let Some(balance) = balances.get_mut(&SupplyRef::LotInventory {
+            node: node.clone(),
+            lot_id: lot_id.clone(),
+        }) {
+            balance.available = qty::checked_add(balance.available, lot.free_qty)?;
+        }
+    }
     for blocked in &snapshot.blocked_inventory {
         if let Some(balance) = balances.get_mut(&SupplyRef::HardInventory {
             inventory_id: blocked.inventory_id.clone(),

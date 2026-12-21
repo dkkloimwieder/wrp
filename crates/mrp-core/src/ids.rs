@@ -72,8 +72,15 @@ pub enum SupplyType {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SupplyRef {
-    /// Free stock without an individual inventory ID.
+    /// Free stock without an expiry date.
     AggregatedInventory(PoolNodeKey),
+    /// Free stock from one expiring lot.
+    LotInventory {
+        /// Item, site and pool holding the stock.
+        node: PoolNodeKey,
+        /// Lot shared by the contributing inventory rows.
+        lot_id: ExtKey,
+    },
     /// Individually reserved stock, including blocked stock.
     HardInventory {
         /// Permanent text key of the inventory row.

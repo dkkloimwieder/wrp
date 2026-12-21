@@ -85,6 +85,8 @@ pub(super) struct SupplyBalance<'a> {
     pub(super) remaining_qty: Decimal,
     /// On-hand inventory has no date. An overdue receipt can retain a stale date.
     pub(super) netting_date: Option<NaiveDate>,
+    /// Only free stock from an expiring lot has a last usable day.
+    pub(super) last_usable_date: Option<NaiveDate>,
     /// True for blocked inventory and receipts whose date cannot be used.
     pub(super) uncertain: bool,
 }
@@ -110,18 +112,26 @@ fn demand_key(
     )
 }
 
+// Within a netting date, expiring stock precedes the aggregate and existing
+// receipts precede planned orders. SupplyRef breaks equal expiry ties by lot ID.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum QueueOrder {
+    Expiring(NaiveDate),
+    Existing,
+    Planned,
+}
+
 impl SupplyBalance<'_> {
-    // Free stock has no date. Existing receipts win same-day ties with new lots.
     fn queue_key<'a>(
         &'a self,
         key: &'a SupplyRef,
-    ) -> (Option<NaiveDate>, bool, &'a str, &'a SupplyRef) {
-        (
-            self.netting_date,
-            matches!(key, SupplyRef::Planned(_)),
-            &self.durable_key,
-            key,
-        )
+    ) -> (Option<NaiveDate>, QueueOrder, &'a str, &'a SupplyRef) {
+        let order = match self.last_usable_date {
+            Some(date) => QueueOrder::Expiring(date),
+            None if matches!(key, SupplyRef::Planned(_)) => QueueOrder::Planned,
+            None => QueueOrder::Existing,
+        };
+        (self.netting_date, order, &self.durable_key, key)
     }
 }
 
@@ -209,6 +219,7 @@ fn receipt_balance<'a>(
         receipt: Some(receipt),
         remaining_qty: receipt.remaining_qty,
         netting_date,
+        last_usable_date: None,
         uncertain,
     })
 }
@@ -261,6 +272,18 @@ pub(super) fn group<'a>(
             );
         }
     }
+    for (node, lot_id, lot) in snapshot.expiring_stock() {
+        let Some(pool) = pool_mut(&mut pending, node) else {
+            continue;
+        };
+        let key = SupplyRef::LotInventory {
+            node: node.clone(),
+            lot_id: lot_id.clone(),
+        };
+        let balance = pool.supplies.entry(key).or_default();
+        balance.last_usable_date = Some(lot.last_usable_date);
+        balance.remaining_qty = qty::checked_add(balance.remaining_qty, lot.free_qty)?;
+    }
     for blocked in &snapshot.blocked_inventory {
         if let Some(pool) = pool_mut(&mut pending, &blocked.node) {
             pool.supplies.insert(
@@ -272,6 +295,7 @@ pub(super) fn group<'a>(
                     receipt: None,
                     remaining_qty: blocked.quantity,
                     netting_date: None,
+                    last_usable_date: None,
                     uncertain: true,
                 },
             );
