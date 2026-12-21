@@ -98,6 +98,13 @@ If you build a `PlanningSnapshot` directly, supply complete period order quantit
 The planner cannot recover rows that the caller omits.
 
 - POQ. A window of W days covers demand and receipts through the first need date plus `W - 1` calendar days.
+- Receipts. Set `SupplyOccurrence.received_qty` in base units. Count each purchase receipt once.
+  Give each release its named receipts and its share of unnamed receipts. Leave the rest on the line.
+  Use built output for work orders and the quantity already dispatched for transfers awaiting dispatch.
+  Use zero for transfers in transit and firm planned orders.
+- Work in progress. Set `SupplyOccurrence.started` to true only for a work order with built output
+  or consumed input. The planner rejects any negative `received_qty`. It also rejects
+  `started = true` on any other receipt type. Missing fields default to zero and false.
 - Make sources. Set both `ItemSource` fields `lead_time_fixed_days` and `lead_time_per_unit_days` or leave both empty. Only make sources accept these estimates. See [section 4.1](plan/wamn_mrp_v2_3.md#41-scheduling-calendars--precision-contract).
 - Calculation bounds. Use `lead_time_days` even for a make source with an estimate. Start at the display horizon and the following day. Carry both dates through each route and add `W - 1` calendar days at each POQ level.
 - Forecast history. A bucket holds a forecast for one date. Include all earlier common pool buckets and eligible sales, including fulfilled sales. Competing sales can link multiple windows.
@@ -125,6 +132,11 @@ Keep transfer legs separate even when they share a line.
 Only free stock uses the item, site and demand pool as its key.
 If a source row disappears between extraction and persistence, the foreign key rejects the write and the run fails.
 
+Keep `cancel` and `decrease_qty` as advice. Neither changes an order.
+Both give the remaining quantity in `scheduled_qty` and leave `suggested_date` empty.
+Read `suggested_qty` as the new balance. A cancellation suggests zero.
+A receipt can have a separate date message and a `decrease_qty` message.
+
 Conversion records the header in `converted_purchase_order_id`, `converted_work_order_id` or `converted_transfer_order_id`.
 Keep that header while the firm planned order refers to it.
 The origin IDs must survive removal of the original run.
@@ -133,8 +145,8 @@ The first review rejected the UUID ordering concern. [Cargo.lock](../Cargo.lock)
 Within one process, `Uuid::now_v7()` guarantees creation order through a shared 42-bit monotonic counter.
 Keep this behavior without extra sequence columns, a custom generator or a separate ordering abstraction.
 
-Conservation means assignments cannot exceed supply or demand. Keep the internal assertions and return errors for arithmetic failures.
-The engine needs no additional error hierarchy for invariant failures.
+Conservation means assignments cannot exceed supply or demand. The planner returns a `PlanError`
+if an internal check fails. Use `PlanError::is_internal_invariant()` to identify these failures.
 
 Preserve intermediate precision. Round each final component requirement half-up once to six decimal places.
 For work orders, apply the scrap allowance once in the line unit. Subtract actual consumption before conversion to base units.

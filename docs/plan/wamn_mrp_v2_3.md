@@ -71,8 +71,9 @@ Build in-memory PlanningSnapshot     -> Result<PlanningResult,            Assign
    At each POQ node, extend both bounds by `W - 1` calendar days for a window of `W` days. Include
    the first delivery bound and all dates strictly before the second delivery bound. Retain distant
    open receipts for inspection and honor reservations and required dependencies. Suppress excess
-   advice for unused balances beyond `calc_horizon_date`. Unpegged open supply defaults to
-   `excess_within_horizon`; automatic `cancel` recommendations are left for a later phase.
+   advice for unused balances beyond `calc_horizon_date`. For eligible receipts through
+   `display_horizon_date`, the planner can recommend `cancel` or `decrease_qty` in place of
+   `excess_within_horizon` (section 4.4). It changes no purchase, work or transfer order.
 
 ---
 
@@ -485,7 +486,8 @@ CREATE TABLE mrp_action_message (
                           'shortage', 'late_component', 'past_due_release', 'engineering_hold',
                           'blocked_allocation', 'dependency_cycle',
                           'reschedule_in', 'reschedule_out',
-                          'excess_within_horizon', 'review_displaced_receipt'
+                          'excess_within_horizon', 'cancel', 'decrease_qty',
+                          'review_displaced_receipt'
                       )),
     scheduled_date    date,
     suggested_date    date,
@@ -575,6 +577,9 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
 3. **Open Work Orders (Output & Remaining Inputs):** Extract each open `work_order`'s remaining good output `GREATEST(0, wo.quantity - wo.built_quantity)`, fixed dates, and remaining duration (if known). Extract every open `work_order_operation_line` input, including manually added ETO lines, linked directly to `EnabledSupply::WorkOrder(wo.id)`. Never re-explode a BOM for an existing work order.
    * Read the start from `planned_start_at`. Use `planned_end_at` for the receipt date or
      `required_completion_at` if the end is missing. A duration estimate supplies neither date.
+   * Set `received_qty` to `work_order.built_quantity` in base units. Set `started` to true
+     if the order has built any output or any input line has `consumed_quantity > 0`.
+     Otherwise set it to false.
    * If both planned dates exist, keep them. For manual and converted orders with no built
      quantity and no material consumption, keep the full planned interval. After progress,
      count working days from the later of planned start and Day 0 to planned end.
@@ -594,8 +599,17 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
    * Reconcile PO/SO releases across the full schedule (closed, cancelled, open, and residual) so $\sum \text{open\_releases} + \text{residual} = \text{line\_open\_qty}$.
    * For a quantity-bearing purchase or sales line, `line_open_qty = max(0, ordered_quantity - cumulative_received_or_fulfilled_quantity)`.
    * Apply named receipts to their releases first. Attribute unnamed receipts to remaining closed-release balances before open releases, in `(scheduled_at, release_number, id)` order within each group. If a posting strands another release's reservation, reject the entire posting.
+   * Count each purchase receipt once in base units. For each open release, sum the posted
+     `receipt_line.received_quantity` values that name it. Add its share of the unnamed receipts
+     to get `received_qty`. For the residual line, set `received_qty` to the part of
+     `purchase_order_line.received_quantity` left after all release assignments.
    * Attribute cumulative sales fulfillment once to closed releases first, then open releases, in schedule order within each group, then to the line remainder.
    * Split open transfers into `transfer_in_transit` (`fulfilled_quantity - received_quantity`, no origin dependency) and `transfer_awaiting_dispatch` (`quantity - fulfilled_quantity`, linked to the origin dispatch requirement at `src_site` via `EnabledSupply::TransferAwaitingDispatch(tol.id)`).
+   * For the leg awaiting dispatch, set `received_qty` to `transfer_order_line.fulfilled_quantity`
+     in base units. This counts all units the origin has dispatched.
+   * For these purchases, work orders and transfers awaiting dispatch, `received_qty + remaining_qty`
+     gives the total for that line, release or order. Set `received_qty` to zero for transfers
+     in transit and firm planned orders. Set `started` to false for all receipts except work orders.
    * Load each `mrp_firm_planned_order` with `status = 'firmed'` as fixed supply and its frozen
      lines as demands with `EnabledSupply::FirmPlannedOrder(firm_planned_order.id)`.
    * Load active, unexpired `allocation_line`s (active header + active line, `quantity > consumed_quantity`, `expires_at IS NULL OR expires_at > snapshot_at`). Apply explicit `*_release_id` allocations to their named releases first, then distribute parent-line (`*_release_id IS NULL`) allocations deterministically FIFO across remaining unreserved release quantities `(scheduled_at, release_number, id)`. For `transfer_order_line` allocations, apply **transit-first** splitting (`transfer_in_transit` before `transfer_awaiting_dispatch`).
@@ -724,9 +738,18 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
      alternatives for `review_displaced_receipt`. Apply this rule before firming, after firming and
      after conversion. Equal dates do not displace supply. Never substitute a hard allocation.
      Preserve independently valid `reschedule_in` advice.
-   * A pure safety stock refill needs no customer peg. Under both `soft` and `hard`, exclude
-     units that protect or restore `safety_stock_qty` from `excess_within_horizon`.
-     Only the surplus can count as excess. Only `hard` reports a safety stock shortage.
+4. Protect free stock in the common pool.
+   * Skip phantoms and method `none`. Both `soft` and `hard` protect `safety_stock_qty`.
+     For method `rop`, protect the larger of `safety_stock_qty` and the reorder level,
+     even when safety stock is zero. For `min_max`, the level is `max_stock_qty`.
+     For `foq`, it is `reorder_point_qty + fixed_order_qty`.
+   * The margin is free stock after each day's needs minus the protected quantity.
+     Keep earlier receipts to protect that quantity. Count only the surplus that remains
+     after later needs and proposed date changes as excess. When the reorder level exceeds
+     safety stock, name the reorder level in the reason for the quantity advice.
+   * A pure safety stock refill needs no customer peg. Only `hard` reports a safety stock shortage.
+     Use `safety_stock_qty` alone to measure the shortfall and determine the recovery date.
+5. Recommend receipt dates.
    * For `reschedule_in` and `reschedule_out`, include reserved needs in the earliest assigned date
      and report eligible outstanding quantity excluding supply withheld for out-of-horizon
      reservations. Dates suggested by `reschedule_in` cannot precede Day 0. Without a working
@@ -739,10 +762,38 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
      with the same need date and receiving time. Assume zero lead time. Choose a day when both
      the vendor and the receiving site work. If the receipt has no vendor calendar, use the site
      calendar alone. Omit the message if the suggested date equals the scheduled date.
-   * Under both policies, protect the safety stock quantity across all `reschedule_out` suggestions.
+   * Omit `reschedule_out` if the move would take free stock below the protected quantity.
      Check each move together with all earlier suggestions. Count only free units from original
      availability through the day before the new availability date. Preserve actual assignments
      and netting dates.
+6. Recommend receipt quantities.
+   * Give `review_displaced_receipt` priority. For each remaining balance with positive excess,
+     use its scheduled date for quantity advice. This is the netting date for dependable supply
+     and the fixed receipt date for uncertain supply. Skip dates after `calc_horizon_date`.
+   * A purchase line, purchase release, work order or transfer awaiting dispatch qualifies for
+     `cancel` or `decrease_qty` only if `started` is false and the balance is certain.
+     The scheduled date must exist and fall on or before `display_horizon_date`.
+     A positive fence requires a date on or after `snapshot_date + planning_time_fence_days`
+     in calendar days. A zero fence blocks nothing.
+   * If the receipt fails any of these checks, report `excess_within_horizon` with the excess in `scheduled_qty`.
+     This includes firm planned orders, transfers in transit and started work orders.
+   * For an eligible receipt, compare the excess with `remaining_qty`. If they match,
+     recommend `cancel` with `suggested_qty = 0`. For a partial excess, calculate the
+     smallest legal remaining quantity as follows.
+     1. Find the active sources for the item and site that overlap the calculation horizon.
+        Use the source only if there is exactly one.
+        It must match the receipt. Use `buy` for a purchase line or release, `make` for a
+        work order and `transfer` for a transfer awaiting dispatch. If the source is missing,
+        ambiguous or of the wrong type, use a minimum of zero and no multiple.
+     2. Set `needed = remaining_qty - excess` and `total = received_qty + needed`.
+        Raise `total` to at least `min_order_qty`. If the source sets `order_multiple`,
+        round the total up to a multiple of that value.
+     3. Set `suggested_qty = total - received_qty`. If `suggested_qty >= remaining_qty`,
+        issue no message for this balance. Otherwise recommend `decrease_qty`.
+   * For both `cancel` and `decrease_qty`, set `scheduled_qty = remaining_qty` and leave
+     `suggested_date` empty. A receipt can have one date message (`reschedule_in` or
+     `reschedule_out`) and one `decrease_qty`. Date dampeners do not limit decreases.
+     Keep quantity advice in the same place as the excess message it replaces.
 
 ### 4.5 Persistence, Serialized Publication & Idempotent Firming (`wamn_mrp`)
 * **Output references.** Write the planned orders, then collect distinct supplies from pegs, enabled supplies and message targets in a stable order.
@@ -791,15 +842,15 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
    reconciliation) + `wamn_mrp` extraction/persistence/firming.
 2. **Phase 2 — Repetitive Manufacturing:** Forecast consumption, `soft`/`hard` safety stock on free
    `'common'` stock, `rop` (`foq`/`min_max` pre-soft-assignment), `foq`/`poq` (peak-deficit into lot
-   splitter), and stable excess and `reschedule_out` messages.
+   splitter), and advice on receipt dates and quantities.
 3. **Phase 3 — Separate Future Initiatives:** DDMRP, multi-sourcing, revision-sensitive inventory, FEFO lot netting, and finite capacity scheduling.
 
 | Regression Scenario | Required Result |
 | :--- | :--- |
 | 10 needed Day 2, existing PO 10 Day 4, earliest new PO Day 5 | 10 late, **0 new purchase**, projected coverage Day 4. |
-| 10 needed Day 2, existing PO 4 Day 4 + PO 6 Day 30, new buy Day 5 | Use 4 from Day-4 PO, **buy 6** for Day 5, full coverage Day 5, Day-30 PO stays free. |
+| 10 needed Day 2, existing PO 4 Day 4 + PO 6 Day 30, new buy Day 5 | Use 4 from the Day 4 PO. Buy 6 for full coverage on Day 5. Recommend `cancel` for all 6 on the Day 30 PO. |
 | Needs 4 (Day 1) and 6 (Day 2), `min = 10`, earliest arrival Day 5 | One order of 10, two late pegs, zero duplicate explosion (surplus reused). |
-| 10 needed Day 2, existing PO 10 Day 30, earliest new PO Day 2 | Plan 10 on Day 2, Day-30 PO surfaces as `excess_within_horizon`. |
+| 10 needed Day 2, existing PO 10 Day 30, earliest new PO Day 2 | Plan 10 on Day 2. Recommend `cancel` for all 10 on the Day 30 PO. |
 | Shortage 12 with `min = 6, max = 10, mult = 2`; then `min = 0, max = 1, mult = 2` | Splits `6 + 6`; impossible `max = 1, mult = 2` rejected before netting. |
 | Day 0 open; 5-day WO requested Day 2; component arrives Day 3 | `required_release = Day -3`, `release = Day 0`, component need `Day 0`, nominal avail `Day 5`, projected completion `Day 8` (restores Day 5 when delay removed). |
 | 10 needed: 4 on-hand + 6 pegged to WO that turns uncertain during propagation | `covered_on_time = 4`, `covered_late = 0`, `uncovered = 6`, total pegs = 10 (`6` marked `supply_uncertain = true`), `projected_coverage_date = NULL`. |
@@ -807,17 +858,17 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
 | Firm 10 assemblies (2 motors each) $\to$ convert to WO $\to$ build 3 & consume 6 motors $\to$ rerun twice | Exactly **7** remaining WO receipts and **14** remaining motor requirements; original 20 absent; conversion retry returns same WO ID. |
 | Historical A $\to$ B $\to$ C jobs while current A and B are purchased | Delay reaches both jobs and customers for every node ordering; cycle returns `Unknown` + `dependency_cycle`. |
 | Two SOs (4 & 6) share one delayed WO batch of 10; third SO uses unrelated stock | Only the two batch SOs inherit `at_risk = true` and `projected_coverage_date`; zero duplicated component demand. |
-| Transfer split: 35 in transit (Day 3) + 40 awaiting dispatch (delayed to Day 9) | Origin shortage delays only the 40; a customer pegged solely to the 35 stays on time; 50-unit reservation puts 35 on transit and 15 at risk. |
+| Transfer split. 35 in transit on Day 3 and 40 awaiting dispatch. | The origin shortage delays only the 40 to Day 9. The customer who needs only the 35 stays on time. With a reservation of 50, assign 35 in transit and 15 at risk. Recommend `decrease_qty` from 40 to 15 for the leg awaiting dispatch. |
 | Reserve 30 of 100 PO $\to$ receive 40 (and mixed UOM: 1 case of 12 vs. 8 pcs lock) | 30 reserved on hand, 10 free, 60 inbound unreserved (retired inbound lock); mixed UOM moves 8, leaves 4 free. |
 | Explicit release lock + generic parent-line lock competing for two releases | Explicit lock wins its release; generic lock uses residual FIFO regardless of load order. |
 | ETO job (`requires_engineering_def = true`) with 6 covered by committed job, 4 missing | 6 covered, 4 placed on `engineering_hold` (`Unknown`), no generic BOM explosion. |
 | Shuffled input rows + different persistence IDs (ties, split lot, phantom, 2 customers) | Identical normalized business quantities, dates, pegs, and exceptions. |
 | Two simultaneous `firm_planned_order` calls on the same `planned_order_id`; concurrent admissions | Both calls return the same `mrp_firm_planned_order` row; ordered `admission_seq` prevents stale supersession. |
 | 18. FOQ. Fixed lot 10. Demand 13 on D3 and 7 on D4. | Order two lots of 10 on D3. Use 13 on D3 and the remaining 7 on D4. No third order. |
-| 19. POQ. Three-day window starting D1. Demand 8 on D1, 6 on D2 and 4 on D4. Receipt 10 on D3. | Order 14 on D1 to cover the peak cumulative deficit. Use 4 from the D3 receipt on D4. |
+| 19. POQ. Three-day window starting D1. Demand 8 on D1, 6 on D2 and 4 on D4. Receipt 10 on D3. | Order 14 on D1 to cover the peak cumulative deficit. Use 4 from the D3 receipt on D4. Recommend `decrease_qty` to 4 and `reschedule_out` to D4. |
 | 20. Forecast consumption. Forecast 5 on D2, 4 on D4 and 6 on D6. Sale 10 on D5. Look back 3 days and forward 1 day. | Consume 4 from D4, 5 from D2 and 1 from D6. Forecast 5 remains on D6. |
 | 21. Historical consumption and pool isolation. Fulfilled common sale 4 on D-1. Common forecast 10 and project demand 3 on D1. Look forward 2 days. | Common forecast 6 remains on D1. The fulfilled sale creates no demand. Project demand stays separate at 3. |
-| 22. ROP with FOQ. Free stock 8, open supply 4 and demand 2 due on D0. Reorder point 10 and fixed lot 6. | Inventory position (IP) 10 triggers one lot of 6. With free stock 9, IP 11 triggers none. Firming the lot and rerunning creates no duplicate. |
+| 22. ROP with FOQ. Free stock 8, open supply 4 and demand 2 due on D0. Reorder point 10 and fixed lot 6. | Inventory position (IP) 10 triggers one lot of 6. The reorder level of 16 protects all 4 open units. Report no excess. With free stock 9, IP 11 triggers no order. Firming the lot and rerunning creates no duplicate. |
 | 23. ROP with min/max. Receipt 10 on D3. Demand 3 on D0 and 25 on D1. IP 7, reorder point 10, maximum 25 and safety stock 9. Lead time 4 days. | Order 18 for D4 with no separate safety stock refill. The D0 demand stays late until D3. The D1 demand gets 7 on D3 and 18 on D4. |
 | 24. Soft safety stock. Free stock 10, customer demand 8 on D0, safety stock 5 and lead time 2 days. | Cover all 8 on D0 without a shortage. Refill 3 on D2. A pending refill prevents a duplicate. |
 | 25. Hard safety stock. Free stock 10, customer demand 8 on D0, safety stock 5 and lead time 2 days. | Cover all 8 on D0 first. Report a separate floor shortfall of 3 on D0 and recovery on D2. Refill 3 once. No extra customer demand. |
@@ -825,6 +876,26 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
 | 27. Reschedule out. PO 10 arrives D2. Peg 4 to D6 and 6 to D9. Repeat with 1 day of receiving time. | With a 3-day out-dampener, recommend `reschedule_out` once to D6. A 4-day dampener suppresses it. With receiving time, recommend D5 at 2 days and suppress the message at 3 days. |
 | 28. Time fence. Demand 1 on D3. Make lead time 2 days, one component per unit and a 3-day fence. | Required release D1. Release and component need D3. Availability D5, 2 days late. A zero fence and a 1-day fence both allow D1 release and D3 availability. With a 3-day fence and D3 closed, release on D4 for D6. |
 | 29. Time fence with existing supply. Demand 1 on D3. Make lead time 2 days and a 3-day fence. Existing PO 1 available D4. | Use the PO on D4, 1 day late. No replacement make order or component demand. On regeneration, a firm order released D1 for D2 stays unchanged inside the fence. |
+| 30. ROP 5, fixed lot 10, PO 10 on D3 and no demand. `fixed_lot_below_the_reorder_level_is_kept` | Keep all 10. Create no order and issue no message. |
+| 31. ROP 5, fixed lot 10, PO 30 on D3 and no demand. Fence 4 days. `fixed_lot_protects_the_reorder_point_plus_one_lot` | Protect 15. Report `excess_within_horizon` for 15. |
+| 32. ROP 5, maximum 20, PO 30 on D3 and no demand. Fence 4 days. `min_max_protects_the_stock_maximum` | Protect 20. Report `excess_within_horizon` for 10. |
+| 33. Reorder level 15, hard safety stock 6, no opening stock and PO 10 on D3. `hard_shortage_recovers_below_the_reorder_level` | Report a shortage of 6 on D0 and recovery on D3. |
+| 34. Reorder level 15, PO 20 on D3 and sale 20 on D20. `later_sale_keeps_its_receipt_early_to_protect_the_reorder_level` | Assign all 20 to the sale. Keep the receipt on D3 to protect the reorder level. No `reschedule_out`. |
+| 35. No ROP. Soft safety stock 5 and PO 5 on D2. Repeat with a sale of 5 on D4. `purchase_restoring_the_soft_floor_is_not_excess` and `purchase_holding_the_soft_floor_until_a_sale_stays_on_time` | Keep the existing safety stock rule. The PO restores the reserve in both cases. Report no excess and no `reschedule_out`. |
+| 36. Negative `received_qty` or a purchase with `started = true`. `received_quantity_cannot_be_negative` and `purchase_cannot_be_started` | Reject each snapshot. |
+| 37. Unassigned PO 10 on D3 within the display horizon. Fence 2 days. `unassigned_purchase_outside_the_fence_gets_one_cancel` | Issue one `cancel` with `scheduled_qty = 10` and `suggested_qty = 0`. |
+| 38. PO 10 on D1, soft safety stock 6 and no demand. `decrease_preserves_soft_safety_stock` | Recommend `decrease_qty` to 6. |
+| 39. PO 10 on D3 and sale 4 on D20. `decrease_precedes_the_move_to_the_sale_date` | Issue two messages for the PO. Recommend `decrease_qty` to 4, then `reschedule_out` to D20. |
+| 40. PO 100 with a hard allocation of 30 and no other need. `decrease_keeps_the_hard_allocation` | Recommend `decrease_qty` to 30. |
+| 41. PO with 40 received, 60 remaining and 12 needed. Minimum 50 and multiple 25. `decrease_rounds_the_total_before_deducting_received_units` | Round 52 up to 75. Deduct 40 and recommend `decrease_qty` to 35. |
+| 42. Repeat row 41 with minimum 100. `minimum_that_keeps_the_full_balance_suppresses_advice` | Keep all 60. Issue no `cancel`, `decrease_qty` or `excess_within_horizon`. |
+| 43. Unassigned PO on D5, then on D10. Fence 10 days. `cancel_starts_on_the_fence_boundary` | Report `excess_within_horizon` on D5 and recommend `cancel` on D10. |
+| 44. Display horizon D3. Unassigned PO on D4 within the calculation horizon, then on D3. `after_the_display_horizon_only_excess_is_reported` | Report `excess_within_horizon` on D4 and recommend `cancel` on D3. |
+| 45. Five unassigned receipts on D3. `only_the_unstarted_job_and_purchase_release_can_be_cancelled` | Report `excess_within_horizon` for the transfer in transit, firm planned order and started work order. Recommend `cancel` for the unstarted work order and purchase release. |
+| 46. Unassigned PO with unknown availability, then availability on D3. `uncertain_purchase_keeps_excess_until_availability_is_known` | While uncertain, report only `excess_within_horizon`. Once the date is known, recommend `cancel`. |
+| 47. Check each receipt in the tests in `reorder.rs` and `advice.rs` with the shared helper `plan_with_receipt_checks`. | In these cases, `cancel` stands alone. No receipt gets both `decrease_qty` and `excess_within_horizon`. Every decrease has `0 < suggested_qty < scheduled_qty`. |
+| 48. Extract partial receipts and work in progress. `purchase_receipts_count_once_in_base_units`, `partial_transfer_receipts_missing_dates_and_dispatch_horizon` and `either_built_output_or_consumed_input_counts_as_progress` | Count each received unit once across the purchase line and releases. Set `received_qty` to built output for work orders and dispatched units for the leg awaiting dispatch. Built output or consumed input sets `started`. |
+| 49. Run and show two POs of 10 and 8 on D2 with a sale of 4 on D6. `run_stores_cancel_and_decrease_qty_and_show_keeps_reschedule_out_first` | Store `cancel` for the 8 and `decrease_qty` from 10 to 4. The `show` command prints `reschedule_out`, `cancel`, then `decrease_qty`. |
 
 The forecast consumption window is anchored on the sale date `s`. Search `[s - back, s + fwd]` backward first, as rows 20 and 21 show.
 
@@ -854,6 +925,15 @@ crates/mrp-core/
 ```
 
 ### 6.2 Core Types & Public Entrypoint
+
+When a snapshot omits `SupplyOccurrence.received_qty` or `SupplyOccurrence.started`, Serde
+uses zero or false, respectively. The planner rejects a negative `received_qty` and rejects
+`started = true` on any supply other than a work order.
+
+If an internal check fails, the planner returns a `PlanError` through `error::internal_invariant`.
+The error keeps the message and the values that failed the check. Call
+`PlanError::is_internal_invariant()` to identify it. For example, this check catches pegs
+that use more than the available supply.
 
 ```rust
 use std::collections::BTreeSet;
@@ -897,6 +977,30 @@ pub enum SupplyType {
     TransferAwaitingDispatch,
     FirmPlannedOrder,
     PlannedOrder,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupplyOccurrence {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub durable_key: String,
+    pub supply_type: SupplyType,
+    pub id: ExtKey,
+    pub node: PoolNodeKey,
+    pub remaining_qty: Decimal,
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub received_qty: Decimal,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub started: bool,
+    pub fixed_receipt_date: Option<NaiveDate>,
+    pub revised_eta_date: Option<NaiveDate>,
+    pub available_date: Option<NaiveDate>,
+    pub start_date: Option<NaiveDate>,
+    pub remaining_run_days: Option<u32>,
+    pub gr_processing_days: u32,
+    pub firm_planned_order_type: Option<OrderType>,
+    pub src_site_location_id: Option<ExtKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_calendar_id: Option<ExtKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -944,6 +1048,23 @@ pub enum ActionTarget {
     PlannedOrder(PlannedOrderId),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionType {
+    Shortage,
+    LateComponent,
+    PastDueRelease,
+    EngineeringHold,
+    BlockedAllocation,
+    DependencyCycle,
+    RescheduleIn,
+    RescheduleOut,
+    ExcessWithinHorizon,
+    Cancel,
+    DecreaseQty,
+    ReviewDisplacedReceipt,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanningSnapshot {
     pub snapshot_date: NaiveDate,
@@ -982,7 +1103,7 @@ pub fn plan(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
     // 4. For each NodeKey in topological order, run net::plan_node across its pools:
     //      phantom expansion -> hard pre-match -> engineering hold -> iterative netting -> explosion.
     // 5. Run propagate::propagate_and_reconcile over actual enables_supply/pegging edges.
-    // 6. Assert all quantity-conservation invariants before returning PlanningResult.
+    // 6. Return a PlanError if the pegs violate supply or demand totals.
     todo!()
 }
 ```
