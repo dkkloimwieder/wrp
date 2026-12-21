@@ -94,7 +94,7 @@ impl<'a> Catalog<'a> {
 pub(crate) struct ProjectionInputs<'a> {
     pub(crate) receipts: Vec<UnassignedReceipt<'a>>,
     pub(crate) requirement_keys: BTreeMap<ReqId, String>,
-    pub(crate) hard_floors: Vec<HardFloor>,
+    pub(crate) safety_floors: Vec<SafetyFloor>,
 }
 
 /// Free receipt balance at the end of netting, before its dependencies settle.
@@ -110,8 +110,9 @@ pub(crate) struct UnassignedReceipt<'a> {
 
 /// Ordinary free supply includes soft assignments until their need date.
 #[derive(Debug)]
-pub(crate) struct HardFloor {
+pub(crate) struct SafetyFloor {
     pub(crate) node: PoolNodeKey,
+    pub(crate) policy: SafetyStockPolicy,
     pub(crate) quantity: Decimal,
     pub(crate) requirements: Range<usize>,
     pub(crate) unassigned: Vec<(SupplyRef, Decimal)>,
@@ -125,7 +126,7 @@ pub(crate) fn run<'a>(
 ) -> Result<(PlanningResult, ProjectionInputs<'a>), PlanError> {
     let mut plan = PlanState::new(snapshot, graph, calendars)?;
     let catalog = Catalog::new(snapshot);
-    let mut hard_floors = Vec::new();
+    let mut safety_floors = Vec::new();
     let mut receipts = Vec::new();
     let subsidiaries: BTreeMap<_, _> = snapshot
         .sites
@@ -148,12 +149,11 @@ pub(crate) fn run<'a>(
         let plan_stock = policy.replenishes_stock()
             && (policy.planning_method == PlanningMethod::Rop
                 || policy.safety_stock_qty > Decimal::ZERO);
-        // Engineering holds block new orders but cannot hide a stock breach.
-        let report_floor = !policy.phantom
+        // Engineering holds block new orders but leave the safety floor in force.
+        let protect_floor = !policy.phantom
             && policy.planning_method != PlanningMethod::None
-            && policy.safety_stock_policy == SafetyStockPolicy::Hard
             && policy.safety_stock_qty > Decimal::ZERO;
-        let evaluate_stock = plan_stock || report_floor;
+        let evaluate_stock = plan_stock || protect_floor;
         if evaluate_stock {
             pools.entry(snapshot.common_pool_id.clone()).or_default();
         }
@@ -198,9 +198,10 @@ pub(crate) fn run<'a>(
                 let new_orders = first_order..plan.result.planned_orders.len();
                 explode::run(&mut plan, &pool, new_orders, &catalog, &graph.nodes[node])?;
             }
-            if report_floor && let Some(node) = common {
-                hard_floors.push(HardFloor {
+            if protect_floor && let Some(node) = common {
+                safety_floors.push(SafetyFloor {
                     node,
+                    policy: policy.safety_stock_policy,
                     quantity: policy.safety_stock_qty,
                     requirements: requirements.clone(),
                     unassigned: pool
@@ -226,7 +227,7 @@ pub(crate) fn run<'a>(
         plan.result,
         ProjectionInputs {
             requirement_keys: plan.requirement_keys,
-            hard_floors,
+            safety_floors,
             receipts,
         },
     ))

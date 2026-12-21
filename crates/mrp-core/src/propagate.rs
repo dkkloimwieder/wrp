@@ -212,7 +212,7 @@ pub(crate) fn run(
     // Use settled dates for the floor while the pegs still identify receipts
     // that were outside the ordinary queue at netting time.
     let mut margins = BTreeMap::new();
-    for floor in &inputs.hard_floors {
+    for floor in &inputs.safety_floors {
         let margin = safety::report(floor, snapshot, &dates, &assignments, result)?;
         margins.insert(&floor.node, margin);
     }

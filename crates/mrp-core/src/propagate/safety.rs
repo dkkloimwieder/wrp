@@ -1,4 +1,4 @@
-//! Report hard floor breaches using settled dates, without reassigning supply.
+//! Protect safety stock and report hard floor breaches using settled dates.
 
 use std::collections::BTreeMap;
 
@@ -8,18 +8,24 @@ use rust_decimal::Decimal;
 use super::{Assignments, Dates};
 use crate::{
     ActionMessage, ActionTarget, ActionType, PeggingType, PlanError, PlanningResult,
-    PlanningSnapshot, ReqId, SupplyRef, net::HardFloor, qty,
+    PlanningSnapshot, ReqId, SafetyStockPolicy, SupplyRef, net::SafetyFloor, qty,
 };
 
-/// Recover only when dependable free stock reaches the floor after the day's needs.
-/// Return the margin above the floor at each balance change for reschedule-out advice.
+/// Free stock above the safety floor after each day's needs.
+#[derive(Debug)]
+pub(super) struct Margin {
+    pub(super) policy: SafetyStockPolicy,
+    pub(super) by_date: BTreeMap<NaiveDate, Decimal>,
+}
+
+/// Compute the margin for receipt advice and report shortages only for hard floors.
 pub(super) fn report(
-    floor: &HardFloor,
+    floor: &SafetyFloor,
     snapshot: &PlanningSnapshot,
     dates: &Dates,
     assignments: &BTreeMap<ReqId, Assignments>,
     result: &mut PlanningResult,
-) -> Result<BTreeMap<NaiveDate, Decimal>, PlanError> {
+) -> Result<Margin, PlanError> {
     let snapshot_date = snapshot.snapshot_date;
     let mut changes = BTreeMap::from([(snapshot_date, Decimal::ZERO)]);
     let available = |key: &SupplyRef| match key {
@@ -60,12 +66,17 @@ pub(super) fn report(
     let mut pending = result.actions.len();
     for (&date, change) in &mut changes {
         free = qty::checked_add(free, *change)?;
+        let decreased = *change < Decimal::ZERO;
+        *change = qty::checked_sub(free, floor.quantity)?;
+        if floor.policy == SafetyStockPolicy::Soft {
+            continue;
+        }
         if free >= floor.quantity {
             for message in &mut result.actions[pending..] {
                 message.suggested_date = Some(date);
             }
             pending = result.actions.len();
-        } else if date == snapshot_date || *change < Decimal::ZERO {
+        } else if date == snapshot_date || decreased {
             let gap = qty::checked_sub(floor.quantity, free)?;
             result.actions.push(ActionMessage {
                 node: floor.node.clone(),
@@ -78,7 +89,9 @@ pub(super) fn report(
                 reason: format!("Free stock is {gap} units below the hard safety stock floor."),
             });
         }
-        *change = qty::checked_sub(free, floor.quantity)?;
     }
-    Ok(changes)
+    Ok(Margin {
+        policy: floor.policy,
+        by_date: changes,
+    })
 }

@@ -1854,6 +1854,57 @@ fn t5_rescheduled_out_receipt_keeps_excess_advice_for_its_unassigned_unit() -> R
 }
 
 #[test]
+fn purchase_restoring_the_soft_floor_is_not_excess() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 2);
+    b.po(&item, 5, 2);
+    let mut s = b.build();
+    s.policies[0].safety_stock_qty = 5.into();
+    s.policies[0].safety_stock_policy = SafetyStockPolicy::Soft;
+
+    let result = plan(&s)?;
+    assert!(result.planned_orders.is_empty());
+    assert!(result.actions.is_empty(), "{:?}", result.actions);
+    Ok(())
+}
+
+#[test]
+fn purchase_holding_the_soft_floor_until_a_sale_stays_on_time() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 2);
+    let po = b.po(&item, 5, 2);
+    let sale = b.sale(&item, 5, 4);
+    let mut s = b.build();
+    s.policies[0].safety_stock_qty = 5.into();
+    s.policies[0].safety_stock_policy = SafetyStockPolicy::Soft;
+
+    let result = plan(&s)?;
+    let row = assert_coverage(&result, &sale, 4, 5, [5, 0, 0], Some(2), false);
+    assert_pegs(&result, row, &[(&po, 5, OnTime(2), None)]);
+    assert!(result.actions.is_empty(), "{:?}", result.actions);
+    Ok(())
+}
+
+#[test]
+fn only_purchase_units_above_the_soft_floor_are_excess() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 2);
+    let po = b.po(&item, 7, 2);
+    let mut s = b.build();
+    s.policies[0].safety_stock_qty = 5.into();
+    s.policies[0].safety_stock_policy = SafetyStockPolicy::Soft;
+
+    let result = plan(&s)?;
+    assert_eq!(result.actions.len(), 1);
+    assert_purchase_advice(&result, &po, ActionType::ExcessWithinHorizon, 2, 2);
+    assert!(result.actions[0].reason.contains("soft safety stock"));
+    Ok(())
+}
+
+#[test]
 fn purchase_restoring_the_hard_floor_is_not_excess() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");

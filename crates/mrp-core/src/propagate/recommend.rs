@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
-use super::{Assignments, Dates, Projected, Timing, peg_date};
+use super::{Assignments, Dates, Projected, Timing, peg_date, safety::Margin};
 use crate::{
     ActionMessage, ActionType, ExtKey, PeggingType, PlanError, PlanningResult, PlanningSnapshot,
-    PoolNodeKey, ReqId, SupplyOccurrence, SupplyRef, SupplyType, net, qty,
+    PoolNodeKey, ReqId, SafetyStockPolicy, SupplyOccurrence, SupplyRef, SupplyType, net, qty,
     schedule::{CalendarIndex, add_gr_days, receipt_by},
 };
 
@@ -22,14 +22,14 @@ struct PoolDemand {
 
 /// Assess unused balances and the earliest assigned need from the same final pegs.
 ///
-/// A pure reserve refill has no customer peg. Its alternatives still protect the hard floor.
+/// A pure reserve refill has no customer peg. Its alternatives still protect the safety floor.
 pub(super) fn run(
     snapshot: &PlanningSnapshot,
     calendars: &CalendarIndex<'_>,
     assignments: &BTreeMap<ReqId, Assignments>,
     dates: &Dates,
     unassigned: &[net::UnassignedReceipt<'_>],
-    mut margins: BTreeMap<&PoolNodeKey, BTreeMap<NaiveDate, Decimal>>,
+    mut margins: BTreeMap<&PoolNodeKey, Margin>,
     result: &mut PlanningResult,
 ) -> Result<(), PlanError> {
     let mut pools = BTreeMap::<&PoolNodeKey, PoolDemand>::new();
@@ -135,7 +135,7 @@ fn reschedule(
     snapshot: &PlanningSnapshot,
     calendars: &CalendarIndex<'_>,
     earliest: BTreeMap<(SupplyType, &ExtKey), (NaiveDate, NaiveDate, Decimal)>,
-    margins: &mut BTreeMap<&PoolNodeKey, BTreeMap<NaiveDate, Decimal>>,
+    margins: &mut BTreeMap<&PoolNodeKey, Margin>,
     pools: &mut BTreeMap<&PoolNodeKey, PoolDemand>,
     actions: &mut Vec<ActionMessage>,
 ) -> Result<(), PlanError> {
@@ -201,10 +201,14 @@ fn reschedule(
                     };
                     let gap = available..suggested_available.max(available);
                     let free = qty::checked_sub(receipt.remaining_qty, reserved)?;
-                    if margin.range(gap.clone()).any(|(_, &qty)| qty < free) {
+                    if margin
+                        .by_date
+                        .range(gap.clone())
+                        .any(|(_, &qty)| qty < free)
+                    {
                         continue;
                     }
-                    for (_, qty) in margin.range_mut(gap) {
+                    for (_, qty) in margin.by_date.range_mut(gap) {
                         *qty = qty::checked_sub(*qty, free)?;
                     }
                     if let Some(pool) = pools.get_mut(node) {
@@ -234,7 +238,7 @@ fn classify(
     unassigned: &[net::UnassignedReceipt<'_>],
     dates: &Dates,
     mut pools: BTreeMap<&PoolNodeKey, PoolDemand>,
-    margins: &BTreeMap<&PoolNodeKey, BTreeMap<NaiveDate, Decimal>>,
+    margins: &BTreeMap<&PoolNodeKey, Margin>,
     actions: &mut Vec<ActionMessage>,
 ) -> Result<(), PlanError> {
     let mut previous = std::mem::take(actions).into_iter();
@@ -268,9 +272,15 @@ fn classify(
                 (
                     ActionType::ExcessWithinHorizon,
                     excess,
-                    if excess < balance.quantity {
+                    if let Some(margin) = margin
+                        && excess < balance.quantity
+                    {
+                        let policy = match margin.policy {
+                            SafetyStockPolicy::Soft => "soft",
+                            SafetyStockPolicy::Hard => "hard",
+                        };
                         format!(
-                            "Of the unassigned units for item {item}, {excess} exceed the hard safety stock floor."
+                            "Of the unassigned units for item {item}, {excess} exceed the {policy} safety stock floor."
                         )
                     } else {
                         format!("The receipt for item {item} has {excess} unassigned units.")
@@ -360,7 +370,7 @@ fn receipt_quantities(
     group: &[net::UnassignedReceipt<'_>],
     dates: &Dates,
     pool: &PoolDemand,
-    margin: Option<&BTreeMap<NaiveDate, Decimal>>,
+    margin: Option<&Margin>,
 ) -> Result<Vec<(Decimal, Decimal)>, PlanError> {
     let mut quantities: Vec<_> = group.iter().map(|b| (Decimal::ZERO, b.quantity)).collect();
     if pool.alternatives.is_empty() && margin.is_none() {
@@ -380,7 +390,7 @@ fn receipt_quantities(
     }
     if let Some(margin) = margin {
         candidates.sort_unstable();
-        let mut changes = margin.iter().rev().peekable();
+        let mut changes = margin.by_date.iter().rev().peekable();
         let mut spare = Decimal::MAX;
         for (date, _, index) in candidates.into_iter().rev() {
             while let Some((_, &balance)) = changes.next_if(|&(&day, _)| day >= date) {

@@ -1533,8 +1533,8 @@ fn poq_includes_the_floor_and_counts_pending_supply_once() -> Result<(), PlanErr
         result.planned_orders[0].trigger_type,
         TriggerType::SafetyStockRefill
     );
-    assert_eq!(result.actions.len(), 1);
-    assert_eq!(result.actions[0].action_type, ActionType::RescheduleOut);
+    // The two units on D1 are the only stock supporting the soft floor until D2.
+    assert!(result.actions.is_empty());
     Ok(())
 }
 
