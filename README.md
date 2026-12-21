@@ -419,7 +419,8 @@ It drops and restores the guards only in the scratch database and drops that dat
 Both variants keep the immediate foreign key checks from migration 0002.
 The timers exclude setup, admission and changes to the guards.
 
-Both PostgreSQL benchmarks ran on an Intel Core i7-1185G7 at 3.00 GHz with 4 cores, 8 threads and 60 GiB of memory.
+Both PostgreSQL benchmarks ran on 2026-12-20 at commit `4fb1409`.
+The machine had an Intel Core i7-1185G7 at 3.00 GHz with 4 cores, 8 threads and 60 GiB of memory.
 The machine ran Linux `7.0.0-44-generic` and `rustc 1.100.1 (20ddd0171 2026-11-25)`.
 PostgreSQL `19.0 (Debian 19.0-2.pgdg13+1)` ran in Docker.
 
@@ -427,16 +428,16 @@ Each cell shows the median of three runs and the range in parentheses.
 
 | Stage | With insert guards | Without insert guards |
 |---|---:|---:|
-| Extraction (ms) | 138.397 (135.486 to 192.682) | 136.172 (131.880 to 136.349) |
-| Planning (ms) | 615.092 (572.356 to 669.964) | 606.929 (599.461 to 639.114) |
-| Persistence and publication (s) | 5.291 (5.171 to 6.037) | 5.393 (5.303 to 5.465) |
+| Extraction (ms) | 108.302 (107.658 to 124.546) | 131.713 (107.054 to 272.782) |
+| Planning (ms) | 289.456 (285.175 to 378.003) | 324.526 (290.938 to 742.437) |
+| Persistence and publication (s) | 4.299 (4.136 to 9.295) | 4.995 (4.106 to 8.403) |
 
-The benchmark reports a guard share of -1.9% for persistence and publication.
+The benchmark reports a guard share of -16.2% for persistence and publication.
 The ranges overlap, so these runs show no clear cost for the guards.
 Every run wrote the same number of rows to each table.
 
 ```text
-mrp_run=1 mrp_planned_order=48359 mrp_supply=48859 mrp_requirement=41432 mrp_pegging=51076 mrp_action_message=9079
+mrp_run=1 mrp_planned_order=49075 mrp_supply=49575 mrp_requirement=41432 mrp_pegging=51433 mrp_action_message=8937
 Shared across runs: mrp_planning_control=1 mrp_firm_planned_order=0 mrp_firm_planned_order_line=0
 ```
 
@@ -463,7 +464,7 @@ The following results come from one benchmark with 500 families.
 | c | No `excess_within_horizon` message in run 2 names a converted order. | Pass | 0 |
 | d | The check covers 6,786 demand keys for sales lines, releases and forecasts. Each requirement keeps the same pegged quantity, uncovered quantity and latest availability date of pegged supply. | Pass | 0 |
 | e | Total requirement quantities match across runs for all 2,000 item and site pairs. | Pass | 0 |
-| f | None of the 48,359 conversions returns an `availability_change` or a `fallback_assignment`. | Pass | 0 |
+| f | None of the 49,075 conversions returns an `availability_change` or a `fallback_assignment`. | Pass | 0 |
 
 Both safety stock policies protect the reserve from excess and `reschedule_out` advice.
 Purchase advice uses days when both the vendor and the receiving site work.
@@ -472,38 +473,37 @@ In this benchmark, firming and conversion preserve the tie order.
 
 The integration test in [tests/flow.rs](crates/wamn-mrp/tests/flow.rs) runs the same flow with 3 families and requires all six checks to pass.
 
-| Message (`action_type`) | Earlier run 1 | Run 1 | Earlier run 2 | Run 2 |
-|---|---:|---:|---:|---:|
-| `excess_within_horizon` | 0 | 0 | 500 | 0 |
-| `late_component` | 4,645 | 4,645 | 4,645 | 4,645 |
-| `past_due_release` | 3,506 | 3,506 | 0 | 0 |
-| `reschedule_in` | 571 | 571 | 4,569 | 4,569 |
-| `reschedule_out` | 357 | 357 | 13,495 | 357 |
-| Total | 9,079 | 9,079 | 23,209 | 9,571 |
+| Message (`action_type`) | Run 1 | Run 2 |
+|---|---:|---:|
+| `late_component` | 4,503 | 4,503 |
+| `past_due_release` | 3,506 | 0 |
+| `reschedule_in` | 571 | 4,572 |
+| `reschedule_out` | 357 | 357 |
+| Total | 8,937 | 9,432 |
 
 | Table | Rows in run 1 | Rows in run 2 |
 |---|---:|---:|
 | `mrp_run` | 1 | 1 |
-| `mrp_planned_order` | 48,359 | 0 |
-| `mrp_supply` | 48,859 | 48,859 |
+| `mrp_planned_order` | 49,075 | 0 |
+| `mrp_supply` | 49,575 | 49,575 |
 | `mrp_requirement` | 41,432 | 41,432 |
-| `mrp_pegging` | 51,147 | 51,147 |
-| `mrp_action_message` | 9,079 | 9,571 |
+| `mrp_pegging` | 51,433 | 51,433 |
+| `mrp_action_message` | 8,937 | 9,432 |
 
 | Stage | Run 1 | Run 2 |
 |---|---:|---:|
-| Extraction | 285.738 ms | 484.071 ms |
-| Planning | 701.563 ms | 704.581 ms |
-| Persistence and publication | 8.226 s | 2.861 s |
+| Extraction | 93.254 ms | 400.967 ms |
+| Planning | 226.672 ms | 498.413 ms |
+| Persistence and publication | 2.888 s | 2.024 s |
 
-Firming took 472.033 s in total. Conversion took 251.949 s.
+Firming took 323.958 s in total. Conversion took 201.005 s.
 Each stage made one call per order.
 
 | Order type | Orders | Total quantity | Firming total (s) | Firming median (ms/call) | Conversion total (s) | Conversion median (ms/call) |
 |---|---:|---:|---:|---:|---:|---:|
-| Purchase | 20,999 | 133,948 | 202.968 | 8.122 | 107.943 | 4.310 |
-| Transfer | 13,930 | 141,448 | 137.239 | 8.298 | 69.679 | 4.277 |
-| Work | 13,430 | 68,724 | 131.826 | 8.233 | 74.326 | 4.646 |
+| Purchase | 21,715 | 133,948 | 141.631 | 6.319 | 87.060 | 3.861 |
+| Transfer | 13,930 | 141,448 | 92.749 | 6.411 | 55.639 | 3.860 |
+| Work | 13,430 | 68,724 | 89.578 | 6.438 | 58.306 | 4.207 |
 
 ### Render a plan as a Gantt page
 
