@@ -1,0 +1,194 @@
+//! Production dates for make sources with routing estimates.
+
+use mrp_core::{
+    DemandRef, ExtKey, LotSizingRule, PlanError, PlanningMethod, PlanningSnapshot, PoolNodeKey,
+    SupplyRef, TriggerType,
+    fixture::{SnapshotBuilder, day},
+    plan,
+};
+use rust_decimal::Decimal;
+
+fn assembly() -> (SnapshotBuilder, PoolNodeKey, ExtKey) {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("pump");
+    let revision = b.bom(&item);
+    b.make(&item, &revision, 1);
+    (b, item, revision)
+}
+
+fn estimated(b: SnapshotBuilder) -> PlanningSnapshot {
+    let mut s = b.build();
+    s.sources[0].lead_time_fixed_days = Some(Decimal::new(25, 2));
+    s.sources[0].lead_time_per_unit_days = Some(Decimal::new(5, 2));
+    s
+}
+
+#[test]
+fn same_deadline_counts_each_lots_working_days() -> Result<(), PlanError> {
+    let (mut b, item, _) = assembly();
+    b.sale(&item, 10, 14);
+    b.sale(&item, 100, 14);
+    let mut s = estimated(b);
+    s.calendars[0].workday_mask = 0b001_1111;
+    let mut orders = plan(&s)?.planned_orders;
+    orders.sort_by_key(|o| o.quantity);
+    // Monday D14 minus ceil(0.25 + 0.05 * 10) = 1 or ceil(0.25 + 0.05 * 100) = 6 weekdays.
+    assert_eq!(orders.len(), 2);
+    assert_eq!(orders[0].release_date, day(11));
+    assert_eq!(orders[1].release_date, day(4));
+    Ok(())
+}
+
+#[test]
+fn past_due_minimum_lot_recovers_from_the_fence_and_covers_the_shortage() -> Result<(), PlanError> {
+    let (mut b, item, _) = assembly();
+    b.sale(&item, 10, 1);
+    b.po(&item, 10, 5); // Outside the open need's D4 cutoff, before the D9 lot.
+    let mut s = estimated(b);
+    s.sources[0].min_order_qty = 100.into();
+    s.policies[0].planning_time_fence_days = 2;
+    s.policies[0].gr_processing_days = 1;
+    let result = plan(&s)?;
+    let order = &result.planned_orders[0];
+    // ceil(0.25 + 0.05 * 100) = 6. D1 - 1 - 6 = D-6. D2 + 6 + 1 = D9.
+    assert_eq!(order.required_release_date, day(-6));
+    assert!(order.past_due);
+    assert_eq!(order.release_date, day(2));
+    assert_eq!(order.receipt_date, day(8));
+    assert_eq!(order.available_date, day(9));
+    assert_eq!(result.peggings[0].supply, SupplyRef::Planned(order.id));
+    assert_eq!(result.peggings[0].effective_avail_date, Some(day(9)));
+    assert_eq!(result.requirements[0].covered_late_qty, 10.into());
+    assert_eq!(result.requirements[0].uncovered_qty, Decimal::ZERO);
+    Ok(())
+}
+
+#[test]
+fn capped_lots_explode_at_their_own_release_dates() -> Result<(), PlanError> {
+    let (mut b, item, revision) = assembly();
+    let child = b.item("motor");
+    b.component(&revision, &child, 1);
+    b.buy(&child, 0);
+    b.free_stock(&child, 230);
+    b.sale(&item, 230, 3);
+    let mut s = estimated(b);
+    s.sources[0].max_order_qty = Some(100.into());
+    let result = plan(&s)?;
+    // ceil(0.25 + 0.05 * 100) = 6, ceil(0.25 + 0.05 * 30) = 2.
+    assert_eq!(result.planned_orders.len(), 3);
+    for (order, (qty, required, release, receipt)) in
+        result
+            .planned_orders
+            .iter()
+            .zip([(100, -3, 0, 6), (100, -3, 0, 6), (30, 1, 1, 3)])
+    {
+        assert_eq!(order.quantity, qty.into());
+        assert_eq!(order.required_release_date, day(required));
+        assert_eq!(order.release_date, day(release));
+        assert_eq!(order.available_date, day(receipt));
+        assert!(
+            result
+                .requirements
+                .iter()
+                .any(|row| row.demand == DemandRef::PlannedWorkOrder(order.id)
+                    && row.need_date == day(release))
+        );
+        assert!(
+            result
+                .peggings
+                .iter()
+                .any(|peg| peg.supply == SupplyRef::Planned(order.id)
+                    && peg.effective_avail_date == Some(day(receipt)))
+        );
+    }
+    assert_eq!(result.requirements[0].covered_on_time_qty, 30.into());
+    assert_eq!(result.requirements[0].covered_late_qty, 200.into());
+    Ok(())
+}
+
+#[test]
+fn reorder_uses_the_final_lot_size() -> Result<(), PlanError> {
+    let mut rop = estimated(assembly().0);
+    let policy = &mut rop.policies[0];
+    policy.planning_method = PlanningMethod::Rop;
+    policy.reorder_point_qty = Some(Decimal::ZERO);
+    policy.lot_sizing_rule = LotSizingRule::Foq;
+    policy.fixed_order_qty = Some(10.into());
+    rop.sources[0].min_order_qty = 100.into();
+    let orders = plan(&rop)?.planned_orders;
+    // D0 + ceil(0.25 + 0.05 * 100) = D6.
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].trigger_type, TriggerType::RopTrigger);
+    assert_eq!(orders[0].quantity, 100.into());
+    assert_eq!(orders[0].available_date, day(6));
+    Ok(())
+}
+
+#[test]
+fn safety_stock_nets_receipts_before_sizing_the_refill() -> Result<(), PlanError> {
+    let (mut b, item, _) = assembly();
+    b.po(&item, 90, 5);
+    let mut refill = estimated(b);
+    refill.policies[0].safety_stock_qty = 100.into();
+    refill.sources[0].min_order_qty = 30.into();
+    let orders = plan(&refill)?.planned_orders;
+    // D5 is within the 100-unit gap's six days. D0 + ceil(0.25 + 0.05 * 30) = D2.
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].trigger_type, TriggerType::SafetyStockRefill);
+    assert_eq!(orders[0].quantity, 30.into());
+    assert_eq!(orders[0].available_date, day(2));
+    Ok(())
+}
+
+#[test]
+fn late_input_moves_completion_by_the_planned_quantity() -> Result<(), PlanError> {
+    let (mut b, item, revision) = assembly();
+    let motor = b.item("motor");
+    b.component(&revision, &motor, 1);
+    b.buy(&motor, 10);
+    b.sale(&item, 10, 8);
+    let mut s = estimated(b);
+    s.sources[0].min_order_qty = 100.into();
+    s.policies[0].gr_processing_days = 1;
+    let result = plan(&s)?;
+    let order = &result.planned_orders[0];
+    // Motor on D10 + ceil(0.25 + 0.05 * 100) + 1 processing day = D17.
+    assert_eq!(order.projected_available_date, Some(day(17)));
+    assert_eq!(order.available_date, day(8));
+    assert_eq!(
+        result.requirements[0].projected_coverage_date,
+        Some(day(17))
+    );
+    Ok(())
+}
+
+#[test]
+fn each_late_receipt_reduces_the_wait_for_existing_supply() -> Result<(), PlanError> {
+    let (mut b, item, _) = assembly();
+    b.sale(&item, 100, 0);
+    let first = b.po(&item, 90, 2);
+    b.po(&item, 10, 4);
+    let result = plan(&estimated(b))?;
+    // D2 fits ceil(0.25 + 0.05 * 100) = 6. D4 exceeds ceil(0.25 + 0.05 * 10) = 1.
+    assert!(result.peggings.iter().any(|peg| peg.supply == first));
+    assert_eq!(result.planned_orders.len(), 1);
+    assert_eq!(result.planned_orders[0].quantity, 10.into());
+    assert_eq!(result.planned_orders[0].available_date, day(1));
+    Ok(())
+}
+
+#[test]
+fn unrepresentable_lead_names_the_source() {
+    let (mut b, item, _) = assembly();
+    b.sale(&item, 2, 0);
+    let mut s = estimated(b);
+    for (fixed, rate) in [
+        (Decimal::from(u32::MAX), Decimal::new(1, 1)),
+        (Decimal::MAX, Decimal::ONE),
+        (Decimal::ZERO, Decimal::MAX),
+    ] {
+        s.sources[0].lead_time_fixed_days = Some(fixed);
+        s.sources[0].lead_time_per_unit_days = Some(rate);
+        assert!(plan(&s).is_err_and(|e| e.to_string().contains(&s.sources[0].id.0)));
+    }
+}

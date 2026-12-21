@@ -16,14 +16,14 @@ use crate::{
     SupplyRef, TriggerType,
     lot_sizing::{self, LotBounds},
     qty,
-    schedule::{CalendarIndex, Route, Schedule},
+    schedule::{CalendarIndex, Schedule},
 };
 
 /// The selected route and legal lot sizes shared by the pools of a node.
 #[derive(Debug)]
 pub(super) struct Replenishment<'a> {
     source: &'a ItemSource,
-    route: Route<'a>,
+    calendars: &'a CalendarIndex<'a>,
     bounds: LotBounds,
     policy: &'a ItemPlanningPolicy,
     intercompany: bool,
@@ -33,7 +33,7 @@ pub(super) struct Replenishment<'a> {
 pub(super) fn replenishment<'a>(
     policy: &'a ItemPlanningPolicy,
     source: Option<&'a ItemSource>,
-    calendars: &CalendarIndex<'a>,
+    calendars: &'a CalendarIndex<'a>,
     subsidiaries: &BTreeMap<&ExtKey, &ExtKey>,
 ) -> Result<Option<Replenishment<'a>>, PlanError> {
     // Engineering holds allow only existing supply, even with an active MRP source.
@@ -52,7 +52,7 @@ pub(super) fn replenishment<'a>(
         .is_some_and(|origin| subsidiaries[origin] != subsidiaries[&source.site_location_id]);
     Ok(Some(Replenishment {
         source,
-        route: calendars.for_source(source)?,
+        calendars,
         bounds: lot_sizing::validate(source)?,
         policy,
         intercompany,
@@ -80,7 +80,7 @@ pub(super) fn run(
                 pegs: &mut plan.result.peggings,
                 retained_orders: &mut plan.retained_orders,
             };
-            need.consume_through(pool, Some(requirement.need_date), true)?;
+            need.consume(pool, SupplyPass::Retained)?;
             pool.open_qty.insert(requirement.id, need.open);
         }
     }
@@ -109,40 +109,30 @@ pub(super) fn run(
         if need.open.is_zero() {
             continue;
         }
-        need.consume_through(pool, Some(requirement.need_date), false)?;
-        if !need.open.is_zero() {
-            // The schedule is fixed for this need even as successive receipts reduce it.
-            let schedule = attainable_schedule(route, requirement.need_date)?;
-            let attainable_day = schedule.map(|s| s.available_date);
-            need.consume_through(pool, attainable_day, false)?;
-            if !need.open.is_zero()
-                && let (Some(route), Some(schedule)) = (route, schedule)
-            {
-                route.plan_lots(
-                    schedule,
-                    route.lots(
-                        need.open,
-                        floor.map_or(Decimal::ZERO, |_| route.policy.safety_stock_qty),
-                        date,
-                        &result.requirements[i + 1..requirements.end],
-                        pool,
-                        0,
-                    )?,
-                    Trigger {
-                        node: &requirement.node,
-                        trigger_type: TriggerType::MrpShortage,
-                    },
+        need.consume(pool, SupplyPass::Free(route))?;
+        if !need.open.is_zero()
+            && let Some(route) = route
+        {
+            let first = plan.next_planned_order;
+            route.plan_lots(
+                route.trigger(&requirement.node, TriggerType::MrpShortage, date, need.open)?,
+                route.lots(
+                    need.open,
+                    floor.map_or(Decimal::ZERO, |_| route.policy.safety_stock_qty),
+                    date,
+                    &result.requirements[i + 1..requirements.end],
                     pool,
-                    &mut plan.next_planned_order,
-                    &mut result.planned_orders,
-                )?;
-                // All older supply through this day was exhausted above.
-                need.consume_through(pool, attainable_day, false)?;
-                assert!(
-                    need.open.is_zero(),
-                    "lot split must cover the entire shortage"
-                );
-            }
+                    0,
+                )?,
+                pool,
+                &mut plan.next_planned_order,
+                &mut result.planned_orders,
+            )?;
+            need.consume(pool, SupplyPass::NewLots(first))?;
+            assert!(
+                need.open.is_zero(),
+                "lot split must cover the entire shortage"
+            );
         }
         pool.open_qty.insert(requirement.id, need.open);
     }
@@ -152,12 +142,10 @@ pub(super) fn run(
     Ok(())
 }
 
-// None means that waiting for existing supply has no upper bound.
-fn attainable_schedule(
-    route: Option<&Replenishment<'_>>,
-    need_date: NaiveDate,
-) -> Result<Option<Schedule>, PlanError> {
-    route.map(|r| r.schedule(need_date)).transpose()
+enum SupplyPass<'a> {
+    Retained,
+    Free(Option<&'a Replenishment<'a>>),
+    NewLots(PlannedOrderId),
 }
 
 /// The unassigned part of a single requirement, separate from its coverage fields.
@@ -169,24 +157,36 @@ struct Need<'a> {
 }
 
 impl Need<'_> {
-    fn consume_through(
-        &mut self,
-        pool: &mut PoolState<'_>,
-        limit: Option<NaiveDate>,
-        after_cutoff: bool,
-    ) -> Result<(), PlanError> {
-        let queue = if after_cutoff {
+    fn consume(&mut self, pool: &mut PoolState<'_>, pass: SupplyPass<'_>) -> Result<(), PlanError> {
+        let queue = if matches!(pass, SupplyPass::Retained) {
             &mut pool.beyond_horizon
         } else {
             &mut pool.queue
         };
+        let day = self.requirement.need_date;
+        let mut index = 0;
         while self.open > Decimal::ZERO {
-            let Some(key) = queue.front() else { break };
+            let Some(key) = queue.get(index) else { break };
             let Some(balance) = pool.supplies.get_mut(key) else {
                 unreachable!("queued supply {key:?} has no balance");
             };
-            if limit.is_some_and(|day| balance.netting_date > Some(day)) {
-                break;
+            match pass {
+                SupplyPass::Retained if balance.netting_date > Some(day) => break,
+                SupplyPass::Free(Some(route)) if balance.netting_date > Some(day) => {
+                    // Each late receipt reduces the quantity we could make instead.
+                    let schedule = route.schedule(TriggerType::MrpShortage, day, self.open)?;
+                    if balance.netting_date > Some(schedule.available_date) {
+                        break;
+                    }
+                }
+                SupplyPass::NewLots(first) => {
+                    // Reach even the last lot without reopening the cutoff for older receipts.
+                    if !matches!(key, SupplyRef::Planned(id) if *id >= first) {
+                        index += 1;
+                        continue;
+                    }
+                }
+                _ => {}
             }
             self.take(key, balance)?;
             // Explosion uses the whole lot. The first regular peg in need order
@@ -203,7 +203,7 @@ impl Need<'_> {
                 }
             }
             if balance.remaining_qty.is_zero() {
-                queue.pop_front();
+                queue.remove(index);
             }
         }
         Ok(())
@@ -236,27 +236,48 @@ impl Need<'_> {
 struct Trigger<'a> {
     node: &'a PoolNodeKey,
     trigger_type: TriggerType,
+    day: NaiveDate,
+    target: Decimal,
+    schedule: Schedule,
 }
 
 impl Replenishment<'_> {
-    fn schedule(&self, need_date: NaiveDate) -> Result<Schedule, PlanError> {
-        let gr = self.policy.gr_processing_days;
-        let required = self.route.backward(need_date, gr)?;
-        self.route
-            .schedule_release(required, gr, self.policy.planning_time_fence_days)
+    fn trigger<'a>(
+        &self,
+        node: &'a PoolNodeKey,
+        trigger_type: TriggerType,
+        day: NaiveDate,
+        target: Decimal,
+    ) -> Result<Trigger<'a>, PlanError> {
+        Ok(Trigger {
+            node,
+            trigger_type,
+            day,
+            target,
+            schedule: self.schedule(trigger_type, day, target)?,
+        })
     }
 
-    // ROP and an immediate safety refill have no earlier requested date.
-    // Preserve the first feasible unfenced release as their ideal release.
-    fn fence_earliest(&self, earliest: Schedule) -> Result<Schedule, PlanError> {
-        if self.policy.planning_time_fence_days == 0 {
-            return Ok(earliest);
+    fn schedule(
+        &self,
+        trigger: TriggerType,
+        day: NaiveDate,
+        quantity: Decimal,
+    ) -> Result<Schedule, PlanError> {
+        let route = self.calendars.for_quantity(self.source, quantity)?;
+        let gr = self.policy.gr_processing_days;
+        let fence = self.policy.planning_time_fence_days;
+        if trigger != TriggerType::MrpShortage {
+            // ROP and immediate refills have no earlier requested release.
+            let earliest = route.earliest(gr)?;
+            if trigger == TriggerType::RopTrigger || day <= earliest.available_date {
+                if fence == 0 {
+                    return Ok(earliest);
+                }
+                return route.schedule_release(earliest.required_release_date, gr, fence);
+            }
         }
-        self.route.schedule_release(
-            earliest.required_release_date,
-            self.policy.gr_processing_days,
-            self.policy.planning_time_fence_days,
-        )
+        route.schedule_release(route.backward(day, gr)?, gr, fence)
     }
 
     /// Evaluate the common pool once, after hard matching and before soft assignment.
@@ -301,16 +322,9 @@ impl Replenishment<'_> {
             }
             _ => unreachable!("validated ROP policy must use FOQ or min/max"),
         };
-        let schedule = self
-            .route
-            .forward(plan.snapshot_date, policy.gr_processing_days)?;
         self.plan_lots(
-            self.fence_earliest(schedule)?,
+            self.trigger(node, TriggerType::RopTrigger, plan.snapshot_date, target)?,
             self.bounds.split(target)?,
-            Trigger {
-                node,
-                trigger_type: TriggerType::RopTrigger,
-            },
             pool,
             &mut plan.next_planned_order,
             &mut plan.result.planned_orders,
@@ -330,36 +344,22 @@ impl Replenishment<'_> {
         // available to subsequent needs and out of the POQ lookahead.
         let mut gap = policy.safety_stock_qty;
         let mut counted = 0;
-        let mut net_through = |limit| -> Result<bool, PlanError> {
-            while let Some(key) = pool.queue.get(counted) {
-                let balance = &pool.supplies[key];
-                if balance.netting_date > Some(limit) {
+        for key in &pool.queue {
+            let balance = &pool.supplies[key];
+            if balance.netting_date > Some(day) {
+                let refill = self.schedule(TriggerType::SafetyStockRefill, day, gap)?;
+                if balance.netting_date > Some(refill.available_date) {
                     break;
                 }
-                counted += 1;
-                if balance.remaining_qty >= gap {
-                    return Ok(true);
-                }
-                gap = qty::checked_sub(gap, balance.remaining_qty)?;
             }
-            Ok(false)
-        };
-        if net_through(day)? {
-            return Ok(());
-        }
-        let earliest = self
-            .route
-            .forward(plan.snapshot_date, policy.gr_processing_days)?;
-        let schedule = if day <= earliest.available_date {
-            self.fence_earliest(earliest)?
-        } else {
-            self.schedule(day)?
-        };
-        if net_through(schedule.available_date)? {
-            return Ok(());
+            counted += 1;
+            if balance.remaining_qty >= gap {
+                return Ok(());
+            }
+            gap = qty::checked_sub(gap, balance.remaining_qty)?;
         }
         self.plan_lots(
-            schedule,
+            self.trigger(node, TriggerType::SafetyStockRefill, day, gap)?,
             self.lots(
                 gap,
                 Decimal::ZERO,
@@ -368,10 +368,6 @@ impl Replenishment<'_> {
                 pool,
                 counted,
             )?,
-            Trigger {
-                node,
-                trigger_type: TriggerType::SafetyStockRefill,
-            },
             pool,
             &mut plan.next_planned_order,
             &mut plan.result.planned_orders,
@@ -433,22 +429,27 @@ impl Replenishment<'_> {
 
     fn plan_lots(
         &self,
-        schedule: Schedule,
-        lots: Vec<Decimal>,
         trigger: Trigger<'_>,
+        lots: Vec<Decimal>,
         pool: &mut PoolState<'_>,
         next: &mut PlannedOrderId,
         orders: &mut Vec<PlannedOrder>,
     ) -> Result<(), PlanError> {
         let source = self.source;
-        // A fence can push the release beyond a supplied snapshot's horizon.
-        crate::validate::route_dates(source, schedule.release_date, schedule.release_date)?;
         let order_type = match source.source_type {
             SourceType::Buy => OrderType::Purchase,
             SourceType::Make => OrderType::Work,
             SourceType::Transfer => OrderType::Transfer,
         };
         for (split_index, quantity) in (1..).zip(lots) {
+            let schedule = if quantity == trigger.target || source.lead_time_per_unit_days.is_none()
+            {
+                trigger.schedule
+            } else {
+                self.schedule(trigger.trigger_type, trigger.day, quantity)?
+            };
+            // A fence can push the release beyond a supplied snapshot's horizon.
+            crate::validate::route_dates(source, schedule.release_date, schedule.release_date)?;
             let id = *next;
             next.0 += 1;
             orders.push(PlannedOrder {

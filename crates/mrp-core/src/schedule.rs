@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{Days, NaiveDate};
+use rust_decimal::Decimal;
 
 use crate::{
     Calendar, CalendarDef, ExtKey, ItemSource, PlanError, PlanningSnapshot, SourceType, error,
@@ -96,7 +97,7 @@ impl<'a> CalendarIndex<'a> {
         self.calendar(id)
     }
 
-    /// Resolves the release and receipt calendars for a new order.
+    /// Resolves the calendars with the source's fixed lead for horizon calculations.
     pub fn for_source(&self, source: &ItemSource) -> Result<Route<'a>, PlanError> {
         let site = &source.site_location_id;
         let destination = self.site(site)?;
@@ -123,6 +124,25 @@ impl<'a> CalendarIndex<'a> {
             release,
             destination,
         })
+    }
+
+    /// Resolve the lead for an open shortage or a sized order on a validated source.
+    pub(crate) fn for_quantity(
+        &self,
+        source: &ItemSource,
+        quantity: Decimal,
+    ) -> Result<Route<'a>, PlanError> {
+        let mut route = self.for_source(source)?;
+        if let (Some(fixed), Some(per_unit)) =
+            (source.lead_time_fixed_days, source.lead_time_per_unit_days)
+        {
+            route.lead = per_unit
+                .checked_mul(quantity)
+                .and_then(|run| fixed.checked_add(run))
+                .and_then(|days| u32::try_from(days.ceil()).ok())
+                .ok_or_else(|| error::invalid_snapshot("lead time estimate", &source.id))?;
+        }
+        Ok(route)
     }
 
     /// Use the vendor and receiving calendars for a new or existing purchase.
@@ -260,9 +280,14 @@ impl Route<'_> {
         Ok(estimate)
     }
 
+    /// Schedules from day zero before applying a release fence.
+    pub(crate) fn earliest(&self, gr_days: u32) -> Result<Schedule, PlanError> {
+        self.forward(self.snapshot_date, gr_days)
+    }
+
     /// Returns the earliest availability of an order released from day zero.
     pub fn attainable_day(&self, gr_days: u32) -> Result<NaiveDate, PlanError> {
-        Ok(self.forward(self.snapshot_date, gr_days)?.available_date)
+        Ok(self.earliest(gr_days)?.available_date)
     }
 
     /// Returns an exclusive cutoff for demand that can require release before `start`.

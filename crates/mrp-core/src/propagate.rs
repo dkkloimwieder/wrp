@@ -420,7 +420,9 @@ impl Timing<'_> {
                 let Some(start) = input_date.filter(|&date| date > order.release_date) else {
                     return Ok(Projected::On(order.available_date));
                 };
-                let schedule = calendars.for_source(source)?.forward(start, *gr_days)?;
+                let schedule = calendars
+                    .for_quantity(source, order.quantity)?
+                    .forward(start, *gr_days)?;
                 Ok(Projected::On(
                     order.available_date.max(schedule.available_date),
                 ))
