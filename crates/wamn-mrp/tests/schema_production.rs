@@ -402,6 +402,112 @@ async fn work_order_keeps_its_plan_and_optional_lineage(pool: PgPool) -> Result<
     Ok(())
 }
 
+async fn part_lot(pool: &PgPool) -> Result<String, sqlx::Error> {
+    sites_and_items(pool).await?;
+    sqlx::query_scalar(
+        "INSERT INTO lot (item_id, status_id)
+         VALUES ((SELECT id FROM item WHERE number = 'PART1'),
+                 (SELECT id FROM lot_status WHERE code = 'active'))
+         RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn lot_ids_are_generated_and_exclude_spaces_and_empty_text(
+    pool: PgPool,
+) -> Result<(), sqlx::Error> {
+    let id = part_lot(&pool).await?;
+    assert_eq!(id, "LOT1");
+    let insert = "INSERT INTO lot (id, item_id, status_id) SELECT $1, item_id, status_id FROM lot";
+    for invalid in ["A B", ""] {
+        let result = sqlx::query(insert).bind(invalid).execute(&pool).await;
+        assert_rejection(result, CHECK, "lot_id_format", invalid);
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn lot_ids_are_permanent(pool: PgPool) -> Result<(), sqlx::Error> {
+    part_lot(&pool).await?;
+    rejects(
+        &pool,
+        CHECK,
+        "lot_id_immutable",
+        "UPDATE lot SET id = 'RENUMBERED'",
+    )
+    .await;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn inventory_lot_must_match_the_item(pool: PgPool) -> Result<(), sqlx::Error> {
+    let lot = part_lot(&pool).await?;
+    let insert =
+        "INSERT INTO inventory (lot_id, item_id, quantity, uom_id, location_id, type_id, status_id)
+         SELECT $1, id, 1, stock_uom_id, (SELECT id FROM location WHERE number = 'BIN'),
+                (SELECT id FROM inventory_type WHERE code = 'stock'),
+                (SELECT id FROM inventory_status WHERE code = 'active')
+         FROM item WHERE number = $2";
+    let matching = sqlx::query(insert)
+        .bind(&lot)
+        .bind("PART1")
+        .execute(&pool)
+        .await?;
+    assert_eq!(matching.rows_affected(), 1);
+    let mismatch = sqlx::query(insert)
+        .bind(&lot)
+        .bind("PART2")
+        .execute(&pool)
+        .await;
+    assert_rejection(mismatch, FOREIGN_KEY, "inventory_lot_fk", insert);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn composite_inventory_rejects_a_lot(pool: PgPool) -> Result<(), sqlx::Error> {
+    part_lot(&pool).await?;
+    rejects(
+        &pool,
+        CHECK,
+        "inventory_composite_has_no_lot",
+        "INSERT INTO inventory (lot_id, composite, location_id, type_id, status_id)
+         VALUES ((SELECT id FROM lot), true, (SELECT id FROM location WHERE number = 'BIN'),
+                 (SELECT id FROM inventory_type WHERE code = 'composite'),
+                 (SELECT id FROM inventory_status WHERE code = 'active'))",
+    )
+    .await;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn lot_expiration_is_optional(pool: PgPool) -> Result<(), sqlx::Error> {
+    part_lot(&pool).await?;
+    let no_expiration: bool = sqlx::query_scalar("SELECT expiration_at IS NULL FROM lot")
+        .fetch_one(&pool)
+        .await?;
+    assert!(no_expiration, "a lot may have no expiration");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn lot_statuses_only_mark_active_lots_active(pool: PgPool) -> Result<(), sqlx::Error> {
+    let rows: Vec<(String, String, bool)> =
+        sqlx::query_as("SELECT code, name, active FROM lot_status ORDER BY code")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(
+        rows,
+        [
+            ("active".into(), "Active".into(), true),
+            ("closed".into(), "Closed".into(), false),
+            ("hold".into(), "Hold".into(), false),
+        ]
+    );
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn inventory_numbers_are_generated_unique_and_permanent(
     pool: PgPool,

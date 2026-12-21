@@ -19,6 +19,7 @@
 --   receipt_status, receipt_line_status: draft, posted, cancelled
 --   bom_operation_line_type, work_order_operation_line_type: input, output
 --   work_order_operation_status: open, closed, cancelled, bypassed
+--   lot_status: active, hold, closed
 --   inventory_type: stock, wip, composite
 --   inventory_status: active, inspection, defective, consumed, fulfilled, in_transit
 --   operation_requirement: material, labor, equipment, external_service, burden
@@ -237,6 +238,10 @@ CREATE TABLE work_order_operation_line_type (LIKE bom_operation_line_type INCLUD
 
 INSERT INTO bom_operation_line_type (code, name) VALUES ('input', 'Input'), ('output', 'Output');
 INSERT INTO work_order_operation_line_type (code, name) SELECT code, name FROM bom_operation_line_type;
+
+CREATE TABLE lot_status (LIKE demand_pool_status INCLUDING ALL);
+INSERT INTO lot_status (code, name, active) VALUES
+    ('active', 'Active', true), ('hold', 'Hold', false), ('closed', 'Closed', false);
 
 CREATE TABLE inventory_type (
     LIKE subsidiary_status INCLUDING ALL,
@@ -829,6 +834,30 @@ CREATE TABLE work_order_operation_line (
 );
 CREATE INDEX work_order_operation_line_item_idx ON work_order_operation_line (item_id);
 
+CREATE SEQUENCE lot_id_seq;
+
+CREATE TABLE lot (
+    id            text PRIMARY KEY DEFAULT ('LOT' || nextval('lot_id_seq')),
+    item_id       uuid NOT NULL REFERENCES item(id),
+    expiration_at timestamptz,
+    status_id     integer NOT NULL REFERENCES lot_status(id),
+    CONSTRAINT lot_id_format CHECK (id COLLATE "C" ~ '^[!-~]{1,64}$'),
+    UNIQUE (id, item_id)
+);
+ALTER SEQUENCE lot_id_seq OWNED BY lot.id;
+
+CREATE FUNCTION reject_lot_renumbering() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE check_violation USING
+        CONSTRAINT = 'lot_id_immutable', MESSAGE = 'Lot IDs are permanent';
+END;
+$$;
+
+CREATE TRIGGER lot_id_immutable
+    BEFORE UPDATE OF id ON lot
+    FOR EACH ROW WHEN (NEW.id IS DISTINCT FROM OLD.id)
+    EXECUTE FUNCTION reject_lot_renumbering();
+
 -- Inventory identities are permanent, including when the balance reaches zero.
 CREATE SEQUENCE inventory_id_seq;
 
@@ -837,6 +866,7 @@ CREATE TABLE inventory (
     composite               boolean NOT NULL DEFAULT false,
     parent_inventory_id     text,
     item_id                 uuid,
+    lot_id                  text,
     demand_pool_id          uuid REFERENCES demand_pool(id),
     bom_revision_id         uuid REFERENCES bom_revision(id),
     work_order_operation_id uuid REFERENCES work_order_operation(id),
@@ -856,6 +886,8 @@ CREATE TABLE inventory (
     ),
     requires_inventory boolean GENERATED ALWAYS AS (NOT composite) STORED NOT NULL,
     CONSTRAINT inventory_item_fk FOREIGN KEY (item_id, requires_inventory) REFERENCES item(id, has_stock_uom),
+    CONSTRAINT inventory_lot_fk FOREIGN KEY (lot_id, item_id) REFERENCES lot (id, item_id),
+    CONSTRAINT inventory_composite_has_no_lot CHECK (NOT composite OR lot_id IS NULL),
     CONSTRAINT inventory_not_own_parent CHECK (parent_inventory_id <> id),
     requires_composite_parent boolean GENERATED ALWAYS AS (true) STORED NOT NULL,
     UNIQUE (id, composite, location_id),
@@ -866,6 +898,7 @@ CREATE TABLE inventory (
 );
 ALTER SEQUENCE inventory_id_seq OWNED BY inventory.id;
 CREATE INDEX inventory_item_location_idx ON inventory (item_id, location_id);
+CREATE INDEX inventory_lot_idx ON inventory (lot_id) WHERE lot_id IS NOT NULL;
 CREATE INDEX inventory_parent_idx ON inventory (parent_inventory_id);
 
 CREATE FUNCTION set_inventory_default_pool() RETURNS trigger LANGUAGE plpgsql AS $$
