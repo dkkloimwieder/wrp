@@ -12,6 +12,9 @@ pub struct Error {
 
 #[derive(Debug, thiserror::Error)]
 enum ErrorType {
+    #[cfg(feature = "test-util")]
+    #[error("flow benchmark failed: {0}")]
+    Flow(String),
     #[error("invalid planning result: {0}")]
     InvalidResult(String),
     #[error("planned order {0} does not belong to the authoritative run")]
@@ -83,6 +86,11 @@ fn capture(error_type: ErrorType) -> Error {
         error_type,
         backtrace: Backtrace::capture(),
     }
+}
+
+#[cfg(feature = "test-util")]
+pub(crate) fn flow(detail: impl fmt::Display) -> Error {
+    capture(ErrorType::Flow(detail.to_string()))
 }
 
 pub(crate) fn invalid_result(detail: impl Into<String>) -> Error {
@@ -239,6 +247,11 @@ pub(crate) fn snapshot_json(source: serde_json::Error) -> Error {
 }
 
 impl Error {
+    /// Returns whether the flow workload or report failed.
+    #[cfg(feature = "test-util")]
+    pub fn is_flow_error(&self) -> bool {
+        matches!(self.error_type, ErrorType::Flow(_))
+    }
     /// Returns whether a planning result could not be mapped to or from ledger rows.
     pub fn is_invalid_result(&self) -> bool {
         matches!(self.error_type, ErrorType::InvalidResult(_))

@@ -11,6 +11,11 @@ name = "pipeline"
 harness = false
 required-features = ["test-util"]
 
+[[bench]]
+name = "flow"
+harness = false
+required-features = ["test-util"]
+
 [dependencies]
 anyhow.workspace = true
 chrono = { workspace = true, features = ["clock"] }

@@ -27,6 +27,8 @@ pub use run::{RunOutcome, run};
 /// use [crate::run()] to keep the plan and its snapshot together.
 #[cfg(feature = "test-util")]
 pub mod test_util {
+    pub mod flow;
+
     pub use crate::control::{
         PublishOutcome, RunHandle, admit, complete_simulation, fail, publish, update_after_extract,
     };
