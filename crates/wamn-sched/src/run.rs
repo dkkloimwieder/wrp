@@ -39,7 +39,8 @@ pub struct RunOutcome {
 pub async fn run(pool: &PgPool, options: &RunOptions) -> Result<RunOutcome, Error> {
     let mut handle = control::admit(pool, options).await?;
     let outcome = async {
-        let extracted = extract(pool, &handle.options().extract).await?;
+        let options = handle.options();
+        let extracted = extract::extract_for_run(pool, &options.extract, options.run_type).await?;
         let result = schedule(&extracted.snapshot)?;
         verify_schedule(&extracted.snapshot, &result)?;
         control::finish(pool, &mut handle, &extracted, &result).await

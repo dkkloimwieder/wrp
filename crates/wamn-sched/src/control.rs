@@ -114,17 +114,7 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
         seq
     };
     if let Some(id) = extract.mrp_run_id {
-        let status: String =
-            sqlx::query_scalar("SELECT status FROM mrp_run WHERE id = $1 ORDER BY id")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| error::unusable_mrp_run(id, "unknown".into()))?;
-        if status != "published"
-            && !(simulation && matches!(status.as_str(), "completed" | "superseded" | "stale"))
-        {
-            return Err(error::unusable_mrp_run(id, status));
-        }
+        check_mrp_run(&mut tx, id, options.run_type).await?;
     }
     let run_id = Uuid::now_v7();
     sqlx::query(
@@ -158,6 +148,25 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
         // Free the pool slot while the session holds the lock.
         session: (!simulation).then(|| conn.detach()),
     })
+}
+
+pub(crate) async fn check_mrp_run(
+    db: &mut PgConnection,
+    id: Uuid,
+    run_type: RunType,
+) -> Result<(), Error> {
+    let status: String = sqlx::query_scalar("SELECT status FROM mrp_run WHERE id = $1 ORDER BY id")
+        .bind(id)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| error::unusable_mrp_run(id, "unknown".into()))?;
+    if status != "published"
+        && !(run_type == RunType::Simulation
+            && matches!(status.as_str(), "completed" | "superseded" | "stale"))
+    {
+        return Err(error::unusable_mrp_run(id, status));
+    }
+    Ok(())
 }
 
 async fn lock_running(db: &mut PgConnection, run: &RunHandle) -> Result<(), Error> {

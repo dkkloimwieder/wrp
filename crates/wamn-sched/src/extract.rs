@@ -19,7 +19,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
-    Error,
+    Error, RunType, control,
     convert::{Clock, uuid},
     error,
 };
@@ -141,9 +141,23 @@ impl Extracted {
 /// Returns an error for database failures, an invalid timezone or an empty
 /// or unrepresentable scheduling horizon.
 pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracted, Error> {
+    extract_for_run(pool, options, RunType::Simulation).await
+}
+
+pub(crate) async fn extract_for_run(
+    pool: &PgPool,
+    options: &ExtractOptions,
+    run_type: RunType,
+) -> Result<Extracted, Error> {
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
+    // Admission committed before this snapshot, so another MRP run may have published.
+    if run_type == RunType::Authoritative
+        && let Some(id) = options.mrp_run_id
+    {
+        control::check_mrp_run(&mut tx, id, run_type).await?;
+    }
     let planning_timezone: String = sqlx::query_scalar(
         "SELECT timezone FROM system_setting
          WHERE singleton_key ORDER BY singleton_key",
