@@ -146,7 +146,7 @@ async fn sources(db: &mut PgConnection, timezone: &str) -> Result<Vec<ItemSource
     // Non-inventory parents, including nonstock phantoms, have no stock
     // UOM. Their production unit is the family base unit, with rate 1.
     let rows = sqlx::query(
-        "SELECT s.id, s.item_id, s.site_location_id, s.source_type, s.vendor_id, s.active,
+        "SELECT s.id, s.item_id, s.site_location_id, s.source_type, s.priority, s.vendor_id, s.active,
                 c.id AS vendor_calendar_id, s.bom_id, s.src_site_location_id,
                 CASE WHEN s.source_type = 'make' AND i.stock_uom_id IS NULL THEN 1
                      ELSE stock.conversion_rate END AS parent_stock_rate,
@@ -169,6 +169,7 @@ async fn sources(db: &mut PgConnection, timezone: &str) -> Result<Vec<ItemSource
         .map(|row| {
             let optional_key =
                 |field: &'static str| row.try_get::<Option<Uuid>, _>(field).map(|id| id.map(key));
+            let priority: i32 = row.try_get("priority")?;
             Ok(ItemSource {
                 id: key(row.try_get("id")?),
                 item_id: key(row.try_get("item_id")?),
@@ -179,6 +180,8 @@ async fn sources(db: &mut PgConnection, timezone: &str) -> Result<Vec<ItemSource
                     "transfer" => SourceType::Transfer,
                     other => return Err(error::unknown("source type", other)),
                 },
+                priority: u32::try_from(priority)
+                    .map_err(|_| error::unknown("priority", priority))?,
                 vendor_id: optional_key("vendor_id")?,
                 vendor_calendar_id: optional_key("vendor_calendar_id")?,
                 bom_id: optional_key("bom_id")?,

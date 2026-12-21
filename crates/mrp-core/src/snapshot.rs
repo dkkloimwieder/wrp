@@ -207,6 +207,14 @@ pub enum SourceType {
     Transfer,
 }
 
+fn default_priority() -> u32 {
+    1
+}
+
+fn is_default_priority(priority: &u32) -> bool {
+    *priority == default_priority()
+}
+
 /// Sourcing route with lot constraints and the selected production unit basis.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemSource {
@@ -218,6 +226,12 @@ pub struct ItemSource {
     pub site_location_id: ExtKey,
     /// Procurement, production or transfer.
     pub source_type: SourceType,
+    /// Source preference, with 1 the most preferred.
+    #[serde(
+        default = "default_priority",
+        skip_serializing_if = "is_default_priority"
+    )]
+    pub priority: u32,
     /// Supplier for a buy route.
     pub vendor_id: Option<ExtKey>,
     /// Procurement calendar, falling back to the receiving site's calendar.

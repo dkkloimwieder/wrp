@@ -9,7 +9,8 @@ use rust_decimal::Decimal;
 use crate::{
     BomComponentLine, DemandRef, EnabledSupply, ExtKey, ItemPlanningPolicy, ItemSource,
     LotSizingRule, PlanError, PlannedOrderId, PlanningMethod, PlanningResult, PlanningSnapshot,
-    PoolNodeKey, ReqId, Requirement, SafetyStockPolicy, SupplyOccurrence, SupplyRef, error,
+    PoolNodeKey, ReqId, Requirement, SafetyStockPolicy, SourceType, SupplyOccurrence, SupplyRef,
+    error,
     graph::{self, SourcingGraph},
     qty,
     schedule::CalendarIndex,
@@ -59,10 +60,13 @@ impl<'a> Catalog<'a> {
         let mut sources = BTreeMap::<_, Vec<_>>::new();
         for source in &snapshot.sources {
             if source.active && graph::intersects_horizon(source, snapshot) {
-                sources
-                    .entry((&source.item_id, &source.site_location_id))
-                    .or_default()
-                    .push(source);
+                let key = (&source.item_id, &source.site_location_id);
+                if source.source_type != SourceType::Make
+                    && policies.get(&key).is_some_and(|p| p.phantom)
+                {
+                    continue;
+                }
+                sources.entry(key).or_default().push(source);
             }
         }
         let components = snapshot

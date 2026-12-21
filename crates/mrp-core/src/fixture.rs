@@ -176,6 +176,7 @@ impl SnapshotBuilder {
             item_id: node.item_id.clone(),
             site_location_id: node.site_location_id.clone(),
             source_type,
+            priority: 1,
             vendor_id: None,
             vendor_calendar_id: None,
             bom_id: None,

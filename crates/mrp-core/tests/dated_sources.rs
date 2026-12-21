@@ -1,4 +1,4 @@
-//! Daily route coverage and dependencies across source changes.
+//! Dated routes and dependencies across source changes.
 
 use mrp_core::{
     DemandRef, ExtKey, LotSizingRule, NodeKey, OrderType, PlanError, PlanningMethod,
@@ -111,43 +111,61 @@ fn successor_transfer_requires_a_policy_at_its_origin() {
 }
 
 #[test]
-fn gap_names_the_first_missing_day_and_both_neighboring_sources() {
+fn gap_uses_the_last_earlier_source() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let calendar = b.calendar(127);
     let site = b.site(&calendar);
     let item = b.item_at("gear", &site);
-    let sources = [b.buy(&item, 1), b.buy(&item, 2)];
+    let first = b.buy(&item, 1);
+    b.buy(&item, 2);
+    b.sale(&item, 1, 10);
     let mut s = b.build();
     s.sources[0].expiration_date = Some(day(9));
     s.sources[1].effective_date = Some(day(11));
-    let error = validation_error(s, &item);
-    assert!(error.is_missing_route(), "{error}");
-    assert_route_context(&error, 10, &sources);
+    for _ in 0..2 {
+        assert_eq!(plan(&s)?.planned_orders[0].item_source_id, first);
+        s.sources.reverse();
+    }
+    Ok(())
 }
 
 #[test]
-fn overlap_names_both_sources_on_the_only_shared_day() {
+fn overlap_names_both_sources_on_the_only_shared_day() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     let sources = [b.buy(&item, 1), b.buy(&item, 2)];
+    b.sale(&item, 1, 10);
     let mut s = b.build();
     s.sources[0].expiration_date = Some(day(10));
     s.sources[1].effective_date = Some(day(10));
-    let error = validation_error(s, &item);
-    assert!(error.is_ambiguous_route(), "{error}");
-    assert_route_context(&error, 10, &sources);
+    let expected = NodeKey {
+        item_id: item.item_id,
+        site_location_id: item.site_location_id,
+    };
+    for _ in 0..2 {
+        validate(&s)?;
+        let error = plan(&s).unwrap_err();
+        assert!(error.is_ambiguous_route(), "{error}");
+        assert_eq!(error.node(), Some(&expected));
+        assert_route_context(&error, 10, &sources);
+        s.sources.reverse();
+    }
+    Ok(())
 }
 
 #[test]
-fn late_first_source_leaves_snapshot_day_uncovered() {
+fn gap_at_the_start_uses_the_first_later_source() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     let source = b.buy(&item, 1);
+    b.buy(&item, 2);
+    b.sale(&item, 1, 0);
     let mut s = b.build();
     s.sources[0].effective_date = Some(day(1));
-    let error = validation_error(s, &item);
-    assert!(error.is_missing_route(), "{error}");
-    assert_route_context(&error, 0, &[source]);
+    s.sources[1].effective_date = Some(day(2));
+    s.sources.reverse();
+    assert_eq!(plan(&s)?.planned_orders[0].item_source_id, source);
+    Ok(())
 }
 
 #[test]
@@ -171,19 +189,19 @@ fn opposite_transfers_on_disjoint_days_still_form_a_cycle() {
 }
 
 #[test]
-fn phantom_loses_its_make_route_when_a_buy_source_takes_over() {
+fn phantom_can_use_a_make_route_that_ends_before_a_buy_route() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("kit");
     let revision = b.bom(&item);
     b.make(&item, &revision, 1);
-    let buy = b.buy(&item, 1);
+    b.buy(&item, 1);
+    b.sale(&item, 1, 10);
     let mut s = b.build();
     s.policies[0].phantom = true;
     s.sources[0].expiration_date = Some(day(9));
     s.sources[1].effective_date = Some(day(10));
-    let error = validation_error(s, &item);
-    assert!(error.is_missing_route(), "{error}");
-    assert_route_context(&error, 10, &[buy]);
+    plan(&s)?;
+    Ok(())
 }
 
 #[test]

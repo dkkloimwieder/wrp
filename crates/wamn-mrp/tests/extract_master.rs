@@ -24,6 +24,40 @@ fn options() -> ExtractOptions {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn source_priority_defaults_to_one_and_rejects_zero(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let source = f.buy(f.item("gear").await?, 2).await?;
+    let priority: i32 = sqlx::query_scalar("SELECT priority FROM item_source WHERE id = $1")
+        .bind(source)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(priority, 1);
+    let error = sqlx::query("UPDATE item_source SET priority = 0 WHERE id = $1")
+        .bind(source)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("23514")
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn extraction_reads_source_priority(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let source = f.buy(f.item("gear").await?, 2).await?;
+    sqlx::query("UPDATE item_source SET priority = 7 WHERE id = $1")
+        .bind(source)
+        .execute(&pool)
+        .await?;
+    let snapshot = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(snapshot.sources[0].priority, 7);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn control_read_requires_both_transaction_settings(pool: PgPool) -> TestResult {
     // Expose the counter only under the required settings. PostgreSQL
     // evaluates this view inside the transaction opened by extract().

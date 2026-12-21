@@ -9,7 +9,6 @@ use crate::{
     BomRevisionDef, DemandRef, EnabledSupply, ExtKey, ItemPlanningPolicy, ItemSource,
     LotSizingRule, NodeKey, OrderType, PlanError, PlanningMethod, PlanningSnapshot, PoolNodeKey,
     SourceType, SupplyRef, SupplyType, error, graph, lot_sizing, qty, schedule::CalendarIndex,
-    sourcing::source_on,
 };
 
 /// Validates a snapshot and checks its sourcing graph for cycles.
@@ -200,30 +199,33 @@ fn validate_coverage(
     phantom: bool,
     candidates: &[&ItemSource],
 ) -> Result<(), PlanError> {
-    // Coverage changes only on the first effective day or the day after expiry.
-    let first = snapshot.snapshot_date;
-    let mut days = Vec::new();
-    for source in candidates {
-        let after = source.expiration_date.and_then(|end| end.succ_opt());
-        for day in [source.effective_date, after].into_iter().flatten() {
-            if first < day && day <= snapshot.calc_horizon_date {
-                days.push(day);
-            }
-        }
+    if candidates.iter().any(|source| {
+        (!phantom || source.source_type == SourceType::Make)
+            && graph::intersects_horizon(source, snapshot)
+    }) {
+        return Ok(());
     }
-    days.sort_unstable();
-    days.dedup();
-    for day in std::iter::once(first).chain(days) {
-        let source = source_on(candidates, key, day, snapshot)?;
-        if phantom && source.source_type != SourceType::Make {
-            return Err(error::missing_route(
-                key.clone(),
-                day,
-                Box::new([source.id.clone()]),
-            ));
-        }
+
+    // Preserve the day-zero diagnostic, including neighboring agreements
+    // outside the interval when there is no source on the first day.
+    let day = snapshot.snapshot_date;
+    let mut ids: Vec<_> = candidates
+        .iter()
+        .filter(|s| s.valid_on(day))
+        .map(|s| s.id.clone())
+        .collect();
+    if ids.is_empty() {
+        let before = candidates
+            .iter()
+            .filter(|s| s.expiration_date.is_some_and(|end| end < day))
+            .max_by_key(|s| (s.expiration_date, &s.id));
+        let after = candidates
+            .iter()
+            .filter(|s| s.effective_date.is_some_and(|start| start > day))
+            .min_by_key(|s| (s.effective_date, &s.id));
+        ids.extend(before.into_iter().chain(after).map(|s| s.id.clone()));
     }
-    Ok(())
+    Err(error::missing_route(key.clone(), day, ids.into()))
 }
 
 fn validate_policy(key: &NodeKey, p: &ItemPlanningPolicy) -> Result<(), PlanError> {
@@ -265,6 +267,9 @@ fn validate_policy(key: &NodeKey, p: &ItemPlanningPolicy) -> Result<(), PlanErro
 }
 
 fn validate_source(s: &ItemSource, calendars: &CalendarIndex<'_>) -> Result<(), PlanError> {
+    if s.priority == 0 {
+        return Err(error::invalid_snapshot("priority", &s.id));
+    }
     let valid_estimate = match (s.lead_time_fixed_days, s.lead_time_per_unit_days) {
         (None, None) => true,
         (Some(fixed), Some(per_unit)) => {

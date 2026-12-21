@@ -728,6 +728,41 @@ fn scrap_allowance_cannot_be_negative() {
 }
 
 #[test]
+fn source_priority_defaults_to_one_in_older_snapshots() -> serde_json::Result<()> {
+    let snapshot = serde_json::to_value(purchase())?;
+    assert!(snapshot["sources"][0].get("priority").is_none());
+    let restored: PlanningSnapshot = serde_json::from_value(snapshot)?;
+    assert_eq!(restored.sources[0].priority, 1);
+    Ok(())
+}
+
+#[test]
+fn source_priority_must_be_positive() {
+    let mut s = purchase();
+    s.sources[0].priority = 0;
+    invalid(&s, "priority");
+}
+
+#[test]
+fn required_route_needs_an_active_source_touching_the_interval() -> Result<(), PlanError> {
+    let mut s = purchase();
+    let mut future = s.sources[0].clone();
+    future.id = key("future");
+    future.effective_date = Some(day(181));
+    let mut last = s.sources[0].clone();
+    last.id = key("last");
+    last.effective_date = Some(day(180));
+    last.active = false;
+    s.sources[0].expiration_date = Some(day(-1));
+    s.sources.extend([future, last]);
+    let error = failure(&s);
+    assert!(error.is_missing_route(), "{error}");
+    assert_eq!(error.node().map(|node| &node.item_id), Some(&key("bolt")));
+    s.sources[2].active = true;
+    validate(&s)
+}
+
+#[test]
 fn inactive_route_does_not_cover_mrp() {
     let mut s = purchase();
     s.sources[0].active = false;
@@ -746,32 +781,30 @@ fn rop_requires_a_route_even_without_demand() -> Result<(), PlanError> {
 }
 
 #[test]
-fn route_must_start_by_day_zero() {
+fn route_can_start_after_day_zero() -> Result<(), PlanError> {
     let mut s = purchase();
     s.sources[0].effective_date = Some(day(1));
-    assert!(failure(&s).is_missing_route());
+    validate(&s)
 }
 
 #[test]
-fn route_must_cover_the_calculation_end() {
+fn route_can_expire_before_the_calculation_end() -> Result<(), PlanError> {
     let mut s = purchase();
     s.sources[0].expiration_date = Some(day(179));
-    assert!(failure(&s).is_missing_route());
+    validate(&s)
 }
 
 #[test]
-fn two_effective_routes_are_ambiguous() {
+fn two_effective_routes_are_valid() -> Result<(), PlanError> {
     let mut s = purchase();
     let mut second = s.sources[0].clone();
     second.id = key("alternate");
     s.sources.push(second);
-    let e = failure(&s);
-    assert!(e.is_ambiguous_route());
-    assert_eq!(e.node().unwrap().item_id, key("bolt"));
+    validate(&s)
 }
 
 #[test]
-fn partial_alternative_overlapping_either_boundary_or_the_interior_is_ambiguous() {
+fn partial_alternative_can_overlap_either_boundary_or_the_interior() -> Result<(), PlanError> {
     for (start, end) in [(-1, 0), (180, 181), (30, 45)] {
         let mut s = purchase();
         let mut alternative = s.sources[0].clone();
@@ -780,10 +813,11 @@ fn partial_alternative_overlapping_either_boundary_or_the_interior_is_ambiguous(
         alternative.expiration_date = Some(day(end));
         s.sources.push(alternative);
         for _ in 0..2 {
-            assert!(failure(&s).is_ambiguous_route());
+            validate(&s)?;
             s.sources.reverse();
         }
     }
+    Ok(())
 }
 
 #[test]
@@ -798,14 +832,14 @@ fn adjacent_dated_routes_are_accepted() -> Result<(), PlanError> {
 }
 
 #[test]
-fn ambiguity_precedes_production_checks_on_competing_routes() {
+fn competing_make_route_still_requires_a_revision() {
     let mut s = assembly();
     let mut alternative = s.sources[0].clone();
     alternative.id = key("partial");
     alternative.expiration_date = Some(day(0));
     alternative.bom_revision_id = None;
     s.sources.push(alternative);
-    assert!(failure(&s).is_ambiguous_route());
+    assert!(failure(&s).is_missing_route());
 }
 
 #[test]

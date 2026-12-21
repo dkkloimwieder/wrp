@@ -72,6 +72,7 @@ CREATE TABLE item_source (
     item_id              uuid NOT NULL REFERENCES item(id),
     site_location_id     uuid NOT NULL,
     source_type          text NOT NULL CHECK (source_type IN ('buy', 'make', 'transfer')),
+    priority             integer NOT NULL DEFAULT 1 CHECK (priority >= 1),
 
     vendor_id            uuid REFERENCES vendor(id),
     bom_id               uuid REFERENCES bom(id),
