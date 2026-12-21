@@ -132,8 +132,8 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
             (id, mrp_run_id, admission_seq, simulation, status, engine_version, planning_timezone,
              capacity_mode, direction, material_mode, priority_policy, lookahead_s, fail_fast,
              snapshot_at, horizon_end_at)
-         SELECT $1, $2, $3, $4, 'running', $5, planning_timezone, $6, $7, $8, $9, $10, $11, $12, $13
-         FROM mrp_planning_control WHERE singleton_key ORDER BY singleton_key RETURNING id",
+         SELECT $1, $2, $3, $4, 'running', $5, timezone, $6, $7, $8, $9, $10, $11, $12, $13
+         FROM system_setting WHERE singleton_key ORDER BY singleton_key RETURNING id",
     )
     .bind(run_id)
     .bind(extract.mrp_run_id)

@@ -75,11 +75,7 @@ pub async fn convert_firm_planned_order(
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
-    let timezone: String = sqlx::query_scalar(
-        "SELECT planning_timezone FROM mrp_planning_control WHERE singleton_key FOR UPDATE",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
+    crate::control::lock_planning_control(&mut tx).await?;
     let (order_type, status, converted): (String, String, Option<Uuid>) = sqlx::query_as(
         "SELECT order_type, status,
                 coalesce(converted_purchase_order_id, converted_work_order_id, converted_transfer_order_id)
@@ -111,6 +107,10 @@ pub async fn convert_firm_planned_order(
         return Err(error::cancelled_firm_planned_order(firm_planned_order_id));
     }
 
+    let timezone: String =
+        sqlx::query_scalar("SELECT timezone FROM system_setting WHERE singleton_key")
+            .fetch_one(&mut *tx)
+            .await?;
     // Transaction-local so that date casts cannot affect the next pool user.
     sqlx::query("SELECT set_config('TimeZone', $1, true)")
         .bind(&timezone)

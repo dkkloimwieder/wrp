@@ -16,6 +16,23 @@ async fn rejects(pool: &PgPool, sql: &'static str, state: &str) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn system_setting_starts_with_one_utc_row(pool: PgPool) -> Result<(), sqlx::Error> {
+    let rows: Vec<(bool, String)> =
+        sqlx::query_as("SELECT singleton_key, timezone FROM system_setting")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(rows, [(true, "UTC".into())]);
+    rejects(&pool, "INSERT INTO system_setting DEFAULT VALUES", UNIQUE).await;
+    rejects(
+        &pool,
+        "UPDATE system_setting SET singleton_key = false",
+        CHECK,
+    )
+    .await;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn lookup_codes_select_the_expected_flags(pool: PgPool) -> Result<(), sqlx::Error> {
     for (sql, expected) in [
         ("SELECT site FROM location_type WHERE code = 'site'", true),

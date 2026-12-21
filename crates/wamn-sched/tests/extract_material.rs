@@ -418,7 +418,7 @@ async fn latest_external_receipt_uses_the_local_cutoff(pool: PgPool) -> TestResu
         )
         .await?;
     }
-    sqlx::query("UPDATE mrp_planning_control SET planning_timezone = 'America/Chicago'")
+    sqlx::query("UPDATE system_setting SET timezone = 'America/Chicago'")
         .execute(&pool)
         .await?;
     SchedFixture { base: &job.f }

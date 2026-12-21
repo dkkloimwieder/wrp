@@ -145,7 +145,7 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
     let planning_timezone: String = sqlx::query_scalar(
-        "SELECT planning_timezone FROM mrp_planning_control
+        "SELECT timezone FROM system_setting
          WHERE singleton_key ORDER BY singleton_key",
     )
     .fetch_one(&mut *tx)

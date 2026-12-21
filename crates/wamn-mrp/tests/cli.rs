@@ -474,6 +474,13 @@ async fn show_counts_uncertain_pegs_within_uncovered_demand(pool: PgPool) -> Res
 #[sqlx::test(migrations = "../../migrations")]
 async fn stored_timezone_overrides_the_legacy_environment_at_midnight(pool: PgPool) -> Result<()> {
     success(&pool, &["set-timezone", "America/New_York"])?;
+    assert!(
+        failure(&pool, &["set-timezone", "No/Such_Zone"])?.contains("invalid planning timezone")
+    );
+    let zone: String = sqlx::query_scalar("SELECT timezone FROM system_setting")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(zone, "America/New_York");
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("snapshot.json");
     let out = command(&pool)

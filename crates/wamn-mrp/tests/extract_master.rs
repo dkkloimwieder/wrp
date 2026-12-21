@@ -69,7 +69,7 @@ async fn planning_timezone_defines_day_zero(pool: PgPool) -> TestResult {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn extraction_identifies_an_invalid_stored_timezone(pool: PgPool) -> TestResult {
-    sqlx::query("UPDATE mrp_planning_control SET planning_timezone = 'No/Such_Zone'")
+    sqlx::query("UPDATE system_setting SET timezone = 'No/Such_Zone'")
         .execute(&pool)
         .await?;
     let error = extract(&pool, &options())

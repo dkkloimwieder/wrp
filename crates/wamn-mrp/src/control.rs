@@ -82,7 +82,15 @@ impl RunHandle {
     }
 }
 
-/// Sets the database planning timezone for admission, extraction and conversion.
+/// Serializes timezone changes with conversions until the transaction ends.
+pub(crate) async fn lock_planning_control(db: &mut PgConnection) -> Result<(), Error> {
+    sqlx::query("SELECT singleton_key FROM mrp_planning_control WHERE singleton_key FOR UPDATE")
+        .fetch_one(db)
+        .await?;
+    Ok(())
+}
+
+/// Sets the shared timezone for MRP and scheduling.
 ///
 /// Like authoritative admission, a successful change marks abandoned runs failed.
 ///
@@ -101,8 +109,9 @@ pub async fn set_planning_timezone(pool: &PgPool, name: &str) -> Result<(), Erro
     if !acquired {
         return Err(error::run_in_progress());
     }
+    lock_planning_control(&mut tx).await?;
     let updated = sqlx::query(
-        "UPDATE mrp_planning_control SET planning_timezone = $1
+        "UPDATE system_setting SET timezone = $1
          WHERE singleton_key AND EXISTS (SELECT FROM pg_catalog.pg_timezone_names WHERE name = $1)",
     )
     .bind(name)
@@ -150,8 +159,9 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
     let mut tx = conn.begin().await?;
     let (admission_seq, base_firming_seq, timezone) = if simulation {
         sqlx::query_as(
-            "SELECT 0::bigint, last_firming_seq, planning_timezone
-             FROM mrp_planning_control WHERE singleton_key",
+            "SELECT 0::bigint, last_firming_seq, timezone
+             FROM mrp_planning_control JOIN system_setting USING (singleton_key)
+             WHERE singleton_key",
         )
         .fetch_one(&mut *tx)
         .await?
@@ -200,8 +210,9 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
 
 async fn admit_authoritative(db: &mut PgConnection) -> Result<(i64, i64, String), Error> {
     let admission = sqlx::query_as(
-        "UPDATE mrp_planning_control SET next_admission_seq = next_admission_seq + 1
-         WHERE singleton_key RETURNING next_admission_seq, last_firming_seq, planning_timezone",
+        "UPDATE mrp_planning_control c SET next_admission_seq = next_admission_seq + 1
+         FROM system_setting s WHERE c.singleton_key AND s.singleton_key
+         RETURNING next_admission_seq, last_firming_seq, s.timezone",
     )
     .fetch_one(&mut *db)
     .await?;

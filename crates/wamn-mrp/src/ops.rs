@@ -571,11 +571,10 @@ async fn rollover(
     mut portions: BTreeMap<Uuid, Decimal>,
     at: DateTime<Utc>,
 ) -> Result<Vec<Rollover>, Error> {
-    let timezone: String = sqlx::query_scalar(
-        "SELECT planning_timezone FROM mrp_planning_control WHERE singleton_key",
-    )
-    .fetch_one(&mut *db)
-    .await?;
+    let timezone: String =
+        sqlx::query_scalar("SELECT timezone FROM system_setting WHERE singleton_key")
+            .fetch_one(&mut *db)
+            .await?;
     if locks.is_empty() {
         return Ok(Vec::new());
     }

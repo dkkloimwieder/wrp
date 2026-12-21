@@ -31,7 +31,7 @@ fn options(run_type: RunType) -> RunOptions {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn admission_records_options_and_failure_keeps_the_message(pool: PgPool) -> TestResult {
-    sqlx::query("UPDATE mrp_planning_control SET planning_timezone = 'America/Chicago'")
+    sqlx::query("UPDATE system_setting SET timezone = 'America/Chicago'")
         .execute(&pool)
         .await?;
     let mut opts = options(RunType::Simulation);

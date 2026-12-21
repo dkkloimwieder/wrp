@@ -4,34 +4,6 @@ CREATE TABLE sched_site_policy (
     FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
 );
 
--- Shifts use a wall clock end time or a fixed duration.
-CREATE TABLE shift_calendar (
-    id     uuid PRIMARY KEY,
-    code   text NOT NULL UNIQUE,
-    name   text NOT NULL,
-    active boolean NOT NULL DEFAULT true
-);
-
-CREATE TABLE shift_calendar_window (
-    id                uuid PRIMARY KEY,
-    shift_calendar_id uuid NOT NULL REFERENCES shift_calendar(id),
-    weekday           smallint NOT NULL CHECK (weekday BETWEEN 0 AND 6),
-    start_time        time NOT NULL,
-    end_time          time,
-    duration_s        integer CHECK (duration_s BETWEEN 1 AND 86400),
-    CHECK ((end_time IS NULL) <> (duration_s IS NULL))
-);
-
-CREATE TABLE shift_calendar_exception (
-    id                uuid PRIMARY KEY,
-    shift_calendar_id uuid NOT NULL REFERENCES shift_calendar(id),
-    start_at          timestamptz NOT NULL,
-    end_at            timestamptz NOT NULL,
-    available         boolean NOT NULL, -- Downtime overrides overtime. Both override shifts.
-    reason            text,
-    CHECK (end_at > start_at)
-);
-
 CREATE TABLE sched_resource (
     id                uuid PRIMARY KEY,
     site_location_id  uuid NOT NULL,

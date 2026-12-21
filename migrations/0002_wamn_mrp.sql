@@ -119,9 +119,7 @@ CREATE TABLE mrp_planning_control (
     authoritative_run_id    uuid,
     next_admission_seq      bigint NOT NULL DEFAULT 0,
     published_admission_seq bigint NOT NULL DEFAULT 0,
-    last_firming_seq        bigint NOT NULL DEFAULT 0,
-    -- All sites share the planning timezone.
-    planning_timezone       text NOT NULL DEFAULT 'UTC'
+    last_firming_seq        bigint NOT NULL DEFAULT 0
 );
 
 -- A firm planned order survives deletion of the original run.

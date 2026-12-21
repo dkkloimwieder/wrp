@@ -25,7 +25,7 @@ async fn past_releases_keep_local_midnight_but_operations_wait_for_snapshot(
 async fn check_starts(pool: PgPool, snapshot_at: DateTime<Utc>) -> TestResult {
     let f = Fixture::new(pool.clone()).await?;
     let s = SchedFixture { base: &f };
-    sqlx::query("UPDATE mrp_planning_control SET planning_timezone = 'Asia/Tokyo'")
+    sqlx::query("UPDATE system_setting SET timezone = 'Asia/Tokyo'")
         .execute(&pool)
         .await?;
     let mut options = s.options();
@@ -144,7 +144,7 @@ async fn firmed_and_unclaimed_work_use_their_frozen_routes(pool: PgPool) -> Test
     .await?;
     sqlx::raw_sql(
         "UPDATE mrp_run SET status = 'published';
-                   UPDATE mrp_planning_control SET planning_timezone = 'America/Chicago';",
+         UPDATE system_setting SET timezone = 'America/Chicago';",
     )
     .execute(&pool)
     .await?;

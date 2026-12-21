@@ -413,7 +413,7 @@ async fn cancelled_and_missing_firm_planned_orders_cannot_create_orders(
 #[sqlx::test(migrations = "../../migrations")]
 async fn timezone_is_needed_only_when_creating_the_order(pool: PgPool) -> TestResult {
     let (_, c) = purchase(&pool, &options()).await?;
-    sqlx::query("UPDATE mrp_planning_control SET planning_timezone = 'No/Such_Zone'")
+    sqlx::query("UPDATE system_setting SET timezone = 'No/Such_Zone'")
         .execute(&pool)
         .await?;
     assert!(
@@ -424,7 +424,7 @@ async fn timezone_is_needed_only_when_creating_the_order(pool: PgPool) -> TestRe
     assert_eq!(totals(&pool).await?, (1, 0));
     wamn_mrp::set_planning_timezone(&pool, "UTC").await?;
     let first = convert_firm_planned_order(&pool, c.id).await?;
-    sqlx::query("UPDATE mrp_planning_control SET planning_timezone = 'No/Such_Zone'")
+    sqlx::query("UPDATE system_setting SET timezone = 'No/Such_Zone'")
         .execute(&pool)
         .await?;
     let retry = convert_firm_planned_order(&pool, c.id).await?;

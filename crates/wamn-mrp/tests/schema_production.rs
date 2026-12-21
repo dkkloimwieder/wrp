@@ -80,6 +80,45 @@ async fn sites_and_items(pool: &PgPool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn work_centers_can_share_multiple_shift_calendars(pool: PgPool) -> Result<(), sqlx::Error> {
+    sites_and_items(&pool).await?;
+    sqlx::raw_sql(
+        "INSERT INTO work_center (number, name, site_location_id, type_id, status_id)
+         SELECT number, number, id, (SELECT id FROM work_center_type WHERE code = 'standard'),
+                (SELECT id FROM work_center_status WHERE code = 'active')
+         FROM location WHERE number IN ('A', 'B');
+         INSERT INTO shift_calendar (id, code, name)
+         VALUES (uuidv7(), 'D', 'Day'), (uuidv7(), 'N', 'Night');
+         INSERT INTO work_center_shift_calendar (work_center_id, shift_calendar_id)
+         SELECT w.id, c.id FROM work_center w CROSS JOIN shift_calendar c;",
+    )
+    .execute(&pool)
+    .await?;
+    rejects(
+        &pool,
+        UNIQUE,
+        "work_center_shift_calendar_pkey",
+        "INSERT INTO work_center_shift_calendar SELECT * FROM work_center_shift_calendar",
+    )
+    .await;
+    rejects(
+        &pool,
+        FOREIGN_KEY,
+        "work_center_shift_calendar_work_center_id_fkey",
+        "UPDATE work_center_shift_calendar SET work_center_id = uuidv7()",
+    )
+    .await;
+    rejects(
+        &pool,
+        FOREIGN_KEY,
+        "work_center_shift_calendar_shift_calendar_id_fkey",
+        "UPDATE work_center_shift_calendar SET shift_calendar_id = uuidv7()",
+    )
+    .await;
+    Ok(())
+}
+
 async fn manufacturing_definition(pool: &PgPool) -> Result<(), sqlx::Error> {
     sites_and_items(pool).await?;
     sqlx::raw_sql(

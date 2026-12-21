@@ -40,8 +40,9 @@ pub(super) async fn display(pool: &PgPool, requested: Option<Uuid>) -> Result<()
         bool,
         String,
     ) = sqlx::query_as(
-        "SELECT r.id, r.snapshot_at, r.status, r.simulation, c.planning_timezone
+        "SELECT r.id, r.snapshot_at, r.status, r.simulation, s.timezone
          FROM mrp_run r CROSS JOIN mrp_planning_control c
+         JOIN system_setting s USING (singleton_key)
          WHERE c.singleton_key AND r.id = coalesce($1, c.authoritative_run_id)",
     )
     .bind(requested)

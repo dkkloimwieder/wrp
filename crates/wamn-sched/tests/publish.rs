@@ -121,7 +121,7 @@ async fn core_failure_is_returned_and_recorded_without_publication(pool: PgPool)
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn extraction_failure_records_the_bad_timezone(pool: PgPool) -> TestResult {
-    sqlx::query("UPDATE mrp_planning_control SET planning_timezone = 'Bad/Zone'")
+    sqlx::query("UPDATE system_setting SET timezone = 'Bad/Zone'")
         .execute(&pool)
         .await?;
     let error = run(&pool, &options(RunType::Simulation))

@@ -22,13 +22,13 @@ fn options() -> ExtractOptions {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn control_read_requires_both_transaction_settings(pool: PgPool) -> TestResult {
-    // Only the requested transaction can see the control row.
+async fn timezone_read_requires_both_transaction_settings(pool: PgPool) -> TestResult {
+    // Only the requested transaction can see the system setting.
     sqlx::raw_sql(
-        "UPDATE mrp_planning_control SET planning_timezone = 'America/Chicago';
-         ALTER TABLE mrp_planning_control RENAME TO actual_control;
-         CREATE VIEW mrp_planning_control AS
-         SELECT * FROM actual_control
+        "UPDATE system_setting SET timezone = 'America/Chicago';
+         ALTER TABLE system_setting RENAME TO actual_setting;
+         CREATE VIEW system_setting AS
+         SELECT * FROM actual_setting
          WHERE current_setting('transaction_isolation') = 'repeatable read'
            AND current_setting('transaction_read_only') = 'on'
          ORDER BY singleton_key;",
@@ -69,7 +69,7 @@ async fn horizon_must_advance_by_a_whole_second(pool: PgPool) -> TestResult {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn invalid_timezone_names_the_stored_zone(pool: PgPool) -> TestResult {
-    sqlx::query("UPDATE mrp_planning_control SET planning_timezone = 'No/Such_Zone'")
+    sqlx::query("UPDATE system_setting SET timezone = 'No/Such_Zone'")
         .execute(&pool)
         .await?;
     let error = extract(&pool, &options())

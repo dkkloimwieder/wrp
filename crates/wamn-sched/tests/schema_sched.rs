@@ -94,8 +94,13 @@ async fn control_starts_with_one_empty_row(pool: PgPool) -> Result<()> {
     Ok(())
 }
 
-#[sqlx::test(migrations = "../../migrations")]
+#[sqlx::test(migrations = false)]
 async fn shifts_require_one_end_and_positive_intervals(pool: PgPool) -> Result<()> {
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/0001_wamn_base_standin.sql"
+    ))
+    .execute(&pool)
+    .await?;
     sqlx::raw_sql(
         "INSERT INTO shift_calendar (id, code, name) VALUES (uuidv7(), 'C', 'Day');
          INSERT INTO shift_calendar_window (id, shift_calendar_id, weekday, start_time, end_time)

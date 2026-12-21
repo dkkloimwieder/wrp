@@ -660,10 +660,10 @@ async fn rejected_receipt(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn missing_planning_control_rolls_back_reserved_receipt(pool: PgPool) -> TestResult {
+async fn missing_system_setting_rolls_back_reserved_receipt(pool: PgPool) -> TestResult {
     let p = purchase(&pool).await?;
     let lock = p.reserve(10, 5, 3, None).await?;
-    sqlx::query("DELETE FROM mrp_planning_control")
+    sqlx::query("DELETE FROM system_setting")
         .execute(&pool)
         .await?;
     rejected_receipt(&pool, p.receipt(5), Error::is_database).await?;

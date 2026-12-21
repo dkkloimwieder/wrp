@@ -81,11 +81,21 @@ async fn buy_source(pool: &PgPool) -> Result<(), sqlx::Error> {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn planning_control_starts_with_one_row(pool: PgPool) -> Result<(), sqlx::Error> {
-    let keys: Vec<(bool, String)> =
-        sqlx::query_as("SELECT singleton_key, planning_timezone FROM mrp_planning_control")
-            .fetch_all(&pool)
-            .await?;
-    assert_eq!(keys, [(true, "UTC".into())]);
+    let keys: Vec<bool> = sqlx::query_scalar("SELECT singleton_key FROM mrp_planning_control")
+        .fetch_all(&pool)
+        .await?;
+    assert_eq!(keys, [true]);
+    let has_timezone: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM information_schema.columns
+         WHERE table_schema = current_schema() AND table_name = 'mrp_planning_control'
+           AND column_name = 'planning_timezone')",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(
+        !has_timezone,
+        "MRP control still stores a separate timezone"
+    );
     rejects(
         &pool,
         UNIQUE,

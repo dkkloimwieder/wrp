@@ -180,8 +180,9 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
     let (base_firming_seq, common_pool, timezone): (i64, Uuid, String) = sqlx::query_as(
-        "SELECT c.last_firming_seq, p.id, c.planning_timezone
-         FROM mrp_planning_control c CROSS JOIN demand_pool p
+        "SELECT c.last_firming_seq, p.id, s.timezone
+         FROM mrp_planning_control c JOIN system_setting s USING (singleton_key)
+         CROSS JOIN demand_pool p
          WHERE c.singleton_key AND p.is_default
          ORDER BY c.singleton_key, p.id",
     )

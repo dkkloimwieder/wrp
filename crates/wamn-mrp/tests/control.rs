@@ -99,7 +99,7 @@ async fn insert_error_rolls_back_recovery_and_counter(pool: PgPool) -> TestResul
     let id = abandoned.run_id();
     drop(abandoned);
 
-    sqlx::query("UPDATE mrp_planning_control SET planning_timezone = 'No/Such_Zone'")
+    sqlx::query("UPDATE system_setting SET timezone = 'No/Such_Zone'")
         .execute(&pool)
         .await?;
     assert!(
