@@ -112,6 +112,7 @@ fn reserved_and_split_free_stock_cover_the_sale_on_the_snapshot_date() -> Result
     snapshot.opening_stock.push(crate::OpeningStock {
         node: item,
         free_qty: 5.into(),
+        expiring: Default::default(),
         hard_inventory: Default::default(),
     });
 

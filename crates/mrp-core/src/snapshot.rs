@@ -273,10 +273,22 @@ pub struct BomComponentLine {
 pub struct OpeningStock {
     /// Item, site and pool owning the balance.
     pub node: PoolNodeKey,
-    /// Aggregate unreserved quantity, including free portions of partially locked rows.
+    /// Unreserved base units without an expiration date.
     pub free_qty: Decimal,
+    /// Unreserved stock with an expiration date, keyed by lot ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expiring: BTreeMap<ExtKey, ExpiringStock>,
     /// Reserved quantities keyed by permanent inventory ID.
     pub hard_inventory: BTreeMap<ExtKey, Decimal>,
+}
+
+/// Free stock of one expiring lot at a site and demand pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpiringStock {
+    /// Final day the lot can cover demand in the planning timezone.
+    pub last_usable_date: NaiveDate,
+    /// Unreserved base units in this lot.
+    pub free_qty: Decimal,
 }
 
 /// Hard-allocated non-nettable stock that prevents substitution.

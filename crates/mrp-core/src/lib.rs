@@ -44,8 +44,8 @@ pub use result::{
 #[doc(inline)]
 pub use snapshot::{
     BlockedInventory, BomComponentLine, BomRevisionDef, CalendarDef, DemandOccurrence,
-    HardAllocation, ItemPlanningPolicy, ItemSource, LotSizingRule, OpeningStock, PlanningMethod,
-    PlanningSnapshot, SafetyStockPolicy, SiteDef, SourceType, SupplyOccurrence,
+    ExpiringStock, HardAllocation, ItemPlanningPolicy, ItemSource, LotSizingRule, OpeningStock,
+    PlanningMethod, PlanningSnapshot, SafetyStockPolicy, SiteDef, SourceType, SupplyOccurrence,
 };
 #[doc(inline)]
 pub use validate::validate;

@@ -2,10 +2,11 @@ mod common;
 
 use std::collections::BTreeMap;
 
+use chrono::{DateTime, TimeDelta, Utc};
 use common::allocation::{Demand, Supply};
 use common::planning::Policy;
 use common::{Fixture, at, snapshot_at};
-use mrp_core::{BlockedInventory, ExtKey, PoolNodeKey, plan};
+use mrp_core::{BlockedInventory, ExpiringStock, ExtKey, PoolNodeKey, fixture::day, plan};
 use rust_decimal::Decimal;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -29,6 +30,30 @@ async fn part(f: &Fixture) -> sqlx::Result<Uuid> {
     let item = f.item("part").await?;
     f.buy(item, 2).await?;
     Ok(item)
+}
+
+async fn assign_lot(
+    f: &Fixture,
+    item: Uuid,
+    inventory: &[&str],
+    status: &str,
+    expiration_at: Option<DateTime<Utc>>,
+) -> sqlx::Result<ExtKey> {
+    let id: String = sqlx::query_scalar(
+        "INSERT INTO lot (item_id, status_id, expiration_at)
+         VALUES ($1, (SELECT id FROM lot_status WHERE code = $2), $3) RETURNING id",
+    )
+    .bind(item)
+    .bind(status)
+    .bind(expiration_at)
+    .fetch_one(&f.pool)
+    .await?;
+    sqlx::query("UPDATE inventory SET lot_id = $1 WHERE id = ANY($2)")
+        .bind(&id)
+        .bind(inventory)
+        .execute(&f.pool)
+        .await?;
+    Ok(ExtKey(id))
 }
 
 // Give each lock its own header so tests can vary expiry and status independently.
@@ -246,6 +271,160 @@ async fn inactive_status_or_non_nettable_location_keeps_only_locked_stock(
         ]
     );
     plan(&s)?;
+    Ok(())
+}
+
+async fn check_blocked_lots(pool: PgPool, lots: &[(&str, Option<DateTime<Utc>>)]) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = part(&f).await?;
+    let mut ids = Vec::new();
+    for (index, &(status, expiration)) in lots.iter().enumerate() {
+        let id = f.stock(&format!("{status}-{index}"), item, 10).await?;
+        assign_lot(&f, item, &[&id], status, expiration).await?;
+        ids.push(id);
+    }
+    let unlocked = extract(&pool, &options()).await?.snapshot;
+    assert!(unlocked.opening_stock.is_empty());
+    assert!(unlocked.blocked_inventory.is_empty());
+
+    let mut blocked = Vec::new();
+    for id in ids {
+        reserve(&f, item, &id, &id, 3).await?;
+        blocked.push(BlockedInventory {
+            inventory_id: ExtKey(id),
+            node: node(&f, item),
+            quantity: 3.into(),
+        });
+    }
+    let snapshot = extract(&pool, &options()).await?.snapshot;
+    assert!(snapshot.opening_stock.is_empty());
+    assert_eq!(snapshot.blocked_inventory, blocked);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn held_and_closed_lots_keep_only_blocked_reservations(pool: PgPool) -> TestResult {
+    check_blocked_lots(pool, &[("closed", None), ("hold", None)]).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn expired_lot_keeps_only_blocked_reservations(pool: PgPool) -> TestResult {
+    let noon = at(0) + TimeDelta::hours(12);
+    check_blocked_lots(pool, &[("active", Some(at(0))), ("active", Some(noon))]).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn infinite_lot_expirations_preserve_free_and_blocked_stock(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = part(&f).await?;
+    let mut blocked = Vec::new();
+    for (label, status, expiration, reserved) in [
+        ("expired", "active", "-infinity", 3),
+        ("held", "hold", "infinity", 4),
+        ("unlimited", "active", "infinity", 0),
+    ] {
+        let id = f.stock(label, item, 10).await?;
+        let lot = assign_lot(&f, item, &[&id], status, None).await?;
+        sqlx::query("UPDATE lot SET expiration_at = $1::text::timestamptz WHERE id = $2")
+            .bind(expiration)
+            .bind(lot.0)
+            .execute(&pool)
+            .await?;
+        if reserved > 0 {
+            reserve(&f, item, &id, label, reserved).await?;
+            blocked.push(BlockedInventory {
+                inventory_id: ExtKey(id),
+                node: node(&f, item),
+                quantity: reserved.into(),
+            });
+        }
+    }
+    let snapshot = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(snapshot.blocked_inventory, blocked);
+    assert_eq!(snapshot.opening_stock.len(), 1);
+    let stock = &snapshot.opening_stock[0];
+    assert_eq!(stock.free_qty, 10.into());
+    assert!(stock.expiring.is_empty());
+    assert!(stock.hard_inventory.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn lot_expiration_uses_the_planning_timezone(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = part(&f).await?;
+    sqlx::query("UPDATE system_setting SET timezone = 'America/New_York'")
+        .execute(&pool)
+        .await?;
+    let early = f.stock("early", item, 3).await?;
+    let late = f.stock("late", item, 6).await?;
+    let early_at = at(10) + TimeDelta::hours(3);
+    let late_at = at(10) + TimeDelta::hours(12);
+    let a = assign_lot(&f, item, &[&early], "active", Some(early_at)).await?;
+    let b = assign_lot(&f, item, &[&late], "active", Some(late_at)).await?;
+    let opts = ExtractOptions::new(at(8) + TimeDelta::hours(12));
+    let snapshot = extract(&pool, &opts).await?.snapshot;
+    assert_eq!(snapshot.snapshot_date, day(8));
+    let stock = &snapshot.opening_stock[0];
+    assert_eq!(stock.expiring[&a].last_usable_date, day(8));
+    assert_eq!(stock.expiring[&b].last_usable_date, day(9));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn lot_rows_sum_in_base_units_and_undated_stock_stays_in_free_qty(
+    pool: PgPool,
+) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = part(&f).await?;
+    let mut cases = f.clone();
+    cases.uom = f.case;
+    let case = cases.stock("case", item, 1).await?;
+    let pieces = f.stock("pieces", item, 3).await?;
+    let lot = assign_lot(&f, item, &[&case, &pieces], "active", Some(at(5))).await?;
+    let undated = f.stock("undated", item, 7).await?;
+    assign_lot(&f, item, &[&undated], "active", None).await?;
+    let snapshot = extract(&pool, &options()).await?.snapshot;
+    assert_eq!(snapshot.opening_stock.len(), 1);
+    let stock = &snapshot.opening_stock[0];
+    assert_eq!(stock.free_qty, 7.into());
+    assert_eq!(
+        stock.expiring,
+        BTreeMap::from([(
+            lot,
+            ExpiringStock {
+                last_usable_date: day(4),
+                free_qty: 15.into(),
+            }
+        )])
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn expiring_lot_keeps_reserved_units_in_hard_inventory(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = part(&f).await?;
+    let id = f.stock("pieces", item, 10).await?;
+    let lot = assign_lot(&f, item, &[&id], "active", Some(at(1))).await?;
+    reserve(&f, item, &id, "partial", 4).await?;
+    let snapshot = extract(&pool, &options()).await?.snapshot;
+    let stock = &snapshot.opening_stock[0];
+    assert_eq!(
+        stock.hard_inventory,
+        BTreeMap::from([(ExtKey(id.clone()), 4.into())])
+    );
+    assert_eq!(stock.free_qty, Decimal::ZERO);
+    assert_eq!(stock.expiring[&lot].free_qty, 6.into());
+
+    reserve(&f, item, &id, "rest", 6).await?;
+    let snapshot = extract(&pool, &options()).await?.snapshot;
+    let stock = &snapshot.opening_stock[0];
+    assert!(stock.expiring.is_empty());
+    assert_eq!(
+        stock.hard_inventory,
+        BTreeMap::from([(ExtKey(id), 10.into())])
+    );
     Ok(())
 }
 

@@ -103,6 +103,31 @@ async fn extracted_snapshot_replays_the_same_plan_and_writes_identical_bytes(
 }
 
 #[test]
+fn snapshot_file_preserves_expiring_stock() -> TestResult {
+    let mut builder = SnapshotBuilder::default();
+    let part = builder.item("part");
+    builder.buy(&part, 1);
+    builder.free_stock(&part, 2);
+    let mut document = serde_json::json!({
+        "format_version": 2,
+        "base_firming_seq": 17,
+        "snapshot": builder.build(),
+    });
+    document["snapshot"]["opening_stock"][0]["expiring"] = serde_json::json!({
+        "LOT1": {"last_usable_date": "2026-01-08", "free_qty": "3.000001"},
+        "LOT2": {"last_usable_date": "2026-01-09", "free_qty": "4"},
+    });
+    let input = snapshot_file::read(serde_json::to_vec(&document)?.as_slice())?;
+    let mut bytes = Vec::new();
+    snapshot_file::write(&mut bytes, &input)?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes)?,
+        document
+    );
+    Ok(())
+}
+
+#[test]
 fn replay_preserves_the_missing_route_error() -> TestResult {
     let mut builder = SnapshotBuilder::default();
     let part = builder.item("part");

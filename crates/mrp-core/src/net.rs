@@ -543,6 +543,7 @@ mod tests {
         snapshot.opening_stock.push(OpeningStock {
             node: parent.clone(),
             free_qty: Decimal::ONE,
+            expiring: Default::default(),
             hard_inventory: Default::default(),
         });
         let mut shuffled = snapshot.clone();
@@ -645,6 +646,7 @@ mod tests {
             snapshot.opening_stock.push(OpeningStock {
                 node: item.clone(),
                 free_qty,
+                expiring: Default::default(),
                 hard_inventory: Default::default(),
             });
         }

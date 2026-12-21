@@ -232,7 +232,7 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
         base_firming_seq,
         warnings: Vec::new(),
     };
-    let inventory = stock::load(&mut tx, options.snapshot_at).await?;
+    let inventory = stock::load(&mut tx, options.snapshot_at, &timezone, snapshot_date).await?;
     let mut rows = Occurrences::new(&data.snapshot)?;
     let pending_inputs = work_orders::load(&mut tx, &timezone, &mut rows).await?;
     let releases = orders::load(&mut tx, &timezone, options, &mut rows, &mut data.warnings).await?;

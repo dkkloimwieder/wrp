@@ -265,6 +265,7 @@ impl SnapshotBuilder {
         rows.push_mut(OpeningStock {
             node: node.clone(),
             free_qty: Decimal::ZERO,
+            expiring: Default::default(),
             hard_inventory: Default::default(),
         })
     }

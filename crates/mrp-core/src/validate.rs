@@ -383,6 +383,27 @@ fn validate_enabled_supply(
     Ok(())
 }
 
+fn validate_expiring_stock(snapshot: &PlanningSnapshot) -> Result<(), PlanError> {
+    let mut lots: Vec<_> = snapshot
+        .opening_stock
+        .iter()
+        .flat_map(|stock| &stock.expiring)
+        .map(|(id, lot)| (id, lot.last_usable_date, lot.free_qty))
+        .collect();
+    lots.sort_unstable();
+    let mut previous = None;
+    for (id, date, qty) in lots {
+        positive("expiring.free_qty", qty)?;
+        if date < snapshot.snapshot_date
+            || previous.is_some_and(|(other, last)| id == other && date != last)
+        {
+            return Err(error::invalid_snapshot("last_usable_date", id));
+        }
+        previous = Some((id, date));
+    }
+    Ok(())
+}
+
 fn supply_balances<'a>(
     snapshot: &'a PlanningSnapshot,
     calendars: &CalendarIndex<'_>,
@@ -421,6 +442,7 @@ fn supply_balances<'a>(
     for (_, qty) in free {
         nonnegative("free_qty", qty)?;
     }
+    validate_expiring_stock(snapshot)?;
 
     let mut balances = BTreeMap::new();
     for (id, (node, qty)) in inventory {

@@ -1,8 +1,8 @@
 //! Snapshot consistency at the public validation boundary.
 
 use mrp_core::{
-    DemandRef, EnabledSupply, ExtKey, LotSizingRule, NodeKey, OrderType, PlanError, PlannedOrderId,
-    PlanningMethod, PlanningSnapshot, SupplyRef, SupplyType,
+    DemandRef, EnabledSupply, ExpiringStock, ExtKey, LotSizingRule, NodeKey, OrderType, PlanError,
+    PlannedOrderId, PlanningMethod, PlanningSnapshot, SupplyRef, SupplyType,
     fixture::{SnapshotBuilder, day},
     validate,
 };
@@ -928,6 +928,50 @@ fn free_stock_cannot_be_negative() {
     let mut s = reservations();
     s.opening_stock[0].free_qty = Decimal::NEGATIVE_ONE;
     invalid_qty(&s, "free_qty", Decimal::NEGATIVE_ONE);
+}
+
+fn expiring_stock(last_day: i32, free_qty: Decimal) -> PlanningSnapshot {
+    let mut s = reservations();
+    s.opening_stock[0].expiring.insert(
+        key("lot"),
+        ExpiringStock {
+            last_usable_date: day(last_day),
+            free_qty,
+        },
+    );
+    s
+}
+
+#[test]
+fn expiring_stock_requires_positive_free_qty() {
+    for qty in [Decimal::ZERO, Decimal::NEGATIVE_ONE] {
+        invalid_qty(&expiring_stock(0, qty), "expiring.free_qty", qty);
+    }
+}
+
+#[test]
+fn expiring_stock_must_be_usable_on_the_snapshot_date() {
+    invalid(&expiring_stock(-1, Decimal::ONE), "last_usable_date");
+}
+
+#[test]
+fn expiring_stock_requires_one_last_usable_date_across_pools() -> Result<(), PlanError> {
+    let mut s = expiring_stock(0, Decimal::ONE);
+    let mut other = s.opening_stock[0].clone();
+    other.node.demand_pool_id = key("project");
+    other.hard_inventory.clear();
+    s.opening_stock.push(other);
+    validate(&s)?;
+
+    s.opening_stock[1]
+        .expiring
+        .get_mut(&key("lot"))
+        .expect("the cloned stock contains the same lot")
+        .last_usable_date = day(1);
+    invalid(&s, "last_usable_date");
+    s.opening_stock.reverse();
+    invalid(&s, "last_usable_date");
+    Ok(())
 }
 
 #[test]
