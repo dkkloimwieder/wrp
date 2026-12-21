@@ -1,10 +1,12 @@
 //! Receipt advice for the common pool of a reorder point item.
 
+mod common;
+
+use common::plan_with_receipt_checks;
 use mrp_core::{
     ActionMessage, ActionTarget, ActionType, LotSizingRule, PlanError, PlanningMethod,
     PlanningSnapshot, SafetyStockPolicy, SupplyRef, SupplyType,
     fixture::{SnapshotBuilder, day},
-    plan,
 };
 
 fn purchase(quantity: i32, sale: Option<i32>) -> PlanningSnapshot {
@@ -42,7 +44,7 @@ fn excess(snapshot: &PlanningSnapshot, units: i32) -> ActionMessage {
 
 #[test]
 fn fixed_lot_below_the_reorder_level_is_kept() -> Result<(), PlanError> {
-    let result = plan(&purchase(10, None))?;
+    let result = plan_with_receipt_checks(&purchase(10, None))?;
     assert!(result.planned_orders.is_empty());
     assert_eq!(result.actions, []);
     Ok(())
@@ -51,7 +53,7 @@ fn fixed_lot_below_the_reorder_level_is_kept() -> Result<(), PlanError> {
 #[test]
 fn fixed_lot_protects_the_reorder_point_plus_one_lot() -> Result<(), PlanError> {
     let snapshot = purchase(30, None);
-    let result = plan(&snapshot)?;
+    let result = plan_with_receipt_checks(&snapshot)?;
     assert!(result.planned_orders.is_empty());
     assert_eq!(result.actions, [excess(&snapshot, 15)]);
     Ok(())
@@ -64,7 +66,7 @@ fn min_max_protects_the_stock_maximum() -> Result<(), PlanError> {
     policy.lot_sizing_rule = LotSizingRule::MinMax;
     policy.fixed_order_qty = None;
     policy.max_stock_qty = Some(20.into());
-    let result = plan(&snapshot)?;
+    let result = plan_with_receipt_checks(&snapshot)?;
     assert!(result.planned_orders.is_empty());
     assert_eq!(result.actions, [excess(&snapshot, 10)]);
     Ok(())
@@ -76,7 +78,7 @@ fn hard_shortage_recovers_below_the_reorder_level() -> Result<(), PlanError> {
     let policy = &mut snapshot.policies[0];
     policy.safety_stock_policy = SafetyStockPolicy::Hard;
     policy.safety_stock_qty = 6.into();
-    let result = plan(&snapshot)?;
+    let result = plan_with_receipt_checks(&snapshot)?;
     assert!(result.planned_orders.is_empty());
     assert_eq!(
         result.actions,
@@ -97,7 +99,7 @@ fn hard_shortage_recovers_below_the_reorder_level() -> Result<(), PlanError> {
 #[test]
 fn later_sale_keeps_its_receipt_early_to_protect_the_reorder_level() -> Result<(), PlanError> {
     let snapshot = purchase(20, Some(20));
-    let result = plan(&snapshot)?;
+    let result = plan_with_receipt_checks(&snapshot)?;
     assert!(result.planned_orders.is_empty());
     assert_eq!(result.peggings.len(), 1);
     let peg = &result.peggings[0];

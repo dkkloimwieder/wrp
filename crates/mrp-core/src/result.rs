@@ -113,6 +113,10 @@ pub enum ActionType {
     RescheduleOut,
     /// Open supply remains unassigned over the horizon.
     ExcessWithinHorizon,
+    /// Cancel the entire outstanding receipt.
+    Cancel,
+    /// Reduce the outstanding receipt to the suggested quantity.
+    DecreaseQty,
     /// Review an existing receipt displaced by other supply.
     ReviewDisplacedReceipt,
 }
@@ -143,12 +147,12 @@ pub struct PlanningResult {
     /// Netting messages in pool visit order followed by propagation messages.
     ///
     /// Each pool emits blocked allocations in hard peg order, holds or
-    /// shortages by [ReqId], past-due releases by [PlannedOrderId], then excess
-    /// receipts and displaced receipt reviews, each by [SupplyRef]. Propagation
+    /// shortages by [ReqId], past-due releases by [PlannedOrderId], then quantity
+    /// advice and displaced receipt reviews, each by [SupplyRef]. Propagation
     /// appends dependency cycles first and late components second, each by
     /// [SupplyRef]. Cycles with the same target use the other end of the back
     /// edge as the tie breaker. Hard safety stock shortages follow in pool
-    /// visit order, then by date. Receipt recommendations come last in
+    /// visit order, then by date. Rescheduling recommendations come last in
     /// business key order, then by supply type and ID.
     pub actions: Vec<ActionMessage>,
 }

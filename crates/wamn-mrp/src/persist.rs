@@ -203,6 +203,8 @@ codes!(ActionType {
     RescheduleIn => "reschedule_in",
     RescheduleOut => "reschedule_out",
     ExcessWithinHorizon => "excess_within_horizon",
+    Cancel => "cancel",
+    DecreaseQty => "decrease_qty",
     ReviewDisplacedReceipt => "review_displaced_receipt",
 });
 codes!(SupplyType {

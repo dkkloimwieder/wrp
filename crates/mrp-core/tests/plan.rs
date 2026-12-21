@@ -2006,10 +2006,8 @@ fn no_reschedule_for_in_transit_uncertain_frozen_or_unpegged_receipts() -> Resul
     assert_eq!(result.requirements[0].covered_late_qty, 2.into());
     assert_eq!(result.requirements[0].uncovered_qty, 1.into());
     assert_eq!(result.actions.len(), 1);
-    assert_eq!(
-        result.actions[0].action_type,
-        ActionType::ExcessWithinHorizon
-    );
+    assert_eq!(result.actions[0].action_type, ActionType::Cancel);
+    assert_eq!(result.actions[0].suggested_qty, Some(Decimal::ZERO));
     assert_eq!(result.actions[0].scheduled_date, Some(day(12)));
     Ok(())
 }

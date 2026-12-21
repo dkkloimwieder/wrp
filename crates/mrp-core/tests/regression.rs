@@ -101,6 +101,9 @@ fn assert_action(
     suggested: Option<i32>,
 ) {
     assert_eq!(message.action_type, code);
+    if code == ActionType::Cancel {
+        assert_eq!(message.suggested_qty, Some(Decimal::ZERO));
+    }
     assert_eq!(message.target, target);
     assert_eq!(message.scheduled_qty, Some(Decimal::from(qty)));
     assert_eq!(message.scheduled_date, scheduled.map(day));
@@ -171,7 +174,7 @@ fn row_02_buy_only_the_balance() -> Result<(), PlanError> {
     );
     assert_action(
         &result.actions[1],
-        ActionType::ExcessWithinHorizon,
+        ActionType::Cancel,
         ActionTarget::PurchaseOrderLine(external_id(&distant)),
         6,
         Some(30),
@@ -253,7 +256,7 @@ fn row_04_buy_on_time_and_flag_excess() -> Result<(), PlanError> {
     assert_eq!(result.actions.len(), 1);
     assert_action(
         &result.actions[0],
-        ActionType::ExcessWithinHorizon,
+        ActionType::Cancel,
         ActionTarget::PurchaseOrderLine(external_id(&po)),
         10,
         Some(30),
@@ -775,12 +778,13 @@ fn row_12_only_undispatched_units_inherit_the_origin_delay() -> Result<(), PlanE
     assert_eq!(result.actions.len(), 4);
     assert_action(
         &result.actions[0],
-        ActionType::ExcessWithinHorizon,
+        ActionType::DecreaseQty,
         target.clone(),
-        25,
+        40,
         Some(4),
         None,
     );
+    assert_eq!(result.actions[0].suggested_qty, Some(15.into()));
     assert_action(
         &result.actions[1],
         ActionType::LateComponent,
@@ -957,12 +961,13 @@ fn row_19_poq_covers_the_peak_before_the_receipt() -> Result<(), PlanError> {
     assert_eq!(result.actions.len(), 2);
     assert_action(
         &result.actions[0],
-        ActionType::ExcessWithinHorizon,
+        ActionType::DecreaseQty,
         ActionTarget::PurchaseOrderLine(external_id(&po)),
-        6,
+        10,
         Some(3),
         None,
     );
+    assert_eq!(result.actions[0].suggested_qty, Some(4.into()));
     assert_action(
         &result.actions[1],
         ActionType::RescheduleOut,
@@ -1412,17 +1417,15 @@ fn x3_reschedule_out_of_a_retained_job_preserves_excess_above_the_hard_floor()
         Some(2),
         Some(5),
     );
-    let excess: Vec<_> = result
-        .actions_by_type(ActionType::ExcessWithinHorizon)
-        .collect();
+    let cancellations: Vec<_> = result.actions_by_type(ActionType::Cancel).collect();
     assert_eq!(
-        excess.len(),
+        cancellations.len(),
         1,
         "the unused motor job has one excess unit on D3"
     );
     assert_action(
-        excess[0],
-        ActionType::ExcessWithinHorizon,
+        cancellations[0],
+        ActionType::Cancel,
         unused_job,
         1,
         Some(1),
@@ -1682,9 +1685,9 @@ fn assert_purchase_advice(
 fn review_receipt_only_when_delayed_make_arrives_later() -> Result<(), PlanError> {
     for (lead, projected, action_type, quantity) in [
         (8, 10, ActionType::ReviewDisplacedReceipt, 6),
-        (0, 2, ActionType::ExcessWithinHorizon, 10),
-        (1, 3, ActionType::ExcessWithinHorizon, 10),
-        (2, 4, ActionType::ExcessWithinHorizon, 10),
+        (0, 2, ActionType::Cancel, 10),
+        (1, 3, ActionType::Cancel, 10),
+        (2, 4, ActionType::Cancel, 10),
     ] {
         let mut b = SnapshotBuilder::default();
         let pump = b.item("pump");
@@ -1720,7 +1723,7 @@ fn review_receipt_only_when_delayed_make_arrives_later() -> Result<(), PlanError
         );
         assert_pegs(&result, row, &[(&make, 6, timing, None)]);
         assert_purchase_advice(&result, &po, action_type, quantity, 4);
-        assert_purchase_advice(&result, &later, ActionType::ExcessWithinHorizon, 3, 11);
+        assert_purchase_advice(&result, &later, ActionType::Cancel, 3, 11);
     }
     Ok(())
 }
@@ -1791,10 +1794,14 @@ fn purchase_under_review_for_a_delayed_make_is_not_rescheduled_out() -> Result<(
                 Some(day(5)),
                 None,
             );
-            assert_eq!(
-                messages,
-                [unassigned(ActionType::ExcessWithinHorizon), reschedule_out]
+            let decrease = (
+                ActionType::DecreaseQty,
+                Some(Decimal::TWO),
+                Some(day(2)),
+                None,
+                Some(Decimal::ONE),
             );
+            assert_eq!(messages, [decrease, reschedule_out]);
         }
     }
     Ok(())
@@ -1922,13 +1929,7 @@ fn displaced_receipt_requires_a_soft_peg_and_a_strictly_earlier_date() -> Result
         let result = plan_in_both_orders(&b.build())?;
         let row = assert_coverage(&result, &sale, 1, 1, [0, 1, 0], Some(3), true);
         assert_pegs(&result, row, &[(&job, 1, Late(3), lock.as_ref())]);
-        assert_purchase_advice(
-            &result,
-            &alternative,
-            ActionType::ExcessWithinHorizon,
-            1,
-            arrival,
-        );
+        assert_purchase_advice(&result, &alternative, ActionType::Cancel, 1, arrival);
     }
     Ok(())
 }
@@ -1962,18 +1963,17 @@ fn t5_rescheduled_out_receipt_keeps_excess_advice_for_its_unassigned_unit() -> R
         Some(1),
         Some(3),
     );
-    let excess: Vec<_> = result
-        .actions_by_type(ActionType::ExcessWithinHorizon)
-        .collect();
-    assert_eq!(excess.len(), 1);
+    let decreases: Vec<_> = result.actions_by_type(ActionType::DecreaseQty).collect();
+    assert_eq!(decreases.len(), 1);
     assert_action(
-        excess[0],
-        ActionType::ExcessWithinHorizon,
+        decreases[0],
+        ActionType::DecreaseQty,
         target,
-        1,
+        2,
         Some(1),
         None,
     );
+    assert_eq!(decreases[0].suggested_qty, Some(Decimal::ONE));
     Ok(())
 }
 
@@ -2076,7 +2076,8 @@ fn only_purchase_units_above_the_soft_floor_are_excess() -> Result<(), PlanError
 
     let result = plan(&s)?;
     assert_eq!(result.actions.len(), 1);
-    assert_purchase_advice(&result, &po, ActionType::ExcessWithinHorizon, 2, 2);
+    assert_purchase_advice(&result, &po, ActionType::DecreaseQty, 7, 2);
+    assert_eq!(result.actions[0].suggested_qty, Some(5.into()));
     assert!(result.actions[0].reason.contains("soft safety stock"));
     Ok(())
 }
@@ -2112,7 +2113,9 @@ fn purchase_restoring_the_hard_floor_is_not_excess() -> Result<(), PlanError> {
     );
 
     s.supplies[0].remaining_qty = 7.into();
-    assert_purchase_advice(&plan(&s)?, &po, ActionType::ExcessWithinHorizon, 2, 2);
+    let result = plan(&s)?;
+    assert_purchase_advice(&result, &po, ActionType::DecreaseQty, 7, 2);
+    assert_eq!(result.actions[0].suggested_qty, Some(5.into()));
     Ok(())
 }
 
@@ -2137,7 +2140,8 @@ fn excess_receipts_share_only_the_margin_that_survives_later_needs() -> Result<(
             .iter()
             .any(|a| a.target == ActionTarget::PurchaseOrderLine(external_id(&first)))
     );
-    assert_purchase_advice(&result, &last, ActionType::ExcessWithinHorizon, 2, 2);
+    assert_purchase_advice(&result, &last, ActionType::DecreaseQty, 3, 2);
+    assert_eq!(result.actions[0].suggested_qty, Some(Decimal::ONE));
     Ok(())
 }
 
@@ -2227,8 +2231,8 @@ fn displaced_quantity_counts_only_free_units_and_each_late_peg_once() -> Result<
     for (receipt, action_type, qty, date) in [
         (first, ActionType::ReviewDisplacedReceipt, 2, 4),
         (second, ActionType::ReviewDisplacedReceipt, 4, 4),
-        (spare, ActionType::ExcessWithinHorizon, 3, 5),
-        (isolated, ActionType::ExcessWithinHorizon, 6, 3),
+        (spare, ActionType::Cancel, 3, 5),
+        (isolated, ActionType::Cancel, 6, 3),
     ] {
         assert_purchase_advice(&result, &receipt, action_type, qty, date);
     }

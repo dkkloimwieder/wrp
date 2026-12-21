@@ -601,9 +601,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 ActionType::BlockedAllocation,
-                ActionType::ExcessWithinHorizon,
+                ActionType::Cancel,
                 ActionType::BlockedAllocation,
-                ActionType::ExcessWithinHorizon,
+                ActionType::Cancel,
                 ActionType::PastDueRelease,
                 ActionType::RescheduleOut,
             ]

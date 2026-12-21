@@ -161,6 +161,8 @@ fn policy_and_ledger_codes_match_database_check_lists() -> serde_json::Result<()
         "reschedule_in",
         "reschedule_out",
         "excess_within_horizon",
+        "cancel",
+        "decrease_qty",
         "review_displaced_receipt"
     ]))?;
     Ok(())

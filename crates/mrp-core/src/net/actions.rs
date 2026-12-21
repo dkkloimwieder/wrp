@@ -133,7 +133,10 @@ mod tests {
         assert_eq!(message.target, target);
         assert_eq!(message.scheduled_qty, Some(Decimal::from(quantity)));
         assert_eq!(message.scheduled_date, Some(day(scheduled)));
-        assert_eq!(message.suggested_qty, None);
+        assert_eq!(
+            message.suggested_qty,
+            (action_type == ActionType::Cancel).then_some(Decimal::ZERO)
+        );
         assert_eq!(message.suggested_date, suggested.map(day));
         assert!(message.reason.contains(&item.item_id.0));
     }
@@ -151,7 +154,7 @@ mod tests {
         assert_message(
             &result.actions[0],
             &item,
-            ActionType::ExcessWithinHorizon,
+            ActionType::Cancel,
             ActionTarget::PurchaseOrderLine(id(po)),
             10,
             30,
@@ -215,15 +218,15 @@ mod tests {
         assert_eq!(result.actions.len(), 2);
         assert_eq!(result.actions[1].action_type, ActionType::RescheduleOut);
         assert_eq!(result.actions[1].target, result.actions[0].target);
-        assert_message(
-            &result.actions[0],
-            &item,
-            ActionType::ExcessWithinHorizon,
-            ActionTarget::PurchaseOrderLine(id(po)),
-            6,
-            5,
-            None,
-        );
+        let decrease = &result.actions[0];
+        assert_eq!(decrease.node, item);
+        assert_eq!(decrease.target, ActionTarget::PurchaseOrderLine(id(po)));
+        assert_eq!(decrease.action_type, ActionType::DecreaseQty);
+        assert_eq!(decrease.scheduled_qty, Some(Decimal::TEN));
+        assert_eq!(decrease.suggested_qty, Some(4.into()));
+        assert_eq!(decrease.scheduled_date, Some(day(5)));
+        assert_eq!(decrease.suggested_date, None);
+        assert!(decrease.reason.contains(&item.item_id.0));
         Ok(())
     }
 
@@ -325,8 +328,8 @@ mod tests {
             );
         }
         for (index, action_type, po, qty, date) in [
-            (2, ActionType::ExcessWithinHorizon, first_excess, 2, 50),
-            (3, ActionType::ExcessWithinHorizon, second_excess, 4, 30),
+            (2, ActionType::Cancel, first_excess, 2, 50),
+            (3, ActionType::Cancel, second_excess, 4, 30),
             (4, ActionType::ReviewDisplacedReceipt, first_review, 1, -1),
             (5, ActionType::ReviewDisplacedReceipt, second_review, 3, -4),
         ] {
@@ -373,7 +376,12 @@ mod tests {
             assert_message(
                 message,
                 &item,
-                ActionType::ExcessWithinHorizon,
+                match target {
+                    ActionTarget::TransferInTransit(_) | ActionTarget::FirmPlannedOrder(_) => {
+                        ActionType::ExcessWithinHorizon
+                    }
+                    _ => ActionType::Cancel,
+                },
                 target,
                 qty,
                 10 - qty,
@@ -440,11 +448,14 @@ mod tests {
             -1,
             None,
         );
-        for (index, po, qty, date) in [(2, other, 7, -2), (3, spare, 9, 4)] {
+        for (index, po, action, qty, date) in [
+            (2, other, ActionType::ExcessWithinHorizon, 7, -2),
+            (3, spare, ActionType::Cancel, 9, 4),
+        ] {
             assert_message(
                 &result.actions[index],
                 &project,
-                ActionType::ExcessWithinHorizon,
+                action,
                 ActionTarget::PurchaseOrderLine(id(po)),
                 qty,
                 date,

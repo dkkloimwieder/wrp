@@ -7,8 +7,9 @@ use rust_decimal::Decimal;
 
 use super::{Assignments, Dates, Projected, Timing, peg_date, safety::Margin};
 use crate::{
-    ActionMessage, ActionType, ExtKey, PeggingType, PlanError, PlanningResult, PlanningSnapshot,
-    PoolNodeKey, ReqId, SafetyStockPolicy, SupplyOccurrence, SupplyRef, SupplyType, net, qty,
+    ActionMessage, ActionType, ExtKey, ItemSource, PeggingType, PlanError, PlanningResult,
+    PlanningSnapshot, PoolNodeKey, ReqId, SafetyStockPolicy, SourceType, SupplyOccurrence,
+    SupplyRef, SupplyType, graph, net, qty,
     schedule::{CalendarIndex, add_gr_days, receipt_by},
 };
 
@@ -126,7 +127,14 @@ pub(super) fn run(
         )?;
     }
     if !pools.is_empty() {
-        classify(unassigned, dates, pools, &margins, &mut result.actions)?;
+        classify(
+            snapshot,
+            unassigned,
+            dates,
+            pools,
+            &margins,
+            &mut result.actions,
+        )?;
     }
     Ok(())
 }
@@ -233,31 +241,93 @@ fn reschedule(
     Ok(())
 }
 
+// A receipt can still be reduced when its original route is no longer in use.
+fn eligible_source_type(
+    snapshot: &PlanningSnapshot,
+    balance: &net::UnassignedReceipt<'_>,
+    fence_days: u32,
+) -> Option<SourceType> {
+    let scheduled = balance.scheduled_date?;
+    if balance.uncertain
+        || balance.receipt.started
+        || scheduled > snapshot.display_horizon_date
+        || (fence_days > 0
+            && (scheduled - snapshot.snapshot_date).num_days() < i64::from(fence_days))
+    {
+        return None;
+    }
+    match balance.receipt.supply_type {
+        SupplyType::PurchaseOrderLine | SupplyType::PurchaseOrderLineRelease => {
+            Some(SourceType::Buy)
+        }
+        SupplyType::WorkOrder => Some(SourceType::Make),
+        SupplyType::TransferAwaitingDispatch => Some(SourceType::Transfer),
+        _ => None,
+    }
+}
+
+fn decreased_quantity(
+    receipt: &SupplyOccurrence,
+    excess: Decimal,
+    source: Option<&ItemSource>,
+) -> Result<Decimal, PlanError> {
+    let needed = qty::checked_sub(receipt.remaining_qty, excess)?;
+    let mut total = qty::checked_add(receipt.received_qty, needed)?;
+    if let Some(source) = source {
+        total = total.max(source.min_order_qty);
+        if let Some(multiple) = source.order_multiple {
+            total = qty::ceil_to_multiple(total, multiple)?;
+        }
+    }
+    qty::checked_sub(total, receipt.received_qty)
+}
+
 // Keep the documented pool order even though the decision waits for projection.
 fn classify(
+    snapshot: &PlanningSnapshot,
     unassigned: &[net::UnassignedReceipt<'_>],
     dates: &Dates,
     mut pools: BTreeMap<&PoolNodeKey, PoolDemand>,
     margins: &BTreeMap<&PoolNodeKey, Margin>,
     actions: &mut Vec<ActionMessage>,
 ) -> Result<(), PlanError> {
+    let policies: BTreeMap<_, _> = snapshot
+        .policies
+        .iter()
+        .map(|p| ((&p.item_id, &p.site_location_id), p))
+        .collect();
+    let mut sources = BTreeMap::new();
+    for source in &snapshot.sources {
+        if source.active && graph::intersects_horizon(source, snapshot) {
+            // Nodes without automatic replenishment need not have a unique route.
+            sources
+                .entry((&source.item_id, &source.site_location_id))
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(source));
+        }
+    }
     let mut previous = std::mem::take(actions).into_iter();
     let mut copied = 0;
     for group in unassigned.chunk_by(|a, b| a.receipt.node == b.receipt.node) {
         let end = group[0].after_actions;
         actions.extend(previous.by_ref().take(end - copied));
         copied = end;
-        let pool = pools.remove(&group[0].receipt.node).unwrap_or_default();
-        let margin = margins.get(&group[0].receipt.node);
+        let node = &group[0].receipt.node;
+        let key = (&node.item_id, &node.site_location_id);
+        let pool = pools.remove(node).unwrap_or_default();
+        let margin = margins.get(node);
+        let fence_days = policies[&key].planning_time_fence_days;
+        let source = sources.get(&key).copied().flatten();
         let quantities = receipt_quantities(group, dates, &pool, margin)?;
         let mut reviews = Vec::new();
         for (balance, (amount, excess)) in group.iter().zip(quantities) {
             let receipt = balance.receipt;
             let item = &receipt.node.item_id.0;
-            let (action_type, quantity, reason) = if !amount.is_zero() {
+            let (action_type, quantity, suggested_qty, reason) = if !amount.is_zero() {
                 (
                     ActionType::ReviewDisplacedReceipt,
                     amount,
+                    None,
                     format!(
                         "Review the receipt for item {item} as an alternative for {amount} units of late or uncertain supply."
                     ),
@@ -266,12 +336,30 @@ fn classify(
                 (
                     ActionType::ReviewDisplacedReceipt,
                     balance.quantity,
+                    None,
                     format!("The uncertain receipt for item {item} could not cover demand."),
                 )
             } else if !excess.is_zero() {
+                let route = eligible_source_type(snapshot, balance, fence_days);
+                let remaining = receipt.remaining_qty;
+                let (action, scheduled, suggested) = match route {
+                    None => (ActionType::ExcessWithinHorizon, excess, None),
+                    Some(_) if excess == remaining => {
+                        (ActionType::Cancel, remaining, Some(Decimal::ZERO))
+                    }
+                    Some(route) => {
+                        let matching = source.filter(|s| s.source_type == route);
+                        let suggested = decreased_quantity(receipt, excess, matching)?;
+                        if suggested >= remaining {
+                            continue;
+                        }
+                        (ActionType::DecreaseQty, remaining, Some(suggested))
+                    }
+                };
                 (
-                    ActionType::ExcessWithinHorizon,
-                    excess,
+                    action,
+                    scheduled,
+                    suggested,
                     if let Some(margin) = margin
                         && (margin.protects_reorder_level || excess < balance.quantity)
                     {
@@ -297,7 +385,7 @@ fn classify(
                 scheduled_date: balance.scheduled_date,
                 suggested_date: None,
                 scheduled_qty: Some(quantity),
-                suggested_qty: None,
+                suggested_qty,
                 reason,
             };
             if action_type == ActionType::ReviewDisplacedReceipt {
