@@ -190,12 +190,11 @@ impl Need<'_> {
                         break;
                     }
                 }
-                SupplyPass::NewLots(first) => {
-                    // Reach even the last lot without reopening the cutoff for older receipts.
-                    if !matches!(key, SupplyRef::Planned(id) if *id >= first) {
-                        index += 1;
-                        continue;
-                    }
+                // Reach even the last lot without reopening the cutoff for older receipts.
+                SupplyPass::NewLots(first) if !matches!(key, SupplyRef::Planned(id) if *id >= first) =>
+                {
+                    index += 1;
+                    continue;
                 }
                 _ => {}
             }
