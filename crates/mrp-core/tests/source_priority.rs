@@ -1,4 +1,4 @@
-//! Source choice for new orders.
+//! Source priority in netting and phantom expansion.
 
 use mrp_core::{
     DemandRef, LotSizingRule, OrderType, PlanError, PlanningMethod, TriggerType,
@@ -241,5 +241,122 @@ fn period_choice_times_each_sources_lot_at_the_first_need() -> Result<(), PlanEr
     assert_eq!(orders[0].quantity, 2.into());
     assert_eq!(orders[1].item_source_id, make);
     assert_eq!(orders[1].quantity, 4.into());
+    Ok(())
+}
+
+#[test]
+fn period_keeps_later_needs_while_the_chosen_source_is_valid() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    let preferred = b.buy(&item, 2);
+    let backup = b.buy(&item, 1);
+    b.sale(&item, 2, 8);
+    b.sale(&item, 3, 11);
+    let mut s = b.build();
+    s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[0].period_order_days = Some(7);
+    s.sources[0].expiration_date = Some(day(12));
+    s.sources[1].priority = 2;
+
+    let orders = plan(&s)?.planned_orders;
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].item_source_id, preferred);
+    assert_eq!(orders[0].quantity, 5.into());
+
+    s.demands[1].need_date = day(13);
+    let orders = plan(&s)?.planned_orders;
+    assert_eq!(orders.len(), 2);
+    assert_eq!(orders[0].item_source_id, preferred);
+    assert_eq!(orders[0].quantity, 2.into());
+    assert_eq!(orders[1].item_source_id, backup);
+    assert_eq!(orders[1].quantity, 3.into());
+
+    // The backup keeps day eleven even though the preferred source could now deliver.
+    s.demands[1].need_date = day(11);
+    s.sources[0].lead_time_days = 10;
+    let orders = plan(&s)?.planned_orders;
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].item_source_id, backup);
+    assert_eq!(orders[0].quantity, 5.into());
+    Ok(())
+}
+
+#[test]
+fn fastest_source_sets_the_cutoff_for_a_late_receipt() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 25);
+    let backup = b.buy(&item, 2);
+    b.sale(&item, 3, 10);
+    let receipt = b.po(&item, 3, 20);
+    let mut s = b.build();
+    s.sources[1].priority = 2;
+
+    let orders = plan(&s)?.planned_orders;
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].item_source_id, backup);
+    assert_eq!(orders[0].available_date, day(10));
+
+    s.sources[1].active = false;
+    let result = plan(&s)?;
+    assert!(result.planned_orders.is_empty());
+    assert_eq!(result.peggings[0].supply, receipt);
+    assert!(result.peggings[0].late);
+    Ok(())
+}
+
+#[test]
+fn fastest_source_sets_the_refill_cutoff() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 25);
+    b.buy(&item, 2);
+    b.po(&item, 3, 20);
+    let mut s = b.build();
+    s.policies[0].safety_stock_qty = 3.into();
+    s.sources[1].priority = 2;
+
+    let orders = plan(&s)?.planned_orders;
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].trigger_type, TriggerType::SafetyStockRefill);
+    assert_eq!(orders[0].quantity, 3.into());
+
+    // Neither source can be scheduled before day 21 in this initial gap.
+    for source in &mut s.sources {
+        source.effective_date = Some(day(21));
+    }
+    assert!(plan(&s)?.planned_orders.is_empty());
+    Ok(())
+}
+
+#[test]
+fn phantom_explodes_the_preferred_make_bom_then_breaks_ties_by_id() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let kit = b.item("kit");
+    let gear = b.item("gear");
+    let bolt = b.item("bolt");
+    let first = b.bom(&kit);
+    let second = b.bom(&kit);
+    b.component(&first, &gear, 2);
+    b.component(&second, &bolt, 3);
+    b.make(&kit, &first, 1);
+    b.make(&kit, &second, 1);
+    b.buy(&gear, 1);
+    b.buy(&bolt, 1);
+    b.sale(&kit, 1, 10);
+    let mut s = b.build();
+    s.policies[0].phantom = true;
+    s.sources[0].priority = 2;
+    let orders = plan(&s)?.planned_orders;
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].node, bolt);
+    assert_eq!(orders[0].quantity, 3.into());
+
+    s.sources[0].priority = 1;
+    s.sources.reverse();
+    let orders = plan(&s)?.planned_orders;
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].node, gear);
+    assert_eq!(orders[0].quantity, 2.into());
     Ok(())
 }

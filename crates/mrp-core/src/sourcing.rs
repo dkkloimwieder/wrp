@@ -2,7 +2,7 @@
 
 use chrono::NaiveDate;
 
-use crate::{ItemSource, NodeKey, PlanError, PlanningSnapshot, SourceType, error};
+use crate::{ItemSource, PlanningSnapshot, SourceType};
 
 impl ItemSource {
     pub(crate) fn valid_on(&self, day: NaiveDate) -> bool {
@@ -73,22 +73,4 @@ pub(crate) fn choose<'a, T>(
         })
         .min_by_key(|(rank, source, _)| (*rank, &source.id))
         .map(|(_, source, lots)| (source, lots))
-}
-
-/// Require a single source until each planning caller supports alternatives.
-pub(crate) fn source_on<'a>(
-    sources: &[&'a ItemSource],
-    node: &NodeKey,
-    day: NaiveDate,
-    snapshot: &PlanningSnapshot,
-) -> Result<&'a ItemSource, PlanError> {
-    let (day, valid) = sources_for(sources, day, snapshot);
-    match valid.as_slice() {
-        [source] => Ok(source),
-        [] => Err(error::missing_route(node.clone(), day, Box::new([]))),
-        _ => {
-            let ids = valid.iter().map(|s| s.id.clone()).collect();
-            Err(error::ambiguous_route(node.clone(), day, ids))
-        }
-    }
 }

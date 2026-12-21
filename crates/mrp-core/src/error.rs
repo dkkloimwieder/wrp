@@ -40,8 +40,6 @@ enum ErrorType {
     },
     #[error("missing effective route for {0:?} on {1} with sources {2:?}")]
     MissingRoute(NodeKey, NaiveDate, Box<[ExtKey]>),
-    #[error("ambiguous effective route for {0:?} on {1} with sources {2:?}")]
-    AmbiguousRoute(NodeKey, NaiveDate, Box<[ExtKey]>),
     #[error("missing planning policy for {0:?}")]
     MissingPolicy(NodeKey),
     #[error("invalid {field} for {key}")]
@@ -118,10 +116,6 @@ pub(crate) fn scheduling_conflict(
 /// Report an auto-planned item and site with no effective route.
 pub(crate) fn missing_route(node: NodeKey, day: NaiveDate, sources: Box<[ExtKey]>) -> PlanError {
     capture(ErrorType::MissingRoute(node, day, sources))
-}
-
-pub(crate) fn ambiguous_route(node: NodeKey, day: NaiveDate, sources: Box<[ExtKey]>) -> PlanError {
-    capture(ErrorType::AmbiguousRoute(node, day, sources))
 }
 
 pub(crate) fn missing_policy(node: NodeKey) -> PlanError {
@@ -260,11 +254,6 @@ impl PlanError {
         matches!(self.error_type, ErrorType::MissingRoute(..))
     }
 
-    /// Whether more than one route covers the same day.
-    pub fn is_ambiguous_route(&self) -> bool {
-        matches!(self.error_type, ErrorType::AmbiguousRoute(..))
-    }
-
     /// Whether a required item and site have no planning policy.
     pub fn is_missing_policy(&self) -> bool {
         matches!(self.error_type, ErrorType::MissingPolicy(_))
@@ -294,9 +283,7 @@ impl PlanError {
     /// Item and site with a policy, route selection or lot sizing error.
     pub fn node(&self) -> Option<&NodeKey> {
         match &self.error_type {
-            ErrorType::MissingRoute(node, ..)
-            | ErrorType::AmbiguousRoute(node, ..)
-            | ErrorType::MissingPolicy(node) => Some(node),
+            ErrorType::MissingRoute(node, ..) | ErrorType::MissingPolicy(node) => Some(node),
             _ => None,
         }
     }

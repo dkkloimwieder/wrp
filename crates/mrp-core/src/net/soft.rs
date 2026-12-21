@@ -17,7 +17,7 @@ use crate::{
     lot_sizing::{self, LotBounds},
     qty,
     schedule::{CalendarIndex, Schedule},
-    sourcing::{choose, source_on, sources_for},
+    sourcing::{choose, sources_for},
 };
 
 /// Prepare lot limits once per source and share them across this node's pools.
@@ -33,27 +33,32 @@ pub(super) struct Routes<'a> {
 type ScheduledLots = Vec<(Decimal, Schedule)>;
 
 impl Routes<'_> {
+    fn for_schedule(&self, day: NaiveDate) -> (NaiveDate, Vec<&ItemSource>) {
+        let (choice_day, sources) = sources_for(self.sources, day, self.snapshot);
+        // Only a gap changes the schedule. Clamping a past or retained need
+        // to the calculation interval alone changes just the source lookup.
+        let start = self.snapshot.snapshot_date;
+        let schedule_day = if choice_day == day.clamp(start, self.snapshot.calc_horizon_date) {
+            day
+        } else {
+            choice_day
+        };
+        (schedule_day, sources)
+    }
+
     fn on(
         &self,
         trigger: &Trigger<'_>,
         pool: &PoolState<'_>,
     ) -> Result<(&ItemSource, ScheduledLots), PlanError> {
-        let (day, sources) = sources_for(self.sources, trigger.day, self.snapshot);
-        // Only a gap changes the schedule. Clamping a past or retained need
-        // to the calculation interval alone changes just the source lookup.
-        let start = self.snapshot.snapshot_date;
-        let schedule_day = if day == trigger.day.clamp(start, self.snapshot.calc_horizon_date) {
-            trigger.day
-        } else {
-            day
-        };
+        let (day, sources) = self.for_schedule(trigger.day);
         let mut candidates = Vec::with_capacity(sources.len());
         for source in sources {
             let route = &self.by_id[&source.id];
             let quantities = route.lots(trigger, pool)?;
             let mut lots = Vec::with_capacity(quantities.len());
             for quantity in quantities {
-                let schedule = route.schedule(trigger.trigger_type, schedule_day, quantity)?;
+                let schedule = route.schedule(trigger.trigger_type, day, quantity)?;
                 lots.push((quantity, schedule));
             }
             candidates.push((source, lots));
@@ -79,17 +84,24 @@ impl Routes<'_> {
         (on_time, available)
     }
 
-    // Keep the single-source cutoff for late receipts separate from new lot sizing.
+    // Compare the open quantity before lot sizing, for both shortages and refills.
     fn attainable_day(
         &self,
         trigger: TriggerType,
         day: NaiveDate,
         quantity: Decimal,
     ) -> Result<NaiveDate, PlanError> {
-        let source = source_on(self.sources, self.node, day, self.snapshot)?;
-        Ok(self.by_id[&source.id]
-            .schedule(trigger, day, quantity)?
-            .available_date)
+        let (day, sources) = self.for_schedule(day);
+        let mut earliest = None;
+        for source in sources {
+            let available = self.by_id[&source.id]
+                .schedule(trigger, day, quantity)?
+                .available_date;
+            if earliest.is_none_or(|date| available < date) {
+                earliest = Some(available);
+            }
+        }
+        earliest.ok_or_else(|| error::missing_route(self.node.clone(), day, Box::new([])))
     }
 
     pub(super) fn source(&self, id: &ExtKey) -> &ItemSource {
@@ -102,7 +114,6 @@ impl Routes<'_> {
 struct Replenishment<'a> {
     source: &'a ItemSource,
     sources: &'a [&'a ItemSource],
-    node: &'a NodeKey,
     snapshot: &'a PlanningSnapshot,
     calendars: &'a CalendarIndex<'a>,
     bounds: LotBounds,
@@ -134,7 +145,6 @@ pub(super) fn replenishment<'a>(
             Replenishment {
                 source,
                 sources,
-                node,
                 snapshot,
                 calendars,
                 bounds: lot_sizing::validate(source)?,
@@ -567,8 +577,8 @@ impl Replenishment<'_> {
                     if (row.need_date - trigger.day).num_days() >= i64::from(days) {
                         break;
                     }
-                    let source = source_on(self.sources, self.node, row.need_date, self.snapshot)?;
-                    if source.id != self.source.id {
+                    let (_, sources) = sources_for(self.sources, row.need_date, self.snapshot);
+                    if !sources.iter().any(|s| s.id == self.source.id) {
                         break;
                     }
                     // Only demand can raise the peak. Count each receipt once, before

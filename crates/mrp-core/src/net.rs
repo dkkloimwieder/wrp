@@ -14,6 +14,7 @@ use crate::{
     graph::{self, SourcingGraph},
     qty,
     schedule::CalendarIndex,
+    sourcing::{choose, sources_for},
 };
 
 mod actions;
@@ -211,7 +212,10 @@ pub(crate) fn run<'a>(
                 hold::run(&mut plan, &mut pool, requirements.clone(), policy.phantom)?;
             } else if policy.phantom {
                 phantom::expand(&mut plan, &pool, requirements.clone(), &catalog, |day| {
-                    crate::sourcing::source_on(sources, node, day, snapshot)
+                    let (day, valid) = sources_for(sources, day, snapshot);
+                    choose(valid.into_iter().map(|source| (source, ())), |_| None)
+                        .map(|(source, ())| source)
+                        .ok_or_else(|| error::missing_route(node.clone(), day, Box::new([])))
                 })?;
             } else {
                 if policy.planning_method == PlanningMethod::Rop
