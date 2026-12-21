@@ -13,7 +13,7 @@ Keep the MRP tables from [migration 0002](../migrations/0002_wamn_mrp.sql) and t
 - Master data includes `subsidiary`, `location`, `demand_pool`, `item`, `unit_of_measure_type`, `unit_of_measure`, `vendor`, `customer`, `work_center` and `operation_requirement`.
 - Migration 0001 supplies `shift_calendar`, `shift_calendar_window`, `shift_calendar_exception`, `work_center_shift_calendar` and the single row in `system_setting`.
 - Trade schedules include `purchase_order`, `purchase_order_line`, `purchase_order_line_release`, `sales_order`, `sales_order_line` and `sales_order_line_release`.
-- Movement and stock include `transfer_order`, `transfer_order_line`, `receipt`, `receipt_line`, `inventory`, `allocation` and `allocation_line`.
+- Movement and stock include `transfer_order`, `transfer_order_line`, `receipt`, `receipt_line`, `lot`, `lot_status`, `inventory`, `allocation` and `allocation_line`.
 - Manufacturing definitions include `bom`, `bom_item`, `bom_site`, `bom_revision`, `bom_operation` and `bom_operation_line`.
 - Production plans include `work_order`, `work_order_operation` and `work_order_operation_line`.
 
@@ -23,6 +23,7 @@ Purchase and sales lines retain unit prices in `unit_price`. Allocation headers 
 
 Allocation indexes select nonnull references. Inventory identifiers exclude spaces, and a trigger supplies the common pool for individual stock.
 Use the WAMN inventory numbering service in place of `inventory_id_seq`.
+The stand-in uses `lot_id_seq` to generate lot numbers such as `LOT1`. Neither MRP nor the scheduler reads lots yet.
 Resolve lookup identifiers by code. Give each status family one meaning for open, closed and cancelled states.
 The stand-ins add `open` to purchase and sales release statuses and to work operation and operation line statuses.
 Releases also use `closed`. A cancelled release has neither flag.

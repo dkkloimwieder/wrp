@@ -571,6 +571,7 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
    `(item_id, site_location_id, demand_pool_id)`. Separately load any **hard-allocated
    non-nettable/inspection inventory** as undated locked supply (blocks substitution and duplicate
    buying, counted as uncovered for dated coverage with `blocked_allocation`).
+   Until the lot module is in place, MRP does not read lots, so it still counts otherwise eligible stock from a lot on hold.
 3. **Open Work Orders (Output & Remaining Inputs):** Extract each open `work_order`'s remaining good output `GREATEST(0, wo.quantity - wo.built_quantity)`, fixed dates, and remaining duration (if known). Extract every open `work_order_operation_line` input, including manually added ETO lines, linked directly to `EnabledSupply::WorkOrder(wo.id)`. Never re-explode a BOM for an existing work order.
    * Read the start from `planned_start_at`. Use `planned_end_at` for the receipt date or
      `required_completion_at` if the end is missing. A duration estimate supplies neither date.

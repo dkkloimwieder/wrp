@@ -210,7 +210,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 
 ### Database migrations
 
-- [0001](migrations/0001_wamn_base_standin.sql) creates the base catalog stand-ins and lookup rows for MRP. It also creates `shift_calendar`, `shift_calendar_window`, `shift_calendar_exception`, `work_center_shift_calendar` and `system_setting`.
+- [0001](migrations/0001_wamn_base_standin.sql) creates the base catalog stand-ins and lookup rows for MRP. It also creates `lot`, `lot_status`, `shift_calendar`, `shift_calendar_window`, `shift_calendar_exception`, `work_center_shift_calendar` and `system_setting`.
 - [0002](migrations/0002_wamn_mrp.sql) creates the MRP tables and protects the output of finished runs.
 - [0003](migrations/0003_sched_base_standin.sql) adds the base catalog stand-ins for employees, equipment and production executions.
 - [0004](migrations/0004_wamn_sched.sql) creates the scheduling tables for resources, runs and results. It protects the output of finished runs.
