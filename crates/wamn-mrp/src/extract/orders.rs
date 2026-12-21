@@ -56,28 +56,38 @@ pub(super) async fn load(
     warnings: &mut Vec<String>,
 ) -> Result<Releases, Error> {
     // Keep the full timestamp for FIFO ordering, even within one planning day.
-    // Include dated fulfillment as far back as the first reachable bucket.
+    // Only open lines without releases can use the snapshot date for undated fulfillment.
     // Mark dates separately so the full schedule absorbs fulfillment first.
     let rows = sqlx::query_as::<_, ScheduleRow>(
         "WITH actuals AS (
              SELECT l.id AS line_id, d.release_id
              FROM sales_order_line l
              JOIN sales_order h ON h.id = l.sales_order_id
+             JOIN sales_order_status hs ON hs.id = h.status_id
+             JOIN sales_order_line_status ls ON ls.id = l.status_id
              JOIN item_planning_policy p ON p.item_id = l.item_id AND p.site_location_id = h.site_location_id
              CROSS JOIN LATERAL (
-                 SELECT NULL::uuid AS release_id, coalesce(l.promised_at, l.requested_at) AS due_at
+                 SELECT NULL::uuid AS release_id,
+                        coalesce(
+                            (coalesce(l.promised_at, l.requested_at) AT TIME ZONE $1::text)::date,
+                            CASE WHEN hs.open AND ls.open AND NOT EXISTS (
+                                SELECT 1 FROM sales_order_line_release r
+                                WHERE r.sales_order_line_id = l.id
+                            ) THEN $5::date END
+                        ) AS due_date
                  UNION ALL
-                 SELECT r.id, r.scheduled_at FROM sales_order_line_release r
+                 SELECT r.id, (r.scheduled_at AT TIME ZONE $1::text)::date
+                 FROM sales_order_line_release r
                  WHERE r.sales_order_line_id = l.id
              ) d
              WHERE l.fulfilled_quantity > 0 AND l.demand_pool_id = default_demand_pool_id()
                AND ($4::uuid IS NULL OR h.subsidiary_id = $4)
-               AND (d.due_at AT TIME ZONE $1::text)::date - $3::date <= p.forecast_consume_back_days
+               AND d.due_date - $3::date <= p.forecast_consume_back_days
                AND EXISTS (
                    SELECT 1 FROM demand_forecast f
                    WHERE f.item_id = l.item_id AND f.site_location_id = h.site_location_id
                      AND f.demand_pool_id = l.demand_pool_id AND f.scenario = $2 AND f.quantity > 0
-                     AND f.bucket_date - (d.due_at AT TIME ZONE $1::text)::date
+                     AND f.bucket_date - d.due_date
                          BETWEEN -p.forecast_consume_back_days AND p.forecast_consume_fwd_days
                )
          ), lines AS (
@@ -164,6 +174,7 @@ pub(super) async fn load(
     .bind(&options.forecast_scenario)
     .bind(out.snapshot.calc_horizon_date)
     .bind(options.scope_subsidiary_id)
+    .bind(out.snapshot.snapshot_date)
     .fetch_all(db)
     .await?;
 

@@ -995,6 +995,85 @@ async fn forecast_scenario_scope_pool_and_inclusive_consumption_bounds(pool: PgP
     Ok(())
 }
 
+async fn undated_partial_sale(
+    pool: &PgPool,
+    status: &'static str,
+) -> sqlx::Result<(Fixture, Uuid, Uuid)> {
+    let mut f = Fixture::new(pool.clone()).await?;
+    let item = f.item("gear").await?;
+    f.buy(item, 0).await?;
+    sqlx::query(
+        "UPDATE item_planning_policy SET forecast_consume_back_days = 0,
+         forecast_consume_fwd_days = 0 WHERE item_id = $1",
+    )
+    .bind(item)
+    .execute(pool)
+    .await?;
+    let bucket = f.forecast(item, "baseline", 10, 0).await?;
+    let so = f.sales_order("sale").await?;
+    f.order_status = status;
+    let line = f.sales_line(so, 1, item, 10, 4, 0).await?;
+    sqlx::query(
+        "UPDATE sales_order_line SET promised_at = NULL, requested_at = NULL WHERE id = $1",
+    )
+    .bind(line)
+    .execute(pool)
+    .await?;
+    Ok((f, line, bucket))
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn undated_open_sale_consumes_forecast_like_a_sale_due_today(pool: PgPool) -> TestResult {
+    let (_, line, _) = undated_partial_sale(&pool, "open").await?;
+    let undated = plan(&extract(&pool, &options()).await?.snapshot)?;
+    sqlx::query("UPDATE sales_order_line SET promised_at = $2 WHERE id = $1")
+        .bind(line)
+        .bind(snapshot_at())
+        .execute(&pool)
+        .await?;
+    let dated = plan(&extract(&pool, &options()).await?.snapshot)?;
+    for (case, result) in [("undated", undated), ("dated", dated)] {
+        assert_eq!(result.requirements.len(), 1, "{case}");
+        let sale = &result.requirements[0];
+        assert_eq!(sale.demand, DemandRef::SalesOrderLine(key(line)), "{case}");
+        assert_eq!(sale.required_qty, 6.into(), "{case}");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn undated_sale_with_a_closed_release_consumes_only_open_units_today(
+    pool: PgPool,
+) -> TestResult {
+    let (mut f, line, bucket) = undated_partial_sale(&pool, "open").await?;
+    f.order_status = "closed";
+    f.sales_release(line, 1, 2, -1).await?;
+
+    let result = plan(&extract(&pool, &options()).await?.snapshot)?;
+    assert_eq!(result.requirements.len(), 2);
+    let sale = result
+        .requirement(&DemandRef::SalesOrderLine(key(line)))
+        .ok_or("expected one sales line requirement")?;
+    assert_eq!(sale.required_qty, 6.into());
+    let forecast = result
+        .requirement(&DemandRef::Forecast(key(bucket)))
+        .ok_or("expected one forecast requirement")?;
+    assert_eq!(forecast.required_qty, 4.into());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn undated_closed_sale_leaves_the_snapshot_forecast_intact(pool: PgPool) -> TestResult {
+    let (_, _, bucket) = undated_partial_sale(&pool, "closed").await?;
+    let result = plan(&extract(&pool, &options()).await?.snapshot)?;
+    assert_eq!(result.requirements.len(), 1);
+    let forecast = result
+        .requirement(&DemandRef::Forecast(key(bucket)))
+        .ok_or("missing forecast")?;
+    assert_eq!(forecast.required_qty, 10.into());
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn only_dated_fulfillment_consumes_forecast_on_closed_lines(pool: PgPool) -> TestResult {
     let mut f = Fixture::new(pool.clone()).await?;
