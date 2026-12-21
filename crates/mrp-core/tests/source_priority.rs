@@ -267,7 +267,7 @@ fn row_136_immediate_refill_uses_the_fastest_source_when_both_are_late() -> Resu
 }
 
 #[test]
-fn immediate_refill_uses_the_fastest_source_without_a_fence() -> Result<(), PlanError> {
+fn row_148_immediate_refill_uses_the_fastest_source_without_a_fence() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     b.buy(&item, 25);
@@ -319,7 +319,8 @@ fn replan_with_purchases(
 }
 
 #[test]
-fn immediate_refill_makes_the_later_purchase_redundant_on_both_runs() -> Result<(), PlanError> {
+fn row_149_immediate_refill_makes_the_later_purchase_redundant_on_both_runs()
+-> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     b.buy(&item, 25);
@@ -350,7 +351,7 @@ fn immediate_refill_makes_the_later_purchase_redundant_on_both_runs() -> Result<
 }
 
 #[test]
-fn refill_cutoff_allows_one_maximum_lot_after_a_partial_receipt() -> Result<(), PlanError> {
+fn row_151_refill_cutoff_allows_one_maximum_lot_after_a_partial_receipt() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("pump");
     let bom = b.bom(&item);
@@ -381,7 +382,8 @@ fn refill_cutoff_allows_one_maximum_lot_after_a_partial_receipt() -> Result<(), 
 }
 
 #[test]
-fn later_refill_uses_the_source_that_can_restore_stock_on_the_sale_day() -> Result<(), PlanError> {
+fn row_152_later_refill_uses_the_source_that_can_restore_stock_on_the_sale_day()
+-> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     b.buy(&item, 25);
@@ -405,7 +407,7 @@ fn later_refill_uses_the_source_that_can_restore_stock_on_the_sale_day() -> Resu
 }
 
 #[test]
-fn poq_purchases_cover_the_floor_and_sale_on_the_next_run() -> Result<(), PlanError> {
+fn row_153_poq_purchases_cover_the_floor_and_sale_on_the_next_run() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("pump");
     let bom = b.bom(&item);
@@ -426,7 +428,8 @@ fn poq_purchases_cover_the_floor_and_sale_on_the_next_run() -> Result<(), PlanEr
 }
 
 #[test]
-fn poq_compares_sources_again_when_the_window_misses_the_first_cutoff() -> Result<(), PlanError> {
+fn row_154_poq_compares_sources_again_when_the_window_misses_the_first_cutoff()
+-> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("pump");
     let bom = b.bom(&item);
@@ -451,7 +454,8 @@ fn poq_compares_sources_again_when_the_window_misses_the_first_cutoff() -> Resul
 }
 
 #[test]
-fn immediate_refill_breaks_availability_ties_by_priority_then_id() -> Result<(), PlanError> {
+fn row_150_immediate_refill_breaks_availability_ties_by_priority_then_id() -> Result<(), PlanError>
+{
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     b.buy(&item, 25);
@@ -662,7 +666,8 @@ fn row_140_poq_keeps_both_splits_on_time_for_the_first_need() -> Result<(), Plan
 }
 
 #[test]
-fn shortened_poq_window_falls_back_when_the_resized_lot_misses_a_cutoff() -> Result<(), PlanError> {
+fn row_146_shortened_poq_window_falls_back_when_the_resized_lot_misses_a_cutoff()
+-> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("pump");
     let bom = b.bom(&item);
@@ -705,13 +710,15 @@ fn shortened_poq_window_falls_back_when_the_resized_lot_misses_a_cutoff() -> Res
 }
 
 #[test]
-fn shortened_poq_window_checks_the_first_need_after_merging_splits() -> Result<(), PlanError> {
+fn row_147_shortened_poq_window_checks_the_first_need_after_merging_splits() -> Result<(), PlanError>
+{
     // Removing D3 changes two lots of 6 to one of 9.
     check_first_need_cutoff(2)
 }
 
 #[test]
-fn shortened_poq_window_checks_the_first_need_with_unchanged_lots() -> Result<(), PlanError> {
+fn row_147_shortened_poq_window_checks_the_first_need_with_unchanged_lots() -> Result<(), PlanError>
+{
     // Removing D3 leaves a lot of 9 because the order multiple is 3.
     check_first_need_cutoff(1)
 }
@@ -859,7 +866,7 @@ proptest! {
     })]
 
     #[test]
-    fn planned_purchases_prevent_new_orders_on_the_next_run(
+    fn row_155_planned_purchases_prevent_new_orders_on_the_next_run(
         sources in prop::collection::vec(buy_source(), 1..=3),
         sizing in prop_oneof![
             Just((LotSizingRule::L4l, None, None)),

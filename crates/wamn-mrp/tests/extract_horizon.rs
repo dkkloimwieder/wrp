@@ -458,7 +458,7 @@ async fn expiring_purchase(f: &Fixture, item: uuid::Uuid) -> sqlx::Result<uuid::
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn gap_keeps_the_sale_that_needs_an_early_purchase(pool: PgPool) -> TestResult {
+async fn row_156_gap_keeps_the_sale_that_needs_an_early_purchase(pool: PgPool) -> TestResult {
     let f = receiving(&pool, 127).await?;
     let item = f.item("gear").await?;
     let first = expiring_purchase(&f, item).await?;
@@ -482,7 +482,9 @@ async fn gap_keeps_the_sale_that_needs_an_early_purchase(pool: PgPool) -> TestRe
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn last_source_ending_early_warns_without_extending_the_horizon(pool: PgPool) -> TestResult {
+async fn row_157_last_source_ending_early_warns_without_extending_the_horizon(
+    pool: PgPool,
+) -> TestResult {
     let f = receiving(&pool, 127).await?;
     let item = f.item("gear").await?;
     expiring_purchase(&f, item).await?;
@@ -499,7 +501,7 @@ async fn last_source_ending_early_warns_without_extending_the_horizon(pool: PgPo
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn dropped_sale_warns_when_estimated_make_release_is_inside_display(
+async fn row_158_dropped_sale_warns_when_estimated_make_release_is_inside_display(
     pool: PgPool,
 ) -> TestResult {
     let f = receiving(&pool, 127).await?;
@@ -522,7 +524,9 @@ async fn dropped_sale_warns_when_estimated_make_release_is_inside_display(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn one_source_through_the_calculation_end_preserves_the_plan(pool: PgPool) -> TestResult {
+async fn row_159_one_source_through_the_calculation_end_preserves_the_plan(
+    pool: PgPool,
+) -> TestResult {
     let f = receiving(&pool, 127).await?;
     let item = f.item("gear").await?;
     let source = f.buy(item, 1).await?;
@@ -585,7 +589,9 @@ async fn daily_make(f: &Fixture, item: uuid::Uuid) -> sqlx::Result<()> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn dropped_forecast_and_work_input_warn_on_the_display_boundary(pool: PgPool) -> TestResult {
+async fn row_160_dropped_forecast_and_work_input_warn_on_the_display_boundary(
+    pool: PgPool,
+) -> TestResult {
     let f = receiving(&pool, 127).await?;
     let item = f.item("gear").await?;
     daily_make(&f, item).await?;
@@ -612,7 +618,9 @@ async fn dropped_forecast_and_work_input_warn_on_the_display_boundary(pool: PgPo
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn forecast_matching_keeps_the_future_sale_release_warning(pool: PgPool) -> TestResult {
+async fn row_161_forecast_matching_keeps_the_future_sale_release_warning(
+    pool: PgPool,
+) -> TestResult {
     let f = receiving(&pool, 127).await?;
     let item = f.item("gear").await?;
     daily_make(&f, item).await?;
@@ -631,7 +639,7 @@ async fn forecast_matching_keeps_the_future_sale_release_warning(pool: PgPool) -
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn unconsumed_future_forecast_warns_inside_the_lookback(pool: PgPool) -> TestResult {
+async fn row_161_unconsumed_future_forecast_warns_inside_the_lookback(pool: PgPool) -> TestResult {
     let f = receiving(&pool, 127).await?;
     let item = f.item("gear").await?;
     daily_make(&f, item).await?;
@@ -675,24 +683,26 @@ async fn fenced_gap(pool: &PgPool, last: i32, expected: i32) -> TestResult {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn fence_does_not_extend_the_gap_threshold(pool: PgPool) -> TestResult {
+async fn row_162_fence_does_not_extend_the_gap_threshold(pool: PgPool) -> TestResult {
     fenced_gap(&pool, 8, 11).await
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn gap_starting_at_the_lead_time_threshold_extends_the_horizon(pool: PgPool) -> TestResult {
+async fn row_162_gap_starting_at_the_lead_time_threshold_extends_the_horizon(
+    pool: PgPool,
+) -> TestResult {
     fenced_gap(&pool, 5, 20).await
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn gap_starting_one_day_after_the_threshold_keeps_the_fenced_horizon(
+async fn row_162_gap_starting_one_day_after_the_threshold_keeps_the_fenced_horizon(
     pool: PgPool,
 ) -> TestResult {
     fenced_gap(&pool, 6, 11).await
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn phantom_coverage_ends_with_its_last_make_source(pool: PgPool) -> TestResult {
+async fn row_163_phantom_coverage_ends_with_its_last_make_source(pool: PgPool) -> TestResult {
     let f = receiving(&pool, 127).await?;
     let item = f.item("kit").await?;
     f.policy(
@@ -721,7 +731,7 @@ async fn phantom_coverage_ends_with_its_last_make_source(pool: PgPool) -> TestRe
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn retained_input_order_is_independent_of_make_estimates(pool: PgPool) -> TestResult {
+async fn row_164_retained_input_order_is_independent_of_make_estimates(pool: PgPool) -> TestResult {
     let f = receiving(&pool, 127).await?;
     let pump = f.item("pump").await?;
     f.buy(pump, 1).await?;
@@ -762,7 +772,9 @@ async fn retained_input_order_is_independent_of_make_estimates(pool: PgPool) -> 
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn continuous_coverage_only_schedules_the_fenced_transfer(pool: PgPool) -> TestResult {
+async fn row_165_continuous_coverage_only_schedules_the_fenced_transfer(
+    pool: PgPool,
+) -> TestResult {
     let dest = receiving(&pool, 2).await?;
     let item = monday_dispatch(&dest).await?;
     dest.buy(item, 1).await?;
@@ -790,7 +802,9 @@ async fn continuous_coverage_only_schedules_the_fenced_transfer(pool: PgPool) ->
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn phantom_gap_extends_to_the_next_make_and_uses_the_earlier_bom(pool: PgPool) -> TestResult {
+async fn row_166_phantom_gap_extends_to_the_next_make_and_uses_the_earlier_bom(
+    pool: PgPool,
+) -> TestResult {
     let f = receiving(&pool, 127).await?;
     let kit = f.item("kit").await?;
     f.policy(
@@ -837,7 +851,7 @@ async fn phantom_gap_extends_to_the_next_make_and_uses_the_earlier_bom(pool: PgP
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn phantom_forecast_outside_the_consumption_window_skips_unit_validation(
+async fn row_167_phantom_forecast_outside_the_consumption_window_skips_unit_validation(
     pool: PgPool,
 ) -> TestResult {
     let mut f = receiving(&pool, 127).await?;

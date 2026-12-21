@@ -126,7 +126,7 @@ impl<'a> CalendarIndex<'a> {
         })
     }
 
-    /// Resolve the lead for an open shortage or a sized order on a validated source.
+    /// Resolve the lead time for a legal lot or a demand quantity for a horizon warning.
     ///
     /// # Errors
     ///

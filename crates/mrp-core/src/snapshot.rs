@@ -123,7 +123,7 @@ pub enum LotSizingRule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SafetyStockPolicy {
-    /// Refill at the earliest attainable date without flagging customer shortages.
+    /// Refill the floor without reporting the dip as a shortage.
     Soft,
     /// Treat the dip as a shortage on its date.
     Hard,

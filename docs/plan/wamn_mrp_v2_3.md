@@ -78,9 +78,30 @@ Build in-memory PlanningSnapshot     -> Result<PlanningResult,            Assign
    * Apply each route's lead time, calendars, processing and release fence. Take the latest
      result for each bound across the node's sources. At each POQ node, extend both bounds
      by `W - 1` calendar days for a window of `W` days.
+   * At each node that needs a route, merge overlapping or consecutive active source periods.
+     Include future sources beyond the current horizon when you find gaps between periods.
+     For a gap, schedule each source in the current interval forward from `display_horizon_date`.
+     Use each source's calendar and `lead_time_days`. Exclude the fence, component delays and goods processing.
+     The latest receipt date sets the limit for the start of a gap.
+     For a phantom, count only make sources and use the display date itself as the limit.
+     If the gap starts on or before this limit, extend the first bound through the next source's effective date.
+     Section 4.3 determines the source and schedule for demand in the gap.
    * Take the latest of each bound across all nodes. Include the first delivery bound and
      all dates before the second. If the horizon reaches another source's start date, add it
      and repeat from the same display dates. Stop when no new source enters the interval.
+
+   Extraction adds two types of run warnings without extending the horizon.
+
+   * Check each node in scope that needs a route. For a phantom, check only make sources.
+     If the last active source ends before `calc_horizon_date`, report the item, site and end date.
+   * At nodes that replenish stock, check positive demand beyond `calc_horizon_date`.
+     Use each active make source with a routing estimate.
+     Check sales lines, sales releases and forecast buckets, including those that only affect forecast matching.
+     Also check work order inputs with a known open quantity, transfer dispatch requirements and firm planned order lines.
+     Skip any demand whose `enables_supply` identifies an order in `snapshot.retained_orders`.
+     Estimate the required release for the demand quantity with each source's calendar and goods processing days.
+     If the earliest release falls on or before `display_horizon_date`, issue one warning for that demand.
+     Name the demand type and ID, item, site and estimated release date.
 
    Retain distant open receipts for inspection and honor reservations and required dependencies.
    Suppress excess advice for unused balances beyond `calc_horizon_date`. For eligible receipts through
@@ -635,6 +656,12 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
      to get `received_qty`. For the residual line, set `received_qty` to the part of
      `purchase_order_line.received_quantity` left after all release assignments.
    * Attribute cumulative sales fulfillment once to closed releases first, then open releases, in schedule order within each group, then to the line remainder.
+   * For forecast consumption, use the release date for each release.
+     For the line remainder, use `promised_at`, then `requested_at` if the promise date is missing.
+     If both dates are missing, use `snapshot_date` for the open quantity.
+     Use that date for fulfilled units only if the header and line are open and the line has no releases.
+     A release of any status prevents this fallback for fulfilled units.
+     Closed undated lines without releases consume no forecast.
    * Split open transfers into `transfer_in_transit` (`fulfilled_quantity - received_quantity`, no origin dependency) and `transfer_awaiting_dispatch` (`quantity - fulfilled_quantity`, linked to the origin dispatch requirement at `src_site` via `EnabledSupply::TransferAwaitingDispatch(tol.id)`).
    * For the leg awaiting dispatch, set `received_qty` to `transfer_order_line.fulfilled_quantity`
      in base units. This counts all units the origin has dispatched.
@@ -698,17 +725,19 @@ none, take the first later day with a valid source. Schedule for that day. The u
 calendars and fence still apply. The order can arrive early or late. Always measure
 lateness against the original need date.
 
-**Source for a new order.** Choose once per need for the quantity still to cover.
+**Source for a new order.** Choose a source for the quantity still to cover.
+Only the POQ rule in step 4 can require a second choice.
 For each source valid on the chosen day, size the lots with its own minimum, maximum and multiple.
 For POQ, use the period and the source lists to size each candidate before checking
 receipt cutoffs. Use `Replenishment::schedule` for each lot with its own quantity,
 lead time and calendars. The source's available date is the latest `available_date`
 of its lots.
 
-For a shortage or safety stock refill, a source is on time if every lot's
-unfenced `required_release_date` falls on or
-after `snapshot_date + planning_time_fence_days`. This is the first day on which
-`Route::schedule_release` permits a new release. Use `choose` to compare sources.
+For a shortage, a source is on time if every lot's `required_release_date` falls on or
+after `snapshot_date + planning_time_fence_days`. Use the required dates before the fence moves any release.
+A safety stock refill must also have its latest available date on or before the refill day.
+Use the original refill day even when a gap changes the schedule date.
+Use `choose` to compare sources.
 
 | Candidates to compare | First | Then | Last |
 | :--- | :--- | :--- | :--- |
@@ -729,9 +758,8 @@ An ROP lot has no need date. Apply the date and gap rules to `snapshot_date`.
 Compare all sources for that day by priority, then available date, then source ID.
 Skip the on-time check. The fence still applies to release.
 
-For a safety stock refill on `snapshot_date`, stock is already below the floor.
-If no source is on time, take the earliest available date. A later refill uses
-the same on-time check and the same ranking on its refill day.
+The same refill rules apply on `snapshot_date` and on later days.
+For example, a release on Day 0 with availability on D2 misses a Day 0 refill even without a fence.
 
 1. **Phantom expansion.** For each need, apply the same date and gap rules to make sources
    only. Choose the lowest priority number, then the lowest source ID. Ignore timing.
@@ -750,9 +778,12 @@ the same on-time check and the same ranking on its refill day.
    transfer dispatches. Include their planned descendants. For each retained need, first assign
    dependable unreserved receipts after the cutoff and available by its need date. Then draw from
    the ordinary queue, including free stock. Eligible receipts include purchase receipts, firm
-   planned purchase orders and goods in transit. Firm planned orders for production or transfer,
-   open work orders and transfers awaiting dispatch qualify only after extraction loads all their
-   outstanding inputs. Work order input lines, firm planned order lines and dispatch requirements at
+   planned purchase orders and goods in transit.
+   For work orders and transfers awaiting dispatch, verify that the snapshot includes all outstanding inputs.
+   Apply the same check to firm planned orders for production or transfer.
+   Insert each verified supplying order into `snapshot.retained_orders`, even if it has no outstanding inputs.
+   The planner excludes these receipts after the cutoff if the set lacks the supplying order.
+   Work order input lines, firm planned order lines and dispatch requirements at
    the origin site become retained needs. Apply the same rule to those needs at each level. At a
    node with no retained need, the planner excludes these receipts after the cutoff. Exclude these
    later receipts from ordinary matching, safety stock and ROP.
@@ -790,10 +821,18 @@ the same on-time check and the same ranking on its refill day.
      When the need date passes the last usable day, drop the line from the queue.
      Keep its unused balance for reporting.
    * Consume free stock and on-time receipts (`supply.day <= need_date` and `!supply_uncertain`) in stable order until `remaining == 0`.
-   * If any quantity remains, compute `attainable_day` once for that quantity (`+∞` for `none`/`rop`).
-     For MRP, use `sources_for` on the need date and apply the same scheduling rule for gaps.
-     Schedule the open quantity with every candidate before lot sizing. Take the earliest
-     available date regardless of priority. Keep it fixed as late receipts reduce the need.
+   * **Receipt cutoff.** Methods `none` and `rop` have no cutoff for late receipts.
+     For MRP, set `attainable_day` once per need or refill after counting supply through its day.
+     Use the open quantity or the remaining gap below the floor. Exclude later needs.
+     Apply `sources_for` and the gap rule for the need date or refill day.
+     Size legal lots separately for each valid source under section 4.1.
+     * For `l4l` and `poq`, take the smaller of the open quantity and the source's effective maximum.
+       With no maximum, take the open quantity. Size one lot with the source's minimum and multiple.
+       One lot of 10 can take longer than two lots of 6.
+     * For `foq`, split the fixed quantity and repeat the complete split until the lots cover the open quantity.
+     * Schedule each lot with its own lead time, calendars, fence and goods processing days.
+       Take the latest available date for each source. The earliest of these dates sets the cutoff, regardless of priority.
+       Keep it fixed as late receipts reduce the need or refill gap. Hard reservations keep their assignments.
    * While `remaining > 0`:
      * Peek at the earliest remaining dated future supply `s` (`s.day > need_date` and `!supply_uncertain`).
      * **If `s.day <= attainable_day`:** Match `take = min(remaining, s.qty)` as late coverage, decrement both, and repeat.
@@ -806,39 +845,54 @@ the same on-time check and the same ranking on its refill day.
      The period ends at $e = t + W$. For each candidate, take needs in netting order.
      Call `sources_for` on each following need date. Stop before the first need whose
      list excludes the candidate. Size and schedule each candidate over its window.
-     Choose the source once.
+     Choose the source for the first need or refill that triggers the window.
 
      Check the window again for the chosen source only. Use the latest available date
-     of its splits from the choice. A lot on time for its first need passes the date
-     check for every later need. If the lot arrives after a need date, count existing
-     free supply through that date in netting order. For any quantity still open,
+     of its splits from the choice. Skip the cutoff check if the lots are available by the later need's date.
+     Otherwise, count existing free supply
+     through the need date in netting order. For any quantity still open,
      call `attainable_day` as in `consume`. Keep the need if the lot arrives on the
      cutoff day or earlier. Stop before the first need whose cutoff the lot misses.
      Keep the needs that already joined, including earlier needs on the same date.
-     If the window shrinks, size and schedule the lots again with the chosen source.
-     Do not repeat the choice or the cutoff check.
-     Receipts already matched through the attainable date still reduce the shortage.
-     Apply the same rule to POQ safety stock refills.
+
+     Apply the following checks to both shortages and safety stock refills.
+     The trigger day is the original need date or refill day.
+     The trigger target is the shortage or refill gap after eligible receipts.
+     Reuse the trigger's receipt cutoff. If no cutoff exists, calculate it for the trigger target alone.
+
+     1. If a cutoff shortens the window, size and schedule the shorter window on the same source.
+        Compare the latest available date with every cutoff in the shorter window, including the trigger's cutoff.
+        Check even when rounding leaves the lots unchanged.
+        If the date exceeds any cutoff, size and schedule once more on the same source for the trigger alone.
+        Keep the floor for a shortage. A refill target already accounts for the floor.
+     2. Check the final lots even if the window stays the same.
+        Compare their latest available date with the trigger's cutoff and the trigger day.
+        Keep the current choice unless the latest available date falls after both dates.
+        If it falls after both dates, size and schedule every valid source for the trigger target alone.
+        Omit later needs and do not add the floor. Choose again from these lots with the same ranking.
+        Stop after this choice.
+
+     Net later needs in the usual order.
      Count each receipt once. POQ refill sizing counts stock usable on the check day.
      It misses the loss of unused stock when a lot expires later in the window. This is a known limit.
    * For example, A takes 15 days and stays valid throughout. B starts on D10 and takes one day.
      Demand is 2 units on D8 and 3 on D12. The five-day POQ window starts on D8.
      B can deliver on D12, so the cutoff for the second need is D12. A arrives on D15.
      Stop before D12. Order 2 from A for D15 and 3 from B for D12, for a total of 5.
-   * **Known limit.** The POQ window counts only existing supply. When lead time
-     depends on quantity, `consume` can use an earlier split of the new lot or
-     another new lot before it computes the cutoff. A smaller open quantity can
-     give `consume` an earlier cutoff than the window used. The planner can then
-     order a second lot. With fixed lead times the cutoff dates agree.
+   * **Known limit.** A make source can take longer for larger quantities.
+     A small lot for a later need can arrive first. An earlier, larger need can take that lot.
+     The next run can then plan the small lot again.
    * Schedule each new make lot with its own quantity, including ROP and safety stock lots.
      Lots for one need can have different release and availability dates.
      Assign the new lots through the latest new availability date until they cover the full shortage.
      Keep the earlier cutoff for existing receipts. Return each lot's surplus to the ordered supply
      queue on that lot's availability date.
    * **Phase 2 Safety Stock, Forecast Consumption & ROP (`'common'` pool only):**
-     * *Forecast consumption:* Match each eligible actual with date `s` (retained through the
-       consumption window even if shipped early) against forecast buckets within
-       `[s - back, s + fwd]`, backward from `s` first, then forward. Retain sufficient prior history
+     * *Forecast consumption:* Both open and fulfilled units of eligible sales consume forecast.
+       Section 4.2 gives the dates for undated lines.
+       Keep eligible sales through the consumption window even after early shipment.
+       For each sale on date `s`, match forecast buckets within `[s - back, s + fwd]`.
+       Search backward from `s` first, then forward. Retain sufficient prior history
        and include sales and buckets through `calc_horizon_date + forecast_consume_back_days` for
        stable matching. Only positive residual common-pool buckets from
        `snapshot_date - forecast_consume_back_days` through `calc_horizon_date` enter planning. Keep
@@ -852,9 +906,8 @@ the same on-time check and the same ranking on its refill day.
        and the check falls on or before `calc_horizon_date`. In `refill`, skip any lot
        whose last usable day falls before the day under review.
        Count dependable free receipts and pending refills once through the attainable refill date.
-       To set the cutoff, count supply through the refill day first. Look up the sources for
-       that day. Schedule the remaining gap with each source before lot sizing and take the
-       earliest available date. Keep the cutoff fixed as later receipts reduce the gap.
+       Apply the receipt cutoff rule above to the gap after supply through the refill day.
+       Choose a source for any gap that remains after receipts through the cutoff.
        Method `none` is exempt from floor reports.
 5. **Explosion:**
    * Use each order's own source. A make lot uses its source's BOM and a transfer lot uses
@@ -1183,6 +1236,36 @@ the same on-time check and the same ranking on its refill day.
 | 138. Add 1 on D9 to row 137. Set the lead for A to 8, 12 and 13 days in turn. `row_138_poq_keeps_later_needs_through_the_cutoff` | Order one lot of 6 from A on time for D8. Keep all 6 if A arrives on the D12 cutoff. If A arrives on D13, keep only the 3 units for D8 and D9 in that lot. |
 | 139. Five-day POQ refill. Stock is 1 and the floor is 3. Demand is 5 on D4. A takes 5 days. B starts on D3 and takes one day per unit. `row_139_poq_refill_checks_only_the_quantity_left_after_stock` | Stock leaves 4 units open. B can make 4 by D4. Order only the 2 missing units from A for the D5 refill. |
 | 140. Five-day POQ on a daily calendar. One make source takes one day per unit with no fixed lead. The minimum is 6 and the maximum is 10. Demand is 10 on D8 and 2 on D9. `row_140_poq_keeps_both_splits_on_time_for_the_first_need` | Split 12 into two lots of 6. Both are available on D8. Keep both needs in the window. |
+| 141. Make 10 units per day with a minimum of 100. Compare two sales of 1 on D1 with one sale of 2. `row_141_two_sales_share_one_late_minimum_lot` and `row_141_one_sale_of_two_units_needs_one_minimum_lot` | Make one lot of 100 for D10 in each case. Peg each sale to that lot. |
+| 142. Use the make source from row 141. A firm planned work order supplies 100 on D10. A sale needs 1 on D1. `row_142_firm_order_covers_a_sale_on_the_minimum_lot_cutoff` | Use 1 from the firm order on the D10 cutoff. Plan no new lot. |
+| 143. Make 10 units per day with a maximum of 10. Demand is 100 on D1. A PO supplies 100 on D10. `row_143_capped_make_lots_arrive_before_the_late_purchase` | The cutoff is D1. Release ten lots of 10 on D0 for D1. Recommend `cancel` from 100 to 0 on the PO. |
+| 144. FOQ 100, minimum 60, maximum 100. Make 10 per day. Demand is 120 on D1. A PO supplies 120 on D10. `row_144_purchase_on_the_fixed_lot_cutoff_covers_the_whole_sale` | Two fixed lots of 100 set the D10 cutoff. Use all 120 from the PO. Plan no new lot. |
+| 145. Demand is 10 on D1. The minimum make lot of 100 takes six days. The fence ends on D2. Processing takes one day. A PO supplies 10 on D5, D9 or D10. `row_145_purchase_covers_the_shortage_through_the_fenced_minimum_lot_cutoff` | The cutoff is D9. Use the D5 or D9 PO without a new lot. For the D10 PO, make 100 instead. Required release is D-6. Release on D2 for receipt on D8 and availability on D9. All 10 units have late coverage in each case. |
+| 146. Five-day POQ. A makes one per day with lots of 6 to 10. B buys in one day from D3. Demand is 4 on D1, 6 on D2 and 2 on D3. `row_146_shortened_poq_window_falls_back_when_the_resized_lot_misses_a_cutoff` | Removing D3 gives one lot of 10 that misses the D6 cutoff for D2. Fall back to D1 alone. Make two lots of 6 for D6 and buy 2 for D3. |
+| 147. Repeat row 146 with maximum 9 and multiple 3. Demand is 1 on D1, 7 on D2 and 2 or 1 on D3. `row_147_shortened_poq_window_checks_the_first_need_after_merging_splits` and `row_147_shortened_poq_window_checks_the_first_need_with_unchanged_lots` | Check the first cutoff whether the lots merge or stay the same. A lot of 9 misses D6. Make two lots of 6 for D6 and buy the D3 quantity for D3. |
+| 148. Floor 3, no stock and no fence. A has priority 1 and takes 25 days. B has priority 2 and takes two days. `row_148_immediate_refill_uses_the_fastest_source_without_a_fence` | Neither source meets the D0 refill day. Order 3 from B for D2. |
+| 149. Add a PO for 3 on D25 to row 148. Repeat the run on D0 with the planned refill as a PO. `row_149_immediate_refill_makes_the_later_purchase_redundant_on_both_runs` | Order 3 from B for D2 only on the first run. Recommend `cancel` on the D25 PO in both runs. |
+| 150. Add a second two-day source to row 148. Compare priorities 3 and 2. Then give both priority 2 and reverse the sources. `row_150_immediate_refill_breaks_availability_ties_by_priority_then_id` | Choose priority 2 for the refill. With equal priorities, choose the lower source ID. |
+| 151. Floor 11, no stock and a PO for 1 on D1. A makes one per day with lots of 6 to 10. B takes eight days. `row_151_refill_cutoff_allows_one_maximum_lot_after_a_partial_receipt` | One lot of 10 from A gives D10. B sets the D8 cutoff. Order 10 from B for D8. With that PO, the next D0 run gives no new order or advice. |
+| 152. Use the sources and floor from row 148. Stock is 3. A sale needs 2 on D5. `row_152_later_refill_uses_the_source_that_can_restore_stock_on_the_sale_day` | Refill 2 from B for D5. With that PO, the next D0 run gives no new order or advice. |
+| 153. Six-day POQ. Floor 8, no stock and a sale of 2 on D2. Production takes half a day per unit with a minimum of 6. `row_153_poq_purchases_cover_the_floor_and_sale_on_the_next_run` | Replace the planned lots with POs for the same quantities and availability dates. The next D0 run plans no new order. |
+| 154. Five-day POQ. Make one unit per day or buy in three days. Demand is 2 on D1 and 4 on D4. `row_154_poq_compares_sources_again_when_the_window_misses_the_first_cutoff` | Buying 6 gives D3, after D1 and its D2 cutoff. Compare both sources for 2 alone. Make 2 for D2. |
+| 155. Vary one to three buy sources, lot limits, stock floor, fence, sales and POs. Use L4L, POQ or FOQ. `row_155_planned_purchases_prevent_new_orders_on_the_next_run` | Replace every planned order with a PO for the same quantity and availability date. The next run on the same snapshot date plans no new order. |
+| 156. Display ends on D5. A one-day buy source ends on D3. The next starts on D20. A sale needs 1 on D8. `row_156_gap_keeps_the_sale_that_needs_an_early_purchase` | Extend the horizon to D20. Release on D2 from the first source for D3. Issue no warning. |
+| 157. Remove the next source from row 156. `row_157_last_source_ending_early_warns_without_extending_the_horizon` | Keep the D6 horizon. Plan no order for D8. Issue one warning with the item, site and D3 end date. |
+| 158. Display ends on D10. The make source has `lead_time_days = 1` and makes eight per day. Sales need 40 and 8 on D12. `row_158_dropped_sale_warns_when_estimated_make_release_is_inside_display` | Keep the D11 horizon. Exclude both sales. Warn only for the sale of 40. Name the line, item, site and D7 release. |
+| 159. Display ends on D5. One buy source takes one day and ends on D6. Sales need 2 on D6 and 3 on D7. `row_159_one_source_through_the_calculation_end_preserves_the_plan` | Keep the D6 horizon. Release 2 on D5 and peg both units to the D6 sale. Exclude D7. Issue no warning. |
+| 160. Use the source and display dates from row 158. Set `forecast_consume_back_days = 0`. Forecast 16 on D12. A work order needs 24 on D13. `row_160_dropped_forecast_and_work_input_warn_on_the_display_boundary` | Leave `snapshot.demands` empty. Neither demand enters planning. Issue one warning for each demand with estimated release on D10. |
+| 161. Use row 158 with a D12 sale of 40 and a D10 forecast of 1. Repeat with only a D12 forecast of 40 within the lookback. `row_161_forecast_matching_keeps_the_future_sale_release_warning` and `row_161_unconsumed_future_forecast_warns_inside_the_lookback` | Keep the rows for forecast matching. Create no requirements. Warn once for the D12 sale or forecast with estimated release on D7. |
+| 162. Display ends on D5. The fence ends on D10. Both buy sources take one day. The next starts on D20. A sale needs 1 on D15. `row_162_fence_does_not_extend_the_gap_threshold`, `row_162_gap_starting_at_the_lead_time_threshold_extends_the_horizon` and `row_162_gap_starting_one_day_after_the_threshold_keeps_the_fenced_horizon` | A gap from D6 meets the limit. Extend to D20 and keep the sale. For a gap from D7 or D9, keep the D11 horizon and exclude the sale. Issue no warning. |
+| 163. A phantom has a make source through D3 and a buy source throughout. Display ends on D10. A sale needs 40 on D12. `row_163_phantom_coverage_ends_with_its_last_make_source` | Warn only about the last make source. Name the item, site and D3 end date. |
+| 164. A D5 sale reserves a work order with two D12 inputs. Only the first input in UUID order has a make estimate. `row_164_retained_input_order_is_independent_of_make_estimates` | Keep both inputs after the sale in UUID order. |
+| 165. Continuous source coverage. Display ends on D7. The fence ends on D21. The first common transfer day is D378. `row_165_continuous_coverage_only_schedules_the_fenced_transfer` | Calculate the transfer from the fence. Extend to D378 without a warning. |
+| 166. A phantom has make sources through D3 and from D20. Their BOMs need 2 and 3 parts respectively. Display ends on D5. A sale needs 1 on D8. `row_166_phantom_gap_extends_to_the_next_make_and_uses_the_earlier_bom` | Extend to D20. Use the earlier BOM and order 2 parts. Issue no warning. |
+| 167. Display ends on D10. A phantom forecast uses an incompatible unit on D30. Move the forecast to D17. `row_167_phantom_forecast_outside_the_consumption_window_skips_unit_validation` | Skip the D30 forecast without a warning. Reject the unit on D17 inside the consumption window. |
+| 168. An open undated common pool line has 10 units, 4 fulfilled and no releases. Forecast 10 on D0 with a zero-day window. Repeat with the line due on D0. `row_168_undated_open_sale_consumes_forecast_like_a_sale_due_today` | In both cases, consume all 10 forecast units. Create one sales requirement for 6 and no forecast requirement. |
+| 169. Add a closed release for 2 on D-1 to the undated line in row 168. `row_169_undated_sale_with_a_closed_release_consumes_only_open_units_today` | Only the 6 open units consume forecast on D0. Plan 6 sales units and 4 forecast units. |
+| 170. Close the undated line in row 168 without a release. `row_170_undated_closed_sale_leaves_the_snapshot_forecast_intact` | Keep the full forecast of 10. Create no sales requirement. |
 
 Two earlier tests also cover dated sources. `adjacent_dated_routes_are_accepted` accepts a
 change from D90 to D91. `fenced_release_after_expiry_keeps_the_need_date_source` keeps the

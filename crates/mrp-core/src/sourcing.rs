@@ -50,9 +50,9 @@ pub(crate) fn sources_for<'a>(
 pub(crate) enum Timing {
     /// A reorder point lot has no need date.
     Reorder(NaiveDate),
-    /// Every lot can release on time.
+    /// Every required release meets the fence and any refill arrives by its refill day.
     OnTime(NaiveDate),
-    /// At least one lot needs release before the fence.
+    /// A required release precedes the fence or a refill arrives after its refill day.
     Late(NaiveDate),
 }
 

@@ -63,7 +63,7 @@ fn ten_units_per_day(b: SnapshotBuilder) -> PlanningSnapshot {
 }
 
 #[test]
-fn two_sales_share_one_late_minimum_lot() -> Result<(), PlanError> {
+fn row_141_two_sales_share_one_late_minimum_lot() -> Result<(), PlanError> {
     let (mut b, item, _) = assembly();
     b.sale(&item, 1, 1);
     b.sale(&item, 1, 1);
@@ -87,7 +87,7 @@ fn two_sales_share_one_late_minimum_lot() -> Result<(), PlanError> {
 }
 
 #[test]
-fn one_sale_of_two_units_needs_one_minimum_lot() -> Result<(), PlanError> {
+fn row_141_one_sale_of_two_units_needs_one_minimum_lot() -> Result<(), PlanError> {
     let (mut b, item, _) = assembly();
     b.sale(&item, 2, 1);
     let mut s = ten_units_per_day(b);
@@ -104,7 +104,7 @@ fn one_sale_of_two_units_needs_one_minimum_lot() -> Result<(), PlanError> {
 }
 
 #[test]
-fn firm_order_covers_a_sale_on_the_minimum_lot_cutoff() -> Result<(), PlanError> {
+fn row_142_firm_order_covers_a_sale_on_the_minimum_lot_cutoff() -> Result<(), PlanError> {
     let (mut b, item, _) = assembly();
     b.sale(&item, 1, 1);
     let firm = b.firm_planned_order(&item, 100, 10, OrderType::Work);
@@ -120,7 +120,7 @@ fn firm_order_covers_a_sale_on_the_minimum_lot_cutoff() -> Result<(), PlanError>
 }
 
 #[test]
-fn capped_make_lots_arrive_before_the_late_purchase() -> Result<(), PlanError> {
+fn row_143_capped_make_lots_arrive_before_the_late_purchase() -> Result<(), PlanError> {
     let (mut b, item, _) = assembly();
     b.sale(&item, 100, 1);
     let SupplyRef::External { id, .. } = b.po(&item, 100, 10) else {
@@ -147,7 +147,7 @@ fn capped_make_lots_arrive_before_the_late_purchase() -> Result<(), PlanError> {
 }
 
 #[test]
-fn purchase_on_the_fixed_lot_cutoff_covers_the_whole_sale() -> Result<(), PlanError> {
+fn row_144_purchase_on_the_fixed_lot_cutoff_covers_the_whole_sale() -> Result<(), PlanError> {
     let (mut b, item, _) = assembly();
     b.sale(&item, 120, 1);
     let purchase = b.po(&item, 120, 10);
@@ -167,7 +167,8 @@ fn purchase_on_the_fixed_lot_cutoff_covers_the_whole_sale() -> Result<(), PlanEr
 }
 
 #[test]
-fn purchase_covers_the_shortage_through_the_fenced_minimum_lot_cutoff() -> Result<(), PlanError> {
+fn row_145_purchase_covers_the_shortage_through_the_fenced_minimum_lot_cutoff()
+-> Result<(), PlanError> {
     // The minimum lot takes ceil(0.25 + 0.05 * 100) = 6 days. D2 + 6 + 1 = D9.
     for arrival in [5, 9, 10] {
         let (mut b, item, _) = assembly();

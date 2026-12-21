@@ -1023,7 +1023,9 @@ async fn undated_partial_sale(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn undated_open_sale_consumes_forecast_like_a_sale_due_today(pool: PgPool) -> TestResult {
+async fn row_168_undated_open_sale_consumes_forecast_like_a_sale_due_today(
+    pool: PgPool,
+) -> TestResult {
     let (_, line, _) = undated_partial_sale(&pool, "open").await?;
     let undated = plan(&extract(&pool, &options()).await?.snapshot)?;
     sqlx::query("UPDATE sales_order_line SET promised_at = $2 WHERE id = $1")
@@ -1042,7 +1044,7 @@ async fn undated_open_sale_consumes_forecast_like_a_sale_due_today(pool: PgPool)
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn undated_sale_with_a_closed_release_consumes_only_open_units_today(
+async fn row_169_undated_sale_with_a_closed_release_consumes_only_open_units_today(
     pool: PgPool,
 ) -> TestResult {
     let (mut f, line, bucket) = undated_partial_sale(&pool, "open").await?;
@@ -1063,7 +1065,9 @@ async fn undated_sale_with_a_closed_release_consumes_only_open_units_today(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn undated_closed_sale_leaves_the_snapshot_forecast_intact(pool: PgPool) -> TestResult {
+async fn row_170_undated_closed_sale_leaves_the_snapshot_forecast_intact(
+    pool: PgPool,
+) -> TestResult {
     let (_, _, bucket) = undated_partial_sale(&pool, "closed").await?;
     let result = plan(&extract(&pool, &options()).await?.snapshot)?;
     assert_eq!(result.requirements.len(), 1);

@@ -33,14 +33,11 @@ pub(super) struct Routes<'a> {
 type ScheduledLots = Vec<(Decimal, Schedule)>;
 
 // The full need is covered only when the last split is available.
-fn latest_available(lots: &[(Decimal, Schedule)]) -> NaiveDate {
-    assert!(
-        !lots.is_empty(),
-        "a positive order target must produce a lot"
-    );
-    lots.iter().fold(lots[0].1.available_date, |date, (_, s)| {
-        date.max(s.available_date)
-    })
+fn latest_available(lots: &[(Decimal, Schedule)]) -> Result<NaiveDate, PlanError> {
+    lots.iter()
+        .map(|(_, schedule)| schedule.available_date)
+        .max()
+        .ok_or_else(|| error::internal_invariant("a positive order target must produce a lot"))
 }
 
 impl Routes<'_> {
@@ -69,7 +66,7 @@ impl Routes<'_> {
                 let route = &self.by_id[&source.id];
                 let (quantities, _) = route.lots(request, pool, None)?;
                 let lots = route.schedule_lots(request.trigger_type, day, quantities)?;
-                let available = latest_available(&lots);
+                let available = latest_available(&lots)?;
                 candidates.push((source, (lots, available)));
             }
             choose(candidates, |(lots, available)| {
@@ -98,7 +95,7 @@ impl Routes<'_> {
                 if quantities.iter().ne(lots.iter().map(|(qty, _)| qty)) {
                     lots = route.schedule_lots(trigger.trigger_type, day, quantities)?;
                 }
-                if latest_available(&lots) > cutoff {
+                if latest_available(&lots)? > cutoff {
                     let target = qty::checked_add(trigger.target, trigger.floor)?;
                     let quantities = route.split_target(target)?;
                     lots = route.schedule_lots(trigger.trigger_type, day, quantities)?;
@@ -106,7 +103,7 @@ impl Routes<'_> {
             }
         }
         // If the final lots still miss the trigger, compare all sources for its target alone.
-        let available = latest_available(&lots);
+        let available = latest_available(&lots)?;
         if available > first_cutoff && available > trigger.day {
             let (source, (lots, _)) = select(&Trigger {
                 following: &[],
@@ -164,7 +161,7 @@ impl Routes<'_> {
             };
             let quantities = route.split_target(target)?;
             let lots = route.schedule_lots(trigger, day, quantities)?;
-            let available = latest_available(&lots);
+            let available = latest_available(&lots)?;
             if earliest.is_none_or(|date| available < date) {
                 earliest = Some(available);
             }
@@ -816,6 +813,12 @@ mod tests {
         schedule::CalendarIndex,
         validate,
     };
+
+    #[test]
+    fn empty_schedule_reports_an_internal_invariant() {
+        let error = super::latest_available(&[]).expect_err("empty lots must fail");
+        assert!(error.is_internal_invariant());
+    }
 
     fn buy(lead: u32) -> (SnapshotBuilder, PoolNodeKey) {
         let mut b = SnapshotBuilder::default();
