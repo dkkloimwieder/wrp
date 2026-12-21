@@ -20,10 +20,30 @@ use crate::{
     sourcing::source_on,
 };
 
-/// The selected route and legal lot sizes shared by the pools of a node.
+/// Prepare lot limits once per source and share them across this node's pools.
+#[derive(Debug)]
+pub(super) struct Routes<'a> {
+    snapshot: &'a PlanningSnapshot,
+    node: &'a NodeKey,
+    policy: &'a ItemPlanningPolicy,
+    sources: &'a [&'a ItemSource],
+    by_id: BTreeMap<&'a ExtKey, Replenishment<'a>>,
+}
+
+impl Routes<'_> {
+    pub(super) fn on(&self, day: NaiveDate) -> Result<&Replenishment<'_>, PlanError> {
+        let source = source_on(self.sources, self.node, day, self.snapshot)?;
+        Ok(&self.by_id[&source.id])
+    }
+
+    pub(super) fn source(&self, id: &ExtKey) -> &ItemSource {
+        self.by_id[id].source
+    }
+}
+
+/// The selected route and legal lot sizes for one source.
 #[derive(Debug)]
 pub(super) struct Replenishment<'a> {
-    snapshot: &'a PlanningSnapshot,
     source: &'a ItemSource,
     calendars: &'a CalendarIndex<'a>,
     bounds: LotBounds,
@@ -31,35 +51,42 @@ pub(super) struct Replenishment<'a> {
     intercompany: bool,
 }
 
-/// Resolve the route for orders triggered by demand, a reorder point or safety stock.
+/// Prepare routes for orders triggered by demand, a reorder point or safety stock.
 pub(super) fn replenishment<'a>(
     snapshot: &'a PlanningSnapshot,
+    node: &'a NodeKey,
     policy: &'a ItemPlanningPolicy,
-    source: Option<&'a ItemSource>,
+    sources: &'a [&'a ItemSource],
     calendars: &'a CalendarIndex<'a>,
     subsidiaries: &BTreeMap<&ExtKey, &ExtKey>,
-) -> Result<Option<Replenishment<'a>>, PlanError> {
+) -> Result<Option<Routes<'a>>, PlanError> {
     // Engineering holds allow only existing supply, even with an active MRP source.
     if !policy.replenishes_stock() {
         return Ok(None);
     }
-    let Some(source) = source else {
-        return Err(error::internal_invariant(format!(
-            "validated replenishment node has no source: {:?}",
-            policy.item_id
-        )));
-    };
-    let intercompany = source
-        .src_site_location_id
-        .as_ref()
-        .is_some_and(|origin| subsidiaries[origin] != subsidiaries[&source.site_location_id]);
-    Ok(Some(Replenishment {
+    let mut by_id = BTreeMap::new();
+    for &source in sources {
+        let intercompany = source
+            .src_site_location_id
+            .as_ref()
+            .is_some_and(|origin| subsidiaries[origin] != subsidiaries[&source.site_location_id]);
+        by_id.insert(
+            &source.id,
+            Replenishment {
+                source,
+                calendars,
+                bounds: lot_sizing::validate(source)?,
+                policy,
+                intercompany,
+            },
+        );
+    }
+    Ok(Some(Routes {
         snapshot,
-        source,
-        calendars,
-        bounds: lot_sizing::validate(source)?,
+        node,
         policy,
-        intercompany,
+        sources,
+        by_id,
     }))
 }
 
@@ -68,7 +95,7 @@ pub(super) fn run(
     plan: &mut PlanState<'_>,
     pool: &mut PoolState<'_>,
     requirements: Range<usize>,
-    route: Option<&Replenishment<'_>>,
+    routes: Option<&Routes<'_>>,
     floor: Option<&PoolNodeKey>,
 ) -> Result<(), PlanError> {
     // Match the separate queue after hard reservations. The ordinary queue
@@ -89,8 +116,8 @@ pub(super) fn run(
         }
     }
     // ROP alone controls orders at a reorder-point node, even with a hard floor.
-    let route = route.filter(|r| r.policy.mrp_enabled());
-    let refill = route.zip(floor);
+    let routes = routes.filter(|r| r.policy.mrp_enabled());
+    let refill = routes.zip(floor);
     // Snapshot and requirement days always need a check. Other days depend
     // on the balances left in the expiring lots after earlier needs.
     let mut refill_days = BTreeMap::new();
@@ -113,13 +140,15 @@ pub(super) fn run(
     for i in requirements.clone() {
         let date = plan.result.requirements[i].need_date;
         // Give all requirements due through that day first claim on the free stock.
-        if let Some((route, node)) = refill {
+        if let Some((routes, node)) = refill {
             while let Some(entry) = refill_days.first_entry()
                 && *entry.key() < date
             {
                 let (day, lots) = entry.remove_entry();
                 if refill_due(pool, &lots) {
-                    route.refill(plan, pool, node, day, i..requirements.end)?;
+                    routes
+                        .on(day)?
+                        .refill(plan, pool, node, day, i..requirements.end)?;
                 }
             }
             refill_days.insert(date.max(plan.snapshot_date), Vec::new());
@@ -135,6 +164,7 @@ pub(super) fn run(
         if need.open.is_zero() {
             continue;
         }
+        let route = routes.map(|routes| routes.on(date)).transpose()?;
         need.consume(pool, SupplyPass::Free(route))?;
         if !need.open.is_zero()
             && let Some(route) = route
@@ -167,10 +197,16 @@ pub(super) fn run(
         }
         pool.open_qty.insert(requirement.id, need.open);
     }
-    if let Some((route, node)) = refill {
+    if let Some((routes, node)) = refill {
         for (day, lots) in refill_days {
             if refill_due(pool, &lots) {
-                route.refill(plan, pool, node, day, requirements.end..requirements.end)?;
+                routes.on(day)?.refill(
+                    plan,
+                    pool,
+                    node,
+                    day,
+                    requirements.end..requirements.end,
+                )?;
             }
         }
     }
@@ -504,11 +540,7 @@ impl Replenishment<'_> {
         orders: &mut Vec<PlannedOrder>,
     ) -> Result<(), PlanError> {
         // A fence can move the release past expiry without changing the source.
-        let node = NodeKey {
-            item_id: trigger.node.item_id.clone(),
-            site_location_id: trigger.node.site_location_id.clone(),
-        };
-        let source = source_on(&[self.source], &node, trigger.day, self.snapshot)?;
+        let source = self.source;
         let order_type = match source.source_type {
             SourceType::Buy => OrderType::Purchase,
             SourceType::Make => OrderType::Work,
@@ -585,19 +617,22 @@ mod tests {
     ) -> Result<(PoolState<'_>, PlanningResult), PlanError> {
         validate(snapshot)?;
         let calendars = CalendarIndex::new(snapshot)?;
-        let mut plan = PlanState::new(snapshot, &graph::build(snapshot)?, &calendars)?;
+        let graph = graph::build(snapshot)?;
+        let mut plan = PlanState::new(snapshot, &graph, &calendars)?;
         let Some((_, mut pool)) = plan.pending.values_mut().find_map(BTreeMap::pop_first) else {
             unreachable!("fixture needs one pool");
         };
-        let route = replenishment(
+        let sources: Vec<_> = snapshot.sources.iter().collect();
+        let routes = replenishment(
             snapshot,
+            &graph.order[0],
             &snapshot.policies[0],
-            snapshot.sources.first(),
+            &sources,
             &calendars,
             &BTreeMap::new(),
         )?;
         let requirements = plan.prepare_pool(&mut pool, &snapshot.policies[0])?;
-        run(&mut plan, &mut pool, requirements, route.as_ref(), None)?;
+        run(&mut plan, &mut pool, requirements, routes.as_ref(), None)?;
         Ok((pool, plan.result))
     }
 

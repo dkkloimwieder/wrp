@@ -7,19 +7,21 @@ use super::{
     explode::{self, ComponentParent},
     state::PoolState,
 };
-use crate::PlanError;
+use crate::{ItemSource, PlanError};
 
 /// Expand one level now. Nested phantoms expand in their own graph turn.
-pub(super) fn expand(
+pub(super) fn expand<'a>(
     plan: &mut PlanState<'_>,
     pool: &PoolState<'_>,
     requirements: Range<usize>,
     catalog: &Catalog<'_>,
+    source: impl Fn(chrono::NaiveDate) -> Result<&'a ItemSource, PlanError>,
 ) -> Result<(), PlanError> {
     for row in &plan.result.requirements[requirements] {
         explode::components(
             &mut plan.pending,
             catalog,
+            source(row.need_date)?,
             ComponentParent {
                 durable_key: &plan.requirement_keys[&row.id],
                 node: &row.node,

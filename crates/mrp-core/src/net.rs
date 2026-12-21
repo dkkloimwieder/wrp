@@ -13,7 +13,6 @@ use crate::{
     graph::{self, SourcingGraph},
     qty,
     schedule::CalendarIndex,
-    sourcing::source_on,
 };
 
 mod actions;
@@ -45,36 +44,25 @@ struct PlanState<'a> {
 #[derive(Debug)]
 struct Catalog<'a> {
     policies: BTreeMap<(&'a ExtKey, &'a ExtKey), &'a ItemPlanningPolicy>,
-    sources: BTreeMap<(&'a ExtKey, &'a ExtKey), &'a ItemSource>,
+    sources: BTreeMap<(&'a ExtKey, &'a ExtKey), Vec<&'a ItemSource>>,
     components: BTreeMap<&'a ExtKey, Vec<&'a BomComponentLine>>,
     common_pool_id: &'a ExtKey,
 }
 
 impl<'a> Catalog<'a> {
-    fn new(snapshot: &'a PlanningSnapshot, graph: &SourcingGraph) -> Result<Self, PlanError> {
+    fn new(snapshot: &'a PlanningSnapshot) -> Self {
         let policies: BTreeMap<_, _> = snapshot
             .policies
             .iter()
             .map(|p| ((&p.item_id, &p.site_location_id), p))
             .collect();
-        let mut candidates = BTreeMap::<_, Vec<_>>::new();
+        let mut sources = BTreeMap::<_, Vec<_>>::new();
         for source in &snapshot.sources {
             if source.active && graph::intersects_horizon(source, snapshot) {
-                candidates
+                sources
                     .entry((&source.item_id, &source.site_location_id))
                     .or_default()
                     .push(source);
-            }
-        }
-        // Until netting resolves each order separately, share the snapshot day's
-        // source with explosion, independent of the input row order.
-        let mut sources = BTreeMap::new();
-        for node in &graph.order {
-            let key = (&node.item_id, &node.site_location_id);
-            if policies.get(&key).is_some_and(|p| p.requires_route()) {
-                let routes = candidates.get(&key).map(Vec::as_slice).unwrap_or_default();
-                let source = source_on(routes, node, snapshot.snapshot_date, snapshot)?;
-                sources.insert((&source.item_id, &source.site_location_id), source);
             }
         }
         let components = snapshot
@@ -95,12 +83,12 @@ impl<'a> Catalog<'a> {
                 (&revision.id, lines)
             })
             .collect();
-        Ok(Self {
+        Self {
             policies,
             sources,
             components,
             common_pool_id: &snapshot.common_pool_id,
-        })
+        }
     }
 }
 
@@ -164,7 +152,7 @@ pub(crate) fn run<'a>(
     calendars: &CalendarIndex<'_>,
 ) -> Result<(PlanningResult, ProjectionInputs<'a>), PlanError> {
     let mut plan = PlanState::new(snapshot, graph, calendars)?;
-    let catalog = Catalog::new(snapshot, graph)?;
+    let catalog = Catalog::new(snapshot);
     let mut safety_floors = Vec::new();
     let mut receipts = Vec::new();
     let subsidiaries: BTreeMap<_, _> = snapshot
@@ -199,13 +187,13 @@ pub(crate) fn run<'a>(
         if pools.is_empty() {
             continue;
         }
-        let route = soft::replenishment(
-            snapshot,
-            policy,
-            catalog.sources.get(&key).copied(),
-            calendars,
-            &subsidiaries,
-        )?;
+        let sources = catalog
+            .sources
+            .get(&key)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let routes =
+            soft::replenishment(snapshot, node, policy, sources, calendars, &subsidiaries)?;
         for (pool_id, mut pool) in pools {
             let requirements = plan.prepare_pool(&mut pool, policy)?;
             let first_order = plan.result.planned_orders.len();
@@ -218,12 +206,19 @@ pub(crate) fn run<'a>(
             if policy.requires_engineering_def {
                 hold::run(&mut plan, &mut pool, requirements.clone(), policy.phantom)?;
             } else if policy.phantom {
-                phantom::expand(&mut plan, &pool, requirements.clone(), &catalog)?;
+                phantom::expand(&mut plan, &pool, requirements.clone(), &catalog, |day| {
+                    crate::sourcing::source_on(sources, node, day, snapshot)
+                })?;
             } else {
                 if policy.planning_method == PlanningMethod::Rop
-                    && let (Some(route), Some(node)) = (&route, &common)
+                    && let (Some(routes), Some(node)) = (&routes, &common)
                 {
-                    route.reorder(&mut plan, &mut pool, requirements.clone(), node)?;
+                    routes.on(snapshot.snapshot_date)?.reorder(
+                        &mut plan,
+                        &mut pool,
+                        requirements.clone(),
+                        node,
+                    )?;
                 }
                 let floor = common
                     .as_ref()
@@ -232,11 +227,20 @@ pub(crate) fn run<'a>(
                     &mut plan,
                     &mut pool,
                     requirements.clone(),
-                    route.as_ref(),
+                    routes.as_ref(),
                     floor,
                 )?;
-                let new_orders = first_order..plan.result.planned_orders.len();
-                explode::run(&mut plan, &pool, new_orders, &catalog, &graph.nodes[node])?;
+                if let Some(routes) = &routes {
+                    let new_orders = first_order..plan.result.planned_orders.len();
+                    explode::run(
+                        &mut plan,
+                        &pool,
+                        new_orders,
+                        &catalog,
+                        &graph.nodes[node],
+                        routes,
+                    )?;
+                }
             }
             if let Some(node) = common {
                 safety_floors.push(SafetyFloor {

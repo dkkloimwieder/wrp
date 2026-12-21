@@ -7,11 +7,12 @@ use rust_decimal::Decimal;
 
 use super::{
     Catalog, PlanState,
+    soft::Routes,
     state::{DemandRank, PendingDemand, PendingNodes, PoolState, Priority},
 };
 use crate::{
-    DemandOccurrence, DemandRef, EnabledSupply, NodeKey, OrderType, PlanError, PlannedOrder,
-    PoolNodeKey, ReqId, SupplyRef, TriggerType, error, graph::Dependencies, qty,
+    DemandOccurrence, DemandRef, EnabledSupply, ItemSource, NodeKey, OrderType, PlanError,
+    PlannedOrder, PoolNodeKey, ReqId, SupplyRef, TriggerType, error, graph::Dependencies, qty,
 };
 
 /// Expand only orders created by this pool, once per lot regardless of peg count.
@@ -21,6 +22,7 @@ pub(super) fn run(
     new_orders: Range<usize>,
     catalog: &Catalog<'_>,
     dependencies: &Dependencies,
+    routes: &Routes<'_>,
 ) -> Result<(), PlanError> {
     for order in &plan.result.planned_orders[new_orders] {
         let key = &pool.supplies[&SupplyRef::Planned(order.id)].durable_key;
@@ -36,6 +38,7 @@ pub(super) fn run(
                 components(
                     &mut plan.pending,
                     catalog,
+                    routes.source(&order.item_source_id),
                     ComponentParent {
                         durable_key: key,
                         node: &order.node,
@@ -78,11 +81,11 @@ pub(super) struct ComponentParent<'a> {
 pub(super) fn components(
     pending: &mut PendingNodes<'_>,
     catalog: &Catalog<'_>,
+    source: &ItemSource,
     parent: ComponentParent<'_>,
 ) -> Result<(), PlanError> {
     let (priority, rank) = parent.priority;
     let site = &parent.node.site_location_id;
-    let source = catalog.sources[&(&parent.node.item_id, site)];
     let (Some(revision), Some(stock_rate)) = (&source.bom_revision_id, source.parent_stock_rate)
     else {
         return Err(error::internal_invariant(format!(
