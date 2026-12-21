@@ -57,7 +57,7 @@ wamn-mrp simulate --snapshot-at 2026-01-05T11:00:00Z
 The command reads `DATABASE_URL` or accepts `--database-url`. A snapshot captures the planning inputs at one instant. The authoritative run supplies the current published plan.
 
 - `migrate` applies pending database migrations (schema changes).
-- `set-timezone NAME` stores one PostgreSQL timezone name for the database. During an authoritative run, the command fails.
+- `set-timezone NAME` checks the name against `pg_timezone_names` and writes `system_setting.timezone` for MRP and scheduling. The command fails during an authoritative MRP run.
 - `seed-demo` loads two sites and their orders. Use `--snapshot-date` to choose the first planning
   day.
 - `run` plans all sites and attempts to publish the result.
@@ -138,6 +138,8 @@ Use `--mrp-run ID` to include material pegs and advisory orders from MRP.
 
 Continue in the same shell after the [quick start](#quick-start). Use `psql` to update only the scratch database.
 The demo needs run rates, a daily shift and one resource per work center.
+Link the shift to each work center so later MRP runs can estimate production time.
+The scheduler uses each resource's own shift calendar.
 
 ```bash
 export DATABASE_URL="postgres://wamn:wamn@127.0.0.1:55432/${demo:?Run the quick start first}"
@@ -148,6 +150,8 @@ psql "$DATABASE_URL" -X -1 -v ON_ERROR_STOP=1 \
   -c "INSERT INTO shift_calendar (id, code, name) VALUES (uuidv7(), 'DAY', 'Day shift')" \
   -c "INSERT INTO shift_calendar_window (id, shift_calendar_id, weekday, start_time, end_time)
       SELECT uuidv7(), id, generate_series(0, 6), '08:00', '16:00' FROM shift_calendar WHERE code = 'DAY'" \
+  -c "INSERT INTO work_center_shift_calendar (work_center_id, shift_calendar_id)
+      SELECT w.id, c.id FROM work_center w CROSS JOIN shift_calendar c WHERE c.code = 'DAY'" \
   -c "INSERT INTO sched_resource (id, site_location_id, resource_type, work_center_id, code, name, shift_calendar_id)
       SELECT uuidv7(), w.site_location_id, 'work_center', w.id, w.number, w.name, c.id
       FROM work_center w CROSS JOIN shift_calendar c WHERE c.code = 'DAY'"
@@ -206,10 +210,10 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 
 ### Database migrations
 
-- [0001](migrations/0001_wamn_base_standin.sql) creates the base catalog stand-ins and lookup rows for MRP.
+- [0001](migrations/0001_wamn_base_standin.sql) creates the base catalog stand-ins and lookup rows for MRP. It also creates `shift_calendar`, `shift_calendar_window`, `shift_calendar_exception`, `work_center_shift_calendar` and `system_setting`.
 - [0002](migrations/0002_wamn_mrp.sql) creates the MRP tables and protects the output of finished runs.
 - [0003](migrations/0003_sched_base_standin.sql) adds the base catalog stand-ins for employees, equipment and production executions.
-- [0004](migrations/0004_wamn_sched.sql) creates the scheduling tables for resources, calendars, runs and results. It protects the output of finished runs.
+- [0004](migrations/0004_wamn_sched.sql) creates the scheduling tables for resources, runs and results. It protects the output of finished runs.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 The frozen fields on planned orders and firm planned orders must match the order type.
@@ -240,7 +244,7 @@ Firming or converting an order for the first time increments `last_firming_seq`.
 fails, only the authoritative candidate becomes `stale`.
 Otherwise one transaction publishes the candidate, changes the current pointer and marks the previous plan `superseded`.
 
-Day 0 is the local planning date at `snapshot_at`. Admission, extraction and conversion use `mrp_planning_control.planning_timezone`, initially `UTC`. Conversion maps dates to local midnight.
+Day 0 is the local planning date at `snapshot_at`. MRP and scheduling read `system_setting.timezone`, initially `UTC`. Conversion maps dates to local midnight. Each `sched_run` records the zone it used in `planning_timezone`.
 The timezone command requests the same advisory lock in shared mode. Simulations can still run concurrently.
 
 ## Planning behavior
@@ -254,8 +258,9 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Orders. A scheduled release sets a date for part of an order line. Extraction reconciles all releases against the open line total and keeps any remainder on the line.
 - Reservations. A hard allocation reserves supply for specific demand. Even during inspection or a delivery delay, active and unexpired reservations take precedence.
 - Allocation order. Named releases take precedence over parent line claims. Other claims use remaining quantities in schedule order, with goods in transit first for transfers.
-- Netting. Netting subtracts eligible supply from demand in date order. After on-time supply, the engine uses successive late receipts through the earliest attainable new supply date.
+- Netting. Netting subtracts eligible supply from demand in date order. After on-time supply, the engine checks each late receipt against the date it can get new supply for the quantity still to cover.
 - Purchases. The vendor calendar controls lead time (time from release to receipt). If the vendor lacks a calendar, the destination site supplies one.
+- Make lead time. For each lot, add setup time and run time for its quantity across all active BOM operations. Use each work center's weekly shift hours per plant working day. Count overlaps once. Round the total up to whole working days. If the revision has no active operations or any rate is missing, use `lead_time_days`.
 - Production. Each new order creates component demand at its attainable start on the plant calendar. Isolated components retain the parent pool. Other components use the common pool.
 - Existing jobs. The engine reads remaining good output and open operation inputs, including manual lines. It never rebuilds those inputs from the current BOM.
 - Future jobs. From demand inside the calculation horizon, extraction follows matched hard allocations through every work order and transfer awaiting dispatch. It keeps the outstanding inputs and their reservations at each level.
@@ -266,7 +271,7 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Availability. The physical receipt date marks arrival. Stock becomes usable after the destination calendar allows the required processing days.
 - Missing dates. Undated demand uses Day 0. For reservation transfers to stock, the local posting date serves as Day 0. Missing receipt dates stay unknown.
 - Lot sizes. A lot is one order quantity. Lot-for-lot (`l4l`) covers the remaining shortage subject to minimum, maximum and multiple constraints.
-- Splitting. The engine rejects impossible positive lot sizes before netting. It splits large orders into legal lots and reuses surplus on its availability date.
+- Splitting. The engine rejects impossible positive lot sizes before netting. It schedules each lot separately. It covers the shortage through the last new lot and reuses surplus from each lot on its availability date.
 - Components. Gross demand includes a scrap allowance for expected loss. The engine multiplies before division and rounds each final requirement half-up once to six decimal places.
 - Consumption. Actual consumption includes scrap. The planner applies no second allowance to frozen gross inputs.
 - Phantoms. A phantom is a nonstock assembly. Its components inherit its need date and supply link without an intermediate order.
@@ -275,7 +280,7 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Uncertain supply. A missing date or an overdue receipt without a credible revision prevents
   dependable coverage. A hard reservation still blocks replacement, and reserved inspection stock
   triggers `blocked_allocation`.
-- Delay propagation. For existing work orders, the planner measures each input against its scheduled operation need date on the plant calendar. Only the largest delay shifts scheduled completion.
+- Delay propagation. For a planned make order, the planner uses the lead time for that lot's quantity. For existing work orders, the planner measures each input against its scheduled operation need date on the plant calendar. Only the largest delay shifts scheduled completion.
 - Production time. Firm planned work orders and operational work orders need production time even
   without material inputs. The planner adds the known remaining duration to the earliest attainable
   start. It adds receiving time once and respects the later of original and revised availability.
@@ -297,7 +302,7 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Reorder point (ROP). This threshold triggers one common pool decision after hard allocations and before free supply assignment. Inventory position equals free stock plus dependable open supply minus remaining demand due through Day 0.
 - Reorder size. At or below the threshold, `foq` orders one fixed quantity and `min_max` orders the gap to maximum stock. Both apply lot constraints.
 - Safety stock. This reserve targets a minimum free balance in the common pool after demand. Soft policy requests a refill without a shortage, and hard policy also reports the dated shortfall and recovery.
-- Reserve refills. The planner counts dependable receipts through the attainable refill date once. Hard safety stock reports include items on engineering hold.
+- Reserve refills. The planner counts each dependable receipt once. It updates the attainable refill date as the gap shrinks. Hard safety stock reports include items on engineering hold.
 - Time fence. This interval blocks new releases before Day 0 plus the configured calendar days. Existing orders stay in place and lateness still uses the original need date.
 - Reschedule in or out. The engine subtracts processing time from the earliest assigned need,
   including hard reservations, to suggest a receipt date. It leaves assignments and coverage intact.
@@ -405,6 +410,8 @@ DATABASE_URL=postgres://wamn:wamn@127.0.0.1:55432/wamn cargo bench -p wamn-mrp -
 The benchmark applies migrations 0001 through 0004 and loads 500 product families with bulk SQL.
 Each family has three item levels, a purchase order, a work order, ten sales lines and five forecast buckets.
 The depot buys material and sends it to the plant. The two sites use different work calendars.
+The plant works weekdays from 08:00 to 16:00. Each operation takes 25,200 seconds to set up and makes one base unit per hour.
+Lots of two to nine units take two working days, matching the source lead time. One unit fits in one shift.
 For a smaller workload, set `MRP_BENCH_FAMILIES=50` before the command.
 
 After one warm-up run, the benchmark alternates between runs with and without the five statement-level insert guards.
@@ -529,7 +536,7 @@ Keep N small. The page shows every order, and 500 families give about 48,000 bar
 ### Final correction round
 
 1. Output references. Migration 0002 uses `NOT DEFERRABLE` and `RESTRICT` on all output foreign keys that include the run ID. PostgreSQL checks these keys before the statement-level insert guards run. A missing run gives `23503`. An existing run outside the `running` state gives `MR001`.
-2. Production time. A manual or converted work order with zero built quantity and no material consumption counts as unstarted. It keeps the full known production interval. After progress, the planner counts working days from the later of planned start and Day 0 to planned end. Unknown durations stay unknown.
+2. Production time. With both planned dates, a manual or converted work order keeps its full interval until the first build or material issue. After progress, count working days from the later of planned start and Day 0 to planned end. If either date is missing, estimate the remaining duration from open operations and remaining output. Without open operations or with a missing rate, the duration stays unknown.
 3. Material issues. A plant can issue all gross input before it finishes production. The remaining input then equals zero. Record any extra requirement explicitly. The planner never rebuilds existing work order inputs from the BOM or infers consumption from remaining output.
 4. Firming. Default 37 lets a planner firm an order from the published snapshot without rechecking
    live demand. A retry returns the same firm planned order, even after a newer publication.
@@ -572,7 +579,7 @@ The MRP document or an explicit user decision sets these rules.
 | 18b | Remaining quantity | If purchase receipts or sales fulfillment exceed the ordered quantity, extraction sets the remaining line quantity to zero. | quantities, coverage |
 | 19 | Release totals | Named receipts count against their releases first, then unnamed quantities consume closed releases before open ones in schedule order. If another release loses supply for a hard reservation, posting names that release and rolls back the entire receipt. | quantities, dates, allocation |
 | 21 | Nonstock parent | A parent without a stock unit uses its family base unit as the production unit. Its conversion rate is one. | quantities |
-| 22 | Route duration | The cutoff covers the longest supply path across working calendars, handoffs, processing and time fences. Each POQ window of W days adds `W - 1` calendar days to both bounds. | quantities, dates, coverage |
+| 22 | Route duration | The calculation horizon uses `lead_time_days` even when MRP estimates make lead time per lot. The cutoff covers the longest supply path across working calendars, handoffs, processing and time fences. Each POQ window of W days adds `W - 1` calendar days to both bounds. | quantities, dates, coverage |
 | 23 | Phase 2 decisions | The user approved the time fence and advice rules in `wrp-46r.5` and scenarios 18 through 29 in `wrp-46r.7`. Defaults 39 through 47 give the details. | quantities, dates, coverage, allocation, firm planned orders |
 | 24 | Storage precision | Intermediate calculations retain extra precision. If a quantity cannot fit `numeric(18, 6)` exactly, `wamn-mrp` rejects the result and names the column and value. | quantities |
 | 25 | Simulation status | Successful simulations finish as `completed`. Only authoritative candidates that fail the publication conditions get `stale`. | none |
@@ -580,8 +587,8 @@ The MRP document or an explicit user decision sets these rules.
 | 27 | Site approval | Work conversion requires active site approval for the frozen BOM revision and retains the frozen inputs. If approval lapses, the firm planned order stays `firmed` for retry. | firm planned orders, quantities |
 | 28 | Operation assignment | Conversion copies active operations, including optional ones, and assigns unmatched inputs such as phantom leaves to the first active operation. At creation, it reports each fallback with the frozen firm planned order line ID, line number and operation number. | firm planned orders, dates |
 | 29 | Intercompany transfers | For transfers between subsidiaries, conversion creates one transfer order. The firm planned order retains the intercompany flag, and both the catalog and the stand-in omit it from `transfer_order`. | firm planned orders |
-| 30 | Order availability | With zero built quantity and no material consumption, manual and converted orders keep their full known production interval. Firm planned orders keep frozen receiving time. If current processing changes availability at conversion, the command reports the frozen and new dates. | dates, coverage, firm planned orders |
-| 31 | Planning timezone | One database timezone defaults to UTC, and `set-timezone` fails during an authoritative run. After publication, a timezone change affects later reads and conversions of frozen dates. | dates, firm planned orders |
+| 30 | Order availability | Unstarted work orders keep their full planned interval. If either planned date is missing, MRP can estimate the duration when every open operation has a rate. Firm planned orders keep frozen receiving time. If current processing changes availability at conversion, the command reports the frozen and new dates. | dates, coverage, firm planned orders |
+| 31 | Planning timezone | `system_setting.timezone` defaults to UTC. `set-timezone` fails during an authoritative MRP run. After publication, a timezone change affects later reads and conversions of frozen dates. | dates, firm planned orders |
 | 32a | Stable ties | For tied requirements and receipts, the planner sorts existing work, transfer, purchase and firm planned orders by UUIDv7 in creation order. New lots follow in planning sequence. Sales and forecasts keep their business keys. | allocation |
 | 32b | Firm planned order ties | Firming and conversion each assign new IDs, so ties follow the creation time of the new orders. If lots are firmed or converted out of planning sequence, ties can change once at firming and again at conversion. Within a firm planned order, the planner sorts frozen lines by line number. | allocation, firm planned orders |
 | 33 | Boundary dates | Extraction schedules from the display boundary and the next day, carrying both bounds and each POQ extension through parent routes. The cutoff includes the first bound and all dates before the second bound. | dates, quantities |
@@ -595,7 +602,7 @@ The MRP document or an explicit user decision sets these rules.
 | 40 | Forecast window | A sale on `s` consumes `[s - back, s + fwd]` backward from `s`, then forward, nearest first in each direction. Section 5 rows 20 and 21 govern. | quantities, dates |
 | 41 | Residual forecast | Eligible positive residual forecasts in the common pool keep their original dates and ordinary late reporting. Matching history outside the demand window, zero residuals, project forecasts and fulfilled sales create no requirements. | quantities, dates |
 | 42 | Reorder timing | ROP runs once after hard matching and before soft assignment. It adds dependable unreserved receipts through the cutoff to free stock and subtracts remaining demand due through Day 0. It excludes uncertain, undated and later receipts and creates no separate safety refill. | quantities, dates, coverage |
-| 43 | Reserve priority | Dependable free receipts count once through the attainable refill date. Before explosion, each split lot inherits the priority and rank of its first regular peg. At equal dates and priorities, pure reserve lots rank last. | quantities, dates, coverage, allocation |
+| 43 | Reserve priority | Dependable free receipts count once through the attainable refill date. The planner updates that date for the remaining gap. Before explosion, each split lot inherits the priority and rank of its first regular peg. At equal dates and priorities, pure reserve lots rank last. | quantities, dates, coverage, allocation |
 | 44a | Fence and advice | A fence of N calendar days keeps automatic releases on or after Day 0 + N and preserves required dates. Existing supply wins ties, and advice leaves orders, reservations and coverage unchanged. | dates, coverage, allocation, firm planned orders |
 | 44b | Advice details | Without a working receipt date on or after Day 0, the planner omits advice. For purchases and work orders, `reschedule_in` advice asks planners to shorten supply time. Lead time and remaining production duration do not limit these requests. For a transfer awaiting dispatch, the route calendars must allow dispatch, transit and receiving to finish by the need date. Otherwise the planner omits `reschedule_in` advice. Advice respects reservations and leaves netting dates unchanged. Under both soft and hard policies, each `reschedule_out` recommendation must protect the safety stock floor together with all previous recommendations. Only free units count from original availability through the day before the new availability date. | dates, quantities, coverage |
 | 45a | Fulfillment attribution | Extraction attributes cumulative fulfillment once, first to closed releases, then to open releases, then to the line remainder. Each release group uses schedule order. | quantities, dates |
@@ -618,7 +625,7 @@ These differences apply to the local schema. The WAMN module needs an explicit m
 | No. | Default | Behavior | Affects |
 | ---: | --- | --- | --- |
 | 20 | Open status | Four extra `open` flags cover purchase releases, sales releases, work operations and work operation lines. Releases also use `closed`, and cancelled releases carry neither flag. | quantities, coverage, allocation |
-| 36b | Migrations 0001 and 0002 | Migration 0001 names the constraints on release status flags. Migration 0002 uses `completed` for successful simulations and stores `planning_timezone` on planning control. Historical runs keep their dates without a timezone field. | dates, firm planned orders |
+| 36b | Migrations 0001 and 0002 | Migration 0001 names the constraints on release status flags and stores the shared timezone in `system_setting`. Migration 0002 uses `completed` for successful simulations. Historical MRP runs keep their dates without a timezone field. | dates, firm planned orders |
 
 ## WAMN adaptation notes
 
@@ -628,7 +635,7 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 
 ## Known limits
 
-- MRP assumes unlimited capacity, fixed lead times and one effective route. It reports delays without repeating the planning pass.
+- MRP assumes unlimited capacity and one effective route. It estimates make lead times from weekly shifts without reserving capacity. It reports delays without repeating the planning pass.
 - Retention. The engine cannot prune a terminal run with output rows. The guards protect immutable output without a blanket `DELETE` exception.
 - Future work orders. Beyond the cutoff, extraction follows hard allocations from current demand and retains the inputs of eligible production and transfer receipts. Other future reservations still withhold supply. A cancelled allocation cannot hide a required input whose gross quantity rounds to zero.
 - Needs created during planning. A reserved pump needs a motor on D2. Extraction cannot predict the

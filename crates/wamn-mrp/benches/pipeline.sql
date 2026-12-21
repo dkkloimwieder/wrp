@@ -27,6 +27,12 @@ SELECT id, 'WC', 'Assembly', (SELECT id FROM work_center_type WHERE code = 'stan
        (SELECT id FROM work_center_status WHERE code = 'active')
 FROM location WHERE number = 'plant';
 
+INSERT INTO shift_calendar (id, code, name) VALUES (uuidv7(), 'DAY', 'Day shift');
+INSERT INTO shift_calendar_window (id, shift_calendar_id, weekday, start_time, end_time)
+SELECT uuidv7(), id, generate_series(0, 4), '08:00', '16:00' FROM shift_calendar;
+INSERT INTO work_center_shift_calendar (work_center_id, shift_calendar_id)
+SELECT w.id, c.id FROM work_center w CROSS JOIN shift_calendar c;
+
 INSERT INTO unit_of_measure_type (code, name) VALUES ('count', 'Count');
 INSERT INTO unit_of_measure (uom_type_id, code, name, base, conversion_rate)
 SELECT id, 'EA', 'Each', true, 1 FROM unit_of_measure_type;
@@ -64,9 +70,13 @@ INSERT INTO bom_site (bom_id, site_location_id) SELECT recipe, plant FROM assemb
 INSERT INTO bom_revision (id, bom_id, site_location_id, revision, number, status_id)
 SELECT revision, recipe, plant, 'A', code || '-A',
        (SELECT id FROM bom_revision_status WHERE code = 'active') FROM assembly;
-INSERT INTO bom_operation (id, bom_revision_id, line_number, number, type_id, status_id, work_center_id)
+-- Seven hours of setup plus one hour per unit gives the source's two
+-- working days for lots of 2 to 9 units. One unit fits in one shift.
+INSERT INTO bom_operation (id, bom_revision_id, line_number, number, type_id, status_id,
+                           work_center_id, setup_time, run_rate)
 SELECT operation, revision, 1, code, (SELECT id FROM bom_operation_type WHERE code = 'standard'),
-       (SELECT id FROM bom_operation_status WHERE code = 'active'), (SELECT id FROM work_center)
+       (SELECT id FROM bom_operation_status WHERE code = 'active'), (SELECT id FROM work_center),
+       25200, 1
 FROM assembly;
 INSERT INTO bom_operation_line (bom_operation_id, line_number, number, type_id, status_id,
                                 requirement_id, item_id, quantity_per_unit, uom_id)

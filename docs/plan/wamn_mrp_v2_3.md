@@ -34,7 +34,7 @@ Build in-memory PlanningSnapshot     -> Result<PlanningResult,            Assign
   Firming and conversion each assign new IDs, so ties follow the creation time of the new orders.
   If lots are firmed or converted out of planning sequence, ties can change once at firming and again at conversion.
 
-### What an Authoritative Run Promises (Infinite Capacity, Fixed Lead Times)
+### What an Authoritative Run Promises (Infinite Capacity)
 1. **Need:** How much is needed, by whom, in which `demand_pool`, and on which date?
 2. **Coverage:** How much is covered on time vs. late by hard allocations, existing supply, firm
    planned orders, or new planned orders—and how much remains uncovered (unassigned or assigned to
@@ -65,7 +65,8 @@ Build in-memory PlanningSnapshot     -> Result<PlanningResult,            Assign
    The planner keeps customer and work order coverage intact.
 5. **Extended Calculation Horizon (Working-Calendar Aware):** Extend `calc_horizon_date` beyond
    `display_horizon_date` by the maximum cumulative working-day lead time using actual site/vendor
-   calendars. Calculate the longest supply path including receipt handoffs, processing and release
+   calendars. Use `lead_time_days` for this calculation even when a make source has a routing estimate.
+   Calculate the longest supply path including receipt handoffs, processing and release
    fences. Propagate schedules from the display boundary and the following day through every route.
    At each POQ node, extend both bounds by `W - 1` calendar days for a window of `W` days. Include
    the first delivery bound and all dates strictly before the second delivery bound. Retain distant
@@ -78,6 +79,9 @@ Build in-memory PlanningSnapshot     -> Result<PlanningResult,            Assign
 ## 3. `wamn_mrp` Schema (PostgreSQL — Phase 1 & Phase 2 Only)
 
 ### 3.1 Calendars, Policies & Sources
+
+Migration 0001 supplies the core shift calendars, `work_center_shift_calendar` and `system_setting`.
+The single row in `system_setting` sets the time zone for all sites. It defaults to `UTC`.
 
 ```sql
 CREATE TABLE calendar (
@@ -203,9 +207,7 @@ CREATE TABLE mrp_planning_control (
     authoritative_run_id    uuid,
     next_admission_seq      bigint NOT NULL DEFAULT 0,
     published_admission_seq bigint NOT NULL DEFAULT 0,
-    last_firming_seq        bigint NOT NULL DEFAULT 0,
-    -- All sites share the planning timezone.
-    planning_timezone       text NOT NULL DEFAULT 'UTC'
+    last_firming_seq        bigint NOT NULL DEFAULT 0
 );
 
 -- A firm planned order survives deletion of the original run.
@@ -507,19 +509,44 @@ CREATE INDEX mrp_action_run_idx
 ## 4. Functional Semantics & Engine Pipeline
 
 ### 4.1 Scheduling, Calendars & Precision Contract
-* **Single Planning Timezone (POC):** Derive `Day 0` (`snapshot_date`) from `mrp_run.snapshot_at` in
-  one declared planning timezone for POC so dates across sites compare cleanly without timezone
-  ambiguity.
+* **Planning time zone.** MRP and scheduling read `system_setting.timezone`. Convert
+  `mrp_run.snapshot_at` to the local date in that zone to get Day 0 (`snapshot_date`).
+  `wamn-mrp set-timezone` checks the name against `pg_timezone_names` before writing it.
 * **Calendar Precedence & Bounded Search:**
   * `buy`: Vendor calendar (if assigned, else destination site calendar) for procurement `lead_time_days`; destination site calendar for `gr_processing_days`.
-  * `make`: Producing site calendar for both `lead_time_days` and `gr_processing_days`.
+  * `make` uses the producing site calendar for the lot's lead time and `gr_processing_days`.
   * `transfer`: Source site calendar for `dispatch_date`; elapsed/transit days for `lead_time_days`; destination site calendar for `receipt_date` and `gr_processing_days`. For zero-day transfers (`lead_time_days = 0`), search forward for a common working day within a bounded window (e.g., 366 days) and return `PlanError::SchedulingConflict` if sites have disjoint working weeks.
+* **Make lead time.** At each extraction, use the active `bom_operation` rows of the selected
+  BOM revision. Calculate two `Option<Decimal>` fields on `ItemSource` in the snapshot only.
+  Keep at least nine decimal places.
+
+  ```text
+  day_s = weekly seconds of work at the operation's work center / working days per site week
+  lead_time_fixed_days = sum(setup_time / day_s)
+  lead_time_per_unit_days = sum((3600 / run_rate) / day_s)
+  lead days for a lot of q base units = ceil(lead_time_fixed_days + lead_time_per_unit_days * q)
+  ```
+
+  * Count the working days in the producing site's `workday_mask`. For each work center, combine
+    the weekly windows of all active calendars linked through `work_center_shift_calendar`.
+    Count overlaps once, including across the week boundary. A window runs for `duration_s` seconds
+    or until `end_time`. An end at or before the start falls on the next day.
+    Ignore exceptions and daylight saving changes when counting weekly seconds.
+  * Use seconds for `setup_time` and zero for a missing value. The `run_rate` gives base units
+    of the item per hour. Round up once after adding setup and run time for the whole lot.
+  * If the revision has no active operation or any active operation lacks a rate, leave both
+    fields empty and use `lead_time_days`. Buy and transfer sources always use `lead_time_days`.
+    Reject a snapshot with only one field, a negative value or an estimate on a buy or transfer source.
+  * For operations used in an estimate, reject zero, negative or nonfinite rates and negative or
+    nonfinite setup times. Reject a work center with no active shift calendar or zero weekly
+    seconds. Fail the run and name the operation and work center. If the lead in days does not fit in
+    `u32`, fail planning and name the source.
 * **Backward Scheduling, Forward Recovery & Child Need Dates:**
-  * Work backward from `need_date` through `gr_processing_days` $\to$ `receipt_date`, then `lead_time_days` $\to$ `required_release_date`.
+  * Work backward from `need_date` through `gr_processing_days` to `receipt_date`. Subtract the lot's lead time to get `required_release_date`.
   * Define `next_working_day(d)` as **inclusive** when `d` is open.
   * If `required_release_date < snapshot_date`, flag `past_due = true`, emit `past_due_release`, and
-    forward-schedule from `release_date = next_working_day(snapshot_date)` to compute `receipt_date`
-    and `available_date`.
+    schedule forward from `release_date = next_working_day(snapshot_date)`.
+    Use the lot's own lead time to compute `receipt_date` and `available_date`.
   * **Child requirement need dates:** Always **`release_date`** (the attainable production start or transfer dispatch day)—*never* the finished-item `available_date`. Existing work-order inputs use their scheduled operation need date for both netting and delay propagation; downstream consumers use post-processing availability.
 * **Overdue Supply:** An open receipt with `scheduled_date < snapshot_date` and no revised ETA is
   marked `supply_uncertain = true` (`effective_avail_date = NULL` / `Unknown`); it never enters the
@@ -542,7 +569,18 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
    non-nettable/inspection inventory** as undated locked supply (blocks substitution and duplicate
    buying, counted as uncovered for dated coverage with `blocked_allocation`).
 3. **Open Work Orders (Output & Remaining Inputs):** Extract each open `work_order`'s remaining good output `GREATEST(0, wo.quantity - wo.built_quantity)`, fixed dates, and remaining duration (if known). Extract every open `work_order_operation_line` input, including manually added ETO lines, linked directly to `EnabledSupply::WorkOrder(wo.id)`. Never re-explode a BOM for an existing work order.
-   * For both manual and converted work orders, zero built quantity and no consumed material mean unstarted. Preserve the full known production interval for an unstarted order. After recorded progress, count remaining working days from the later of planned start and Day 0 to planned end. Preserve unknown durations.
+   * Read the start from `planned_start_at`. Use `planned_end_at` for the receipt date or
+     `required_completion_at` if the end is missing. A duration estimate supplies neither date.
+   * If both planned dates exist, keep them. For manual and converted orders with no built
+     quantity and no material consumption, keep the full planned interval. After progress,
+     count working days from the later of planned start and Day 0 to planned end.
+   * If either planned date is missing, use only open `work_order_operation` rows.
+     Convert the order's remaining output to each operation's unit. An empty operation unit
+     means the work order unit. Use that quantity as `q` and the rate in that unit per hour.
+     Use `day_s`, setup seconds and the validation rules from section 4.1 for each operation.
+     Reject an incompatible unit. Round up once after adding all operations.
+     `remaining_run_days = ceil(sum((setup_time + q * 3600 / run_rate) / day_s))`.
+     With no open operation or any missing rate, leave the duration unknown.
    * In the line unit, compute `remaining = max(0, expected * (1 + scrap) - consumed)`. Apply `scrap_allowance_rate` once to `expected_quantity` before subtracting actual `consumed_quantity`. Convert the balance to base units, then round half-up once to 6 decimal places.
    * Material can be issued in advance. Once all gross input is issued, remaining input is zero even with unfinished output. If the original gross requirement rounds to a positive base quantity and the remaining balance rounds to zero, treat the input as exhausted. Never infer consumption from remaining output. Record additional requirements explicitly.
    * Reject incompatible units on every retained outstanding input, including required future dependency chains. Identify the work order, operation and input line.
@@ -609,10 +647,21 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
 
    * Consume on-time supplies (`supply.day <= need_date` and `!supply_uncertain`) in stable order until `remaining == 0`.
    * While `remaining > 0`:
-     * Compute `attainable_day` for a new planned order (`+∞` for `none`/`rop`).
+     * Compute `attainable_day` for the quantity still to cover (`+∞` for `none`/`rop`). Recalculate it after each late receipt.
      * Peek at the earliest remaining dated future supply `s` (`s.day > need_date` and `!supply_uncertain`).
      * **If `s.day <= attainable_day`:** Match `take = min(remaining, s.qty)` as late coverage, decrement both, and repeat.
-     * **Else:** Break; if `planning_method = 'mrp'`, compute target quantity (Phase 1: `l4l`; Phase 2: `foq` repetitions of the complete legal split of the fixed quantity until the actual cumulative quantity covers the shortage or `poq` peak cumulative deficit $\max_{k \in [t, t+W)} \max(0, \text{Floor}_k + \sum_{j=t}^k D_j - \text{Open}_t - \sum_{j=t}^k R_j)$ counting each receipt once), apply legal lot splitting, match `remaining` against the new lot(s), and push any lot-sizing surplus back into the ordered supply queue at `attainable_day`.
+     * If no receipt qualifies, stop taking existing receipts.
+   * For `planning_method = 'mrp'`, split the target into legal lots. Phase 1 uses `l4l` for the
+     remaining shortage. Phase 2 also supports `foq` and `poq`. For `foq`, repeat the complete
+     legal split of the fixed quantity until the actual total covers the shortage. For `poq`,
+     use the peak cumulative deficit
+     $\max_{k \in [t, t+W)} \max(0, \text{Floor}_k + \sum_{j=t}^k D_j - \text{Open}_t - \sum_{j=t}^k R_j)$.
+     Count each receipt once.
+   * Schedule each new make lot with its own quantity, including ROP and safety stock lots.
+     Lots for one need can have different release and availability dates.
+     Assign the new lots through the latest new availability date until they cover the full shortage.
+     Keep the earlier cutoff for existing receipts. Return each lot's surplus to the ordered supply
+     queue on that lot's availability date.
    * **Phase 2 Safety Stock, Forecast Consumption & ROP (`'common'` pool only):**
      * *Forecast consumption:* Match each eligible actual with date `s` (retained through the
        consumption window even if shipped early) against forecast buckets within
@@ -623,7 +672,9 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
        their original need dates and ordinary late reporting. Matching-only history, zero residuals
        and fulfilled sales create no requirements.
      * *ROP:* Evaluate **once** from balances after hard matches and *before* any soft assignment: $IP = \text{FreeOnHand} + \text{FreeOpenSupply} - \text{RemainingDueDemand} \le ROP$, sizing via `foq` or `min_max` (`max_stock_qty - IP`) through the lot splitter. Use free opening stock plus dependable eligible unreserved receipts through `calc_horizon_date` less remaining demand due through Day 0. Exclude uncertain, undated and out-of-window receipts. Do not create a separate safety-stock order.
-     * *Safety stock:* Evaluate on free `'common'` balance (never double-ordering alongside ROP; netting pending refills once). Count dependable free receipts once through the attainable refill date. Method `none` is exempt from floor reports.
+     * **Safety stock.** Check the free `'common'` balance. Skip separate refills for ROP.
+       Count dependable free receipts and pending refills once through the attainable refill date.
+       Recalculate that date for the gap still to cover. Method `none` is exempt from floor reports.
 5. **Explosion:**
    * Before explosion, each split lot serving regular demand inherits the priority and rank of its first actual regular peg. Pure reserve lots rank last at equal date and priority.
    * **`make` planned orders:** Explode child requirements from the final lot-sized quantity at
@@ -642,6 +693,7 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
    For planned orders, firm planned orders and transfers awaiting dispatch, use the latest input
    date in the following formula.
    $$\text{projected\_available} = \max\!\Big(\text{fixed\_receipt\_floor},\; \text{add\_gr\_days}\!\big(\text{add\_run\_days}(\max(\text{attainable\_start},\; \max_{i} \text{input}_i.\text{projected\_coverage}),\; \text{remaining\_run\_days}),\; \text{gr\_days}\big)\Big)$$
+   When a component delays a planned make order, schedule forward with the lead time for that order's quantity.
    Use each step's calendar and frozen/extracted timing for historic jobs and firm planned orders.
    Even without material inputs, work orders and firm planned work orders must allow the known
    remaining production interval from the attainable start. Purchases, on-hand stock, and

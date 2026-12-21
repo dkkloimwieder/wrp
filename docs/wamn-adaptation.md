@@ -11,6 +11,7 @@ WAMN replaces the stand-ins in [migration 0001](../migrations/0001_wamn_base_sta
 Keep the MRP tables from [migration 0002](../migrations/0002_wamn_mrp.sql) and the scheduling tables from [migration 0004](../migrations/0004_wamn_sched.sql).
 
 - Master data includes `subsidiary`, `location`, `demand_pool`, `item`, `unit_of_measure_type`, `unit_of_measure`, `vendor`, `customer`, `work_center` and `operation_requirement`.
+- Migration 0001 supplies `shift_calendar`, `shift_calendar_window`, `shift_calendar_exception`, `work_center_shift_calendar` and the single row in `system_setting`.
 - Trade schedules include `purchase_order`, `purchase_order_line`, `purchase_order_line_release`, `sales_order`, `sales_order_line` and `sales_order_line_release`.
 - Movement and stock include `transfer_order`, `transfer_order_line`, `receipt`, `receipt_line`, `inventory`, `allocation` and `allocation_line`.
 - Manufacturing definitions include `bom`, `bom_item`, `bom_site`, `bom_revision`, `bom_operation` and `bom_operation_line`.
@@ -29,6 +30,15 @@ Releases also use `closed`. A cancelled release has neither flag.
 Keep the planning constraints from migration 0002. Planning records require actual sites, including both ends of transfers.
 Planned orders and firm planned orders must match their order type using their own frozen fields.
 Later source edits cannot change those fields.
+
+Attach each work center to one or more shift calendars. Work centers can share a calendar.
+MRP combines weekly windows across active calendars and counts overlaps once.
+It ignores shift exceptions and daylight saving changes for this estimate.
+The scheduler still uses each resource's own `sched_resource.shift_calendar_id` and its exceptions.
+
+For a make source, supply `bom_operation.setup_time` in seconds and `run_rate` in base units per hour.
+An empty setup time means zero. If all active operations have rates, each work center needs positive weekly working time.
+MRP estimates lead time for each lot from its quantity. With no active operations or any missing rate, it uses `lead_time_days`.
 
 ## Replace the posting commands
 
@@ -87,7 +97,8 @@ If you build a `PlanningSnapshot` directly, supply complete period order quantit
 The planner cannot recover rows that the caller omits.
 
 - POQ. A window of W days covers demand and receipts through the first need date plus `W - 1` calendar days.
-- Calculation bounds. Start at the display horizon and the following day. Carry both dates through each route and add `W - 1` calendar days at each POQ level.
+- Make sources. Set both `ItemSource` fields `lead_time_fixed_days` and `lead_time_per_unit_days` or leave both empty. Only make sources accept these estimates. See [section 4.1](plan/wamn_mrp_v2_3.md#41-scheduling-calendars--precision-contract).
+- Calculation bounds. Use `lead_time_days` even for a make source with an estimate. Start at the display horizon and the following day. Carry both dates through each route and add `W - 1` calendar days at each POQ level.
 - Forecast history. A bucket holds a forecast for one date. Include all earlier common pool buckets and eligible sales, including fulfilled sales. Competing sales can link multiple windows.
 - Forecast matching. Default 40 anchors the window on the sale date `s`. Match buckets in `[s - back, s + fwd]` backward from `s` first, then forward.
 - Future dates. Include buckets and sales through `calc_horizon_date + forecast_consume_back_days`. Later sales can consume earlier buckets and prefer nearer ones.
@@ -141,7 +152,8 @@ Lock `mrp_planning_control` first for authoritative admission, publication, firm
 For conversion, lock the firm planned order next.
 Operational postings read the timezone without locking planning control. Use a fixed order for locks on orders, releases, allocations and inventory.
 
-The database stores one planning timezone in `mrp_planning_control.planning_timezone`, initially `UTC`.
+MRP and scheduling read `system_setting.timezone`, initially `UTC`. Each `sched_run` records the zone it used in `planning_timezone`.
+`wamn-mrp set-timezone` checks the name against `pg_timezone_names` and writes `system_setting.timezone`.
 During an authoritative run, `set-timezone` fails because it requests the same advisory lock in shared mode.
 Simulations can run concurrently. After publication, conversion uses the current timezone to map frozen dates to local midnight.
 
@@ -153,9 +165,12 @@ When conversion creates the order, report each fallback with its frozen line ID,
 operation number.
 Retries return the order without repeating the notices.
 
-If both built quantity and material consumption are zero, manual and converted jobs keep their full known production interval.
+With both planned dates, manual and converted jobs keep their full interval until the first build or material issue.
 After recorded progress, count working days from the later of planned start and Day 0 to planned end.
-Preserve unknown durations. Firm planned work orders and operational work orders retain known
+If either planned date is missing, MRP estimates the remaining duration from open operations.
+Convert the remaining output to each operation's unit. If the unit is empty, use the work order unit.
+With no open operations or any missing rate, the duration stays unknown. Keep the original start and receipt dates.
+Firm planned work orders and operational work orders retain known
 production time even without material inputs.
 Firm planned orders keep their frozen receiving time. Operational orders store the physical receipt
 date.
@@ -212,7 +227,7 @@ source records do not exist. It does not perform a purge.
 
 ## Open questions for the WAMN module
 
-- Timezone. Which timezone belongs in `mrp_planning_control.planning_timezone`? A change affects later reads and conversions. Does historical replay require a copy on each run?
+- Timezone. Which timezone belongs in `system_setting.timezone`? A change affects later reads and conversions. Does historical replay require a copy on each MRP run?
 - Locks. Which WAMN commands share the advisory lock key or lock the same operational rows? Which lock order prevents conflicts?
 - Arrival estimates. A revised ETA is an updated physical arrival estimate. The stand-in lacks this column. Which WAMN source can supply a credible `revised_eta` before the planner adds receiving time?
 - Business keys. A durable key preserves business identity across database copies. Firm planned

@@ -39,7 +39,7 @@ into UTC [start_at, end_at) intervals      SchedError>
 
 * **No Cross-Engine Control Lock:** `wamn-sched` coordinates its own authoritative runs via `sched_planning_control`. It never locks `mrp_planning_control` (full cross-command lock alignment across all WAMN writers remains a platform integration prerequisite matching `docs/wamn-adaptation.md`).
 
-* **Single Planning Timezone:** `wamn-sched` always reads `mrp_planning_control.planning_timezone` and snapshots `planning_timezone` onto each `sched_run` for provenance.
+* **Planning time zone.** MRP and scheduling share `system_setting.timezone`. The scheduler records the zone each run used in `sched_run.planning_timezone`.
 
 * **Order sources.** A run can schedule work orders without an MRP run. With an MRP run, it can also schedule firm planned orders and unclaimed planned orders. Both types of planned order are advisory.
 
@@ -137,7 +137,12 @@ into UTC [start_at, end_at) intervals      SchedError>
 
     * **Fixed elapsed duration (8h/8h on DST nights):** `start_time` + `duration_s` (1 to 86400 seconds).
 
-  * `wamn-sched` expands `shift_calendar_window` + `shift_calendar_exception` (applying `downtime > overtime > base shift`) in `mrp_planning_control.planning_timezone` via PostgreSQL `AT TIME ZONE` into sorted, coalesced, non-overlapping UTC availability intervals `[start_at, end_at)` over `[0, horizon_end_at]`, plus pre-expanded `SiteDayTable` entries and `LoadBucketDef` UTC intervals for each local day. The extractor clips each daily bucket to the horizon.
+  * `wamn-sched` reads each resource's own calendar from `sched_resource.shift_calendar_id`.
+    It expands windows and exceptions in `system_setting.timezone` with PostgreSQL `AT TIME ZONE`.
+    Downtime overrides overtime. Both override the base shift.
+    The extractor sorts and merges the UTC intervals `[start_at, end_at)` within the horizon.
+    It builds `SiteDayTable` entries and UTC `LoadBucketDef` intervals for each local day.
+    It clips each daily bucket to the horizon.
 
 * **Self-Contained `apply_lag` & `invert_lag`:**
 
@@ -729,14 +734,10 @@ Rules for these checks:
 
 `sched_run.priority_policy` and `--priority-policy` use `due_date`, `priority_due_date`, `critical_ratio` and `setup_aware_due_date`. The command defaults to `due_date`. Only `setup_aware_due_date` accepts and requires `--lookahead-s`.
 
-```sql
-CREATE TABLE sched_site_policy (
-    site_location_id      uuid PRIMARY KEY,
-    receiving_cutoff_time time NOT NULL DEFAULT '00:00:00',
-    FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
-);
+Migration 0001 creates the following four tables as core data.
+Work centers can share calendars. A work center is open when any of its active calendars is open.
 
--- Shift calendars: wall-clock (end_time, 7h/9h on DST) OR fixed elapsed (duration_s, 8h/8h)
+```sql
 CREATE TABLE shift_calendar (
     id     uuid PRIMARY KEY,
     code   text NOT NULL UNIQUE,
@@ -762,6 +763,22 @@ CREATE TABLE shift_calendar_exception (
     available         boolean NOT NULL, -- Downtime overrides overtime. Both override shifts.
     reason            text,
     CHECK (end_at > start_at)
+);
+
+CREATE TABLE work_center_shift_calendar (
+    work_center_id    uuid NOT NULL REFERENCES work_center(id),
+    shift_calendar_id uuid NOT NULL REFERENCES shift_calendar(id),
+    PRIMARY KEY (work_center_id, shift_calendar_id)
+);
+```
+
+Migration 0004 creates the scheduling tables.
+
+```sql
+CREATE TABLE sched_site_policy (
+    site_location_id      uuid PRIMARY KEY,
+    receiving_cutoff_time time NOT NULL DEFAULT '00:00:00',
+    FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id)
 );
 
 CREATE TABLE sched_resource (

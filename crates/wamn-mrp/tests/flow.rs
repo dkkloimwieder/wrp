@@ -1,5 +1,8 @@
+mod common;
+
 use sqlx::PgPool;
 use wamn_mrp::test_util::flow;
+use wamn_mrp::{ExtractOptions, extract};
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn plan_firm_convert_and_replan_three_families(pool: PgPool) -> Result<(), wamn_mrp::Error> {
@@ -15,5 +18,13 @@ async fn plan_firm_convert_and_replan_three_families(pool: PgPool) -> Result<(),
             report.details
         );
     }
+    let data = extract(&pool, &ExtractOptions::new(common::snapshot_at())).await?;
+    let estimated = data
+        .snapshot
+        .sources
+        .iter()
+        .filter(|s| s.lead_time_fixed_days.is_some() && s.lead_time_per_unit_days.is_some())
+        .count();
+    assert_eq!(estimated, 6, "each family needs two estimated make sources");
     Ok(())
 }
