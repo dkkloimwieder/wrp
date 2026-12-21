@@ -7,7 +7,7 @@ Material requirements planning (MRP) determines what to buy, make or move and on
 ## Status
 
 This proof of concept (POC) implements Phase 1 and Phase 2 of the [MRP document](docs/plan/wamn_mrp_v2_3.md). Phase 3 and WASM fall outside its scope. PostgreSQL tables stand in for the [WAMN base catalog](docs/plan/wamn_schema_v0_101.md).
-The MRP [regression suite](#regression-suite) covers 133 numbered scenarios and the fixes from the first external review and its follow-up.
+The MRP [regression suite](#regression-suite) covers 136 numbered scenarios and the fixes from the first external review and its follow-up.
 Milestone 3 adds [production scheduling](docs/plan/wamn_sched_v0_8.md) with PostgreSQL and the [wamn-sched command](#the-wamn-sched-command).
 
 ## Quick start
@@ -269,10 +269,11 @@ The timezone command requests the same advisory lock in shared mode. Simulations
   In a gap, schedule for the latest earlier day in the period with a valid source.
   If none came earlier, use the first later day with a valid source.
 - New orders. For the quantity still to cover, the planner sizes each source's lots with
-  its own limits and schedules each lot with its own quantity and lead time. A source is
-  on time if every required release falls on or after the first day the time fence allows.
+  its own limits and schedules each lot with its own quantity and lead time.
   The last lot to become available sets the source's available date.
-- Source priority. Among sources on time, the lowest priority number wins, then the
+- Source priority. For shortages and safety stock refills, a source is on time if
+  every required release falls on or after the first day the time fence allows.
+  Among sources on time, the lowest priority number wins, then the
   earliest available date. If all are late, the earliest available date wins, then the
   lowest priority number. The lower source ID breaks a tie. All lots for the need use
   the chosen source, including splits. It sets the vendor, origin or BOM and stays
@@ -353,6 +354,8 @@ The timezone command requests the same advisory lock in shared mode. Simulations
   Receipts already matched through the attainable date still reduce the shortage.
 - Reorder point (ROP). This threshold triggers one common pool decision after hard allocations and before free supply assignment. Inventory position equals free stock plus dependable open supply minus remaining demand due through Day 0.
   Free stock includes all lot lines usable on Day 0. Source selection starts on Day 0.
+  An ROP lot has no need date, so the planner skips the on-time check. The lowest
+  priority number wins, then the earliest available date, then the lowest source ID.
 - Reorder size. At or below the threshold, `foq` orders one fixed quantity and `min_max` orders the gap to maximum stock. Both apply lot constraints.
 - Safety stock. This reserve targets a minimum free balance in the common pool after demand. Soft policy requests a refill without a shortage, and hard policy also reports the dated shortfall and recovery.
 - Reserve refills. The fastest source for the gap on the refill day sets the attainable
@@ -363,8 +366,8 @@ The timezone command requests the same advisory lock in shared mode. Simulations
   Hard safety stock reports a shortage even when a refill restores the floor that day.
 - Time fence. This interval blocks new releases before Day 0 plus the configured calendar days. Existing orders stay in place and lateness still uses the original need date.
   The order keeps its source even if the fence moves release past expiry.
-  With a positive fence, an ROP lot or immediate refill that requires release on Day 0
-  is never on time. If all candidates need that release, the earliest available date wins.
+  With a positive fence, a source that needs release on Day 0 for an immediate
+  safety stock refill is late. If all sources are late, the earliest available date wins.
 - Existing receipts. For date and quantity advice, match active sources on the physical receipt
   date, even outside the calculation period. Use the revised arrival date if present, otherwise
   the fixed receipt date. Match the item, site and route type, then the vendor for purchases,
@@ -398,7 +401,7 @@ These groups cover the first external review and the final corrections.
 - Run control. `publish` covers timezone changes and lock loss. `control` covers snapshot files after an uncertain commit. Four documentation tests in `run.rs` make sure that production callers cannot compile code that bypasses `run()`.
 - Schema. `schema_sites`, `schema_order_types` and `schema_mrp` cover site references, frozen order fields, immediate foreign keys and output insert guards.
 
-The table below covers the first 29 scenarios. [Section 5 of the MRP document](docs/plan/wamn_mrp_v2_3.md#5-phased-delivery-sequence--mandatory-regression-suite) names the tests for receipt advice in rows 30 to 57, lot stock in rows 58 to 85, dated sources in rows 86 to 118 and source priority in rows 119 to 133.
+The table below covers the first 29 scenarios. [Section 5 of the MRP document](docs/plan/wamn_mrp_v2_3.md#5-phased-delivery-sequence--mandatory-regression-suite) names the tests for receipt advice in rows 30 to 57, lot stock in rows 58 to 85, dated sources in rows 86 to 118 and source priority in rows 119 to 136.
 Tests for the first 29 scenarios use `row_NN_` names.
 Each cell names one representative test in [mrp-core](crates/mrp-core/tests/) or [wamn-mrp](crates/wamn-mrp/tests/). A dash means that crate has no named test for the row.
 

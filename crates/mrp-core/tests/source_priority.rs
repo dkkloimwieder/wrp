@@ -1,7 +1,7 @@
 //! Source priority in netting and phantom expansion.
 
 use mrp_core::{
-    DemandRef, LotSizingRule, OrderType, PlanError, PlanningMethod, TriggerType,
+    DemandRef, LotSizingRule, OrderType, PlanError, PlanningMethod, PlanningSnapshot, TriggerType,
     fixture::{SnapshotBuilder, day},
     plan,
 };
@@ -195,6 +195,71 @@ fn reorder_selects_on_snapshot_day() -> Result<(), PlanError> {
     assert_eq!(order.trigger_type, TriggerType::RopTrigger);
     assert_eq!(order.item_source_id, preferred);
     assert_eq!((order.quantity, order.available_date), (5.into(), day(10)));
+    Ok(())
+}
+
+#[test]
+fn row_134_fenced_reorder_uses_the_preferred_source() -> Result<(), PlanError> {
+    let s = fenced_reorder();
+    let orders = plan(&s)?.planned_orders;
+    assert_eq!(orders.len(), 1);
+    let order = &orders[0];
+    assert_eq!(order.trigger_type, TriggerType::RopTrigger);
+    assert_eq!(order.item_source_id, s.sources[0].id);
+    assert_eq!(
+        (order.release_date, order.available_date),
+        (day(7), day(17))
+    );
+    Ok(())
+}
+
+fn fenced_reorder() -> PlanningSnapshot {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 10);
+    b.buy(&item, 2);
+    let mut s = b.build();
+    s.sources[1].priority = 2;
+    let policy = &mut s.policies[0];
+    policy.planning_method = PlanningMethod::Rop;
+    policy.lot_sizing_rule = LotSizingRule::Foq;
+    policy.reorder_point_qty = Some(1.into());
+    policy.fixed_order_qty = Some(3.into());
+    policy.planning_time_fence_days = 7;
+    s
+}
+
+#[test]
+fn row_135_fenced_reorder_breaks_ties_by_availability_then_id() -> Result<(), PlanError> {
+    let mut s = fenced_reorder();
+    s.sources[1].priority = 1;
+    let order = &plan(&s)?.planned_orders[0];
+    assert_eq!(order.item_source_id, s.sources[1].id);
+    assert_eq!(order.available_date, day(9));
+
+    s.sources[0].lead_time_days = 2;
+    let lower = s.sources[0].id.clone().min(s.sources[1].id.clone());
+    s.sources.reverse();
+    assert_eq!(plan(&s)?.planned_orders[0].item_source_id, lower);
+    Ok(())
+}
+
+#[test]
+fn row_136_immediate_refill_uses_the_fastest_source_when_both_are_late() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 10);
+    let backup = b.buy(&item, 2);
+    let mut s = b.build();
+    s.sources[1].priority = 2;
+    s.policies[0].planning_time_fence_days = 7;
+    s.policies[0].safety_stock_qty = 3.into();
+    let orders = plan(&s)?.planned_orders;
+    assert_eq!(orders.len(), 1);
+    let order = &orders[0];
+    assert_eq!(order.trigger_type, TriggerType::SafetyStockRefill);
+    assert_eq!(order.item_source_id, backup);
+    assert_eq!((order.release_date, order.available_date), (day(7), day(9)));
     Ok(())
 }
 

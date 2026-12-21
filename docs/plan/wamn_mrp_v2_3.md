@@ -704,12 +704,14 @@ For POQ, work out each source's window first. Use `Replenishment::schedule` for 
 lot with its own quantity, lead time and calendars. The source's available date is the
 latest `available_date` of its lots.
 
-A source is on time if every lot's unfenced `required_release_date` falls on or
+For a shortage or safety stock refill, a source is on time if every lot's
+unfenced `required_release_date` falls on or
 after `snapshot_date + planning_time_fence_days`. This is the first day on which
 `Route::schedule_release` permits a new release. Use `choose` to compare sources.
 
 | Candidates to compare | First | Then | Last |
 | :--- | :--- | :--- | :--- |
+| All sources for an ROP lot | Lowest priority number | Earliest available date | Lowest source ID |
 | Only the sources on time, if any | Lowest priority number | Earliest available date | Lowest source ID |
 | All sources if none is on time | Earliest available date | Lowest priority number | Lowest source ID |
 
@@ -719,10 +721,16 @@ vendor or origin, intercompany flag and BOM. Keep it even if the fence moves rel
 
 For a reorder or refill, first schedule forward from Day 0 without the fence. If the
 target day is on or before that availability date, use the resulting release date.
-Otherwise schedule backward from the target day. When the unfenced release is Day 0,
-an ROP lot or immediate refill is never on time with a positive planning time fence.
-If this holds for every source, the earliest available date wins. A closed release
+Otherwise schedule backward from the target day. A closed release
 calendar or a gap at the start can move the unfenced release to a later day.
+
+An ROP lot has no need date. Apply the date and gap rules to `snapshot_date`.
+Compare all sources for that day by priority, then available date, then source ID.
+Skip the on-time check. The fence still applies to release.
+
+For a safety stock refill on `snapshot_date`, stock is already below the floor.
+If no source is on time, take the earliest available date. A later refill uses
+the same on-time check and the same ranking on its refill day.
 
 1. **Phantom expansion.** For each need, apply the same date and gap rules to make sources
    only. Choose the lowest priority number, then the lowest source ID. Ignore timing.
@@ -1154,6 +1162,9 @@ calendar or a gap at the start can move the unfenced release to a later day.
 | 131. Insert a source, try priority 0 and extract priority 7. `source_priority_defaults_to_one_and_rejects_zero` and `extraction_reads_source_priority` | Default to 1, reject 0 in the database and read 7 into the snapshot. |
 | 132. Two vendors can supply the same item on both dates. `each_purchase_keeps_its_selected_vendor` | Publish the backup source ID for D5 and the preferred ID for D15. Keep each ID on firming and each vendor on conversion. |
 | 133. Plan, firm, convert and plan again for three families. `plan_firm_convert_and_replan_three_families` | Pass checks a through f and extract six make sources with lead time estimates. |
+| 134. ROP with a seven-day fence. A has priority 1 and takes 10 days. B has priority 2 and takes 2 days. `row_134_fenced_reorder_uses_the_preferred_source` | Release one lot from A on D7 for D17 availability. |
+| 135. Repeat row 134 with both priorities set to 1. Then set both lead times to 2 days. `row_135_fenced_reorder_breaks_ties_by_availability_then_id` | Choose B for D9 availability. With equal dates, choose the lower source ID even with the sources in reverse order. |
+| 136. Safety stock is below the floor on D0. Use the sources and fence from row 134. `row_136_immediate_refill_uses_the_fastest_source_when_both_are_late` | Neither source is on time. Release one refill from B on D7 for D9 availability. |
 
 Two earlier tests also cover dated sources. `adjacent_dated_routes_are_accepted` accepts a
 change from D90 to D91. `fenced_release_after_expiry_keeps_the_need_date_source` keeps the
@@ -1223,8 +1234,10 @@ when it equals 1. Validation rejects zero with `InvalidSnapshot` and names `prio
 
 `sources_for(sources, day, snapshot)` returns the day from section 4.3 and the active
 sources valid that day in source ID order. `choose(candidates, timing)` returns the
-selected source with its lots, or `None` if no candidate qualifies. For an order,
-`timing` returns `Some((on_time, available_date))`. For a phantom it returns `None`.
+selected source with its lots, or `None` if no candidate qualifies. For an ROP lot,
+`timing` returns `Some(Timing::Reorder(available_date))` without checking release
+against the fence. For a shortage or refill, it returns `Some(Timing::OnTime(available_date))`
+or `Some(Timing::Late(available_date))`. For a phantom it returns `None`.
 
 The private error `MissingRoute(NodeKey, NaiveDate, Box<[ExtKey]>)` carries the node,
 day and source IDs from section 4.2. Use `PlanError::is_missing_route()` to identify it.

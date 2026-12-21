@@ -125,11 +125,16 @@ The planner cannot recover rows that the caller omits.
   if none came earlier. Schedule for that day with the usual calendars and fence.
 - New orders. For the quantity still to cover, size each candidate's lots with its own
   minimum, maximum and multiple. Schedule each lot with its own quantity and lead time.
-  A source is on time if every unfenced release is on or after `snapshot_date + planning_time_fence_days`.
-  Compare the latest available date of each source's lots. Among sources on time, prefer
-  the lowest priority number, then the earliest available date. If all are late, compare
-  dates first, then priority. The lower source ID breaks a tie. Keep the chosen source
+  Use the latest available date of each source's lots. Keep the chosen source
   for every split, even if a fence moves release past expiry.
+- Reorder point. An ROP lot has no need date. Apply the gap rule to Day 0 and skip
+  the on-time check. Choose the lowest priority number, then the earliest available
+  date, then the lowest source ID.
+- Shortages and safety stock refills. A source is on time if every unfenced release
+  is on or after `snapshot_date + planning_time_fence_days`. Among sources on time, prefer
+  the lowest priority number, then the earliest available date. If all are late, compare
+  dates first, then priority. The lower source ID breaks a tie. Use this rule for
+  both immediate and later refills.
 - Phantoms. Apply the date and gap rules to make sources alone. Choose by lowest priority
   number, then lowest source ID. Expand that BOM on the original need date.
 - Late receipts. Only `planning_method = 'mrp'` uses the fastest source to set a cutoff.

@@ -45,17 +45,27 @@ pub(crate) fn sources_for<'a>(
     (choice_day, valid)
 }
 
+/// Availability of the last split and the release status for dated needs.
+#[derive(Debug)]
+pub(crate) enum Timing {
+    /// A reorder point lot has no need date.
+    Reorder(NaiveDate),
+    /// Every lot can release on time.
+    OnTime(NaiveDate),
+    /// At least one lot needs release before the fence.
+    Late(NaiveDate),
+}
+
 /// Return the preferred source together with its precomputed lots.
 ///
-/// For an order, timing gives whether every lot can release on time and
-/// the available date. For a phantom it returns None and only make sources qualify.
+/// For a phantom, timing returns None and only make sources qualify.
 pub(crate) fn choose<'a, T>(
     candidates: impl IntoIterator<Item = (&'a ItemSource, T)>,
-    timing: impl Fn(&T) -> Option<(bool, NaiveDate)>,
+    timing: impl Fn(&T) -> Option<Timing>,
 ) -> Option<(&'a ItemSource, T)> {
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     enum Rank {
-        OnTime(u32, NaiveDate),
+        PriorityFirst(u32, NaiveDate),
         Late(NaiveDate, u32),
         Phantom(u32),
     }
@@ -64,8 +74,10 @@ pub(crate) fn choose<'a, T>(
         .into_iter()
         .filter_map(|(source, lots)| {
             let rank = match timing(&lots) {
-                Some((true, date)) => Rank::OnTime(source.priority, date),
-                Some((false, date)) => Rank::Late(date, source.priority),
+                Some(Timing::Reorder(date) | Timing::OnTime(date)) => {
+                    Rank::PriorityFirst(source.priority, date)
+                }
+                Some(Timing::Late(date)) => Rank::Late(date, source.priority),
                 None if source.source_type == SourceType::Make => Rank::Phantom(source.priority),
                 None => return None,
             };

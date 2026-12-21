@@ -17,7 +17,7 @@ use crate::{
     lot_sizing::{self, LotBounds},
     qty,
     schedule::{CalendarIndex, Schedule},
-    sourcing::{choose, sources_for},
+    sourcing::{Timing, choose, sources_for},
 };
 
 /// Prepare lot limits once per source and share them across this node's pools.
@@ -63,25 +63,36 @@ impl Routes<'_> {
             }
             candidates.push((source, lots));
         }
-        choose(candidates, |lots| Some(self.timing(lots)))
-            .ok_or_else(|| error::missing_route(self.node.clone(), day, Box::new([])))
+        choose(candidates, |lots| {
+            Some(self.timing(trigger.trigger_type, lots))
+        })
+        .ok_or_else(|| error::missing_route(self.node.clone(), day, Box::new([])))
     }
 
-    fn timing(&self, lots: &[(Decimal, Schedule)]) -> (bool, NaiveDate) {
+    fn timing(&self, trigger: TriggerType, lots: &[(Decimal, Schedule)]) -> Timing {
         assert!(
             !lots.is_empty(),
             "a positive order target must produce a lot"
         );
         let start = self.snapshot.snapshot_date;
         let fence = i64::from(self.policy.planning_time_fence_days);
+        let reorder = trigger == TriggerType::RopTrigger;
         // The full need is covered only when the last split is available.
         let mut available = lots[0].1.available_date;
         let mut on_time = true;
         for (_, schedule) in lots {
-            on_time &= (schedule.required_release_date - start).num_days() >= fence;
+            if !reorder {
+                on_time &= (schedule.required_release_date - start).num_days() >= fence;
+            }
             available = available.max(schedule.available_date);
         }
-        (on_time, available)
+        if reorder {
+            Timing::Reorder(available)
+        } else if on_time {
+            Timing::OnTime(available)
+        } else {
+            Timing::Late(available)
+        }
     }
 
     // Compare the open quantity before lot sizing, for both shortages and refills.
