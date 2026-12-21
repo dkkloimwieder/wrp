@@ -38,9 +38,10 @@ For eligible stock, keep reservations in `hard_inventory` by inventory ID. Do no
 Keep the planning constraints from migration 0002. Planning records require actual sites, including both ends of transfers.
 Planned orders and firm planned orders must match their order type using their own frozen fields.
 Later source edits cannot change those fields.
-Keep the existing `item_source` columns and constraints. Convert `effective_at` and
-`expiration_at` to dates in the planning time zone. Both days count. The planner checks
-daily coverage during each run.
+Keep `item_source.priority` as `integer NOT NULL DEFAULT 1 CHECK (priority >= 1)`.
+Use 1 for existing rows. Lower numbers mean higher preference. Convert `effective_at`
+and `expiration_at` to dates in the planning time zone. Both days count. Allow gaps,
+overlapping dates and equal priorities. No constraint across rows is needed.
 
 Attach each work center to one or more shift calendars. Work centers can share a calendar.
 MRP combines weekly windows across active calendars and counts overlaps once.
@@ -108,14 +109,34 @@ If you build a `PlanningSnapshot` directly, supply complete period order quantit
 The planner cannot recover rows that the caller omits.
 
 - Dated sources. Include all active sources, even outside the calculation interval.
-  For each node that needs a route, provide exactly one valid source per day from
-  `snapshot_date` through `calc_horizon_date`. There is no priority or quota.
-  A phantom needs a make source. For sources that touch the interval, include
-  each transfer origin and each make source's BOM revision and components.
-  The graph combines their links even when the sources never share a day.
-- New orders. Use the shortage need date, the first need date for POQ, Day 0 for a reorder
-  and the refill day for safety stock. Clamp only the source lookup to the calculation interval.
-  Keep the source if a fence moves release past expiry.
+  Each in-scope node that needs a route must have an active source valid for at least a day
+  from `snapshot_date` through `calc_horizon_date`. Otherwise the run fails with
+  `MissingRoute` on Day 0. Only make sources satisfy a phantom's route requirement.
+  At each in-scope node that needs a route, include all active sources that touch the
+  interval, including backups. Supply each transfer origin and each make source's
+  BOM revision and components. The graph combines their links even when the sources
+  never share a day. The planner skips the revision check for nonphantom nodes with method `none`.
+- Priority. Copy `item_source.priority` to `ItemSource.priority` as a `u32`.
+  Validation rejects zero. Serde reads a missing value as 1 and omits 1 on write.
+- Dates. Use the shortage need date, the first need date for POQ, Day 0 for a reorder
+  and the refill day for safety stock. Limit the lookup to the calculation interval.
+  Keep the original scheduling date unless the lookup falls in a gap. In a gap, use
+  the latest earlier day in the interval with a valid source, or the first later day
+  if none came earlier. Schedule for that day with the usual calendars and fence.
+- New orders. For the quantity still to cover, size each candidate's lots with its own
+  minimum, maximum and multiple. Schedule each lot with its own quantity and lead time.
+  A source is on time if every unfenced release is on or after `snapshot_date + planning_time_fence_days`.
+  Compare the latest available date of each source's lots. Among sources on time, prefer
+  the lowest priority number, then the earliest available date. If all are late, compare
+  dates first, then priority. The lower source ID breaks a tie. Keep the chosen source
+  for every split, even if a fence moves release past expiry.
+- Phantoms. Apply the date and gap rules to make sources alone. Choose by lowest priority
+  number, then lowest source ID. Expand that BOM on the original need date.
+- Late receipts. Only `planning_method = 'mrp'` uses the fastest source to set a cutoff.
+  Methods `none` and `rop` have no attainable-day cutoff. For `mrp`, count supply through
+  the need date, then schedule the open quantity with each valid source before lot sizing.
+  The earliest available date sets the cutoff. Keep it fixed as receipts reduce the
+  shortage. Apply the same rule to the gap in safety stock on the refill day.
 - Firm planned orders. Copy `mrp_firm_planned_order.item_source_id` to `SupplyOccurrence.item_source_id`.
   Include the source for the same item and site even after expiry or deactivation.
   For an inactive source, set `active = false` and omit its vendor calendar. Use the frozen dates and lines.
@@ -125,10 +146,11 @@ The planner cannot recover rows that the caller omits.
   Give it a positive `free_qty` in base units and the same `last_usable_date` across all pools and sites.
   Version 2 snapshots can omit the map when empty. Receipts and planned orders never expire.
 - POQ. A window of W days runs at most through the first need date plus `W - 1` calendar days.
-  Stop before the first following need whose source differs from the lot's source.
+  For each candidate, stop before the first following need whose list of valid sources
+  excludes that candidate. Apply the gap rule to each list. Do not choose again in the window.
   Only the POQ lookahead excludes demand and receipts from that date onward.
   Receipts already matched through the attainable date still reduce the shortage.
-  Use the same cutoff for POQ refills. See rows 99, 100 and 116 through 118 in
+  Use the same cutoff for POQ refills. See rows 99, 100, 116 through 118 and 127 in
   [the regression suite](plan/wamn_mrp_v2_3.md#5-phased-delivery-sequence--mandatory-regression-suite).
   Refill sizing counts stock on the check day and misses any loss from expiry later in the window.
 - Receipts. Set `SupplyOccurrence.received_qty` in base units. Count each purchase receipt once.
@@ -141,6 +163,7 @@ The planner cannot recover rows that the caller omits.
   and vendor, BOM or origin on the physical receipt date. Use `revised_eta_date` first,
   then `fixed_receipt_date`, without a horizon cutoff. Exactly one match supplies the
   minimum and multiple. For purchases, use the matched source's vendor calendar.
+  Do not use priority to break ties or look up a different day to fill a gap.
   With no unique match, apply no minimum or multiple and use the site calendar.
 - Withheld units. Set `SupplyOccurrence.withheld_qty` to the base units reserved for demand
   beyond the calculation horizon that you omit from the snapshot. Exclude these units from
@@ -153,8 +176,8 @@ The planner cannot recover rows that the caller omits.
   Use only the dependencies of each source. Purchases and transfers from outside the scope
   start at the display dates. Other transfers use their origin's bounds.
   Production starts at the latest bounds of its own components.
-  Take the latest of each bound across sources at the node. Repeat when the longer horizon
-  reaches another active source's start date.
+  Take the latest of each bound across all sources at the node regardless of priority.
+  Repeat when the longer horizon reaches another active source's start date.
 - Forecast history. A bucket holds a forecast for one date. Include all earlier common pool buckets and eligible sales, including fulfilled sales. Competing sales can link multiple windows.
 - Forecast matching. Default 40 anchors the window on the sale date `s`. Match buckets in `[s - back, s + fwd]` backward from `s` first, then forward.
 - Future dates. Include buckets and sales through `calc_horizon_date + forecast_consume_back_days`. Later sales can consume earlier buckets and prefer nearer ones.

@@ -59,7 +59,9 @@ Build in-memory PlanningSnapshot     -> Result<PlanningResult,            Assign
 3. **Scrap Convention (Allowance):** $\text{gross} = \text{net} \times (1 + \text{scrap\_allowance\_rate})$, where `scrap_allowance_rate >= 0`.
 4. **Safety Stock (Phase 2).** Compare the free balance in the `'common'` pool with `safety_stock_qty`.
    Do not apply the floor to project pools or order a separate refill alongside ROP.
-   If free stock falls below the floor on day $t$, schedule the refill for $\max(t, \text{Day 0} + LT)$.
+   If free stock falls below the floor on day $t$, use that day to check for a refill.
+   Count receipts through the attainable refill date before choosing a source for the
+   remaining shortfall (section 4.3).
    Both `soft` (the default) and `hard` protect the safety stock quantity from excess and
    `reschedule_out` advice. Only `hard` reports a separate shortage on day $t$.
    The planner keeps customer and work order coverage intact.
@@ -67,8 +69,8 @@ Build in-memory PlanningSnapshot     -> Result<PlanningResult,            Assign
    `display_horizon_date` by the maximum cumulative working-day lead time using actual site/vendor
    calendars. Use `lead_time_days` for this calculation even when a make source has a routing estimate.
    Start with the display horizon. Include every active source that touches the interval from
-   `snapshot_date` through the current horizon. Carry two dates through the graph, starting at
-   the display boundary and the next day. Visit children before parents.
+   `snapshot_date` through the current horizon, regardless of priority. Carry two dates through
+   the graph, starting at the display boundary and the next day. Visit children before parents.
    * Calculate both bounds for each source using only its own dependencies. A purchase starts
      at the two display dates. A transfer starts at the bounds of its origin site, or at the
      display dates for an external origin. A make source starts at the latest bounds of its
@@ -167,6 +169,7 @@ CREATE TABLE item_source (
     item_id              uuid NOT NULL REFERENCES item(id),
     site_location_id     uuid NOT NULL,
     source_type          text NOT NULL CHECK (source_type IN ('buy', 'make', 'transfer')),
+    priority             integer NOT NULL DEFAULT 1 CHECK (priority >= 1),
 
     vendor_id            uuid REFERENCES vendor(id),
     bom_id               uuid REFERENCES bom(id),
@@ -561,10 +564,13 @@ CREATE INDEX mrp_action_run_idx
     weekly seconds. For invalid operation or work center data, fail the run and name the operation
     and work center. If the lead in days does not fit in `u32`, fail planning and name the source.
 * **Backward Scheduling, Forward Recovery & Child Need Dates:**
-  * Work backward from `need_date` through `gr_processing_days` to `receipt_date`. Subtract the lot's lead time to get `required_release_date`.
+  * Work backward from the date set in section 4.3 through `gr_processing_days` to `receipt_date`.
+    Subtract the lot's lead time to get `required_release_date`. Section 4.3 explains when
+    a reorder or refill uses the earliest feasible release from Day 0.
   * Define `next_working_day(d)` as **inclusive** when `d` is open.
-  * If `required_release_date < snapshot_date`, flag `past_due = true`, emit `past_due_release`, and
-    schedule forward from `release_date = next_working_day(snapshot_date)`.
+  * If `required_release_date < snapshot_date`, flag `past_due = true` and emit `past_due_release`.
+    Keep the required date. Schedule forward from the later of that date and
+    `snapshot_date + planning_time_fence_days`. Apply the release calendar.
     Use the lot's own lead time to compute `receipt_date` and `available_date`.
   * **Child requirement need dates:** Always **`release_date`** (the attainable production start or transfer dispatch day)—*never* the finished-item `available_date`. Existing work-order inputs use their scheduled operation need date for both netting and delay propagation; downstream consumers use post-processing availability.
 * **Overdue Supply:** An open receipt with `scheduled_date < snapshot_date` and no revised ETA is
@@ -640,7 +646,7 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
      lines as demands with `EnabledSupply::FirmPlannedOrder(firm_planned_order.id)`.
      Keep its stored `item_source_id`, dates and lines even if the source expires or becomes
      inactive. Keep an inactive source in the snapshot only for the firm order, without a
-     vendor calendar. It contributes no daily coverage, graph links, lead time or transfer
+     vendor calendar. It contributes no new orders, graph links, lead time or transfer
      duration. A make source that expired before Day 0 needs no current BOM or shift calendar
      to supply the frozen order.
    * Load active, unexpired `allocation_line`s (active header + active line, `quantity > consumed_quantity`, `expires_at IS NULL OR expires_at > snapshot_at`). Apply explicit `*_release_id` allocations to their named releases first, then distribute parent-line (`*_release_id IS NULL`) allocations deterministically FIFO across remaining unreserved release quantities `(scheduled_at, release_number, id)`. For `transfer_order_line` allocations, apply **transit-first** splitting (`transfer_in_transit` before `transfer_awaiting_dispatch`).
@@ -648,20 +654,19 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
      that extraction leaves out of the snapshot. Subtract this sum from `remaining_qty` and
      record it in `withheld_qty`. Use zero when no units are withheld. Reservations for retained
      demand stay in the hard allocations.
-5. **Dated sources and route validation.** An item at a site can have several sources over time.
-   Require exactly one active source on each day from `snapshot_date` through `calc_horizon_date`
-   for each in-scope node that needs a route. This includes MRP, reorder point and phantom nodes.
-   Skip engineering holds and nonphantom nodes with method `none`. Apply no priority or quota.
+5. **Dated sources and route validation.** Read `item_source.priority` into `ItemSource.priority`.
+   Lower numbers mean higher preference. Use the default of 1 for existing rows.
+   Several active sources for the same item and site can share a day and a priority.
+   Gaps are valid. The database checks each row separately. Neither a gap nor a tie
+   generates an action message.
    * Count both the effective date and the expiration date. A missing date leaves that end open.
-     Check Day 0, each start date and each day after an expiry in the interval, in date order.
-     These checks cover every day, including days without demand.
-   * A gap fails the run with `MissingRoute`. Report the item, site and first missing day.
-     List the ID of the active source that ended most recently and the ID of the next one to
-     start, when present. Include neighbors outside the interval.
-   * Even one shared day fails the run with `AmbiguousRoute`. Report the item, site, day and
-     all source IDs valid that day in sorted order.
-   * A phantom needs a make source every day. A buy or transfer source alone gives
-     `MissingRoute` with the item, site, day and that source ID.
+     Keep all active sources in the snapshot, including those outside the calculation interval.
+   * Each in-scope MRP, reorder point or phantom node needs an active source valid for at least
+     one day from `snapshot_date` through `calc_horizon_date`. Only make sources count for a
+     phantom. Skip engineering holds and nonphantom nodes with method `none`.
+   * If no such source exists, fail with `MissingRoute`. Report the item, site and Day 0.
+     List the active source IDs valid on Day 0, if any. Otherwise give the ID of the source
+     that last expired before Day 0 and the ID of the next to start, where available.
    * Check every active source that touches the interval. Require a policy at each in-scope
      transfer origin and component node. For each make source, check the BOM for the item and
      site, its revision and its components. Extraction still requires one eligible revision
@@ -676,23 +681,51 @@ external leaves. A consolidated simulation uses the same graph as an authoritati
 Reject a cycle even if the sources in it never share a day.
 Process parents before children in Kahn's topological order. Keep pools separate at each node.
 
-**Source for a new order.** Keep all the node's active sources that touch the interval.
-Use `source_on` in `sourcing.rs` to select the source for each lot.
+**Day for source selection.** Start with the date that triggered the order.
 
 | Lot | Day for source selection |
 | :--- | :--- |
 | Shortage | The shortage need date |
-| Period order quantity (POQ) | The first need date. End the window before the first following need whose source differs from the lot's source. |
+| Period order quantity (POQ) | The first need date |
 | Reorder point (ROP) | `snapshot_date` |
 | Safety stock refill | The day of the refill check |
 
-Clamp only the selection day to `[snapshot_date, calc_horizon_date]`. A past-due need uses
-the Day 0 source. A retained need beyond the horizon uses the source on the last day.
-Keep the original dates for scheduling. The selected source sets the order type, vendor or
-origin, BOM, lead time, minimum, maximum and multiple. Store its ID in `item_source_id`.
-If a fence pushes release past the source's expiration date, keep that source.
+In `sourcing.rs`, `sources_for` limits the lookup to `[snapshot_date, calc_horizon_date]`.
+Look up past needs on Day 0 and retained needs beyond the horizon on its last day.
+If any active sources are valid that day, keep the original date for scheduling.
+In a gap, find the latest earlier day in the interval with a valid source. If there is
+none, take the first later day with a valid source. Schedule for that day. The usual
+calendars and fence still apply. The order can arrive early or late. Always measure
+lateness against the original need date.
 
-1. **Phantom expansion.** Select the make source for each phantom need date with the same clamp.
+**Source for a new order.** Choose once per need for the quantity still to cover.
+For each source valid on the chosen day, size the lots with its own minimum, maximum and multiple.
+For POQ, work out each source's window first. Use `Replenishment::schedule` for each
+lot with its own quantity, lead time and calendars. The source's available date is the
+latest `available_date` of its lots.
+
+A source is on time if every lot's unfenced `required_release_date` falls on or
+after `snapshot_date + planning_time_fence_days`. This is the first day on which
+`Route::schedule_release` permits a new release. Use `choose` to compare sources.
+
+| Candidates to compare | First | Then | Last |
+| :--- | :--- | :--- | :--- |
+| Only the sources on time, if any | Lowest priority number | Earliest available date | Lowest source ID |
+| All sources if none is on time | Earliest available date | Lowest priority number | Lowest source ID |
+
+Use the chosen source and its schedules for all lots, including every split at
+`max_order_qty`. Store its ID in `item_source_id`. The source sets the order type,
+vendor or origin, intercompany flag and BOM. Keep it even if the fence moves release past expiry.
+
+For a reorder or refill, first schedule forward from Day 0 without the fence. If the
+target day is on or before that availability date, use the resulting release date.
+Otherwise schedule backward from the target day. When the unfenced release is Day 0,
+an ROP lot or immediate refill is never on time with a positive planning time fence.
+If this holds for every source, the earliest available date wins. A closed release
+calendar or a gap at the start can move the unfenced release to a later day.
+
+1. **Phantom expansion.** For each need, apply the same date and gap rules to make sources
+   only. Choose the lowest priority number, then the lowest source ID. Ignore timing.
    Expand its BOM at `need_date`. Keep `parent_requirement_id` and `enables_supply`.
    Keep the intermediate requirement without separate supply assignments. Derive its coverage
    and risk from its children and freeze only its leaf requirements when firming.
@@ -749,7 +782,9 @@ If a fence pushes release past the source's expiration date, keep that source.
      Keep its unused balance for reporting.
    * Consume free stock and on-time receipts (`supply.day <= need_date` and `!supply_uncertain`) in stable order until `remaining == 0`.
    * If any quantity remains, compute `attainable_day` once for that quantity (`+∞` for `none`/`rop`).
-     Use the source for this need date. Keep the attainable date fixed as late receipts reduce the need.
+     For MRP, use `sources_for` on the need date and apply the same scheduling rule for gaps.
+     Schedule the open quantity with every candidate before lot sizing. Take the earliest
+     available date regardless of priority. Keep it fixed as late receipts reduce the need.
    * While `remaining > 0`:
      * Peek at the earliest remaining dated future supply `s` (`s.day > need_date` and `!supply_uncertain`).
      * **If `s.day <= attainable_day`:** Match `take = min(remaining, s.qty)` as late coverage, decrement both, and repeat.
@@ -759,13 +794,20 @@ If a fence pushes release past the source's expiration date, keep that source.
      legal split of the fixed quantity until the actual total covers the shortage. For `poq`,
      use the peak cumulative deficit
      $\max_{k \in [t, e)} \max(0, \text{Floor}_k + \sum_{j=t}^k D_j - \text{Open}_t - \sum_{j=t}^k R_j)$.
-     Start with $e = t + W$. For each following need in the window, call `source_on` for its
-     need date. At the first different source ID, set $e$ to that date and stop the POQ
-     lookahead before counting receipts or demand for that need. Receipts already matched
-     through the attainable date still reduce the shortage. Apply the same cutoff to POQ safety stock refills.
-     Size any remaining shortage at the new source even if its longer lead makes the order late.
+     Start with $e = t + W$ for each candidate. For each following need in the window,
+     call `sources_for` on its need date. Continue while the candidate is in the list,
+     even if another source would win on that date. Do not choose again within the window.
+     At the first need for which the candidate is absent, set $e$ to that need date.
+     Exclude demand and receipts from that date onward from the POQ lookahead.
+     Receipts already matched through the attainable date still reduce the shortage.
+     Apply the same rule to POQ safety stock refills.
      Count each receipt once. POQ refill sizing counts stock usable on the check day.
      It misses the loss of unused stock when a lot expires later in the window. This is a known limit.
+   * A later need can still trigger a new lot if the first lot's surplus arrives too late.
+     For example, A takes 15 days and stays valid throughout. B starts on D10 and takes one day.
+     A five-day POQ window includes 2 units on D8 and 3 on D12. Order 5 from A for D15.
+     When netting D12, B can deliver on D12. The 3 surplus units from A miss that cutoff,
+     so order 3 from B for D12.
    * Schedule each new make lot with its own quantity, including ROP and safety stock lots.
      Lots for one need can have different release and availability dates.
      Assign the new lots through the latest new availability date until they cover the full shortage.
@@ -788,7 +830,9 @@ If a fence pushes release past the source's expiration date, keep that source.
        and the check falls on or before `calc_horizon_date`. In `refill`, skip any lot
        whose last usable day falls before the day under review.
        Count dependable free receipts and pending refills once through the attainable refill date.
-       Set that date once using the gap left after counting receipts and pending refills due on or before the refill day.
+       To set the cutoff, count supply through the refill day first. Look up the sources for
+       that day. Schedule the remaining gap with each source before lot sizing and take the
+       earliest available date. Keep the cutoff fixed as later receipts reduce the gap.
        Method `none` is exempt from floor reports.
 5. **Explosion:**
    * Use each order's own source. A make lot uses its source's BOM and a transfer lot uses
@@ -864,6 +908,7 @@ If a fence pushes release past the source's expiration date, keep that source.
      Extraction keeps `SupplyOccurrence.vendor_calendar_id` and the planner validates it.
      The calendar for advice comes from the matched source.
      With zero or several matches, apply no minimum or multiple and use the site calendar.
+     Source priority and the gap rule do not apply to receipt advice.
      The netting date still controls eligibility, fences and the scheduled date for quantity advice
      on dependable supply.
 6. Recommend receipt dates.
@@ -966,13 +1011,13 @@ If a fence pushes release past the source's expiration date, keep that source.
 1. **Phase 1 — Core Material Planning (Correctness Gate):** Pure `mrp-core` crate (`l4l` +
    positive-feasibility lot splitting, calendars, `buy`/`make`/`transfer` with two-leg
    discrimination, existing WOs/TOs, `demand_pool`, `allocation_line` pre-matching,
-   use of free stock in order of earliest expiry,
+   source priority, use of free stock in order of earliest expiry,
    `mrp_firm_planned_order` + frozen lines, actual-dependency delay propagation, uncertain-peg
    reconciliation) + `wamn_mrp` extraction/persistence/firming.
 2. **Phase 2 — Repetitive Manufacturing:** Forecast consumption, `soft`/`hard` safety stock on free
    `'common'` stock, `rop` (`foq`/`min_max` pre-soft-assignment), `foq`/`poq` (peak-deficit into lot
    splitter), and advice on receipt dates and quantities.
-3. **Phase 3 (Separate Future Initiatives)** includes DDMRP, multiple sources on the same day, revision-sensitive inventory and finite capacity scheduling.
+3. **Phase 3 (Separate Future Initiatives)** includes DDMRP, allocation by source quota, revision-sensitive inventory and finite capacity scheduling.
 
 | Regression Scenario | Required Result |
 | :--- | :--- |
@@ -1061,13 +1106,13 @@ If a fence pushes release past the source's expiration date, keep that source.
 | 83. Write a hard peg on a free lot line. `lot_inventory_rejects_a_hard_peg` | Reject the result and write no output. |
 | 84. Write a lot peg for a requirement in another pool. `lot_inventory_must_match_the_requirement_node` | Reject the result and write no output. |
 | 85. Change the pool of a stored expiry message. `load_run_rejects_a_lot_message_from_another_pool` | Reject the result when `load_run` reads the message. |
-| 86. A ends on D9 and B starts on D11. `gap_names_the_first_missing_day_and_both_neighboring_sources` | Report a missing route with the item, site, D10 and both source IDs. |
-| 87. A ends and B starts on D10. `overlap_names_both_sources_on_the_only_shared_day` | Report an ambiguous route with the item, site, D10 and both IDs in sorted order. |
-| 88. The first source starts on D1. `late_first_source_leaves_snapshot_day_uncovered` | Report a missing route on D0 with the first source ID. |
+| 86. A ends on D9 and B starts on D11. `gap_uses_the_last_earlier_source` | Use A for D10 demand in either input order. |
+| 87. A ends and B starts on D10. Both are on time with equal priority and availability. `overlap_uses_the_lower_source_id_on_the_only_shared_day` | Use the lower source ID for D10 demand in either input order. |
+| 88. A starts on D1 and B on D2. `gap_at_the_start_uses_the_first_later_source` | Use A for D0 demand. |
 | 89. A make source starts on D10 without a revision. `successor_make_without_a_revision_names_its_first_day_and_source` | Report a missing route on D10 with the make source ID. |
 | 90. A transfer replaces a purchase on D10. `successor_transfer_requires_a_policy_at_its_origin` | Report the missing policy at the origin. |
 | 91. A receives from B through D9 and B receives from A from D10. `opposite_transfers_on_disjoint_days_still_form_a_cycle` | Reject the cycle. |
-| 92. A phantom switches to a purchase on D10. `phantom_loses_its_make_route_when_a_buy_source_takes_over` | Report a missing route on D10 with the buy source ID. |
+| 92. A phantom's make source ends on D9 and a buy source starts on D10. `phantom_can_use_a_make_route_that_ends_before_a_buy_route` | Accept the D10 phantom need without a missing-route error. |
 | 93. A sale falls two days before D0. `past_due_sale_uses_the_source_effective_on_snapshot_day` | Use the D0 source and keep the original need date. |
 | 94. A retained job needs an input on D3 with a D1 cutoff. `retained_input_uses_the_source_expiring_on_the_horizon` | Use the source valid through D1 and supply the input on D3. |
 | 95. A D8 need uses a source that ends on D9. `fenced_release_keeps_the_source_valid_on_the_need_date` | Release on D11 with the D8 source. |
@@ -1094,10 +1139,39 @@ If a fence pushes release past the source's expiration date, keep that source.
 | 116. Five-day POQ. Demand is 2 on D8 and 3 on D12. The lead rises from one day to 15 on D10. `row_116_poq_lot_ends_at_a_changeover_to_a_longer_lead` | Order 2 from the first source for D8. Release 3 from the second on D0 for D15. Peg all D12 demand to the second lot. |
 | 117. Five-day POQ. Demand is 2 on D2 and 3 on D4. The source changes on D10. `row_117_poq_keeps_one_lot_when_the_source_changes_after_the_period` | Order one lot of 5 from the first source for D2. |
 | 118. Five-day POQ. Demand is 2 on D8, 1 on D9 and 3 on D12. B replaces A on D10. Both leads are one day. `row_118_poq_combines_needs_until_the_source_changes` | Order one lot of 3 from A for D8 to cover D8 and D9, and one lot of 3 from B for D12. |
+| 119. A has priority 1 and takes 10 days. B has priority 2 and takes 2 days. `preferred_purchase_for_day_fifteen_and_backup_for_day_five` | Use A for D15 and B for D5. Reversing the sources leaves the plan unchanged. |
+| 120. Demand on D1. A takes 10 days and B takes 5. `earliest_availability_wins_when_both_are_late` | Both are late. Use B for D5 availability despite its lower preference. |
+| 121. Both sources have priority 1 and are on time for D10. `equal_priority_prefers_earlier_availability_then_lower_id` | Choose D7 availability over D10. With equal dates, choose the lower source ID. |
+| 122. A seven-day fence applies to D10 demand. A needs release on D3 and B on D8. `release_before_the_fence_loses_to_an_on_time_backup` | Release from B on D8 even though A has priority 1. |
+| 123. Making a pump takes one day per unit. Stock covers 4 of 7 on D5. Another 7 are due on D6. `production_lead_uses_the_uncovered_quantity_and_the_selected_bom` | Make 3 for D5 and require 6 gears. The gears arrive on D8 and delay completion to D11. Buy the 7 for D6. |
+| 124. Demand 10 with a maximum of 4 per order. `all_three_splits_use_one_source_even_when_only_the_smallest_fits` | Make all three lots of 4, 4 and 2 for D4. For D3, buy all three even though the smallest could be made on time. |
+| 125. A ends on D9 and B starts on D12. Repeat with the first source starting on D5. `gap_schedules_for_the_last_earlier_day` and `initial_gap_schedules_for_the_first_later_day` | For D10 demand, order from A for D9. In the initial gap, supply D2 demand on D5 and mark the peg late. |
+| 126. Only an inactive source touches the calculation interval. `required_route_needs_an_active_source_touching_the_interval` | Report a missing route. Accept the source when active on the last day alone. |
+| 127. Seven-day POQ from D8. A has priority 1 through D12. B has priority 2 throughout. `period_keeps_later_needs_while_the_chosen_source_is_valid` | Combine D8 and D11 in a lot of 5 from A. Stop before D13 and use B for that need. If only B is on time for D8, keep D11 in B's lot. |
+| 128. A receipt on D20 can cover 3 due on D10. `fastest_source_sets_the_cutoff_for_a_late_receipt` | Order 3 from B if it can deliver on D10. With only A available on D25, use the D20 receipt. |
+| 129. Compare a D0 reorder with a refill after D12 demand. `reorder_selects_on_snapshot_day` and `refill_selects_on_the_day_stock_falls_below_the_floor` | Reorder 5 from the preferred source that ends on D0. Refill 4 from the preferred source that starts on D12. |
+| 130. Two make sources supply a phantom. `phantom_explodes_the_preferred_make_bom_then_breaks_ties_by_id` | Use the priority 1 BOM for 3 bolts. With equal priorities, use the lower source ID for 2 gears. |
+| 131. Insert a source, try priority 0 and extract priority 7. `source_priority_defaults_to_one_and_rejects_zero` and `extraction_reads_source_priority` | Default to 1, reject 0 in the database and read 7 into the snapshot. |
+| 132. Two vendors can supply the same item on both dates. `each_purchase_keeps_its_selected_vendor` | Publish the backup source ID for D5 and the preferred ID for D15. Keep each ID on firming and each vendor on conversion. |
+| 133. Plan, firm, convert and plan again for three families. `plan_firm_convert_and_replan_three_families` | Pass checks a through f and extract six make sources with lead time estimates. |
 
 Two earlier tests also cover dated sources. `adjacent_dated_routes_are_accepted` accepts a
 change from D90 to D91. `fenced_release_after_expiry_keeps_the_need_date_source` keeps the
 source when the fence moves release beyond both expiry and the calculation horizon.
+`source_valid_on_the_need_date_can_expire_before_fenced_release` releases on D8 after
+the source expires on D7.
+
+Validation also accepts a late start, early expiry and full or partial overlap.
+`route_can_start_after_day_zero` and `route_can_expire_before_the_calculation_end`
+cover the interval ends. `two_effective_routes_are_valid` and
+`partial_alternative_can_overlap_either_boundary_or_the_interior` cover shared days.
+`competing_make_route_still_requires_a_revision` reports a missing revision even with
+another valid route.
+
+`source_priority_defaults_to_one_in_older_snapshots` and `source_priority_must_be_positive`
+check the snapshot default and reject zero. `period_choice_times_each_sources_lot_at_the_first_need`
+checks the size of each candidate's POQ lot. `fastest_source_sets_the_refill_cutoff`
+checks the cutoff with and without an initial gap.
 
 The forecast consumption window is anchored on the sale date `s`. Search `[s - back, s + fwd]` backward first, as rows 20 and 21 show.
 
@@ -1112,7 +1186,7 @@ A single pure library crate (`crates/mrp-core`) with zero database or async depe
 ```text
 crates/mrp-core/
 ├── Cargo.toml
-├── tests/                # Integration tests, including dated_sources.rs
+├── tests/                # Integration tests, including dated_sources.rs and source_priority.rs
 └── src/
     ├── lib.rs            # Public API: plan(&PlanningSnapshot) -> Result<PlanningResult, PlanError>
     ├── ids.rs            # Strongly-typed opaque external keys & deterministic run-local IDs
@@ -1121,7 +1195,7 @@ crates/mrp-core/
     ├── error.rs          # Structured PlanError (Cycle, InfeasibleLot, DisjointCalendar, MissingRoute, ...)
     ├── calendar.rs       # Workday bitmask + exceptions, inclusive next_working_day, backward/forward offsets
     ├── lot_sizing.rs     # Positive-feasibility validation + 4-branch (min, max, multiple) splitter
-    ├── sourcing.rs       # Select the source for an item, site and day
+    ├── sourcing.rs       # sources_for lists valid sources and choose ranks them
     ├── graph.rs          # Snapshot sourcing DAG builder + Kahn topological sort with cycle path reporting
     ├── net.rs            # Per-(item, site, pool) phantom expansion, hard pre-match, iterative netting & explosion
     ├── propagate.rs      # Memoized DFS over actual enables_supply/pegging edges + final reconciliation pass
@@ -1144,11 +1218,18 @@ For purchase lines and releases, copy `purchase_order.vendor_id`. For work order
 copy `mrp_firm_planned_order.item_source_id`. If set, this ID must identify a source in
 `PlanningSnapshot.sources` for the same item and site. These fields need no new database columns.
 
-The private error types `MissingRoute(NodeKey, NaiveDate, Box<[ExtKey]>)` and
-`AmbiguousRoute(NodeKey, NaiveDate, Box<[ExtKey]>)` carry the node, day and source IDs
-from section 4.2. Use `PlanError::is_missing_route()` or `PlanError::is_ambiguous_route()`
-to identify the error. `PlanError::node()` returns the item and site. The message includes
-the day and source IDs.
+`ItemSource.priority` is a `u32`. Serde reads a missing priority as 1 and omits the field
+when it equals 1. Validation rejects zero with `InvalidSnapshot` and names `priority`.
+
+`sources_for(sources, day, snapshot)` returns the day from section 4.3 and the active
+sources valid that day in source ID order. `choose(candidates, timing)` returns the
+selected source with its lots, or `None` if no candidate qualifies. For an order,
+`timing` returns `Some((on_time, available_date))`. For a phantom it returns `None`.
+
+The private error `MissingRoute(NodeKey, NaiveDate, Box<[ExtKey]>)` carries the node,
+day and source IDs from section 4.2. Use `PlanError::is_missing_route()` to identify it.
+`PlanError::node()` returns the item and site. The message includes the day and source IDs.
+The planner no longer has a separate error or error check for overlapping sources.
 
 If an internal check fails, the planner returns a `PlanError` through `error::internal_invariant`.
 The error keeps the message and the values that failed the check. Call
@@ -1342,7 +1423,7 @@ pub struct PlanningResult {
 
 /// Pure, deterministic planning entrypoint.
 pub fn plan(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
-    // 1. Validate calendars, policies, positive lot feasibility and daily route coverage.
+    // 1. Validate calendars, policies, lot feasibility and required routes in the interval.
     // 2. Build snapshot sourcing DAG and compute Kahn topological order (fail with cycle path).
     // 3. Normalize and group supplies, demands and hard allocations by PoolNodeKey.
     //    Use the tie keys in section 4.3.
