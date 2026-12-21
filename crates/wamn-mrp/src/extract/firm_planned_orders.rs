@@ -68,7 +68,7 @@ pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Re
         // the site's item policy has changed since the order was firmed.
         let gr_processing_days = working_days(&calendar, row.receipt_date, row.available_date)?;
         out.supplies.push(SupplyOccurrence {
-            durable_key: row.id.to_string(),
+            durable_key: format!("order:{}", row.id),
             supply_type: SupplyType::FirmPlannedOrder,
             id: key(row.id),
             node,
@@ -96,7 +96,10 @@ pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Re
     .await?;
     for line in lines {
         out.push_demand(DemandOccurrence {
-            durable_key: format!("{}/{:010}", line.firm_planned_order_id, line.line_number),
+            durable_key: format!(
+                "order:{}/{:010}",
+                line.firm_planned_order_id, line.line_number
+            ),
             demand: DemandRef::FirmPlannedOrderLine(key(line.id)),
             node: node(line.item_id, line.site_location_id, line.demand_pool_id),
             need_date: line.need_date,

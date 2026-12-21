@@ -71,6 +71,10 @@ async fn closed_releases_absorb_first_then_open_releases_then_residual(pool: PgP
     let result = extract(&pool, &options()).await?;
     let s = &result.snapshot;
     assert_eq!(s.supplies.len(), 3);
+    let line_key = format!("order:{po}/0000000001");
+    assert_eq!(s.supplies[0].durable_key, format!("{line_key}/0000000002"));
+    assert_eq!(s.supplies[1].durable_key, format!("{line_key}/0000000003"));
+    assert_eq!(s.supplies[2].durable_key, line_key);
     assert_eq!(
         s.supplies.iter().map(|r| r.remaining_qty).sum::<Decimal>(),
         Decimal::from(70)
@@ -403,6 +407,7 @@ async fn row_12_only_undispatched_stock_needs_origin_supply(pool: PgPool) -> Tes
     let s = extract(&pool, &options()).await?.snapshot;
     assert_eq!(s.supplies.len(), 2);
     for leg in &s.supplies {
+        assert_eq!(leg.durable_key, format!("order:{order}/0000000001"));
         assert_eq!(leg.node, node(&dest, item));
         assert_eq!(leg.id, key(line));
         assert_eq!(leg.src_site_location_id, Some(key(src.site.id)));
@@ -421,6 +426,7 @@ async fn row_12_only_undispatched_stock_needs_origin_supply(pool: PgPool) -> Tes
     assert_eq!(awaiting.remaining_run_days, Some(3));
     assert_eq!(s.demands.len(), 1);
     let dispatch = &s.demands[0];
+    assert_eq!(dispatch.durable_key, awaiting.durable_key);
     assert_eq!(dispatch.demand, DemandRef::TransferOrderLine(key(line)));
     assert_eq!(dispatch.node, node(&src, item));
     assert_eq!(dispatch.need_date, day(4));
@@ -553,9 +559,9 @@ async fn only_firmed_orders_and_their_frozen_inputs_survive(pool: PgPool) -> Tes
     let mut expected = Vec::new();
     for n in [1, 2] {
         let input = frozen_line(&dest, work, n, motor, Some(component), 4).await?;
-        expected.push((input, work, node(&dest, motor), Some(key(component))));
+        expected.push((input, work, n, node(&dest, motor), Some(key(component))));
         let dispatch = frozen_line(&src, movement, n, part, None, 4).await?;
-        expected.push((dispatch, movement, node(&src, part), None));
+        expected.push((dispatch, movement, n, node(&src, part), None));
     }
     frozen_line(&dest, work, 3, motor, Some(component), 300).await?;
     for status in ["converted", "cancelled"] {
@@ -582,6 +588,7 @@ async fn only_firmed_orders_and_their_frozen_inputs_survive(pool: PgPool) -> Tes
             .find(|r| r.id == key(id))
             .ok_or("missing firm planned order")?;
         assert_eq!(row.supply_type, SupplyType::FirmPlannedOrder);
+        assert_eq!(row.durable_key, format!("order:{id}"));
         assert_eq!(row.node, node(&dest, item));
         assert_eq!(row.firm_planned_order_type, Some(order_type));
         assert_eq!(row.src_site_location_id, origin);
@@ -593,12 +600,13 @@ async fn only_firmed_orders_and_their_frozen_inputs_survive(pool: PgPool) -> Tes
         assert_eq!(row.remaining_run_days, days);
     }
     assert_eq!(s.demands.len(), expected.len());
-    for (id, parent, node, lineage) in expected {
+    for (id, parent, n, node, lineage) in expected {
         let row = s
             .demands
             .iter()
             .find(|r| r.demand == DemandRef::FirmPlannedOrderLine(key(id)))
             .ok_or("missing frozen input")?;
+        assert_eq!(row.durable_key, format!("order:{parent}/{n:010}"));
         assert_eq!(row.node, node);
         assert_eq!(row.need_date, day(4));
         assert_eq!(row.quantity, 5.into());

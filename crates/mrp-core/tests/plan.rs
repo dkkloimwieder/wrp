@@ -1036,6 +1036,40 @@ fn rop_orders_one_fixed_lot_and_leaves_the_remaining_component_shortage_visible(
 }
 
 #[test]
+fn tied_component_needs_follow_lot_sequence_even_when_sale_keys_run_backwards()
+-> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let kit = b.item("kit");
+    let part = b.item("part");
+    let bom = b.bom(&kit);
+    b.component(&bom, &part, 1);
+    b.make(&kit, &bom, 2);
+    b.buy(&part, 1);
+    // Both sales require a release on day zero.
+    b.sale(&kit, 1, 0);
+    b.sale(&kit, 1, 1);
+    let mut snapshot = b.build();
+    snapshot.demands[0].durable_key = "sale:Z".into();
+    snapshot.demands[1].durable_key = "sale:A".into();
+
+    let result = plan(&snapshot)?;
+    let inputs = result
+        .requirements
+        .iter()
+        .filter(|r| r.node == part)
+        .map(|r| (r.need_date, r.demand.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        inputs,
+        [
+            (day(0), DemandRef::PlannedWorkOrder(PlannedOrderId(1))),
+            (day(0), DemandRef::PlannedWorkOrder(PlannedOrderId(2))),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn customer_make_order_gets_scarce_components_before_safety_stock() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("A");
@@ -1083,8 +1117,9 @@ fn customer_make_order_gets_scarce_components_before_safety_stock() -> Result<()
 #[test]
 fn refill_pegged_to_a_sale_inherits_its_priority_before_explosion() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
-    let a = b.item("A");
-    let reserve = b.item("B");
+    // Plan the reserve first so it wins a tie between pure refills.
+    let a = b.item("customer");
+    let reserve = b.item("buffer");
     let c = b.item("C");
     for parent in [&a, &reserve] {
         let bom = b.bom(parent);
@@ -1094,9 +1129,6 @@ fn refill_pegged_to_a_sale_inherits_its_priority_before_explosion() -> Result<()
     b.free_stock(&c, 1);
     let sale = b.sale(&a, 1, 1);
     let mut s = b.build();
-    // B wins a tie between two pure refills by business key.
-    s.policies[0].durable_key = "02-A".into();
-    s.policies[1].durable_key = "01-B".into();
     s.policies[1].safety_stock_qty = Decimal::ONE;
     s.policies[2].planning_method = PlanningMethod::None;
 
@@ -1110,7 +1142,7 @@ fn refill_pegged_to_a_sale_inherits_its_priority_before_explosion() -> Result<()
             unreachable!("the sale must be present");
         };
         let Some(work) = result.planned_orders_for_node(&a).next() else {
-            unreachable!("A needs an opening refill");
+            unreachable!("the customer item needs an opening refill");
         };
         assert_eq!(work.trigger_type, TriggerType::SafetyStockRefill);
         assert_eq!(work.quantity, Decimal::from(lot));
@@ -1127,7 +1159,7 @@ fn refill_pegged_to_a_sale_inherits_its_priority_before_explosion() -> Result<()
             customer_wins.then_some(day(1))
         );
         let Some(other) = result.planned_orders_for_node(&reserve).next() else {
-            unreachable!("B needs a reserve refill");
+            unreachable!("the buffer needs a reserve refill");
         };
         assert_eq!(
             other.projected_available_date,

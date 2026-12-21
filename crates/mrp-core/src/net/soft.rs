@@ -131,7 +131,6 @@ pub(super) fn run(
                     Trigger {
                         node: &requirement.node,
                         trigger_type: TriggerType::MrpShortage,
-                        key: &plan.requirement_keys[&requirement.id],
                     },
                     pool,
                     &mut plan.next_planned_order,
@@ -237,7 +236,6 @@ impl Need<'_> {
 struct Trigger<'a> {
     node: &'a PoolNodeKey,
     trigger_type: TriggerType,
-    key: &'a str,
 }
 
 impl Replenishment<'_> {
@@ -312,7 +310,6 @@ impl Replenishment<'_> {
             Trigger {
                 node,
                 trigger_type: TriggerType::RopTrigger,
-                key: &format!("rop:{}", policy.durable_key),
             },
             pool,
             &mut plan.next_planned_order,
@@ -374,7 +371,6 @@ impl Replenishment<'_> {
             Trigger {
                 node,
                 trigger_type: TriggerType::SafetyStockRefill,
-                key: &format!("safety:{}\0{day}", policy.durable_key),
             },
             pool,
             &mut plan.next_planned_order,
@@ -477,11 +473,7 @@ impl Replenishment<'_> {
             });
             let key = SupplyRef::Planned(id);
             let balance = SupplyBalance {
-                durable_key: if trigger.key.is_empty() {
-                    Default::default()
-                } else {
-                    format!("{}\0lot:{split_index:010}", trigger.key).into()
-                },
+                durable_key: format!("order:planned:{:020}", id.0).into(),
                 receipt: None,
                 remaining_qty: quantity,
                 netting_date: Some(schedule.available_date),

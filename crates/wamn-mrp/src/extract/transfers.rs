@@ -13,7 +13,7 @@ use crate::{Error, base_quantity, error};
 
 #[derive(sqlx::FromRow)]
 struct Transfer {
-    order_number: String,
+    transfer_order_id: Uuid,
     line_number: i32,
     id: Uuid,
     item_id: Uuid,
@@ -34,7 +34,7 @@ pub(super) async fn load(
     warnings: &mut Vec<String>,
 ) -> Result<(), Error> {
     let rows = sqlx::query_as::<_, Transfer>(
-        "SELECT h.number AS order_number, l.line_number, l.id, l.item_id, h.src_site_location_id, h.dst_site_location_id, l.demand_pool_id,
+        "SELECT l.transfer_order_id, l.line_number, l.id, l.item_id, h.src_site_location_id, h.dst_site_location_id, l.demand_pool_id,
                 l.fulfilled_quantity - l.received_quantity AS in_transit,
                 greatest(0, l.quantity - l.fulfilled_quantity) AS awaiting, u.conversion_rate,
                 (h.dispatch_at AT TIME ZONE $1::text)::date AS dispatch_date,
@@ -73,7 +73,7 @@ pub(super) async fn load(
         let rate = row.conversion_rate.ok_or_else(error::wrong_uom)?;
         let destination = node(row.item_id, row.dst_site_location_id, row.demand_pool_id);
         let origin = key(row.src_site_location_id);
-        let durable_key = format!("transfer:{}/{:010}", row.order_number, row.line_number);
+        let durable_key = format!("order:{}/{:010}", row.transfer_order_id, row.line_number);
         if row.in_transit > Decimal::ZERO {
             let mut leg = out.receipt(
                 SupplyType::TransferInTransit,

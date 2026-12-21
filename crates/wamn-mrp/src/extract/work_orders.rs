@@ -88,7 +88,7 @@ pub(super) async fn load(
         let mut supply = out.receipt(
             SupplyType::WorkOrder,
             row.id,
-            format!("work:{}", row.number),
+            format!("order:{}", row.id),
             node(row.item_id, row.site_location_id, row.demand_pool_id),
             base_quantity(row.remaining, rate)?,
             row.planned_end_date.or(row.required_completion_date),
@@ -192,8 +192,8 @@ impl Input {
         }
         Ok(DemandOccurrence {
             durable_key: format!(
-                "work:{}/{:010}/{:010}",
-                self.order_number, self.operation_number, self.line_number
+                "order:{}/{:010}/{:010}",
+                self.work_order_id, self.operation_number, self.line_number
             ),
             demand: DemandRef::WorkOrderOperationLine(key(self.id)),
             node: self.node(),

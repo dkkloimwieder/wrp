@@ -114,7 +114,7 @@ pub enum SafetyStockPolicy {
 /// Item and site planning policy, including Phase 2 replenishment settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemPlanningPolicy {
-    /// Item and site numbers separated by NUL for ordering policy-triggered needs.
+    /// Item and site numbers separated by NUL.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub durable_key: String,
     /// Item governed by this policy.

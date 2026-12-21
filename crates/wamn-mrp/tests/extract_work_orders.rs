@@ -43,6 +43,45 @@ async fn setup(pool: &PgPool) -> sqlx::Result<(Fixture, Uuid, Uuid)> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn tied_inputs_follow_work_order_ids_then_planned_lots(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let kit = f.item("kit").await?;
+    let part = f.item("part").await?;
+    let bom = f.bom("kit-bom", kit).await?;
+    f.component(bom, 1, part, 1, 0).await?;
+    f.make(kit, bom, 1).await?;
+    f.buy(part, 0).await?;
+    let first = f.work_order("Z", kit, 1, 0, 2, 3).await?;
+    let second = f.work_order("A", kit, 1, 0, 2, 3).await?;
+    assert!(first.id < second.id);
+    // Insert inputs in reverse order as well.
+    f.work_order_input(second, 1, part, 1, 0, 0).await?;
+    f.work_order_input(first, 1, part, 1, 0, 0).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, kit, 3, 0, 3)
+        .await?;
+
+    let result = plan(&extract(&pool, &options()).await?.snapshot)?;
+    let inputs = result
+        .requirements
+        .iter()
+        .filter(|r| r.node.item_id == key(part))
+        .map(|r| (r.need_date, r.enables_supply.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        inputs,
+        [
+            (day(2), Some(EnabledSupply::WorkOrder(key(first.id)))),
+            (day(2), Some(EnabledSupply::WorkOrder(key(second.id)))),
+            (
+                day(2),
+                Some(EnabledSupply::PlannedOrder(result.planned_orders[0].id))
+            ),
+        ]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn unstarted_manual_job_keeps_its_full_production_day(pool: PgPool) -> TestResult {
     let (f, assembly, _) = setup(&pool).await?;
     f.work_order("WO", assembly, 1, 0, -1, 0).await?;
@@ -130,7 +169,7 @@ async fn partial_job_uses_site_workdays_and_input_line_pool(pool: PgPool) -> Tes
     assert_eq!(
         s.supplies,
         [SupplyOccurrence {
-            durable_key: "work:test-WO".into(),
+            durable_key: format!("order:{}", job.id),
             supply_type: SupplyType::WorkOrder,
             id: key(job.id),
             node: node(&project, assembly),
@@ -148,7 +187,7 @@ async fn partial_job_uses_site_workdays_and_input_line_pool(pool: PgPool) -> Tes
     assert_eq!(
         s.demands,
         [DemandOccurrence {
-            durable_key: "work:test-WO/0000000010/0000000001".into(),
+            durable_key: format!("order:{}/0000000010/0000000001", job.id),
             demand: DemandRef::WorkOrderOperationLine(key(manual)),
             node: node(&f, motor),
             need_date: day(1),

@@ -14,7 +14,7 @@ use crate::{Error, base_quantity, error};
 #[derive(sqlx::FromRow)]
 struct ScheduleRow {
     purchase: bool,
-    order_number: String,
+    order_key: String,
     line_number: i32,
     release_number: Option<i32>,
     line_id: Uuid,
@@ -79,7 +79,7 @@ pub(super) async fn load(
                          BETWEEN -p.forecast_consume_back_days AND p.forecast_consume_fwd_days
                )
          ), lines AS (
-             SELECT true AS purchase, l.purchase_order_id, h.number AS order_number,
+             SELECT true AS purchase, l.purchase_order_id, h.id::text AS order_key,
                     l.line_number, l.id AS line_id, l.item_id, h.site_location_id,
                     l.demand_pool_id, l.uom_id, l.ordered_quantity, l.received_quantity AS cumulative,
                     coalesce(l.promised_at, l.requested_at) AS due_at,
@@ -135,7 +135,7 @@ pub(super) async fn load(
              JOIN sales_order_line_release_status s ON s.id = r.status_id
              WHERE s.open OR s.closed
          )
-         SELECT l.purchase, l.order_number, l.line_number, r.release_number, l.line_id, l.item_id, l.site_location_id, l.demand_pool_id,
+         SELECT l.purchase, l.order_key, l.line_number, r.release_number, l.line_id, l.item_id, l.site_location_id, l.demand_pool_id,
                 u.conversion_rate, l.cumulative,
                 a.line_id IS NOT NULL AS line_eligible, b.release_id IS NOT NULL AS release_eligible,
                 CASE WHEN l.ordered_quantity IS NOT NULL
@@ -266,11 +266,8 @@ fn emit(
         return Ok(());
     }
     let node = node(line.item_id, line.site_location_id, line.demand_pool_id);
-    let order_type = if line.purchase { "purchase" } else { "sale" };
-    let mut durable_key = format!(
-        "{order_type}:{}/{:010}",
-        line.order_number, line.line_number
-    );
+    let prefix = if line.purchase { "order" } else { "sale" };
+    let mut durable_key = format!("{prefix}:{}/{:010}", line.order_key, line.line_number);
     if let Some(number) = release.and(line.release_number) {
         durable_key.push_str(&format!("/{number:010}"));
     }

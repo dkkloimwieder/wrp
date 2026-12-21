@@ -1983,7 +1983,7 @@ async fn row_16_shuffled_inserts_and_fresh_uuids_preserve_business_results(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn row_16_rop_transfers_compete_for_origin_stock_by_site_number(pool: PgPool) -> Result<()> {
+async fn row_16_rop_transfers_compete_for_origin_stock_by_lot_sequence(pool: PgPool) -> Result<()> {
     let replay = second_catalog(&pool).await?;
     for (db, sites) in [(&pool, ["A", "B"]), (&replay, ["B", "A"])] {
         let origin = Fixture::new(db.clone()).await?;
@@ -2020,7 +2020,8 @@ async fn row_16_rop_transfers_compete_for_origin_stock_by_site_number(pool: PgPo
         .bind(run.id)
         .fetch_one(db)
         .await?;
-        assert_eq!(winner, "test-A");
+        // Both destinations are ready together, so the earlier site UUID gets the first lot.
+        assert_eq!(winner, format!("test-{}", sites[0]));
     }
     Ok(())
 }

@@ -196,6 +196,50 @@ async fn purchase_round_trips_in_the_planning_timezone_and_base_unit(pool: PgPoo
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn tied_input_stays_between_forecast_and_sale_through_conversion(pool: PgPool) -> TestResult {
+    let (f, work, motor, _) = assembly(&pool).await?;
+    // Day 12 less two processing days and three production days.
+    let sale = f
+        .sales_line(f.sales_order("motor-sale").await?, 1, motor, 1, 0, 7)
+        .await?;
+    let forecast = f.forecast(motor, "baseline", 2, 7).await?;
+    let before = extract(&pool, &options().extract).await?;
+    let converted = convert_firm_planned_order(&pool, work.id).await?;
+    let after = extract(&pool, &options().extract).await?;
+
+    let motor = ExtKey(motor.to_string());
+    for (snapshot, order) in [
+        (
+            before.snapshot,
+            EnabledSupply::FirmPlannedOrder(ExtKey(work.id.to_string())),
+        ),
+        (
+            after.snapshot,
+            EnabledSupply::WorkOrder(ExtKey(converted.order_id.to_string())),
+        ),
+    ] {
+        let result = plan(&snapshot)?;
+        let needs = result
+            .requirements
+            .iter()
+            .filter(|r| r.node.item_id == motor)
+            .collect::<Vec<_>>();
+        assert_eq!(needs.len(), 3);
+        assert!(needs.iter().all(|r| r.need_date == work.release_date));
+        assert_eq!(
+            needs[0].demand,
+            DemandRef::Forecast(ExtKey(forecast.to_string()))
+        );
+        assert_eq!(needs[1].enables_supply, Some(order));
+        assert_eq!(
+            needs[2].demand,
+            DemandRef::SalesOrderLine(ExtKey(sale.to_string()))
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn work_round_trips_frozen_inputs_after_bom_edit(pool: PgPool) -> TestResult {
     #[derive(sqlx::FromRow)]
     struct Job {

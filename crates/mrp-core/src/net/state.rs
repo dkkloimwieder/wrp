@@ -77,7 +77,7 @@ pub(super) struct PoolState<'a> {
 /// Nominal timing and unassigned quantity before dependency propagation.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct SupplyBalance<'a> {
-    /// Existing receipts borrow their key. Surplus inherits the triggering need and split.
+    /// Existing receipts borrow their key. Planned lots use their run-local sequence.
     pub(super) durable_key: Cow<'a, str>,
     /// Original receipt for action targeting and the fixed date of uncertain supply.
     pub(super) receipt: Option<&'a SupplyOccurrence>,

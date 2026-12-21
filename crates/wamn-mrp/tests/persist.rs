@@ -91,6 +91,30 @@ async fn two_sites(pool: &PgPool) -> TestResult<Fixture> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn stored_order_ids_increase_with_planned_order_id(pool: PgPool) -> TestResult {
+    two_sites(&pool).await?;
+    let (run, mut result) = simulate(&pool).await?;
+    // Each lot has a distinct source. Write them in reverse sequence.
+    result.planned_orders.sort_unstable_by_key(|o| o.id);
+    let expected = result
+        .planned_orders
+        .iter()
+        .map(|o| o.item_source_id.0.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(expected.iter().collect::<BTreeSet<_>>().len(), 3);
+    result.planned_orders.reverse();
+    persist(&pool, &run, &result).await?;
+    let stored = sqlx::query_scalar::<_, String>(
+        "SELECT item_source_id::text FROM mrp_planned_order WHERE mrp_run_id = $1 ORDER BY id",
+    )
+    .bind(run.run_id())
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(stored, expected);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn residual_forecast_and_its_peg_round_trip(pool: PgPool) -> TestResult {
     let f = Fixture::new(pool.clone()).await?;
     let item = f.item("gear").await?;

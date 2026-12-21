@@ -307,7 +307,7 @@ fn row_16_business_keys_break_ties_between_sales_and_early_receipts() -> Result<
 }
 
 #[test]
-fn row_16_rop_assemblies_compete_for_stock_by_item_number() -> Result<(), PlanError> {
+fn row_16_rop_assemblies_compete_for_stock_by_lot_sequence() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let part = b.item("C");
     let stock = b.free_stock(&part, 1);
@@ -336,14 +336,9 @@ fn row_16_rop_assemblies_compete_for_stock_by_item_number() -> Result<(), PlanEr
         assert_eq!(result.peggings.len(), 1);
         let peg = &result.peggings[0];
         assert_eq!(peg.supply, stock);
-        let Some(a) = result
-            .planned_orders_for_item(&snapshot.policies[1].item_id)
-            .next()
-        else {
-            unreachable!("assembly A must reorder");
-        };
-        let Some(input) = result.requirement(&DemandRef::PlannedWorkOrder(a.id)) else {
-            unreachable!("assembly A needs one C");
+        let first = &result.planned_orders[0];
+        let Some(input) = result.requirement(&DemandRef::PlannedWorkOrder(first.id)) else {
+            unreachable!("the first assembly needs one C");
         };
         assert_eq!(peg.requirement_id, input.id);
     }
@@ -351,7 +346,7 @@ fn row_16_rop_assemblies_compete_for_stock_by_item_number() -> Result<(), PlanEr
 }
 
 #[test]
-fn row_16_shared_phantom_leaves_follow_the_sale_across_parent_nodes() -> Result<(), PlanError> {
+fn row_16_shared_phantom_leaves_follow_lot_sequence_across_parent_nodes() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let kit = b.item("kit");
     let bolt = b.item("bolt");
@@ -372,13 +367,12 @@ fn row_16_shared_phantom_leaves_follow_the_sale_across_parent_nodes() -> Result<
     snapshot.demands[0].durable_key = "sale-b".into();
     snapshot.demands[1].durable_key = "sale-a".into();
 
-    // The second node's sale wins the only bolt despite the first node
-    // receiving the smaller run-local planned order ID.
+    // The first lot gets the only bolt even though its sale sorts last.
     let result = plan(&snapshot)?;
     let winner = result
         .planned_orders
         .iter()
-        .find(|p| p.node.item_id.0 == "assembly-b");
+        .find(|p| p.node.item_id.0 == "assembly-a");
     assert!(
         winner.is_some_and(|order| result.requirements.iter().any(|r| r.node == bolt
             && r.parent_requirement_id.is_some()
