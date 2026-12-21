@@ -411,24 +411,48 @@ async fn scoped_simulation_saves_snapshot_and_preserves_authority(pool: PgPool) 
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn show_keeps_reschedule_out_before_excess_for_the_same_receipt(pool: PgPool) -> Result<()> {
+async fn run_stores_cancel_and_decrease_qty_and_show_keeps_reschedule_out_first(
+    pool: PgPool,
+) -> Result<()> {
     let f = common::Fixture::new(pool.clone()).await?;
     let item = f.item("motor").await?;
     f.buy(item, 1).await?;
-    f.purchase_line(f.purchase_order("purchase").await?, 1, item, 10, 0, 2)
-        .await?;
+    let purchase = f.purchase_order("purchase").await?;
+    let needed = f.purchase_line(purchase, 1, item, 10, 0, 2).await?;
+    let unused = f.purchase_line(purchase, 2, item, 8, 0, 2).await?;
     f.sales_line(f.sales_order("sale").await?, 1, item, 4, 0, 6)
         .await?;
-    success(
+    let run = id(&success(
         &pool,
         &["run", "--snapshot-at", &common::snapshot_at().to_rfc3339()],
-    )?;
+    )?)?;
+    let stored: Vec<(String, Uuid, Decimal, Decimal)> = sqlx::query_as(
+        "SELECT a.action_type, s.purchase_order_line_id, a.scheduled_qty, a.suggested_qty
+         FROM mrp_action_message a
+         JOIN mrp_supply s ON s.mrp_run_id = a.mrp_run_id AND s.id = a.supply_id
+         WHERE a.mrp_run_id = $1 AND a.suggested_date IS NULL ORDER BY a.action_type",
+    )
+    .bind(run)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        stored,
+        [
+            ("cancel".into(), unused, 8.into(), Decimal::ZERO),
+            ("decrease_qty".into(), needed, Decimal::TEN, 4.into()),
+        ]
+    );
     let shown = success(&pool, &["show"])?;
     let actions: Vec<_> = shown
         .split_whitespace()
-        .filter(|word| matches!(*word, "reschedule_out" | "excess_within_horizon"))
+        .filter(|word| {
+            matches!(
+                *word,
+                "reschedule_out" | "cancel" | "decrease_qty" | "excess_within_horizon"
+            )
+        })
         .collect();
-    assert_eq!(actions, ["reschedule_out", "excess_within_horizon"]);
+    assert_eq!(actions, ["reschedule_out", "cancel", "decrease_qty"]);
     Ok(())
 }
 

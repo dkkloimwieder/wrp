@@ -110,10 +110,12 @@ pub(super) async fn display(pool: &PgPool, requested: Option<Uuid>) -> Result<()
          LEFT JOIN mrp_supply u ON u.mrp_run_id = a.mrp_run_id AND u.id = a.supply_id
          WHERE a.mrp_run_id = $1
          ORDER BY a.scheduled_date, i.number, s.number,
-                  -- Keep tied messages in the alphabetical order of the action names before the rename.
+                  -- Preserve the original order for ties. Put cancel and decrease_qty just after
+                  -- the excess message they replace so reschedule_out still comes first.
                   array_position(ARRAY[
                       'blocked_allocation', 'reschedule_out', 'dependency_cycle', 'engineering_hold',
-                      'excess_within_horizon', 'reschedule_in', 'late_component', 'past_due_release',
+                      'excess_within_horizon', 'cancel', 'decrease_qty',
+                      'reschedule_in', 'late_component', 'past_due_release',
                       'review_displaced_receipt', 'shortage'
                   ], a.action_type), a.id",
     )

@@ -425,7 +425,8 @@ CREATE TABLE mrp_action_message (
                           'shortage', 'late_component', 'past_due_release', 'engineering_hold',
                           'blocked_allocation', 'dependency_cycle',
                           'reschedule_in', 'reschedule_out',
-                          'excess_within_horizon', 'review_displaced_receipt'
+                          'excess_within_horizon', 'cancel', 'decrease_qty',
+                          'review_displaced_receipt'
                       )),
     scheduled_date    date,
     suggested_date    date,

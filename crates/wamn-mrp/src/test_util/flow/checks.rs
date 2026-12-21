@@ -181,7 +181,7 @@ const NEW_ORDERS: &str = "
 
 const EXCESS: &str = "
     SELECT DISTINCT ON (m.id)
-           concat_ws(' ', s.supply_type, l.number, rtrim(i.number, '0123456789'), po.trigger_type),
+           concat_ws(' ', m.action_type, s.supply_type, l.number, rtrim(i.number, '0123456789'), po.trigger_type),
            i.number,
            format('item=%s site=%s run1=(planned=%s qty=%s available=%s) firm=%s converted=%s run2=(message=%s supply=%s scheduled=%s suggested=%L date=%s)',
                   i.number, l.number, f.origin_planned_order_id, f.quantity, f.available_date,
@@ -198,7 +198,8 @@ const EXCESS: &str = "
          OR f.converted_transfer_order_id = tol.transfer_order_id)
     JOIN mrp_planned_order po ON po.mrp_run_id = f.origin_run_id AND po.id = f.origin_planned_order_id
     JOIN item i ON i.id = m.item_id JOIN location l ON l.id = m.site_location_id
-    WHERE m.mrp_run_id = $2 AND m.action_type = 'excess_within_horizon' ORDER BY m.id, f.id";
+    WHERE m.mrp_run_id = $2 AND m.action_type IN ('excess_within_horizon', 'cancel', 'decrease_qty')
+    ORDER BY m.id, f.id";
 
 const COVERAGE: &str = "
     WITH coverage AS (
