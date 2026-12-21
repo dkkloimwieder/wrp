@@ -498,6 +498,21 @@ Each stage made one call per order.
 | Transfer | 13,930 | 141,448 | 137.239 | 8.298 | 69.679 | 4.277 |
 | Work | 13,430 | 68,724 | 131.826 | 8.233 | 74.326 | 4.646 |
 
+### Render a plan as a Gantt page
+
+`scripts/render-plan.sh` writes one MRP run to a single HTML file that a browser opens without a server.
+Each row is one item at one site. Bars run from release to availability, and diamonds mark sales and forecasts.
+Curves connect each supply to the order or demand that it covers. Click a bar or a diamond to show only its supply chain.
+
+```bash
+scripts/render-plan.sh --workload 3            # new database mrp_render_3, then target/mrp-plan-3.html
+scripts/render-plan.sh                         # latest published run in DATABASE_URL, then target/mrp-plan.html
+scripts/render-plan.sh --run <run id> --out plan.html
+```
+
+With `--workload N`, the script drops and creates the database `mrp_render_N`, loads the benchmark workload with N product families and runs MRP.
+Keep N small. The page shows every order, and 500 families give about 48,000 bars.
+
 ## Decisions and defaults
 
 ### External review, pass 1

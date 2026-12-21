@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>MRP plan</title>
+<style>
+:root{--bg:#fbfbfa;--fg:#1d1d1b;--mut:#8a8a85;--grid:#e7e6e2;--buy:#3b6fd8;--make:#2f9e62;--move:#e08a1e;--sale:#c2287a;--fc:#7a4fd1;--late:#d23b2c;--ex:#5f5f5a}
+body{margin:0;font:12px system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+header{padding:10px 14px;border-bottom:1px solid var(--grid);display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+header h1{font-size:14px;margin:0}
+.lg{display:flex;gap:12px;align-items:center;flex-wrap:wrap;color:#444}
+.sw{display:inline-block;width:14px;height:8px;border-radius:2px;margin-right:4px;vertical-align:middle}
+label{cursor:pointer}
+#wrap{display:flex;overflow:auto;height:calc(100vh - 92px)}
+#names{position:sticky;left:0;background:var(--bg);z-index:2;border-right:1px solid var(--grid)}
+svg text{font:11px system-ui,sans-serif}
+.bar{cursor:pointer}
+.dim{opacity:.12}
+.link{fill:none;stroke:#9a9a94;stroke-width:1;opacity:.55}
+.link.late{stroke:var(--late);opacity:.8}
+.link.hi{stroke-width:2;opacity:1}
+#tip{position:fixed;pointer-events:none;background:#1d1d1b;color:#fff;padding:6px 8px;border-radius:4px;font-size:11px;white-space:pre;display:none;z-index:9;max-width:520px}
+#hint{color:var(--mut)}
+</style></head><body>
+<header><h1>MRP plan, run <span id="rid"></span></h1>
+<div class="lg"><span><i class="sw" style="background:var(--buy)"></i>purchase</span><span><i class="sw" style="background:var(--make)"></i>work</span><span><i class="sw" style="background:var(--move)"></i>transfer</span>
+<span><i class="sw" style="background:var(--ex)"></i>existing order</span><span><i class="sw" style="background:var(--sale);width:8px;transform:rotate(45deg)"></i>sale</span><span><i class="sw" style="background:var(--fc);width:8px;transform:rotate(45deg)"></i>forecast</span>
+<span><i class="sw" style="border:2px solid var(--late);background:none"></i>past due or late</span><span><i class="sw" style="background:repeating-linear-gradient(45deg,#bbb 0 2px,transparent 2px 4px)"></i>delay until projected date</span></div>
+<label><input type="checkbox" id="links" checked> links</label>
+<label>zoom <input type="range" id="zoom" min="6" max="40" value="16"></label>
+<span id="hint">Bars run from release to availability. Click a bar or a demand to follow its pegs. Click empty space to reset.</span></header>
+<div id="wrap"><svg id="names"></svg><svg id="chart"></svg></div><div id="tip"></div>
+<script>
+const D =
+__DATA__
+;
+const day = s => Math.round(Date.parse(s + 'T00:00:00Z') / 864e5);
+const fmt = d => new Date(d * 864e5).toISOString().slice(0, 10);
+document.getElementById('rid').textContent = D.run.id.slice(0, 13) + '…, snapshot ' + D.run.snapshot_at.slice(0, 10);
+const t0 = day(D.run.snapshot_at.slice(0, 10));
+// Nodes: planned orders and existing supplies are bars; requirements of sales and forecasts are diamonds.
+const supplyById = new Map(D.supplies.map(s => [s.id, s]));
+const plannedById = new Map(D.planned.map(p => [p.id, p]));
+const reqById = new Map(D.reqs.map(r => [r.id, r]));
+const pegsByReq = new Map(), pegsBySupply = new Map();
+for (const g of D.pegs) { (pegsByReq.get(g.req) || pegsByReq.set(g.req, []).get(g.req)).push(g); (pegsBySupply.get(g.supply) || pegsBySupply.set(g.supply, []).get(g.supply)).push(g); }
+const nodes = [];
+const nodeOfPlanned = new Map(), nodeOfSupply = new Map();
+for (const p of D.planned) { const n = {kind: 'planned', p, row: p.item + ' @ ' + p.site, a: day(p.release), b: day(p.available), proj: p.projected ? day(p.projected) : null}; nodes.push(n); nodeOfPlanned.set(p.id, n); }
+for (const s of D.supplies) {
+  if (s.planned) { nodeOfSupply.set(s.id, nodeOfPlanned.get(s.planned)); continue; }
+  const dates = (pegsBySupply.get(s.id) || []).map(g => g.avail).filter(Boolean).map(day);
+  const d = dates.length ? Math.min(...dates) : t0;
+  const n = {kind: 'existing', s, row: s.item + ' @ ' + s.site, a: d, b: d}; nodes.push(n); nodeOfSupply.set(s.id, n);
+}
+const demandNode = new Map();
+for (const r of D.reqs) if (r.source === 'sale' || r.source === 'forecast') { const n = {kind: 'demand', r, row: r.item + ' @ ' + r.site, a: day(r.need), b: day(r.need)}; nodes.push(n); demandNode.set(r.id, n); }
+// Edges: supply node -> consumer (parent planned order or demand), one per peg.
+const edges = [];
+for (const g of D.pegs) {
+  const r = reqById.get(g.req), from = nodeOfSupply.get(g.supply);
+  const to = r.parent_po ? nodeOfPlanned.get(r.parent_po) : demandNode.get(r.id);
+  if (from && to) edges.push({from, to, g, r});
+}
+// Row order: parents above children, by longest path from a demand.
+const rows = [...new Set(nodes.map(n => n.row))];
+const level = Object.fromEntries(rows.map(r => [r, 0]));
+for (let i = 0; i < rows.length; i++) for (const e of edges) if (e.from.row !== e.to.row) level[e.from.row] = Math.max(level[e.from.row], level[e.to.row] + 1);
+rows.sort((x, y) => level[x] - level[y] || x.localeCompare(y));
+// Pack bars into lanes inside each row.
+const lanes = {};
+for (const row of rows) {
+  const list = nodes.filter(n => n.row === row).sort((x, y) => x.a - y.a || x.b - y.b);
+  const ends = [];
+  for (const n of list) { const end = Math.max(n.b, n.proj || 0) + 0.6; let k = ends.findIndex(e => e <= n.a); if (k < 0) { k = ends.length; ends.push(0); } ends[k] = end; n.lane = k; }
+  lanes[row] = Math.max(1, ends.length);
+}
+const allDays = nodes.flatMap(n => [n.a, n.b, n.proj || n.a]);
+const d0 = Math.min(...allDays, t0) - 2, d1 = Math.max(...allDays) + 3;
+const LH = 9, PAD = 8, NAMEW = 120, HEAD = 34;
+const ns = 'http://www.w3.org/2000/svg';
+const el = (tag, attrs, parent) => { const e = document.createElementNS(ns, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); parent && parent.appendChild(e); return e; };
+const color = {purchase: 'var(--buy)', work: 'var(--make)', transfer: 'var(--move)'};
+const tip = document.getElementById('tip');
+function text(n) {
+  if (n.kind === 'planned') { const p = n.p; return 'Planned ' + p.type + ' ' + p.item + ' @ ' + p.site + (p.src ? ' from ' + p.src : '') + '\nqty ' + p.qty + ', trigger ' + p.trigger + '\nrelease ' + p.release + (p.past_due ? ' (required ' + p.required_release + ', past due)' : '') + '\nreceipt ' + p.receipt + ', available ' + p.available + (p.projected && p.projected !== p.available ? '\nprojected available ' + p.projected : '') + '\nid ' + p.id; }
+  if (n.kind === 'existing') return 'Existing ' + n.s.type.replace(/_/g, ' ') + ' ' + n.s.label + '\n' + n.row + ', available ' + fmt(n.a);
+  const r = n.r; return (r.source === 'sale' ? 'Sale ' + r.label : 'Forecast') + ' ' + n.row + '\nneed ' + r.need + ', qty ' + r.qty + '\nlate ' + r.late_qty + ', uncovered ' + r.uncovered + (r.coverage ? '\ncovered by ' + r.coverage : '');
+}
+let X, Y;
+function draw() {
+  const W = +document.getElementById('zoom').value;
+  X = d => (d - d0) * W;
+  let y = HEAD; const rowY = {};
+  for (const r of rows) { rowY[r] = y; y += lanes[r] * LH + PAD * 2; }
+  Y = n => rowY[n.row] + PAD + n.lane * LH;
+  const H = y + 10, chart = document.getElementById('chart'), names = document.getElementById('names');
+  chart.innerHTML = names.innerHTML = '';
+  chart.setAttribute('width', X(d1)); chart.setAttribute('height', H); names.setAttribute('width', NAMEW); names.setAttribute('height', H);
+  const defs = el('defs', {}, chart);
+  const pat = el('pattern', {id: 'hatch', width: 4, height: 4, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)'}, defs); el('rect', {width: 2, height: 4, fill: '#bbb'}, pat);
+  const mk = el('marker', {id: 'arr', viewBox: '0 0 6 6', refX: 5, refY: 3, markerWidth: 5, markerHeight: 5, orient: 'auto'}, defs); el('path', {d: 'M0,0L6,3L0,6z', fill: '#9a9a94'}, mk);
+  for (const r of rows) {
+    el('rect', {x: 0, y: rowY[r], width: X(d1), height: lanes[r] * LH + PAD * 2, fill: rows.indexOf(r) % 2 ? '#f4f3ef' : 'transparent'}, chart);
+    el('text', {x: 8, y: rowY[r] + PAD + 9, fill: '#333'}, names).textContent = r;
+  }
+  for (let d = d0; d <= d1; d++) {
+    const dow = new Date(d * 864e5).getUTCDay();
+    if (dow === 0 || dow === 6) el('rect', {x: X(d), y: HEAD, width: W, height: H - HEAD, fill: '#00000008'}, chart);
+    if (dow === 1) { el('line', {x1: X(d), x2: X(d), y1: HEAD - 6, y2: H, stroke: 'var(--grid)'}, chart); el('text', {x: X(d) + 2, y: 14, fill: '#666'}, chart).textContent = fmt(d).slice(5); }
+  }
+  el('line', {x1: X(t0), x2: X(t0), y1: 18, y2: H, stroke: 'var(--late)', 'stroke-dasharray': '3 3'}, chart);
+  el('text', {x: X(t0) + 3, y: 28, fill: 'var(--late)'}, chart).textContent = 'snapshot';
+  const linkLayer = el('g', {id: 'linkLayer'}, chart), barLayer = el('g', {}, chart);
+  for (const e of edges) {
+    const x1 = X(e.from.b + 1), y1 = Y(e.from) + LH / 2 - 1, x2 = X(e.to.a) + (e.to.kind === 'demand' ? W / 2 - 4 : 0), y2 = Y(e.to) + LH / 2 - 1;
+    const mx = Math.max(24, Math.abs(x2 - x1) / 2);
+    e.path = el('path', {class: 'link' + (e.g.late ? ' late' : ''), d: 'M' + x1 + ',' + y1 + ' C' + (x1 + mx) + ',' + y1 + ' ' + (x2 - mx) + ',' + y2 + ' ' + x2 + ',' + y2, 'marker-end': 'url(#arr)'}, linkLayer);
+  }
+  for (const n of nodes) {
+    const g = el('g', {class: 'bar'}, barLayer); n.g = g; const y0 = Y(n);
+    if (n.kind === 'demand') {
+      const cx = X(n.a) + W / 2, cy = y0 + LH / 2 - 1, s = 4.5, late = n.r.late_qty > 0 || n.r.uncovered > 0;
+      el('path', {d: 'M' + cx + ',' + (cy - s) + 'L' + (cx + s) + ',' + cy + 'L' + cx + ',' + (cy + s) + 'L' + (cx - s) + ',' + cy + 'z', fill: n.r.source === 'sale' ? 'var(--sale)' : 'var(--fc)', stroke: late ? 'var(--late)' : 'none', 'stroke-width': 1.5}, g);
+    } else {
+      const fill = n.kind === 'existing' ? 'var(--ex)' : color[n.p.type];
+      if (n.proj && n.proj > n.b) el('rect', {x: X(n.b + 1), y: y0, width: X(n.proj) - X(n.b), height: LH - 2, fill: 'url(#hatch)'}, g);
+      el('rect', {x: X(n.a), y: y0, width: Math.max(3, X(n.b + 1) - X(n.a) - 1), height: LH - 2, rx: 2, fill, stroke: n.kind === 'planned' && n.p.past_due ? 'var(--late)' : 'none', 'stroke-width': 1.5}, g);
+    }
+    g.addEventListener('mousemove', ev => { tip.style.display = 'block'; tip.textContent = text(n); tip.style.left = Math.min(ev.clientX + 12, innerWidth - 380) + 'px'; tip.style.top = ev.clientY + 12 + 'px'; });
+    g.addEventListener('mouseleave', () => tip.style.display = 'none');
+    g.addEventListener('click', ev => { ev.stopPropagation(); focus(n); });
+  }
+  document.getElementById('linkLayer').style.display = document.getElementById('links').checked ? '' : 'none';
+}
+// Follow pegs both ways: what feeds this node and what it feeds.
+function focus(n) {
+  const keep = new Set([n]), hot = new Set();
+  const walk = (start, dir) => { const stack = [start]; while (stack.length) { const x = stack.pop(); for (const e of edges) { const [a, b] = dir ? [e.to, e.from] : [e.from, e.to]; if (a === x) { hot.add(e); if (!keep.has(b)) { keep.add(b); stack.push(b); } } } } };
+  walk(n, true); walk(n, false); keep.forEach(k => keep.add(k));
+  for (const m of nodes) m.g.classList.toggle('dim', !keep.has(m));
+  for (const e of edges) { e.path.classList.toggle('dim', !hot.has(e)); e.path.classList.toggle('hi', hot.has(e)); }
+  document.getElementById('linkLayer').style.display = '';
+}
+document.getElementById('chart').addEventListener('click', () => { for (const m of nodes) m.g.classList.remove('dim'); for (const e of edges) e.path.classList.remove('dim', 'hi'); draw(); });
+document.getElementById('zoom').addEventListener('input', draw);
+document.getElementById('links').addEventListener('change', draw);
+draw();
+</script></body></html>
