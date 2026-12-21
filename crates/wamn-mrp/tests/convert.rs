@@ -28,7 +28,7 @@ fn options() -> RunOptions {
     }
 }
 
-async fn firm(f: &Fixture, item: Uuid, opts: &RunOptions) -> TestResult<FirmPlannedOrder> {
+async fn plan_order(f: &Fixture, item: Uuid, opts: &RunOptions) -> TestResult<(Uuid, Uuid)> {
     f.policy(
         item,
         Policy {
@@ -48,6 +48,11 @@ async fn firm(f: &Fixture, item: Uuid, opts: &RunOptions) -> TestResult<FirmPlan
     .bind(f.site.id)
     .fetch_one(&f.pool)
     .await?;
+    Ok((published.run_id, planned_order))
+}
+
+async fn firm(f: &Fixture, item: Uuid, opts: &RunOptions) -> TestResult<FirmPlannedOrder> {
+    let (_, planned_order) = plan_order(f, item, opts).await?;
     Ok(firm_planned_order(&f.pool, planned_order).await?)
 }
 
@@ -59,7 +64,7 @@ async fn purchase(pool: &PgPool, opts: &RunOptions) -> TestResult<(Fixture, Firm
     Ok((f, firm_planned_order))
 }
 
-async fn assembly(pool: &PgPool) -> TestResult<(Fixture, FirmPlannedOrder, Uuid, Uuid)> {
+async fn pump_assembly(pool: &PgPool) -> TestResult<(Fixture, Uuid, Uuid, Uuid)> {
     let f = Fixture::new(pool.clone()).await?;
     let pump = f.item("pump").await?;
     let motor = f.item("motor").await?;
@@ -67,6 +72,11 @@ async fn assembly(pool: &PgPool) -> TestResult<(Fixture, FirmPlannedOrder, Uuid,
     let bom = f.bom("pump-bom", pump).await?;
     let line = f.component(bom, 1, motor, 2, 0).await?;
     f.make(pump, bom, 3).await?;
+    Ok((f, pump, motor, line))
+}
+
+async fn assembly(pool: &PgPool) -> TestResult<(Fixture, FirmPlannedOrder, Uuid, Uuid)> {
+    let (f, pump, motor, line) = pump_assembly(pool).await?;
     let work = firm(&f, pump, &options()).await?;
     Ok((f, work, motor, line))
 }
@@ -197,28 +207,39 @@ async fn purchase_round_trips_in_the_planning_timezone_and_base_unit(pool: PgPoo
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn tied_input_stays_between_forecast_and_sale_through_conversion(pool: PgPool) -> TestResult {
-    let (f, work, motor, _) = assembly(&pool).await?;
+    let (f, pump, motor, _) = pump_assembly(&pool).await?;
     // Day 12 less two processing days and three production days.
     let sale = f
         .sales_line(f.sales_order("motor-sale").await?, 1, motor, 1, 0, 7)
         .await?;
     let forecast = f.forecast(motor, "baseline", 2, 7).await?;
-    let before = extract(&pool, &options().extract).await?;
+    let opts = options();
+    let (run_id, lot) = plan_order(&f, pump, &opts).await?;
+    let planned = load_run(&pool, run_id).await?;
+    let pump_id = ExtKey(pump.to_string());
+    let pump_lot = planned
+        .planned_orders
+        .iter()
+        .find(|o| o.node.item_id == pump_id)
+        .ok_or("missing planned pump order")?
+        .id;
+    let work = firm_planned_order(&pool, lot).await?;
+    let firmed = plan(&extract(&pool, &opts.extract).await?.snapshot)?;
     let converted = convert_firm_planned_order(&pool, work.id).await?;
-    let after = extract(&pool, &options().extract).await?;
+    let after = plan(&extract(&pool, &opts.extract).await?.snapshot)?;
 
     let motor = ExtKey(motor.to_string());
-    for (snapshot, order) in [
+    for (result, order) in [
+        (planned, EnabledSupply::PlannedOrder(pump_lot)),
         (
-            before.snapshot,
+            firmed,
             EnabledSupply::FirmPlannedOrder(ExtKey(work.id.to_string())),
         ),
         (
-            after.snapshot,
+            after,
             EnabledSupply::WorkOrder(ExtKey(converted.order_id.to_string())),
         ),
     ] {
-        let result = plan(&snapshot)?;
         let needs = result
             .requirements
             .iter()

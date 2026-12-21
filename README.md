@@ -301,8 +301,8 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Time fence. This interval blocks new releases before Day 0 plus the configured calendar days. Existing orders stay in place and lateness still uses the original need date.
 - Reschedule in or out. The engine subtracts processing time from the earliest assigned need,
   including hard reservations, to suggest a receipt date. It leaves assignments and coverage intact.
-- Later receipts. When a receipt moves to a later date, the destination calendar and receiving time
-  determine when the units can support the hard safety stock floor again.
+- Later receipts. The destination calendar and receiving time determine when a delayed receipt
+  can support the soft or hard safety stock floor again.
 - Dampeners. A dampener suppresses small date changes. Only shifts beyond the directional threshold in calendar days trigger advice, at most once per eligible receipt or release.
 - Excess. The engine excludes units needed for soft or hard safety stock from excess advice. After delay propagation, it highlights better alternatives for review without moving assignments or cancelling orders.
 
@@ -454,12 +454,14 @@ The following results come from one benchmark with 500 families.
 | a | Converted orders match the count and total quantity of planned orders from run 1 for each order type. | Pass | 0 |
 | b | Run 2 creates no planned orders. | Pass | 0 |
 | c | No `excess_within_horizon` message in run 2 names a converted order. | Pass | 0 |
-| d | Across 6,786 demand keys for sales lines, releases and forecasts, each requirement keeps the same pegged quantity, uncovered quantity and latest availability date of pegged supply. | Pass | 0 |
+| d | The check covers 6,786 demand keys for sales lines, releases and forecasts. Each requirement keeps the same pegged quantity, uncovered quantity and latest availability date of pegged supply. | Pass | 0 |
 | e | Total requirement quantities match across runs for all 2,000 item and site pairs. | Pass | 0 |
 | f | None of the 48,359 conversions returns an `availability_change` or a `fallback_assignment`. | Pass | 0 |
 
-Both safety stock policies now protect the reserve from excess and `reschedule_out` advice, and purchase advice uses working days that the vendor and receiving site share.
-The planner breaks ties by lot sequence for new orders and by creation time for existing orders, so the benchmark preserves the tie order through firming and conversion.
+Both safety stock policies protect the reserve from excess and `reschedule_out` advice.
+Purchase advice uses days when both the vendor and the receiving site work.
+The planner breaks ties by lot sequence for new orders and by creation time for existing orders.
+In this benchmark, firming and conversion preserve the tie order.
 
 The integration test in [tests/flow.rs](crates/wamn-mrp/tests/flow.rs) runs the same flow with 3 families and requires all six checks to pass.
 
@@ -566,7 +568,7 @@ The MRP document or an explicit user decision sets these rules.
 | 30 | Order availability | With zero built quantity and no material consumption, manual and converted orders keep their full known production interval. Firm planned orders keep frozen receiving time. If current processing changes availability at conversion, the command reports the frozen and new dates. | dates, coverage, firm planned orders |
 | 31 | Planning timezone | One database timezone defaults to UTC, and `set-timezone` fails during an authoritative run. After publication, a timezone change affects later reads and conversions of frozen dates. | dates, firm planned orders |
 | 32a | Stable ties | For tied requirements and receipts, the planner sorts existing work, transfer, purchase and firm planned orders by UUIDv7 in creation order. New lots follow in planning sequence. Sales and forecasts keep their business keys. | allocation |
-| 32b | Firm planned order ties | If a planner firms or converts lots in a different sequence, the tie order can change once to follow the new order IDs. Within a firm planned order, the planner sorts frozen lines by line number. | allocation, firm planned orders |
+| 32b | Firm planned order ties | Firming and conversion each assign new IDs, so ties follow the creation time of the new orders. If lots are firmed or converted out of planning sequence, ties can change once at firming and again at conversion. Within a firm planned order, the planner sorts frozen lines by line number. | allocation, firm planned orders |
 | 33 | Boundary dates | Extraction schedules from the display boundary and the next day, carrying both bounds and each POQ extension through parent routes. The cutoff includes the first bound and all dates before the second bound. | dates, quantities |
 | 34 | Partial consumption | In the line unit, remaining input equals `max(0, expected_quantity × (1 + scrap_allowance_rate) - consumed_quantity)`. Extraction converts this balance to base units and rounds half-up once to six places. Exhaustion of a previously representable gross input leaves zero demand even with unfinished output. | quantities |
 | 35 | Incompatible units | Extraction rejects incompatible units on retained outstanding inputs and identifies the work order, operation and input line. This includes future inputs with allocation references and every required level of a future dependency chain. | quantities, coverage, allocation |
@@ -580,7 +582,7 @@ The MRP document or an explicit user decision sets these rules.
 | 42 | Reorder timing | ROP runs once after hard matching and before soft assignment. It adds dependable unreserved receipts through the cutoff to free stock and subtracts remaining demand due through Day 0. It excludes uncertain, undated and later receipts and creates no separate safety refill. | quantities, dates, coverage |
 | 43 | Reserve priority | Dependable free receipts count once through the attainable refill date. Before explosion, each split lot inherits the priority and rank of its first regular peg. At equal dates and priorities, pure reserve lots rank last. | quantities, dates, coverage, allocation |
 | 44a | Fence and advice | A fence of N calendar days keeps automatic releases on or after Day 0 + N and preserves required dates. Existing supply wins ties, and advice leaves orders, reservations and coverage unchanged. | dates, coverage, allocation, firm planned orders |
-| 44b | Advice details | Without a working receipt date on or after Day 0, the planner omits advice. For purchases and work orders, `reschedule_in` advice asks planners to shorten supply time. Lead time and remaining production duration do not limit these requests. For a transfer awaiting dispatch, the route calendars must allow dispatch, transit and receiving to finish by the need date. Otherwise the planner omits `reschedule_in` advice. Advice respects reservations and leaves netting dates unchanged. Each `reschedule_out` recommendation must protect the hard floor together with all previous recommendations. Only free units count from original availability through the day before the new availability date. | dates, quantities, coverage |
+| 44b | Advice details | Without a working receipt date on or after Day 0, the planner omits advice. For purchases and work orders, `reschedule_in` advice asks planners to shorten supply time. Lead time and remaining production duration do not limit these requests. For a transfer awaiting dispatch, the route calendars must allow dispatch, transit and receiving to finish by the need date. Otherwise the planner omits `reschedule_in` advice. Advice respects reservations and leaves netting dates unchanged. Under both soft and hard policies, each `reschedule_out` recommendation must protect the safety stock floor together with all previous recommendations. Only free units count from original availability through the day before the new availability date. | dates, quantities, coverage |
 | 45a | Fulfillment attribution | Extraction attributes cumulative fulfillment once, first to closed releases, then to open releases, then to the line remainder. Each release group uses schedule order. | quantities, dates |
 | 45b | Forecast cutoff | Matching uses the full forecast history. It includes sales and buckets through `calc_horizon_date + forecast_consume_back_days`. Only eligible positive residuals from `snapshot_date - forecast_consume_back_days` through `calc_horizon_date` create forecast requirements. | quantities, dates |
 | 45c | Policy units | Section 3.1 defines policy quantities in the base unit of each item family. | quantities |

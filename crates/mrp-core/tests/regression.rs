@@ -1182,6 +1182,44 @@ fn row_25_hard_safety_stock_reports_the_breach_and_recovery_separately() -> Resu
     Ok(())
 }
 
+fn friday_vendor_purchase(
+    scheduled: i32,
+    need: i32,
+    processing: u32,
+    available: i32,
+) -> Result<(PlanningResult, SupplyRef), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 12);
+    let po = b.po(&item, 10, scheduled);
+    b.sale(&item, 10, need);
+    let fridays = b.calendar(0b001_0000);
+    let mut s = b.build();
+    s.supplies[0].vendor_calendar_id = Some(fridays);
+    s.policies[0].gr_processing_days = processing;
+    s.supplies[0].gr_processing_days = processing;
+    s.supplies[0].available_date = Some(day(available));
+    Ok((plan_in_both_orders(&s)?, po))
+}
+
+#[test]
+fn row_26_friday_vendor_can_bring_a_late_purchase_forward_even_if_still_late()
+-> Result<(), PlanError> {
+    for (need, processing, available) in [(1, 0, 11), (4, 1, 12)] {
+        let (result, po) = friday_vendor_purchase(11, need, processing, available)?;
+        assert_eq!(result.actions.len(), 1);
+        assert_action(
+            &result.actions[0],
+            ActionType::RescheduleIn,
+            ActionTarget::PurchaseOrderLine(external_id(&po)),
+            10,
+            Some(11),
+            Some(4),
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn row_26_purchase_moves_to_a_day_both_vendor_and_site_work() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
@@ -1418,6 +1456,15 @@ fn reschedule_out_messages_share_only_free_stock_above_the_floor() -> Result<(),
         Some(0),
         Some(2),
     );
+    Ok(())
+}
+
+#[test]
+fn row_27_friday_vendor_cannot_delay_a_purchase_past_the_need() -> Result<(), PlanError> {
+    for (need, processing, available) in [(1, 0, 0), (4, 1, 1)] {
+        let (result, _) = friday_vendor_purchase(0, need, processing, available)?;
+        assert!(result.actions.is_empty(), "{:?}", result.actions);
+    }
     Ok(())
 }
 
@@ -1945,6 +1992,33 @@ fn purchase_restoring_the_soft_floor_is_not_excess() -> Result<(), PlanError> {
 }
 
 #[test]
+fn soft_floor_recovery_gives_no_suggested_date_for_another_item() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 2);
+    b.po(&item, 5, 2);
+    let other = b.item("motor");
+    let sale = b.sale(&other, 1, 1);
+    let mut s = b.build();
+    s.policies[0].safety_stock_qty = 5.into();
+    s.policies[0].safety_stock_policy = SafetyStockPolicy::Soft;
+    s.policies[1].planning_method = PlanningMethod::None;
+
+    let result = plan(&s)?;
+    let missing = assert_coverage(&result, &sale, 1, 1, [0, 0, 1], None, true);
+    assert_eq!(result.actions.len(), 1);
+    assert_action(
+        &result.actions[0],
+        ActionType::Shortage,
+        ActionTarget::Requirement(missing.id),
+        1,
+        Some(1),
+        None,
+    );
+    Ok(())
+}
+
+#[test]
 fn purchase_holding_the_soft_floor_until_a_sale_stays_on_time() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
@@ -1959,6 +2033,32 @@ fn purchase_holding_the_soft_floor_until_a_sale_stays_on_time() -> Result<(), Pl
     let row = assert_coverage(&result, &sale, 4, 5, [5, 0, 0], Some(2), false);
     assert_pegs(&result, row, &[(&po, 5, OnTime(2), None)]);
     assert!(result.actions.is_empty(), "{:?}", result.actions);
+    Ok(())
+}
+
+#[test]
+fn purchase_above_the_soft_floor_can_move_to_the_sale_date() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 2);
+    b.free_stock(&item, 5);
+    let po = b.po(&item, 3, 2);
+    b.sale(&item, 7, 4);
+    let mut s = b.build();
+    s.policies[0].safety_stock_qty = 5.into();
+    s.policies[0].safety_stock_policy = SafetyStockPolicy::Soft;
+
+    let result = plan(&s)?;
+    let advice: Vec<_> = result.actions_by_type(ActionType::RescheduleOut).collect();
+    assert_eq!(advice.len(), 1);
+    assert_action(
+        advice[0],
+        ActionType::RescheduleOut,
+        ActionTarget::PurchaseOrderLine(external_id(&po)),
+        3,
+        Some(2),
+        Some(4),
+    );
     Ok(())
 }
 

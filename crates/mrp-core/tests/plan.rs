@@ -1039,18 +1039,21 @@ fn rop_orders_one_fixed_lot_and_leaves_the_remaining_component_shortage_visible(
 fn tied_component_needs_follow_lot_sequence_even_when_sale_keys_run_backwards()
 -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
-    let kit = b.item("kit");
     let part = b.item("part");
-    let bom = b.bom(&kit);
-    b.component(&bom, &part, 1);
-    b.make(&kit, &bom, 2);
     b.buy(&part, 1);
-    // Both sales require a release on day zero.
-    b.sale(&kit, 1, 0);
-    b.sale(&kit, 1, 1);
+    // Both assemblies release their first lot on day zero.
+    for name in ["kit-a", "kit-b"] {
+        let kit = b.item(name);
+        let bom = b.bom(&kit);
+        b.component(&bom, &part, 1);
+        b.make(&kit, &bom, 2);
+        b.sale(&kit, 1, 2);
+    }
     let mut snapshot = b.build();
     snapshot.demands[0].durable_key = "sale:Z".into();
     snapshot.demands[1].durable_key = "sale:A".into();
+    snapshot.boms[0].components[0].durable_key = "Z".into();
+    snapshot.boms[1].components[0].durable_key = "A".into();
 
     let result = plan(&snapshot)?;
     let inputs = result

@@ -31,8 +31,8 @@ Build in-memory PlanningSnapshot     -> Result<PlanningResult,            Assign
   increasing UUIDs to planned orders in `PlannedOrderId` order.
   The keys in section 4.3 break ties between requirements and between receipts.
   UUIDv7 puts existing orders in creation order. New lots follow in planning sequence.
-  If a planner firms or converts lots in a different sequence, the tie order can change once
-  to match the creation order of the new records.
+  Firming and conversion each assign new IDs, so ties follow the creation time of the new orders.
+  If lots are firmed or converted out of planning sequence, ties can change once at firming and again at conversion.
 
 ### What an Authoritative Run Promises (Infinite Capacity, Fixed Lead Times)
 1. **Need:** How much is needed, by whom, in which `demand_pool`, and on which date?
@@ -602,8 +602,10 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
    points and safety stock refills alike. For each nonempty BOM line key along the component
    path, append a null byte, `component:` and the line key.
    The text `planned` sorts after every UUID. Sales and forecasts keep their
-   `sale:` and `forecast:` keys. The shared `order:` prefix keeps tied order requirements
-   after forecasts and before sales through firming and conversion.
+   `sale:` and `forecast:` keys. For equal need dates, priorities and ranks, the `order:`
+   prefix puts order requirements after forecasts and before sales. This holds through firming and conversion.
+   A component of a pure safety stock refill ranks after regular demand while the lot is planned.
+   Once the planner firms the lot, the component ranks as regular demand.
 
    * Consume on-time supplies (`supply.day <= need_date` and `!supply_uncertain`) in stable order until `remaining == 0`.
    * While `remaining > 0`:
@@ -673,9 +675,9 @@ Build the snapshot sourcing DAG (`make` + `transfer`; only transfers crossing th
      duration do not limit these requests. For a transfer awaiting dispatch, the route calendars
      must allow dispatch, transit and receiving to finish by the need date. Otherwise the planner
      omits `reschedule_in` advice.
-   * For a purchase line or release, find the suggested receipt date as for a planned purchase
-     with the same need date, receiving time and zero lead time. Choose a day when both the
-     vendor and the receiving site work. If the receipt has no vendor calendar, use the site
+   * For a purchase line or release, calculate the suggested receipt date as for a planned purchase
+     with the same need date and receiving time. Assume zero lead time. Choose a day when both
+     the vendor and the receiving site work. If the receipt has no vendor calendar, use the site
      calendar alone. Omit the message if the suggested date equals the scheduled date.
    * Under both policies, protect the safety stock quantity across all `reschedule_out` suggestions.
      Check each move together with all earlier suggestions. Count only free units from original

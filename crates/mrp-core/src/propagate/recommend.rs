@@ -435,11 +435,14 @@ fn receipt_dates(
     ) && let Some(vendor) = &receipt.vendor_calendar_id
     {
         // Advice for an existing purchase is independent of procurement lead time.
-        calendars
+        let deadline = receipt_by(&site, need, processing).ok()?;
+        let suggested = calendars
             .purchase(vendor, site, 0)
             .ok()?
             .purchase_advice(need, processing)
-            .ok()?
+            .ok()?;
+        // Recovery from Day 0 may improve a late receipt even if it misses the deadline.
+        (suggested <= scheduled || suggested <= deadline).then_some(suggested)?
     } else {
         let deadline = receipt_by(&site, need, processing).ok()?;
         site.next_working_day(deadline.max(snapshot_date)).ok()?
