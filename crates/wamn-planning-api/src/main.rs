@@ -31,6 +31,14 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("Could not listen on {}", cli.listen))?;
     println!("Listening on http://{}", listener.local_addr()?);
-    axum::serve(listener, wamn_planning_api::router(pool)).await?;
+    let app = wamn_planning_api::router(pool).layer(axum::middleware::map_response(
+        async |response: axum::response::Response| {
+            if let Some(error) = response.extensions().get::<std::sync::Arc<sqlx::Error>>() {
+                eprintln!("Request failed: {error}");
+            }
+            response
+        },
+    ));
+    axum::serve(listener, app).await?;
     Ok(())
 }
