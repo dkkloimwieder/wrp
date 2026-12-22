@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use axum::{Json, extract::State};
 use serde::Serialize;
 use serde_json::{Map, Value};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 
 use crate::{
     error::{Error, JsonBody, RowError},
@@ -125,6 +125,15 @@ pub(crate) async fn apply(
         return Ok(Err(errors));
     }
     tx.commit().await?;
+    for (name, count) in &counts {
+        if count.inserted + count.updated > 1_000 {
+            // unpack accepts only known table names.
+            let sql = format!("ANALYZE {name}");
+            if let Err(error) = sqlx::query(AssertSqlSafe(sql)).execute(pool).await {
+                eprintln!("ANALYZE failed for {name}: {error}");
+            }
+        }
+    }
     Ok(Ok(counts))
 }
 

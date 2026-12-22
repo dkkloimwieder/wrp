@@ -296,6 +296,11 @@ Lock `mrp_planning_control` first for authoritative admission, publication, firm
 For conversion, lock the firm planned order next.
 Operational postings read the timezone without locking planning control. Use a fixed order for locks on orders, releases, allocations and inventory.
 
+MRP runs `ANALYZE` on five result tables after each run unless the run fails.
+The database role that runs MRP must own each table or have the `MAINTAIN` privilege on it.
+The tables are `mrp_planned_order`, `mrp_supply`, `mrp_requirement`, `mrp_pegging` and `mrp_action_message`.
+If the role lacks both ownership and the privilege, PostgreSQL skips that table and issues a warning.
+
 MRP and scheduling read `system_setting.timezone`, initially `UTC`. Each `sched_run` records the zone it used in `planning_timezone`.
 `wamn-mrp set-timezone` checks the name against `pg_timezone_names` and writes `system_setting.timezone`.
 During an authoritative run, `set-timezone` fails because it requests the same advisory lock in shared mode.

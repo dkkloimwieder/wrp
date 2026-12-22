@@ -20,7 +20,7 @@ pub struct RunOutcome {
     pub status: RunStatus,
     /// Authoritative admission number, or zero for a simulation.
     pub admission_seq: i64,
-    /// Recoverable discrepancies reported during extraction.
+    /// Warnings from extraction or the final statistics update.
     pub warnings: Vec<String>,
     /// Rows written to each output table.
     pub counts: PersistSummary,
@@ -75,7 +75,20 @@ pub async fn run(pool: &PgPool, options: &RunOptions) -> Result<RunOutcome, Erro
         // A database failure may also prevent recording the original error.
         let _ = control::fail(pool, &mut handle, &error.to_string()).await;
     }
-    outcome
+    let mut outcome = outcome?;
+    if let Err(error) = sqlx::query(
+        "ANALYZE mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message",
+    )
+    .execute(pool)
+    .await
+    {
+        let reason = match error {
+            sqlx::Error::Database(db) => db.message().to_owned(),
+            other => other.to_string(),
+        };
+        outcome.warnings.push(format!("ANALYZE failed ({reason})."));
+    }
+    Ok(outcome)
 }
 
 async fn run_admitted(pool: &PgPool, handle: &mut RunHandle) -> Result<RunOutcome, Error> {

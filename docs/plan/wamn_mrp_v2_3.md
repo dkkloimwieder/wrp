@@ -1067,6 +1067,12 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
   `run.base_firming_seq = control.last_firming_seq`; update `authoritative_run_id`,
   `published_admission_seq`, new run `status = 'published'`, and prior authoritative run
   `status = 'superseded'` in one transaction; otherwise mark `run.status = 'stale'`.
+* **Table statistics.** Commit the final run status and release the planning lock before updating statistics.
+  Run `ANALYZE` after each `published` or `stale` run and each `completed` simulation.
+  Include only `mrp_planned_order`, `mrp_supply`, `mrp_requirement`, `mrp_pegging` and `mrp_action_message`.
+  Each run adds a new run ID that the old statistics do not cover.
+  If `ANALYZE` fails, keep the run status and add one warning to `RunOutcome.warnings`.
+  Skip this step if the run fails.
 * **Idempotent Firming of Planned Orders (`mrp_planned_order` $\to$ `mrp_firm_planned_order`):**
   1. Acquire `mrp_planning_control FOR UPDATE`.
   2. Look up `mrp_firm_planned_order` by `origin_planned_order_id = planned_order_id` **under the

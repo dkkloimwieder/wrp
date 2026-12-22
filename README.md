@@ -200,28 +200,22 @@ demo="planning_api_$$"
 docker compose exec -T postgres createdb -U wamn "$demo"
 export DATABASE_URL="postgres://wamn:wamn@127.0.0.1:55432/$demo"
 cargo run -p wamn-mrp -- migrate
-printf 'demo=%s\n' "$demo"
 cargo run -p wamn-planning-api
 ```
 
 ### Plan and schedule 10,000 items
 
-Open a second terminal at the repository root. Copy the `demo=planning_api_...` line printed above
-and run it there. Run the remaining demo commands in that terminal.
+Open a second terminal at the repository root. Run the remaining demo commands in that terminal.
 
 The two demo calls generate data without saving it. Pipe each response to the import call.
 Load the catalog first. Then generate 50 sales orders for five items and 12 weeks of forecasts.
 Run MRP with a 400-day horizon.
 
-After a large import or MRP run, PostgreSQL lacks statistics for the new rows.
-The next call can be slow until autovacuum collects them.
-With 500 sales orders, the scheduling run took 273 seconds without statistics and 8 seconds with them.
-The `ANALYZE` commands below collect them immediately before demand generation and scheduling.
+With 500 sales orders for 50 items, an MRP run took 4 to 11 seconds. A scheduling run took 4 to 8 seconds.
 
 ```bash
 api=http://127.0.0.1:7820/api
 curl -fsS "$api/demo/catalog" | curl -fsS --json @- "$api/import" | jq '.item'
-docker compose exec -T postgres psql -U wamn -d "$demo" -c 'ANALYZE'
 demand='{"site":"D10-SITE","start_date":"2026-01-05","orders":50,"items":5,
   "min_qty":1,"max_qty":10,"sales_days":180,"forecast_weeks":12}'
 curl -fsS --json "$demand" "$api/demo/demand" |
@@ -238,7 +232,6 @@ planned=$(curl -fsS "$api/mrp" |
   jq -er 'first(.mrp_planned_order[] | select(.order_type == "work") | .id)')
 firm=$(curl -fsS --json '{}' "$api/mrp/planned-order/$planned/firm" | jq -er '.id')
 curl -fsS --json '{}' "$api/mrp/firm-planned-order/$firm/convert" | jq
-docker compose exec -T postgres psql -U wamn -d "$demo" -c 'ANALYZE'
 curl -fsS --json "$run" "$api/scheduling/run" | jq '{run_id,status,counts}'
 ```
 

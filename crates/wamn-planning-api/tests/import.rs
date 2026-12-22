@@ -20,6 +20,101 @@ async fn send(pool: &PgPool, doc: Value, status: u16) -> Result<Value> {
     Ok(serde_json::from_str(&response.body)?)
 }
 
+fn calendars(count: usize, name: &str) -> Vec<Value> {
+    (0..count)
+        .map(|i| json!({"code":format!("C{i}"),"name":name}))
+        .collect()
+}
+
+async fn estimate(pool: &PgPool, table: &str) -> sqlx::Result<i64> {
+    sqlx::query_scalar("SELECT reltuples::bigint FROM pg_class WHERE oid = $1::regclass")
+        .bind(table)
+        .fetch_one(pool)
+        .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn import_updates_statistics_only_above_one_thousand_changes_per_table(
+    pool: PgPool,
+) -> Result<()> {
+    // Keep automatic analysis from changing the estimate between requests.
+    sqlx::query("ALTER TABLE shift_calendar SET (autovacuum_enabled = false)")
+        .execute(&pool)
+        .await?;
+    send(&pool, json!({"employee":[{"number":"A"}]}), 200).await?;
+    assert_eq!(estimate(&pool, "employee").await?, -1);
+
+    send(
+        &pool,
+        json!({"shift_calendar":calendars(1000, "Early")}),
+        200,
+    )
+    .await?;
+    assert_eq!(estimate(&pool, "shift_calendar").await?, -1);
+
+    let counts = send(
+        &pool,
+        json!({
+            "shift_calendar":calendars(1001, "Late"),
+            "employee":[{"number":"B"}]
+        }),
+        200,
+    )
+    .await?;
+    assert_eq!(
+        counts["shift_calendar"],
+        json!({"inserted":1,"updated":1000})
+    );
+    assert!(estimate(&pool, "shift_calendar").await? >= 0);
+    assert_eq!(estimate(&pool, "employee").await?, -1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn import_succeeds_and_updates_other_statistics_after_a_lock_timeout(
+    pool: PgPool,
+) -> Result<()> {
+    // Automatic analysis could hide a missing update of the second table.
+    sqlx::query("ALTER TABLE shift_calendar SET (autovacuum_enabled = false)")
+        .execute(&pool)
+        .await?;
+    let mut blocker = pool.begin().await?;
+    sqlx::query("LOCK TABLE employee IN SHARE UPDATE EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await?;
+    let importer = PgPool::connect_with(
+        pool.connect_options()
+            .as_ref()
+            .clone()
+            .options([("lock_timeout", "100ms")]),
+    )
+    .await?;
+    let employees: Vec<_> = (0..1001)
+        .map(|i| json!({"number":format!("E{i}")}))
+        .collect();
+    let counts = send(
+        &importer,
+        json!({
+            "employee":employees,
+            "shift_calendar":calendars(1001, "Early")
+        }),
+        200,
+    )
+    .await?;
+    importer.close().await;
+    assert_eq!(counts["employee"]["inserted"], 1001);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM employee")
+            .fetch_one(&pool)
+            .await?,
+        1001
+    );
+    assert_eq!(estimate(&pool, "employee").await?, -1);
+    assert!(estimate(&pool, "shift_calendar").await? >= 0);
+    blocker.rollback().await?;
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn wrong_content_type_leaves_both_tables_unchanged(pool: PgPool) -> Result<()> {
     for (method, path, doc) in [

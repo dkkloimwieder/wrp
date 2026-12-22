@@ -86,6 +86,71 @@ fn assert_completed(row: &State, expected: &str) {
     assert_eq!(row.error_message, None);
 }
 
+async fn check_result_statistics(pool: &PgPool, run_type: RunType) -> TestResult {
+    fixture(pool).await?;
+    let tables = [
+        "mrp_planned_order",
+        "mrp_supply",
+        "mrp_requirement",
+        "mrp_pegging",
+        "mrp_action_message",
+    ];
+    let estimate = |table| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT reltuples::bigint FROM pg_class WHERE oid = $1::regclass",
+        )
+        .bind(table)
+        .fetch_one(pool)
+    };
+    for table in tables {
+        assert_eq!(estimate(table).await?, -1, "{table}");
+    }
+    run(pool, &options(run_type)).await?;
+    for table in tables {
+        assert!(estimate(table).await? >= 0, "{table} has no statistics");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn publication_updates_result_statistics(pool: PgPool) -> TestResult {
+    check_result_statistics(&pool, RunType::Authoritative).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn simulation_updates_result_statistics(pool: PgPool) -> TestResult {
+    check_result_statistics(&pool, RunType::Simulation).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn published_run_keeps_its_status_when_statistics_time_out(pool: PgPool) -> TestResult {
+    fixture(&pool).await?;
+    let mut blocker = pool.begin().await?;
+    sqlx::query("LOCK TABLE mrp_planned_order IN SHARE UPDATE EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await?;
+    let runner = PgPool::connect_with(
+        pool.connect_options()
+            .as_ref()
+            .clone()
+            .options([("lock_timeout", "100ms")]),
+    )
+    .await?;
+    let outcome = run(&runner, &options(RunType::Authoritative)).await?;
+    runner.close().await;
+    blocker.rollback().await?;
+
+    assert_eq!(outcome.status, RunStatus::Published);
+    assert_completed(&state(&pool, outcome.run_id).await?, "published");
+    assert_eq!(
+        control(&pool).await?.authoritative_run_id,
+        Some(outcome.run_id)
+    );
+    assert_eq!(outcome.warnings.len(), 1);
+    assert!(outcome.warnings[0].contains("lock timeout"));
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn timezone_change_after_admission_cannot_move_the_snapshot_day(pool: PgPool) -> TestResult {
     let mut candidate = admit(&pool, &options(RunType::Authoritative)).await?;
