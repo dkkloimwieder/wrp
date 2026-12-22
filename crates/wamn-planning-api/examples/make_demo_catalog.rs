@@ -1,5 +1,6 @@
 //! Rebuild the fixed demo files with cargo run -p wamn-planning-api --example make_demo_catalog.
-use anyhow::Result;
+use anyhow::{Context, Result};
+use rust_decimal::Decimal;
 use std::fmt::Write;
 
 struct SplitMix64(u64);
@@ -74,16 +75,6 @@ pub fn generate() -> Result<(String, String)> {
                     stock,
                 )
             };
-            let period = if category == "finished" { "" } else { "7" };
-            let days = if shared {
-                1
-            } else {
-                [2, 2, 3, 4][(level + route) % 4]
-            };
-            writeln!(
-                items,
-                "{number},{name},{category},{level},{days},,{period},{stock}"
-            )?;
             let mut lines = Vec::new();
             if let Some(child) = previous {
                 lines.push((child, 1));
@@ -116,16 +107,27 @@ pub fn generate() -> Result<(String, String)> {
                 part = (part + 7919) % 5000;
             }
             let ops = 1 + rng.below(2);
-            // Total run hours are 10, 20, 40 or 50. Each operation adds 30 minutes.
-            let rate = match (days, ops) {
-                (1, 1) => "10",
-                (1, _) => "20",
-                (2, 1) | (3, 2) => "0.5",
-                (2, _) => "1",
-                (3, _) => "0.25",
-                (4, 1) => "0.2",
-                _ => "0.4",
+            // At 0.333334 units per hour, one unit rounds up to 10,800 seconds.
+            let rates: &[&str] = match category {
+                "shared" => &["12", "15", "20", "30", "60"],
+                "finished" => &["0.333334", "0.4", "0.5", "0.75", "1", "2"],
+                _ => &["1", "1.2", "1.5", "2", "3", "4"],
             };
+            let rate = rates[(level + route) % rates.len()].parse::<Decimal>()?;
+            let lot = if shared { 100 } else { 10 };
+            // Each working day has two eight-hour shifts.
+            let setup_s = 1800;
+            let days = Decimal::from(ops * lot * 3600)
+                .checked_div(rate)
+                .and_then(|run| run.checked_add(Decimal::from(ops * setup_s)))
+                .and_then(|total| total.checked_div(Decimal::from(16 * 3600)))
+                .context("Invalid demo lead time")?
+                .ceil();
+            let period = if category == "finished" { "" } else { "7" };
+            writeln!(
+                items,
+                "{number},{name},{category},{level},{days},,{period},{stock}"
+            )?;
             let center = rng.below(10);
             for (i, (component, qty)) in lines.iter().enumerate() {
                 let op = if ops == 2 && i >= lines.len() / 2 {
@@ -136,7 +138,7 @@ pub fn generate() -> Result<(String, String)> {
                 let wc = (center + op - 1) % 10;
                 writeln!(
                     bom,
-                    "{number},{op}0,D10-W{wc},1800,{rate},{component},{qty}"
+                    "{number},{op}0,D10-W{wc},{setup_s},{rate},{component},{qty}"
                 )?;
             }
             previous = Some(number);

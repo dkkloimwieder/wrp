@@ -22,6 +22,50 @@ fn generator_reproduces_files() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn each_operation_takes_the_expected_time_per_unit() -> Result<()> {
+    let mut categories = BTreeMap::new();
+    for row in csv::Reader::from_reader(ITEMS.as_bytes()).records() {
+        let row = row?;
+        categories.insert(row[0].to_owned(), row[2].to_owned());
+    }
+    let mut rates = BTreeMap::<_, BTreeSet<_>>::new();
+    for row in csv::Reader::from_reader(BOM.as_bytes()).records() {
+        let row = row?;
+        assert_eq!(&row[3], "1800", "{} operation {}", &row[0], &row[1]);
+        rates
+            .entry(categories[&row[0]].as_str())
+            .or_default()
+            .insert(row[4].parse::<Decimal>()?);
+    }
+    for (category, min, max) in [
+        ("shared", 1, 5),
+        ("subassembly", 15, 60),
+        ("finished", 30, 180),
+    ] {
+        let rates = &rates[category];
+        let fastest = rates.last().context("Missing run rate")?;
+        let seconds = |rate| {
+            Decimal::from(3600)
+                .checked_div(rate)
+                .context("Invalid rate")
+        };
+        assert_eq!(seconds(*fastest)?, Decimal::from(min * 60), "{category}");
+        // Scheduling cuts rates to six decimal places and rounds time up to seconds.
+        let mut scheduled = BTreeSet::new();
+        for rate in rates {
+            scheduled.insert(seconds(rate.trunc_with_scale(6))?.ceil());
+        }
+        assert_eq!(
+            scheduled.last(),
+            Some(&Decimal::from(max * 60)),
+            "{category}"
+        );
+        assert!(scheduled.len() > 2, "No intermediate time for {category}");
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Item {
     category: String,
@@ -189,11 +233,8 @@ fn catalog_structure_and_lead_times() -> Result<()> {
             .checked_div(Decimal::from(16 * 3600))
             .context("Lead time overflow")?;
         assert_eq!(Decimal::from(item.days), days.ceil(), "{key}");
-        assert!(if shared {
-            item.days == 1
-        } else {
-            (2..=4).contains(&item.days)
-        });
+        let max_days = if item.category == "finished" { 4 } else { 2 };
+        assert!((1..=max_days).contains(&item.days), "{key}");
     }
     eprintln!("largest {largest}, working days {paths:?}");
     Ok(())
