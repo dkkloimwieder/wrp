@@ -4,6 +4,7 @@
 //! planning or scheduling logic.
 
 mod demo_catalog;
+mod demo_demand;
 mod error;
 mod forecast_csv;
 mod import;
@@ -19,26 +20,28 @@ use axum::{
 use error::Error;
 use sqlx::PgPool;
 
+const IMPORT_BYTES: usize = 64 * 1024 * 1024;
+
 /// Builds the service for one database.
 pub fn router(pool: PgPool) -> Router {
-    const IMPORT_LIMIT: usize = 64 * 1024 * 1024;
     Router::new()
         .route(
             "/api/import",
-            post(import::post).layer(DefaultBodyLimit::max(IMPORT_LIMIT)),
+            post(import::post).layer(DefaultBodyLimit::max(IMPORT_BYTES)),
         )
         .route("/api/setting/timezone", put(timezone))
         .route(
             "/api/demand-forecast.csv",
             get(forecast_csv::export)
                 .post(forecast_csv::upload)
-                .layer(DefaultBodyLimit::max(IMPORT_LIMIT)),
+                .layer(DefaultBodyLimit::max(IMPORT_BYTES)),
         )
         .route("/api/catalog", get(read::catalog))
         .route("/api/operations", get(read::operations))
         .route("/api/mrp", get(read::mrp))
         .route("/api/scheduling", get(read::scheduling))
         .route("/api/demo/catalog", get(demo_catalog::get))
+        .route("/api/demo/demand", post(demo_demand::post))
         .fallback(async || Error::new(StatusCode::NOT_FOUND, "not_found", "Unknown path."))
         .method_not_allowed_fallback(async || {
             Error::new(
@@ -66,7 +69,7 @@ async fn timezone(
             if error.is_invalid_timezone() {
                 Error::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    "invalid_timezone",
+                    "invalid_data",
                     error.to_string(),
                 )
             } else if error.is_run_in_progress() {

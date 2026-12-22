@@ -1,0 +1,524 @@
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Context, Result};
+use chrono::{Days, NaiveDate};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+
+async fn post(pool: &PgPool, path: &str, body: &Value, status: u16) -> Result<String> {
+    let response = common::request(
+        pool,
+        "POST",
+        path,
+        "application/json",
+        &serde_json::to_vec(body)?,
+    )
+    .await?;
+    assert_eq!(
+        response.status,
+        status,
+        "{path} {}",
+        response.body.chars().take(800).collect::<String>()
+    );
+    assert_eq!(response.content_type, "application/json");
+    Ok(response.body)
+}
+
+async fn import(pool: &PgPool, doc: &Value) -> Result<()> {
+    post(pool, "/api/import", doc, 200).await?;
+    Ok(())
+}
+
+async fn generate(pool: &PgPool, body: &Value) -> Result<Value> {
+    Ok(serde_json::from_str(
+        &post(pool, "/api/demo/demand", body, 200).await?,
+    )?)
+}
+
+async fn reject(pool: &PgPool, body: &Value, reason: &str, available: &str) -> Result<()> {
+    let error: Value = serde_json::from_str(&post(pool, "/api/demo/demand", body, 422).await?)?;
+    assert_eq!(error["code"], "invalid_data");
+    let message = error["message"].as_str().context("message")?;
+    assert!(
+        message.contains(reason) && message.contains(available),
+        "{body} gave {message}"
+    );
+    Ok(())
+}
+
+fn demo() -> Result<Value> {
+    Ok(serde_json::from_str(include_str!(
+        "../../../examples/demo.json"
+    ))?)
+}
+
+fn rows<'a>(doc: &'a Value, table: &str) -> Result<&'a [Value]> {
+    Ok(doc[table].as_array().context("missing table")?)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn twenty_orders_cover_four_items_on_working_days(pool: PgPool) -> Result<()> {
+    let mut data = demo()?;
+    for number in ["PUMP-A", "PUMP-B"] {
+        for table in ["item", "item_planning_policy", "item_source", "bom_item"] {
+            let mut row = data[table][0].clone();
+            row[if table == "item" { "number" } else { "item" }] = json!(number);
+            data[table].as_array_mut().context("table")?.push(row);
+        }
+    }
+    data["calendar"][0]["workday_mask"] = json!(31);
+    data["calendar_exception"] = json!([
+        {"calendar":"DEMO-PLANT","exception_date":"2026-01-09","working_day":false},
+        {"calendar":"DEMO-PLANT","exception_date":"2026-01-10","working_day":true}
+    ]);
+    import(&pool, &data).await?;
+    wamn_mrp::set_planning_timezone(&pool, "America/New_York").await?;
+    let doc = generate(
+        &pool,
+        &json!({"site":"PLANT","start_date":"2026-01-08","sales_days":4,
+        "orders":20,"lines_per_order":2,"items":4,"min_qty":3,"max_qty":7}),
+    )
+    .await?;
+    assert_eq!(rows(&doc, "sales_order")?.len(), 20);
+    let lines = rows(&doc, "sales_order_line")?;
+    assert_eq!(lines.len(), 40);
+    let mut items = BTreeSet::new();
+    let mut dates = BTreeSet::new();
+    for (i, pair) in lines.chunks_exact(2).enumerate() {
+        let number = format!("DEMO-{}", i + 1);
+        assert_eq!(doc["sales_order"][i]["number"], number);
+        assert_ne!(pair[0]["item"], pair[1]["item"]);
+        for (j, line) in pair.iter().enumerate() {
+            assert_eq!(line["sales_order"], number);
+            assert_eq!(line["number"], format!("{number}-{}", j + 1));
+            assert_eq!(line["uom"], "DEMO-EA");
+            assert_eq!(line["demand_pool"], "COMMON");
+            assert_eq!(line["promised_at"], pair[0]["promised_at"]);
+            assert_eq!(line["requested_at"], line["promised_at"]);
+            dates.insert(line["promised_at"].as_str().context("date")?);
+            items.insert(line["item"].as_str().context("item")?);
+            assert!(
+                (3..=7).contains(
+                    &line["ordered_quantity"]
+                        .as_str()
+                        .context("qty")?
+                        .parse::<u32>()?
+                )
+            );
+        }
+    }
+    assert_eq!(items, BTreeSet::from(["PUMP", "PUMP-A", "PUMP-B", "ROTOR"]));
+    assert_eq!(
+        dates,
+        BTreeSet::from(["2026-01-08T20:00:00.000000Z", "2026-01-10T20:00:00.000000Z"])
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sales_order")
+            .fetch_one(&pool)
+            .await?,
+        2
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn invalid_timezone_uses_the_same_validation_code(pool: PgPool) -> Result<()> {
+    let response = common::request(
+        &pool,
+        "PUT",
+        "/api/setting/timezone",
+        "application/json",
+        br#"{"timezone":"Nowhere"}"#,
+    )
+    .await?;
+    assert_eq!(response.status, 422);
+    let error: Value = serde_json::from_str(&response.body)?;
+    assert_eq!(error["code"], "invalid_data");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn inactive_assembly_still_counts_toward_depth(pool: PgPool) -> Result<()> {
+    let mut data = demo()?;
+    data["item"][1]["status"] = json!("inactive");
+    import(&pool, &data).await?;
+    let mut body = json!({"site":"PLANT","start_date":"2026-01-05","min_levels":2,"items":1});
+    let doc = generate(&pool, &body).await?;
+    assert_eq!(doc["sales_order_line"][0]["item"], "PUMP");
+    body["min_levels"] = json!(1);
+    body["items"] = json!(2);
+    reject(&pool, &body, "items", "1").await
+}
+
+fn add_rotor(data: &mut Value, number: &str) -> Result<()> {
+    for table in ["item", "item_planning_policy", "item_source", "bom_item"] {
+        let mut row = data[table][1].clone();
+        row[if table == "item" { "number" } else { "item" }] = json!(number);
+        data[table].as_array_mut().context("table")?.push(row);
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn inputs_of_inactive_parents_are_still_components(pool: PgPool) -> Result<()> {
+    let mut data = demo()?;
+    add_rotor(&mut data, "SPARE")?;
+    data["item"][0]["status"] = json!("inactive");
+    import(&pool, &data).await?;
+    check_spare_is_preferred(&pool).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn inputs_of_parents_without_active_sources_are_still_components(pool: PgPool) -> Result<()> {
+    let mut data = demo()?;
+    add_rotor(&mut data, "SPARE")?;
+    data["item_source"][0]["active"] = json!(false);
+    import(&pool, &data).await?;
+    check_spare_is_preferred(&pool).await
+}
+
+async fn check_spare_is_preferred(pool: &PgPool) -> Result<()> {
+    for seed in 1..=8 {
+        let body =
+            json!({"site":"PLANT","start_date":"2026-01-05","orders":1,"items":1,"seed":seed});
+        let doc = generate(pool, &body).await?;
+        assert_eq!(doc["sales_order_line"][0]["item"], "SPARE");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn same_seed_returns_the_same_bytes(pool: PgPool) -> Result<()> {
+    import(&pool, &demo()?).await?;
+    let mut body = json!({"site":"PLANT","start_date":"2026-01-05","items":1});
+    let first = post(&pool, "/api/demo/demand", &body, 200).await?;
+    assert_eq!(post(&pool, "/api/demo/demand", &body, 200).await?, first);
+    body["seed"] = json!(2);
+    assert_ne!(post(&pool, "/api/demo/demand", &body, 200).await?, first);
+    let doc: Value = serde_json::from_str(&first)?;
+    assert_eq!(rows(&doc, "sales_order_line")?.len(), 50);
+    assert!(
+        rows(&doc, "sales_order_line")?
+            .iter()
+            .all(|l| l["item"] == "PUMP")
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn reversing_insertion_order_gives_the_same_bytes(pool: PgPool) -> Result<()> {
+    let mut data = demo()?;
+    add_rotor(&mut data, "SPARE")?;
+    add_rotor(&mut data, "ROTOR-B")?;
+    data["bom_operation_line"][0]["item"] = json!("ROTOR-B");
+    for number in ["SECOND", "THIRD"] {
+        let mut customer = data["customer"][0].clone();
+        customer["number"] = json!(number);
+        data["customer"]
+            .as_array_mut()
+            .context("customers")?
+            .push(customer);
+    }
+    let body = json!({"site":"PLANT","start_date":"2026-01-05","items":4,"orders":12});
+    import(&pool, &data).await?;
+    let first = post(&pool, "/api/demo/demand", &body, 200).await?;
+    sqlx::query("TRUNCATE item, customer CASCADE")
+        .execute(&pool)
+        .await?;
+    for table in data.as_object_mut().context("tables")?.values_mut() {
+        table.as_array_mut().context("rows")?.reverse();
+    }
+    import(&pool, &data).await?;
+    let second = post(&pool, "/api/demo/demand", &body, 200).await?;
+    assert!(first == second, "The response changed with insertion order");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn weekly_forecasts_continue_after_the_last_sale(pool: PgPool) -> Result<()> {
+    let mut data = demo()?;
+    data["demand_forecast"] = json!([]);
+    import(&pool, &data).await?;
+    let doc = generate(
+        &pool,
+        &json!({"site":"PLANT","start_date":"2026-01-06","sales_days":28,
+        "forecast_weeks":8,"items":2,"forecast_percent":75,"orders":7,"min_qty":11,"max_qty":11}),
+    )
+    .await?;
+    let mut sales = BTreeMap::<&str, u64>::new();
+    for line in rows(&doc, "sales_order_line")? {
+        *sales
+            .entry(line["item"].as_str().context("item")?)
+            .or_default() += 11;
+    }
+    assert_eq!(sales.len(), 2);
+    let first: NaiveDate = "2026-01-12".parse()?;
+    let forecasts = rows(&doc, "demand_forecast")?;
+    assert_eq!(forecasts.len(), 16);
+    for (&item, qty) in &sales {
+        let expected = (qty * 3).div_ceil(16).to_string();
+        for week in 0..8 {
+            let day = first + Days::new(week * 7);
+            assert!(forecasts.iter().any(|f| f["item"] == item
+                && f["bucket_date"] == day.to_string()
+                && f["quantity"] == expected
+                && f["scenario"] == "baseline"));
+        }
+    }
+    import(&pool, &doc).await?;
+    let run = wamn_mrp::run(
+        &pool,
+        &wamn_mrp::RunOptions {
+            extract: wamn_mrp::ExtractOptions::new("2026-01-05T00:00:00Z".parse()?),
+            run_type: wamn_mrp::RunType::Authoritative,
+            snapshot_uri: None,
+        },
+    )
+    .await?;
+    let last_sale: NaiveDate = sqlx::query_scalar(
+        "SELECT max(promised_at AT TIME ZONE 'UTC')::date FROM sales_order_line",
+    )
+    .fetch_one(&pool)
+    .await?;
+    // With these sales both items have demand left on every later Monday.
+    let weeks: Vec<_> = (0..8)
+        .map(|week| first + Days::new(week * 7))
+        .filter(|day| *day > last_sale)
+        .collect();
+    assert!(weeks.len() >= 4);
+    for item in sales.keys() {
+        let dates: Vec<NaiveDate> = sqlx::query_scalar(
+            "SELECT r.need_date FROM mrp_requirement r JOIN item i ON i.id=r.item_id
+             WHERE r.mrp_run_id=$1 AND r.demand_forecast_id IS NOT NULL AND r.required_qty>0
+               AND r.need_date > $2 AND i.number=$3 ORDER BY r.need_date",
+        )
+        .bind(run.run_id)
+        .bind(last_sale)
+        .bind(item)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(dates, weeks, "Forecast weeks for {item}");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn zero_weeks_leaves_existing_forecasts_alone(pool: PgPool) -> Result<()> {
+    import(&pool, &demo()?).await?;
+    let doc = generate(
+        &pool,
+        &json!({"site":"PLANT","start_date":"2026-01-05","items":1,"forecast_weeks":0}),
+    )
+    .await?;
+    assert!(doc.get("demand_forecast").is_none_or(|v| v == &json!([])));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn regeneration_closes_only_numbers_the_generator_writes(pool: PgPool) -> Result<()> {
+    import(&pool, &demo()?).await?;
+    let body =
+        json!({"site":"PLANT","start_date":"2026-01-05","orders":1,"items":1,"forecast_weeks":0});
+    let mut data = generate(&pool, &body).await?;
+    for number in ["DEMO-0", "DEMO-001", "OTHER-1"] {
+        let mut order = data["sales_order"][0].clone();
+        order["number"] = json!(number);
+        data["sales_order"]
+            .as_array_mut()
+            .context("orders")?
+            .push(order);
+    }
+    for (parent, line, number) in [
+        ("DEMO-0", 1, "DEMO-0-1"),
+        ("DEMO-001", 1, "DEMO-001-1"),
+        ("DEMO-1", 2, "DEMO-1-0"),
+        ("DEMO-1", 3, "DEMO-1-003"),
+        ("OTHER-1", 1, "DEMO-9-1"),
+        ("DEMO-1", 4, "DEMO-1-5"),
+    ] {
+        let mut row = data["sales_order_line"][0].clone();
+        row["sales_order"] = json!(parent);
+        row["line_number"] = json!(line);
+        row["number"] = json!(number);
+        data["sales_order_line"]
+            .as_array_mut()
+            .context("lines")?
+            .push(row);
+    }
+    import(&pool, &data).await?;
+    let doc = generate(&pool, &body).await?;
+    for table in ["sales_order_line", "sales_order"] {
+        let rows = rows(&doc, table)?;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+    }
+    Ok(())
+}
+
+async fn unrelated_rows(pool: &PgPool) -> Result<Value> {
+    Ok(sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+            'order', to_jsonb(o),
+            'lines', (SELECT jsonb_agg(l ORDER BY l.id) FROM sales_order_line l WHERE l.sales_order_id=o.id),
+            'forecast', to_jsonb(f))
+         FROM sales_order o CROSS JOIN demand_forecast f
+         WHERE o.number='OTHER-1' AND f.scenario='high'",
+    ).fetch_one(pool).await?)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn importing_fewer_orders_closes_only_the_old_demo_rows(pool: PgPool) -> Result<()> {
+    let mut data = demo()?;
+    data["demand_forecast"][0]["scenario"] = json!("high");
+    import(&pool, &data).await?;
+    let other = json!({"site":"PLANT","start_date":"2026-01-05","orders":1,"items":2,
+        "lines_per_order":2,"forecast_weeks":0,"prefix":"OTHER"});
+    import(&pool, &generate(&pool, &other).await?).await?;
+    let before = unrelated_rows(&pool).await?;
+    assert_eq!(rows(&before, "lines")?.len(), 2);
+    let large = json!({"site":"PLANT","start_date":"2026-01-05","orders":20,"items":2,"lines_per_order":2,"forecast_weeks":3});
+    let small =
+        json!({"site":"PLANT","start_date":"2026-01-05","orders":10,"items":1,"forecast_weeks":1});
+    import(&pool, &generate(&pool, &large).await?).await?;
+    import(&pool, &generate(&pool, &small).await?).await?;
+    assert_eq!(unrelated_rows(&pool).await?, before);
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+        count(*) FILTER (WHERE s.open AND o.number ~ '^DEMO-[0-9]+$'),
+        count(*) FILTER (WHERE s.code='closed'),
+        count(*) FILTER (WHERE s.open AND o.number IN ('DEMO-SO1','DEMO-SO2'))
+        FROM sales_order o JOIN sales_order_status s ON s.id=o.status_id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(counts, (10, 10, 2));
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+        count(*) FILTER (WHERE s.open AND l.number ~ '^DEMO-[0-9]+-1$'),
+        count(*) FILTER (WHERE s.code='closed'),
+        count(*) FILTER (WHERE s.open AND l.number IN ('DEMO-SO1-1','DEMO-SO2-1'))
+        FROM sales_order_line l JOIN sales_order_line_status s ON s.id=l.status_id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(counts, (10, 30, 2));
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+        count(*) FILTER (WHERE scenario='baseline' AND quantity>0),
+        count(*) FILTER (WHERE scenario='baseline' AND quantity=0),
+        count(*) FILTER (WHERE scenario='high' AND quantity=3)
+        FROM demand_forecast",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(counts, (1, 5, 1));
+    let mut literal = small.clone();
+    literal["prefix"] = json!("D%_O");
+    let doc = generate(&pool, &literal).await?;
+    assert_eq!(rows(&doc, "sales_order")?.len(), 10);
+    assert_eq!(rows(&doc, "sales_order_line")?.len(), 10);
+    import(&pool, &generate(&pool, &large).await?).await?;
+    let reopened: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sales_order_line l
+        JOIN sales_order o ON o.id=l.sales_order_id
+        JOIN sales_order_status s ON s.id=o.status_id
+        JOIN sales_order_line_status t ON t.id=l.status_id
+        WHERE s.open AND t.open AND o.number ~ '^DEMO-[0-9]+$'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(reopened, 40);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn invalid_requests_report_the_reason_and_available_count(pool: PgPool) -> Result<()> {
+    import(&pool, &demo()?).await?;
+    let base = json!({"site":"PLANT","start_date":"2026-01-05","items":2});
+    for (changes, reason, n) in [
+        (json!({"items":3}), "items", "2"),
+        (json!({"orders":1}), "lines", "1"),
+        (json!({"lines_per_order":3}), "lines_per_order", "2"),
+        (json!({"min_qty":9,"max_qty":8}), "min_qty", "8"),
+        (json!({"forecast_weeks":-1}), "forecast_weeks", "0"),
+        (json!({"site":"MISSING"}), "site", "0"),
+        (json!({"orders":u64::MAX}), "orders", "64"),
+        (
+            json!({"max_qty":1000000000000u64}),
+            "max_qty",
+            "999999999999",
+        ),
+        (json!({"forecast_weeks":u64::MAX}), "forecast_weeks", "0"),
+    ] {
+        let mut body = base.clone();
+        for (key, value) in changes.as_object().context("parameters")? {
+            body[key] = value.clone();
+        }
+        reject(&pool, &body, reason, n).await?;
+    }
+    for field in [
+        "sales_days",
+        "orders",
+        "lines_per_order",
+        "items",
+        "min_levels",
+        "min_qty",
+        "max_qty",
+    ] {
+        let mut body = base.clone();
+        body[field] = json!(0);
+        reject(&pool, &body, field, "1").await?;
+    }
+    post(
+        &pool,
+        "/api/demo/demand",
+        &json!({"site":"PLANT","extra":2}),
+        400,
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO calendar_exception (calendar_id,exception_date,working_day)
+         SELECT id,'2026-01-05',false FROM calendar WHERE code='DEMO-PLANT'",
+    )
+    .execute(&pool)
+    .await?;
+    reject(
+        &pool,
+        &json!({"site":"PLANT","start_date":"2026-01-05","sales_days":1,"items":1}),
+        "working days",
+        "0",
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE customer SET status_id=(SELECT id FROM customer_status WHERE code='inactive')",
+    )
+    .execute(&pool)
+    .await?;
+    reject(&pool, &base, "customers", "0").await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn exactly_twenty_catalog_items_have_twenty_levels(pool: PgPool) -> Result<()> {
+    let catalog = common::request(&pool, "GET", "/api/demo/catalog", "", b"").await?;
+    assert_eq!(catalog.status, 200);
+    import(&pool, &serde_json::from_str(&catalog.body)?).await?;
+    let mut body = json!({"site":"D10-SITE","start_date":"2026-01-05","min_levels":20,"items":20});
+    let doc = generate(&pool, &body).await?;
+    let items: BTreeSet<_> = rows(&doc, "sales_order_line")?
+        .iter()
+        .filter_map(|l| l["item"].as_str())
+        .collect();
+    assert_eq!(items.len(), 20);
+    assert!(items.iter().all(|s| s.starts_with("D10-F20-")));
+    body["items"] = json!(21);
+    reject(&pool, &body, "items", "20").await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn demand_must_fit_in_one_import(pool: PgPool) -> Result<()> {
+    import(&pool, &demo()?).await?;
+    let body = json!({"site":"PLANT","items":1,"orders":32,"prefix":"D".repeat(750_000)});
+    reject(&pool, &body, "import", "64").await
+}
