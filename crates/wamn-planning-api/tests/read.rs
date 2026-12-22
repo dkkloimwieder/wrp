@@ -326,3 +326,471 @@ async fn json_errors(pool: PgPool) -> Result {
     pool.close().await;
     check_error(&pool, "GET", "/api/catalog", 500).await
 }
+
+const ORDERS: &str = "/api/mrp/table/mrp_planned_order";
+const RUNS: &str = "/api/mrp/table/mrp_run";
+
+async fn publish(pool: &PgPool) -> Result<Uuid> {
+    Ok(wamn_mrp::run(
+        pool,
+        &wamn_mrp::RunOptions {
+            run_type: wamn_mrp::RunType::Authoritative,
+            extract: wamn_mrp::ExtractOptions::new(snapshot_at()),
+            snapshot_uri: None,
+        },
+    )
+    .await?
+    .run_id)
+}
+
+async fn purchases(pool: &PgPool) -> Result<(Fixture, Uuid, Uuid)> {
+    let f = Fixture::new(pool.clone()).await?;
+    let sale = f.sales_order("sale").await?;
+    let z = f.item("Z").await?;
+    let a = f.item("a").await?;
+    f.buy(z, 1).await?;
+    f.buy(a, 1).await?;
+    f.sales_line(sale, 1, z, 2, 0, 2).await?;
+    f.sales_line(sale, 2, z, 10, 0, 3).await?;
+    f.sales_line(sale, 3, a, 3, 0, 4).await?;
+    publish(pool).await?;
+    Ok((f, z, a))
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn each_table_matches_the_whole_read(pool: PgPool) -> Result {
+    let f = Fixture::new(pool.clone()).await?;
+    let s = SchedFixture { base: &f };
+    let run = s.advisory_run().await?;
+    let group = s.group("crew", Some(f.site.work_center)).await?;
+    let calendar = s.calendar("late").await?;
+    s.exception(calendar, at(3), at(4), true).await?;
+    s.member(group, s.resource("machine", calendar, "other", None).await?)
+        .await?;
+    sqlx::raw_sql(
+        "INSERT INTO sched_capability VALUES (uuidv7(),'cut','Cut'), (uuidv7(),'fold','Fold');
+         INSERT INTO sched_bom_operation_policy (bom_operation_id,fixed_run_s)
+         SELECT id,60 FROM bom_operation",
+    )
+    .execute(&pool)
+    .await?;
+    let mut options = wamn_sched::RunOptions {
+        run_type: wamn_sched::RunType::Authoritative,
+        extract: s.options(),
+    };
+    options.extract.mrp_run_id = Some(run);
+    schedule_with_capabilities(&pool, &options).await?;
+    schedule_with_capabilities(&pool, &options).await?;
+    for path in ["mrp", "scheduling"] {
+        let whole = get(&pool, &format!("/api/{path}")).await?;
+        for (table, rows) in whole.as_object().ok_or("Expected tables")? {
+            let count = rows.as_array().ok_or("Expected rows")?.len();
+            for query in ["", "?limit=1000"] {
+                let page = get(&pool, &format!("/api/{path}/table/{table}{query}")).await?;
+                assert_eq!(page, json!({"rows":rows,"total":count}), "{table}");
+            }
+        }
+    }
+    for path in [
+        "/api/mrp/table/unknown",
+        "/api/mrp/table/sched_order",
+        "/api/scheduling/table/mrp_run",
+        "/api/scheduling/table/item",
+    ] {
+        check_error(&pool, "GET", path, 404).await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn filters_compare_values_in_the_column_type(pool: PgPool) -> Result {
+    let (_, z, a) = purchases(&pool).await?;
+    let selected = get(&pool, &format!("{ORDERS}?item_id={a}")).await?;
+    assert_eq!(selected["total"], 1);
+    assert_eq!(id(&selected["rows"][0], "item_id")?, a);
+    assert_eq!(selected["rows"][0]["quantity"], "3");
+    for (query, total) in [
+        (format!("item_id={z}&quantity=10.00"), 1),
+        ("quantity=2,3&past_due=false&vendor_id=null".into(), 0),
+        ("quantity=2,3&past_due=false&bom_id=null".into(), 2),
+        ("available_date=2026-01-07".into(), 1),
+        (
+            "available_date_from=2026-01-07&available_date_to=2026-01-08".into(),
+            2,
+        ),
+        (
+            "quantity_from=3.0&quantity_to=10&split_index_from=1".into(),
+            2,
+        ),
+    ] {
+        assert_eq!(
+            get(&pool, &format!("{ORDERS}?{query}")).await?["total"],
+            total,
+            "{query}"
+        );
+    }
+    let published = id(&get(&pool, RUNS).await?["rows"][0], "id")?;
+    let simulation = wamn_mrp::run(
+        &pool,
+        &wamn_mrp::RunOptions {
+            run_type: wamn_mrp::RunType::Simulation,
+            extract: wamn_mrp::ExtractOptions::new(at(1)),
+            snapshot_uri: None,
+        },
+    )
+    .await?
+    .run_id;
+    assert_eq!(get(&pool, RUNS).await?["total"], 2);
+    for (query, expected) in [
+        ("simulation=true", simulation),
+        ("snapshot_at=2026-01-04T19:00:00-05:00", published),
+    ] {
+        let page = get(&pool, &format!("{RUNS}?{query}")).await?;
+        assert_eq!(page["total"], 1, "{query}");
+        assert_eq!(
+            ids(page["rows"].as_array().ok_or("Expected runs")?)?,
+            [expected],
+            "{query}"
+        );
+    }
+    sqlx::query("INSERT INTO sched_capability VALUES (uuidv7(),'a',$1),(uuidv7(),'b','other')")
+        .bind("x' OR true --")
+        .execute(&pool)
+        .await?;
+    let page = get(
+        &pool,
+        "/api/scheduling/table/sched_capability?name=x%27+OR+true+--",
+    )
+    .await?;
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["rows"][0]["code"], "a");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_table_uses_the_selected_or_published_run(pool: PgPool) -> Result {
+    let f = Fixture::new(pool.clone()).await?;
+    let first = SchedFixture { base: &f }.advisory_run().await?;
+    let second = publish(&pool).await?;
+    for (query, run) in [(String::new(), second), (format!("?run={first}"), first)] {
+        let page = get(&pool, &format!("{ORDERS}{query}")).await?;
+        let rows = page["rows"].as_array().ok_or("Expected orders")?;
+        assert!(!rows.is_empty());
+        for row in rows {
+            assert_eq!(id(row, "mrp_run_id")?, run);
+        }
+    }
+    check_error(&pool, "GET", &format!("{ORDERS}?run={}", Uuid::nil()), 404).await?;
+    sqlx::query("UPDATE mrp_planning_control SET authoritative_run_id=NULL")
+        .execute(&pool)
+        .await?;
+    assert_eq!(get(&pool, ORDERS).await?, json!({"rows":[],"total":0}));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn equal_sort_values_have_stable_pages_and_nulls_come_last(pool: PgPool) -> Result {
+    sqlx::query("INSERT INTO mrp_run
+        (id,admission_seq,base_firming_seq,status,engine_version,snapshot_at,calc_horizon_date,snapshot_uri)
+        SELECT uuidv7(),n,0,'failed','test',now(),current_date,uri
+        FROM (VALUES(1,'a'),(2,NULL),(3,'Z'),(4,'a')) v(n,uri)")
+        .execute(&pool).await?;
+    let whole = get(&pool, "/api/mrp").await?;
+    let rows = whole["mrp_run"].as_array().ok_or("Expected runs")?;
+    for (sort, expected) in [
+        ("snapshot_uri", ["Z", "a", "a"]),
+        ("-snapshot_uri", ["a", "a", "Z"]),
+    ] {
+        let mut seen = Vec::new();
+        for offset in 0..4 {
+            let page = get(
+                &pool,
+                &format!("{RUNS}?sort={sort}&limit=1&offset={offset}"),
+            )
+            .await?;
+            assert_eq!(page["total"], 4);
+            assert_eq!(page["rows"].as_array().ok_or("Expected rows")?.len(), 1);
+            seen.push(page["rows"][0].clone());
+        }
+        for (row, value) in seen.iter().zip(expected) {
+            assert_eq!(row["snapshot_uri"], value);
+        }
+        assert_eq!(seen[3]["snapshot_uri"], Value::Null);
+        let mut sorted = ids(&seen)?;
+        sorted.sort();
+        assert_eq!(sorted, ids(rows)?);
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn page_limits_and_offsets_keep_the_full_total(pool: PgPool) -> Result {
+    sqlx::query(
+        "INSERT INTO sched_capability SELECT uuidv7(),n::text,'Test' FROM generate_series(1,1001) n",
+    )
+    .execute(&pool)
+    .await?;
+    let path = "/api/scheduling/table/sched_capability";
+    for (query, count) in [
+        ("", 100),
+        ("?limit=1&offset=0", 1),
+        ("?limit=1000", 1000),
+        ("?offset=1002", 0),
+        ("?group_by=id", 1000),
+        ("?group_by=id&limit=10000", 1001),
+    ] {
+        let page = get(&pool, &format!("{path}{query}")).await?;
+        assert_eq!(page["total"], 1001);
+        assert_eq!(page["rows"].as_array().ok_or("Expected rows")?.len(), count);
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn groups_match_the_orders_and_sort_by_item_number_or_sum(pool: PgPool) -> Result {
+    let (mut f, z, a) = purchases(&pool).await?;
+    let first_site = f.site.id;
+    f.site = f.site("second", f.site.subsidiary, 127).await?;
+    f.policy(z, Default::default()).await?;
+    f.buy(z, 1).await?;
+    f.sales_line(f.sales_order("second").await?, 1, z, 5, 0, 2)
+        .await?;
+    publish(&pool).await?;
+    let whole = get(&pool, "/api/mrp").await?;
+    let orders = whole["mrp_planned_order"]
+        .as_array()
+        .ok_or("Expected orders")?;
+    for (sort, first) in [("item.number", z), ("-item.number", a)] {
+        let rows = get(&pool, &format!("{ORDERS}?sort={sort},quantity")).await?;
+        assert_eq!(id(&rows["rows"][0], "item_id")?, first);
+        let page = get(
+            &pool,
+            &format!("{ORDERS}?group_by=item_id,site_location_id&sort={sort}"),
+        )
+        .await?;
+        assert_eq!(id(&page["rows"][0], "item_id")?, first);
+    }
+    for (offset, item, site) in [(0, a, first_site), (1, z, f.site.id), (2, z, first_site)] {
+        let sort = "sum_quantity,-count,min_available_date,max_receipt_date";
+        let path = format!(
+            "{ORDERS}?group_by=item_id,site_location_id&sort={sort}&limit=1&offset={offset}"
+        );
+        let page = get(&pool, &path).await?;
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["rows"].as_array().ok_or("Expected groups")?.len(), 1);
+        let group = &page["rows"][0];
+        let rows: Vec<_> = orders
+            .iter()
+            .filter(|r| {
+                r["item_id"] == item.to_string() && r["site_location_id"] == site.to_string()
+            })
+            .collect();
+        assert_eq!(id(group, "item_id")?, item);
+        assert_eq!(id(group, "site_location_id")?, site);
+        assert_eq!(group["count"], rows.len());
+        assert_eq!(group["sum_split_index"], rows.len().to_string());
+        let mut sum = rust_decimal::Decimal::ZERO;
+        for row in &rows {
+            let value = row["quantity"].as_str().ok_or("Expected quantity")?;
+            sum = sum.checked_add(value.parse()?).ok_or("Quantity overflow")?;
+        }
+        assert_eq!(group["sum_quantity"], sum.to_string());
+        let dates = rows.iter().filter_map(|r| r["available_date"].as_str());
+        assert_eq!(group["min_available_date"], json!(dates.clone().min()));
+        assert_eq!(group["max_available_date"], json!(dates.max()));
+        assert!(group.get("order_type").is_none());
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn empty_group_by_counts_all_matching_orders(pool: PgPool) -> Result {
+    purchases(&pool).await?;
+    for (filter, count, sum) in [
+        ("", 3, json!("15")),
+        ("&quantity_from=10", 1, json!("10")),
+        ("&quantity_from=11", 0, Value::Null),
+    ] {
+        let page = get(&pool, &format!("{ORDERS}?group_by={filter}")).await?;
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["rows"][0]["count"], count);
+        assert_eq!(page["rows"][0]["sum_quantity"], sum);
+        if count == 0 {
+            assert_eq!(page["rows"][0]["min_receipt_date"], Value::Null);
+        }
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn days_use_the_time_zone_of_the_named_schedule(pool: PgPool) -> Result {
+    purchases(&pool).await?;
+    let run = Uuid::now_v7();
+    sqlx::query("INSERT INTO sched_run
+        (id,status,engine_version,planning_timezone,capacity_mode,direction,material_mode,priority_policy,snapshot_at,horizon_end_at)
+        VALUES ($1,'running','test','America/New_York','finite','forward','off','due_date',now(),now()+interval '1 day')")
+        .bind(run).execute(&pool).await?;
+    sqlx::query("INSERT INTO sched_order
+        (id,sched_run_id,planned_order_id,durable_key,item_id,site_location_id,qty,priority,due_at)
+        SELECT uuidv7(),$1,id,id::text,item_id,site_location_id,quantity,1,'2026-01-05 01:30:00Z' FROM mrp_planned_order")
+        .bind(run).execute(&pool).await?;
+    let page = get(
+        &pool,
+        &format!("/api/scheduling/table/sched_order?run={run}&group_by=due_at:day"),
+    )
+    .await?;
+    assert_eq!(
+        page,
+        json!({"total":1,"rows":[{"due_at":"2026-01-04","count":3,"sum_qty":"15","sum_priority":"3","min_earliest_start_at":null,"max_earliest_start_at":null}]})
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn bad_parameters_name_the_parameter(pool: PgPool) -> Result {
+    for (table, query) in [
+        (ORDERS, "other=x"),
+        (ORDERS, "limit=0"),
+        (ORDERS, "limit=1001"),
+        (ORDERS, "limit=x"),
+        (ORDERS, "offset=-1"),
+        (ORDERS, "limit=1&limit=1"),
+        (ORDERS, "quantity=1&quantity=2"),
+        (ORDERS, "id=bad"),
+        (ORDERS, "quantity=1,bad"),
+        (ORDERS, "quantity=1000000000000"),
+        (ORDERS, "quantity_from=bad"),
+        (ORDERS, "available_date_to=2026-02-30"),
+        (ORDERS, "order_type_from=a"),
+        (ORDERS, "split_index=2147483648"),
+        (ORDERS, "past_due=bad"),
+        (ORDERS, "run=x"),
+        (RUNS, "run=00000000-0000-0000-0000-000000000000"),
+        (RUNS, "snapshot_at=bad"),
+        (RUNS, "snapshot_at_from=January+5%2C+2026+00:00+UTC"),
+        (RUNS, "sort=item.number"),
+        (ORDERS, "sort=item.name"),
+        (ORDERS, "sort="),
+        (ORDERS, "sort=sum_quantity"),
+        (ORDERS, "sort=quantity,-bad"),
+        (ORDERS, "group_by=bad"),
+        (ORDERS, "group_by=item_id,item_id"),
+        (ORDERS, "group_by=item_id,"),
+        (ORDERS, "group_by=available_date:day"),
+        (RUNS, "group_by=snapshot_at:day"),
+        (
+            "/api/scheduling/table/sched_run",
+            "group_by=snapshot_at:day",
+        ),
+        ("/api/scheduling/table/sched_order", "group_by=due_at:month"),
+        (ORDERS, "sort=quantity&group_by=item_id"),
+        (ORDERS, "sort=item.number&group_by="),
+        (ORDERS, "limit=10001&group_by="),
+    ] {
+        let path = format!("{table}?{query}");
+        let response = common::request(&pool, "GET", &path, "", b"").await?;
+        assert_eq!(response.status, 400, "{path} {}", response.body);
+        let error: Value = serde_json::from_str(&response.body)?;
+        let message = error["message"].as_str().ok_or("Expected error")?;
+        assert!(
+            message.contains(query.split_once('=').ok_or("Expected parameter")?.0),
+            "{path} {message}"
+        );
+        assert!(!message.contains("SELECT"));
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_whole_read_limit_applies_only_to_the_selected_run(pool: PgPool) -> Result {
+    let f = Fixture::new(pool.clone()).await?;
+    let small = publish(&pool).await?;
+    SchedFixture { base: &f }.advisory_run().await?;
+    let router = wamn_planning_api::router_with_run_limit(pool, 5);
+    let response = common::request_with_router(router.clone(), "GET", "/api/mrp", "", b"").await?;
+    assert_eq!(response.status, 422);
+    let error: Value = serde_json::from_str(&response.body)?;
+    assert_eq!(
+        error["message"],
+        "This run has more than 5 rows. Read its tables with /api/mrp/table/{table}."
+    );
+    let response =
+        common::request_with_router(router, "GET", &format!("/api/mrp?run={small}"), "", b"")
+            .await?;
+    assert_eq!(response.status, 200);
+    let data: Value = serde_json::from_str(&response.body)?;
+    assert_eq!(data["mrp_planned_order"], json!([]));
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_missing_table_is_a_database_error_even_with_a_filter(pool: PgPool) -> Result {
+    check_error(&pool, "GET", &format!("{RUNS}?simulation=false"), 500).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn numeric_filters_reject_values_that_cannot_be_compared(pool: PgPool) -> Result {
+    purchases(&pool).await?;
+    for name in ["quantity", "quantity_from", "quantity_to"] {
+        let path = format!("{ORDERS}?{name}=1e-20000");
+        let response = common::request(&pool, "GET", &path, "", b"").await?;
+        assert_eq!(response.status, 400, "{path}");
+        let error: Value = serde_json::from_str(&response.body)?;
+        assert_eq!(error["message"], format!("Invalid parameter {name}."));
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn failed_runs_use_only_the_first_line_of_the_message(pool: PgPool) -> Result {
+    let first = Uuid::from_u128(1);
+    let second = Uuid::from_u128(2);
+    sqlx::query(
+        "INSERT INTO mrp_run
+         (id, admission_seq, base_firming_seq, status, engine_version, snapshot_at,
+          calc_horizon_date, error_message)
+         VALUES ($1,1,0,'failed','test',now(),current_date,E'Failed\nZ'),
+                ($2,2,0,'failed','test',now(),current_date,E'Failed\nA')",
+    )
+    .bind(first)
+    .bind(second)
+    .execute(&pool)
+    .await?;
+    let groups = get(&pool, &format!("{RUNS}?group_by=error_message")).await?;
+    let filtered = get(&pool, &format!("{RUNS}?error_message=Failed")).await?;
+    let sorted = get(&pool, &format!("{RUNS}?sort=error_message")).await?;
+    let matches = ids(filtered["rows"].as_array().ok_or("Expected matches")?)?;
+    let order = ids(sorted["rows"].as_array().ok_or("Expected sorted runs")?)?;
+    assert_eq!(matches, [first, second]);
+    assert_eq!(order, [first, second]);
+    assert_eq!(groups["total"], 1);
+    assert_eq!(groups["rows"][0]["error_message"], "Failed");
+    assert_eq!(groups["rows"][0]["count"], 2);
+    assert_eq!(filtered["total"], 2);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn invalid_table_paths_return_json(pool: PgPool) -> Result {
+    for path in ["/api/mrp/table/%FF", "/api/scheduling/table/%FF"] {
+        check_error(&pool, "GET", path, 400).await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn whole_reads_reject_invalid_runs_before_connecting(pool: PgPool) -> Result {
+    pool.close().await;
+    for path in [
+        "/api/mrp?run=bad",
+        "/api/scheduling?run=bad",
+        "/api/catalog?run=00000000-0000-0000-0000-000000000000",
+        "/api/operations?run=00000000-0000-0000-0000-000000000000",
+    ] {
+        let response = common::request(&pool, "GET", path, "", b"").await?;
+        assert_eq!(response.status, 400, "{path}");
+        let error: Value = serde_json::from_str(&response.body)?;
+        assert_eq!(error["message"], "Invalid query parameters.");
+    }
+    Ok(())
+}

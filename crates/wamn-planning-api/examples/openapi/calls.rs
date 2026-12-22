@@ -258,6 +258,49 @@ fn forecast() -> Value {
     json!({"get":get,"post":post})
 }
 
+fn table_read(path: &str, whole: &[&str], results: &[&str]) -> Value {
+    let names: Vec<_> = whole.iter().chain(results).copied().collect();
+    let mut rows: Vec<_> = names.iter().map(|name| reference(name)).collect();
+    rows.push(json!({
+        "type":"object","required":["count"],"properties":{"count":{"type":"integer","minimum":0}},
+        "additionalProperties":true,
+        "description":"Each group includes its keys and count. Other numeric and integer columns give sum_COLUMN as a decimal string without trailing fractional zeros. Other dates and timestamps give min_COLUMN and max_COLUMN in the original format. An aggregate is null when no values are present."
+    }));
+    let result = complete(json!({
+        "rows":array(json!({"anyOf":rows})),
+        "total":{"type":"integer","minimum":0,"description":"Matching rows or groups before paging."}
+    }));
+    let mut get = operation(
+        "Read one table in one snapshot.",
+        result,
+        &[400, 404, 409, 500],
+    );
+    let mut group = String::from(
+        "Comma-separated group columns. An empty value gives one group even when no rows match.",
+    );
+    if path == "/api/scheduling" {
+        group.push_str(" On result tables, append :day to a timestamp column to group by date in the run's planning time zone.");
+    }
+    get["parameters"] = json!([
+        {"in":"path","name":"table","required":true,"schema":{"type":"string","enum":names}},
+        {"in":"query","name":"run","schema":{"type":"string","format":"uuid"},
+         "description":format!("Only for {}. Defaults to the authoritative run. Without one, no rows match.", results.join(", "))},
+        {"in":"query","name":"filters","style":"form","explode":true,"schema":{"type":"object","additionalProperties":{"type":"string"}},
+         "description":"Use column names as query keys. COLUMN=value matches a typed value. A comma always separates values. Timestamps cannot contain commas. Use null to match empty values. COLUMN_from and COLUMN_to give inclusive bounds for dates, timestamps, numbers and integers. Exact column names take precedence. Filters apply before grouping."},
+        {"in":"query","name":"group_by","allowEmptyValue":true,"schema":{"type":"string"},"description":group},
+        {"in":"query","name":"sort","schema":{"type":"string"},
+         "description":"Comma-separated output columns. Prefix a column with - for descending order. Include item.number only when item_id is an output column. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order."},
+        {"in":"query","name":"limit","schema":{"type":"integer","minimum":1,"maximum":10000},
+         "description":"Rows default to 100 with a maximum of 1000. Groups default to 1000 with a maximum of 10000."},
+        {"in":"query","name":"offset","schema":{"type":"integer","minimum":0,"default":0}}
+    ]);
+    get["responses"]["400"]["description"] = json!(
+        "Unknown or repeated parameter, invalid column or invalid value. The message names the parameter."
+    );
+    get["responses"]["404"]["description"] = json!("Unknown table or run.");
+    get
+}
+
 pub(super) fn paths(schemas: &mut Value) -> Value {
     let mut paths = json!({});
     for (path, group) in [
@@ -275,6 +318,21 @@ pub(super) fn paths(schemas: &mut Value) -> Value {
             get["parameters"] = json!([{"in":"query","name":"run","schema":{"type":"string","format":"uuid"},
                 "description":"Select result rows by run ID. Defaults to the authoritative run. Without one, result lists are empty. Other tables include all rows."}]);
             get["responses"]["404"] = error(404);
+            let page = format!("{path}/table/{{table}}");
+            get["responses"]["422"] = response(
+                &format!("The run has more than 500000 result rows. Use {page}."),
+                JSON,
+                reference("Error422"),
+            );
+            let (whole, results) = if group == "Mrp" {
+                (super::tables::MRP, super::tables::MRP_RESULTS)
+            } else {
+                (
+                    super::tables::SCHEDULING_INPUTS,
+                    super::tables::SCHEDULING_RESULTS,
+                )
+            };
+            paths[page]["get"] = table_read(path, whole, results);
         }
         paths[path]["get"] = get;
     }

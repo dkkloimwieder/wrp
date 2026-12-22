@@ -3,6 +3,9 @@ name = "wamn-planning-api"
 version.workspace = true
 edition.workspace = true
 
+[features]
+test-util = []
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
@@ -23,6 +26,7 @@ wamn-mrp.workspace = true
 wamn-sched.workspace = true
 
 [dev-dependencies]
+wamn-planning-api = { path = ".", features = ["test-util"] }
 mrp-core = { workspace = true, features = ["test-util"] }
 wamn-mrp = { workspace = true, features = ["test-util"] }
 wamn-sched = { workspace = true, features = ["test-util"] }

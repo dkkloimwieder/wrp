@@ -25,6 +25,17 @@ const IMPORT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Builds the service for one database.
 pub fn router(pool: PgPool) -> Router {
+    routes(pool, read::RUN_ROW_LIMIT)
+}
+
+/// Builds the service with a smaller limit for tests of whole reads.
+#[cfg(feature = "test-util")]
+pub fn router_with_run_limit(pool: PgPool, limit: i64) -> Router {
+    routes(pool, limit)
+}
+
+fn routes(pool: PgPool, limit: i64) -> Router {
+    let run_limit = axum::Extension(read::RunLimit(limit));
     Router::new()
         .route("/api/openapi.json", get(openapi))
         .route(
@@ -47,8 +58,10 @@ pub fn router(pool: PgPool) -> Router {
         )
         .route("/api/catalog", get(read::catalog))
         .route("/api/operations", get(read::operations))
-        .route("/api/mrp", get(read::mrp))
-        .route("/api/scheduling", get(read::scheduling))
+        .route("/api/mrp", get(read::mrp).layer(run_limit))
+        .route("/api/scheduling", get(read::scheduling).layer(run_limit))
+        .route("/api/mrp/table/{table}", get(read::mrp_table))
+        .route("/api/scheduling/table/{table}", get(read::scheduling_table))
         .route("/api/demo/catalog", get(demo_catalog::get))
         .route("/api/demo/demand", post(demo_demand::post))
         .fallback(async || Error::new(StatusCode::NOT_FOUND, "Unknown path."))

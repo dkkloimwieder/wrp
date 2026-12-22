@@ -1,13 +1,44 @@
+mod page;
+
 use axum::{
-    extract::{Query, State},
+    Extension,
+    extract::{Path, Query, State, rejection::PathRejection},
     http::{StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
-use sqlx::{AssertSqlSafe, PgConnection, PgPool};
+use sqlx::{
+    Arguments, AssertSqlSafe, PgConnection, PgPool, Postgres, Transaction, postgres::PgArguments,
+};
 use uuid::Uuid;
 
 use crate::{error::Error, tables};
+
+// A whole run can exceed PostgreSQL's 1 GB string limit and exhaust browser memory.
+pub(crate) const RUN_ROW_LIMIT: i64 = 500_000;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RunLimit(pub i64);
+
+struct Tables {
+    whole: &'static [&'static str],
+    results: &'static [&'static str],
+    prefix: &'static str,
+    path: &'static str,
+}
+
+const MRP: Tables = Tables {
+    whole: tables::MRP,
+    results: tables::MRP_RESULTS,
+    prefix: "mrp",
+    path: "/api/mrp",
+};
+const SCHEDULING: Tables = Tables {
+    whole: tables::SCHEDULING_INPUTS,
+    results: tables::SCHEDULING_RESULTS,
+    prefix: "sched",
+    path: "/api/scheduling",
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,127 +47,264 @@ struct Parameters {
 }
 
 pub(crate) async fn catalog(State(pool): State<PgPool>, uri: Uri) -> Result<Response, Error> {
-    read(pool, uri, tables::CATALOG, &[], "").await
+    read(pool, uri, tables::CATALOG, None).await
 }
 
 pub(crate) async fn operations(State(pool): State<PgPool>, uri: Uri) -> Result<Response, Error> {
-    read(pool, uri, tables::OPERATIONS, &[], "").await
+    read(pool, uri, tables::OPERATIONS, None).await
 }
 
-pub(crate) async fn mrp(State(pool): State<PgPool>, uri: Uri) -> Result<Response, Error> {
-    read(pool, uri, tables::MRP, tables::MRP_RESULTS, "mrp").await
+pub(crate) async fn mrp(
+    State(pool): State<PgPool>,
+    uri: Uri,
+    Extension(limit): Extension<RunLimit>,
+) -> Result<Response, Error> {
+    read(pool, uri, MRP.whole, Some((&MRP, limit.0))).await
 }
 
-pub(crate) async fn scheduling(State(pool): State<PgPool>, uri: Uri) -> Result<Response, Error> {
-    read(
-        pool,
-        uri,
-        tables::SCHEDULING_INPUTS,
-        tables::SCHEDULING_RESULTS,
-        "sched",
+pub(crate) async fn scheduling(
+    State(pool): State<PgPool>,
+    uri: Uri,
+    Extension(limit): Extension<RunLimit>,
+) -> Result<Response, Error> {
+    read(pool, uri, SCHEDULING.whole, Some((&SCHEDULING, limit.0))).await
+}
+
+pub(crate) async fn mrp_table(
+    State(pool): State<PgPool>,
+    path: Result<Path<String>, PathRejection>,
+    uri: Uri,
+) -> Result<Response, Error> {
+    page::read(pool, &MRP, path, uri).await
+}
+
+pub(crate) async fn scheduling_table(
+    State(pool): State<PgPool>,
+    path: Result<Path<String>, PathRejection>,
+    uri: Uri,
+) -> Result<Response, Error> {
+    page::read(pool, &SCHEDULING, path, uri).await
+}
+
+async fn snapshot(pool: &PgPool) -> sqlx::Result<Transaction<'static, Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+fn invalid(name: &str) -> Error {
+    Error::new(
+        StatusCode::BAD_REQUEST,
+        format!("Invalid parameter {name}."),
     )
-    .await
+}
+
+impl Tables {
+    async fn run(
+        &self,
+        db: &mut PgConnection,
+        requested: Option<Uuid>,
+    ) -> Result<Option<Uuid>, Error> {
+        let prefix = self.prefix;
+        if let Some(id) = requested {
+            let sql = format!("SELECT id FROM {prefix}_run WHERE id=$1");
+            let found = sqlx::query_scalar(AssertSqlSafe(sql))
+                .bind(id)
+                .fetch_optional(db)
+                .await?;
+            if found.is_none() {
+                return Err(Error::new(StatusCode::NOT_FOUND, "Unknown run."));
+            }
+            Ok(found)
+        } else {
+            let sql = format!("SELECT authoritative_run_id FROM {prefix}_planning_control");
+            Ok(sqlx::query_scalar(AssertSqlSafe(sql)).fetch_one(db).await?)
+        }
+    }
+
+    fn run_filter(&self, table: &str) -> String {
+        if table == "sched_capacity_load_capability" {
+            "capacity_load_id IN (SELECT id FROM sched_capacity_load WHERE sched_run_id=$1)".into()
+        } else {
+            format!("{}_run_id=$1", self.prefix)
+        }
+    }
+
+    async fn check_size(&self, db: &mut PgConnection, run: Uuid, limit: i64) -> Result<(), Error> {
+        let parts = self
+            .results
+            .iter()
+            .map(|table| format!("SELECT 1 FROM {table} WHERE {}", self.run_filter(table)))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+        let sql = format!("SELECT EXISTS (SELECT 1 FROM ({parts}) r OFFSET $2 LIMIT 1)");
+        if sqlx::query_scalar(AssertSqlSafe(sql))
+            .bind(run)
+            .bind(limit)
+            .fetch_one(db)
+            .await?
+        {
+            return Err(Error::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "This run has more than {limit} rows. Read its tables with {}/table/{{table}}.",
+                    self.path
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 async fn read(
     pool: PgPool,
     uri: Uri,
     whole: &[&str],
-    results: &[&str],
-    prefix: &str,
+    plan: Option<(&Tables, i64)>,
 ) -> Result<Response, Error> {
-    let invalid = || Error::new(StatusCode::BAD_REQUEST, "Invalid query parameters.");
-    let Query(params) = Query::<Parameters>::try_from_uri(&uri).map_err(|_| invalid())?;
+    let invalid_query = || Error::new(StatusCode::BAD_REQUEST, "Invalid query parameters.");
+    let Query(params) = Query::<Parameters>::try_from_uri(&uri).map_err(|_| invalid_query())?;
     let requested = match params.run {
-        Some(_) if results.is_empty() => return Err(invalid()),
-        Some(id) => Some(Uuid::parse_str(&id).map_err(|_| invalid())?),
+        Some(_) if plan.is_none() => return Err(invalid_query()),
+        Some(id) => Some(Uuid::parse_str(&id).map_err(|_| invalid_query())?),
         None => None,
     };
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
-        .await?;
-    let run = if let Some(id) = requested {
-        let sql = format!("SELECT id FROM {prefix}_run WHERE id=$1");
-        let found = sqlx::query_scalar(AssertSqlSafe(sql))
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        if found.is_none() {
-            return Err(Error::new(StatusCode::NOT_FOUND, "Unknown run."));
-        }
-        found
-    } else if results.is_empty() {
-        None
-    } else {
-        let sql = format!("SELECT authoritative_run_id FROM {prefix}_planning_control");
-        sqlx::query_scalar(AssertSqlSafe(sql))
-            .fetch_one(&mut *tx)
-            .await?
-    };
+    let mut tx = snapshot(&pool).await?;
     let mut body = String::from("{");
-    for &table in whole.iter().chain(results) {
+    let mut sources = whole
+        .iter()
+        .map(|&table| (table, String::new(), PgArguments::default()))
+        .collect::<Vec<_>>();
+    if let Some((tables, limit)) = plan {
+        let run = tables.run(&mut tx, requested).await?;
+        if let Some(id) = run {
+            tables.check_size(&mut tx, id, limit).await?;
+        }
+        for &table in tables.results {
+            let mut args = PgArguments::default();
+            args.add(run).map_err(Error::from_source)?;
+            sources.push((table, format!("WHERE {}", tables.run_filter(table)), args));
+        }
+    }
+    for (table, filter, args) in sources {
         if body.len() > 1 {
             body.push(',');
         }
         body.push_str(&format!("\"{table}\":["));
-        let filter = if !results.contains(&table) {
-            String::new()
-        } else if table == "sched_capacity_load_capability" {
-            "WHERE capacity_load_id IN (SELECT id FROM sched_capacity_load WHERE sched_run_id=$1)"
-                .into()
-        } else {
-            format!("WHERE {prefix}_run_id=$1")
-        };
-        let rows = rows(&mut tx, table, &filter, run).await?;
-        body.push_str(&rows);
+        let columns = columns(&mut tx, table).await?;
+        let order = primary_key(&columns);
+        let source = table_source(table, &columns);
+        let source = format!("{source} t {filter} ORDER BY {}", order.join(","));
+        body.push_str(&rows(&mut tx, &columns, &source, args).await?);
         body.push(']');
     }
     tx.commit().await?;
     body.push('}');
-    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
+    Ok(json(body))
 }
 
-// Table names come from the fixed lists. PostgreSQL quotes column names, including
-// generated columns. Qualify sort keys to order by the original column values.
-async fn rows(
-    db: &mut PgConnection,
-    table: &str,
-    filter: &str,
-    run: Option<Uuid>,
-) -> sqlx::Result<String> {
-    let (columns, keys): (String, String) = sqlx::query_as(
-        r#"
-        SELECT string_agg(
-          CASE
-            -- A failed run can store a backtrace after the message.
-            WHEN attname = 'error_message' THEN $$split_part(error_message, E'\n', 1) AS error_message$$
-            WHEN a.atttypid = 'numeric'::regtype THEN format('trim_scale(%1$I)::text AS %1$I',attname)
-            WHEN a.atttypid = 'timestamptz'::regtype THEN format(
-              $$CASE WHEN isfinite(%1$I) THEN
-                 to_char(%1$I AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
-                ELSE %1$I::text END AS %1$I$$,attname)
-            ELSE quote_ident(attname)
-          END, ', ' ORDER BY attnum),
-          string_agg(format('t.%I',attname) ||
-            CASE WHEN attcollation <> 0 THEN ' COLLATE "C"' ELSE '' END,
-            ', ' ORDER BY array_position(i.indkey::smallint[],attnum))
-            FILTER (WHERE attnum = ANY(i.indkey))
-        FROM pg_catalog.pg_attribute a
-        JOIN pg_catalog.pg_index i ON i.indrelid=a.attrelid AND i.indisprimary
-        WHERE a.attrelid=to_regclass($1) AND attnum>0 AND NOT attisdropped
-        "#,
+fn json(body: String) -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+#[derive(sqlx::FromRow, Clone)]
+struct Column {
+    name: String,
+    ty: String,
+    key: Option<i32>,
+}
+
+impl Column {
+    // Keep precision for validation. Compare without rounding the filter value.
+    fn base_type(&self) -> &str {
+        self.ty.split_once('(').map_or(&self.ty, |(base, _)| base)
+    }
+
+    fn quoted(&self) -> String {
+        format!("\"{}\"", self.name.replace('"', "\"\""))
+    }
+
+    fn sort(&self) -> String {
+        let column = self.quoted();
+        if self.ty == "text" {
+            format!(r#"t.{column} COLLATE "C""#)
+        } else {
+            format!("t.{column}")
+        }
+    }
+
+    fn output(&self) -> String {
+        let c = self.quoted();
+        match self.base_type() {
+            "numeric" => format!("trim_scale(t.{c})::text AS {c}"),
+            "timestamp with time zone" => format!(
+                r#"CASE WHEN isfinite(t.{c}) THEN
+                to_char(t.{c} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+                ELSE t.{c}::text END AS {c}"#
+            ),
+            _ => format!("t.{c}"),
+        }
+    }
+}
+
+async fn columns(db: &mut PgConnection, table: &str) -> sqlx::Result<Vec<Column>> {
+    sqlx::query_as(
+        "SELECT a.attname AS name, format_type(a.atttypid,a.atttypmod) AS ty,
+                array_position(i.indkey::smallint[],a.attnum) AS key
+         FROM pg_catalog.pg_attribute a
+         JOIN pg_catalog.pg_index i ON i.indrelid=a.attrelid AND i.indisprimary
+         WHERE a.attrelid=$1::text::regclass AND attnum>0 AND NOT attisdropped
+         ORDER BY a.attnum",
     )
     .bind(table)
-    .fetch_one(&mut *db)
-    .await?;
+    .fetch_all(db)
+    .await
+}
+
+// Hide the backtrace before filtering, grouping, sorting or returning a run.
+fn table_source(table: &str, columns: &[Column]) -> String {
+    if !columns.iter().any(|c| c.name == "error_message") {
+        return table.to_owned();
+    }
+    let fields = columns
+        .iter()
+        .map(|column| {
+            let c = column.quoted();
+            if column.name == "error_message" {
+                format!(r"split_part({c}, E'\n', 1) AS {c}")
+            } else {
+                c
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("(SELECT {fields} FROM {table})")
+}
+
+fn primary_key(columns: &[Column]) -> Vec<String> {
+    let mut keys: Vec<_> = columns.iter().filter(|c| c.key.is_some()).collect();
+    keys.sort_by_key(|c| c.key);
+    keys.into_iter().map(Column::sort).collect()
+}
+
+async fn rows(
+    db: &mut PgConnection,
+    columns: &[Column],
+    source: &str,
+    args: PgArguments,
+) -> sqlx::Result<String> {
+    let output = columns
+        .iter()
+        .map(Column::output)
+        .collect::<Vec<_>>()
+        .join(",");
     let sql = format!(
         "SELECT COALESCE(string_agg(row_to_json(r)::text, ','), '')
-        FROM (SELECT {columns} FROM {table} t {filter} ORDER BY {keys}) r"
+        FROM (SELECT {output} FROM {source}) r"
     );
-    let mut query = sqlx::query_scalar(AssertSqlSafe(sql));
-    if !filter.is_empty() {
-        query = query.bind(run);
-    }
-    query.fetch_one(db).await
+    sqlx::query_scalar_with(AssertSqlSafe(sql), args)
+        .fetch_one(db)
+        .await
 }

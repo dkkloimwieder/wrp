@@ -361,6 +361,11 @@ pub(crate) async fn post(
     let available = items.len() + components.len();
     let count = usize::try_from(count).map_err(Error::from_source)?;
     if count > available {
+        if levels > 1 {
+            return Err(invalid(format!(
+                "Only {available} items with at least {levels} BOM levels qualify at this site (min_levels)."
+            )));
+        }
         return Err(invalid(format!(
             "Only {available} items qualify at this site."
         )));

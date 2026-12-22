@@ -188,7 +188,8 @@ Use `--fail-fast` to stop at the first order error. Configuration, database and 
 ## Planning API
 
 The service has no login. Use it only on your local machine.
-For the UI, use at most 500 sales orders until the read calls support paging.
+When a run has more than 500,000 result rows across all its tables, the whole MRP or scheduling read returns HTTP 422.
+Use the [table reads](#read-one-table) for large runs.
 
 ### Start the service
 
@@ -245,6 +246,18 @@ curl -fsS "$api/operations" | jq '.work_order[] | {number,quantity}'
 curl -fsS "$api/mrp" | jq '.mrp_planned_order[0]'
 curl -fsS "$api/scheduling" |
   jq '.sched_operation_schedule | group_by(.status) | map({status: .[0].status, count: length})'
+```
+
+### Read one table
+
+Each response includes `rows` and the matching `total` before paging.
+Result tables default to the published run. Use `run=ID` to keep reading the same run across pages.
+These calls fetch the second page of planned orders, filter requirements by date, and count operations by status.
+
+```bash
+curl -fsS "$api/mrp/table/mrp_planned_order?sort=available_date&limit=50&offset=50" | jq
+curl -fsS "$api/mrp/table/mrp_requirement?need_date_to=2026-02-01" | jq
+curl -fsS "$api/scheduling/table/sched_operation_schedule?group_by=status" | jq
 ```
 
 ### Change the forecast

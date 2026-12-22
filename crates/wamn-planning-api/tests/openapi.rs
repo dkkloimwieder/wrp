@@ -319,3 +319,36 @@ async fn errors_match_their_status_and_row_details(pool: PgPool) -> Result<()> {
     api.call("GET", "/api/catalog", "", 500).await?;
     Ok(())
 }
+
+#[test]
+fn both_table_reads_describe_pages_and_whole_read_limits() -> Result<()> {
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(FILE)?)?;
+    for path in ["/api/mrp", "/api/scheduling"] {
+        let table = &doc["paths"][format!("{path}/table/{{table}}")]["get"];
+        for status in ["200", "400", "404", "500"] {
+            assert!(table["responses"][status].is_object(), "{path} {status}");
+        }
+        for name in ["table", "run", "sort", "group_by", "limit", "offset"] {
+            assert!(
+                table["parameters"]
+                    .as_array()
+                    .context("Expected parameters")?
+                    .iter()
+                    .any(|p| p["name"] == name),
+                "{name}"
+            );
+        }
+        let filters = table["parameters"]
+            .as_array()
+            .context("Expected parameters")?
+            .iter()
+            .find(|p| p["name"] == "filters")
+            .context("Expected filters")?;
+        let description = filters["description"]
+            .as_str()
+            .context("Expected filter rules")?;
+        assert!(description.contains("Timestamps cannot contain commas."));
+        assert!(doc["paths"][path]["get"]["responses"]["422"].is_object());
+    }
+    Ok(())
+}

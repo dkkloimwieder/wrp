@@ -522,3 +522,21 @@ async fn demand_must_fit_in_one_import(pool: PgPool) -> Result<()> {
     let body = json!({"site":"PLANT","items":1,"orders":32,"prefix":"D".repeat(750_000)});
     reject(&pool, &body, "import", "64").await
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_item_shortage_names_the_requested_bom_depth(pool: PgPool) -> Result<()> {
+    import(&pool, &demo()?).await?;
+    for (levels, expected) in [
+        (1, "Only 2 items qualify at this site."),
+        (
+            20,
+            "Only 0 items with at least 20 BOM levels qualify at this site (min_levels).",
+        ),
+    ] {
+        let body = json!({"site":"PLANT","start_date":"2026-01-05","items":3,"min_levels":levels});
+        let error: Value =
+            serde_json::from_str(&post(&pool, "/api/demo/demand", &body, 422).await?)?;
+        assert_eq!(error["message"], expected);
+    }
+    Ok(())
+}

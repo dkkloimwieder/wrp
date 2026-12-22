@@ -12063,6 +12063,16 @@
             },
             "description": "Request failed."
           },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "The run has more than 500000 result rows. Use /api/mrp/table/{table}."
+          },
           "500": {
             "content": {
               "application/json": {
@@ -12700,6 +12710,202 @@
         "summary": "Run MRP. A stale plan still returns success."
       }
     },
+    "/api/mrp/table/{table}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "table",
+            "required": true,
+            "schema": {
+              "enum": [
+                "mrp_planning_control",
+                "mrp_firm_planned_order",
+                "mrp_firm_planned_order_line",
+                "mrp_run",
+                "mrp_planned_order",
+                "mrp_supply",
+                "mrp_requirement",
+                "mrp_pegging",
+                "mrp_action_message"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only for mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message. Defaults to the authoritative run. Without one, no rows match.",
+            "in": "query",
+            "name": "run",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use column names as query keys. COLUMN=value matches a typed value. A comma always separates values. Timestamps cannot contain commas. Use null to match empty values. COLUMN_from and COLUMN_to give inclusive bounds for dates, timestamps, numbers and integers. Exact column names take precedence. Filters apply before grouping.",
+            "explode": true,
+            "in": "query",
+            "name": "filters",
+            "schema": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "style": "form"
+          },
+          {
+            "allowEmptyValue": true,
+            "description": "Comma-separated group columns. An empty value gives one group even when no rows match.",
+            "in": "query",
+            "name": "group_by",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated output columns. Prefix a column with - for descending order. Include item.number only when item_id is an output column. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
+            "in": "query",
+            "name": "sort",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Rows default to 100 with a maximum of 1000. Groups default to 1000 with a maximum of 10000.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "maximum": 10000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "rows": {
+                      "items": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/mrp_planning_control"
+                          },
+                          {
+                            "$ref": "#/components/schemas/mrp_firm_planned_order"
+                          },
+                          {
+                            "$ref": "#/components/schemas/mrp_firm_planned_order_line"
+                          },
+                          {
+                            "$ref": "#/components/schemas/mrp_run"
+                          },
+                          {
+                            "$ref": "#/components/schemas/mrp_planned_order"
+                          },
+                          {
+                            "$ref": "#/components/schemas/mrp_supply"
+                          },
+                          {
+                            "$ref": "#/components/schemas/mrp_requirement"
+                          },
+                          {
+                            "$ref": "#/components/schemas/mrp_pegging"
+                          },
+                          {
+                            "$ref": "#/components/schemas/mrp_action_message"
+                          },
+                          {
+                            "additionalProperties": true,
+                            "description": "Each group includes its keys and count. Other numeric and integer columns give sum_COLUMN as a decimal string without trailing fractional zeros. Other dates and timestamps give min_COLUMN and max_COLUMN in the original format. An aggregate is null when no values are present.",
+                            "properties": {
+                              "count": {
+                                "minimum": 0,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "count"
+                            ],
+                            "type": "object"
+                          }
+                        ]
+                      },
+                      "type": "array"
+                    },
+                    "total": {
+                      "description": "Matching rows or groups before paging.",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "rows",
+                    "total"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Unknown or repeated parameter, invalid column or invalid value. The message names the parameter."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Unknown table or run."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Read one table in one snapshot."
+      }
+    },
     "/api/openapi.json": {
       "get": {
         "responses": {
@@ -12844,6 +13050,16 @@
               }
             },
             "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "The run has more than 500000 result rows. Use /api/scheduling/table/{table}."
           },
           "500": {
             "content": {
@@ -13113,6 +13329,258 @@
           }
         },
         "summary": "Run the schedule."
+      }
+    },
+    "/api/scheduling/table/{table}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "table",
+            "required": true,
+            "schema": {
+              "enum": [
+                "equipment",
+                "sched_site_policy",
+                "sched_resource",
+                "sched_resource_group",
+                "sched_resource_group_member",
+                "sched_capability",
+                "sched_resource_capability",
+                "sched_setup_family",
+                "sched_setup_matrix",
+                "sched_bom_operation_policy",
+                "sched_bom_operation_resource_req",
+                "sched_bom_operation_req_capability",
+                "sched_work_order_operation_policy",
+                "sched_work_order_operation_resource_req",
+                "sched_work_order_operation_req_capability",
+                "sched_run",
+                "sched_planning_control",
+                "sched_order",
+                "sched_operation_schedule",
+                "sched_resource_booking",
+                "sched_capacity_load",
+                "sched_capacity_load_capability",
+                "sched_exception_message"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only for sched_order, sched_operation_schedule, sched_resource_booking, sched_capacity_load, sched_capacity_load_capability, sched_exception_message. Defaults to the authoritative run. Without one, no rows match.",
+            "in": "query",
+            "name": "run",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use column names as query keys. COLUMN=value matches a typed value. A comma always separates values. Timestamps cannot contain commas. Use null to match empty values. COLUMN_from and COLUMN_to give inclusive bounds for dates, timestamps, numbers and integers. Exact column names take precedence. Filters apply before grouping.",
+            "explode": true,
+            "in": "query",
+            "name": "filters",
+            "schema": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "style": "form"
+          },
+          {
+            "allowEmptyValue": true,
+            "description": "Comma-separated group columns. An empty value gives one group even when no rows match. On result tables, append :day to a timestamp column to group by date in the run's planning time zone.",
+            "in": "query",
+            "name": "group_by",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated output columns. Prefix a column with - for descending order. Include item.number only when item_id is an output column. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
+            "in": "query",
+            "name": "sort",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Rows default to 100 with a maximum of 1000. Groups default to 1000 with a maximum of 10000.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "maximum": 10000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "rows": {
+                      "items": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/equipment"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_site_policy"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_resource"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_resource_group"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_resource_group_member"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_capability"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_resource_capability"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_setup_family"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_setup_matrix"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_bom_operation_policy"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_bom_operation_resource_req"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_bom_operation_req_capability"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_work_order_operation_policy"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_work_order_operation_resource_req"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_work_order_operation_req_capability"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_run"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_planning_control"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_order"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_operation_schedule"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_resource_booking"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_capacity_load"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_capacity_load_capability"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_exception_message"
+                          },
+                          {
+                            "additionalProperties": true,
+                            "description": "Each group includes its keys and count. Other numeric and integer columns give sum_COLUMN as a decimal string without trailing fractional zeros. Other dates and timestamps give min_COLUMN and max_COLUMN in the original format. An aggregate is null when no values are present.",
+                            "properties": {
+                              "count": {
+                                "minimum": 0,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "count"
+                            ],
+                            "type": "object"
+                          }
+                        ]
+                      },
+                      "type": "array"
+                    },
+                    "total": {
+                      "description": "Matching rows or groups before paging.",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "rows",
+                    "total"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Unknown or repeated parameter, invalid column or invalid value. The message names the parameter."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Unknown table or run."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Read one table in one snapshot."
       }
     },
     "/api/setting/timezone": {

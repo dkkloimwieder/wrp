@@ -23,9 +23,27 @@ pub async fn request(
     content_type: &str,
     body: &[u8],
 ) -> anyhow::Result<Response> {
+    request_with_router(
+        wamn_planning_api::router(pool.clone()),
+        method,
+        path,
+        content_type,
+        body,
+    )
+    .await
+}
+
+/// Sends a request to the supplied router.
+pub async fn request_with_router(
+    router: axum::Router,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+) -> anyhow::Result<Response> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    let router = wamn_planning_api::router(pool.clone()).layer(axum::middleware::map_response(
+    let router = router.layer(axum::middleware::map_response(
         async |response: axum::response::Response| {
             if response.status() == 500 {
                 let reason = response
