@@ -1,0 +1,197 @@
+mod catalog;
+mod resolve;
+mod write;
+
+use std::collections::{BTreeMap, HashMap};
+
+use axum::{Json, extract::State};
+use serde::Serialize;
+use serde_json::{Map, Value};
+use sqlx::PgPool;
+
+use crate::error::{Error, JsonBody, RowError};
+
+type Row = Map<String, Value>;
+type Counts = BTreeMap<String, Count>;
+
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct Count {
+    inserted: i64,
+    updated: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deleted: Option<i64>,
+}
+
+#[derive(Default)]
+struct Batch {
+    rows: Vec<Row>,
+    parents: Vec<Value>,
+    // Parent row index and the rows of its nested set.
+    nested: Vec<(usize, std::ops::Range<usize>)>,
+}
+
+const SETS: [(&str, &str, &str); 4] = [
+    ("shift_calendar_window", "shift_calendar", "shift_calendar"),
+    (
+        "shift_calendar_exception",
+        "shift_calendar",
+        "shift_calendar",
+    ),
+    ("work_center_shift_calendar", "work_center", "work_center"),
+    (
+        "sched_resource_group_member",
+        "sched_resource_group",
+        "group",
+    ),
+];
+
+impl RowError {
+    fn new(table: &str, row: usize, field: &str, message: impl Into<String>) -> Self {
+        Self {
+            table: table.into(),
+            row,
+            field: field.into(),
+            message: message.into(),
+        }
+    }
+}
+
+pub(crate) async fn post(
+    State(pool): State<PgPool>,
+    JsonBody(document): JsonBody<Row>,
+) -> Result<Json<Counts>, Error> {
+    apply(&pool, document).await?.map(Json).map_err(Error::rows)
+}
+
+/// Imports a parsed document and preserves the input row numbers for CSV callers.
+pub(crate) async fn apply(
+    pool: &PgPool,
+    document: Map<String, Value>,
+) -> Result<Result<Counts, Vec<RowError>>, Error> {
+    let mut errors = Vec::new();
+    let mut batches = unpack(document, &mut errors);
+    let mut tx = pool.begin().await?;
+    // Serialize imports, including matches on keys without a unique index.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('wamn-planning-api/import',0))")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+        .execute(&mut *tx)
+        .await?;
+    let tables = catalog::load(&mut tx).await?;
+    let mut order = Vec::new();
+    let mut remaining: Vec<_> = batches.keys().map(String::as_str).collect();
+    while !remaining.is_empty() {
+        let Some(next) = remaining.iter().position(|name| {
+            tables[*name]
+                .parents
+                .iter()
+                .all(|p| !remaining.contains(&p.as_str()))
+        }) else {
+            return Err(Error::internal());
+        };
+        order.push(remaining.remove(next).to_string());
+    }
+
+    let mut indexes = HashMap::new();
+    for name in &order {
+        let table = &tables[name];
+        let mut batch = batches.remove(name).ok_or_else(Error::internal)?;
+        resolve::prepare(&mut tx, name, table, &mut batch, &mut errors).await?;
+        let mut targets: Vec<_> = table
+            .columns
+            .values()
+            .filter_map(|c| c.target.as_ref())
+            .chain([name])
+            .collect();
+        while let Some(target) = targets.pop() {
+            if !indexes.contains_key(target) {
+                // A reference may itself contain a business key, such as a site.
+                let referenced = &tables[target];
+                if let Some(key) = referenced.keys.first() {
+                    targets.extend(
+                        key.columns
+                            .iter()
+                            .filter_map(|c| referenced.columns[c].target.as_ref()),
+                    );
+                }
+                indexes.insert(
+                    target.clone(),
+                    resolve::index(&mut tx, target, &tables[target]).await?,
+                );
+            }
+        }
+        resolve::rows(name, table, &mut batch, &batches, &mut indexes, &mut errors);
+        batches.insert(name.clone(), batch);
+    }
+    let mut counts = BTreeMap::new();
+    for name in order {
+        let batch = &batches[&name];
+        let count = write::merge(&mut tx, &name, &tables[&name], batch, &mut errors).await?;
+        counts.insert(name, count);
+    }
+    if !errors.is_empty() {
+        return Ok(Err(errors));
+    }
+    tx.commit().await?;
+    Ok(Ok(counts))
+}
+
+fn unpack(document: Row, errors: &mut Vec<RowError>) -> BTreeMap<String, Batch> {
+    let mut batches = BTreeMap::new();
+    for (name, value) in document {
+        if !catalog::writable(&name) {
+            errors.push(RowError::new(&name, 0, "", "Unknown table."));
+            continue;
+        }
+        let Value::Array(values) = value else {
+            errors.push(RowError::new(&name, 0, "", "Expected a list of rows."));
+            continue;
+        };
+        let mut batch = Batch::default();
+        for (i, value) in values.into_iter().enumerate() {
+            if let Value::Object(row) = value {
+                batch.rows.push(row)
+            } else {
+                errors.push(RowError::new(&name, i, "", "Expected an object."));
+                batch.rows.push(Row::new());
+            }
+        }
+        batches.insert(name, batch);
+    }
+    for (set, parent, _) in SETS {
+        let Some(batch) = batches.get_mut(parent) else {
+            continue;
+        };
+        let mut nested = Vec::new();
+        for (i, row) in batch.rows.iter_mut().enumerate() {
+            let Some(list) = row.remove(set) else {
+                continue;
+            };
+            let Value::Array(list) = list else {
+                errors.push(RowError::new(parent, i, set, "Expected a list of rows."));
+                continue;
+            };
+            nested.push((i, list));
+        }
+        for (i, list) in nested {
+            let batch = batches.entry(set.into()).or_default();
+            let start = batch.rows.len();
+            for value in list {
+                if let Value::Object(row) = value {
+                    batch.rows.push(row);
+                } else {
+                    errors.push(RowError::new(
+                        set,
+                        batch.rows.len(),
+                        "",
+                        "Expected an object.",
+                    ));
+                    batch.rows.push(Row::new());
+                }
+            }
+            batch.nested.push((i, start..batch.rows.len()));
+        }
+    }
+    batches
+}

@@ -4,16 +4,27 @@
 //! planning or scheduling logic.
 
 mod error;
+mod import;
 mod read;
 mod tables;
 
-use axum::{Router, http::StatusCode, routing::get};
+use axum::{
+    Router,
+    extract::DefaultBodyLimit,
+    http::StatusCode,
+    routing::{get, post, put},
+};
 use error::Error;
 use sqlx::PgPool;
 
 /// Builds the service for one database.
 pub fn router(pool: PgPool) -> Router {
     Router::new()
+        .route(
+            "/api/import",
+            post(import::post).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route("/api/setting/timezone", put(timezone))
         .route("/api/catalog", get(read::catalog))
         .route("/api/operations", get(read::operations))
         .route("/api/mrp", get(read::mrp))
@@ -27,4 +38,32 @@ pub fn router(pool: PgPool) -> Router {
             )
         })
         .with_state(pool)
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Timezone {
+    timezone: String,
+}
+
+async fn timezone(
+    axum::extract::State(pool): axum::extract::State<PgPool>,
+    error::JsonBody(setting): error::JsonBody<Timezone>,
+) -> Result<axum::Json<Timezone>, Error> {
+    wamn_mrp::set_planning_timezone(&pool, &setting.timezone)
+        .await
+        .map_err(|error| {
+            if error.is_invalid_timezone() {
+                Error::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_timezone",
+                    error.to_string(),
+                )
+            } else if error.is_run_in_progress() {
+                Error::new(StatusCode::CONFLICT, "run_in_progress", error.to_string())
+            } else {
+                Error::internal()
+            }
+        })?;
+    Ok(axum::Json(setting))
 }

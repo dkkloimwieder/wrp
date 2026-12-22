@@ -1,0 +1,104 @@
+{
+  "subsidiary": [
+    {"number": "DEMO", "name": "Demo Manufacturing", "status": "active"}
+  ],
+  "location": [
+    {"subsidiary": "DEMO", "number": "PLANT", "name": "Plant", "type": "site", "site": true, "site_location": "PLANT", "status": "active"},
+    {"subsidiary": "DEMO", "number": "DC", "name": "Distribution Center", "type": "site", "site": true, "site_location": "DC", "status": "active"},
+    {"subsidiary": "DEMO", "number": "PLANT-BIN", "type": "bin", "parent_location": "PLANT", "site_location": "PLANT", "status": "active"},
+    {"subsidiary": "DEMO", "number": "DC-BIN", "type": "bin", "parent_location": "DC", "site_location": "DC", "status": "active"}
+  ],
+  "calendar": [
+    {"code": "DEMO-PLANT", "name": "Plant", "workday_mask": 127},
+    {"code": "DEMO-DC", "name": "Distribution Center", "workday_mask": 127}
+  ],
+  "location_calendar": [
+    {"site_location": "PLANT", "calendar": "DEMO-PLANT"},
+    {"site_location": "DC", "calendar": "DEMO-DC"}
+  ],
+  "vendor": [
+    {"number": "DEMO-V", "name": "Parts Supply", "type": "standard", "status": "active"}
+  ],
+  "vendor_calendar": [
+    {"vendor": "DEMO-V", "calendar": "DEMO-PLANT"}
+  ],
+  "customer": [
+    {"number": "DEMO-C", "name": "Pump Service", "type": "standard", "status": "active"}
+  ],
+  "unit_of_measure_type": [
+    {"code": "DEMO-COUNT", "name": "Count"}
+  ],
+  "unit_of_measure": [
+    {"uom_type": "DEMO-COUNT", "code": "DEMO-EA", "name": "Each", "base": true, "conversion_rate": 1}
+  ],
+  "item": [
+    {"number": "PUMP", "name": "Pump", "uom_type": "DEMO-COUNT", "stock_uom": "DEMO-EA", "type": "inventory", "status": "active"},
+    {"number": "ROTOR", "name": "Rotor assembly", "uom_type": "DEMO-COUNT", "stock_uom": "DEMO-EA", "type": "inventory", "status": "active"},
+    {"number": "BEARING", "name": "Bearing", "uom_type": "DEMO-COUNT", "stock_uom": "DEMO-EA", "type": "inventory", "status": "active"},
+    {"number": "SHAFT", "name": "Rotor shaft", "uom_type": "DEMO-COUNT", "stock_uom": "DEMO-EA", "type": "inventory", "status": "active"}
+  ],
+  "work_center": [
+    {"site_location": "PLANT", "number": "ASSY", "name": "Assembly", "type": "standard", "status": "active"},
+    {"site_location": "PLANT", "number": "MACH", "name": "Machining", "type": "standard", "status": "active"}
+  ],
+  "bom": [
+    {"number": "BOM-PUMP", "type": "standard", "status": "active"},
+    {"number": "BOM-ROTOR", "type": "standard", "status": "active"}
+  ],
+  "bom_item": [
+    {"bom": "BOM-PUMP", "item": "PUMP"},
+    {"bom": "BOM-ROTOR", "item": "ROTOR"}
+  ],
+  "bom_site": [
+    {"bom": "BOM-PUMP", "site_location": "PLANT"},
+    {"bom": "BOM-ROTOR", "site_location": "PLANT"}
+  ],
+  "bom_revision": [
+    {"bom": "BOM-PUMP", "site_location": "PLANT", "revision": "A", "number": "BOM-PUMP-PLANT-A", "status": "active"},
+    {"bom": "BOM-ROTOR", "site_location": "PLANT", "revision": "A", "number": "BOM-ROTOR-PLANT-A", "status": "active"}
+  ],
+  "bom_operation": [
+    {"bom_revision": "BOM-PUMP-PLANT-A", "line_number": 10, "number": "BOM-PUMP-PLANT-A-10", "type": "standard", "status": "active", "work_center": {"site_location": "PLANT", "number": "ASSY"}},
+    {"bom_revision": "BOM-ROTOR-PLANT-A", "line_number": 10, "number": "BOM-ROTOR-PLANT-A-10", "type": "standard", "status": "active", "work_center": {"site_location": "PLANT", "number": "MACH"}}
+  ],
+  "bom_operation_line": [
+    {"bom_operation": "BOM-PUMP-PLANT-A-10", "line_number": 2, "number": "BOM-PUMP-PLANT-A-10-2", "type": "input", "status": "active", "requirement": "material", "item": "BEARING", "quantity_per_unit": "2", "uom": "DEMO-EA"},
+    {"bom_operation": "BOM-PUMP-PLANT-A-10", "line_number": 1, "number": "BOM-PUMP-PLANT-A-10-1", "type": "input", "status": "active", "requirement": "material", "item": "ROTOR", "quantity_per_unit": "1", "uom": "DEMO-EA"},
+    {"bom_operation": "BOM-ROTOR-PLANT-A-10", "line_number": 1, "number": "BOM-ROTOR-PLANT-A-10-1", "type": "input", "status": "active", "requirement": "material", "item": "SHAFT", "quantity_per_unit": "1", "uom": "DEMO-EA"}
+  ],
+  "item_planning_policy": [
+    {"item": "PUMP", "site_location": "PLANT", "planning_method": "mrp"},
+    {"item": "ROTOR", "site_location": "PLANT", "planning_method": "mrp"},
+    {"item": "BEARING", "site_location": "PLANT", "planning_method": "mrp"},
+    {"item": "SHAFT", "site_location": "PLANT", "planning_method": "mrp"},
+    {"item": "PUMP", "site_location": "DC", "planning_method": "mrp"}
+  ],
+  "item_source": [
+    {"item": "PUMP", "site_location": "PLANT", "source_type": "make", "bom": "BOM-PUMP", "bom_revision": "BOM-PUMP-PLANT-A", "lead_time_days": 3},
+    {"item": "ROTOR", "site_location": "PLANT", "source_type": "make", "bom": "BOM-ROTOR", "bom_revision": "BOM-ROTOR-PLANT-A", "lead_time_days": 2},
+    {"item": "BEARING", "site_location": "PLANT", "source_type": "buy", "vendor": "DEMO-V", "lead_time_days": 10},
+    {"item": "SHAFT", "site_location": "PLANT", "source_type": "buy", "vendor": "DEMO-V", "lead_time_days": 4},
+    {"item": "PUMP", "site_location": "DC", "source_type": "transfer", "src_site_location": "PLANT", "lead_time_days": 2}
+  ],
+  "demand_forecast": [
+    {"item": "BEARING", "site_location": "PLANT", "demand_pool": "COMMON", "bucket_date": "2026-02-04", "quantity": "3", "uom": "DEMO-EA"}
+  ],
+  "inventory": [
+    {"id": "DEMO-INV1", "item": "BEARING", "demand_pool": "COMMON", "quantity": "4", "uom": "DEMO-EA", "location": {"site_location": "PLANT", "number": "PLANT-BIN"}, "type": "stock", "status": "active"},
+    {"id": "DEMO-INV2", "item": "PUMP", "demand_pool": "COMMON", "quantity": "2", "uom": "DEMO-EA", "location": {"site_location": "DC", "number": "DC-BIN"}, "type": "stock", "status": "active"}
+  ],
+  "purchase_order": [
+    {"number": "DEMO-PO", "subsidiary": "DEMO", "type": "standard", "status": "open", "vendor": "DEMO-V", "site_location": "PLANT", "issued_at": "2026-01-05T00:00:00Z"}
+  ],
+  "purchase_order_line": [
+    {"purchase_order": "DEMO-PO", "line_number": 1, "number": "DEMO-PO-1", "status": "open", "item": "BEARING", "demand_pool": "COMMON", "ordered_quantity": "6", "uom": "DEMO-EA", "requested_at": "2026-01-10T00:00:00Z", "promised_at": "2026-01-10T00:00:00Z"}
+  ],
+  "sales_order": [
+    {"number": "DEMO-SO1", "subsidiary": "DEMO", "type": "standard", "status": "open", "customer": "DEMO-C", "site_location": "DC", "issued_at": "2026-01-05T00:00:00Z"},
+    {"number": "DEMO-SO2", "subsidiary": "DEMO", "type": "standard", "status": "open", "customer": "DEMO-C", "site_location": "DC", "issued_at": "2026-01-05T00:00:00Z"}
+  ],
+  "sales_order_line": [
+    {"sales_order": "DEMO-SO1", "line_number": 1, "number": "DEMO-SO1-1", "status": "open", "item": "PUMP", "demand_pool": "COMMON", "ordered_quantity": "2", "uom": "DEMO-EA", "requested_at": "2026-01-08T00:00:00Z", "promised_at": "2026-01-08T00:00:00Z"},
+    {"sales_order": "DEMO-SO2", "line_number": 1, "number": "DEMO-SO2-1", "status": "open", "item": "PUMP", "demand_pool": "COMMON", "ordered_quantity": "10", "uom": "DEMO-EA", "requested_at": "2026-01-19T00:00:00Z", "promised_at": "2026-01-19T00:00:00Z"}
+  ]
+}

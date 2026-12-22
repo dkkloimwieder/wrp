@@ -1,0 +1,241 @@
+use std::collections::BTreeSet;
+
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
+
+use super::{Batch, Count, Row, RowError, SETS, catalog::Table};
+
+// All identifiers and default expressions come from the catalog. Only the
+// bound JSON contains user data. Keep absent fields distinct from JSON null.
+fn statement(name: &str, table: &Table) -> String {
+    let mut columns = Vec::new();
+    let mut values = Vec::new();
+    let mut matches = Vec::new();
+    let mut changes = Vec::new();
+    let mut updates = Vec::new();
+    for (column, col) in &table.columns {
+        let present = format!("s.fields ? '{column}'");
+        let default = col.default.as_deref().unwrap_or("NULL");
+        columns.push(column.as_str());
+        values.push(if default == "NULL" || column == "id" {
+            format!("s.{column}")
+        } else {
+            format!("CASE WHEN {present} THEN s.{column} ELSE {default} END")
+        });
+        if table.primary.contains(column) {
+            matches.push(format!("t.{column}=s.{column}"));
+        } else {
+            changes.push(format!(
+                "({present} AND t.{column} IS DISTINCT FROM s.{column})"
+            ));
+            updates.push(format!(
+                "{column}=CASE WHEN {present} THEN s.{column} ELSE t.{column} END"
+            ));
+        }
+    }
+    let update = if updates.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "WHEN MATCHED AND ({}) THEN UPDATE SET {}",
+            changes.join(" OR "),
+            updates.join(",")
+        )
+    };
+    format!(
+        "WITH actions AS (
+        MERGE INTO {name} t
+        USING (SELECT fields,r.* FROM jsonb_array_elements($1::jsonb) j(fields)
+               CROSS JOIN LATERAL jsonb_populate_record(NULL::{name},fields) r
+               ORDER BY {}) s ON {}
+        {update}
+        WHEN NOT MATCHED BY TARGET THEN INSERT ({}) VALUES ({})
+        RETURNING merge_action() AS action
+    ) SELECT count(*) FILTER (WHERE action='INSERT'),count(*) FILTER (WHERE action='UPDATE') FROM actions",
+        table.primary.join(","),
+        matches.join(" AND "),
+        columns.join(","),
+        values.join(",")
+    )
+}
+
+fn json(value: &impl serde::Serialize) -> sqlx::Result<String> {
+    serde_json::to_string(value).map_err(|e| sqlx::Error::Encode(Box::new(e)))
+}
+
+async fn execute(
+    db: &mut PgConnection,
+    sql: &str,
+    rows: &[Row],
+    probe: bool,
+) -> sqlx::Result<Count> {
+    let mut savepoint = db.begin().await?;
+    let body = json(&rows)?;
+    let result = sqlx::query_as(AssertSqlSafe(sql))
+        .bind(body)
+        .fetch_one(&mut *savepoint)
+        .await;
+    if probe || result.is_err() {
+        savepoint.rollback().await?;
+    } else {
+        savepoint.commit().await?;
+    }
+    result.map(|(inserted, updated)| Count {
+        inserted,
+        updated,
+        deleted: None,
+    })
+}
+
+pub(super) async fn merge(
+    db: &mut PgConnection,
+    name: &str,
+    table: &Table,
+    batch: &Batch,
+    errors: &mut Vec<RowError>,
+) -> sqlx::Result<Count> {
+    // Release unique keys and ranges before inserting replacement members.
+    let probe = !errors.is_empty();
+    let mut deleted = None;
+    if !probe && let Some((_, _, field)) = SETS.iter().find(|(set, _, _)| *set == name) {
+        let matches = table
+            .primary
+            .iter()
+            .map(|c| format!("t.{c}=s.{c}"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let delete = format!(
+            "WITH removed AS (
+                DELETE FROM {name} t WHERE t.{field}_id IN
+                    (SELECT value::uuid FROM jsonb_array_elements_text($1::jsonb))
+                AND NOT EXISTS (SELECT FROM jsonb_populate_recordset(NULL::{name}, $2::jsonb) s WHERE {matches})
+                RETURNING 1
+            ) SELECT count(*) FROM removed"
+        );
+        deleted = Some(
+            sqlx::query_scalar(AssertSqlSafe(delete))
+                .bind(json(&batch.parents)?)
+                .bind(json(&batch.rows)?)
+                .fetch_one(&mut *db)
+                .await?,
+        );
+    }
+    let sql = statement(name, table);
+    // After validation fails, probe only the remaining rows. Preserve their
+    // input positions and roll back each probe, including successful ones.
+    let invalid: BTreeSet<_> = errors
+        .iter()
+        .filter(|e| e.table == name)
+        .map(|e| e.row)
+        .collect();
+    let mut pending = Vec::new();
+    let mut end = batch.rows.len();
+    for i in invalid.into_iter().rev() {
+        if i + 1 < end {
+            pending.push((i + 1, &batch.rows[i + 1..end]));
+        }
+        end = i;
+    }
+    if end > 0 {
+        pending.push((0, &batch.rows[..end]));
+    }
+    while let Some((start, rows)) = pending.pop() {
+        let error = match execute(db, &sql, rows, probe).await {
+            Ok(count) if rows.len() == batch.rows.len() => return Ok(Count { deleted, ..count }),
+            Ok(_) => continue,
+            Err(error) => error,
+        };
+        let Some(info) = error.as_database_error() else {
+            return Err(error);
+        };
+        let code = info.code().unwrap_or_default();
+        let oversized = code == "54000" && info.message().starts_with("index row");
+        let value_error = oversized || code.starts_with("22") || code == "23514";
+        if !code.starts_with("23")
+            && !value_error
+            && !matches!(code.as_ref(), "P0001" | "21000")
+            && info.constraint().is_none()
+        {
+            return Err(error);
+        }
+        // A skipped parent can make an otherwise valid reference fail.
+        if probe && !value_error {
+            continue;
+        }
+        // Split a failed batch to collect independent value errors. The outer
+        // transaction rolls back all successful batches if any row failed.
+        if value_error && rows.len() > 1 {
+            let (left, right) = rows.split_at(rows.len() / 2);
+            pending.push((start + left.len(), right));
+            pending.push((start, left));
+            continue;
+        }
+        let constraint = info.constraint();
+        let column = info
+            .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+            .and_then(|e| e.column());
+        // Find the first prefix that fails the same check. A shorter prefix
+        // might instead fail a reference to a later row in this table.
+        let mut low = 0;
+        let mut high = rows.len();
+        while high > low + 1 {
+            let mid = low + (high - low) / 2;
+            let probe = execute(db, &sql, &rows[..mid], true).await;
+            if probe
+                .as_ref()
+                .err()
+                .and_then(|e| e.as_database_error())
+                .is_some_and(|e| e.code() == info.code() && e.constraint() == constraint)
+            {
+                high = mid;
+            } else {
+                low = mid;
+            }
+        }
+        let row = &rows[low];
+        let field = if let Some(column) = column {
+            table.field(column).to_string()
+        } else if oversized {
+            table
+                .keys
+                .iter()
+                .flat_map(|k| &k.columns)
+                .filter_map(|c| row.get(c)?.as_str().map(|s| (s.len(), table.field(c))))
+                .max()
+                .map(|(_, field)| field.to_string())
+                .unwrap_or_default()
+        } else if let Some(check) = constraint {
+            let columns: Vec<String> = sqlx::query_scalar(
+                "SELECT a.attname FROM pg_constraint c JOIN pg_attribute a
+             ON a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey)
+             WHERE c.conrelid=$1::regclass AND c.conname=$2 ORDER BY a.attnum",
+            )
+            .bind(name)
+            .bind(check)
+            .fetch_all(&mut *db)
+            .await?;
+            columns
+                .iter()
+                .find(|c| row.contains_key(*c))
+                .map(|c| table.field(c).to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let message = constraint.map_or_else(
+            || {
+                if oversized {
+                    "The index entry is too large."
+                } else {
+                    "The row failed a database check."
+                }
+                .into()
+            },
+            |c| format!("Constraint {c} failed."),
+        );
+        errors.push(RowError::new(name, start + low, &field, message));
+    }
+    Ok(Count {
+        deleted,
+        ..Count::default()
+    })
+}

@@ -28,8 +28,13 @@ pub async fn request(
     let router = wamn_planning_api::router(pool.clone());
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let mut stream = TcpStream::connect(address).await?;
+    let media = if content_type.is_empty() {
+        String::new()
+    } else {
+        format!("Content-Type: {content_type}\r\n")
+    };
     let headers = format!(
-        "{method} {path} HTTP/1.0\r\nHost: localhost\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
+        "{method} {path} HTTP/1.0\r\nHost: localhost\r\n{media}Content-Length: {}\r\n\r\n",
         body.len()
     );
     stream.write_all(headers.as_bytes()).await?;
