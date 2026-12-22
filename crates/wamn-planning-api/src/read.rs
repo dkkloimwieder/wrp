@@ -45,13 +45,7 @@ async fn read(
     results: &[&str],
     prefix: &str,
 ) -> Result<Response, Error> {
-    let invalid = || {
-        Error::new(
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            "Invalid query parameters.",
-        )
-    };
+    let invalid = || Error::new(StatusCode::BAD_REQUEST, "Invalid query parameters.");
     let Query(params) = Query::<Parameters>::try_from_uri(&uri).map_err(|_| invalid())?;
     let requested = match params.run {
         Some(_) if results.is_empty() => return Err(invalid()),
@@ -69,11 +63,7 @@ async fn read(
             .fetch_optional(&mut *tx)
             .await?;
         if found.is_none() {
-            return Err(Error::new(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "Unknown run.",
-            ));
+            return Err(Error::new(StatusCode::NOT_FOUND, "Unknown run."));
         }
         found
     } else if results.is_empty() {
@@ -118,9 +108,11 @@ async fn rows(
     let (columns, keys): (String, String) = sqlx::query_as(
         r#"
         SELECT string_agg(
-          CASE a.atttypid
-            WHEN 'numeric'::regtype THEN format('trim_scale(%1$I)::text AS %1$I',attname)
-            WHEN 'timestamptz'::regtype THEN format(
+          CASE
+            -- A failed run can store a backtrace after the message.
+            WHEN attname = 'error_message' THEN $$split_part(error_message, E'\n', 1) AS error_message$$
+            WHEN a.atttypid = 'numeric'::regtype THEN format('trim_scale(%1$I)::text AS %1$I',attname)
+            WHEN a.atttypid = 'timestamptz'::regtype THEN format(
               $$CASE WHEN isfinite(%1$I) THEN
                  to_char(%1$I AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
                 ELSE %1$I::text END AS %1$I$$,attname)

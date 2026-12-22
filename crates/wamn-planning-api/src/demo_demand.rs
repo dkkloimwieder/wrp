@@ -42,7 +42,7 @@ pub(crate) struct Request {
 }
 
 fn invalid(message: impl Into<String>) -> Error {
-    Error::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_data", message)
+    Error::new(StatusCode::UNPROCESSABLE_ENTITY, message)
 }
 
 fn integer(
@@ -253,7 +253,7 @@ fn append(rows: &mut Vec<u8>, row: Value) -> Result<(), Error> {
     if rows.last() != Some(&b'[') {
         rows.push(b',');
     }
-    serde_json::to_writer(&mut *rows, &row).map_err(|_| Error::internal())?;
+    serde_json::to_writer(&mut *rows, &row).map_err(Error::from_source)?;
     check_size(rows.len())
 }
 
@@ -330,7 +330,8 @@ pub(crate) async fn post(
     .ok_or_else(|| {
         invalid("Unknown site. Found 0 sites with that number and a default demand pool.")
     })?;
-    let last = NaiveDate::from_ymd_opt(9999, 12, 31).ok_or_else(Error::internal)?;
+    let last = NaiveDate::from_ymd_opt(9999, 12, 31)
+        .ok_or_else(|| Error::from_source("Cannot represent the last date of year 9999."))?;
     let available = (last - site.start).num_days() + 1;
     if site.start.year() < 1 || available <= 0 {
         return Err(invalid("The start_date year must be from 1 to 9999."));
@@ -343,7 +344,7 @@ pub(crate) async fn post(
     let dates = working_days(
         &mut tx,
         &site,
-        i32::try_from(days).map_err(|_| Error::internal())?,
+        i32::try_from(days).map_err(Error::from_source)?,
     )
     .await?;
     let customers: Vec<String> = sqlx::query_scalar(
@@ -358,7 +359,7 @@ pub(crate) async fn post(
 
     let (mut items, mut components) = candidates(&mut tx, &site, levels).await?;
     let available = items.len() + components.len();
-    let count = usize::try_from(count).map_err(|_| Error::internal())?;
+    let count = usize::try_from(count).map_err(Error::from_source)?;
     if count > available {
         return Err(invalid(format!(
             "Only {available} items qualify at this site."
@@ -376,7 +377,7 @@ pub(crate) async fn post(
     let mut body = br#"{"sales_order":["#.to_vec();
     let mut details = br#"],"sales_order_line":["#.to_vec();
     let mut totals = BTreeMap::<&str, (&str, u128)>::new();
-    let lines = usize::try_from(lines).map_err(|_| Error::internal())?;
+    let lines = usize::try_from(lines).map_err(Error::from_source)?;
     // The last order in the first pass can wrap back to the first item.
     let mut indices: Vec<_> = (0..count).chain(0..lines).collect();
     let mut offset = 0;

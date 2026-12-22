@@ -33,7 +33,10 @@ async fn main() -> Result<()> {
     println!("Listening on http://{}", listener.local_addr()?);
     let app = wamn_planning_api::router(pool).layer(axum::middleware::map_response(
         async |response: axum::response::Response| {
-            if let Some(error) = response.extensions().get::<std::sync::Arc<sqlx::Error>>() {
+            if let Some(error) = response
+                .extensions()
+                .get::<std::sync::Arc<dyn std::error::Error + Send + Sync>>()
+            {
                 eprintln!("Request failed: {error}");
             }
             response

@@ -48,17 +48,12 @@ pub(crate) async fn body<S: Send + Sync>(
     if !media.is_some_and(|s| s.trim().eq_ignore_ascii_case(expected)) {
         return Err(Error::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "unsupported_media_type",
             format!("Use {expected}."),
         ));
     }
     Bytes::from_request(request, state).await.map_err(|error| {
         if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            Error::new(
-                error.status(),
-                "payload_too_large",
-                "The request body is too large.",
-            )
+            Error::new(error.status(), "The request body is too large.")
         } else {
             Error::bad_request()
         }
@@ -77,81 +72,92 @@ pub(crate) struct RowError {
 enum ErrorType {
     Request,
     Rows(Vec<RowError>),
-    Database(Arc<sqlx::Error>),
+    Internal(Arc<dyn std::error::Error + Send + Sync>),
 }
 
 #[derive(Debug)]
 pub(crate) struct Error {
     status: StatusCode,
-    code: &'static str,
     message: String,
     reason: ErrorType,
     _backtrace: Backtrace,
 }
 
 impl Error {
-    pub(crate) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, message: impl Into<String>) -> Self {
         Self {
             status,
-            code,
             message: message.into(),
             reason: ErrorType::Request,
             _backtrace: Backtrace::capture(),
         }
     }
     pub(crate) fn bad_request() -> Self {
-        Self::new(
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            "Invalid request body.",
-        )
+        Self::new(StatusCode::BAD_REQUEST, "Invalid request body.")
     }
-    pub(crate) fn internal() -> Self {
-        Self::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            "The request failed inside the service.",
-        )
+    pub(crate) fn from_source(reason: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        let reason = reason.into();
+        let mut source: Option<&(dyn std::error::Error + 'static)> = Some(reason.as_ref());
+        while let Some(error) = source {
+            if matches!(
+                error
+                    .downcast_ref::<sqlx::Error>()
+                    .and_then(sqlx::Error::as_database_error)
+                    .and_then(|e| e.code())
+                    .as_deref(),
+                Some("40P01" | "40001")
+            ) {
+                return Self::new(
+                    StatusCode::CONFLICT,
+                    "Another transaction conflicted with this one. Send the request again.",
+                );
+            }
+            source = error.source();
+        }
+        Self {
+            reason: ErrorType::Internal(Arc::from(reason)),
+            ..Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The request failed inside the service.",
+            )
+        }
     }
     pub(crate) fn rows(errors: Vec<RowError>) -> Self {
         Self {
             reason: ErrorType::Rows(errors),
-            ..Self::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "invalid_data",
-                "Check the import rows.",
-            )
+            ..Self::new(StatusCode::UNPROCESSABLE_ENTITY, "Check the import rows.")
         }
     }
 }
 
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
-        if matches!(
-            error.as_database_error().and_then(|e| e.code()).as_deref(),
-            Some("40P01" | "40001")
-        ) {
-            return Self::new(
-                StatusCode::CONFLICT,
-                "transaction_conflict",
-                "Another transaction conflicted with this one. Send the request again.",
-            );
-        }
-        Self {
-            reason: ErrorType::Database(Arc::new(error)),
-            ..Self::internal()
-        }
+        Self::from_source(error)
+    }
+}
+
+pub(crate) fn code(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::BAD_REQUEST => "bad_request",
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::METHOD_NOT_ALLOWED => "method_not_allowed",
+        StatusCode::CONFLICT => "conflict",
+        StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "unsupported_media_type",
+        StatusCode::UNPROCESSABLE_ENTITY => "invalid_data",
+        StatusCode::INTERNAL_SERVER_ERROR => "internal_error",
+        status => unreachable!("No error code for {status}"),
     }
 }
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let mut body = json!({"code":self.code,"message":self.message});
+        let mut body = json!({"code":code(self.status),"message":self.message});
         if let ErrorType::Rows(errors) = &self.reason {
             body["errors"] = json!(errors);
         }
         let mut response = (self.status, Json(body)).into_response();
-        if let ErrorType::Database(error) = self.reason {
+        if let ErrorType::Internal(error) = self.reason {
             response.extensions_mut().insert(error);
         }
         response

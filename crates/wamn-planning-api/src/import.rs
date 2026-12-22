@@ -88,7 +88,7 @@ pub(crate) async fn apply(
                 .iter()
                 .all(|p| !remaining.contains(&p.as_str()))
         }) else {
-            return Err(Error::internal());
+            return Err(Error::from_source("Import tables have a reference cycle."));
         };
         order.push(remaining.remove(next).to_string());
     }
@@ -96,7 +96,9 @@ pub(crate) async fn apply(
     let mut indexes = HashMap::new();
     for name in &order {
         let table = &tables[name];
-        let mut batch = batches.remove(name).ok_or_else(Error::internal)?;
+        let mut batch = batches
+            .remove(name)
+            .ok_or_else(|| Error::from_source(format!("Missing import batch for {name}.")))?;
         resolve::prepare(&mut tx, name, table, &mut batch, &mut errors).await?;
         let mut targets: Vec<_> = table
             .columns

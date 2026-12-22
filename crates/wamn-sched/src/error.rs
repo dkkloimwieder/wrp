@@ -193,6 +193,22 @@ impl Error {
         matches!(self.error_type, ErrorType::UnusableMrpRun(..))
     }
 
+    /// Returns whether the selected MRP run does not exist.
+    pub fn is_unknown_mrp_run(&self) -> bool {
+        matches!(&self.error_type, ErrorType::UnusableMrpRun(_, status) if status == "unknown")
+    }
+
+    /// Returns whether the engine rejected scheduling inputs or options.
+    pub fn is_invalid_scheduling_input(&self) -> bool {
+        matches!(&self.error_type, ErrorType::Scheduling(error) if
+            error.is_unsupported_feature()
+            || error.is_precedence_cycle()
+            || error.is_invalid_snapshot()
+            || error.is_duplicate_key()
+            || error.is_missing_reference()
+            || error.is_invalid_duration())
+    }
+
     /// Returns whether the MRP order's BOM has no active operation.
     pub fn is_missing_bom_operation(&self) -> bool {
         matches!(self.error_type, ErrorType::MissingBomOperation(..))

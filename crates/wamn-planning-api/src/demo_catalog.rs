@@ -1,5 +1,5 @@
 //! Fixed demo data for the import endpoint.
-use axum::{Json, http::StatusCode};
+use axum::Json;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -217,11 +217,5 @@ pub(crate) fn document() -> Result<Value, csv::Error> {
 }
 
 pub(crate) async fn get() -> Result<Json<Value>, Error> {
-    document().map(Json).map_err(|_| {
-        Error::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            "The embedded catalog files are invalid.",
-        )
-    })
+    document().map(Json).map_err(Error::from_source)
 }

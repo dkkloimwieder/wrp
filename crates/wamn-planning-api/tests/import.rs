@@ -58,6 +58,10 @@ async fn timezone_must_be_known_to_postgres(pool: PgPool) -> Result<()> {
         )
         .await?;
         assert_eq!(response.status, status, "{}", response.body);
+        if status == 422 {
+            let error: Value = serde_json::from_str(&response.body)?;
+            assert_eq!(error["code"], "invalid_data");
+        }
     }
     assert_eq!(
         sqlx::query_scalar::<_, String>("SELECT timezone FROM system_setting")
@@ -638,6 +642,7 @@ async fn transaction_conflicts_ask_for_another_request(pool: PgPool) -> Result<(
     .await?;
     for code in ["40P01", "40001"] {
         let result = send(&pool, json!({"employee":[{"number":code}]}), 409).await?;
+        assert_eq!(result["code"], "conflict");
         assert!(
             result["message"]
                 .as_str()

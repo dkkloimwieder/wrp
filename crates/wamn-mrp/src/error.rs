@@ -310,6 +310,22 @@ impl Error {
     pub fn is_unknown_id(&self) -> bool {
         matches!(self.error_type, ErrorType::Unknown(..))
     }
+    /// Returns whether the requested planned or firm planned order was missing.
+    pub fn is_unknown_order(&self) -> bool {
+        matches!(
+            self.error_type,
+            ErrorType::Unknown("planned order" | "firm planned order", _)
+        )
+    }
+    /// Returns whether the planner reported an internal invariant failure.
+    pub fn is_internal_invariant(&self) -> bool {
+        match &self.error_type {
+            ErrorType::Scheduling(error)
+            | ErrorType::ReceiptSchedule(error)
+            | ErrorType::Planning(error) => error.is_internal_invariant(),
+            _ => false,
+        }
+    }
     /// Returns whether a document or line was not open for posting.
     pub fn is_closed(&self) -> bool {
         matches!(self.error_type, ErrorType::Closed(_))

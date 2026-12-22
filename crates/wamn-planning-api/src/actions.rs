@@ -1,0 +1,327 @@
+use axum::{
+    Json,
+    extract::{Path, State, rejection::PathRejection},
+    http::StatusCode,
+};
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
+use sched_core::{CapacityMode, Direction, MaterialConstraintMode, PriorityPolicy};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::error::{Error, JsonBody};
+
+type Response = Result<Json<Value>, Error>;
+
+// Dropping the HTTP handler detaches the task. An admitted run can still finish.
+async fn action<T, E>(work: impl Future<Output = Result<T, E>> + Send + 'static) -> Result<T, Error>
+where
+    T: Send + 'static,
+    E: Send + Into<Error> + 'static,
+{
+    tokio::spawn(work)
+        .await
+        .map_err(Error::from_source)?
+        .map_err(Into::into)
+}
+
+// Both libraries and their nested errors append backtraces after the first line.
+fn message(error: &dyn std::error::Error) -> String {
+    error
+        .to_string()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new(StatusCode::UNPROCESSABLE_ENTITY, message)
+}
+
+impl From<wamn_mrp::Error> for Error {
+    fn from(error: wamn_mrp::Error) -> Self {
+        if error.is_unknown_order() || error.is_unknown_run() {
+            Error::new(StatusCode::NOT_FOUND, message(&error))
+        } else if error.is_run_in_progress()
+            || error.is_stale_planned_order()
+            || error.is_cancelled_firm_planned_order()
+        {
+            Error::new(StatusCode::CONFLICT, message(&error))
+        } else if error.is_internal_invariant() {
+            Error::from_source(error)
+        } else if error.is_invalid_horizon()
+            || error.is_invalid_run_scope()
+            || error.is_invalid_timezone()
+            || error.is_unknown_id()
+            || error.is_invalid_quantity()
+            || error.is_wrong_uom()
+            || error.is_missing_calendar()
+            || error.is_invalid_duration()
+            || error.is_inactive_bom_site()
+            || error.is_missing_bom_operation()
+            || error.is_receipt_schedule_error()
+            || error.is_planning_error()
+        {
+            invalid(message(&error))
+        } else {
+            Error::from_source(error)
+        }
+    }
+}
+
+impl From<wamn_sched::Error> for Error {
+    fn from(error: wamn_sched::Error) -> Self {
+        if error.is_unknown_mrp_run() {
+            Error::new(StatusCode::NOT_FOUND, message(&error))
+        } else if error.is_run_in_progress() || error.is_unusable_mrp_run() {
+            Error::new(StatusCode::CONFLICT, message(&error))
+        } else if error.is_invalid_horizon()
+            || error.is_invalid_run_mode()
+            || error.is_invalid_timezone()
+            || error.is_unknown_value()
+            || error.is_invalid_quantity()
+            || error.is_wrong_uom()
+            || error.is_missing_calendar()
+            || error.is_invalid_duration()
+            || error.is_missing_bom_operation()
+            || error.is_missing_resource()
+            || error.is_invalid_requirements()
+            || error.is_invalid_scheduling_input()
+        {
+            invalid(message(&error))
+        } else {
+            Error::from_source(error)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Mrp {
+    snapshot_at: Option<DateTime<Utc>>,
+    horizon_days: Option<i64>,
+    forecast_scenario: Option<String>,
+    #[serde(default)]
+    simulation: bool,
+}
+
+pub(crate) async fn mrp(State(pool): State<PgPool>, JsonBody(input): JsonBody<Mrp>) -> Response {
+    let mut extract = wamn_mrp::ExtractOptions::new(input.snapshot_at.unwrap_or_else(Utc::now));
+    if let Some(days) = input.horizon_days {
+        extract.display_horizon_days =
+            u32::try_from(days).map_err(|_| invalid("Planning horizon is out of range."))?;
+    }
+    if let Some(scenario) = input.forecast_scenario {
+        extract.forecast_scenario = scenario;
+    }
+    let options = wamn_mrp::RunOptions {
+        extract,
+        run_type: if input.simulation {
+            wamn_mrp::RunType::Simulation
+        } else {
+            wamn_mrp::RunType::Authoritative
+        },
+        snapshot_uri: None,
+    };
+    let run = action(async move { wamn_mrp::run(&pool, &options).await }).await?;
+    let counts = run.counts;
+    Ok(Json(json!({
+        "run_id": run.run_id.to_string(), "status": run.status,
+        "admission_seq": run.admission_seq, "warnings": run.warnings,
+        "counts": {
+            "planned_orders": counts.planned_orders, "supplies": counts.supplies,
+            "requirements": counts.requirements, "peggings": counts.peggings, "actions": counts.actions
+        }
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Empty {}
+
+fn order_id(path: Result<Path<String>, PathRejection>) -> Result<Uuid, Error> {
+    let invalid_id = || Error::new(StatusCode::BAD_REQUEST, "Invalid order id.");
+    let Path(id) = path.map_err(|_| invalid_id())?;
+    Uuid::parse_str(&id).map_err(|_| invalid_id())
+}
+
+pub(crate) async fn firm(
+    State(pool): State<PgPool>,
+    path: Result<Path<String>, PathRejection>,
+    _: JsonBody<Empty>,
+) -> Response {
+    let id = order_id(path)?;
+    let order = action(async move { wamn_mrp::firm_planned_order(&pool, id).await }).await?;
+    let text = |id: Uuid| id.to_string();
+    Ok(Json(json!({
+        "id": order.id.to_string(),
+        "origin_run_id": order.origin_run_id.to_string(),
+        "origin_snapshot_at": order.origin_snapshot_at.map(|at| at.to_rfc3339_opts(SecondsFormat::Micros, true)),
+        "origin_planned_order_id": order.origin_planned_order_id.to_string(),
+        "item_id": order.item_id.to_string(),
+        "site_location_id": order.site_location_id.to_string(),
+        "demand_pool_id": order.demand_pool_id.to_string(),
+        "item_source_id": order.item_source_id.to_string(),
+        "order_type": order.order_type,
+        "intercompany": order.intercompany,
+        "vendor_id": order.vendor_id.map(text),
+        "src_site_location_id": order.src_site_location_id.map(text),
+        "bom_id": order.bom_id.map(text),
+        "bom_revision_id": order.bom_revision_id.map(text),
+        "quantity": order.quantity.normalize().to_string(),
+        "release_date": order.release_date,
+        "receipt_date": order.receipt_date,
+        "available_date": order.available_date,
+        "status": order.status,
+        "converted_purchase_order_id": order.converted_purchase_order_id.map(text),
+        "converted_work_order_id": order.converted_work_order_id.map(text),
+        "converted_transfer_order_id": order.converted_transfer_order_id.map(text),
+        "created": order.created
+    })))
+}
+
+pub(crate) async fn convert(
+    State(pool): State<PgPool>,
+    path: Result<Path<String>, PathRejection>,
+    _: JsonBody<Empty>,
+) -> Response {
+    let id = order_id(path)?;
+    let order =
+        action(async move { wamn_mrp::convert_firm_planned_order(&pool, id).await }).await?;
+    let change = order.availability_change.map(|change| {
+        json!({
+            "frozen_date": change.frozen_date, "operational_date": change.operational_date
+        })
+    });
+    let assignments: Vec<_> = order
+        .fallback_assignments
+        .iter()
+        .map(|row| {
+            json!({
+                "firm_planned_order_line_id": row.firm_planned_order_line_id.to_string(),
+                "line_number": row.line_number, "operation_number": row.operation_number
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "order_type": order.order_type, "order_id": order.order_id.to_string(),
+        "created": order.created, "availability_change": change, "fallback_assignments": assignments
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Scheduling {
+    mrp_run_id: Option<String>,
+    snapshot_at: Option<DateTime<Utc>>,
+    horizon_days: Option<i64>,
+    capacity_mode: Option<String>,
+    direction: Option<String>,
+    material_mode: Option<String>,
+    priority_policy: Option<String>,
+    lookahead_s: Option<i64>,
+    #[serde(default)]
+    fail_fast: bool,
+    #[serde(default)]
+    simulation: bool,
+}
+
+impl Scheduling {
+    fn priority(&self) -> Result<PriorityPolicy, Error> {
+        let policy = self.priority_policy.as_deref().unwrap_or("due_date");
+        if policy == "setup_aware_due_date" {
+            let seconds = self
+                .lookahead_s
+                .ok_or_else(|| invalid("Set lookahead_s for setup_aware_due_date."))?;
+            let lookahead_s = u64::try_from(seconds)
+                .ok()
+                .filter(|&value| i32::try_from(value).is_ok())
+                .ok_or_else(|| invalid("lookahead_s must be between 0 and 2147483647."))?;
+            return Ok(PriorityPolicy::SetupAwareDueDate { lookahead_s });
+        }
+        if self.lookahead_s.is_some() {
+            return Err(invalid("lookahead_s requires setup_aware_due_date."));
+        }
+        match policy {
+            "due_date" => Ok(PriorityPolicy::DueDate),
+            "priority_due_date" => Ok(PriorityPolicy::PriorityDueDate),
+            "critical_ratio" => Ok(PriorityPolicy::CriticalRatio),
+            _ => Err(invalid("Unknown priority_policy.")),
+        }
+    }
+
+    async fn options(&self, pool: &PgPool) -> Result<wamn_sched::RunOptions, Error> {
+        let snapshot_at = self.snapshot_at.unwrap_or_else(Utc::now);
+        let horizon_end_at = TimeDelta::try_days(self.horizon_days.unwrap_or(180))
+            .and_then(|duration| snapshot_at.checked_add_signed(duration))
+            .ok_or_else(|| invalid("Scheduling horizon is out of range."))?;
+        let capacity_mode = match self.capacity_mode.as_deref().unwrap_or("finite") {
+            "finite" => CapacityMode::Finite,
+            "infinite" => CapacityMode::Infinite,
+            _ => return Err(invalid("Unknown capacity_mode.")),
+        };
+        let direction = match self.direction.as_deref().unwrap_or("forward") {
+            "forward" => Direction::Forward,
+            "backward" => Direction::Backward,
+            _ => return Err(invalid("Unknown direction.")),
+        };
+        let material_mode = match self.material_mode.as_deref().unwrap_or("on") {
+            "on" => MaterialConstraintMode::On,
+            "off" => MaterialConstraintMode::Off,
+            _ => return Err(invalid("Unknown material_mode.")),
+        };
+        let priority_policy = self.priority()?;
+        let id = match &self.mrp_run_id {
+            Some(id) => Uuid::parse_str(id).map_err(|_| Error::bad_request())?,
+            None => sqlx::query_scalar::<_, Option<Uuid>>(
+                "SELECT authoritative_run_id FROM mrp_planning_control WHERE singleton_key",
+            )
+            .fetch_one(pool)
+            .await?
+            .ok_or_else(|| Error::new(StatusCode::CONFLICT, "No MRP run is published."))?,
+        };
+        Ok(wamn_sched::RunOptions {
+            run_type: if self.simulation {
+                wamn_sched::RunType::Simulation
+            } else {
+                wamn_sched::RunType::Authoritative
+            },
+            extract: wamn_sched::ExtractOptions {
+                snapshot_at,
+                horizon_end_at,
+                capacity_mode,
+                direction,
+                material_mode,
+                priority_policy,
+                fail_fast: self.fail_fast,
+                mrp_run_id: Some(id),
+            },
+        })
+    }
+}
+
+pub(crate) async fn scheduling(
+    State(pool): State<PgPool>,
+    JsonBody(input): JsonBody<Scheduling>,
+) -> Response {
+    let run = action(async move {
+        let options = input.options(&pool).await?;
+        wamn_sched::run(&pool, &options).await.map_err(Error::from)
+    })
+    .await?;
+    let status = match run.status {
+        wamn_sched::RunStatus::Published => "published",
+        wamn_sched::RunStatus::Completed => "completed",
+    };
+    let counts = run.counts;
+    Ok(Json(json!({
+        "run_id": run.run_id.to_string(), "status": status,
+        "admission_seq": run.admission_seq, "warnings": run.warnings,
+        "counts": {
+            "operations": counts.operations, "bookings": counts.bookings, "load_rows": counts.load_rows,
+            "exceptions": counts.exceptions, "orders": counts.orders
+        }
+    })))
+}

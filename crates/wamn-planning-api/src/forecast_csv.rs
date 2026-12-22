@@ -32,7 +32,7 @@ struct Filters {
 }
 
 fn invalid(message: impl Into<String>) -> Error {
-    Error::new(StatusCode::BAD_REQUEST, "bad_request", message)
+    Error::new(StatusCode::BAD_REQUEST, message)
 }
 
 pub(crate) async fn export(State(pool): State<PgPool>, uri: Uri) -> Result<Response, Error> {
@@ -57,11 +57,7 @@ pub(crate) async fn export(State(pool): State<PgPool>, uri: Uri) -> Result<Respo
                 .fetch_one(&mut *tx)
                 .await?;
         if !found {
-            return Err(Error::new(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "Unknown site.",
-            ));
+            return Err(Error::new(StatusCode::NOT_FOUND, "Unknown site."));
         }
     }
     let rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
@@ -83,11 +79,13 @@ pub(crate) async fn export(State(pool): State<PgPool>, uri: Uri) -> Result<Respo
     tx.commit().await?;
 
     let mut file = csv::Writer::from_writer(Vec::new());
-    file.write_record(COLUMNS).map_err(|_| Error::internal())?;
+    file.write_record(COLUMNS).map_err(Error::from_source)?;
     for row in rows {
-        file.serialize(row).map_err(|_| Error::internal())?;
+        file.serialize(row).map_err(Error::from_source)?;
     }
-    let bytes = file.into_inner().map_err(|_| Error::internal())?;
+    let bytes = file
+        .into_inner()
+        .map_err(|error| Error::from_source(error.into_error()))?;
     Ok(([(header::CONTENT_TYPE, "text/csv; charset=utf-8")], bytes).into_response())
 }
 
@@ -137,7 +135,7 @@ fn parse(input: &str) -> Result<(Vec<Value>, Vec<Source>), Error> {
         .read_record(&mut record)
         .map_err(|_| invalid("Invalid CSV record."))?
     {
-        let end = usize::try_from(reader.position().byte()).map_err(|_| Error::internal())?;
+        let end = usize::try_from(reader.position().byte()).map_err(Error::from_source)?;
         let content = input[start..end].trim_start_matches(['\r', '\n']);
         let offset = end - content.len();
         while breaks.next_if(|(index, _)| *index < offset).is_some() {
@@ -256,10 +254,11 @@ pub(crate) async fn upload(
         }
         details.push(json!({"line":source.line,"field":field,"message":message}));
     }
+    let status = StatusCode::UNPROCESSABLE_ENTITY;
     Ok((
-        StatusCode::UNPROCESSABLE_ENTITY,
+        status,
         Json(json!({
-            "code":"invalid_data","message":"Check the forecast rows.","errors":details
+            "code":error::code(status),"message":"Check the forecast rows.","errors":details
         })),
     )
         .into_response())

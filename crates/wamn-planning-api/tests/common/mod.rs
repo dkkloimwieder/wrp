@@ -25,7 +25,17 @@ pub async fn request(
 ) -> anyhow::Result<Response> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    let router = wamn_planning_api::router(pool.clone());
+    let router = wamn_planning_api::router(pool.clone()).layer(axum::middleware::map_response(
+        async |response: axum::response::Response| {
+            if response.status() == 500 {
+                let reason = response
+                    .extensions()
+                    .get::<std::sync::Arc<dyn std::error::Error + Send + Sync>>();
+                assert!(reason.is_some(), "Missing reason for the server log");
+            }
+            response
+        },
+    ));
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let mut stream = TcpStream::connect(address).await?;
     let media = if content_type.is_empty() {
