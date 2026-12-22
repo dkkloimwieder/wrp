@@ -56,8 +56,17 @@ pub struct Extracted {
     pub ejected_orders: Vec<EjectedOrder>,
     /// Durable keys of ejected supplies for each waiting operation.
     pub ejected_supplies: BTreeMap<OpKey, BTreeSet<String>>,
+    pub(crate) lots: BTreeMap<OpKey, BTreeSet<Lot>>,
     /// Recoverable discrepancies encountered during extraction.
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Lot {
+    pub id: String,
+    pub item: String,
+    // PostgreSQL text preserves negative infinity, which chrono cannot represent.
+    pub expiration_at: String,
 }
 
 /// Order header and open steps to record without scheduling.
@@ -210,6 +219,7 @@ pub(crate) async fn extract_for_run(
         planning_timezone,
         ejected_orders: Vec::new(),
         ejected_supplies: BTreeMap::new(),
+        lots: BTreeMap::new(),
         warnings: Vec::new(),
     };
     let centers = resources::load(&mut tx, clock, &mut data.snapshot).await?;

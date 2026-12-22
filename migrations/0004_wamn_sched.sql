@@ -295,7 +295,7 @@ CREATE TABLE sched_exception_message (
                               'past_due_start', 'insufficient_lead_time', 'material_delayed',
                               'material_unavailable', 'predecessor_delayed', 'predecessor_unscheduled',
                               'capacity_constrained', 'no_qualified_resource', 'no_fit_in_horizon',
-                              'capacity_overload', 'late_finish', 'invalid_data'
+                              'capacity_overload', 'late_finish', 'invalid_data', 'expired_lot'
                           )),
     reason                text NOT NULL,
     occur_at              timestamptz,

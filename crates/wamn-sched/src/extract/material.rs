@@ -20,6 +20,9 @@ struct Input {
     order_id: Uuid,
     operation_id: Option<Uuid>,
     line: String,
+    growth: Option<(String, String)>,
+    lot: Option<(String, String, String)>,
+    lot_operation_id: Option<Uuid>,
     has_unassigned: Option<bool>,
     supply_type: Option<String>,
     supply_id: Option<Uuid>,
@@ -36,7 +39,7 @@ async fn inputs(
     work_steps: &[Uuid],
 ) -> Result<Vec<Input>, sqlx::Error> {
     sqlx::query_as(
-        "WITH needs AS (
+        "WITH RECURSIVE needs AS (
              -- MRP counts uncertain pegs as uncovered. For scheduled supplies
              -- the precedence edge determines when those units are ready.
              SELECT r.*, (
@@ -57,18 +60,31 @@ async fn inputs(
          ), planned AS (
              SELECT r.*, row_number() OVER (PARTITION BY demand_planned_order_id ORDER BY id) AS line_number
              FROM leaves r WHERE demand_planned_order_id IS NOT NULL
+         ), planned_operations AS (
+             -- For expiry, each phantom leaf belongs to the step that uses the kit.
+             SELECT r.id, b.bom_operation_id
+             FROM needs r JOIN bom_operation_line b ON b.id = r.bom_operation_line_id
+             WHERE r.demand_planned_order_id IS NOT NULL AND r.parent_requirement_id IS NULL
+             UNION ALL
+             SELECT child.id, parent.bom_operation_id
+             FROM planned_operations parent JOIN needs child ON child.parent_requirement_id = parent.id
          ), components AS (
              SELECT c.id, c.converted_work_order_id, l.line_number, l.item_id, l.bom_operation_line_id,
-                    coalesce(r.id, p.id) AS need_id
+                    coalesce(r.id, p.id) AS comparison_id,
+                    coalesce(leaf.id, r.id, p.id) AS need_id
              FROM mrp_firm_planned_order c
              JOIN mrp_firm_planned_order_line l ON l.firm_planned_order_id = c.id
-             LEFT JOIN needs r ON r.demand_firm_planned_order_line_id = l.id
+             LEFT JOIN needs r ON r.demand_firm_planned_order_line_id = l.id AND r.parent_requirement_id IS NULL
+             LEFT JOIN leaves leaf ON leaf.demand_firm_planned_order_line_id = l.id
              LEFT JOIN planned p ON p.mrp_run_id = c.origin_run_id AND p.demand_planned_order_id = c.origin_planned_order_id
                                 AND p.line_number = l.line_number
              WHERE c.status <> 'cancelled' AND l.line_type = 'component'
          ), inputs AS (
              SELECT 'work_order' AS order_type, o.work_order_id AS order_id, o.id AS operation_id,
-                    l.number AS line, coalesce(r.id, c.need_id) AS need_id
+                    l.number AS line,
+                    CASE WHEN n.id IS NOT NULL THEN coalesce(leaf.id, r.id, c.need_id) END AS need_id,
+                    CASE WHEN q.remaining > n.required_qty
+                         THEN ROW(trim_scale(q.remaining)::text, trim_scale(n.required_qty)::text) END AS growth
              FROM work_order_operation_line l
              JOIN work_order_operation o ON o.id = l.work_order_operation_id
              JOIN work_order_operation_line_type t ON t.id = l.type_id
@@ -76,7 +92,10 @@ async fn inputs(
              LEFT JOIN item i ON i.id = l.item_id
              LEFT JOIN unit_of_measure u ON u.id = l.uom_id AND u.uom_type_id = i.uom_type_id
              CROSS JOIN LATERAL (SELECT l.expected_quantity * (1 + l.scrap_allowance_rate) AS gross) g
-             LEFT JOIN needs r ON r.demand_work_order_operation_line_id = l.id
+             CROSS JOIN LATERAL (SELECT round((g.gross - l.consumed_quantity) * u.conversion_rate, 6) AS remaining) q
+             -- Compare the line itself, but keep every material leaf for coverage.
+             LEFT JOIN needs r ON r.demand_work_order_operation_line_id = l.id AND r.parent_requirement_id IS NULL
+             LEFT JOIN leaves leaf ON leaf.demand_work_order_operation_line_id = l.id
              LEFT JOIN components c ON c.converted_work_order_id = o.work_order_id
                   AND c.line_number = l.line_number AND c.item_id = l.item_id
                   -- Conversion uses the matching BOM operation or the first step.
@@ -85,23 +104,27 @@ async fn inputs(
                                    AND b.bom_operation_id = step.bom_operation_id
                               WHERE step.work_order_id = c.converted_work_order_id
                               ORDER BY b.id NULLS LAST, step.line_number LIMIT 1)
+             LEFT JOIN needs n ON n.id = coalesce(r.id, c.comparison_id)
+                  AND n.item_id = l.item_id AND n.demand_pool_id = l.demand_pool_id
              WHERE o.id = ANY($3) AND t.code = 'input' AND s.open
                AND l.item_id IS NOT NULL AND g.gross > l.consumed_quantity
                -- Match MRP. Only a representable gross can be exhausted by rounding.
-               AND (round((g.gross - l.consumed_quantity) * u.conversion_rate, 6) IS DISTINCT FROM 0
+               AND (q.remaining IS DISTINCT FROM 0
                     OR round(g.gross * u.conversion_rate, 6) = 0)
              UNION ALL
              SELECT 'firm_planned_order', c.id, b.bom_operation_id,
-                    c.id || '/' || c.line_number, c.need_id
+                    c.id || '/' || c.line_number, c.need_id, NULL::record
              FROM components c LEFT JOIN bom_operation_line b ON b.id = c.bom_operation_line_id
              WHERE c.converted_work_order_id IS NULL
              UNION ALL
-             SELECT 'planned_order', p.demand_planned_order_id, b.bom_operation_id, p.id::text, p.id
+             SELECT 'planned_order', p.demand_planned_order_id, b.bom_operation_id, p.id::text, p.id, NULL::record
              FROM planned p LEFT JOIN bom_operation_line b ON b.id = p.bom_operation_line_id
              WHERE NOT EXISTS (SELECT 1 FROM mrp_firm_planned_order c
                                WHERE c.origin_run_id = p.mrp_run_id AND c.origin_planned_order_id = p.demand_planned_order_id)
          )
-         SELECT i.*, r.required_qty > coalesce(r.assigned_qty, 0) AS has_unassigned,
+         SELECT i.*, op.bom_operation_id AS lot_operation_id,
+                CASE WHEN lot.expiration_at < 'infinity' THEN ROW(lot.id, item.number::text, lot.expiration_at::text) END AS lot,
+                r.required_qty > coalesce(r.assigned_qty, 0) AS has_unassigned,
                 CASE WHEN c.status = 'converted' THEN c.order_type || '_order'
                      WHEN c.id IS NOT NULL THEN 'firm_planned_order'
                      ELSE u.supply_type END AS supply_type,
@@ -112,14 +135,18 @@ async fn inputs(
                 (p.effective_avail_date + coalesce(s.receiving_cutoff_time, time '00:00'))
                     AT TIME ZONE $2::text AS ready_at
          FROM inputs i LEFT JOIN leaves r ON r.id = i.need_id
+         LEFT JOIN planned_operations op ON i.order_type = 'planned_order' AND op.id = i.need_id
          LEFT JOIN mrp_pegging p ON p.mrp_run_id = $1 AND p.requirement_id = r.id
          LEFT JOIN mrp_supply u ON u.mrp_run_id = p.mrp_run_id AND u.id = p.supply_id
+         LEFT JOIN inventory inv ON inv.id = u.inventory_id
+         LEFT JOIN lot ON lot.id = coalesce(u.lot_id, inv.lot_id)
+         LEFT JOIN item ON item.id = lot.item_id
          LEFT JOIN mrp_firm_planned_order c
               ON c.id = u.firm_planned_order_id
               OR (c.origin_run_id = u.mrp_run_id AND c.origin_planned_order_id = u.planned_order_id)
          LEFT JOIN sched_site_policy s ON s.site_location_id = r.site_location_id
-         -- Keep missing inputs for the warning and block, but skip non-material requirements.
-         WHERE i.need_id IS NULL OR r.id IS NOT NULL
+         -- Even an empty phantom can grow after MRP.
+         WHERE i.need_id IS NULL OR r.id IS NOT NULL OR i.growth IS NOT NULL
          ORDER BY i.order_type, i.order_id, i.operation_id, i.line, i.need_id, p.id",
     )
     .bind(run)
@@ -164,20 +191,51 @@ pub(super) async fn load(
         .map(|e| (&e.order.order_ref, &e.order.durable_key))
         .collect();
     let mut edges = BTreeSet::new();
+    let mut warned = BTreeSet::new();
     for input in inputs(db, mrp_run_id, &data.planning_timezone, &work_steps).await? {
         let owner = order_ref(&input.order_type, input.order_id)
             .ok_or_else(|| error::unknown("material order type", &input.order_type))?;
         let Some(ops) = steps.get_mut(&owner) else {
             continue;
         };
-        let source = input.operation_id.map(key);
-        let index = ops
-            .iter()
-            .position(|op| Some(&op.op_id) == source.as_ref())
-            .unwrap_or(0);
+        let operation_index = |id| {
+            let source = key(id);
+            ops.iter().position(|op| op.op_id == source).unwrap_or(0)
+        };
+        let index = input.operation_id.map_or(0, operation_index);
+        if data.snapshot.config.material_mode == sched_core::MaterialConstraintMode::On
+            && let Some((id, item, expiration_at)) = input.lot
+        {
+            let consumer = input.lot_operation_id.map_or(index, operation_index);
+            data.lots
+                .entry(OpKey {
+                    order_ref: owner.clone(),
+                    op_id: ops[consumer].op_id.clone(),
+                })
+                .or_default()
+                .insert(super::Lot {
+                    id,
+                    item,
+                    expiration_at,
+                });
+        }
         let op = &mut ops[index];
         let status = &mut op.material_status;
-        if input.has_unassigned.is_none() {
+        let successor = OpKey {
+            order_ref: owner,
+            op_id: op.op_id.clone(),
+        };
+        if let Some((remaining, required)) = input.growth {
+            *status = MaterialStatus::UnknownBlocked;
+            if warned.insert((successor.clone(), input.line.clone())) {
+                data.warnings.push(format!(
+                    "Input {} of operation {} has {remaining} base units remaining. MRP run {mrp_run_id} required {required}. MRP must run again.",
+                    input.line, op.durable_key
+                ));
+            }
+        } else if input.has_unassigned.is_none()
+            && warned.insert((successor.clone(), input.line.clone()))
+        {
             data.warnings.push(format!(
                 "Input {} of operation {} is missing from MRP run {mrp_run_id}.",
                 input.line, op.durable_key
@@ -192,10 +250,6 @@ pub(super) async fn load(
             .zip(input.supply_id)
             .and_then(|(order_type, id)| order_ref(order_type, id))
         {
-            let successor = OpKey {
-                order_ref: owner,
-                op_id: op.op_id.clone(),
-            };
             if let Some(&key) = ejected.get(&supply) {
                 *status = MaterialStatus::UnknownBlocked;
                 data.ejected_supplies

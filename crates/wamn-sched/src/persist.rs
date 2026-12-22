@@ -14,7 +14,8 @@ use crate::control::RunHandle;
 use crate::convert::{Clock, Code, uuid};
 use crate::{Error, Extracted, error};
 
-// Only the database layer reports invalid data. It has no sched-core ExceptionType.
+// These messages come from the database layer.
+const EXPIRED_LOT: &str = "expired_lot";
 const INVALID_DATA: &str = "invalid_data";
 
 /// Rows written in one committed persistence transaction.
@@ -420,7 +421,45 @@ pub(crate) async fn persist(
             occur_at: None,
         });
     }
-    let exceptions = Exception::insert(db, exceptions).await?;
+    let mut exceptions = Exception::insert(db, exceptions).await?;
+    if !extracted.lots.is_empty() {
+        let mut operations = Vec::new();
+        let mut lots = Vec::new();
+        let mut items = Vec::new();
+        let mut expirations = Vec::new();
+        for (key, inputs) in &extracted.lots {
+            let id = schedule_id(key)?;
+            for lot in inputs {
+                operations.push(id);
+                lots.push(&lot.id);
+                items.push(&lot.item);
+                expirations.push(&lot.expiration_at);
+            }
+        }
+        exceptions += sqlx::query(
+            "INSERT INTO sched_exception_message
+                 (id, sched_run_id, sched_order_id, operation_schedule_id, exception_type, reason, occur_at)
+             SELECT uuidv7(), s.sched_run_id, s.sched_order_id, s.id, $2,
+                    'Lot ' || l.lot || ' for item ' || l.item || ' expired before use. ' ||
+                    CASE WHEN isfinite(d.expiry) THEN 'The last usable day was ' || (d.expiry - 1) || '.'
+                         ELSE 'There was no last usable day.' END,
+                    s.scheduled_start_at
+             FROM unnest($3::uuid[], $4::text[], $5::text[], $6::text[]) l(op, lot, item, expiration)
+             JOIN sched_operation_schedule s ON s.sched_run_id = $1 AND s.id = l.op
+             CROSS JOIN LATERAL (SELECT (l.expiration::timestamptz AT TIME ZONE $7::text)::date AS expiry) d
+             WHERE (s.scheduled_start_at AT TIME ZONE $7::text)::date >= d.expiry",
+        )
+        .bind(sched_run_id)
+        .bind(EXPIRED_LOT)
+        .bind(operations)
+        .bind(lots)
+        .bind(items)
+        .bind(expirations)
+        .bind(&extracted.planning_timezone)
+        .execute(db)
+        .await?
+        .rows_affected();
+    }
     Ok(PersistSummary {
         operations,
         bookings,
