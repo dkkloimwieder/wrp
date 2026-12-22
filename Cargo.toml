@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/mrp-core", "crates/sched-core", "crates/wamn-mrp", "crates/wamn-sched"]
+members = ["crates/mrp-core", "crates/sched-core", "crates/wamn-mrp", "crates/wamn-planning-api", "crates/wamn-sched"]
 resolver = "3"
 
 [workspace.package]
@@ -8,13 +8,16 @@ edition = "2024"
 
 [workspace.dependencies]
 anyhow = "1"
+axum = "0.8.9"
 clap = { version = "4", features = ["derive", "env"] }
+csv = "1.4"
 mrp-core = { path = "crates/mrp-core" }
 sched-core = { path = "crates/sched-core" }
 wamn-mrp = { path = "crates/wamn-mrp" }
 wamn-sched = { path = "crates/wamn-sched" }
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 proptest = "1"
+rand = "0.10.5"
 rust_decimal = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

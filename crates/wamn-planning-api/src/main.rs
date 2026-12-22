@@ -1,0 +1,36 @@
+//! Serve the planning API on a local address.
+
+use std::net::SocketAddr;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use sqlx::PgPool;
+use tokio::net::TcpListener;
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    /// PostgreSQL connection URL.
+    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
+    database_url: Option<String>,
+    /// Address to listen on. The service has no login.
+    #[arg(long, default_value = "127.0.0.1:7820")]
+    listen: SocketAddr,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let url = cli
+        .database_url
+        .context("Set DATABASE_URL or pass --database-url")?;
+    let pool = PgPool::connect(&url)
+        .await
+        .context("Could not connect to PostgreSQL")?;
+    let listener = TcpListener::bind(cli.listen)
+        .await
+        .with_context(|| format!("Could not listen on {}", cli.listen))?;
+    println!("Listening on http://{}", listener.local_addr()?);
+    axum::serve(listener, wamn_planning_api::router(pool)).await?;
+    Ok(())
+}
