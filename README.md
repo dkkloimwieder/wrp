@@ -266,6 +266,18 @@ curl -fsS "$api/scheduling" |
   jq '.sched_operation_schedule | group_by(.status) | map({status: .[0].status, count: length})'
 ```
 
+### Firm or convert several orders
+
+Send up to 1,000 distinct IDs in `{"ids":["ID", "..."]}` to `POST /api/mrp/planned-order/firm` or `POST /api/mrp/firm-planned-order/convert`.
+To select orders by table filters, send `{"run":"RUN_ID","filters":{}}` to firm or `{"filters":{"status":"firmed"}}` to convert.
+For conversion, you can add `run` to restrict the selection to one original MRP run.
+Each part defaults to 1,000 orders. To request a smaller part, set `limit`.
+Send `next_after` as `after` in the next request until `next_after` is null.
+
+Each order commits separately. Read `failures` even when the service returns HTTP 200.
+If you repeat a part with the same IDs, the service counts earlier successes in `already_done` and omits their conversion warnings.
+If you firm a new order while MRP calculates a plan, that run becomes stale.
+
 ### Read one table
 
 Use `GET /api/catalog/table/{table}` or `GET /api/operations/table/{table}` to read one table from the corresponding full response.

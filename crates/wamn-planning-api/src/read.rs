@@ -2,6 +2,9 @@ mod export;
 mod page;
 mod parameters;
 
+pub(crate) use page::{OrderTable, order_ids};
+pub(crate) use parameters::Members;
+
 use axum::{
     Extension,
     extract::{Path, Query, Request, State, rejection::PathRejection},

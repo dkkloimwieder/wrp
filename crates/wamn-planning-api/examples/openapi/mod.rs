@@ -8,11 +8,15 @@ mod readable;
 #[path = "../../src/tables.rs"]
 mod tables;
 
+use std::collections::BTreeMap;
+
 use anyhow::{Result, bail, ensure};
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, Row};
 
 type Properties = Map<String, Value>;
+type ColumnTypes = BTreeMap<String, String>;
+type TableColumns = BTreeMap<&'static str, ColumnTypes>;
 
 fn reference(name: &str) -> Value {
     json!({"$ref":format!("#/components/schemas/{name}")})
@@ -68,7 +72,7 @@ fn column(ty: &str) -> Result<Value> {
     })
 }
 
-async fn read_row(db: &mut PgConnection, name: &str) -> Result<(Value, Vec<String>)> {
+async fn read_row(db: &mut PgConnection, name: &str) -> Result<(Value, ColumnTypes)> {
     let columns = sqlx::query(
         "SELECT a.attname, a.atttypid::regtype::text AS ty, a.attnotnull,
                 pg_get_expr(c.conbin,c.conrelid) AS rule
@@ -82,13 +86,11 @@ async fn read_row(db: &mut PgConnection, name: &str) -> Result<(Value, Vec<Strin
     .fetch_all(db)
     .await?;
     let mut fields = Properties::new();
-    let mut text = std::collections::BTreeSet::new();
+    let mut types = ColumnTypes::new();
     for row in columns {
         let field: String = row.try_get("attname")?;
         let ty: &str = row.try_get("ty")?;
-        if ty == "text" {
-            text.insert(field.clone());
-        }
+        types.insert(field.clone(), ty.to_owned());
         let schema = fields.entry(&field).or_insert(column(ty)?);
         // PostgreSQL rewrites a simple IN list as equality with ANY.
         if let Some(rule) = row.try_get::<Option<String>, _>("rule")?
@@ -104,7 +106,7 @@ async fn read_row(db: &mut PgConnection, name: &str) -> Result<(Value, Vec<Strin
         }
     }
     ensure!(!fields.is_empty(), "Missing columns for {name}.");
-    Ok((complete(Value::Object(fields)), text.into_iter().collect()))
+    Ok((complete(Value::Object(fields)), types))
 }
 
 fn business_key(target: &str, column: &str, table: &catalog::Table) -> Value {
@@ -161,11 +163,7 @@ fn import_key(table: &catalog::Table, key: &catalog::Unique) -> Value {
     choice
 }
 
-fn import_row(
-    name: &str,
-    tables: &std::collections::BTreeMap<String, catalog::Table>,
-    read: &Value,
-) -> Value {
+fn import_row(name: &str, tables: &BTreeMap<String, catalog::Table>, read: &Value) -> Value {
     let table = &tables[name];
     let mut fields = Properties::new();
     let mut required = Vec::new();
@@ -236,7 +234,7 @@ fn import_row(
 /// Build stable, two-space JSON from the same migrations as the service.
 pub(super) async fn build(db: &mut PgConnection) -> Result<String> {
     let mut schemas = json!({});
-    let mut text_columns = std::collections::BTreeMap::new();
+    let mut columns = TableColumns::new();
     let tables = catalog::load(db).await?;
     let mut import = Properties::new();
     let mut counts = Properties::new();
@@ -252,9 +250,9 @@ pub(super) async fn build(db: &mut PgConnection) -> Result<String> {
     ] {
         let mut fields = Properties::new();
         for &name in whole.iter().chain(results) {
-            let (row, text) = read_row(db, name).await?;
+            let (row, types) = read_row(db, name).await?;
             schemas[name] = row;
-            text_columns.insert(name, text);
+            columns.insert(name, types);
             let mut rows = array(reference(name));
             if results.contains(&name) {
                 rows["description"] = json!("Rows for the selected run only.");
@@ -289,7 +287,7 @@ pub(super) async fn build(db: &mut PgConnection) -> Result<String> {
     }
     schemas["Import"] = object(Value::Object(import), &[]);
     schemas["ImportCounts"] = object(Value::Object(counts), &[]);
-    let paths = calls::paths(&mut schemas, &text_columns);
+    let paths = calls::paths(&mut schemas, &columns);
     let doc = json!({
         "openapi":"3.1.0",
         "info":{"title":"WAMN Planning API","version":"0.1.0",

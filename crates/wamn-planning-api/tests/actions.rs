@@ -1,3 +1,5 @@
+#[path = "actions/bulk.rs"]
+mod bulk;
 mod common;
 
 use anyhow::{Context, Result};

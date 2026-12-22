@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::{array, complete, nullable, object, reference, tables};
+use super::{TableColumns, array, complete, nullable, object, reference, tables};
 
 const JSON: &str = "application/json";
 const CSV: &str = "text/csv";
@@ -123,7 +123,95 @@ fn runs(paths: &mut Value) {
     paths["/api/scheduling/run"]["post"] = schedule;
 }
 
-fn orders(paths: &mut Value, schemas: &Value) {
+fn order_filters(columns: &TableColumns, table: &str) -> Value {
+    let mut props = json!({
+        "search":{"type":"string","minLength":1,"description":"Case-insensitive literal substring. Specify search_in for these order tables."},
+        "search_in":{"oneOf":[{"type":"string"},{"type":"array","minItems":1,"items":{"type":"string"}}],
+            "description":"Use a comma-separated string or a list of text columns from x-search-columns on the table route."}
+    });
+    for (name, ty) in &columns[table] {
+        let (equality, bounds) = match ty.as_str() {
+            "numeric" => ("OrderNumberFilter", Some(json!(["string", "number"]))),
+            "smallint" | "integer" | "bigint" => {
+                ("OrderIntegerFilter", Some(json!(["string", "integer"])))
+            }
+            "date" | "timestamp with time zone" | "time without time zone" => {
+                ("OrderStringFilter", Some(json!("string")))
+            }
+            "boolean" => ("OrderBooleanFilter", None),
+            _ => ("OrderStringFilter", None),
+        };
+        props[name] = reference(equality);
+        if let Some(types) = bounds {
+            for suffix in ["from", "to"] {
+                props[format!("{name}_{suffix}")] = json!({"type":types});
+            }
+        }
+    }
+    let mut filters = object(props, &[]);
+    filters["description"] = json!(format!(
+        "Use the filters of GET /api/mrp/table/{table}. An empty object matches all rows in scope. Use a comma-separated string or a JSON list for equality, null for missing values and _from or _to for inclusive bounds."
+    ));
+    filters
+}
+
+fn bulk_order(summary: &str, filters: Value, conversion: Option<&Value>) -> Value {
+    let uuid = json!({"type":"string","format":"uuid"});
+    let ids = complete(json!({"ids":{"type":"array","minItems":1,"items":uuid,
+        "description":"Send at most 1,000 distinct IDs. Repeated IDs count once. The service rejects larger selections before writing any orders."}}));
+    let (required, run): (&[&str], _) = if conversion.is_some() {
+        (
+            &["filters"],
+            "Filter by origin_run_id even if the original run no longer exists. Omit to include all runs.",
+        )
+    } else {
+        (
+            &["run", "filters"],
+            "ID of the MRP run whose planned orders to firm.",
+        )
+    };
+    let filtered = object(
+        json!({
+            "run":{"type":"string","format":"uuid","description":run},
+            "filters":filters,
+            "limit":{"type":"integer","minimum":1,"maximum":1000,"default":1000},
+            "after":{"type":"string","format":"uuid","description":"Select IDs strictly greater than this ID. Use next_after from the previous part."}
+        }),
+        required,
+    );
+    let count = json!({"type":"integer","minimum":0});
+    let mut fields = json!({
+        "selected":count,"done":count,"already_done":count,"failed":count,
+        "next_after":{"type":["string","null"],"format":"uuid","description":"Last selected ID if more matches remain. Null for explicit IDs and the last part."},
+        "failures":array(complete(json!({"id":uuid,"code":{"type":"string"},"message":{"type":"string"}})))
+    });
+    if let Some(convert) = conversion {
+        let mut warning = convert["properties"].clone();
+        warning["id"] = uuid.clone();
+        fields["warnings"] = array(complete(warning));
+        fields["warnings"]["description"] = json!(
+            "Only new conversions with a change in availability or a fallback assignment. Retries do not repeat warnings."
+        );
+        fields["orders"] = array(complete(json!({
+            "id":uuid,"order_type":convert["properties"]["order_type"],"order_id":uuid,"created":{"type":"boolean"}
+        })));
+        fields["orders"]["description"] = json!(
+            "Each successful conversion pairs the firm planned order id with its operational order_id, also on retries."
+        );
+    }
+    let mut result = complete(fields);
+    result["properties"]["remaining"] = json!({"type":"integer","minimum":0,"description":"Only for filters. Number of matches after this part at selection time."});
+    let mut op = write(summary, json!({"oneOf":[ids,filtered]}), result);
+    op["description"] = json!(
+        "The service selects one part in ascending ID order and commits each order separately. HTTP 200 includes individual failures. A client disconnect does not stop the part. A lost database connection stops it and returns a service error. Earlier commits stand."
+    );
+    if conversion.is_none() {
+        op["responses"]["404"] = error(404);
+    }
+    op
+}
+
+fn orders(paths: &mut Value, schemas: &mut Value, columns: &TableColumns) {
     let mut firm = schemas["mrp_firm_planned_order"]["properties"].clone();
     firm["origin_snapshot_at"] = json!({"type":["string","null"],"format":"date-time"});
     firm["created"] = json!({"type":"boolean"});
@@ -136,6 +224,25 @@ fn orders(paths: &mut Value, schemas: &Value) {
             "line_number":{"type":"integer"},"operation_number":{"type":"integer"}
         })))
     }));
+    for (name, types) in [
+        ("OrderStringFilter", json!(["string", "null"])),
+        ("OrderIntegerFilter", json!(["string", "integer", "null"])),
+        ("OrderNumberFilter", json!(["string", "number", "null"])),
+        ("OrderBooleanFilter", json!(["string", "boolean", "null"])),
+    ] {
+        let scalar = json!({"type":types});
+        schemas[name] = json!({"oneOf":[scalar,array(scalar.clone())]});
+    }
+    paths["/api/mrp/planned-order/firm"]["post"] = bulk_order(
+        "Firm a part of a plan.",
+        order_filters(columns, "mrp_planned_order"),
+        None,
+    );
+    paths["/api/mrp/firm-planned-order/convert"]["post"] = bulk_order(
+        "Convert a set of firm planned orders.",
+        order_filters(columns, "mrp_firm_planned_order"),
+        Some(&convert),
+    );
     for (path, summary, id, result) in [
         (
             "/api/mrp/planned-order/{id}/firm",
@@ -395,10 +502,7 @@ fn export(page: &Value, whole: &[&str], results: &[&str]) -> Value {
     json!({"parameters":[params["table"]],"x-readable-columns":readable,"get":get,"post":post})
 }
 
-pub(super) fn paths(
-    schemas: &mut Value,
-    text_columns: &std::collections::BTreeMap<&str, Vec<String>>,
-) -> Value {
+pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
     let mut paths = json!({});
     for (path, group, whole, results) in [
         ("/api/catalog", "Catalog", tables::CATALOG, &[][..]),
@@ -425,7 +529,11 @@ pub(super) fn paths(
                         .into_iter()
                         .map(|field| field.0)
                         .collect();
-                let mut search = text_columns[table].clone();
+                let mut search: Vec<_> = types[table]
+                    .iter()
+                    .filter(|(_, ty)| ty.as_str() == "text")
+                    .map(|(name, _)| name.clone())
+                    .collect();
                 search.extend(
                     keys.iter()
                         .filter(|key| super::readable::is_text(key))
@@ -496,7 +604,7 @@ pub(super) fn paths(
     paths["/api/demo/demand"]["post"] = demand();
     paths["/api/demand-forecast.csv"] = forecast();
     runs(&mut paths);
-    orders(&mut paths, schemas);
+    orders(&mut paths, schemas, types);
     paths["/api/openapi.json"]["get"] = operation(
         "Read this OpenAPI document.",
         object(

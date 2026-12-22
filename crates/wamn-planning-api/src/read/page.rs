@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use axum::{
     extract::{Path, Request, rejection::PathRejection},
     http::StatusCode,
@@ -5,6 +7,7 @@ use axum::{
 };
 use serde_json::Value;
 use sqlx::{Arguments, AssertSqlSafe, PgConnection, PgPool, postgres::PgArguments};
+use uuid::Uuid;
 
 use super::{
     Column, Error, ExportTimeout, Tables, columns, export, invalid, json,
@@ -36,8 +39,6 @@ pub(super) async fn read(
     } else {
         None
     };
-    let search = params.remove("search");
-    let search_in = names(params.remove("search_in"), "search_in")?;
     let group = params.remove("group_by");
     let sort = names(params.remove("sort"), "sort")?;
     let (default, max) = if group.is_some() {
@@ -63,33 +64,7 @@ pub(super) async fn read(
     } else {
         None
     };
-    let fields = columns(&mut tx, table).await?;
-    for (name, value) in params {
-        filters.push(filter(&mut tx, &fields, &name, value, &mut args).await?);
-    }
-    // The path matched a table in the fixed list. Column names come from its catalog.
-    let mut source = table_source(table, &fields);
-    if !filters.is_empty() {
-        source.push_str(" WHERE ");
-        source.push_str(&filters.join(" AND "));
-    }
-    if let Some(value) = search {
-        let term = value
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.contains('\0'))
-            .ok_or_else(|| invalid("search"))?;
-        source = searched(
-            table,
-            &fields,
-            source,
-            term,
-            search_in.as_deref(),
-            &mut args,
-        )?;
-    } else if search_in.is_some() {
-        return Err(invalid("search_in"));
-    }
+    let (source, fields) = filtered(&mut tx, table, params, filters, &mut args).await?;
     let (source, fields, keys) = if let Some(group) = group {
         grouped(
             &source,
@@ -126,6 +101,92 @@ pub(super) async fn read(
     let page = rows(&mut tx, &fields, &source, args).await?;
     tx.commit().await?;
     Ok(json(format!(r#"{{"rows":[{page}],"total":{total}}}"#)))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum OrderTable {
+    Planned,
+    Firm,
+}
+
+pub(crate) async fn order_ids(
+    pool: &PgPool,
+    orders: OrderTable,
+    run: Option<Uuid>,
+    filters: super::parameters::Members,
+    after: Option<Uuid>,
+    limit: usize,
+) -> Result<(Vec<Uuid>, usize), Error> {
+    let (table, run_column) = match orders {
+        OrderTable::Planned => ("mrp_planned_order", "mrp_run_id"),
+        OrderTable::Firm => ("mrp_firm_planned_order", "origin_run_id"),
+    };
+    if matches!(orders, OrderTable::Planned) && run.is_none() {
+        return Err(invalid("run"));
+    }
+    let params = filters.filters()?;
+    let mut tx = snapshot(pool).await?;
+    let mut args = PgArguments::default();
+    let mut conditions = Vec::new();
+    if let Some(id) = run {
+        // Firm orders retain their origin IDs even after the run leaves the ledger.
+        if matches!(orders, OrderTable::Planned) {
+            super::MRP.run(&mut tx, Some(id)).await?;
+        }
+        args.add(id).map_err(Error::from_source)?;
+        conditions.push(format!("{run_column}=$1"));
+    }
+    if let Some(id) = after {
+        args.add(id).map_err(Error::from_source)?;
+        conditions.push(format!("id > ${}", args.len()));
+    }
+    let (source, _) = filtered(&mut tx, table, params, conditions, &mut args).await?;
+    // Count before LIMIT, in the same statement that selects the part.
+    args.add(i64::try_from(limit).map_err(Error::from_source)?)
+        .map_err(Error::from_source)?;
+    let sql = format!(
+        "SELECT id, count(*) OVER () FROM {source} ORDER BY id LIMIT ${}",
+        args.len()
+    );
+    let rows: Vec<(Uuid, i64)> = sqlx::query_as_with(AssertSqlSafe(sql), args)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let total = rows.first().map_or(0, |row| row.1);
+    let remaining = usize::try_from(total).map_err(Error::from_source)? - rows.len();
+    Ok((rows.into_iter().map(|row| row.0).collect(), remaining))
+}
+
+async fn filtered(
+    db: &mut PgConnection,
+    table: &str,
+    mut params: BTreeMap<String, Value>,
+    mut filters: Vec<String>,
+    args: &mut PgArguments,
+) -> Result<(String, Vec<Column>), Error> {
+    let search = params.remove("search");
+    let search_in = names(params.remove("search_in"), "search_in")?;
+    let fields = columns(db, table).await?;
+    for (name, value) in params {
+        filters.push(filter(db, &fields, &name, value, args).await?);
+    }
+    // The path matched a table in the fixed list. Column names come from its catalog.
+    let mut source = table_source(table, &fields);
+    if !filters.is_empty() {
+        source.push_str(" WHERE ");
+        source.push_str(&filters.join(" AND "));
+    }
+    if let Some(value) = search {
+        let term = value
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('\0'))
+            .ok_or_else(|| invalid("search"))?;
+        source = searched(table, &fields, source, term, search_in.as_deref(), args)?;
+    } else if search_in.is_some() {
+        return Err(invalid("search_in"));
+    }
+    Ok((source, fields))
 }
 
 // Keep joins inside the search so groups, counts and pages see the same raw rows.

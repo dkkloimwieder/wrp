@@ -1562,6 +1562,88 @@
         ],
         "type": "object"
       },
+      "OrderBooleanFilter": {
+        "oneOf": [
+          {
+            "type": [
+              "string",
+              "boolean",
+              "null"
+            ]
+          },
+          {
+            "items": {
+              "type": [
+                "string",
+                "boolean",
+                "null"
+              ]
+            },
+            "type": "array"
+          }
+        ]
+      },
+      "OrderIntegerFilter": {
+        "oneOf": [
+          {
+            "type": [
+              "string",
+              "integer",
+              "null"
+            ]
+          },
+          {
+            "items": {
+              "type": [
+                "string",
+                "integer",
+                "null"
+              ]
+            },
+            "type": "array"
+          }
+        ]
+      },
+      "OrderNumberFilter": {
+        "oneOf": [
+          {
+            "type": [
+              "string",
+              "number",
+              "null"
+            ]
+          },
+          {
+            "items": {
+              "type": [
+                "string",
+                "number",
+                "null"
+              ]
+            },
+            "type": "array"
+          }
+        ]
+      },
+      "OrderStringFilter": {
+        "oneOf": [
+          {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          {
+            "items": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": "array"
+          }
+        ]
+      },
       "Scheduling": {
         "additionalProperties": false,
         "properties": {
@@ -13828,6 +13910,442 @@
         ]
       }
     },
+    "/api/mrp/firm-planned-order/convert": {
+      "post": {
+        "description": "The service selects one part in ascending ID order and commits each order separately. HTTP 200 includes individual failures. A client disconnect does not stop the part. A lost database connection stops it and returns a service error. Earlier commits stand.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "ids": {
+                        "description": "Send at most 1,000 distinct IDs. Repeated IDs count once. The service rejects larger selections before writing any orders.",
+                        "items": {
+                          "format": "uuid",
+                          "type": "string"
+                        },
+                        "minItems": 1,
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "ids"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "after": {
+                        "description": "Select IDs strictly greater than this ID. Use next_after from the previous part.",
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "filters": {
+                        "additionalProperties": false,
+                        "description": "Use the filters of GET /api/mrp/table/mrp_firm_planned_order. An empty object matches all rows in scope. Use a comma-separated string or a JSON list for equality, null for missing values and _from or _to for inclusive bounds.",
+                        "properties": {
+                          "available_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "available_date_from": {
+                            "type": "string"
+                          },
+                          "available_date_to": {
+                            "type": "string"
+                          },
+                          "bom_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "bom_revision_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "converted_purchase_order_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "converted_transfer_order_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "converted_work_order_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "demand_pool_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "intercompany": {
+                            "$ref": "#/components/schemas/OrderBooleanFilter"
+                          },
+                          "item_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "item_source_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "order_type": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "origin_planned_order_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "origin_run_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "quantity": {
+                            "$ref": "#/components/schemas/OrderNumberFilter"
+                          },
+                          "quantity_from": {
+                            "type": [
+                              "string",
+                              "number"
+                            ]
+                          },
+                          "quantity_to": {
+                            "type": [
+                              "string",
+                              "number"
+                            ]
+                          },
+                          "receipt_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "receipt_date_from": {
+                            "type": "string"
+                          },
+                          "receipt_date_to": {
+                            "type": "string"
+                          },
+                          "release_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "release_date_from": {
+                            "type": "string"
+                          },
+                          "release_date_to": {
+                            "type": "string"
+                          },
+                          "search": {
+                            "description": "Case-insensitive literal substring. Specify search_in for these order tables.",
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "search_in": {
+                            "description": "Use a comma-separated string or a list of text columns from x-search-columns on the table route.",
+                            "oneOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "minItems": 1,
+                                "type": "array"
+                              }
+                            ]
+                          },
+                          "site_location_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "src_site_location_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "status": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "vendor_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          }
+                        },
+                        "required": [],
+                        "type": "object"
+                      },
+                      "limit": {
+                        "default": 1000,
+                        "maximum": 1000,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "run": {
+                        "description": "Filter by origin_run_id even if the original run no longer exists. Omit to include all runs.",
+                        "format": "uuid",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "filters"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "already_done": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "done": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "failed": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "failures": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "code": {
+                            "type": "string"
+                          },
+                          "id": {
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "message": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "code",
+                          "id",
+                          "message"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "next_after": {
+                      "description": "Last selected ID if more matches remain. Null for explicit IDs and the last part.",
+                      "format": "uuid",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "orders": {
+                      "description": "Each successful conversion pairs the firm planned order id with its operational order_id, also on retries.",
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "created": {
+                            "type": "boolean"
+                          },
+                          "id": {
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "order_id": {
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "order_type": {
+                            "enum": [
+                              "purchase",
+                              "work",
+                              "transfer"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "created",
+                          "id",
+                          "order_id",
+                          "order_type"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "remaining": {
+                      "description": "Only for filters. Number of matches after this part at selection time.",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "selected": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "warnings": {
+                      "description": "Only new conversions with a change in availability or a fallback assignment. Retries do not repeat warnings.",
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "availability_change": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "frozen_date": {
+                                "format": "date",
+                                "type": "string"
+                              },
+                              "operational_date": {
+                                "format": "date",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "frozen_date",
+                              "operational_date"
+                            ],
+                            "type": [
+                              "object",
+                              "null"
+                            ]
+                          },
+                          "created": {
+                            "type": "boolean"
+                          },
+                          "fallback_assignments": {
+                            "items": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "firm_planned_order_line_id": {
+                                  "format": "uuid",
+                                  "type": "string"
+                                },
+                                "line_number": {
+                                  "type": "integer"
+                                },
+                                "operation_number": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "firm_planned_order_line_id",
+                                "line_number",
+                                "operation_number"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "id": {
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "order_id": {
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "order_type": {
+                            "enum": [
+                              "purchase",
+                              "work",
+                              "transfer"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "availability_change",
+                          "created",
+                          "fallback_assignments",
+                          "id",
+                          "order_id",
+                          "order_type"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "already_done",
+                    "done",
+                    "failed",
+                    "failures",
+                    "next_after",
+                    "orders",
+                    "selected",
+                    "warnings"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Convert a set of firm planned orders."
+      }
+    },
     "/api/mrp/firm-planned-order/{id}/convert": {
       "post": {
         "parameters": [
@@ -14008,6 +14526,358 @@
           }
         },
         "summary": "Convert a firm order or return the existing operational order."
+      }
+    },
+    "/api/mrp/planned-order/firm": {
+      "post": {
+        "description": "The service selects one part in ascending ID order and commits each order separately. HTTP 200 includes individual failures. A client disconnect does not stop the part. A lost database connection stops it and returns a service error. Earlier commits stand.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "ids": {
+                        "description": "Send at most 1,000 distinct IDs. Repeated IDs count once. The service rejects larger selections before writing any orders.",
+                        "items": {
+                          "format": "uuid",
+                          "type": "string"
+                        },
+                        "minItems": 1,
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "ids"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "after": {
+                        "description": "Select IDs strictly greater than this ID. Use next_after from the previous part.",
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "filters": {
+                        "additionalProperties": false,
+                        "description": "Use the filters of GET /api/mrp/table/mrp_planned_order. An empty object matches all rows in scope. Use a comma-separated string or a JSON list for equality, null for missing values and _from or _to for inclusive bounds.",
+                        "properties": {
+                          "available_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "available_date_from": {
+                            "type": "string"
+                          },
+                          "available_date_to": {
+                            "type": "string"
+                          },
+                          "bom_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "bom_revision_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "demand_pool_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "intercompany": {
+                            "$ref": "#/components/schemas/OrderBooleanFilter"
+                          },
+                          "item_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "item_source_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "mrp_run_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "order_type": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "past_due": {
+                            "$ref": "#/components/schemas/OrderBooleanFilter"
+                          },
+                          "projected_available_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "projected_available_date_from": {
+                            "type": "string"
+                          },
+                          "projected_available_date_to": {
+                            "type": "string"
+                          },
+                          "quantity": {
+                            "$ref": "#/components/schemas/OrderNumberFilter"
+                          },
+                          "quantity_from": {
+                            "type": [
+                              "string",
+                              "number"
+                            ]
+                          },
+                          "quantity_to": {
+                            "type": [
+                              "string",
+                              "number"
+                            ]
+                          },
+                          "receipt_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "receipt_date_from": {
+                            "type": "string"
+                          },
+                          "receipt_date_to": {
+                            "type": "string"
+                          },
+                          "release_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "release_date_from": {
+                            "type": "string"
+                          },
+                          "release_date_to": {
+                            "type": "string"
+                          },
+                          "required_release_date": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "required_release_date_from": {
+                            "type": "string"
+                          },
+                          "required_release_date_to": {
+                            "type": "string"
+                          },
+                          "search": {
+                            "description": "Case-insensitive literal substring. Specify search_in for these order tables.",
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "search_in": {
+                            "description": "Use a comma-separated string or a list of text columns from x-search-columns on the table route.",
+                            "oneOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "minItems": 1,
+                                "type": "array"
+                              }
+                            ]
+                          },
+                          "site_location_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "split_index": {
+                            "$ref": "#/components/schemas/OrderIntegerFilter"
+                          },
+                          "split_index_from": {
+                            "type": [
+                              "string",
+                              "integer"
+                            ]
+                          },
+                          "split_index_to": {
+                            "type": [
+                              "string",
+                              "integer"
+                            ]
+                          },
+                          "src_site_location_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "trigger_type": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "vendor_id": {
+                            "$ref": "#/components/schemas/OrderStringFilter"
+                          }
+                        },
+                        "required": [],
+                        "type": "object"
+                      },
+                      "limit": {
+                        "default": 1000,
+                        "maximum": 1000,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "run": {
+                        "description": "ID of the MRP run whose planned orders to firm.",
+                        "format": "uuid",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "run",
+                      "filters"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "already_done": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "done": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "failed": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "failures": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "code": {
+                            "type": "string"
+                          },
+                          "id": {
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "message": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "code",
+                          "id",
+                          "message"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "next_after": {
+                      "description": "Last selected ID if more matches remain. Null for explicit IDs and the last part.",
+                      "format": "uuid",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "remaining": {
+                      "description": "Only for filters. Number of matches after this part at selection time.",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "selected": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "already_done",
+                    "done",
+                    "failed",
+                    "failures",
+                    "next_after",
+                    "selected"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Firm a part of a plan."
       }
     },
     "/api/mrp/planned-order/{id}/firm": {

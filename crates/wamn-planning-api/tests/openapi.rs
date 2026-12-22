@@ -465,3 +465,38 @@ async fn documented_search_and_sort_keys_work_together(pool: PgPool) -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn order_filters_document_scalar_and_list_types_by_column() -> Result<()> {
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(FILE)?)?;
+    for route in [
+        "/api/mrp/planned-order/firm",
+        "/api/mrp/firm-planned-order/convert",
+    ] {
+        let input = &doc["paths"][route]["post"]["requestBody"]["content"][JSON]["schema"];
+        let props = &input["oneOf"][1]["properties"]["filters"]["properties"];
+        let id = "00000000-0000-0000-0000-000000000000";
+        for (field, good, bad) in [
+            ("id", json!(id), json!(true)),
+            ("vendor_id", json!(null), json!(12)),
+            ("intercompany", json!(false), json!(1.5)),
+            ("quantity", json!(1.5), json!(true)),
+            ("receipt_date", json!("2026-01-05"), json!(false)),
+        ] {
+            let reference = props[field]["$ref"].as_str().context("Filter type")?;
+            let variants = doc
+                .pointer(reference.trim_start_matches('#'))
+                .context("Filter schema")?["oneOf"]
+                .as_array()
+                .context("Scalar or list")?;
+            let accepts = |value: &Value| variants.iter().any(|v| check(&doc, v, value).is_ok());
+            assert!(accepts(&good), "{route} rejects {field}={good}");
+            assert!(accepts(&json!([good, null])));
+            assert!(!accepts(&bad), "{route} accepts {field}={bad}");
+            assert!(!accepts(&json!([bad])), "{route} accepts {field}=[{bad}]");
+        }
+        check(&doc, &props["quantity_from"], &json!(1.5))?;
+        assert!(check(&doc, &props["receipt_date_to"], &json!(false)).is_err());
+    }
+    Ok(())
+}

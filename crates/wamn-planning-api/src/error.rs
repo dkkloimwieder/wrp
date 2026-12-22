@@ -122,6 +122,10 @@ impl Error {
             )
         }
     }
+    pub(crate) fn body(&self) -> serde_json::Value {
+        json!({"code":code(self.status),"message":self.message})
+    }
+
     pub(crate) fn rows(errors: Vec<RowError>) -> Self {
         Self {
             reason: ErrorType::Rows(errors),
@@ -152,7 +156,7 @@ pub(crate) fn code(status: StatusCode) -> &'static str {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let mut body = json!({"code":code(self.status),"message":self.message});
+        let mut body = self.body();
         if let ErrorType::Rows(errors) = &self.reason {
             body["errors"] = json!(errors);
         }

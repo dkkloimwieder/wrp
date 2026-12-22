@@ -1,3 +1,5 @@
+pub(crate) mod bulk;
+
 use axum::{
     Json,
     extract::{Path, State, rejection::PathRejection},
@@ -190,6 +192,10 @@ pub(crate) async fn convert(
     let id = order_id(path)?;
     let order =
         action(async move { wamn_mrp::convert_firm_planned_order(&pool, id).await }).await?;
+    Ok(Json(conversion(&order)))
+}
+
+fn conversion(order: &wamn_mrp::ConvertedOrder) -> Value {
     let change = order.availability_change.map(|change| {
         json!({
             "frozen_date": change.frozen_date, "operational_date": change.operational_date
@@ -205,10 +211,10 @@ pub(crate) async fn convert(
             })
         })
         .collect();
-    Ok(Json(json!({
+    json!({
         "order_type": order.order_type, "order_id": order.order_id.to_string(),
         "created": order.created, "availability_change": change, "fallback_assignments": assignments
-    })))
+    })
 }
 
 #[derive(Deserialize)]

@@ -14,7 +14,7 @@ use super::{Error, invalid};
 use crate::error::JsonBody;
 
 // Keep repeated keys until we can report the offending parameter.
-struct Members(Vec<(String, Value)>);
+pub(crate) struct Members(Vec<(String, Value)>);
 
 impl<'de> Deserialize<'de> for Members {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -37,39 +37,51 @@ impl<'de> Deserialize<'de> for Members {
 }
 
 pub(super) async fn parameters(request: Request) -> Result<BTreeMap<String, Value>, Error> {
-    let pairs = if request.method() == Method::POST {
+    if request.method() == Method::POST {
         if request.uri().query().is_some_and(|q| !q.is_empty()) {
             return Err(invalid("query"));
         }
         let JsonBody(Members(pairs)) = JsonBody::from_request(request, &()).await?;
-        pairs
-    } else {
-        let Query(pairs) = Query::<Vec<(String, String)>>::try_from_uri(request.uri())
-            .map_err(|_| invalid("query"))?;
+        return unique(pairs);
+    }
+    let Query(pairs) = Query::<Vec<(String, String)>>::try_from_uri(request.uri())
+        .map_err(|_| invalid("query"))?;
+    unique(
         pairs
             .into_iter()
-            .map(|(name, value)| {
-                let value = if matches!(
-                    name.as_str(),
-                    "run"
-                        | "sort"
-                        | "search"
-                        | "search_in"
-                        | "columns"
-                        | "limit"
-                        | "offset"
-                        | "group_by"
-                ) {
-                    Value::String(value)
-                } else if value.contains(',') {
-                    Value::Array(value.split(',').map(query_value).collect())
-                } else {
-                    query_value(&value)
-                };
-                (name, value)
-            })
-            .collect()
+            .map(|(name, value)| query_pair(name, Value::String(value))),
+    )
+}
+
+impl Members {
+    pub(super) fn filters(self) -> Result<BTreeMap<String, Value>, Error> {
+        unique(
+            self.0
+                .into_iter()
+                .map(|(name, value)| query_pair(name, value)),
+        )
+    }
+}
+
+// String filters use the GET spelling. JSON also allows typed scalars and lists.
+fn query_pair(name: String, value: Value) -> (String, Value) {
+    let value = match (name.as_str(), value) {
+        (
+            "run" | "sort" | "search" | "search_in" | "columns" | "limit" | "offset" | "group_by",
+            value,
+        ) => value,
+        (_, Value::String(s)) if s.contains(',') => {
+            Value::Array(s.split(',').map(query_value).collect())
+        }
+        (_, Value::String(s)) if s == "null" => Value::Null,
+        (_, value) => value,
     };
+    (name, value)
+}
+
+fn unique(
+    pairs: impl IntoIterator<Item = (String, Value)>,
+) -> Result<BTreeMap<String, Value>, Error> {
     let mut params = BTreeMap::new();
     for (name, value) in pairs {
         if params.insert(name.clone(), value).is_some() {
