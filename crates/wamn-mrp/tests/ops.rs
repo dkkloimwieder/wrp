@@ -3,6 +3,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use common::allocation::{Demand, Supply};
 use common::{Fixture, at};
 use rust_decimal::Decimal;
@@ -789,6 +790,120 @@ async fn build_totals(pool: &PgPool) -> sqlx::Result<(Decimal, Decimal, Decimal,
     )
     .fetch_one(pool)
     .await
+}
+
+async fn assembly_with_lot(
+    pool: &PgPool,
+    status: &str,
+    expiration_at: Option<DateTime<Utc>>,
+) -> sqlx::Result<Assembly> {
+    let a = assembly(pool).await?;
+    sqlx::query(
+        "WITH motors AS (
+             INSERT INTO lot (item_id, status_id, expiration_at)
+             VALUES ($1, (SELECT id FROM lot_status WHERE code = $2), $3)
+             RETURNING id
+         )
+         UPDATE inventory SET lot_id = motors.id FROM motors WHERE inventory.id = $4",
+    )
+    .bind(a.motor)
+    .bind(status)
+    .bind(expiration_at)
+    .bind(&a.request.consumptions[0].inventory_id)
+    .execute(pool)
+    .await?;
+    Ok(a)
+}
+
+async fn posting_rows(pool: &PgPool) -> sqlx::Result<String> {
+    sqlx::query_scalar(
+        "SELECT jsonb_build_array(
+            (SELECT jsonb_agg(w ORDER BY id) FROM work_order w),
+            (SELECT jsonb_agg(o ORDER BY id) FROM work_order_operation o),
+            (SELECT jsonb_agg(l ORDER BY id) FROM work_order_operation_line l),
+            (SELECT jsonb_agg(e ORDER BY id) FROM production_execution e),
+            (SELECT jsonb_agg(o ORDER BY id) FROM production_execution_operation o),
+            (SELECT jsonb_agg(i ORDER BY id) FROM inventory i),
+            (SELECT jsonb_agg(a ORDER BY id) FROM allocation a),
+            (SELECT jsonb_agg(l ORDER BY id) FROM allocation_line l),
+            (SELECT jsonb_agg(r ORDER BY id) FROM receipt r),
+            (SELECT jsonb_agg(l ORDER BY id) FROM receipt_line l)
+         )::text",
+    )
+    .fetch_one(pool)
+    .await
+}
+
+async fn rejected_lot_build(pool: &PgPool, request: PostBuild) -> TestResult {
+    let before = posting_rows(pool).await?;
+    let failed = post_build(pool, request).await;
+    assert!(
+        failed.as_ref().is_err_and(Error::is_insufficient_stock),
+        "{failed:?}"
+    );
+    assert_eq!(posting_rows(pool).await?, before);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn build_rejects_a_held_lot(pool: PgPool) -> TestResult {
+    let a = assembly_with_lot(&pool, "hold", Some(at(4))).await?;
+    rejected_lot_build(&pool, a.request).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn build_rejects_a_closed_lot(pool: PgPool) -> TestResult {
+    let a = assembly_with_lot(&pool, "closed", Some(at(4))).await?;
+    rejected_lot_build(&pool, a.request).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn build_uses_local_dates_for_lot_expiry(pool: PgPool) -> TestResult {
+    let noon = at(2) + chrono::Duration::hours(12);
+    let mut a = assembly_with_lot(&pool, "active", Some(noon)).await?;
+    wamn_mrp::set_planning_timezone(&pool, "America/New_York").await?;
+
+    // Both instants are on D2 UTC. Locally the build is on D1 and expiry is on D2.
+    a.request.completed_at = at(2);
+    post_build(&pool, a.request.clone()).await?;
+    assert_eq!(
+        build_totals(&pool).await?,
+        (3.into(), 6.into(), 14.into(), 2)
+    );
+
+    // Midnight D3 UTC is still D2 locally, the same day as the noon UTC build.
+    sqlx::query("UPDATE lot SET expiration_at = $1")
+        .bind(at(3))
+        .execute(&pool)
+        .await?;
+    a.request.completed_at = noon;
+    rejected_lot_build(&pool, a.request).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn build_accepts_a_reserved_lot_without_expiry_until_held(pool: PgPool) -> TestResult {
+    let a = assembly_with_lot(&pool, "active", None).await?;
+    let c = &a.request.consumptions[0];
+    let allocation = a.f.allocation("motors").await?;
+    let lock =
+        a.f.lock(
+            allocation,
+            10,
+            a.motor,
+            Supply::Inventory(&c.inventory_id),
+            Demand::WorkInput(c.input_line_id),
+            12,
+        )
+        .await?;
+    post_build(&pool, a.request.clone()).await?;
+    assert_eq!(
+        lock_state(&pool, lock).await?,
+        ("active".into(), 12.into(), 6.into())
+    );
+    sqlx::query("UPDATE lot SET status_id = (SELECT id FROM lot_status WHERE code = 'hold')")
+        .execute(&pool)
+        .await?;
+    rejected_lot_build(&pool, a.request).await
 }
 
 #[sqlx::test(migrations = "../../migrations")]

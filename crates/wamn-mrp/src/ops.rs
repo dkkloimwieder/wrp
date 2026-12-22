@@ -928,12 +928,22 @@ async fn withdraw(
     let input = &c.input;
     let stock: Stock = sqlx::query_as(
         "SELECT i.item_id, i.demand_pool_id, i.uom_id, i.quantity, l.site_location_id,
-                s.active AND t.nettable AND t.stockable AS available
+                s.active AND t.nettable AND t.stockable AND (
+                    i.lot_id IS NULL OR (ls.active AND (
+                        lot.expiration_at IS NULL OR
+                        (lot.expiration_at AT TIME ZONE cfg.timezone)::date >
+                        ($2::timestamptz AT TIME ZONE cfg.timezone)::date
+                    ))
+                ) AS available
          FROM inventory i JOIN inventory_status s ON s.id = i.status_id
          JOIN location l ON l.id = i.location_id JOIN location_type t ON t.id = l.type_id
+         LEFT JOIN lot ON lot.id = i.lot_id
+         LEFT JOIN lot_status ls ON ls.id = lot.status_id
+         LEFT JOIN system_setting cfg ON cfg.singleton_key
          WHERE i.id = $1 AND NOT i.composite",
     )
     .bind(&c.inventory_id)
+    .bind(at)
     .fetch_optional(&mut *db)
     .await?
     .ok_or_else(|| error::unknown("individual inventory", &c.inventory_id))?;
