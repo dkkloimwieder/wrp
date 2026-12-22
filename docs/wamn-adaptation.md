@@ -10,6 +10,10 @@ The first external review keeps PostgreSQL 19 because WAMN main targets PostgreS
 WAMN replaces the stand-ins in [migration 0001](../migrations/0001_wamn_base_standin.sql) and [migration 0003](../migrations/0003_sched_base_standin.sql), including their local lookups, seed rows, sequences and triggers.
 Keep the MRP tables from [migration 0002](../migrations/0002_wamn_mrp.sql) and the scheduling tables from [migration 0004](../migrations/0004_wamn_sched.sql).
 
+The Planning API in `wamn-planning-api` is a stand-in.
+In WAMN, generated operations replace the read calls and the import.
+Keep the table and column names.
+
 - Master data includes `subsidiary`, `location`, `demand_pool`, `item`, `unit_of_measure_type`, `unit_of_measure`, `vendor`, `customer`, `work_center` and `operation_requirement`.
 - Migration 0001 supplies `shift_calendar`, `shift_calendar_window`, `shift_calendar_exception`, `work_center_shift_calendar` and the single row in `system_setting`.
 - Trade schedules include `purchase_order`, `purchase_order_line`, `purchase_order_line_release`, `sales_order`, `sales_order_line` and `sales_order_line_release`.
@@ -24,7 +28,7 @@ Purchase and sales lines retain unit prices in `unit_price`. Allocation headers 
 Allocation indexes select nonnull references. Inventory identifiers exclude spaces, and a trigger supplies the common pool for individual stock.
 Use the WAMN inventory numbering service in place of `inventory_id_seq`.
 The stand-in uses `lot_id_seq` to generate lot numbers such as `LOT1`.
-MRP reads `lot` and `lot_status` through `inventory.lot_id`. The scheduler does not read stock.
+MRP reads `lot` and `lot_status` through `inventory.lot_id`. With material checks on, the scheduler checks the expiry of lots pegged to scheduled operations.
 Resolve lookup identifiers by code. Give each status family one meaning for open, closed and cancelled states.
 The stand-ins add `open` to purchase and sales release statuses and to work operation and operation line statuses.
 Releases also use `closed`. A cancelled release has neither flag.

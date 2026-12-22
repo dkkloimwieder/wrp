@@ -171,6 +171,8 @@ CREATE TABLE item_planning_policy (
     max_stock_qty                numeric(18, 6),
     planning_time_fence_days     integer NOT NULL DEFAULT 0 CHECK (planning_time_fence_days >= 0),
     reschedule_in_dampener_days  integer NOT NULL DEFAULT 0 CHECK (reschedule_in_dampener_days >= 0),
+    -- For a POQ item with a maximum lot, set reschedule_out_dampener_days to period_order_days - 1.
+    -- Otherwise split lots from one period get reschedule_out advice after conversion.
     reschedule_out_dampener_days integer NOT NULL DEFAULT 0 CHECK (reschedule_out_dampener_days >= 0),
     forecast_consume_back_days   integer NOT NULL DEFAULT 7 CHECK (forecast_consume_back_days >= 0),
     forecast_consume_fwd_days    integer NOT NULL DEFAULT 7 CHECK (forecast_consume_fwd_days >= 0),

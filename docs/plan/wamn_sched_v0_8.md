@@ -55,7 +55,7 @@ into UTC [start_at, end_at) intervals      SchedError>
 
 2. **Load Visibility (Tier 1 / Infinite CRP):** Projects required setup and run hours onto resource and group shift calendars without shifting for contention, reporting load and capacity for each target and bucket with positive load, from which utilization can be calculated, and non-capacity lateness/root causes.
 
-3. **Explainability:** `sched-core` explains every late, conflicted or unscheduled operation in the snapshot. It uses these exception codes (`past_due_start`, `insufficient_lead_time`, `material_delayed`, `material_unavailable`, `predecessor_delayed`, `predecessor_unscheduled`, `capacity_constrained`, `no_qualified_resource`, `no_fit_in_horizon`, `capacity_overload`, `late_finish`). Only `wamn-sched` reports `invalid_data` for ejected orders (§2, point 10).
+3. **Explainability:** `sched-core` explains every late, conflicted or unscheduled operation in the snapshot. It uses these exception codes (`past_due_start`, `insufficient_lead_time`, `material_delayed`, `material_unavailable`, `predecessor_delayed`, `predecessor_unscheduled`, `capacity_constrained`, `no_qualified_resource`, `no_fit_in_horizon`, `capacity_overload`, `late_finish`). Only `wamn-sched` reports `invalid_data` for ejected orders (section 2, point 10) and `expired_lot` for scheduled operations (section 2, point 4).
 
 ## 2. Locked Policy Decisions
 
@@ -88,7 +88,9 @@ into UTC [start_at, end_at) intervals      SchedError>
 
      A positive balance after rounding keeps the input open. If the balance rounds to zero but the gross quantity rounds to a positive value in base units, the input is used up. For outstanding inputs it retains for planning, MRP rejects an incompatible unit or a positive gross quantity that rounds to zero in base units. It skips these checks for inputs beyond the calculation horizon that it does not retain. Scheduling keeps inputs with either fault for the material check.
 
-   * **Unassigned quantity.** With an MRP run, check each material requirement separately. Count only leaves with at least one peg or a positive `uncovered_qty`. A phantom parent gets its coverage from its children and cannot block the operation on its own. An empty phantom expansion has neither pegs nor uncovered units and adds no constraint. If an open material input has no matching requirement at all, the extractor warns and sets `UnknownBlocked`.
+   * **Changes since MRP.** Match the work order input to its requirement in the selected MRP run. Use the parent requirement for a phantom. For a converted order, use the matching firm line or planned leaf. A different item or demand pool counts as a missing input. If the remaining base quantity exceeds `required_qty`, set `UnknownBlocked`. Warn once per input. Name the input, operation, both quantities and MRP run. Say that MRP must run again. An equal or smaller balance uses the existing coverage checks. Check for growth even when the phantom has no material leaves.
+
+   * **Unassigned quantity.** With an MRP run, check each material requirement separately. Count only leaves with at least one peg or a positive `uncovered_qty`. A phantom parent gets its coverage from its children and adds no separate coverage check. An empty phantom expansion adds no coverage constraint. If an open material input has no matching requirement at all, the extractor warns and sets `UnknownBlocked`.
 
      Compute `unassigned = required_qty - sum(pegged_qty)` for each such leaf. Include uncertain pegs. With no pegs, the sum is zero. A positive unassigned quantity sets `UnknownBlocked`. MRP includes uncertain pegs in `uncovered_qty`, so that total alone cannot tell whether any units are unassigned.
 
@@ -96,7 +98,9 @@ into UTC [start_at, end_at) intervals      SchedError>
 
    * **Ejected supply.** The extractor checks for an ejected supply order before it checks the peg for uncertainty. For an ejected supply, it sets `MaterialStatus::UnknownBlocked` on the waiting operation. It adds no precedence edge or `ReadyAt` date for that peg. With material constraints on, this blocks the operation. When the engine reports `material_unavailable`, `wamn-sched` appends one sentence to the stored reason. It names each ejected supply order once, in durable key order.
 
-   * **External supply.** An uncertain peg to a purchase receipt, a transfer receipt or any other supply outside the snapshot sets `UnknownBlocked`. A cancelled firm planned order also sets `UnknownBlocked`. For each certain external peg with an `effective_avail_date`, use `sched_site_policy.receiving_cutoff_time` on that date in the planning time zone. The cutoff defaults to midnight. The latest of these times gives `external_material_ready_at`. Stock on hand adds no time limit.
+   * **External supply.** An uncertain peg to a purchase receipt, a transfer receipt or any other supply outside the snapshot sets `UnknownBlocked`. A cancelled firm planned order also sets `UnknownBlocked`. For each certain external peg with an `effective_avail_date`, use `sched_site_policy.receiving_cutoff_time` on that date in the planning time zone. The cutoff defaults to midnight. The latest of these times gives `external_material_ready_at`. Stock on hand adds no placement constraint.
+
+   * **Lot expiry after placement.** With material checks on and an MRP run, check each scheduled operation against the lots pegged to its inputs. For a planned order, use the operation on the root BOM line and the pegs on the material leaves. Use `mrp_supply.lot_id` for free stock and follow `mrp_supply.inventory_id` to `inventory.lot_id` for reserved stock. Compare the start date and the date of `lot.expiration_at` in the `planning_timezone` of the run. If the start falls on or after the expiration date, write one `expired_lot` message per operation and lot. Set both `sched_order_id` and `operation_schedule_id`. Set `occur_at` to the scheduled start. Name the lot, item number and last usable day, the day before expiration. Null and positive infinity mean no expiry. Negative infinity means the lot has expired and has no last usable day. Keep placement, bookings and status unchanged.
 
 5. **Past-due starts.** An unstarted operation with `prior_planned_start_at < 0` emits `PastDueStart` even if it cannot be scheduled. If scheduled, it starts at or after `0`.
 
@@ -1128,7 +1132,7 @@ CREATE TABLE sched_exception_message (
                               'past_due_start', 'insufficient_lead_time', 'material_delayed',
                               'material_unavailable', 'predecessor_delayed', 'predecessor_unscheduled',
                               'capacity_constrained', 'no_qualified_resource', 'no_fit_in_horizon',
-                              'capacity_overload', 'late_finish', 'invalid_data'
+                              'capacity_overload', 'late_finish', 'invalid_data', 'expired_lot'
                           )),
     reason                text NOT NULL,
     occur_at              timestamptz,

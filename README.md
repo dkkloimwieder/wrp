@@ -287,7 +287,7 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Lot status. MRP excludes stock in held, closed or expired lots. It keeps any reserved units as blocked stock.
   For eligible lots, MRP keeps reservations by inventory ID without checking expiry against the reserved need date.
 - Lot expiry. The last usable day is the day before the local date of `expiration_at` in the planning timezone.
-  Free units can cover needs through that day. Receipts and planned orders never expire. The scheduler does not read stock.
+  Free units can cover needs through that day. Receipts and planned orders never expire. With material checks on, the scheduler checks the expiry of lots pegged to scheduled operations.
 - Stock order. The ordinary queue uses expiring lots first, by last usable day and then by lot ID.
   Next it uses all other free stock as one total per item, site and pool. Receipts follow in date order.
 - Expiry messages. For each lot line with unused units and a last usable day before the display horizon,
