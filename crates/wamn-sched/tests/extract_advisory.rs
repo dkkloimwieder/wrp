@@ -382,10 +382,19 @@ async fn slashes_in_item_and_pool_numbers_start_separate_occurrences(pool: PgPoo
         .bind(f.project_pool("site/COMMON").await?)
         .execute(&pool)
         .await?;
-    sqlx::query("UPDATE mrp_planned_order SET item_id = $1 WHERE split_index = 2")
-        .bind(f.item("part/test-site").await?)
-        .execute(&pool)
-        .await?;
+    sqlx::query(
+        "WITH new_source AS (
+             INSERT INTO item_source (id, item_id, site_location_id, source_type, bom_id, bom_revision_id)
+             SELECT uuidv7(), $1, site_location_id, 'make', bom_id, bom_revision_id
+             FROM mrp_planned_order WHERE split_index = 2
+             RETURNING id, item_id
+         )
+         UPDATE mrp_planned_order SET item_id = s.item_id, item_source_id = s.id
+         FROM new_source s WHERE split_index = 2",
+    )
+    .bind(f.item("part/test-site").await?)
+    .execute(&pool)
+    .await?;
     let orders = extract(&pool, &options).await?.snapshot.orders;
     let keys: Vec<_> = orders.iter().map(|o| o.durable_key.as_str()).collect();
     assert_eq!(

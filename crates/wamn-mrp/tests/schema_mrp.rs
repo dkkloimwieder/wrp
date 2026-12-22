@@ -299,6 +299,70 @@ const INSERT_PLAN: &str =
             id, 'purchase', vendor_id, 5, '2026-12-18', '2026-12-18', '2026-12-20', '2026-12-20', 'mrp_shortage'
      FROM item_source CROSS JOIN (SELECT id AS run_id FROM mrp_run) runs";
 
+async fn check_source_changes(
+    pool: &PgPool,
+    order: &'static str,
+    constraint: &str,
+) -> sqlx::Result<()> {
+    buy_source(pool).await?;
+    site(pool, "B").await?;
+    sqlx::raw_sql(
+        "INSERT INTO item (number, name, uom_type_id, stock_uom_id, type_id, status_id)
+         SELECT 'OTHER', 'Other', uom_type_id, stock_uom_id, type_id, status_id FROM item;
+         INSERT INTO vendor (number, name, type_id, status_id)
+         SELECT 'V2', 'Other vendor', type_id, status_id FROM vendor;",
+    )
+    .execute(pool)
+    .await?;
+
+    let changed = sqlx::query(
+        "UPDATE item_source SET item_id = (SELECT id FROM item WHERE number = 'OTHER')",
+    )
+    .execute(pool)
+    .await?;
+    assert_eq!(changed.rows_affected(), 1);
+    let inserted = sqlx::query(order).execute(pool).await?;
+    assert_eq!(inserted.rows_affected(), 1);
+
+    let changed = sqlx::query(
+        "UPDATE item_source SET vendor_id = (SELECT id FROM vendor WHERE number = 'V2'),
+                effective_at = '2026-12-19 00:00Z', expiration_at = '2027-01-01 00:00Z',
+                priority = 2, min_order_qty = 2, max_order_qty = 10, order_multiple = 2, active = false",
+    )
+    .execute(pool)
+    .await?;
+    assert_eq!(changed.rows_affected(), 1);
+    for sql in [
+        "UPDATE item_source SET site_location_id = (SELECT id FROM location WHERE number = 'B')",
+        "UPDATE item_source SET item_id = (SELECT id FROM item WHERE number = 'PART')",
+    ] {
+        rejects(pool, FOREIGN_KEY, constraint, sql).await;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn planned_order_keeps_the_source_item_and_site(pool: PgPool) -> sqlx::Result<()> {
+    sqlx::query(INSERT_RUN).execute(&pool).await?;
+    check_source_changes(&pool, INSERT_PLAN, "mrp_planned_order_source_fk").await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn firm_planned_order_alone_keeps_the_source_item_and_site(pool: PgPool) -> sqlx::Result<()> {
+    check_source_changes(
+        &pool,
+        "INSERT INTO mrp_firm_planned_order (
+             id, origin_run_id, origin_planned_order_id, item_id, site_location_id,
+             demand_pool_id, item_source_id, order_type, vendor_id, quantity,
+             release_date, receipt_date, available_date)
+         SELECT uuidv7(), uuidv7(), uuidv7(), item_id, site_location_id, default_demand_pool_id(),
+                id, 'purchase', vendor_id, 5, '2026-12-18', '2026-12-20', '2026-12-20'
+         FROM item_source",
+        "mrp_firm_planned_order_source_fk",
+    )
+    .await
+}
+
 const INSERT_SUPPLY: &str = "INSERT INTO mrp_supply (id, mrp_run_id, supply_type, planned_order_id)
      SELECT uuidv7(), mrp_run_id, 'planned_order', id FROM mrp_planned_order";
 

@@ -88,6 +88,7 @@ CREATE TABLE item_source (
     order_multiple       numeric(18, 6) CHECK (order_multiple IS NULL OR order_multiple > 0),
     active               boolean NOT NULL DEFAULT true,
 
+    UNIQUE (id, item_id, site_location_id),
     CHECK (expiration_at IS NULL OR effective_at IS NULL OR expiration_at >= effective_at),
     CHECK (source_type <> 'buy'      OR (vendor_id IS NOT NULL AND src_site_location_id IS NULL AND bom_id IS NULL AND bom_revision_id IS NULL)),
     CHECK (source_type <> 'transfer' OR (src_site_location_id IS NOT NULL AND src_site_location_id <> site_location_id AND vendor_id IS NULL AND bom_id IS NULL AND bom_revision_id IS NULL)),
@@ -131,7 +132,7 @@ CREATE TABLE mrp_firm_planned_order (
     item_id                 uuid NOT NULL REFERENCES item(id),
     site_location_id        uuid NOT NULL,
     demand_pool_id          uuid NOT NULL REFERENCES demand_pool(id),
-    item_source_id          uuid NOT NULL REFERENCES item_source(id),
+    item_source_id          uuid NOT NULL,
     order_type              text NOT NULL CHECK (order_type IN ('purchase', 'work', 'transfer')),
     intercompany            boolean NOT NULL DEFAULT false,
     vendor_id               uuid REFERENCES vendor(id),
@@ -157,6 +158,8 @@ CREATE TABLE mrp_firm_planned_order (
         FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
     CONSTRAINT mrp_firm_planned_order_src_site_fk
         FOREIGN KEY (src_site_location_id, src_site_location_id) REFERENCES location(id, site_location_id),
+    CONSTRAINT mrp_firm_planned_order_source_fk
+        FOREIGN KEY (item_source_id, item_id, site_location_id) REFERENCES item_source(id, item_id, site_location_id),
     -- Later changes to the source cannot change the frozen route.
     -- A work order already has a selected BOM revision.
     CONSTRAINT mrp_firm_planned_order_type_fields_check CHECK (
@@ -266,7 +269,7 @@ CREATE TABLE mrp_planned_order (
     item_id                  uuid NOT NULL REFERENCES item(id),
     site_location_id         uuid NOT NULL,
     demand_pool_id           uuid NOT NULL REFERENCES demand_pool(id),
-    item_source_id           uuid NOT NULL REFERENCES item_source(id),
+    item_source_id           uuid NOT NULL,
     order_type               text NOT NULL CHECK (order_type IN ('purchase', 'work', 'transfer')),
     intercompany             boolean NOT NULL DEFAULT false,
     vendor_id                uuid REFERENCES vendor(id),
@@ -288,6 +291,8 @@ CREATE TABLE mrp_planned_order (
         FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
     CONSTRAINT mrp_planned_order_src_site_fk
         FOREIGN KEY (src_site_location_id, src_site_location_id) REFERENCES location(id, site_location_id),
+    CONSTRAINT mrp_planned_order_source_fk
+        FOREIGN KEY (item_source_id, item_id, site_location_id) REFERENCES item_source(id, item_id, site_location_id),
     -- Later changes to the source cannot change the frozen route.
     -- A work order already has a selected BOM revision.
     CONSTRAINT mrp_planned_order_type_fields_check CHECK (
