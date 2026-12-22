@@ -32,6 +32,18 @@ struct Tables {
     path: &'static str,
 }
 
+const CATALOG: Tables = Tables {
+    whole: tables::CATALOG,
+    results: &[],
+    prefix: "catalog",
+    path: "/api/catalog",
+};
+const OPERATIONS: Tables = Tables {
+    whole: tables::OPERATIONS,
+    results: &[],
+    prefix: "operations",
+    path: "/api/operations",
+};
 const MRP: Tables = Tables {
     whole: tables::MRP,
     results: tables::MRP_RESULTS,
@@ -73,6 +85,22 @@ pub(crate) async fn scheduling(
     Extension(limit): Extension<RunLimit>,
 ) -> Result<Response, Error> {
     read(pool, uri, SCHEDULING.whole, Some((&SCHEDULING, limit.0))).await
+}
+
+pub(crate) async fn catalog_table(
+    State(pool): State<PgPool>,
+    path: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> Result<Response, Error> {
+    page::read(pool, &CATALOG, path, request, None).await
+}
+
+pub(crate) async fn operations_table(
+    State(pool): State<PgPool>,
+    path: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> Result<Response, Error> {
+    page::read(pool, &OPERATIONS, path, request, None).await
 }
 
 pub(crate) async fn mrp_table(
@@ -122,6 +150,21 @@ fn invalid(name: &str) -> Error {
         StatusCode::BAD_REQUEST,
         format!("Invalid parameter {name}."),
     )
+}
+
+// Sorting and CSV projection can request the same join more than once.
+fn readable_expression(
+    fields: &[crate::readable::Field],
+    name: &str,
+    joins: &mut Vec<&'static str>,
+) -> Option<&'static str> {
+    let &(_, expr, needed) = fields.iter().find(|field| field.0 == name)?;
+    for &join in needed {
+        if !joins.contains(&join) {
+            joins.push(join);
+        }
+    }
+    Some(expr)
 }
 
 impl Tables {

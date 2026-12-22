@@ -268,6 +268,8 @@ curl -fsS "$api/scheduling" |
 
 ### Read one table
 
+Use `GET /api/catalog/table/{table}` or `GET /api/operations/table/{table}` to read one table from the corresponding full response.
+These two routes support filters, sorting and grouping without a `run` parameter.
 Each response includes `rows` and the matching `total` before paging.
 Result tables default to the published run. Use `run=ID` to keep reading the same run across pages.
 These calls fetch the second page of planned orders, filter requirements by date, and count operations by status.

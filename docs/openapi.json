@@ -11260,6 +11260,575 @@
         "summary": "Read catalog tables in one snapshot."
       }
     },
+    "/api/catalog/table/{table}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "table",
+            "required": true,
+            "schema": {
+              "enum": [
+                "system_setting",
+                "subsidiary_status",
+                "location_status",
+                "item_status",
+                "work_center_status",
+                "vendor_status",
+                "customer_status",
+                "bom_status",
+                "bom_revision_status",
+                "bom_operation_status",
+                "bom_operation_line_status",
+                "location_type",
+                "demand_pool_type",
+                "demand_pool_status",
+                "allocation_type",
+                "allocation_status",
+                "allocation_line_status",
+                "item_type",
+                "work_center_type",
+                "vendor_type",
+                "customer_type",
+                "purchase_order_type",
+                "purchase_order_line_release_type",
+                "sales_order_type",
+                "sales_order_line_release_type",
+                "transfer_order_type",
+                "bom_type",
+                "bom_operation_type",
+                "work_order_type",
+                "work_order_operation_type",
+                "purchase_order_status",
+                "purchase_order_line_status",
+                "sales_order_status",
+                "sales_order_line_status",
+                "transfer_order_status",
+                "transfer_order_line_status",
+                "work_order_status",
+                "purchase_order_line_release_status",
+                "sales_order_line_release_status",
+                "work_order_operation_status",
+                "work_order_operation_line_status",
+                "receipt_type",
+                "receipt_status",
+                "receipt_line_status",
+                "bom_operation_line_type",
+                "work_order_operation_line_type",
+                "lot_status",
+                "inventory_type",
+                "inventory_status",
+                "subsidiary",
+                "location",
+                "demand_pool",
+                "unit_of_measure_type",
+                "unit_of_measure",
+                "operation_requirement",
+                "item",
+                "work_center",
+                "shift_calendar",
+                "shift_calendar_window",
+                "shift_calendar_exception",
+                "work_center_shift_calendar",
+                "vendor",
+                "customer",
+                "bom",
+                "bom_item",
+                "bom_site",
+                "bom_revision",
+                "bom_operation",
+                "bom_operation_line",
+                "calendar",
+                "calendar_exception",
+                "location_calendar",
+                "vendor_calendar",
+                "item_planning_policy",
+                "item_source",
+                "employee"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use column names as query keys. COLUMN=value matches a typed value. A comma always separates values. Timestamps cannot contain commas. Use null to match empty values. COLUMN_from and COLUMN_to give inclusive bounds for dates, timestamps, numbers and integers. Exact column names take precedence. Filters apply before grouping.",
+            "explode": true,
+            "in": "query",
+            "name": "filters",
+            "schema": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "style": "form"
+          },
+          {
+            "allowEmptyValue": true,
+            "description": "Comma-separated group columns. An empty value gives one group even when no rows match.",
+            "in": "query",
+            "name": "group_by",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated output columns. Prefix a column with - for descending order. A key in x-readable-columns also works when the corresponding foreign key is an output column. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
+            "in": "query",
+            "name": "sort",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Rows default to 100 with a maximum of 1000. Groups default to 1000 with a maximum of 10000.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "maximum": 10000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "rows": {
+                      "items": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/system_setting"
+                          },
+                          {
+                            "$ref": "#/components/schemas/subsidiary_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/location_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/item_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/work_center_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/vendor_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/customer_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/bom_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/bom_revision_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/bom_operation_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/bom_operation_line_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/location_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/demand_pool_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/demand_pool_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/allocation_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/allocation_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/allocation_line_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/item_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/work_center_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/vendor_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/customer_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/purchase_order_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/purchase_order_line_release_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sales_order_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sales_order_line_release_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/transfer_order_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/bom_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/bom_operation_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/work_order_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/work_order_operation_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/purchase_order_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/purchase_order_line_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sales_order_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sales_order_line_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/transfer_order_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/transfer_order_line_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/work_order_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/purchase_order_line_release_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sales_order_line_release_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/work_order_operation_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/work_order_operation_line_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/receipt_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/receipt_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/receipt_line_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/bom_operation_line_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/work_order_operation_line_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/lot_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/inventory_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/inventory_status"
+                          },
+                          {
+                            "$ref": "#/components/schemas/subsidiary"
+                          },
+                          {
+                            "$ref": "#/components/schemas/location"
+                          },
+                          {
+                            "$ref": "#/components/schemas/demand_pool"
+                          },
+                          {
+                            "$ref": "#/components/schemas/unit_of_measure_type"
+                          },
+                          {
+                            "$ref": "#/components/schemas/unit_of_measure"
+                          },
+                          {
+                            "$ref": "#/components/schemas/operation_requirement"
+                          },
+                          {
+                            "$ref": "#/components/schemas/item"
+                          },
+                          {
+                            "$ref": "#/components/schemas/work_center"
+                          },
+                          {
+                            "$ref": "#/components/schemas/shift_calendar"
+                          },
+                          {
+                            "$ref": "#/components/schemas/shift_calendar_window"
+                          },
+                          {
+                            "$ref": "#/components/schemas/shift_calendar_exception"
+                          },
+                          {
+                            "$ref": "#/components/schemas/work_center_shift_calendar"
+                          },
+                          {
+                            "$ref": "#/components/schemas/vendor"
+                          },
+                          {
+                            "$ref": "#/components/schemas/customer"
+                          },
+                          {
+                            "$ref": "#/components/schemas/bom"
+                          },
+                          {
+                            "$ref": "#/components/schemas/bom_item"
+                          },
+                          {
+                            "$ref": "#/components/schemas/bom_site"
+                          },
+                          {
+                            "$ref": "#/components/schemas/bom_revision"
+                          },
+                          {
+                            "$ref": "#/components/schemas/bom_operation"
+                          },
+                          {
+                            "$ref": "#/components/schemas/bom_operation_line"
+                          },
+                          {
+                            "$ref": "#/components/schemas/calendar"
+                          },
+                          {
+                            "$ref": "#/components/schemas/calendar_exception"
+                          },
+                          {
+                            "$ref": "#/components/schemas/location_calendar"
+                          },
+                          {
+                            "$ref": "#/components/schemas/vendor_calendar"
+                          },
+                          {
+                            "$ref": "#/components/schemas/item_planning_policy"
+                          },
+                          {
+                            "$ref": "#/components/schemas/item_source"
+                          },
+                          {
+                            "$ref": "#/components/schemas/employee"
+                          },
+                          {
+                            "additionalProperties": true,
+                            "description": "Each group includes its keys and count. Other numeric and integer columns give sum_COLUMN as a decimal string without trailing fractional zeros. Other dates and timestamps give min_COLUMN and max_COLUMN in the original format. An aggregate is null when no values are present.",
+                            "properties": {
+                              "count": {
+                                "minimum": 0,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "count"
+                            ],
+                            "type": "object"
+                          }
+                        ]
+                      },
+                      "type": "array"
+                    },
+                    "total": {
+                      "description": "Matching rows or groups before paging.",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "rows",
+                    "total"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Unknown or repeated parameter, invalid column or invalid value. The message names the parameter."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Unknown table."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Read one table in one snapshot."
+      },
+      "x-readable-columns": {
+        "bom": [
+          "status.code",
+          "type.code"
+        ],
+        "bom_item": [
+          "bom.number",
+          "item.number",
+          "item.base_uom.code"
+        ],
+        "bom_operation": [
+          "bom_revision.number",
+          "location.number",
+          "status.code",
+          "type.code",
+          "work_center.number"
+        ],
+        "bom_operation_line": [
+          "bom_operation.number",
+          "inventory_type.code",
+          "item.number",
+          "item.base_uom.code",
+          "requirement.code",
+          "status.code",
+          "type.code",
+          "uom.code"
+        ],
+        "bom_revision": [
+          "bom.number",
+          "site_location.number",
+          "status.code"
+        ],
+        "bom_site": [
+          "bom.number",
+          "site_location.number"
+        ],
+        "calendar_exception": [
+          "calendar.code"
+        ],
+        "customer": [
+          "status.code",
+          "type.code"
+        ],
+        "demand_pool": [
+          "status.code",
+          "subsidiary.number",
+          "type.code"
+        ],
+        "item": [
+          "consumption_uom.code",
+          "purchase_uom.code",
+          "sales_uom.code",
+          "status.code",
+          "stock_uom.code",
+          "type.code",
+          "uom_type.code",
+          "weight_uom.code"
+        ],
+        "item_planning_policy": [
+          "item.number",
+          "item.base_uom.code",
+          "site_location.number"
+        ],
+        "item_source": [
+          "bom.number",
+          "bom_revision.number",
+          "item.number",
+          "item.base_uom.code",
+          "site_location.number",
+          "src_site_location.number",
+          "vendor.number"
+        ],
+        "location": [
+          "parent_location.number",
+          "site_location.number",
+          "status.code",
+          "subsidiary.number",
+          "type.code"
+        ],
+        "location_calendar": [
+          "calendar.code",
+          "site_location.number"
+        ],
+        "shift_calendar_exception": [
+          "shift_calendar.code"
+        ],
+        "shift_calendar_window": [
+          "shift_calendar.code"
+        ],
+        "subsidiary": [
+          "parent_subsidiary.number",
+          "status.code"
+        ],
+        "unit_of_measure": [
+          "uom_type.code"
+        ],
+        "vendor": [
+          "status.code",
+          "type.code"
+        ],
+        "vendor_calendar": [
+          "calendar.code",
+          "vendor.number"
+        ],
+        "work_center": [
+          "site_location.number",
+          "status.code",
+          "type.code"
+        ],
+        "work_center_shift_calendar": [
+          "shift_calendar.code",
+          "work_center.number"
+        ]
+      }
+    },
     "/api/demand-forecast.csv": {
       "get": {
         "parameters": [
@@ -13371,6 +13940,396 @@
           }
         },
         "summary": "Read operations tables in one snapshot."
+      }
+    },
+    "/api/operations/table/{table}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "table",
+            "required": true,
+            "schema": {
+              "enum": [
+                "purchase_order",
+                "purchase_order_line",
+                "purchase_order_line_release",
+                "sales_order",
+                "sales_order_line",
+                "sales_order_line_release",
+                "transfer_order",
+                "transfer_order_line",
+                "receipt",
+                "receipt_line",
+                "work_order",
+                "work_order_operation",
+                "work_order_operation_line",
+                "lot",
+                "inventory",
+                "allocation",
+                "allocation_line",
+                "demand_forecast",
+                "production_execution",
+                "production_execution_operation"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use column names as query keys. COLUMN=value matches a typed value. A comma always separates values. Timestamps cannot contain commas. Use null to match empty values. COLUMN_from and COLUMN_to give inclusive bounds for dates, timestamps, numbers and integers. Exact column names take precedence. Filters apply before grouping.",
+            "explode": true,
+            "in": "query",
+            "name": "filters",
+            "schema": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "style": "form"
+          },
+          {
+            "allowEmptyValue": true,
+            "description": "Comma-separated group columns. An empty value gives one group even when no rows match.",
+            "in": "query",
+            "name": "group_by",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated output columns. Prefix a column with - for descending order. A key in x-readable-columns also works when the corresponding foreign key is an output column. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
+            "in": "query",
+            "name": "sort",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Rows default to 100 with a maximum of 1000. Groups default to 1000 with a maximum of 10000.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "maximum": 10000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "rows": {
+                      "items": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/purchase_order"
+                          },
+                          {
+                            "$ref": "#/components/schemas/purchase_order_line"
+                          },
+                          {
+                            "$ref": "#/components/schemas/purchase_order_line_release"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sales_order"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sales_order_line"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sales_order_line_release"
+                          },
+                          {
+                            "$ref": "#/components/schemas/transfer_order"
+                          },
+                          {
+                            "$ref": "#/components/schemas/transfer_order_line"
+                          },
+                          {
+                            "$ref": "#/components/schemas/receipt"
+                          },
+                          {
+                            "$ref": "#/components/schemas/receipt_line"
+                          },
+                          {
+                            "$ref": "#/components/schemas/work_order"
+                          },
+                          {
+                            "$ref": "#/components/schemas/work_order_operation"
+                          },
+                          {
+                            "$ref": "#/components/schemas/work_order_operation_line"
+                          },
+                          {
+                            "$ref": "#/components/schemas/lot"
+                          },
+                          {
+                            "$ref": "#/components/schemas/inventory"
+                          },
+                          {
+                            "$ref": "#/components/schemas/allocation"
+                          },
+                          {
+                            "$ref": "#/components/schemas/allocation_line"
+                          },
+                          {
+                            "$ref": "#/components/schemas/demand_forecast"
+                          },
+                          {
+                            "$ref": "#/components/schemas/production_execution"
+                          },
+                          {
+                            "$ref": "#/components/schemas/production_execution_operation"
+                          },
+                          {
+                            "additionalProperties": true,
+                            "description": "Each group includes its keys and count. Other numeric and integer columns give sum_COLUMN as a decimal string without trailing fractional zeros. Other dates and timestamps give min_COLUMN and max_COLUMN in the original format. An aggregate is null when no values are present.",
+                            "properties": {
+                              "count": {
+                                "minimum": 0,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "count"
+                            ],
+                            "type": "object"
+                          }
+                        ]
+                      },
+                      "type": "array"
+                    },
+                    "total": {
+                      "description": "Matching rows or groups before paging.",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "rows",
+                    "total"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Unknown or repeated parameter, invalid column or invalid value. The message names the parameter."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Unknown table."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Read one table in one snapshot."
+      },
+      "x-readable-columns": {
+        "allocation": [
+          "site_location.number",
+          "status.code",
+          "type.code"
+        ],
+        "allocation_line": [
+          "allocation.number",
+          "demand_pool.number",
+          "demand_sales_order_line.number",
+          "demand_sales_order_line_release.number",
+          "demand_transfer_order_line.number",
+          "demand_work_order_operation_line.number",
+          "item.number",
+          "item.base_uom.code",
+          "origin_receipt_line.number",
+          "status.code",
+          "supply_purchase_order_line.number",
+          "supply_purchase_order_line_release.number",
+          "supply_transfer_order_line.number",
+          "supply_work_order.number",
+          "uom.code"
+        ],
+        "demand_forecast": [
+          "demand_pool.number",
+          "item.number",
+          "item.base_uom.code",
+          "site_location.number",
+          "uom.code"
+        ],
+        "inventory": [
+          "bom_revision.number",
+          "demand_pool.number",
+          "item.number",
+          "item.base_uom.code",
+          "location.number",
+          "status.code",
+          "type.code",
+          "uom.code",
+          "work_order_operation.number"
+        ],
+        "lot": [
+          "item.number",
+          "item.base_uom.code",
+          "status.code"
+        ],
+        "production_execution": [
+          "site_location.number"
+        ],
+        "production_execution_operation": [
+          "production_execution.number",
+          "uom.code",
+          "work_center.number",
+          "work_order_operation.number"
+        ],
+        "purchase_order": [
+          "site_location.number",
+          "status.code",
+          "subsidiary.number",
+          "type.code",
+          "vendor.number"
+        ],
+        "purchase_order_line": [
+          "demand_pool.number",
+          "item.number",
+          "item.base_uom.code",
+          "purchase_order.number",
+          "status.code",
+          "uom.code"
+        ],
+        "purchase_order_line_release": [
+          "purchase_order_line.number",
+          "status.code",
+          "type.code"
+        ],
+        "receipt": [
+          "purchase_order.number",
+          "site_location.number",
+          "status.code",
+          "transfer_order.number",
+          "type.code"
+        ],
+        "receipt_line": [
+          "location.number",
+          "purchase_order_line.number",
+          "purchase_order_line_release.number",
+          "receipt.number",
+          "status.code",
+          "transfer_order_line.number",
+          "uom.code"
+        ],
+        "sales_order": [
+          "customer.number",
+          "site_location.number",
+          "status.code",
+          "subsidiary.number",
+          "type.code"
+        ],
+        "sales_order_line": [
+          "demand_pool.number",
+          "item.number",
+          "item.base_uom.code",
+          "sales_order.number",
+          "status.code",
+          "uom.code"
+        ],
+        "sales_order_line_release": [
+          "sales_order_line.number",
+          "status.code",
+          "type.code"
+        ],
+        "transfer_order": [
+          "dst_site_location.number",
+          "src_site_location.number",
+          "status.code",
+          "type.code"
+        ],
+        "transfer_order_line": [
+          "demand_pool.number",
+          "item.number",
+          "item.base_uom.code",
+          "status.code",
+          "transfer_order.number",
+          "uom.code"
+        ],
+        "work_order": [
+          "bom.number",
+          "bom_revision.number",
+          "demand_pool.number",
+          "item.number",
+          "item.base_uom.code",
+          "site_location.number",
+          "status.code",
+          "subsidiary.number",
+          "type.code",
+          "uom.code"
+        ],
+        "work_order_operation": [
+          "bom_operation.number",
+          "location.number",
+          "status.code",
+          "type.code",
+          "uom.code",
+          "work_center.number",
+          "work_order.number"
+        ],
+        "work_order_operation_line": [
+          "bom_operation_line.number",
+          "demand_pool.number",
+          "inventory_type.code",
+          "item.number",
+          "item.base_uom.code",
+          "requirement.code",
+          "status.code",
+          "type.code",
+          "uom.code",
+          "work_order_operation.number"
+        ]
       }
     },
     "/api/scheduling": {

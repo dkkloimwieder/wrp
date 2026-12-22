@@ -37,15 +37,8 @@ pub(super) fn projection(
         let (expr, ty) = if let Some(c) = fields.iter().find(|c| c.name == name) {
             (format!("t.{}", c.quoted()), c.base_type())
         } else {
-            let &(_, expr, needed) = extra
-                .iter()
-                .find(|c| c.0 == name)
+            let expr = super::readable_expression(&extra, name, joins)
                 .ok_or_else(|| invalid("columns"))?;
-            for join in needed {
-                if !joins.contains(join) {
-                    joins.push(join);
-                }
-            }
             let ty = match name {
                 "requirement.need_date" => "date",
                 "operation_schedule.line_number" => "integer",

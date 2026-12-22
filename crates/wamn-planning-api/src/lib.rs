@@ -71,6 +71,8 @@ fn routes(pool: PgPool, limit: i64, timeout: Duration) -> Router {
         .route("/api/operations", get(read::operations))
         .route("/api/mrp", get(read::mrp).layer(run_limit))
         .route("/api/scheduling", get(read::scheduling).layer(run_limit))
+        .route("/api/catalog/table/{table}", get(read::catalog_table))
+        .route("/api/operations/table/{table}", get(read::operations_table))
         .route("/api/mrp/table/{table}", get(read::mrp_table))
         .route("/api/scheduling/table/{table}", get(read::scheduling_table))
         .route(

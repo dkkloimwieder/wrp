@@ -83,7 +83,7 @@ pub(super) async fn read(
         (format!("SELECT * FROM {source}"), fields, keys)
     };
     let mut joins = Vec::new();
-    let order = ordering(sort.as_deref(), &fields, keys, &mut joins)?;
+    let order = ordering(table, sort.as_deref(), &fields, keys, &mut joins)?;
     if let Some(ExportTimeout(timeout)) = export {
         let (header, output) = export::projection(table, &fields, selected.as_deref(), &mut joins)?;
         let sql = format!(
@@ -311,6 +311,7 @@ fn grouped(
 }
 
 fn ordering(
+    table: &str,
     sort: Option<&str>,
     fields: &[Column],
     keys: Vec<String>,
@@ -319,22 +320,18 @@ fn ordering(
     let mut order = Vec::new();
     let mut sql = String::new();
     if let Some(sort) = sort {
+        let readable = crate::readable::sort_fields(table, fields.iter().map(|c| c.name.as_str()));
         for part in sort.split(',') {
             let (name, direction) = match part.strip_prefix('-') {
                 Some(name) => (name, "DESC"),
                 None => (part, "ASC"),
             };
-            let key = if name == "item.number" && fields.iter().any(|c| c.name == "item_id") {
-                if joins.is_empty() {
-                    joins.push(crate::readable::ITEM);
-                }
-                r#"i."number" COLLATE "C""#.into()
+            let key = if let Some(column) = fields.iter().find(|c| c.name == name) {
+                column.sort()
             } else {
-                fields
-                    .iter()
-                    .find(|c| c.name == name)
-                    .ok_or_else(|| invalid("sort"))?
-                    .sort()
+                let expr = super::readable_expression(&readable, name, joins)
+                    .ok_or_else(|| invalid("sort"))?;
+                format!(r#"{expr} COLLATE "C""#)
             };
             order.push(format!("{key} {direction} NULLS LAST"));
         }

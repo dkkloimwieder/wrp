@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::{array, complete, nullable, object, reference};
+use super::{array, complete, nullable, object, reference, tables};
 
 const JSON: &str = "application/json";
 const CSV: &str = "text/csv";
@@ -298,23 +298,35 @@ fn table_read(path: &str, whole: &[&str], results: &[&str]) -> Value {
     if path == "/api/scheduling" {
         group.push_str(" On result tables, append :day to a timestamp column to group by date in the run's planning time zone.");
     }
-    get["parameters"] = json!([
-        {"in":"path","name":"table","required":true,"schema":{"type":"string","enum":names}},
-        {"in":"query","name":"run","schema":{"type":"string","format":"uuid"},
-         "description":format!("Only for {}. Defaults to the authoritative run. Without one, no rows match.", results.join(", "))},
-        {"in":"query","name":"filters","style":"form","explode":true,"schema":{"type":"object","additionalProperties":{"type":"string"}},
-         "description":"Use column names as query keys. COLUMN=value matches a typed value. A comma always separates values. Timestamps cannot contain commas. Use null to match empty values. COLUMN_from and COLUMN_to give inclusive bounds for dates, timestamps, numbers and integers. Exact column names take precedence. Filters apply before grouping."},
-        {"in":"query","name":"group_by","allowEmptyValue":true,"schema":{"type":"string"},"description":group},
-        {"in":"query","name":"sort","schema":{"type":"string"},
-         "description":"Comma-separated output columns. Prefix a column with - for descending order. Include item.number only when item_id is an output column. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order."},
-        {"in":"query","name":"limit","schema":{"type":"integer","minimum":1,"maximum":10000},
-         "description":"Rows default to 100 with a maximum of 1000. Groups default to 1000 with a maximum of 10000."},
-        {"in":"query","name":"offset","schema":{"type":"integer","minimum":0,"default":0}}
+    let mut params = vec![
+        json!({"in":"path","name":"table","required":true,"schema":{"type":"string","enum":names}}),
+    ];
+    let sort = if results.is_empty() {
+        "A key in x-readable-columns also works when the corresponding foreign key is an output column."
+    } else {
+        params.push(json!({"in":"query","name":"run","schema":{"type":"string","format":"uuid"},
+         "description":format!("Only for {}. Defaults to the authoritative run. Without one, no rows match.", results.join(", "))}));
+        "Include item.number only when item_id is an output column."
+    };
+    params.extend([
+        json!({"in":"query","name":"filters","style":"form","explode":true,"schema":{"type":"object","additionalProperties":{"type":"string"}},
+         "description":"Use column names as query keys. COLUMN=value matches a typed value. A comma always separates values. Timestamps cannot contain commas. Use null to match empty values. COLUMN_from and COLUMN_to give inclusive bounds for dates, timestamps, numbers and integers. Exact column names take precedence. Filters apply before grouping."}),
+        json!({"in":"query","name":"group_by","allowEmptyValue":true,"schema":{"type":"string"},"description":group}),
+        json!({"in":"query","name":"sort","schema":{"type":"string"},
+         "description":format!("Comma-separated output columns. Prefix a column with - for descending order. {sort} Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.")}),
+        json!({"in":"query","name":"limit","schema":{"type":"integer","minimum":1,"maximum":10000},
+         "description":"Rows default to 100 with a maximum of 1000. Groups default to 1000 with a maximum of 10000."}),
+        json!({"in":"query","name":"offset","schema":{"type":"integer","minimum":0,"default":0}})
     ]);
+    get["parameters"] = Value::Array(params);
     get["responses"]["400"]["description"] = json!(
         "Unknown or repeated parameter, invalid column or invalid value. The message names the parameter."
     );
-    get["responses"]["404"]["description"] = json!("Unknown table or run.");
+    get["responses"]["404"]["description"] = if results.is_empty() {
+        json!("Unknown table.")
+    } else {
+        json!("Unknown table or run.")
+    };
     get
 }
 
@@ -380,39 +392,49 @@ fn export(page: &Value, whole: &[&str], results: &[&str]) -> Value {
 
 pub(super) fn paths(schemas: &mut Value) -> Value {
     let mut paths = json!({});
-    for (path, group) in [
-        ("/api/catalog", "Catalog"),
-        ("/api/operations", "Operations"),
-        ("/api/mrp", "Mrp"),
-        ("/api/scheduling", "Scheduling"),
+    for (path, group, whole, results) in [
+        ("/api/catalog", "Catalog", tables::CATALOG, &[][..]),
+        ("/api/operations", "Operations", tables::OPERATIONS, &[][..]),
+        ("/api/mrp", "Mrp", tables::MRP, tables::MRP_RESULTS),
+        (
+            "/api/scheduling",
+            "Scheduling",
+            tables::SCHEDULING_INPUTS,
+            tables::SCHEDULING_RESULTS,
+        ),
     ] {
         let mut get = operation(
             &format!("Read {} tables in one snapshot.", &path[5..]),
             reference(group),
             &[400, 409, 500],
         );
-        if matches!(group, "Mrp" | "Scheduling") {
+        let page = format!("{path}/table/{{table}}");
+        let read = table_read(path, whole, results);
+        if results.is_empty() {
+            for &table in whole {
+                if let Some(columns) = schemas[table]["properties"].as_object() {
+                    let keys: Vec<_> =
+                        super::readable::sort_fields(table, columns.keys().map(String::as_str))
+                            .into_iter()
+                            .map(|field| field.0)
+                            .collect();
+                    if !keys.is_empty() {
+                        paths[&page]["x-readable-columns"][table] = json!(keys);
+                    }
+                }
+            }
+        } else {
             get["parameters"] = json!([{"in":"query","name":"run","schema":{"type":"string","format":"uuid"},
                 "description":"Select result rows by run ID. Defaults to the authoritative run. Without one, result lists are empty. Other tables include all rows."}]);
             get["responses"]["404"] = error(404);
-            let page = format!("{path}/table/{{table}}");
             get["responses"]["422"] = response(
                 &format!("The run has more than 500000 result rows. Use {page}."),
                 JSON,
                 reference("Error422"),
             );
-            let (whole, results) = if group == "Mrp" {
-                (super::tables::MRP, super::tables::MRP_RESULTS)
-            } else {
-                (
-                    super::tables::SCHEDULING_INPUTS,
-                    super::tables::SCHEDULING_RESULTS,
-                )
-            };
-            let read = table_read(path, whole, results);
             paths[format!("{path}/export/{{table}}")] = export(&read, whole, results);
-            paths[page]["get"] = read;
         }
+        paths[page]["get"] = read;
         paths[path]["get"] = get;
     }
     let mut counts = json!({"inserted":{"type":"integer"},"updated":{"type":"integer","description":"Only rows that changed."}});

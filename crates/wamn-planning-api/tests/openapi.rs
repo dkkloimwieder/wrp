@@ -352,3 +352,64 @@ fn both_table_reads_describe_pages_and_whole_read_limits() -> Result<()> {
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn input_pages_document_only_their_tables_and_supported_sorts(pool: PgPool) -> Result<()> {
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(FILE)?)?;
+    // Keep these examples independent of the list used to generate the document.
+    for (path, table, key) in [
+        ("catalog", "item_source", "src_site_location.number"),
+        ("catalog", "item_source", "vendor.number"),
+        ("catalog", "item_source", "item.base_uom.code"),
+        ("catalog", "bom_operation", "work_center.number"),
+        ("catalog", "bom_operation_line", "item.number"),
+        ("operations", "inventory", "location.number"),
+        ("operations", "sales_order", "customer.number"),
+        ("operations", "sales_order_line", "sales_order.number"),
+        ("operations", "sales_order_line", "status.code"),
+        ("operations", "purchase_order_line", "uom.code"),
+    ] {
+        let page = &doc["paths"][format!("/api/{path}/table/{{table}}")];
+        assert!(
+            page["x-readable-columns"][table]
+                .as_array()
+                .is_some_and(|keys| keys.contains(&json!(key))),
+            "Missing {key} for {path}/{table}"
+        );
+    }
+    for (path, group) in [("catalog", "Catalog"), ("operations", "Operations")] {
+        let page = &doc["paths"][format!("/api/{path}/table/{{table}}")];
+        let readable = page["x-readable-columns"]
+            .as_object()
+            .context("Missing readable sort keys")?;
+        assert!(!readable.is_empty());
+        let params = page["get"]["parameters"]
+            .as_array()
+            .context("Missing parameters")?;
+        assert!(!params.iter().any(|p| p["name"] == "run"));
+        let names = params
+            .iter()
+            .find(|p| p["name"] == "table")
+            .context("Missing table")?;
+        let tables = doc["components"]["schemas"][group]["properties"]
+            .as_object()
+            .context("Missing tables")?;
+        let listed = names["schema"]["enum"]
+            .as_array()
+            .context("Missing table names")?;
+        assert_eq!(listed.len(), tables.len());
+        for name in tables.keys() {
+            assert!(listed.contains(&json!(name)), "{name}");
+            if let Some(keys) = readable.get(name).and_then(Value::as_array) {
+                let keys = keys
+                    .iter()
+                    .map(|k| k.as_str().context("Invalid sort key"))
+                    .collect::<Result<Vec<_>>>()?;
+                let url = format!("/api/{path}/table/{name}?sort={}", keys.join(","));
+                let reply = common::request(&pool, "GET", &url, "", b"").await?;
+                assert_eq!(reply.status, 200, "{url} {}", reply.body);
+            }
+        }
+    }
+    Ok(())
+}

@@ -1,7 +1,16 @@
-// Each entry gives the CSV name, SQL expression and required joins in dependency order.
-type Field = (&'static str, &'static str, &'static [&'static str]);
+// Each entry gives the readable name, SQL expression and required joins in dependency order.
+pub(super) type Field = (&'static str, &'static str, &'static [&'static str]);
 
-pub(crate) const ITEM: &str = "LEFT JOIN item i ON i.id=t.item_id";
+const ITEM: &str = "LEFT JOIN item i ON i.id=t.item_id";
+const ITEM_NUMBER: Field = ("item.number", "i.number", &[ITEM]);
+const ITEM_UNIT: Field = (
+    "item.base_uom.code",
+    "u.code",
+    &[
+        ITEM,
+        "LEFT JOIN unit_of_measure u ON u.uom_type_id=i.uom_type_id AND u.base",
+    ],
+);
 const OP: &str = "LEFT JOIN sched_operation_schedule op ON (op.sched_run_id,op.id)=(t.sched_run_id,t.operation_schedule_id)";
 const ORDER: &str =
     "LEFT JOIN sched_order o ON (o.sched_run_id,o.id)=(op.sched_run_id,op.sched_order_id)";
@@ -39,10 +48,16 @@ macro_rules! number {
     ($name:literal) => {
         number!($name, $name)
     };
-    ($name:literal,$table:literal) => {
+    ($name:literal, $table:literal) => {
+        related!($name, $table, "number")
+    };
+}
+
+macro_rules! related {
+    ($name:literal, $table:expr, $field:literal) => {
         (
-            concat!($name, ".number"),
-            concat!($name, ".number"),
+            concat!($name, ".", $field),
+            concat!($name, ".", $field),
             &[concat!(
                 "LEFT JOIN ",
                 $table,
@@ -58,6 +73,137 @@ macro_rules! number {
     };
 }
 
+fn lookup(table: &str, column: &str) -> Option<Field> {
+    macro_rules! lookups {
+        ($($table:literal),*) => {
+            match (table, column) {
+                $(
+                    ($table, "type_id") => Some(related!("type", concat!($table, "_type"), "code")),
+                    ($table, "status_id") => Some(related!("status", concat!($table, "_status"), "code")),
+                )*
+                _ => None,
+            }
+        };
+    }
+    lookups!(
+        "subsidiary",
+        "location",
+        "item",
+        "work_center",
+        "vendor",
+        "customer",
+        "bom",
+        "bom_revision",
+        "bom_operation",
+        "bom_operation_line",
+        "demand_pool",
+        "allocation",
+        "allocation_line",
+        "purchase_order",
+        "purchase_order_line",
+        "purchase_order_line_release",
+        "sales_order",
+        "sales_order_line",
+        "sales_order_line_release",
+        "transfer_order",
+        "transfer_order_line",
+        "work_order",
+        "work_order_operation",
+        "work_order_operation_line",
+        "receipt",
+        "receipt_line",
+        "lot",
+        "inventory"
+    )
+}
+
+// Only join through IDs that survive grouping. The same ID names have the
+// same targets across catalog and operations, except for status and type.
+pub(crate) fn sort_fields<'a>(table: &str, columns: impl Iterator<Item = &'a str>) -> Vec<Field> {
+    let inputs =
+        super::tables::CATALOG.contains(&table) || super::tables::OPERATIONS.contains(&table);
+    let mut result = Vec::new();
+    for column in columns {
+        let field: Field = match column {
+            "item_id" if !inputs => ITEM_NUMBER,
+            _ if !inputs => continue,
+            "item_id" => {
+                result.extend([ITEM_NUMBER, ITEM_UNIT]);
+                continue;
+            }
+            "status_id" | "type_id" => {
+                result.extend(lookup(table, column));
+                continue;
+            }
+            "subsidiary_id" => number!("subsidiary"),
+            "location_id" => number!("location"),
+            "vendor_id" => number!("vendor"),
+            "customer_id" => number!("customer"),
+            "demand_pool_id" => number!("demand_pool"),
+            "bom_id" => number!("bom"),
+            "bom_revision_id" => number!("bom_revision"),
+            "bom_operation_line_id" => number!("bom_operation_line"),
+            "purchase_order_id" => number!("purchase_order"),
+            "purchase_order_line_id" => number!("purchase_order_line"),
+            "purchase_order_line_release_id" => number!("purchase_order_line_release"),
+            "sales_order_id" => number!("sales_order"),
+            "sales_order_line_id" => number!("sales_order_line"),
+            "transfer_order_id" => number!("transfer_order"),
+            "transfer_order_line_id" => number!("transfer_order_line"),
+            "receipt_id" => number!("receipt"),
+            "work_order_id" => number!("work_order"),
+            "allocation_id" => number!("allocation"),
+            "production_execution_id" => number!("production_execution"),
+            "uom_id" => related!("uom", "unit_of_measure", "code"),
+            "stock_uom_id" => related!("stock_uom", "unit_of_measure", "code"),
+            "weight_uom_id" => related!("weight_uom", "unit_of_measure", "code"),
+            "purchase_uom_id" => related!("purchase_uom", "unit_of_measure", "code"),
+            "sales_uom_id" => related!("sales_uom", "unit_of_measure", "code"),
+            "consumption_uom_id" => related!("consumption_uom", "unit_of_measure", "code"),
+            "site_location_id" => SITE,
+            "work_center_id" => WORK_CENTER,
+            "work_order_operation_id" => WORK_NUMBER,
+            "bom_operation_id" => BOM_NUMBER,
+            "parent_location_id" => number!("parent_location", "location"),
+            "src_site_location_id" => number!("src_site_location", "location"),
+            "dst_site_location_id" => number!("dst_site_location", "location"),
+            "parent_subsidiary_id" => number!("parent_subsidiary", "subsidiary"),
+            "origin_receipt_line_id" => number!("origin_receipt_line", "receipt_line"),
+            "supply_purchase_order_line_id" => {
+                number!("supply_purchase_order_line", "purchase_order_line")
+            }
+            "supply_purchase_order_line_release_id" => number!(
+                "supply_purchase_order_line_release",
+                "purchase_order_line_release"
+            ),
+            "supply_work_order_id" => number!("supply_work_order", "work_order"),
+            "supply_transfer_order_line_id" => {
+                number!("supply_transfer_order_line", "transfer_order_line")
+            }
+            "demand_sales_order_line_id" => number!("demand_sales_order_line", "sales_order_line"),
+            "demand_sales_order_line_release_id" => number!(
+                "demand_sales_order_line_release",
+                "sales_order_line_release"
+            ),
+            "demand_work_order_operation_line_id" => number!(
+                "demand_work_order_operation_line",
+                "work_order_operation_line"
+            ),
+            "demand_transfer_order_line_id" => {
+                number!("demand_transfer_order_line", "transfer_order_line")
+            }
+            "uom_type_id" => related!("uom_type", "unit_of_measure_type", "code"),
+            "requirement_id" => related!("requirement", "operation_requirement", "code"),
+            "inventory_type_id" => related!("inventory_type", "inventory_type", "code"),
+            "calendar_id" => related!("calendar", "calendar", "code"),
+            "shift_calendar_id" => related!("shift_calendar", "shift_calendar", "code"),
+            _ => continue,
+        };
+        result.push(field);
+    }
+    result
+}
+
 pub(crate) fn fields(table: &str) -> Vec<Field> {
     let mut result: Vec<Field> = Vec::new();
     if matches!(
@@ -70,15 +216,7 @@ pub(crate) fn fields(table: &str) -> Vec<Field> {
             | "mrp_firm_planned_order_line"
             | "sched_order"
     ) {
-        result.push(("item.number", "i.number", &[ITEM]));
-        result.push((
-            "item.base_uom.code",
-            "u.code",
-            &[
-                ITEM,
-                "LEFT JOIN unit_of_measure u ON u.uom_type_id=i.uom_type_id AND u.base",
-            ],
-        ));
+        result.extend([ITEM_NUMBER, ITEM_UNIT]);
         result.push(SITE);
         if table != "sched_order" {
             result.push(number!("demand_pool"));

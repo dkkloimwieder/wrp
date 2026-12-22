@@ -794,3 +794,201 @@ async fn whole_reads_reject_invalid_runs_before_connecting(pool: PgPool) -> Resu
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn input_pages_match_every_full_table(pool: PgPool) -> Result {
+    let (f, item, _) = purchases(&pool).await?;
+    f.bom("route", item).await?;
+    for path in ["catalog", "operations"] {
+        let whole = get(&pool, &format!("/api/{path}")).await?;
+        for (table, rows) in whole.as_object().ok_or("Expected tables")? {
+            let count = rows.as_array().ok_or("Expected rows")?.len();
+            let page = get(&pool, &format!("/api/{path}/table/{table}")).await?;
+            assert_eq!(page, json!({"rows":rows,"total":count}), "{table}");
+        }
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn input_pages_break_sort_ties_with_the_entire_primary_key(pool: PgPool) -> Result {
+    let f = Fixture::new(pool.clone()).await?;
+    let second = f.calendar("second", 31).await?;
+    sqlx::query(
+        "INSERT INTO calendar_exception
+        SELECT id, date '2026-05-01' + n, false, CASE WHEN n=0 THEN 'Holiday' END
+        FROM calendar CROSS JOIN generate_series(8,0,-1) n",
+    )
+    .execute(&pool)
+    .await?;
+    let whole = get(&pool, "/api/catalog").await?;
+    let expected = whole["calendar_exception"]
+        .as_array()
+        .ok_or("Expected rows")?;
+    assert_eq!(expected.len(), 18);
+    let mut calendars = [f.site.calendar, second];
+    calendars.sort();
+    for (calendar, rows) in calendars.into_iter().zip(expected.chunks(9)) {
+        for (day, row) in rows.iter().enumerate() {
+            assert_eq!(id(row, "calendar_id")?, calendar);
+            assert_eq!(row["exception_date"], format!("2026-05-{:02}", day + 1));
+        }
+    }
+    // The page at offset 8 crosses from one calendar to the other.
+    for (index, rows) in expected.chunks(2).enumerate() {
+        let offset = index * 2;
+        let page = get(
+            &pool,
+            &format!(
+                "/api/catalog/table/calendar_exception?sort=working_day&limit=2&offset={offset}"
+            ),
+        )
+        .await?;
+        assert_eq!(
+            page,
+            json!({"rows":rows, "total":expected.len()}),
+            "offset {offset}"
+        );
+    }
+    let page = get(&pool, "/api/catalog/table/calendar_exception?reason=null").await?;
+    let missing: Vec<_> = expected
+        .iter()
+        .filter(|row| row["reason"].is_null())
+        .collect();
+    assert_eq!(page, json!({"rows":missing,"total":missing.len()}));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn input_pages_filter_and_group_before_paging(pool: PgPool) -> Result {
+    let (_, z, a) = purchases(&pool).await?;
+    let path = "/api/operations/table/sales_order_line";
+    let filter = format!("item_id={z},{a}&ordered_quantity_from=2&ordered_quantity_to=3");
+    let page = get(&pool, &format!("{path}?{filter}&sort=-item.number&limit=1")).await?;
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["rows"].as_array().ok_or("Expected rows")?.len(), 1);
+    assert_eq!(page["rows"][0]["item_id"], a.to_string());
+    let day = at(3).format("%Y-%m-%d");
+    let page = get(
+        &pool,
+        &format!("{path}?requested_at_from={day}T02:00:00%2B02&requested_at_to={day}T00:00:00Z"),
+    )
+    .await?;
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["rows"][0]["line_number"], 2);
+    // SQLx sets UTC on connection. Change the session before filtering a local timestamp.
+    let local = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await?;
+    sqlx::query("SET TIME ZONE 'America/New_York'")
+        .execute(&local)
+        .await?;
+    let same = get(&local, &format!("{path}?requested_at=2026-01-07T19:00:00")).await?;
+    local.close().await;
+    assert_eq!(page, same);
+    let page = get(
+        &pool,
+        &format!("{path}?group_by=item_id&sort=item.number&limit=10000"),
+    )
+    .await?;
+    assert_eq!(page["total"], 2);
+    let first = &page["rows"][0];
+    assert_eq!(first["item_id"], z.to_string());
+    assert_eq!(first["count"], 2);
+    assert_eq!(first["sum_ordered_quantity"], "12");
+    for (field, day) in [("min_requested_at", 2), ("max_requested_at", 3)] {
+        assert_eq!(
+            first[field],
+            at(day).format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn input_pages_sort_by_related_numbers_and_codes(pool: PgPool) -> Result {
+    let f = Fixture::new(pool.clone()).await?;
+    let made = f.item("A").await?;
+    let a = f.item("a").await?;
+    let z = f.item("Z").await?;
+    let make = f.make(made, f.bom("route", made).await?, 1).await?;
+    let buy_a = f.buy(a, 1).await?;
+    let buy_z = f.buy(z, 1).await?;
+    let sale = f.sales_order("sale").await?;
+    let first = f.sales_line(sale, 1, z, 2, 0, 2).await?;
+    let second = f.sales_line(sale, 2, z, 10, 0, 3).await?;
+    let third = f.sales_line(sale, 3, a, 3, 0, 4).await?;
+    let other = f.sales_order("another").await?;
+    let other_line = f.sales_line(other, 1, z, 7, 0, 2).await?;
+    let lines = "/api/operations/table/sales_order_line";
+    let sort = "sales_order.number,status.code,uom.code,-line_number";
+    let page = get(&pool, &format!("{lines}?sort={sort}")).await?;
+    assert_eq!(page["total"], 4);
+    assert_eq!(
+        ids(page["rows"].as_array().ok_or("Expected lines")?)?,
+        [other_line, third, second, first]
+    );
+    assert_eq!(page["rows"][0]["sales_order_id"], other.to_string());
+    assert_eq!(page["rows"][1]["line_number"], 3);
+    let sort = "vendor.number,site_location.number,item.number,item.base_uom.code";
+    let page = get(
+        &pool,
+        &format!("/api/catalog/table/item_source?sort={sort}"),
+    )
+    .await?;
+    assert_eq!(page["total"], 3);
+    assert_eq!(
+        ids(page["rows"].as_array().ok_or("Expected sources")?)?,
+        [buy_z, buy_a, make]
+    );
+    assert_eq!(page["rows"][0]["item_id"], z.to_string());
+    assert_eq!(page["rows"][2].get("vendor_id"), Some(&Value::Null));
+    for path in [
+        "/api/catalog/table/bom_operation?sort=work_center.number,location.number",
+        "/api/catalog/table/item?sort=type.code,status.code,stock_uom.code",
+        "/api/operations/table/sales_order?sort=customer.number,site_location.number",
+        "/api/operations/table/sales_order_line?group_by=sales_order_id&sort=sales_order.number",
+    ] {
+        get(&pool, path).await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn input_pages_reject_wrong_tables_runs_and_invalid_parameters(pool: PgPool) -> Result {
+    let unknown = common::request(&pool, "GET", "/api/mrp/table/unknown", "", b"").await?;
+    for (path, table, other) in [
+        ("catalog", "item", "sales_order"),
+        ("operations", "sales_order", "item"),
+    ] {
+        for name in ["unknown", other, "mrp_run"] {
+            let url = format!("/api/{path}/table/{name}");
+            let reply = common::request(&pool, "GET", &url, "", b"").await?;
+            assert_eq!(reply.status, 404);
+            assert_eq!(reply.body, unknown.body);
+        }
+        for query in [
+            "run=00000000-0000-0000-0000-000000000000",
+            "limit=1001",
+            "limit=10001&group_by=id",
+            "sort=status.code&group_by=id",
+            "columns=id",
+        ] {
+            let url = format!("/api/{path}/table/{table}?{query}");
+            let reply = common::request(&pool, "GET", &url, "", b"").await?;
+            assert_eq!(reply.status, 400, "{url}");
+            let body: Value = serde_json::from_str(&reply.body)?;
+            let name = query.split_once('=').ok_or("Missing parameter")?.0;
+            assert_eq!(body["message"], format!("Invalid parameter {name}."));
+        }
+        check_error(&pool, "GET", &format!("/api/{path}/export/{table}"), 404).await?;
+    }
+    check_error(
+        &pool,
+        "GET",
+        "/api/operations/table/sales_order?group_by=issued_at:day",
+        400,
+    )
+    .await
+}
