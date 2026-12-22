@@ -95,6 +95,22 @@ fn scenario_01_accepts_both_capacity_modes() -> Result<(), SchedError> {
 }
 
 #[test]
+fn resource_group_rejects_a_member_from_another_site() {
+    let mut input = single();
+    input.resource_groups[0].durable_key = "cutting".into();
+    input.resources[0].durable_key = "bandsaw-3".into();
+    input.resources[0].site_location_id = key("other");
+    for mode in [CapacityMode::Finite, CapacityMode::Infinite] {
+        input.config.capacity_mode = mode;
+        let error = schedule(&input).expect_err("cross-site membership must fail the run");
+        assert!(error.is_invalid_snapshot(), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("cutting"), "{error}");
+        assert!(message.contains("bandsaw-3"), "{error}");
+    }
+}
+
+#[test]
 fn scenario_01_rejects_backward_finite() {
     unsupported(|s| {
         s.config.capacity_mode = CapacityMode::Finite;

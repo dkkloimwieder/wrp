@@ -253,13 +253,21 @@ fn check_resources(snapshot: &SchedulingSnapshot, view: &Validated<'_>) -> Resul
             return Err(error::duplicate_key("resource group member"));
         }
     }
-    if snapshot
-        .resource_groups
-        .iter()
-        .flat_map(|g| &g.member_resource_ids)
-        .any(|id| !view.resources.contains_key(id))
-    {
-        return Err(error::missing_reference("resource group member"));
+    let mut site_mismatches = Vec::new();
+    for group in &snapshot.resource_groups {
+        for id in &group.member_resource_ids {
+            let Some(resource) = view.resources.get(id) else {
+                return Err(error::missing_reference("resource group member"));
+            };
+            if resource.site_location_id != group.site_location_id {
+                site_mismatches.push((&group.durable_key, &resource.durable_key));
+            }
+        }
+    }
+    if let Some((group, resource)) = site_mismatches.into_iter().min() {
+        return Err(error::invalid_snapshot(format!(
+            "group {group} and resource {resource} belong to different sites"
+        )));
     }
     if snapshot.capability_windows.iter().any(|w| {
         !view.resources.contains_key(&w.resource_id)

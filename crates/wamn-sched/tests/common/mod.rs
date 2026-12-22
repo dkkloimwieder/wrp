@@ -157,10 +157,12 @@ impl SchedFixture<'_> {
     /// Adds a resource to a group.
     pub async fn member(&self, group: Uuid, resource: Uuid) -> Result<()> {
         sqlx::query(
-            "INSERT INTO sched_resource_group_member (group_id, resource_id) VALUES ($1, $2)",
+            "INSERT INTO sched_resource_group_member (group_id, resource_id, site_location_id)
+             VALUES ($1, $2, $3)",
         )
         .bind(group)
         .bind(resource)
+        .bind(self.base.site.id)
         .execute(&self.base.pool)
         .await?;
         Ok(())

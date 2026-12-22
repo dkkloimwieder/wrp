@@ -54,8 +54,8 @@ async fn seed(pool: &PgPool) -> Result<Uuid> {
          FROM (VALUES (12, 'Saw'), (13, 'A'), (14, 'B'), (15, 'C')) r(n, code) ORDER BY 1;
          INSERT INTO sched_resource_group (id, site_location_id, work_center_id, code, name)
          VALUES (fixture_id(16), fixture_id(2), fixture_id(7), 'Lathes', 'Lathes');
-         INSERT INTO sched_resource_group_member
-         SELECT fixture_id(16), id FROM sched_resource WHERE resource_type = 'other' ORDER BY id;
+         INSERT INTO sched_resource_group_member (group_id, resource_id, site_location_id)
+         SELECT fixture_id(16), id, site_location_id FROM sched_resource WHERE resource_type = 'other' ORDER BY id;
          INSERT INTO sched_capability
          SELECT fixture_id(n), code, code FROM (VALUES (17, 'fine'), (18, 'rough')) c(n, code) ORDER BY 1;
          INSERT INTO sched_resource_capability (id, resource_id, capability_id)

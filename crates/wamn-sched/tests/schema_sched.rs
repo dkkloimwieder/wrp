@@ -162,27 +162,40 @@ async fn resources(pool: &PgPool) -> Result<Fixture> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn resource_group_rejects_a_member_from_another_site(pool: PgPool) -> Result<()> {
+    let a = Fixture::named(pool.clone(), "a").await?;
+    let b = Fixture::named(pool, "b").await?;
+    let site_a = SchedFixture { base: &a };
+    let site_b = SchedFixture { base: &b };
+    let group = site_a.group("Benches", None).await?;
+    let calendar = site_b.calendar("Day").await?;
+    let resource = site_b.resource("Bench", calendar, "other", None).await?;
+
+    for site in [site_a, site_b] {
+        let error = site
+            .member(group, resource)
+            .await
+            .expect_err("different sites");
+        assert!(
+            error
+                .as_database_error()
+                .is_some_and(|e| e.is_foreign_key_violation()),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn resources_require_sites_and_unique_business_keys(pool: PgPool) -> Result<()> {
     let f = resources(&pool).await?;
     sqlx::raw_sql(
         "INSERT INTO sched_site_policy (site_location_id) SELECT id FROM location WHERE site;
          INSERT INTO employee (number) VALUES ('O');
          INSERT INTO equipment (number, name, site_location_id) SELECT 'M', 'Mill', id FROM location WHERE site;
-         INSERT INTO sched_resource_group_member SELECT g.id, r.id FROM sched_resource_group g CROSS JOIN sched_resource r;
          UPDATE sched_resource_group SET work_center_id = (SELECT id FROM work_center);"
     ).execute(&pool).await?;
-    duplicate_rows(
-        &pool,
-        &[
-            "sched_site_policy",
-            "sched_resource",
-            "sched_resource_group",
-            "sched_resource_group_member",
-            "sched_capability",
-            "sched_setup_family",
-        ],
-    )
-    .await;
+    // Check the location constraints before the membership foreign keys can reject these updates.
     for table in [
         "sched_site_policy",
         "sched_resource",
@@ -195,6 +208,24 @@ async fn resources_require_sites_and_unique_business_keys(pool: PgPool) -> Resul
         )
         .await;
     }
+    sqlx::query(
+        "INSERT INTO sched_resource_group_member (group_id, resource_id, site_location_id)
+         SELECT g.id, r.id, g.site_location_id FROM sched_resource_group g CROSS JOIN sched_resource r",
+    )
+    .execute(&pool)
+    .await?;
+    duplicate_rows(
+        &pool,
+        &[
+            "sched_site_policy",
+            "sched_resource",
+            "sched_resource_group",
+            "sched_resource_group_member",
+            "sched_capability",
+            "sched_setup_family",
+        ],
+    )
+    .await;
     invalid_updates(
         &pool,
         "sched_resource",

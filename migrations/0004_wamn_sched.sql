@@ -17,6 +17,7 @@ CREATE TABLE sched_resource (
     efficiency_factor numeric(7, 4) NOT NULL DEFAULT 1.0000 CHECK (efficiency_factor > 0),
     active            boolean NOT NULL DEFAULT true,
     FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
+    UNIQUE (id, site_location_id),
     UNIQUE (site_location_id, code),
     CHECK (
         (resource_type = 'work_center' AND work_center_id IS NOT NULL AND equipment_id IS NULL AND employee_id IS NULL) OR
@@ -36,13 +37,17 @@ CREATE TABLE sched_resource_group (
     code             text NOT NULL,
     name             text NOT NULL,
     FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
+    UNIQUE (id, site_location_id),
     UNIQUE (site_location_id, code)
 );
 CREATE UNIQUE INDEX sched_resource_group_wc_uq ON sched_resource_group (work_center_id) WHERE work_center_id IS NOT NULL;
 
 CREATE TABLE sched_resource_group_member (
-    group_id    uuid NOT NULL REFERENCES sched_resource_group(id),
-    resource_id uuid NOT NULL REFERENCES sched_resource(id),
+    group_id         uuid NOT NULL,
+    resource_id      uuid NOT NULL,
+    site_location_id uuid NOT NULL,
+    FOREIGN KEY (group_id, site_location_id) REFERENCES sched_resource_group(id, site_location_id),
+    FOREIGN KEY (resource_id, site_location_id) REFERENCES sched_resource(id, site_location_id),
     PRIMARY KEY (group_id, resource_id)
 );
 
