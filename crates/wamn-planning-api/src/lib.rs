@@ -4,6 +4,7 @@
 //! planning or scheduling logic.
 
 mod error;
+mod forecast_csv;
 mod import;
 mod read;
 mod tables;
@@ -19,12 +20,19 @@ use sqlx::PgPool;
 
 /// Builds the service for one database.
 pub fn router(pool: PgPool) -> Router {
+    const IMPORT_LIMIT: usize = 64 * 1024 * 1024;
     Router::new()
         .route(
             "/api/import",
-            post(import::post).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+            post(import::post).layer(DefaultBodyLimit::max(IMPORT_LIMIT)),
         )
         .route("/api/setting/timezone", put(timezone))
+        .route(
+            "/api/demand-forecast.csv",
+            get(forecast_csv::export)
+                .post(forecast_csv::upload)
+                .layer(DefaultBodyLimit::max(IMPORT_LIMIT)),
+        )
         .route("/api/catalog", get(read::catalog))
         .route("/api/operations", get(read::operations))
         .route("/api/mrp", get(read::mrp))

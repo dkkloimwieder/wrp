@@ -2,6 +2,7 @@ use std::{backtrace::Backtrace, sync::Arc};
 
 use axum::{
     Json,
+    body::Bytes,
     extract::{FromRequest, Request},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
@@ -16,31 +17,7 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonBody<T> {
     type Rejection = Error;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, Error> {
-        let media = request
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|h| h.to_str().ok())
-            .and_then(|s| s.split(';').next());
-        if !media.is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json")) {
-            return Err(Error::new(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "unsupported_media_type",
-                "Use application/json.",
-            ));
-        }
-        let bytes = axum::body::Bytes::from_request(request, state)
-            .await
-            .map_err(|error| {
-                if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                    Error::new(
-                        error.status(),
-                        "payload_too_large",
-                        "The request body is too large.",
-                    )
-                } else {
-                    Error::bad_request()
-                }
-            })?;
+        let bytes = body(request, state, "application/json").await?;
         if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
             return Err(Error::bad_request());
         }
@@ -56,6 +33,36 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonBody<T> {
             .map(Self)
             .map_err(|_| Error::bad_request())
     }
+}
+
+pub(crate) async fn body<S: Send + Sync>(
+    request: Request,
+    state: &S,
+    expected: &str,
+) -> Result<Bytes, Error> {
+    let media = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.split(';').next());
+    if !media.is_some_and(|s| s.trim().eq_ignore_ascii_case(expected)) {
+        return Err(Error::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            format!("Use {expected}."),
+        ));
+    }
+    Bytes::from_request(request, state).await.map_err(|error| {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            Error::new(
+                error.status(),
+                "payload_too_large",
+                "The request body is too large.",
+            )
+        } else {
+            Error::bad_request()
+        }
+    })
 }
 
 #[derive(Debug, Serialize)]
