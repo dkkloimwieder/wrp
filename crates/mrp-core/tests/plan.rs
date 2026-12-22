@@ -1371,6 +1371,8 @@ fn safety_stock_rank_follows_dispatch_through_make_and_phantom_needs() -> Result
     let mut s = b.build();
     s.demands[0].durable_key = "sale:SO1/0000000001".into();
     s.policies[0].safety_stock_qty = 3.into();
+    // Keep separate jobs so their component priorities can compete.
+    s.policies[1].combine_days = 0;
     s.policies[2].phantom = true;
     s.policies[3].planning_method = PlanningMethod::None;
 

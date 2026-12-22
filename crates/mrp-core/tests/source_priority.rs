@@ -677,6 +677,8 @@ fn row_146_shortened_poq_window_falls_back_when_the_resized_lot_misses_a_cutoff(
     let second = b.sale(&item, 6, 2);
     b.sale(&item, 2, 3);
     let mut s = b.build();
+    // The D3 purchase distinguishes a shorter window from surplus used later.
+    s.policies[0].combine_days = 0;
     s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
     s.policies[0].period_order_days = Some(5);
     s.sources[0].lead_time_fixed_days = Some(0.into());
@@ -733,6 +735,8 @@ fn check_first_need_cutoff(third_qty: i32) -> Result<(), PlanError> {
     b.sale(&item, 7, 2);
     b.sale(&item, third_qty, 3);
     let mut s = b.build();
+    // The D3 purchase distinguishes a shorter window from surplus used later.
+    s.policies[0].combine_days = 0;
     s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
     s.policies[0].period_order_days = Some(5);
     s.sources[0].lead_time_fixed_days = Some(0.into());

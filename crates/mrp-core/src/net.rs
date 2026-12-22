@@ -35,6 +35,8 @@ struct PlanState<'a> {
     snapshot_date: NaiveDate,
     calc_horizon_date: NaiveDate,
     pending: state::PendingNodes<'a>,
+    #[cfg(feature = "test-util")]
+    cutoffs: Option<&'a mut BTreeMap<ReqId, NaiveDate>>,
     retained_orders: BTreeSet<EnabledSupply>,
     result: PlanningResult,
     requirement_keys: BTreeMap<ReqId, String>,
@@ -128,6 +130,8 @@ pub(crate) struct SafetyFloor {
     pub(crate) protected_qty: Decimal,
     pub(crate) requirements: Range<usize>,
     pub(crate) unassigned: Vec<(SupplyRef, Decimal)>,
+    /// Free units beyond the calculation horizon that support the floor.
+    pub(crate) distant: BTreeMap<SupplyRef, Decimal>,
     /// Unused lot quantities by last usable day, including lots removed from the queue.
     pub(crate) expiring: Vec<(NaiveDate, Decimal)>,
 }
@@ -156,7 +160,34 @@ pub(crate) fn run<'a>(
     graph: &SourcingGraph,
     calendars: &CalendarIndex<'_>,
 ) -> Result<(PlanningResult, ProjectionInputs<'a>), PlanError> {
-    let mut plan = PlanState::new(snapshot, graph, calendars)?;
+    net_pools(
+        snapshot,
+        graph,
+        calendars,
+        PlanState::new(snapshot, graph, calendars)?,
+    )
+}
+
+/// Record the free receipt cutoff for each requirement in a shortage group.
+///
+/// # Errors
+/// Returns the same validation and netting errors as the planner.
+#[cfg(feature = "test-util")]
+pub fn group_cutoffs(snapshot: &PlanningSnapshot) -> Result<BTreeMap<ReqId, NaiveDate>, PlanError> {
+    let (calendars, graph) = crate::validate::prepare(snapshot)?;
+    let mut cutoffs = BTreeMap::new();
+    let mut plan = PlanState::new(snapshot, &graph, &calendars)?;
+    plan.cutoffs = Some(&mut cutoffs);
+    net_pools(snapshot, &graph, &calendars, plan)?;
+    Ok(cutoffs)
+}
+
+fn net_pools<'a>(
+    snapshot: &'a PlanningSnapshot,
+    graph: &SourcingGraph,
+    calendars: &CalendarIndex<'_>,
+    mut plan: PlanState<'a>,
+) -> Result<(PlanningResult, ProjectionInputs<'a>), PlanError> {
     let catalog = Catalog::new(snapshot);
     let mut safety_floors = Vec::new();
     let mut receipts = Vec::new();
@@ -219,9 +250,11 @@ pub(crate) fn run<'a>(
                 })?;
             } else {
                 if policy.planning_method == PlanningMethod::Rop
-                    && let (Some(routes), Some(node)) = (&routes, &common)
+                    && let (Some(routes), Some(common_pool)) = (&routes, &common)
                 {
-                    routes.reorder(&mut plan, &mut pool, requirements.clone(), node)?;
+                    routes
+                        .reorder(&mut plan, &mut pool, requirements.clone(), common_pool)
+                        .map_err(|e| e.at_lot_limit(node))?;
                 }
                 let floor = common
                     .as_ref()
@@ -232,7 +265,8 @@ pub(crate) fn run<'a>(
                     requirements.clone(),
                     routes.as_ref(),
                     floor,
-                )?;
+                )
+                .map_err(|e| e.at_lot_limit(node))?;
                 if let Some(routes) = &routes {
                     let new_orders = first_order..plan.result.planned_orders.len();
                     explode::run(
@@ -257,6 +291,10 @@ pub(crate) fn run<'a>(
                         .iter()
                         .filter(|key| !matches!(key, SupplyRef::LotInventory { .. }))
                         .map(|key| (key.clone(), pool.supplies[key].remaining_qty))
+                        .collect(),
+                    distant: pool
+                        .distant_floor_supply()
+                        .map(|(key, balance)| (key.clone(), balance.remaining_qty))
                         .collect(),
                     expiring: pool
                         .supplies
@@ -311,6 +349,8 @@ impl<'a> PlanState<'a> {
             snapshot_date: snapshot.snapshot_date,
             calc_horizon_date: snapshot.calc_horizon_date,
             pending,
+            #[cfg(feature = "test-util")]
+            cutoffs: None,
             retained_orders,
             requirement_keys: BTreeMap::new(),
             result: PlanningResult {

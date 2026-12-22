@@ -122,7 +122,7 @@ If the commit outcome remains uncertain, keep the file because the run can alrea
 
 ## Direct snapshots
 
-If you build a `PlanningSnapshot` directly, supply complete period order quantity (POQ) windows and full forecast history.
+If you build a `PlanningSnapshot` directly, supply complete group and period order quantity (POQ) windows and full forecast history.
 The planner cannot recover rows that the caller omits.
 
 - Dated sources. Include all active sources, even outside the calculation interval.
@@ -135,7 +135,7 @@ The planner cannot recover rows that the caller omits.
   never share a day. The planner skips the revision check for nonphantom nodes with method `none`.
 - Priority. Copy `item_source.priority` to `ItemSource.priority` as a `u32`.
   Validation rejects zero. Serde reads a missing value as 1 and omits 1 on write.
-- Dates. Use the shortage need date, the first need date for POQ, Day 0 for a reorder
+- Dates. Use the shortage need date, the first need date for a group or POQ, Day 0 for a reorder
   and the refill day for safety stock. Limit the lookup to the calculation interval.
   Keep the original scheduling date unless the lookup falls in a gap. In a gap, use
   the latest earlier day in the interval with a valid source, or the first later day
@@ -157,14 +157,26 @@ The planner cannot recover rows that the caller omits.
   number, then lowest source ID. Expand that BOM on the original need date.
 - Late receipts. Only `planning_method = 'mrp'` uses the fastest source to set a cutoff.
   Methods `none` and `rop` have no attainable-day cutoff.
-  Count supply through the need date or refill day. Use the remaining shortage or refill gap without later needs.
+  For a separate need or refill, use the gap after supply through its own day.
+  For L4L and POQ with `combine_days` above zero, the first shortage starts a group.
+  Count overdue dates as Day 0 for grouping. Combine needs for the same item, site and pool
+  within that many calendar days while they share a valid source and fit the split limit.
+  Add the open quantities of all members after supply through
+  the first day only. Later receipts cannot reduce this quantity, even if on time for another member.
   For each valid source, size legal lots with its own minimum, multiple and maximum.
   For L4L and POQ, size one lot for the smaller of the open quantity and the effective maximum.
   Without a maximum, use the open quantity.
   For FOQ, repeat the full legal split of the fixed quantity until the lots cover the open quantity.
   Schedule each lot with its own lead time, calendars, fence and goods processing days.
-  Take the latest available date per source. The earliest of these dates sets the cutoff once per need or refill.
+  Take the latest available date per source. The earliest of these dates sets the cutoff once per group, separate need or refill.
   Keep it fixed as late receipts reduce the gap.
+- Group receipts. Keep the latest group cutoff so far for each item, site and pool.
+  Raise this running cutoff to the availability date of any later lot ordered for the group.
+  Each member can take supply through its own day and late receipts through the running cutoff.
+  Size new lots for the remaining gap. Use the group's own cutoff for POQ and source selection.
+  A refill counts ordinary supply through the later of its own cutoff and the running cutoff.
+  Check eligible free receipts beyond the calculation horizon separately through the running cutoff.
+  The future supply rules below specify which receipts qualify.
 - Firm planned orders. Copy `mrp_firm_planned_order.item_source_id` to `SupplyOccurrence.item_source_id`.
   Include the source for the same item and site even after expiry or deactivation.
   For an inactive source, set `active = false` and omit its vendor calendar. Use the frozen dates and lines.
@@ -173,7 +185,8 @@ The planner cannot recover rows that the caller omits.
   without a lot or with no expiry. Put each expiring lot in `OpeningStock.expiring` by lot ID.
   Give it a positive `free_qty` in base units and the same `last_usable_date` across all pools and sites.
   Version 2 snapshots can omit the map when empty. Receipts and planned orders never expire.
-- POQ. The first need or refill triggers a window of `W` calendar days.
+- POQ. A group, separate need or refill triggers a window of `W` calendar days.
+  For a group, start the window on the first need date and look ahead after the last member.
   Apply the gap rule to each later need. Stop each candidate's window before the first
   need that excludes it. Size and schedule each candidate and choose a source.
   Use the latest available date of the chosen splits.
@@ -209,7 +222,9 @@ The planner cannot recover rows that the caller omits.
   or consumed input. The planner rejects `started = true` on any other receipt type.
   The default is false.
 - Make sources. Set both `ItemSource` fields `lead_time_fixed_days` and `lead_time_per_unit_days` or leave both empty. Only make sources accept these estimates. See [section 4.1](plan/wamn_mrp_v2_3.md#41-scheduling-calendars--precision-contract).
-- Calculation bounds. Use `lead_time_days` even for a make source with an estimate. Start at the display horizon and the following day. Carry both dates through each route and add `W - 1` calendar days at each POQ level.
+- Calculation bounds. Use `lead_time_days` even for a make source with an estimate. Start at the display horizon and the following day. Carry both dates through each route.
+  At each MRP level with L4L or POQ, extend both bounds by `W - 1` calendar days.
+  Use the longest of one day, `combine_days` and the applicable POQ period for `W`.
   Use only the dependencies of each source. Purchases and transfers from outside the scope
   start at the display dates. Other transfers use their origin's bounds.
   Production starts at the latest bounds of its own components.
@@ -244,7 +259,9 @@ The planner cannot recover rows that the caller omits.
   For each verified receipt, call `SupplyOccurrence::dependent_order()`.
   If it returns `Some(order)`, insert `order` into `snapshot.retained_orders`.
   The planner requires this entry even for an order with no open inputs.
-  Keep these receipts out of ordinary matching, safety stock and reorder calculations.
+  Include verified distant receipts even at nodes without retained needs. After the ordinary queue,
+  groups and floor checks can use their remaining free units through the running cutoff.
+  Separate needs and reorder calculations exclude them.
 
 ## Preserve output and quantities
 

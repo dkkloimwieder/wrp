@@ -2466,3 +2466,99 @@ async fn row_29_fence_preserves_firm_supply_and_waits_for_the_po(pool: PgPool) -
     )?;
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_181_same_day_sales_share_one_purchase_by_default(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let gear = f.item("gear").await?;
+    f.buy(gear, 1).await?;
+    let sale = f.sales_order("sale").await?;
+    let first = f.sales_line(sale, 1, gear, 2, 0, 3).await?;
+    let second = f.sales_line(sale, 2, gear, 3, 0, 3).await?;
+    let run = published(&pool).await?;
+    assert_eq!(run.snapshot.policies[0].combine_days, 1);
+    let orders = &run.result.planned_orders;
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].quantity, 5.into());
+    let lot = SupplyRef::Planned(orders[0].id);
+    check_sale(&run.result, first, &[(lot.clone(), 2, None)])?;
+    check_sale(&run.result, second, &[(lot, 3, None)])?;
+    let days: i32 =
+        sqlx::query_scalar("SELECT combine_days FROM item_planning_policy WHERE item_id = $1")
+            .bind(gear)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(days, 1);
+    let update = "UPDATE item_planning_policy SET combine_days = $1 WHERE item_id = $2";
+    let error = sqlx::query(update)
+        .bind(-1)
+        .bind(gear)
+        .execute(&pool)
+        .await
+        .err()
+        .context("A negative window must fail")?;
+    assert_eq!(
+        error.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("23514")
+    );
+    sqlx::query(update)
+        .bind(0)
+        .bind(gear)
+        .execute(&pool)
+        .await?;
+    let next = published(&pool).await?;
+    assert_eq!(next.result.planned_orders.len(), 2);
+    assert_eq!(next.snapshot.policies[0].combine_days, 0);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_184_combined_job_covers_sales_beyond_the_horizon(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("gear").await?;
+    let bom = f.bom("gear", item).await?;
+    f.make(item, bom, 1).await?;
+    sqlx::raw_sql(
+        "UPDATE bom_operation SET run_rate = 1;
+         INSERT INTO shift_calendar VALUES (uuidv7(), 'daily', 'Daily', true);
+         INSERT INTO work_center_shift_calendar
+         SELECT c.id, s.id FROM work_center c CROSS JOIN shift_calendar s;
+         INSERT INTO shift_calendar_window
+         SELECT uuidv7(), id, d, '08:00', '09:00', NULL
+         FROM shift_calendar CROSS JOIN generate_series(0, 6) d;",
+    )
+    .execute(&pool)
+    .await?;
+    let sale = f.sales_order("sale").await?;
+    let first = f.sales_line(sale, 1, item, 6, 0, 0).await?;
+    let second = f.sales_line(sale, 2, item, 6, 0, 0).await?;
+    let mut opts = options();
+    opts.extract.display_horizon_days = 10;
+    let initial = run(&pool, &opts).await?;
+    let lot = planned_order(&pool, initial.run_id, item).await?;
+    let firm = firm_planned_order(&pool, lot).await?;
+    assert_eq!(firm.available_date, day(12));
+    let frozen = run(&pool, &opts).await?;
+    let work = convert_firm_planned_order(&pool, firm.id).await?;
+    let converted = run(&pool, &opts).await?;
+    for (outcome, receipt) in [
+        (frozen, external(SupplyType::FirmPlannedOrder, firm.id)),
+        (converted, external(SupplyType::WorkOrder, work.order_id)),
+    ] {
+        assert_eq!(outcome.status, RunStatus::Published);
+        let horizon: NaiveDate =
+            sqlx::query_scalar("SELECT calc_horizon_date FROM mrp_run WHERE id = $1")
+                .bind(outcome.run_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(horizon, day(11));
+        let result = load_run(&pool, outcome.run_id).await?;
+        assert!(
+            result.planned_orders.is_empty(),
+            "{receipt:?} was ordered again"
+        );
+        check_sale(&result, first, &[(receipt.clone(), 6, None)])?;
+        check_sale(&result, second, &[(receipt, 6, None)])?;
+    }
+    Ok(())
+}

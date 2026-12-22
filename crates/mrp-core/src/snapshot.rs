@@ -39,13 +39,13 @@ pub struct PlanningSnapshot {
     pub opening_stock: Vec<OpeningStock>,
     /// Reserved stock without a known availability date.
     pub blocked_inventory: Vec<BlockedInventory>,
-    /// Existing receipts, including firm orders retained for excess review.
+    /// Existing receipts, including firm orders beyond the calculation horizon.
     pub supplies: Vec<SupplyOccurrence>,
     /// Open needs, forecast buckets and sales retained for forecast consumption.
     pub demands: Vec<DemandOccurrence>,
     /// Active reservation portions assigned to specific occurrences.
     pub hard_allocations: Vec<HardAllocation>,
-    /// Orders checked for retained needs, with all outstanding inputs loaded.
+    /// Verified orders with all outstanding inputs loaded, including distant receipts.
     ///
     /// An empty input list alone cannot distinguish a job without inputs from
     /// one whose future lines were omitted. Older snapshots make no such claim.
@@ -155,6 +155,9 @@ pub struct ItemPlanningPolicy {
     pub fixed_order_qty: Option<Decimal>,
     /// Number of days grouped into one POQ window.
     pub period_order_days: Option<u32>,
+    /// Calendar days in a shortage group. Zero keeps needs separate.
+    #[serde(default)]
+    pub combine_days: u32,
     /// Target minimum free balance in the common pool.
     pub safety_stock_qty: Decimal,
     /// Response to a safety stock shortfall.
@@ -181,6 +184,17 @@ impl ItemPlanningPolicy {
     /// Phantoms still expand directly without a replenishment order.
     pub fn mrp_enabled(&self) -> bool {
         self.planning_method == PlanningMethod::Mrp && !self.requires_engineering_def
+    }
+
+    /// Whether MRP groups shortages at this item and site.
+    pub fn combines_needs(&self) -> bool {
+        self.combine_days > 0
+            && self.mrp_enabled()
+            && !self.phantom
+            && matches!(
+                self.lot_sizing_rule,
+                LotSizingRule::L4l | LotSizingRule::Poq
+            )
     }
 
     /// Whether MRP or reorder-point planning can plan stock at this node.

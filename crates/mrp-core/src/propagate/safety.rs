@@ -13,20 +13,21 @@ use crate::{
 
 /// Free stock above the protected quantity after each day's needs.
 #[derive(Debug)]
-pub(super) struct Margin {
+pub(super) struct Margin<'a> {
+    pub(super) distant: &'a BTreeMap<SupplyRef, Decimal>,
     pub(super) policy: SafetyStockPolicy,
     pub(super) protects_reorder_level: bool,
     pub(super) by_date: BTreeMap<NaiveDate, Decimal>,
 }
 
 /// Compute the margin for receipt advice and report shortages only for hard floors.
-pub(super) fn report(
-    floor: &SafetyFloor,
+pub(super) fn report<'a>(
+    floor: &'a SafetyFloor,
     snapshot: &PlanningSnapshot,
     dates: &Dates,
     assignments: &BTreeMap<ReqId, Assignments>,
     result: &mut PlanningResult,
-) -> Result<Margin, PlanError> {
+) -> Result<Margin<'a>, PlanError> {
     let snapshot_date = snapshot.snapshot_date;
     let mut changes = BTreeMap::from([(snapshot_date, Decimal::ZERO)]);
     let available = |key: &SupplyRef| match key {
@@ -34,7 +35,12 @@ pub(super) fn report(
         SupplyRef::HardInventory { .. } => None,
         _ => dates[key].date().map(|date| date.max(snapshot_date)),
     };
-    for (key, amount) in &floor.unassigned {
+    for (key, amount) in floor
+        .unassigned
+        .iter()
+        .map(|(key, amount)| (key, amount))
+        .chain(&floor.distant)
+    {
         let Some(date) = available(key) else { continue };
         let change = changes.entry(date).or_default();
         *change = qty::checked_add(*change, *amount)?;
@@ -114,6 +120,7 @@ pub(super) fn report(
         }
     }
     Ok(Margin {
+        distant: &floor.distant,
         policy: floor.policy,
         protects_reorder_level: floor.protected_qty > floor.safety_stock_qty,
         by_date: changes,

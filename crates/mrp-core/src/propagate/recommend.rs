@@ -266,11 +266,18 @@ fn reschedule(
                 {
                     continue;
                 }
-                // Only unreserved units in the ordinary queue support the floor.
-                // A later projection does not change which receipts entered it.
-                if let Some(margin) = margins.get_mut(node)
-                    && netting_date <= snapshot.calc_horizon_date
-                    && receipt.remaining_qty > reserved
+                // Distant receipts support the floor only with their unused balance.
+                let free = if netting_date <= snapshot.calc_horizon_date {
+                    qty::checked_sub(receipt.remaining_qty, reserved)?
+                } else {
+                    margins
+                        .get(node)
+                        .and_then(|margin| margin.distant.get(&key))
+                        .copied()
+                        .unwrap_or_default()
+                };
+                if free > Decimal::ZERO
+                    && let Some(margin) = margins.get_mut(node)
                 {
                     // The rescheduled units can support the floor as soon as processing ends.
                     let Ok(suggested_available) = calendars
@@ -280,7 +287,6 @@ fn reschedule(
                         continue;
                     };
                     let gap = available..suggested_available.max(available);
-                    let free = qty::checked_sub(receipt.remaining_qty, reserved)?;
                     if margin
                         .by_date
                         .range(gap.clone())

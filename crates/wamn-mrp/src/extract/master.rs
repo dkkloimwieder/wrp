@@ -78,7 +78,7 @@ pub(super) async fn policies(db: &mut PgConnection) -> Result<Vec<ItemPlanningPo
         "SELECT p.item_id, p.site_location_id, i.number AS item_number, l.number AS site_number,
                 planning_method, phantom, pool_isolated,
                 requires_engineering_def, gr_processing_days, lot_sizing_rule, fixed_order_qty,
-                period_order_days, safety_stock_qty, safety_stock_policy, reorder_point_qty,
+                period_order_days, combine_days, safety_stock_qty, safety_stock_policy, reorder_point_qty,
                 max_stock_qty, planning_time_fence_days, reschedule_in_dampener_days,
                 reschedule_out_dampener_days, forecast_consume_back_days, forecast_consume_fwd_days
          FROM item_planning_policy p
@@ -119,6 +119,7 @@ fn policy(row: &PgRow) -> Result<ItemPlanningPolicy, Error> {
             other => return Err(error::unknown("lot sizing rule", other)),
         },
         fixed_order_qty: row.try_get("fixed_order_qty")?,
+        combine_days: count("combine_days")?,
         period_order_days: row
             .try_get::<Option<i32>, _>("period_order_days")?
             .map(|n| days("period_order_days", n))

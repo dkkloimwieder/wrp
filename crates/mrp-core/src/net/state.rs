@@ -71,7 +71,9 @@ pub(super) struct PoolState<'a> {
     pub(super) uncertain: Vec<SupplyRef>,
     /// Needs beyond the cutoff on a retained dependency chain.
     pub(super) future_inputs: BTreeSet<ReqId>,
-    /// Dependable receipts after the cutoff, for retained needs only.
+    /// Latest receipt date accepted by a shortage group in this pool.
+    pub(super) running_cutoff: Option<NaiveDate>,
+    /// Verified receipts after the calculation horizon.
     pub(super) beyond_horizon: VecDeque<SupplyRef>,
 }
 
@@ -136,6 +138,23 @@ impl SupplyBalance<'_> {
 }
 
 impl<'a> PoolState<'a> {
+    // Only a pass that skipped older receipts can leave empty lots in the queue.
+    pub(super) fn remove_spent_lots(&mut self, cursor: usize) {
+        if cursor > 0 {
+            self.queue
+                .retain(|key| !self.supplies[key].remaining_qty.is_zero());
+        }
+    }
+
+    pub(super) fn distant_floor_supply(
+        &self,
+    ) -> impl Iterator<Item = (&SupplyRef, &SupplyBalance<'a>)> {
+        self.beyond_horizon
+            .iter()
+            .map(|key| (key, &self.supplies[key]))
+            .take_while(|(_, balance)| balance.netting_date <= self.running_cutoff)
+    }
+
     pub(super) fn sort_demands(&mut self) {
         self.demands
             .sort_unstable_by(|a, b| demand_key(a).cmp(&demand_key(b)));
@@ -172,7 +191,7 @@ impl<'a> PoolState<'a> {
         key: SupplyRef,
         balance: SupplyBalance<'a>,
     ) -> Result<(), PlanError> {
-        // The calculation horizon limits existing receipts only.
+        // New lots always enter the ordinary queue.
         if balance.remaining_qty > Decimal::ZERO {
             let position = balance.queue_key(&key);
             let index = self

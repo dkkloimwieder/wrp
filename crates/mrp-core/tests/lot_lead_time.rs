@@ -45,6 +45,7 @@ fn same_deadline_counts_each_lots_working_days() -> Result<(), PlanError> {
     b.sale(&item, 10, 14);
     b.sale(&item, 100, 14);
     let mut s = estimated(b);
+    s.policies[0].combine_days = 0;
     s.calendars[0].workday_mask = 0b001_1111;
     let mut orders = plan(&s)?.planned_orders;
     orders.sort_by_key(|o| o.quantity);

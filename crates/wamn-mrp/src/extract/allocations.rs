@@ -229,9 +229,24 @@ impl Reservations<'_> {
         supplies: &Book<SupplyRef>,
         demands: &Book<DemandRef>,
     ) -> BTreeSet<EnabledSupply> {
-        if snapshot.hard_allocations.is_empty() {
-            return BTreeSet::new();
-        }
+        // A long combined job can finish after the horizon even when all its
+        // inputs are already in the snapshot. Never certify an omitted input.
+        let groups: BTreeSet<_> = snapshot
+            .policies
+            .iter()
+            .filter(|p| p.combines_needs())
+            .map(|p| (&p.item_id, &p.site_location_id))
+            .collect();
+        let missing: BTreeSet<_> = future
+            .iter()
+            .filter_map(|d| d.enables_supply.clone())
+            .chain(
+                inputs
+                    .iter()
+                    .map(|i| EnabledSupply::WorkOrder(key(i.work_order_id))),
+            )
+            .collect();
+        let mut required = BTreeSet::new();
         let sites = snapshot.scope_subsidiary_id.as_ref().map(|scope| {
             snapshot
                 .sites
@@ -278,6 +293,11 @@ impl Reservations<'_> {
                     .get(&id)
                     .is_some_and(|(_, free)| *free > Decimal::ZERO)
             {
+                if groups.contains(&(&row.node.item_id, &row.node.site_location_id))
+                    && !missing.contains(&order)
+                {
+                    required.insert(order.clone());
+                }
                 candidates
                     .entry(row.node.clone())
                     .or_default()
@@ -292,7 +312,7 @@ impl Reservations<'_> {
             .filter_map(supplying_order)
             .collect();
         if pending.is_empty() {
-            return BTreeSet::new();
+            return required;
         }
         // A hard match always continues the chain. Only the open part of
         // a retained input can bring additional free receipts into scope.
@@ -329,7 +349,6 @@ impl Reservations<'_> {
         for rows in candidates.values_mut() {
             rows.sort_unstable_by_key(|(date, _)| std::cmp::Reverse(*date));
         }
-        let mut required = BTreeSet::new();
         while let Some(order) = pending.pop() {
             if let Some(suppliers) = upstream.remove(&order) {
                 pending.extend(suppliers);
@@ -366,7 +385,12 @@ pub(super) async fn load(
     .bind(snapshot_at)
     .fetch_all(db)
     .await?;
-    if rows.is_empty() {
+    if rows.is_empty()
+        && !data.snapshot.supplies.iter().any(|s| {
+            s.available_date > Some(data.snapshot.calc_horizon_date)
+                && s.dependent_order().is_some()
+        })
+    {
         return Ok(BTreeMap::new());
     }
     let mut reservations = Reservations::default();

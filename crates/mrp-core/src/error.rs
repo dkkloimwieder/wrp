@@ -24,7 +24,7 @@ enum ErrorType {
     #[error("no positive lot satisfies the constraints of source {0:?}")]
     InfeasibleLot(ExtKey),
     #[error("a single split would exceed the limit of {limit} lots")]
-    LotLimitExceeded { limit: usize },
+    LotLimitExceeded { limit: usize, node: Option<NodeKey> },
     #[error("insufficient working days in the scheduling window for calendar {0:?}")]
     CalendarExhausted(ExtKey),
     #[error("missing {field} for scheduling {id:?}")]
@@ -76,7 +76,7 @@ pub(crate) fn infeasible_lot(item_source_id: ExtKey) -> PlanError {
 }
 
 pub(crate) fn lot_limit_exceeded(limit: usize) -> PlanError {
-    capture(ErrorType::LotLimitExceeded { limit })
+    capture(ErrorType::LotLimitExceeded { limit, node: None })
 }
 
 /// Report a calendar with too few working days in the scheduling window.
@@ -146,6 +146,13 @@ pub(crate) fn requirement_rounds_to_zero() -> PlanError {
 }
 
 impl PlanError {
+    pub(crate) fn at_lot_limit(mut self, owner: &NodeKey) -> Self {
+        if let ErrorType::LotLimitExceeded { node, .. } = &mut self.error_type {
+            *node = Some(owner.clone());
+        }
+        self
+    }
+
     /// Whether an internal planner invariant failed.
     pub fn is_internal_invariant(&self) -> bool {
         matches!(self.error_type, ErrorType::InternalInvariant(_))
@@ -284,6 +291,7 @@ impl PlanError {
     pub fn node(&self) -> Option<&NodeKey> {
         match &self.error_type {
             ErrorType::MissingRoute(node, ..) | ErrorType::MissingPolicy(node) => Some(node),
+            ErrorType::LotLimitExceeded { node, .. } => node.as_ref(),
             _ => None,
         }
     }
@@ -297,6 +305,12 @@ impl PlanError {
 impl fmt::Display for PlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.error_type.fmt(f)?;
+        if let ErrorType::LotLimitExceeded {
+            node: Some(node), ..
+        } = &self.error_type
+        {
+            write!(f, " for item {}", node.item_id.0)?;
+        }
         if self.backtrace.status() == BacktraceStatus::Captured {
             write!(f, "\n{}", self.backtrace)?;
         }

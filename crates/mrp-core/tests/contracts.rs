@@ -36,7 +36,7 @@ fn snapshot_preserves_units_reservations_and_existing_job_timing() -> serde_json
             "item_id": "pump", "site_location_id": "mill", "planning_method": "mrp",
             "phantom": false, "pool_isolated": true, "requires_engineering_def": false,
             "gr_processing_days": 1, "lot_sizing_rule": "poq", "fixed_order_qty": null,
-            "period_order_days": 5, "safety_stock_qty": "2.500001", "safety_stock_policy": "soft",
+            "period_order_days": 5, "combine_days": 2, "safety_stock_qty": "2.500001", "safety_stock_policy": "soft",
             "reorder_point_qty": null, "max_stock_qty": null, "planning_time_fence_days": 2,
             "reschedule_in_dampener_days": 3, "reschedule_out_dampener_days": 4,
             "forecast_consume_back_days": 7, "forecast_consume_fwd_days": 6

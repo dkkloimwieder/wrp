@@ -884,3 +884,21 @@ async fn row_167_phantom_forecast_outside_the_consumption_window_skips_unit_vali
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_group_includes_sales_across_the_display_boundary(pool: PgPool) -> TestResult {
+    let f = receiving(&pool, 127).await?;
+    let item = f.item("gear").await?;
+    f.buy(item, 0).await?;
+    sqlx::query("UPDATE item_planning_policy SET combine_days = 3 WHERE item_id = $1")
+        .bind(item)
+        .execute(&pool)
+        .await?;
+    let so = f.sales_order("so").await?;
+    f.sales_line(so, 1, item, 1, 0, 7).await?;
+    f.sales_line(so, 2, item, 2, 0, 9).await?;
+    let result = compare_plans(&pool, 9).await?;
+    assert_eq!(result.planned_orders.len(), 1);
+    assert_eq!(result.planned_orders[0].quantity, 3.into());
+    Ok(())
+}

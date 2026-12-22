@@ -169,11 +169,16 @@ pub(super) fn calculate(
                     }),
                 });
             }
-            // A POQ lot starting at t sees demand through t + W - 1, in calendar days.
-            // Carry both bounds forward so parent releases can fill that window.
-            if policy.lot_sizing_rule == LotSizingRule::Poq
-                && let Some(days) = policy.period_order_days
-            {
+            // The group and the POQ window start together. Cover the longer one.
+            let days = match policy.lot_sizing_rule {
+                LotSizingRule::Poq => policy
+                    .period_order_days
+                    .unwrap_or_default()
+                    .max(policy.combine_days),
+                LotSizingRule::L4l if policy.mrp_enabled() => policy.combine_days,
+                _ => 0,
+            };
+            if days > 1 {
                 let extra = Days::new(days.saturating_sub(1).into());
                 end.at_boundary_date = end
                     .at_boundary_date

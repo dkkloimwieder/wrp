@@ -309,6 +309,11 @@ async fn swapping_firm_ids_keeps_each_assembly_and_its_component_on_schedule(
         let assembly = f.work_order(name, product, 1, 0, 1, 2).await?;
         f.work_order_input(assembly, 1, part, 1, 0, 0).await?;
     }
+    // The swap needs two separate component orders on one day.
+    sqlx::query("UPDATE item_planning_policy SET combine_days = 0 WHERE item_id = $1")
+        .bind(part)
+        .execute(&pool)
+        .await?;
     let mrp = wamn_mrp::run(
         &pool,
         &wamn_mrp::RunOptions {

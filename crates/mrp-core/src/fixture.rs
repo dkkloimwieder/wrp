@@ -31,6 +31,8 @@ use crate::{
 
 mod normalize;
 #[doc(inline)]
+pub use crate::net::group_cutoffs;
+#[doc(inline)]
 pub use normalize::{NormalizedResult, normalize};
 
 /// Returns Day 0 plus the signed number of calendar days.
@@ -147,6 +149,7 @@ impl SnapshotBuilder {
             lot_sizing_rule: LotSizingRule::L4l,
             fixed_order_qty: None,
             period_order_days: None,
+            combine_days: 1,
             safety_stock_qty: Decimal::ZERO,
             safety_stock_policy: SafetyStockPolicy::Soft,
             reorder_point_qty: None,

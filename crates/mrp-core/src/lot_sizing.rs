@@ -69,6 +69,13 @@ impl LotBounds {
         self.upper
     }
 
+    /// Check the split limit without building the lots.
+    pub(crate) fn fits_split(&self, quantity: Decimal) -> bool {
+        self.upper
+            .and_then(|cap| cap.checked_mul(Decimal::from(MAX_LOTS_PER_SPLIT)))
+            .is_none_or(|limit| quantity <= limit)
+    }
+
     /// Repeat the legal split of one fixed quantity until it covers the shortage.
     pub(crate) fn split_fixed(
         &self,

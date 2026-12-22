@@ -3654,6 +3654,9 @@
       "import_item_planning_policy": {
         "additionalProperties": false,
         "properties": {
+          "combine_days": {
+            "type": "integer"
+          },
           "fixed_order_qty": {
             "description": "Use a decimal string to preserve precision.",
             "type": [
@@ -6497,6 +6500,9 @@
       "item_planning_policy": {
         "additionalProperties": false,
         "properties": {
+          "combine_days": {
+            "type": "integer"
+          },
           "fixed_order_qty": {
             "description": "Decimal without trailing fractional zeros.",
             "type": [
@@ -6589,6 +6595,7 @@
           }
         },
         "required": [
+          "combine_days",
           "fixed_order_qty",
           "forecast_consume_back_days",
           "forecast_consume_fwd_days",

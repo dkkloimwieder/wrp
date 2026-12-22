@@ -182,6 +182,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0002_wamn_mrp.sql` creates the MRP tables and protects the output of finished runs.
 - `migrations/0003_sched_base_standin.sql` adds the base catalog stand-ins for employees, equipment and production executions.
 - `migrations/0004_wamn_sched.sql` creates the scheduling tables for resources, runs and results. It protects the output of finished runs.
+- `migrations/0005_combine_days.sql` adds `combine_days` to the planning policy.
 
 ### Scheduling milestone 3
 
