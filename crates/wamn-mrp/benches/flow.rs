@@ -2,7 +2,7 @@
 
 use std::env;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use uuid::Uuid;
@@ -16,6 +16,16 @@ async fn main() -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     ensure!(families > 0, "MRP_BENCH_FAMILIES must be positive");
+    let selection = match env::var("MRP_BENCH_WORKLOAD") {
+        Ok(value) => value,
+        Err(env::VarError::NotPresent) => "pipeline".into(),
+        Err(error) => return Err(error.into()),
+    };
+    let workload = match selection.as_str() {
+        "pipeline" => flow::Workload::Pipeline,
+        "mixed" => flow::Workload::Mixed,
+        _ => bail!("Invalid MRP_BENCH_WORKLOAD {selection:?}, expected pipeline or mixed"),
+    };
     let server: PgConnectOptions = env::var("DATABASE_URL")
         .context("Set DATABASE_URL")?
         .parse()?;
@@ -25,10 +35,16 @@ async fn main() -> Result<()> {
     sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}")))
         .execute(&mut admin)
         .await?;
-    println!("database={name} families={families}");
+    println!("database={name} families={families} workload={selection}");
 
     // Join before propagating errors so the database is dropped even after a panic.
-    let result = tokio::spawn(benchmark(server.database(&name), name.clone(), families)).await;
+    let result = tokio::spawn(benchmark(
+        server.database(&name),
+        name.clone(),
+        families,
+        workload,
+    ))
+    .await;
     sqlx::query(AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)")))
         .execute(&mut admin)
         .await
@@ -36,7 +52,12 @@ async fn main() -> Result<()> {
     result?
 }
 
-async fn benchmark(connection: PgConnectOptions, name: String, families: i32) -> Result<()> {
+async fn benchmark(
+    connection: PgConnectOptions,
+    name: String,
+    families: i32,
+    workload: flow::Workload,
+) -> Result<()> {
     let pool = PgPool::connect_with(connection).await?;
     let actual: String = sqlx::query_scalar("SELECT current_database()")
         .fetch_one(&pool)
@@ -46,7 +67,7 @@ async fn benchmark(connection: PgConnectOptions, name: String, families: i32) ->
         "Expected scratch database {name}, got {actual}"
     );
     migrate(&pool).await?;
-    let report = flow::run(&pool, families).await?;
+    let report = flow::run(&pool, families, workload).await?;
     println!("{}", report.details);
     pool.close().await;
     ensure!(report.passed, "Flow checks failed");

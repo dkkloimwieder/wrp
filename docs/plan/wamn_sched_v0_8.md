@@ -75,6 +75,11 @@ into UTC [start_at, end_at) intervals      SchedError>
 
    * **`On`.** An operation must wait for `external_material_ready_at` and satisfy all precedence edges. An operation with `MaterialStatus::UnknownBlocked` stays unscheduled. The reason is `MaterialUnavailable` unless a direct predecessor is unscheduled. Then the reason is `PredecessorUnscheduled`. Successors also stay unscheduled with `PredecessorUnscheduled`.
 
+   * **No MRP run.** With `material_mode = 'on'` and no `mrp_run_id`, the extractor adds one warning to `Extracted.warnings`.
+     The warning explains that the run skips the material check because it has no MRP run.
+     This applies to authoritative runs and simulations. The warning does not change the schedule.
+     With `material_mode = 'off'` or an MRP run, the extractor omits this warning.
+
    * **Work order inputs.** MRP and scheduling use the same calculation for the remaining quantity on an open input line with an item. Lines without an item, such as labor, require no material. MRP checks the ratio on every open input line. Scheduling checks it only on operations the extractor keeps (§2, point 10).
 
      Compute `gross = expected_quantity × (1 + scrap_allowance_rate)` in the line unit. If `consumed_quantity` reaches or exceeds `gross`, the input is used up. Otherwise convert the balance to the base unit and round half-up once to six decimal places.
@@ -604,6 +609,9 @@ Canonical output ordering:
 
    * A `ResourceGroup` that lists one member twice is rejected (`SchedError::is_duplicate_key`).
 
+   * Each member must belong to the site of its group. In both capacity modes, `validate.rs` rejects a member from another site (`SchedError::is_invalid_snapshot`).
+     This configuration error always stops the run. The error names the group and resource for the first mismatch in durable key order.
+
    * **Checks in Finite mode:** `Direction::Backward`, `PriorityPolicy::SetupAwareDueDate` and a `setup_matrix` with rows are `SchedError::is_unsupported_feature`. Infinite mode ignores the policy and the matrix.
 
    * **Order of the checks:** capacity mode, horizon, keys, time ranges, resources and groups, `line_number` of operations, operations in canonical order, references of explicit edges, routing lag arithmetic, cycles. Inside one operation: run duration, requirement structure, milestone support, the selector reference. The first failed check decides the error.
@@ -822,6 +830,7 @@ CREATE TABLE sched_resource (
     efficiency_factor numeric(7, 4) NOT NULL DEFAULT 1.0000 CHECK (efficiency_factor > 0),
     active            boolean NOT NULL DEFAULT true,
     FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
+    UNIQUE (id, site_location_id),
     UNIQUE (site_location_id, code),
     CHECK (
         (resource_type = 'work_center' AND work_center_id IS NOT NULL AND equipment_id IS NULL AND employee_id IS NULL) OR
@@ -841,13 +850,17 @@ CREATE TABLE sched_resource_group (
     code             text NOT NULL,
     name             text NOT NULL,
     FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
+    UNIQUE (id, site_location_id),
     UNIQUE (site_location_id, code)
 );
 CREATE UNIQUE INDEX sched_resource_group_wc_uq ON sched_resource_group (work_center_id) WHERE work_center_id IS NOT NULL;
 
 CREATE TABLE sched_resource_group_member (
-    group_id    uuid NOT NULL REFERENCES sched_resource_group(id),
-    resource_id uuid NOT NULL REFERENCES sched_resource(id),
+    group_id         uuid NOT NULL,
+    resource_id      uuid NOT NULL,
+    site_location_id uuid NOT NULL,
+    FOREIGN KEY (group_id, site_location_id) REFERENCES sched_resource_group(id, site_location_id),
+    FOREIGN KEY (resource_id, site_location_id) REFERENCES sched_resource(id, site_location_id),
     PRIMARY KEY (group_id, resource_id)
 );
 

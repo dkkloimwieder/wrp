@@ -38,6 +38,10 @@ For eligible stock, keep reservations in `hard_inventory` by inventory ID. Do no
 Keep the planning constraints from migration 0002. Planning records require actual sites, including both ends of transfers.
 Planned orders and firm planned orders must match their order type using their own frozen fields.
 Later source edits cannot change those fields.
+Keep the unique key `(id, item_id, site_location_id)` on `item_source`.
+In `mrp_planned_order` and `mrp_firm_planned_order`, reference this key with `(item_source_id, item_id, site_location_id)`.
+An order prevents a change to the item or site of its source.
+
 Keep `item_source.priority` as `integer NOT NULL DEFAULT 1 CHECK (priority >= 1)`.
 Use 1 for existing rows. Lower numbers mean higher preference. Convert `effective_at`
 and `expiration_at` to dates in the planning time zone. Both days count. Allow gaps,
@@ -47,6 +51,11 @@ Attach each work center to one or more shift calendars. Work centers can share a
 MRP combines weekly windows across active calendars and counts overlaps once.
 It ignores shift exceptions and daylight saving changes for this estimate.
 The scheduler still uses each resource's own `sched_resource.shift_calendar_id` and its exceptions.
+
+Keep the unique key `(id, site_location_id)` on both `sched_resource_group` and `sched_resource`.
+Each `sched_resource_group_member` row must include the common `site_location_id` of the group and resource.
+Use `(group_id, site_location_id)` to reference the group and `(resource_id, site_location_id)` to reference the resource.
+Keep `(group_id, resource_id)` as the primary key.
 
 For a make source, supply `bom_operation.setup_time` in seconds and `run_rate` in base units per hour.
 An empty setup time means zero. If all active operations have rates, each work center needs positive weekly working time.
@@ -66,6 +75,10 @@ Attribute cumulative fulfillment once to closed releases, then open releases, th
 At adoption, the WAMN fulfillment command must preserve or retire hard reservations in the same transaction.
 
 `post_build` records actual input consumption and good output independently. It moves output reservations to the new stock and rejects reservations above remaining input demand.
+Check each withdrawal, including reserved stock. Stock without a lot needs no lot check.
+For stock with a lot, require `lot_status.active`. A lot can have no expiry date.
+If `lot.expiration_at` has a value, convert it and `completed_at` to local dates in `system_setting.timezone`.
+The build must finish before the expiry date. A failed lot check returns the insufficient stock error and the build posts nothing.
 
 Use WAMN posting transactions for inventory history, business line links, reversals and transfer receipts.
 Make sure that allocations match item, site and pool and fit both remaining supply and remaining demand.

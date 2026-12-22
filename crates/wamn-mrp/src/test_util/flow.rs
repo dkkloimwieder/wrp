@@ -15,6 +15,15 @@ use crate::{
     firm_planned_order,
 };
 
+/// Input data for the two plans.
+#[derive(Debug, Clone, Copy)]
+pub enum Workload {
+    /// Use the pipeline benchmark data unchanged.
+    Pipeline,
+    /// Vary vendor sources, lot limits and planning policies by family.
+    Mixed,
+}
+
 /// Measurements and all check results, including examples of failures.
 #[derive(Debug)]
 pub struct Report {
@@ -50,8 +59,8 @@ pub struct Case {
     example: String,
 }
 
-/// Loads the pipeline workload into an empty migrated database and checks conversion.
-pub async fn run(pool: &PgPool, families: i32) -> Result<Report, Error> {
+/// Loads the selected workload into an empty migrated database and checks conversion.
+pub async fn run(pool: &PgPool, families: i32, workload: Workload) -> Result<Report, Error> {
     if families <= 0 {
         return Err(error::flow("Expected a positive family count"));
     }
@@ -72,6 +81,11 @@ pub async fn run(pool: &PgPool, families: i32) -> Result<Report, Error> {
     sqlx::raw_sql(include_str!("../../benches/pipeline.sql"))
         .execute(&mut *tx)
         .await?;
+    if let Workload::Mixed = workload {
+        sqlx::raw_sql(include_str!("../../benches/flow_mixed.sql"))
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     sqlx::query("ANALYZE").execute(pool).await?;
 

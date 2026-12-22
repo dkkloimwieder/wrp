@@ -53,6 +53,8 @@ Build in-memory PlanningSnapshot     -> Result<PlanningResult,            Assign
    Firming keeps the planning and operational records separate. Under the control lock, the engine
    claims `origin_planned_order_id` once and copies the run's derived `mrp_requirement` rows into
    frozen lines. It copies only the leaves of a phantom and never expands the live BOM again.
+   A planned order or firm planned order fixes the item and site of its source.
+   The source can still change its vendor, dates, priority, lot limits and active status.
    Conversion locks the `mrp_planning_control` row first, then the firm planned order.
    It creates the operational PO, WO or TO once and changes the status from `firmed` to `converted`.
 2. **Stock Ownership & Hard Allocation (`demand_pool` + `allocation_line`):** Every individual `inventory` row, `inv_trx_line` (`src_demand_pool_id?` / `dst_demand_pool_id?`), and order line carries `demand_pool_id` (single seeded `'common'` pool in POC). Active, unexpired `allocation_line` rows are pre-matched before soft netting. Posting must preserve active reservations.
@@ -206,6 +208,7 @@ CREATE TABLE item_source (
     order_multiple       numeric(18, 6) CHECK (order_multiple IS NULL OR order_multiple > 0),
     active               boolean NOT NULL DEFAULT true,
 
+    UNIQUE (id, item_id, site_location_id),
     CHECK (expiration_at IS NULL OR effective_at IS NULL OR expiration_at >= effective_at),
     CHECK (source_type <> 'buy'      OR (vendor_id IS NOT NULL AND src_site_location_id IS NULL AND bom_id IS NULL AND bom_revision_id IS NULL)),
     CHECK (source_type <> 'transfer' OR (src_site_location_id IS NOT NULL AND src_site_location_id <> site_location_id AND vendor_id IS NULL AND bom_id IS NULL AND bom_revision_id IS NULL)),
@@ -253,7 +256,7 @@ CREATE TABLE mrp_firm_planned_order (
     item_id                 uuid NOT NULL REFERENCES item(id),
     site_location_id        uuid NOT NULL,
     demand_pool_id          uuid NOT NULL REFERENCES demand_pool(id),
-    item_source_id          uuid NOT NULL REFERENCES item_source(id),
+    item_source_id          uuid NOT NULL,
     order_type              text NOT NULL CHECK (order_type IN ('purchase', 'work', 'transfer')),
     intercompany            boolean NOT NULL DEFAULT false,
     vendor_id               uuid REFERENCES vendor(id),
@@ -279,6 +282,8 @@ CREATE TABLE mrp_firm_planned_order (
         FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
     CONSTRAINT mrp_firm_planned_order_src_site_fk
         FOREIGN KEY (src_site_location_id, src_site_location_id) REFERENCES location(id, site_location_id),
+    CONSTRAINT mrp_firm_planned_order_source_fk
+        FOREIGN KEY (item_source_id, item_id, site_location_id) REFERENCES item_source(id, item_id, site_location_id),
     -- Later changes to the source cannot change the frozen route.
     -- A work order already has a selected BOM revision.
     CONSTRAINT mrp_firm_planned_order_type_fields_check CHECK (
@@ -362,7 +367,7 @@ CREATE TABLE mrp_planned_order (
     item_id                  uuid NOT NULL REFERENCES item(id),
     site_location_id         uuid NOT NULL,
     demand_pool_id           uuid NOT NULL REFERENCES demand_pool(id),
-    item_source_id           uuid NOT NULL REFERENCES item_source(id),
+    item_source_id           uuid NOT NULL,
     order_type               text NOT NULL CHECK (order_type IN ('purchase', 'work', 'transfer')),
     intercompany             boolean NOT NULL DEFAULT false,
     vendor_id                uuid REFERENCES vendor(id),
@@ -384,6 +389,8 @@ CREATE TABLE mrp_planned_order (
         FOREIGN KEY (site_location_id, site_location_id) REFERENCES location(id, site_location_id),
     CONSTRAINT mrp_planned_order_src_site_fk
         FOREIGN KEY (src_site_location_id, src_site_location_id) REFERENCES location(id, site_location_id),
+    CONSTRAINT mrp_planned_order_source_fk
+        FOREIGN KEY (item_source_id, item_id, site_location_id) REFERENCES item_source(id, item_id, site_location_id),
     -- Later changes to the source cannot change the frozen route.
     -- A work order already has a selected BOM revision.
     CONSTRAINT mrp_planned_order_type_fields_check CHECK (
@@ -879,9 +886,11 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
      Demand is 2 units on D8 and 3 on D12. The five-day POQ window starts on D8.
      B can deliver on D12, so the cutoff for the second need is D12. A arrives on D15.
      Stop before D12. Order 2 from A for D15 and 3 from B for D12, for a total of 5.
-   * **Known limit.** A make source can take longer for larger quantities.
-     A small lot for a later need can arrive first. An earlier, larger need can take that lot.
-     The next run can then plan the small lot again.
+   * **Known limit.** A lot for a later need can arrive before the lot for an earlier need.
+     A make source can finish a small lot before a larger lot. A faster buy source can become valid between the two needs.
+     After conversion, the next run can assign the faster receipt to the earlier need and order again for the later need.
+     In the example above, the D8 need takes 2 units from B's D12 receipt.
+     Only 1 unit remains for D12. A's D15 receipt misses the D12 cutoff, so the planner orders 2 more units from B for D12.
    * Schedule each new make lot with its own quantity, including ROP and safety stock lots.
      Lots for one need can have different release and availability dates.
      Assign the new lots through the latest new availability date until they cover the full shortage.

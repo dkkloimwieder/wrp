@@ -533,18 +533,42 @@ Shared across runs: mrp_planning_control=1 mrp_firm_planned_order=0 mrp_firm_pla
 ### Flow from sales demand to converted orders
 
 The flow benchmark checks how MRP uses converted orders as supply.
-It uses the same workload as the pipeline benchmark, with 500 product families by default.
+By default, it uses the pipeline workload with 500 product families.
 
 ```bash
 DATABASE_URL=postgres://wamn:wamn@127.0.0.1:55432/wamn cargo bench -p wamn-mrp --bench flow --features test-util
 ```
+
+Set `MRP_BENCH_WORKLOAD=mixed` before the command to select the second workload.
+Use `MRP_BENCH_WORKLOAD=pipeline` for the default. The benchmark rejects other values.
+In the mixed workload, each make lot contains 2 to 9 units and takes two working days.
+The family number `n` determines the rule for material at the depot. Both vendors use the same calendar.
+
+| `n % 4` | Depot material |
+|---|---|
+| 0 | The first vendor has priority 1 and a five-day lead time. The second has priority 2 and a two-day lead time. |
+| 1 | The vendor changes on day 40. Both vendors take five days. The second requires at least 6 units in multiples of 2. |
+| 2 | The depot uses period order quantity (POQ) with a seven-day period. Each purchase lot contains 10 to 20 units. |
+| 3 | The depot uses the same sources as group 0 and a three-day planning time fence. |
+
+With 500 families, run 1 of the mixed workload plans 17,321 purchases, 13,930 transfers and 13,430 work orders.
+Run 2 plans no new orders. All six checks pass. The two runs give these messages.
+
+| Message in the mixed workload | Run 1 | Run 2 |
+|---|---:|---:|
+| `late_component` | 4,594 | 4,594 |
+| `past_due_release` | 3,702 | 0 |
+| `reschedule_in` | 429 | 4,537 |
+| `reschedule_out` | 482 | 1,393 |
+
+The benchmark does these steps for both workloads.
 
 1. Load the workload in a scratch database. Run MRP and publish the authoritative plan (run 1).
 2. Call `firm_planned_order` for every planned order from run 1 in ID order. Do not run MRP between calls.
 3. Call `convert_firm_planned_order` for every firm planned order in ID order.
 4. Run MRP again with the same `snapshot_at` and horizon. Publish the authoritative plan (run 2).
 
-The following results come from one benchmark with 500 families on 2026-12-21 at commit `0af3d85`.
+The following results come from the pipeline workload with 500 families on 2026-12-21 at commit `0af3d85`.
 The machine is the same as for the pipeline benchmark. The benchmark used `rustc 1.97.0 (2d8144b78 2026-07-07)` from `rust-toolchain.toml`.
 No other build or database work ran on the machine during the benchmark.
 
@@ -562,7 +586,8 @@ Purchase date advice uses days when both the vendor and the receiving site work.
 The planner breaks ties by lot sequence for new orders and by creation time for existing orders.
 In this benchmark, firming and conversion preserve the tie order.
 
-The integration test in [tests/flow.rs](crates/wamn-mrp/tests/flow.rs) runs the same flow with 3 families and requires all six checks to pass.
+The integration tests in [tests/flow.rs](crates/wamn-mrp/tests/flow.rs) run the pipeline workload with 3 families and the mixed workload with 4.
+Both tests require all six checks to pass.
 
 | Message (`action_type`) | Run 1 | Run 2 |
 |---|---:|---:|
@@ -746,8 +771,13 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 - Scrap exhaustion. An order calls for 10 outputs and 11 gross input units. After the plant builds 5 outputs and consumes all 11 input units, the remaining 5 outputs show zero input demand. If the job needs more material, record it on the work order.
 - The lot splitter rejects more than 10,000 lots per split.
 - POQ refill sizing counts free stock on the check day. It misses the loss of unused units when a lot expires later in the window.
-- When make lead time grows with quantity, an earlier, larger need can take a small lot for a later need.
-  The next run can plan that small lot again.
+- A lot for a later need can arrive first. A make source can finish a small lot before a larger lot.
+  A faster buy source can also become valid between two needs.
+  The planner then orders from the slower source for the earlier need and from the faster source for the later need.
+  After conversion, the next run can assign the faster receipt to the earlier need and order again for the later need.
+- At an exact rounding tie, lead time estimates for a planned lot and an existing work order can differ by one day.
+  At 1,500 units per hour and 8 hours per day, a planned lot of 12,000.000006 units takes 1 day.
+  The work order takes 2 days. Both estimates give 1 day for 12,000.000005 units and 2 days for 12,000.000007 units.
 - Extreme conversion rates. A whole reservation can convert exactly even though one part cannot. If either part needs rounding, the posting names the allocation line and rolls back. For example, a rate of `1.0000000000000000000000000001` prevents a withdrawal of `0.1` base units from one reserved unit.
 - Decimal limits in the stand-in postings. Both the quantity and the rate determine how many digits the product needs. A large quantity times a rate with eleven decimal places can exceed the precision of `rust_decimal`. For example, `999999999999.999999 * 0.99999999999 = 999999999989.99999900000000001`. The posting rejects this inexact conversion. An intermediate balance can exceed the limit despite a representable total. The order of withdrawals can affect success, and a later extraction can reject a posted balance. WAMN replaces the stand-in postings.
 - PostgreSQL rounds excess fractional digits on assignment to `numeric(18, 6)`. Before writing, the persistence layer of `wamn-mrp` rejects any planning result with a quantity that the type cannot store exactly.
