@@ -4,8 +4,8 @@
 # scripts/render-plan.sh [--run ID] [--out FILE]
 #   Renders the latest published run, or run ID, of the database in DATABASE_URL.
 # scripts/render-plan.sh --workload N [--out FILE]
-#   Creates the scratch database mrp_render_N on the same server, loads the benchmark
-#   workload with N product families, runs MRP and renders that run.
+#   Loads N product families into a unique scratch database on the same server,
+#   runs MRP, renders that run and drops the database on exit.
 #
 # DATABASE_URL defaults to the URL in .env.example. The page needs no server.
 set -euo pipefail
@@ -29,9 +29,31 @@ done
 
 if [[ -n $families ]]; then
   [[ $families =~ ^[1-9][0-9]*$ ]] || { echo "--workload needs a positive number" >&2; exit 2; }
-  name="mrp_render_$families"
-  psql "$url" -v ON_ERROR_STOP=1 -qc "DROP DATABASE IF EXISTS $name WITH (FORCE)" -c "CREATE DATABASE $name"
-  url="${url%/*}/$name"
+  # Keep the authority and query intact, including slashes in parameter values.
+  [[ $url =~ ^(postgres(ql)?://[^/?]*)(/[^?]*)?(\?.*)?$ ]] || { echo "Invalid PostgreSQL URL" >&2; exit 2; }
+  server=${BASH_REMATCH[1]}
+  query=${BASH_REMATCH[4]}
+  admin="$server/postgres$query"
+  name=$(psql "$admin" -XqAt -v ON_ERROR_STOP=1 -c "SELECT 'mrp_render_' || replace(uuidv7()::text, '-', '')")
+  url="$server/$name$query"
+
+  # Defer interrupts until CREATE returns and we know whether to drop the database.
+  interrupted=0
+  trap 'interrupted=130' INT
+  trap 'interrupted=143' TERM
+  trap 'interrupted=129' HUP
+  (trap '' INT TERM HUP; psql "$admin" -Xq -v ON_ERROR_STOP=1 -c "CREATE DATABASE $name")
+  trap 'psql "$admin" -Xq -v ON_ERROR_STOP=1 -c "DROP DATABASE $name WITH (FORCE)"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  ((interrupted == 0)) || exit "$interrupted"
+
+  actual=$(psql "$url" -XqAt -v ON_ERROR_STOP=1 -c "SELECT current_database()")
+  if [[ $actual != "$name" ]]; then
+    echo "Expected scratch database $name, got $actual" >&2
+    exit 1
+  fi
   wamn() { cargo run -q --manifest-path "$root/Cargo.toml" -p wamn-mrp --bin wamn-mrp -- --database-url "$url" "$@"; }
   wamn migrate
   {
@@ -40,7 +62,7 @@ if [[ -n $families ]]; then
     echo "  SELECT generate_series(1, $families)::int AS n, '2026-01-05'::date AS day0;"
     cat "$root/crates/wamn-mrp/benches/pipeline.sql"
     echo "COMMIT;"
-  } | psql "$url" -v ON_ERROR_STOP=1 -q
+  } | psql "$url" -X -v ON_ERROR_STOP=1 -q
   wamn run --snapshot-at 2026-01-05T00:00:00Z
   out=${out:-"$root/target/mrp-plan-$families.html"}
 fi
@@ -54,7 +76,7 @@ fi
 mkdir -p "$(dirname "$out")"
 {
   sed '/^__DATA__$/,$d' "$dir/template.html"
-  printf '%s\n' "$data"
+  printf '%s\n' "$data" | sed 's/</\\u003c/g'
   sed '1,/^__DATA__$/d' "$dir/template.html"
 } > "$out"
 echo "$out"

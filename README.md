@@ -606,12 +606,12 @@ A dashed bar marked “date unknown” means the planner cannot tell when the su
 Curves connect each supply to the order or demand that it covers. Click a bar or a diamond to show only its supply chain.
 
 ```bash
-scripts/render-plan.sh --workload 3            # new database mrp_render_3, then target/mrp-plan-3.html
+scripts/render-plan.sh --workload 3            # temporary database, then target/mrp-plan-3.html
 scripts/render-plan.sh                         # latest published run in DATABASE_URL, then target/mrp-plan.html
 scripts/render-plan.sh --run <run id> --out plan.html
 ```
 
-With `--workload N`, the script drops and creates the database `mrp_render_N`, loads the benchmark workload with N product families and runs MRP.
+With `--workload N`, the script creates a unique scratch database, loads the benchmark workload with N product families, runs MRP and drops the database on exit.
 Keep N small. The page shows every order, and 500 families give about 48,000 bars.
 
 ## Decisions and defaults

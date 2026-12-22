@@ -48,8 +48,9 @@ for (const s of D.supplies) {
   const pegs = pegsBySupply.get(s.id) || [];
   let n = nodeOfPlanned.get(s.planned);
   if (!n) {
-    const dates = pegs.map(g => g.avail).filter(Boolean).map(day);
-    const d = dates.length ? Math.min(...dates) : t0;
+    let earliest = Infinity;
+    for (const g of pegs) if (g.avail) earliest = Math.min(earliest, day(g.avail));
+    const d = earliest === Infinity ? t0 : earliest;
     n = {kind: 'existing', s, row: s.item + ' @ ' + s.site, a: d, b: d};
     nodes.push(n);
   }
@@ -78,8 +79,12 @@ for (const row of rows) {
   for (const n of list) { const end = Math.max(n.b ?? Infinity, n.proj || 0) + 0.6; let k = ends.findIndex(e => e <= n.a); if (k < 0) { k = ends.length; ends.push(0); } ends[k] = end; n.lane = k; }
   lanes[row] = Math.max(1, ends.length);
 }
-const allDays = nodes.flatMap(n => [n.a, n.b ?? n.a, n.proj ?? n.a]);
-const d0 = Math.min(...allDays, t0) - 2, d1 = Math.max(...allDays, t0) + 3;
+let first = t0, last = t0;
+for (const n of nodes) {
+  first = Math.min(first, n.a, n.b ?? n.a, n.proj ?? n.a);
+  last = Math.max(last, n.a, n.b ?? n.a, n.proj ?? n.a);
+}
+const d0 = first - 2, d1 = last + 3;
 const LH = 9, PAD = 8, NAMEW = 120, HEAD = 34;
 const ns = 'http://www.w3.org/2000/svg';
 const el = (tag, attrs, parent) => { const e = document.createElementNS(ns, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); parent && parent.appendChild(e); return e; };
