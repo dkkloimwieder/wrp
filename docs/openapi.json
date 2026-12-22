@@ -11676,6 +11676,15 @@
               "schema": {
                 "additionalProperties": false,
                 "properties": {
+                  "days_per_level": {
+                    "default": 0,
+                    "description": "Extra calendar days per BOM level, using the depth from min_levels.",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
                   "forecast_percent": {
                     "default": 100,
                     "description": "Percentage of average weekly sales. Round up to whole units.",
@@ -11687,7 +11696,7 @@
                   },
                   "forecast_weeks": {
                     "default": 12,
-                    "description": "Weeks from the first Monday on or after start_date. Zero skips forecasts.",
+                    "description": "Weeks from the first Monday on or after the start of each item's sales span. Zero skips forecasts.",
                     "minimum": 0,
                     "type": [
                       "integer",
@@ -11717,6 +11726,15 @@
                     "description": "Maximum units per line.",
                     "maximum": 999999999999,
                     "minimum": 1,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "min_days": {
+                    "default": 0,
+                    "description": "Calendar days to wait after start_date for every item.",
+                    "minimum": 0,
                     "type": [
                       "integer",
                       "null"
@@ -11759,7 +11777,7 @@
                   },
                   "sales_days": {
                     "default": 60,
-                    "description": "Calendar days in the sales span.",
+                    "description": "Calendar days in each item's sales span. The span starts on start_date plus min_days plus days_per_level times the item's BOM depth. Each line falls on a working day.",
                     "minimum": 1,
                     "type": [
                       "integer",

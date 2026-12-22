@@ -1,6 +1,6 @@
 //! Generate an import document from a single catalog snapshot.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use axum::{
     extract::State,
@@ -27,6 +27,8 @@ const MAX_QTY: u64 = 999_999_999_999;
 pub(crate) struct Request {
     site: String,
     start_date: Option<NaiveDate>,
+    min_days: Option<Value>,
+    days_per_level: Option<Value>,
     sales_days: Option<Number>,
     orders: Option<Number>,
     lines_per_order: Option<Number>,
@@ -43,6 +45,13 @@ pub(crate) struct Request {
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::new(StatusCode::UNPROCESSABLE_ENTITY, message)
+}
+
+fn delay(field: &str, value: Option<Value>) -> Result<u64, Error> {
+    value
+        .unwrap_or(Value::from(0))
+        .as_u64()
+        .ok_or_else(|| invalid(format!("{field} must be a whole number of 0 or more.")))
 }
 
 fn integer(
@@ -72,9 +81,15 @@ struct Site {
     start: NaiveDate,
 }
 
+struct Span {
+    working: Vec<DateTime<Utc>>,
+    mondays: BTreeSet<NaiveDate>,
+}
+
 async fn working_days(
     db: &mut PgConnection,
     site: &Site,
+    start: NaiveDate,
     days: i32,
 ) -> Result<Vec<DateTime<Utc>>, Error> {
     let dates = sqlx::query_scalar(
@@ -87,15 +102,26 @@ async fn working_days(
          ORDER BY d.day",
     )
     .bind(site.id)
-    .bind(site.start)
+    .bind(start)
     .bind(days)
     .bind(&site.timezone)
     .fetch_all(db)
     .await?;
-    if dates.is_empty() {
-        return Err(invalid("There are 0 working days in the sales span."));
-    }
     Ok(dates)
+}
+
+fn add_days(start: NaiveDate, days: u64, field: &str) -> Result<NaiveDate, Error> {
+    start
+        .checked_add_days(Days::new(days))
+        .filter(|date| date.year() <= 9999)
+        .ok_or_else(|| invalid(format!("{field} takes the date past year 9999.")))
+}
+
+fn forecast_dates(start: NaiveDate, weeks: u64) -> Result<BTreeSet<NaiveDate>, Error> {
+    let offset = u64::from(start.weekday().num_days_from_monday());
+    (0..weeks)
+        .map(|week| add_days(start, (7 - offset) % 7 + 7 * week, "forecast_weeks"))
+        .collect()
 }
 
 #[derive(Default)]
@@ -107,7 +133,7 @@ struct Part {
     unit: Option<String>,
 }
 
-type Item = (String, String);
+type Item = (String, String, u64);
 
 async fn candidates(
     db: &mut PgConnection,
@@ -115,7 +141,7 @@ async fn candidates(
     min_levels: u64,
 ) -> Result<(Vec<Item>, Vec<Item>), Error> {
     // As in MRP, a make source must resolve to exactly one revision.
-    // Here the interval is just the first day of sales.
+    // Check the BOM on start_date before applying any sales delays.
     // A site BOM can use an item even when its parent has no active source.
     let rows = sqlx::query_as::<_, (String, Option<String>, Option<String>, bool)>(
         "WITH revisions AS (
@@ -205,9 +231,9 @@ async fn candidates(
             && let Some(unit) = part.unit
         {
             if part.is_input {
-                components.push((number, unit));
+                components.push((number, unit, part.levels));
             } else {
-                finished.push((number, unit));
+                finished.push((number, unit, part.levels));
             }
         }
     }
@@ -277,6 +303,8 @@ pub(crate) async fn post(
     let count = integer("items", req.items, 5, 1, u64::MAX)?;
     let levels = integer("min_levels", req.min_levels, 1, 1, u64::MAX)?;
     let days = integer("sales_days", req.sales_days, 60, 1, u64::MAX)?;
+    let min_days = delay("min_days", req.min_days)?;
+    let days_per_level = delay("days_per_level", req.days_per_level)?;
     let weeks = integer("forecast_weeks", req.forecast_weeks, 12, 0, u64::MAX)?;
     let percent = integer("forecast_percent", req.forecast_percent, 100, 0, u64::MAX)?;
     let max = integer("max_qty", req.max_qty, 200, 1, MAX_QTY)?;
@@ -341,12 +369,7 @@ pub(crate) async fn post(
             "Only {available} dates are available for sales_days."
         )));
     }
-    let dates = working_days(
-        &mut tx,
-        &site,
-        i32::try_from(days).map_err(Error::from_source)?,
-    )
-    .await?;
+    let earliest = add_days(site.start, min_days, "min_days")?;
     let customers: Vec<String> = sqlx::query_scalar(
         "SELECT c.number FROM customer c JOIN customer_status s ON s.id=c.status_id
          WHERE s.code='active' ORDER BY c.number",
@@ -377,19 +400,50 @@ pub(crate) async fn post(
     items.extend(components);
     items.truncate(count);
     items.shuffle(&mut rng);
+
+    let length = i32::try_from(days).map_err(Error::from_source)?;
+    let mut spans = BTreeMap::new();
+    let mut selected = Vec::with_capacity(count);
+    for (number, unit, depth) in items {
+        let extra = days_per_level
+            .checked_mul(depth)
+            .ok_or_else(|| invalid("days_per_level takes the date past year 9999."))?;
+        let first = add_days(earliest, extra, "days_per_level")?;
+        if let Entry::Vacant(entry) = spans.entry(first) {
+            add_days(first, days - 1, "sales_days")?;
+            let working = working_days(&mut tx, &site, first, length).await?;
+            if working.is_empty() {
+                return Err(invalid(format!(
+                    "The sales_days span for {number} has 0 working days."
+                )));
+            }
+            entry.insert(Span {
+                working,
+                mondays: forecast_dates(first, weeks)?,
+            });
+        }
+        selected.push((number, unit, first));
+    }
+    // Keep the original range. Changing it can change how many draws rand consumes.
+    let original_count = match spans.get(&site.start) {
+        Some(span) => span.working.len(),
+        None => working_days(&mut tx, &site, site.start, length)
+            .await?
+            .len(),
+    };
     let (mut old_orders, mut old_lines) = open_sales(&mut tx, &prefix).await?;
 
     let mut body = br#"{"sales_order":["#.to_vec();
     let mut details = br#"],"sales_order_line":["#.to_vec();
-    let mut totals = BTreeMap::<&str, (&str, u128)>::new();
+    let mut totals = BTreeMap::<&str, (&str, u128, &Span)>::new();
+    let orders = usize::try_from(orders).map_err(Error::from_source)?;
     let lines = usize::try_from(lines).map_err(Error::from_source)?;
     // The last order in the first pass can wrap back to the first item.
     let mut indices: Vec<_> = (0..count).chain(0..lines).collect();
     let mut offset = 0;
     for order in 1..=orders {
         let number = format!("{prefix}-{order}");
-        let date =
-            dates[rng.random_range(0..dates.len())].to_rfc3339_opts(SecondsFormat::Micros, true);
+        let draw = rng.random_range(0..original_count.max(1));
         let customer = &customers[rng.random_range(0..customers.len())];
         old_orders.remove(&number);
         append(
@@ -408,10 +462,22 @@ pub(crate) async fn post(
             indices[..count].partial_shuffle(&mut rng, lines).0
         };
         for (index, &item) in chosen.iter().enumerate() {
-            let (item, unit) = &items[item];
+            let (item, unit, first) = &selected[item];
+            let span = &spans[first];
+            // Rotate the draw so every day is reachable even in a longer list.
+            let day = if span.working.len() == original_count {
+                draw
+            } else {
+                (draw + order - 1) % span.working.len()
+            };
+            let date = span.working[day];
+            if date.year() > 9999 {
+                return Err(invalid("sales_days takes the UTC date past year 9999."));
+            }
+            let date = date.to_rfc3339_opts(SecondsFormat::Micros, true);
             let line = index + 1;
             let qty = rng.random_range(min..=max);
-            totals.entry(item).or_insert((unit, 0)).1 += u128::from(qty);
+            totals.entry(item).or_insert((unit, 0, span)).1 += u128::from(qty);
             let line_number = format!("{number}-{line}");
             old_lines.remove(&line_number);
             append(
@@ -434,16 +500,6 @@ pub(crate) async fn post(
     body.append(&mut details);
 
     if weeks > 0 {
-        let offset = u64::from(site.start.weekday().num_days_from_monday());
-        let mut mondays = BTreeSet::new();
-        for week in 0..weeks {
-            let day = site
-                .start
-                .checked_add_days(Days::new((7 - offset) % 7 + 7 * week))
-                .filter(|day| *day <= last)
-                .ok_or_else(|| invalid(format!("Only {week} forecast_weeks are available.")))?;
-            mondays.insert(day);
-        }
         let forecast = |item: &str, unit: &str, date: NaiveDate, quantity: &str| {
             json!({
                 "item": item, "site_location": req.site, "demand_pool": site.demand_pool,
@@ -451,9 +507,9 @@ pub(crate) async fn post(
             })
         };
         body.extend_from_slice(br#"],"demand_forecast":["#);
-        for (&item, &(unit, sales)) in &totals {
+        for (&item, &(unit, sales, span)) in &totals {
             let quantity = weekly(sales, days, percent)?;
-            for &day in &mondays {
+            for &day in &span.mondays {
                 append(&mut body, forecast(item, unit, day, &quantity))?;
             }
         }
@@ -470,7 +526,10 @@ pub(crate) async fn post(
         .fetch_all(&mut *tx)
         .await?;
         for (item, unit, day) in old {
-            if !totals.contains_key(item.as_str()) || !mondays.contains(&day) {
+            if totals
+                .get(item.as_str())
+                .is_none_or(|(_, _, span)| !span.mondays.contains(&day))
+            {
                 append(&mut body, forecast(&item, &unit, day, "0"))?;
             }
         }

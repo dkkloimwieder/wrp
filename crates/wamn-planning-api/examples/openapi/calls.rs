@@ -173,7 +173,24 @@ fn demand() -> Value {
         "prefix":{"type":["string","null"],"default":"DEMO"}
     });
     for (name, default, min, description) in [
-        ("sales_days", 60, 1, "Calendar days in the sales span."),
+        (
+            "min_days",
+            0,
+            0,
+            "Calendar days to wait after start_date for every item.",
+        ),
+        (
+            "days_per_level",
+            0,
+            0,
+            "Extra calendar days per BOM level, using the depth from min_levels.",
+        ),
+        (
+            "sales_days",
+            60,
+            1,
+            "Calendar days in each item's sales span. The span starts on start_date plus min_days plus days_per_level times the item's BOM depth. Each line falls on a working day.",
+        ),
         ("orders", 50, 1, "Sales orders to generate."),
         ("lines_per_order", 1, 1, "Distinct items per order."),
         (
@@ -199,7 +216,7 @@ fn demand() -> Value {
             "forecast_weeks",
             12,
             0,
-            "Weeks from the first Monday on or after start_date. Zero skips forecasts.",
+            "Weeks from the first Monday on or after the start of each item's sales span. Zero skips forecasts.",
         ),
         (
             "forecast_percent",

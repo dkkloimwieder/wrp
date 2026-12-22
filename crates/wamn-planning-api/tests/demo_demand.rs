@@ -540,3 +540,231 @@ async fn the_item_shortage_names_the_requested_bom_depth(pool: PgPool) -> Result
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn omitted_and_zero_delays_keep_the_original_response(pool: PgPool) -> Result<()> {
+    let mut data = demo()?;
+    data["demand_forecast"] = json!([]);
+    import(&pool, &data).await?;
+    let mut body = json!({"site":"PLANT","start_date":"2026-01-05","items":2,
+        "orders":1,"lines_per_order":2,"forecast_weeks":1,"seed":42});
+    let original = concat!(
+        r#"{"sales_order":[{"customer":"DEMO-C","number":"DEMO-1","site_location":"PLANT","status":"open","subsidiary":"DEMO","type":"standard"}],"#,
+        r#""sales_order_line":[{"demand_pool":"COMMON","item":"ROTOR","line_number":1,"number":"DEMO-1-1","ordered_quantity":"175","promised_at":"2026-02-05T15:00:00.000000Z","requested_at":"2026-02-05T15:00:00.000000Z","sales_order":"DEMO-1","status":"open","uom":"DEMO-EA"},"#,
+        r#"{"demand_pool":"COMMON","item":"PUMP","line_number":2,"number":"DEMO-1-2","ordered_quantity":"199","promised_at":"2026-02-05T15:00:00.000000Z","requested_at":"2026-02-05T15:00:00.000000Z","sales_order":"DEMO-1","status":"open","uom":"DEMO-EA"}],"#,
+        r#""demand_forecast":[{"bucket_date":"2026-01-05","demand_pool":"COMMON","item":"PUMP","quantity":"24","scenario":"baseline","site_location":"PLANT","uom":"DEMO-EA"},"#,
+        r#"{"bucket_date":"2026-01-05","demand_pool":"COMMON","item":"ROTOR","quantity":"21","scenario":"baseline","site_location":"PLANT","uom":"DEMO-EA"}]}"#,
+    );
+    assert_eq!(post(&pool, "/api/demo/demand", &body, 200).await?, original);
+    body["min_days"] = json!(0);
+    body["days_per_level"] = json!(0);
+    assert_eq!(post(&pool, "/api/demo/demand", &body, 200).await?, original);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn each_line_starts_after_its_own_bom_levels(pool: PgPool) -> Result<()> {
+    let mut data = demo()?;
+    data["calendar"][0]["workday_mask"] = json!(31);
+    data["calendar_exception"] = json!([
+        {"calendar":"DEMO-PLANT","exception_date":"2026-01-18","working_day":true}
+    ]);
+    import(&pool, &data).await?;
+    let doc = generate(
+        &pool,
+        &json!({"site":"PLANT","start_date":"2026-01-04",
+        "min_days":2,"days_per_level":6,"sales_days":1,
+        "items":2,"orders":1,"lines_per_order":2,"forecast_weeks":0}),
+    )
+    .await?;
+    let lines = rows(&doc, "sales_order_line")?;
+    assert_eq!(lines.len(), 2);
+    for (item, day) in [("ROTOR", "2026-01-12"), ("PUMP", "2026-01-18")] {
+        let line = lines.iter().find(|l| l["item"] == item).context("item")?;
+        assert_eq!(line["requested_at"], format!("{day}T15:00:00.000000Z"));
+        assert_eq!(line["promised_at"], line["requested_at"]);
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn delays_change_only_dates_and_keep_sales_on_working_days(pool: PgPool) -> Result<()> {
+    let mut data = demo()?;
+    add_rotor(&mut data, "SPARE")?;
+    let second = data["customer"][0].clone();
+    data["customer"]
+        .as_array_mut()
+        .context("customers")?
+        .push(second);
+    data["customer"][1]["number"] = json!("SECOND");
+    data["calendar"][0]["workday_mask"] = json!(31);
+    data["calendar_exception"] = json!([
+        {"calendar":"DEMO-PLANT","exception_date":"2026-01-13","working_day":false},
+        {"calendar":"DEMO-PLANT","exception_date":"2026-01-17","working_day":true}
+    ]);
+    data["demand_forecast"] = json!([]);
+    import(&pool, &data).await?;
+    wamn_mrp::set_planning_timezone(&pool, "America/New_York").await?;
+    let mut body = json!({"site":"PLANT","start_date":"2026-01-05","items":3,
+        "orders":40,"lines_per_order":2,"sales_days":5,"forecast_weeks":2,"seed":1});
+    let original = generate(&pool, &body).await?;
+    body["min_days"] = json!(1);
+    body["days_per_level"] = json!(4);
+    let mut shifted = generate(&pool, &body).await?;
+    let mut observed = BTreeMap::<String, BTreeSet<String>>::new();
+    for (i, line) in shifted["sales_order_line"]
+        .as_array_mut()
+        .context("lines")?
+        .iter_mut()
+        .enumerate()
+    {
+        observed
+            .entry(line["item"].as_str().context("item")?.to_owned())
+            .or_default()
+            .insert(line["promised_at"].as_str().context("date")?.to_owned());
+        assert_eq!(line["requested_at"], line["promised_at"]);
+        for field in ["promised_at", "requested_at"] {
+            line[field] = original["sales_order_line"][i][field].clone();
+        }
+    }
+    for (item, days) in [
+        ("PUMP", &[14, 15, 16, 17][..]),
+        ("ROTOR", &[12, 14]),
+        ("SPARE", &[12, 14]),
+    ] {
+        let expected = days
+            .iter()
+            .map(|day| format!("2026-01-{day}T20:00:00.000000Z"))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(observed.get(item), Some(&expected), "{item}");
+    }
+    for (i, row) in shifted["demand_forecast"]
+        .as_array_mut()
+        .context("weeks")?
+        .iter_mut()
+        .enumerate()
+    {
+        row["bucket_date"] = original["demand_forecast"][i]["bucket_date"].clone();
+    }
+    assert_eq!(shifted, original);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn forecasts_start_on_each_items_next_monday_and_clear_old_weeks(pool: PgPool) -> Result<()> {
+    let mut data = demo()?;
+    data["demand_forecast"] = json!([]);
+    import(&pool, &data).await?;
+    let mut body = json!({"site":"PLANT","start_date":"2026-01-05","items":2,
+        "orders":2,"forecast_weeks":2});
+    import(&pool, &generate(&pool, &body).await?).await?;
+    body["min_days"] = json!(1);
+    body["days_per_level"] = json!(6);
+    let doc = generate(&pool, &body).await?;
+    let mut active = Vec::new();
+    let mut cleared = Vec::new();
+    for row in rows(&doc, "demand_forecast")? {
+        let key = (
+            row["item"].as_str().context("item")?,
+            row["bucket_date"].as_str().context("date")?,
+        );
+        if row["quantity"] == "0" {
+            cleared.push(key);
+        } else {
+            active.push(key);
+        }
+    }
+    assert_eq!(
+        active,
+        [
+            ("PUMP", "2026-01-19"),
+            ("PUMP", "2026-01-26"),
+            ("ROTOR", "2026-01-12"),
+            ("ROTOR", "2026-01-19")
+        ]
+    );
+    assert_eq!(
+        cleared,
+        [
+            ("PUMP", "2026-01-05"),
+            ("PUMP", "2026-01-12"),
+            ("ROTOR", "2026-01-05")
+        ]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn delays_must_be_nonnegative_whole_numbers(pool: PgPool) -> Result<()> {
+    for field in ["min_days", "days_per_level"] {
+        for value in [json!(-1), json!(1.5), json!("two")] {
+            reject(
+                &pool,
+                &json!({"site":"PLANT",field:value}),
+                field,
+                "whole number",
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unused_date_past_year_9999_in_utc_does_not_block_sales(pool: PgPool) -> Result<()> {
+    import(&pool, &demo()?).await?;
+    wamn_mrp::set_planning_timezone(&pool, "Pacific/Honolulu").await?;
+    let doc = generate(
+        &pool,
+        &json!({"site":"PLANT","start_date":"9999-11-02","sales_days":60,
+        "items":2,"orders":1,"lines_per_order":2,"forecast_weeks":0,"seed":42}),
+    )
+    .await?;
+    let lines = rows(&doc, "sales_order_line")?;
+    assert_eq!(lines.len(), 2);
+    for line in lines {
+        assert_eq!(line["requested_at"], "9999-12-04T01:00:00.000000Z");
+        assert_eq!(line["promised_at"], line["requested_at"]);
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn delayed_dates_must_fit_in_year_9999(pool: PgPool) -> Result<()> {
+    import(&pool, &demo()?).await?;
+    let base = json!({"site":"PLANT","start_date":"9999-12-29","items":2,
+        "sales_days":1,"forecast_weeks":0});
+    for (field, value) in [
+        ("min_days", 3),
+        ("days_per_level", 2),
+        ("days_per_level", u64::MAX),
+        ("sales_days", 2),
+        ("forecast_weeks", 1),
+    ] {
+        let mut body = base.clone();
+        body["days_per_level"] = json!(1);
+        body[field] = json!(value);
+        reject(&pool, &body, field, "9999").await?;
+    }
+    let mut last_day = base;
+    last_day["days_per_level"] = json!(1);
+    generate(&pool, &last_day).await?;
+    // At 15:00 in Honolulu the UTC date is already January 1.
+    wamn_mrp::set_planning_timezone(&pool, "Pacific/Honolulu").await?;
+    reject(&pool, &last_day, "sales_days", "9999").await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_single_item_without_working_days_rejects_the_request(pool: PgPool) -> Result<()> {
+    let mut data = demo()?;
+    data["calendar"][0]["workday_mask"] = json!(31);
+    import(&pool, &data).await?;
+    reject(
+        &pool,
+        &json!({"site":"PLANT","start_date":"2026-01-05","items":2,
+        "sales_days":1,"days_per_level":3}),
+        "sales_days",
+        "0 working days",
+    )
+    .await
+}

@@ -212,6 +212,9 @@ The two demo calls generate data without saving it. Pipe each response to the im
 Load the catalog first. Then generate 50 sales orders for five items and 12 weeks of forecasts.
 Run MRP with a 400-day horizon.
 
+Each item's sales span starts `min_days` calendar days after `start_date` plus `days_per_level` days per BOM level (both default to zero).
+Set `horizon_days` on the MRP run to cover the later sales and forecasts.
+
 With 500 sales orders for 50 items, an MRP run took 4 to 11 seconds. A scheduling run took 4 to 8 seconds.
 
 ```bash
