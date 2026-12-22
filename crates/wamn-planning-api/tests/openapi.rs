@@ -1,0 +1,321 @@
+mod common;
+#[path = "../examples/openapi/mod.rs"]
+mod openapi;
+
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+
+const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/openapi.json");
+const JSON: &str = "application/json";
+const CSV: &str = "/api/demand-forecast.csv";
+const DEMO: &str = include_str!("../../../examples/demo.json");
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_service_returns_the_file_built_from_the_database(pool: PgPool) -> Result<()> {
+    let reply = common::request(&pool, "GET", "/api/openapi.json", "", &[]).await?;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.content_type, JSON);
+    let file = std::fs::read_to_string(FILE)?;
+    ensure!(
+        reply.body == file,
+        "The service returned a different document."
+    );
+    ensure!(
+        openapi::build(&mut *pool.acquire().await?).await? == file,
+        "Regenerate docs/openapi.json."
+    );
+    let doc: Value = serde_json::from_str(&file)?;
+    assert_eq!(doc["openapi"], "3.1.0");
+    check(
+        &doc,
+        &doc["paths"]["/api/openapi.json"]["get"]["responses"]["200"]["content"][JSON]["schema"],
+        &doc,
+    )
+}
+
+fn check(doc: &Value, schema: &Value, value: &Value) -> Result<()> {
+    if let Some(reference) = schema["$ref"].as_str() {
+        let target = doc
+            .pointer(reference.trim_start_matches('#'))
+            .context("Missing schema")?;
+        return check(doc, target, value).context(reference.to_owned());
+    }
+    let matches = |ty: &Value| match ty.as_str() {
+        Some("object") => value.is_object(),
+        Some("array") => value.is_array(),
+        Some("string") => value.is_string(),
+        Some("integer") => value.is_i64() || value.is_u64(),
+        Some("number") => value.is_number(),
+        Some("boolean") => value.is_boolean(),
+        Some("null") => value.is_null(),
+        _ => false,
+    };
+    let types = &schema["type"];
+    ensure!(
+        matches(types) || types.as_array().is_some_and(|ts| ts.iter().any(matches)),
+        "Expected {types}"
+    );
+    if let Some(options) = schema["enum"].as_array() {
+        ensure!(options.contains(value), "Unexpected value {value}");
+    }
+    if let Some(fields) = value.as_object() {
+        for key in schema["required"].as_array().into_iter().flatten() {
+            ensure!(
+                fields.contains_key(key.as_str().context("Invalid field name")?),
+                "Missing {key}"
+            );
+        }
+        for (key, child) in fields {
+            if let Some(property) = schema["properties"].get(key) {
+                check(doc, property, child).with_context(|| key.clone())?;
+            } else {
+                ensure!(
+                    schema["additionalProperties"] == true,
+                    "Unexpected field {key}"
+                );
+            }
+        }
+    }
+    if let Some(rows) = value.as_array() {
+        for (i, row) in rows.iter().enumerate() {
+            check(doc, &schema["items"], row).with_context(|| format!("Row {i}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_small_demo_matches_the_import_request() -> Result<()> {
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(FILE)?)?;
+    let schema = &doc["paths"]["/api/import"]["post"]["requestBody"]["content"][JSON]["schema"];
+    check(&doc, schema, &serde_json::from_str(DEMO)?)
+}
+
+#[test]
+fn an_import_row_needs_one_complete_key() -> Result<()> {
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(FILE)?)?;
+    let rows = &doc["components"]["schemas"];
+    assert_eq!(
+        rows["import_sales_order_line"]["anyOf"],
+        json!([{"required":["number"]}, {"required":["sales_order","line_number"]}])
+    );
+    assert_eq!(
+        rows["import_unit_of_measure"]["anyOf"][1],
+        json!({"required":["uom_type","base"],"properties":{"base":{"const":true}}})
+    );
+    assert_eq!(
+        rows["import_location"]["anyOf"],
+        json!([
+            {"required":["site_location","number"]},
+            {"required":["number"],"properties":{"site":{"const":true}}}
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn item_sources_name_the_reference_for_each_source_type() -> Result<()> {
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(FILE)?)?;
+    let note = doc["components"]["schemas"]["import_item_source"]["description"]
+        .as_str()
+        .context("Missing source references")?;
+    for pair in [
+        "vendor for buy",
+        "bom for make",
+        "src_site_location for transfer",
+    ] {
+        assert!(note.contains(pair), "Missing {pair}");
+    }
+    Ok(())
+}
+
+#[test]
+fn import_keys_explain_how_omitted_values_match() -> Result<()> {
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(FILE)?)?;
+    let rows = &doc["components"]["schemas"];
+    assert_eq!(
+        rows["import_demand_forecast"]["properties"]["scenario"]["default"],
+        "baseline"
+    );
+    for name in ["import_item_source", "import_sched_resource_capability"] {
+        let note = rows[name]["description"]
+            .as_str()
+            .context("Missing matching rule")?;
+        assert!(note.contains("effective_at is null"), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn both_shift_window_forms_explain_the_time_choice() -> Result<()> {
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(FILE)?)?;
+    for name in [
+        "import_shift_calendar_window",
+        "nested_shift_calendar_window",
+    ] {
+        let note = doc["components"]["schemas"][name]["description"]
+            .as_str()
+            .context("Missing window rule")?;
+        assert!(
+            note.contains("exactly one of end_time and duration_s"),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+struct Api {
+    pool: PgPool,
+    doc: Value,
+}
+
+impl Api {
+    async fn call(&self, method: &str, path: &str, body: &str, status: u16) -> Result<Value> {
+        let media = if path == CSV { "text/csv" } else { JSON };
+        let reply = common::request(&self.pool, method, path, media, body.as_bytes()).await?;
+        assert_eq!(reply.status, status, "{path} {}", reply.body);
+        let route = match path {
+            _ if path.ends_with("/firm") => "/api/mrp/planned-order/{id}/firm",
+            _ if path.ends_with("/convert") => "/api/mrp/firm-planned-order/{id}/convert",
+            _ => path,
+        };
+        let operation = &self.doc["paths"][route][method.to_lowercase()];
+        if status == 200 && method != "GET" {
+            let input = if media == JSON {
+                serde_json::from_str(body)?
+            } else {
+                Value::String(body.into())
+            };
+            check(
+                &self.doc,
+                &operation["requestBody"]["content"][media]["schema"],
+                &input,
+            )?;
+        }
+        let response = &operation["responses"][status.to_string()];
+        let content = reply
+            .content_type
+            .split(';')
+            .next()
+            .context("Missing media type")?;
+        let value = if content == "text/csv" {
+            Value::String(reply.body)
+        } else {
+            serde_json::from_str(&reply.body)?
+        };
+        check(&self.doc, &response["content"][content]["schema"], &value)
+            .with_context(|| format!("{method} {path} {status}"))?;
+        Ok(value)
+    }
+
+    async fn get(&self, path: &str) -> Result<Value> {
+        self.call("GET", path, "", 200).await
+    }
+
+    async fn post(&self, path: &str, body: &str) -> Result<Value> {
+        self.call("POST", path, body, 200).await
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn planning_responses_match_the_document(pool: PgPool) -> Result<()> {
+    let api = Api {
+        pool,
+        doc: serde_json::from_str(&std::fs::read_to_string(FILE)?)?,
+    };
+    api.call("PUT", "/api/setting/timezone", r#"{"timezone":"UTC"}"#, 200)
+        .await?;
+    api.get("/api/demo/catalog").await?;
+    let schema = &api.doc["paths"]["/api/demo/catalog"]["get"]["responses"]["200"]["content"][JSON]
+        ["schema"];
+    assert!(
+        check(&api.doc, schema, &serde_json::json!({})).is_err(),
+        "Missing catalog tables must fail validation"
+    );
+    api.post("/api/import", DEMO).await?;
+    api.post(
+        "/api/import",
+        r#"{
+        "shift_calendar":[{"code":"DAY","name":"Day","shift_calendar_window":[
+            {"weekday":0,"start_time":"08:00","end_time":"16:00"}]}],
+        "sched_resource":[
+            {"site_location":"PLANT","code":"A","name":"Assembly","resource_type":"work_center",
+             "work_center":{"site_location":"PLANT","number":"ASSY"},"shift_calendar":"DAY"},
+            {"site_location":"PLANT","code":"M","name":"Machining","resource_type":"work_center",
+             "work_center":{"site_location":"PLANT","number":"MACH"},"shift_calendar":"DAY"}],
+        "sched_bom_operation_policy":[
+            {"bom_operation":"BOM-PUMP-PLANT-A-10","fixed_run_s":600},
+            {"bom_operation":"BOM-ROTOR-PLANT-A-10","fixed_run_s":600}]
+    }"#,
+    )
+    .await?;
+    api.post(
+        "/api/demo/demand",
+        r#"{"site":"PLANT","start_date":"2026-01-05","items":1}"#,
+    )
+    .await?;
+    let file = api.get(CSV).await?;
+    api.post(CSV, file.as_str().context("Missing CSV")?).await?;
+    let run = r#"{"snapshot_at":"2026-01-05T08:00:00Z"}"#;
+    api.post("/api/mrp/run", run).await?;
+    let mrp = api.get("/api/mrp").await?;
+    let id = mrp["mrp_planned_order"][0]["id"]
+        .as_str()
+        .context("Missing order")?;
+    let firm = api
+        .post(&format!("/api/mrp/planned-order/{id}/firm"), "{}")
+        .await?;
+    let id = firm["id"].as_str().context("Missing firm order")?;
+    api.post(&format!("/api/mrp/firm-planned-order/{id}/convert"), "{}")
+        .await?;
+    api.post("/api/scheduling/run", run).await?;
+    for path in [
+        "/api/catalog",
+        "/api/operations",
+        "/api/mrp",
+        "/api/scheduling",
+    ] {
+        api.get(path).await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn errors_match_their_status_and_row_details(pool: PgPool) -> Result<()> {
+    let api = Api {
+        pool,
+        doc: serde_json::from_str(&std::fs::read_to_string(FILE)?)?,
+    };
+    api.call("POST", "/api/mrp/run", "[]", 400).await?;
+    let large = " ".repeat(2 * 1024 * 1024 + 1);
+    api.call("POST", "/api/mrp/run", &large, 413).await?;
+    for (path, status) in [("/api/catalog", 405), ("/api/mrp/run", 415)] {
+        let reply = common::request(&api.pool, "POST", path, "", b"{}").await?;
+        assert_eq!(reply.status, status);
+        let schema = &api.doc["components"]["schemas"][format!("Error{status}")];
+        check(&api.doc, schema, &serde_json::from_str(&reply.body)?)?;
+    }
+    api.call(
+        "POST",
+        "/api/mrp/planned-order/00000000-0000-0000-0000-000000000000/firm",
+        "{}",
+        404,
+    )
+    .await?;
+    api.call("POST", "/api/scheduling/run", "{}", 409).await?;
+    api.call("POST", "/api/import", r#"{"item":[{"id":1}]}"#, 422)
+        .await?;
+    api.call(
+        "POST",
+        CSV,
+        "item,site_location,bucket_date,quantity\nx,y,bad,1",
+        422,
+    )
+    .await?;
+    api.call("POST", "/api/demo/demand", r#"{"site":"unknown"}"#, 422)
+        .await?;
+    api.pool.close().await;
+    api.call("GET", "/api/catalog", "", 500).await?;
+    Ok(())
+}

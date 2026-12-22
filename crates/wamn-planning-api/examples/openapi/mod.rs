@@ -1,0 +1,290 @@
+//! Build the document outside the service. Share the import and read table lists.
+
+mod calls;
+#[path = "../../src/import/catalog.rs"]
+mod catalog;
+#[path = "../../src/tables.rs"]
+mod tables;
+
+use anyhow::{Result, bail, ensure};
+use serde_json::{Map, Value, json};
+use sqlx::{PgConnection, Row};
+
+type Properties = Map<String, Value>;
+
+fn reference(name: &str) -> Value {
+    json!({"$ref":format!("#/components/schemas/{name}")})
+}
+
+fn array(items: Value) -> Value {
+    json!({"type":"array","items":items})
+}
+
+fn object(properties: Value, required: &[&str]) -> Value {
+    json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+}
+
+fn complete(properties: Value) -> Value {
+    let Value::Object(fields) = &properties else {
+        unreachable!("Object properties must be a map")
+    };
+    let required: Vec<_> = fields.keys().cloned().collect();
+    let mut schema = object(properties, &[]);
+    schema["required"] = json!(required);
+    schema
+}
+
+fn nullable(mut schema: Value) -> Value {
+    let types = &mut schema["type"];
+    if !types.is_array() {
+        *types = json!([types]);
+    }
+    if let Some(list) = types.as_array_mut() {
+        list.push(json!("null"));
+    }
+    if let Some(list) = schema.get_mut("enum").and_then(Value::as_array_mut) {
+        list.push(Value::Null);
+    }
+    schema
+}
+
+fn column(ty: &str) -> Result<Value> {
+    Ok(match ty {
+        "text" => json!({"type":"string"}),
+        "boolean" => json!({"type":"boolean"}),
+        "smallint" | "integer" | "bigint" => json!({"type":"integer"}),
+        "uuid" => json!({"type":"string","format":"uuid"}),
+        "date" => json!({"type":"string","format":"date"}),
+        "timestamp with time zone" => json!({"type":"string","format":"date-time"}),
+        "time without time zone" => {
+            json!({"type":"string","description":"Local time without an offset."})
+        }
+        "numeric" => {
+            json!({"type":"string","description":"Decimal without trailing fractional zeros."})
+        }
+        _ => bail!("Unknown read column type {ty}."),
+    })
+}
+
+async fn read_row(db: &mut PgConnection, name: &str) -> Result<Value> {
+    let columns = sqlx::query(
+        "SELECT a.attname, a.atttypid::regtype::text AS ty, a.attnotnull,
+                pg_get_expr(c.conbin,c.conrelid) AS rule
+         FROM pg_attribute a
+         LEFT JOIN pg_constraint c ON c.conrelid=a.attrelid AND c.contype='c'
+             AND c.conkey=ARRAY[a.attnum]
+         WHERE a.attrelid=$1::regclass AND a.attnum>0 AND NOT a.attisdropped
+         ORDER BY a.attnum",
+    )
+    .bind(name)
+    .fetch_all(db)
+    .await?;
+    let mut fields = Properties::new();
+    for row in columns {
+        let field: String = row.try_get("attname")?;
+        let schema = fields.entry(&field).or_insert(column(row.try_get("ty")?)?);
+        // PostgreSQL rewrites a simple IN list as equality with ANY.
+        if let Some(rule) = row.try_get::<Option<String>, _>("rule")?
+            && let Some(values) = rule
+                .strip_prefix(&format!("({field} = ANY (ARRAY['"))
+                .and_then(|s| s.strip_suffix("'::text]))"))
+        {
+            let choices: Vec<_> = values.split("'::text, '").collect();
+            schema["enum"] = json!(choices);
+        }
+        if !row.try_get::<bool, _>("attnotnull")? && schema["type"].is_string() {
+            *schema = nullable(schema.take());
+        }
+    }
+    ensure!(!fields.is_empty(), "Missing columns for {name}.");
+    Ok(complete(Value::Object(fields)))
+}
+
+fn business_key(target: &str, column: &str, table: &catalog::Table) -> Value {
+    let text = json!({"type":"string"});
+    match target {
+        "location" if column.ends_with("site_location_id") => {
+            json!({"type":"string","description":"Site number."})
+        }
+        "location" | "work_center" => {
+            let mut key = complete(json!({"site_location":text,"number":text}));
+            if target == "location" {
+                key["type"] = json!(["string", "object"]);
+                key["description"] = json!("Use a site number or a location within a site.");
+            }
+            key
+        }
+        "sched_resource" | "sched_resource_group" => {
+            complete(json!({"site_location":text,"code":text}))
+        }
+        "sched_bom_operation_resource_req" | "sched_work_order_operation_resource_req" => {
+            let operation = if target.starts_with("sched_bom") {
+                "bom_operation"
+            } else {
+                "work_order_operation"
+            };
+            complete(json!({(operation):text,"line_number":{"type":"integer"}}))
+        }
+        "lot" | "inventory" => {
+            json!({"type":"string","description":format!("ID of the {target} row.")})
+        }
+        _ => {
+            let key = &table.keys[0].columns[0];
+            json!({"type":"string","description":format!("Use {target}.{key}.")})
+        }
+    }
+}
+
+fn import_key(table: &catalog::Table, key: &catalog::Unique) -> Value {
+    let mut required: Vec<_> = key.columns.iter().map(|c| table.field(c)).collect();
+    let mut choice = json!({});
+    if let Some(flag) = &key.flag {
+        // The importer can find an existing site by number alone.
+        if flag != "site" && !key.columns.contains(flag) {
+            required.push(flag);
+        }
+        choice["properties"][flag] = json!({"const":true});
+    }
+    if let [column] = key.columns.as_slice()
+        && !table.columns[column].required
+    {
+        choice["properties"][table.field(column)] = json!({"not":{"type":"null"}});
+    }
+    choice["required"] = json!(required);
+    choice
+}
+
+fn import_row(
+    name: &str,
+    tables: &std::collections::BTreeMap<String, catalog::Table>,
+    read: &Value,
+) -> Value {
+    let table = &tables[name];
+    let mut fields = Properties::new();
+    let mut required = Vec::new();
+    for (column, col) in &table.columns {
+        if column == "id" && !catalog::supplied_id(name) {
+            continue;
+        }
+        let field = table.field(column);
+        let mut schema = if let Some(target) = &col.target {
+            business_key(target, column, &tables[target])
+        } else if col.sql_type.starts_with("numeric") {
+            json!({"type":["string","number"],"description":"Use a decimal string to preserve precision."})
+        } else {
+            read["properties"][column].clone()
+        };
+        if !col.required && (col.target.is_some() || col.sql_type.starts_with("numeric")) {
+            schema = nullable(schema);
+        }
+        let implied = matches!(
+            (name, field),
+            ("location" | "sched_resource_group_member", "site_location")
+                | ("demand_forecast", "scenario")
+        );
+        if col.required && !implied {
+            if table.keys.iter().all(|key| key.columns.contains(column)) {
+                required.push(field);
+            } else if col.default.is_none() {
+                let note = schema["description"].as_str().unwrap_or_default();
+                schema["description"] = json!(format!("{note} Required for a new row.").trim());
+            }
+        }
+        fields.insert(field.into(), schema);
+    }
+    for (set, parent, _) in catalog::SETS {
+        if name == parent {
+            let mut members = array(reference(&format!("nested_{set}")));
+            members["description"] = json!("Replace this set. An empty list clears it.");
+            fields.insert(set.into(), members);
+        }
+    }
+    let mut row = object(Value::Object(fields), &required);
+    if table.keys.len() > 1 {
+        row["anyOf"] = table
+            .keys
+            .iter()
+            .map(|key| import_key(table, key))
+            .collect();
+    }
+    let matching =
+        "If you omit effective_at, the import matches only rows where effective_at is null.";
+    match name {
+        "item_source" => {
+            row["description"] = json!(format!(
+                "Each source_type requires a non-null reference (vendor for buy, bom for make, or src_site_location for transfer). {matching}"
+            ))
+        }
+        "sched_resource_capability" => row["description"] = json!(matching),
+        "demand_forecast" => row["properties"]["scenario"]["default"] = json!("baseline"),
+        "shift_calendar_window" => {
+            row["description"] =
+                json!("Set exactly one of end_time and duration_s to a non-null value.")
+        }
+        _ => {}
+    }
+    row
+}
+
+/// Build stable, two-space JSON from the same migrations as the service.
+pub(super) async fn build(db: &mut PgConnection) -> Result<String> {
+    let mut schemas = json!({});
+    let tables = catalog::load(db).await?;
+    let mut import = Properties::new();
+    let mut counts = Properties::new();
+    for (group, whole, results) in [
+        ("Catalog", tables::CATALOG, &[][..]),
+        ("Operations", tables::OPERATIONS, &[][..]),
+        ("Mrp", tables::MRP, tables::MRP_RESULTS),
+        (
+            "Scheduling",
+            tables::SCHEDULING_INPUTS,
+            tables::SCHEDULING_RESULTS,
+        ),
+    ] {
+        let mut fields = Properties::new();
+        for &name in whole.iter().chain(results) {
+            schemas[name] = read_row(db, name).await?;
+            let mut rows = array(reference(name));
+            if results.contains(&name) {
+                rows["description"] = json!("Rows for the selected run only.");
+            }
+            fields.insert(name.into(), rows);
+            if !catalog::writable(name) {
+                continue;
+            }
+            let key = format!("import_{name}");
+            let mut row = import_row(name, &tables, &schemas[name]);
+            let count = if let Some((_, _, parent)) =
+                catalog::SETS.iter().find(|(set, _, _)| *set == name)
+            {
+                let mut nested = row.clone();
+                if let Some(required) = nested["required"].as_array_mut() {
+                    required.retain(|field| field != parent);
+                }
+                schemas[format!("nested_{name}")] = nested;
+                let note = row["description"].as_str().unwrap_or_default();
+                row["description"] = json!(
+                    format!("Replace all members for each parent in these rows. {note}").trim()
+                );
+                "SetCount"
+            } else {
+                "Count"
+            };
+            schemas[&key] = row;
+            import.insert(name.into(), array(reference(&key)));
+            counts.insert(name.into(), reference(count));
+        }
+        schemas[group] = complete(Value::Object(fields));
+    }
+    schemas["Import"] = object(Value::Object(import), &[]);
+    schemas["ImportCounts"] = object(Value::Object(counts), &[]);
+    let paths = calls::paths(&mut schemas);
+    let doc = json!({
+        "openapi":"3.1.0",
+        "info":{"title":"WAMN Planning API","version":"0.1.0",
+            "description":"Local use only. No login. Unknown paths return 404 (Error404). Unsupported methods return 405 (Error405). Each call waits for completion. Reads return all columns in primary key order. Dates and timestamps can also contain infinity or -infinity. Finite timestamps use UTC with six fractional digits."},
+        "paths":paths,"components":{"schemas":schemas}
+    });
+    Ok(serde_json::to_string_pretty(&doc)? + "\n")
+}

@@ -9,7 +9,11 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use sqlx::PgPool;
 
-use crate::error::{Error, JsonBody, RowError};
+use crate::{
+    error::{Error, JsonBody, RowError},
+    tables,
+};
+use catalog::SETS;
 
 type Row = Map<String, Value>;
 type Counts = BTreeMap<String, Count>;
@@ -29,21 +33,6 @@ struct Batch {
     // Parent row index and the rows of its nested set.
     nested: Vec<(usize, std::ops::Range<usize>)>,
 }
-
-const SETS: [(&str, &str, &str); 4] = [
-    ("shift_calendar_window", "shift_calendar", "shift_calendar"),
-    (
-        "shift_calendar_exception",
-        "shift_calendar",
-        "shift_calendar",
-    ),
-    ("work_center_shift_calendar", "work_center", "work_center"),
-    (
-        "sched_resource_group_member",
-        "sched_resource_group",
-        "group",
-    ),
-];
 
 impl RowError {
     fn new(table: &str, row: usize, field: &str, message: impl Into<String>) -> Self {

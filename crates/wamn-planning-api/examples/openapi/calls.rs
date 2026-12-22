@@ -1,0 +1,342 @@
+use serde_json::{Value, json};
+
+use super::{array, complete, nullable, object, reference};
+
+const JSON: &str = "application/json";
+const CSV: &str = "text/csv";
+
+fn response(description: &str, media: &str, schema: Value) -> Value {
+    json!({"description":description,"content":{(media):{"schema":schema}}})
+}
+
+fn error_schema(status: u16, detail: &str) -> Value {
+    let (code, description) = match status {
+        400 => ("bad_request", "Invalid body, query or identifier."),
+        404 => ("not_found", "Unknown identifier or site."),
+        405 => ("method_not_allowed", "This method is not allowed."),
+        409 => (
+            "conflict",
+            "An active run, a stale order, a cancelled order, an unavailable plan or a transaction conflict prevents this action.",
+        ),
+        413 => ("payload_too_large", "The request body is too large."),
+        415 => (
+            "unsupported_media_type",
+            "Use the documented request media type.",
+        ),
+        422 => ("invalid_data", "The options or data failed validation."),
+        500 => (
+            "internal_error",
+            "The service could not complete the request.",
+        ),
+        _ => unreachable!("Missing error code for {status}"),
+    };
+    let mut fields = json!({"code":{"type":"string","enum":[code]},"message":{"type":"string"}});
+    if status == 422 && !detail.is_empty() {
+        fields["errors"] = array(reference(detail));
+    }
+    let mut schema = complete(fields);
+    schema["description"] = json!(description);
+    schema
+}
+
+fn error(status: u16) -> Value {
+    response(
+        "Request failed.",
+        JSON,
+        reference(&format!("Error{status}")),
+    )
+}
+
+fn operation(summary: &str, result: Value, errors: &[u16]) -> Value {
+    let mut op = json!({"summary":summary,"responses":{"200":response("Success",JSON,result)}});
+    for &status in errors {
+        op["responses"][status.to_string()] = error(status);
+    }
+    op
+}
+
+fn write(summary: &str, request: Value, result: Value) -> Value {
+    let mut op = operation(summary, result, &[400, 409, 413, 415, 422, 500]);
+    op["requestBody"] = json!({"required":true,"content":{(JSON):{"schema":request}}});
+    op
+}
+
+fn run_result(status: &[&str], names: &[&str]) -> Value {
+    let mut counts = json!({});
+    for name in names {
+        counts[*name] = json!({"type":"integer"});
+    }
+    complete(json!({
+        "run_id":{"type":"string","format":"uuid"}, "status":{"type":"string","enum":status},
+        "admission_seq":{"type":"integer","description":"Zero for a simulation."},
+        "warnings":array(json!({"type":"string"})), "counts":complete(counts)
+    }))
+}
+
+fn runs(paths: &mut Value) {
+    let mut options = json!({
+        "snapshot_at":{"type":["string","null"],"format":"date-time","description":"Defaults to the current time."},
+        "horizon_days":{"type":["integer","null"],"minimum":1,"default":180},
+        "simulation":{"type":"boolean","default":false,"description":"Save results without publishing them."}
+    });
+    let mut mrp = options.clone();
+    mrp["forecast_scenario"] = json!({"type":["string","null"],"default":"baseline"});
+    paths["/api/mrp/run"]["post"] = write(
+        "Run MRP. A stale plan still returns success.",
+        object(mrp, &[]),
+        run_result(
+            &["published", "completed", "stale"],
+            &[
+                "planned_orders",
+                "supplies",
+                "requirements",
+                "peggings",
+                "actions",
+            ],
+        ),
+    );
+
+    options["mrp_run_id"] = json!({"type":["string","null"],"format":"uuid","description":"Defaults to the published MRP run. Without one the service returns 409."});
+    options["capacity_mode"] = json!({"type":["string","null"],"enum":["finite","infinite",null],"default":"finite","description":"Infinite capacity requires a simulation."});
+    options["direction"] = json!({"type":["string","null"],"enum":["forward","backward",null],"default":"forward","description":"Backward scheduling requires infinite capacity."});
+    options["material_mode"] =
+        json!({"type":["string","null"],"enum":["on","off",null],"default":"on"});
+    options["priority_policy"] = json!({"type":["string","null"],"enum":["due_date","priority_due_date","critical_ratio","setup_aware_due_date",null],"default":"due_date","description":"Finite capacity does not support setup_aware_due_date."});
+    options["lookahead_s"] = json!({"type":["integer","null"],"minimum":0,"maximum":2147483647,"description":"Supply seconds only for setup_aware_due_date. That policy requires this value."});
+    options["fail_fast"] =
+        json!({"type":"boolean","default":false,"description":"Stop at the first order error."});
+    let mut schedule = write(
+        "Run the schedule.",
+        object(options, &[]),
+        run_result(
+            &["published", "completed"],
+            &[
+                "operations",
+                "bookings",
+                "load_rows",
+                "exceptions",
+                "orders",
+            ],
+        ),
+    );
+    schedule["responses"]["404"] = error(404);
+    paths["/api/scheduling/run"]["post"] = schedule;
+}
+
+fn orders(paths: &mut Value, schemas: &Value) {
+    let mut firm = schemas["mrp_firm_planned_order"]["properties"].clone();
+    firm["origin_snapshot_at"] = json!({"type":["string","null"],"format":"date-time"});
+    firm["created"] = json!({"type":"boolean"});
+    let date = json!({"type":"string","format":"date"});
+    let convert = complete(json!({
+        "order_type":firm["order_type"],"order_id":{"type":"string","format":"uuid"},"created":{"type":"boolean"},
+        "availability_change":nullable(complete(json!({"frozen_date":date,"operational_date":date}))),
+        "fallback_assignments":array(complete(json!({
+            "firm_planned_order_line_id":{"type":"string","format":"uuid"},
+            "line_number":{"type":"integer"},"operation_number":{"type":"integer"}
+        })))
+    }));
+    for (path, summary, id, result) in [
+        (
+            "/api/mrp/planned-order/{id}/firm",
+            "Firm a planned order or return the existing firm order.",
+            "Planned order ID.",
+            complete(firm),
+        ),
+        (
+            "/api/mrp/firm-planned-order/{id}/convert",
+            "Convert a firm order or return the existing operational order.",
+            "Firm planned order ID.",
+            convert,
+        ),
+    ] {
+        let mut op = write(summary, complete(json!({})), result);
+        op["parameters"] = json!([{"in":"path","name":"id","description":id,"required":true,"schema":{"type":"string","format":"uuid"}}]);
+        op["responses"]["404"] = error(404);
+        paths[path]["post"] = op;
+    }
+}
+
+fn demo_tables(names: &str) -> Value {
+    let mut tables = json!({});
+    for name in names.split_whitespace() {
+        tables[name] = array(reference(&format!("import_{name}")));
+    }
+    tables
+}
+
+fn demand() -> Value {
+    let mut fields = json!({
+        "site":{"type":"string","description":"Site number."},
+        "start_date":{"type":["string","null"],"format":"date","description":"Defaults to today in the planning time zone."},
+        "scenario":{"type":["string","null"],"default":"baseline"},
+        "prefix":{"type":["string","null"],"default":"DEMO"}
+    });
+    for (name, default, min, description) in [
+        ("sales_days", 60, 1, "Calendar days in the sales span."),
+        ("orders", 50, 1, "Sales orders to generate."),
+        ("lines_per_order", 1, 1, "Distinct items per order."),
+        (
+            "items",
+            5,
+            1,
+            "Distinct items across all orders. Each needs at least one line.",
+        ),
+        (
+            "min_levels",
+            1,
+            1,
+            "Minimum depth of the active BOM at the site.",
+        ),
+        (
+            "min_qty",
+            10,
+            1,
+            "Minimum units per line. Use at most max_qty.",
+        ),
+        ("max_qty", 200, 1, "Maximum units per line."),
+        (
+            "forecast_weeks",
+            12,
+            0,
+            "Weeks from the first Monday on or after start_date. Zero skips forecasts.",
+        ),
+        (
+            "forecast_percent",
+            100,
+            0,
+            "Percentage of average weekly sales. Round up to whole units.",
+        ),
+        ("seed", 1, 0, "Random seed."),
+    ] {
+        fields[name] = json!({"type":["integer","null"],"default":default,"minimum":min,"description":description});
+    }
+    for name in ["min_qty", "max_qty"] {
+        fields[name]["maximum"] = json!(999_999_999_999_i64);
+    }
+    let mut op = write(
+        "Generate sales and forecasts without writing them.",
+        object(fields, &["site"]),
+        object(
+            demo_tables("sales_order sales_order_line demand_forecast"),
+            &["sales_order", "sales_order_line"],
+        ),
+    );
+    op["description"] = json!(
+        "Import the result to apply it. This closes obsolete generated orders and lines with the same prefix. With forecasts, it also zeros other default pool forecasts from start_date for this site and scenario."
+    );
+    op
+}
+
+fn forecast() -> Value {
+    let mut get = operation(
+        "Export default pool forecasts.",
+        json!({}),
+        &[400, 404, 409, 500],
+    );
+    get["parameters"] = json!([
+        {"in":"query","name":"site","description":"Site number.","schema":{"type":"string"}},
+        {"in":"query","name":"scenario","schema":{"type":"string"}}
+    ]);
+    get["responses"]["200"] = response(
+        "UTF-8 with header item,site_location,bucket_date,quantity,uom,scenario. Rows include zeros and follow item, site, scenario and date order.",
+        CSV,
+        json!({"type":"string"}),
+    );
+    let mut post = write(
+        "Insert or update default pool forecasts in one transaction.",
+        json!({}),
+        complete(json!({"demand_forecast":reference("Count")})),
+    );
+    post["requestBody"] = json!({"required":true,"content":{(CSV):{"schema":{"type":"string"}}},
+        "description":"UTF-8 CSV up to 64 MiB. An initial byte order mark is optional. Include a header in any order with item, site_location, bucket_date (YYYY-MM-DD) and quantity. Empty or missing uom and scenario use the stock unit and baseline. Use one row per item, site, date and scenario. Zero removes demand from planning."});
+    post["responses"]["422"] = response(
+        "Invalid forecast rows.",
+        JSON,
+        error_schema(422, "ForecastError"),
+    );
+    json!({"get":get,"post":post})
+}
+
+pub(super) fn paths(schemas: &mut Value) -> Value {
+    let mut paths = json!({});
+    for (path, group) in [
+        ("/api/catalog", "Catalog"),
+        ("/api/operations", "Operations"),
+        ("/api/mrp", "Mrp"),
+        ("/api/scheduling", "Scheduling"),
+    ] {
+        let mut get = operation(
+            &format!("Read {} tables in one snapshot.", &path[5..]),
+            reference(group),
+            &[400, 409, 500],
+        );
+        if matches!(group, "Mrp" | "Scheduling") {
+            get["parameters"] = json!([{"in":"query","name":"run","schema":{"type":"string","format":"uuid"},
+                "description":"Select result rows by run ID. Defaults to the authoritative run. Without one, result lists are empty. Other tables include all rows."}]);
+            get["responses"]["404"] = error(404);
+        }
+        paths[path]["get"] = get;
+    }
+    let mut counts = json!({"inserted":{"type":"integer"},"updated":{"type":"integer","description":"Only rows that changed."}});
+    schemas["Count"] = complete(counts.clone());
+    counts["deleted"] = json!({"type":"integer"});
+    schemas["SetCount"] = complete(counts);
+    schemas["ImportError"] = complete(
+        json!({"table":{"type":"string"},"row":{"type":"integer","minimum":0,"description":"Zero-based row index."},"field":{"type":"string"},"message":{"type":"string"}}),
+    );
+    schemas["ForecastError"] = complete(
+        json!({"line":{"type":"integer","minimum":1,"description":"File line starting at 1."},"field":{"type":"string"},"message":{"type":"string"}}),
+    );
+    let mut import = write(
+        "Insert or update rows in one transaction.",
+        reference("Import"),
+        reference("ImportCounts"),
+    );
+    import["description"] = json!(
+        "Send up to 64 MiB. Refer to rows by business number or code. Supply IDs only for lot and inventory. Omitted fields keep existing values or take insert defaults. Null clears a nullable field. Nested sets replace all members for that parent."
+    );
+    import["responses"]["422"] = response(
+        "Invalid import rows.",
+        JSON,
+        error_schema(422, "ImportError"),
+    );
+    paths["/api/import"]["post"] = import;
+    let timezone =
+        complete(json!({"timezone":{"type":"string","description":"PostgreSQL time zone name."}}));
+    paths["/api/setting/timezone"]["put"] =
+        write("Set the planning time zone.", timezone.clone(), timezone);
+    paths["/api/demo/catalog"]["get"] = operation(
+        "Generate an import document with 10,000 items and no demand. This writes nothing.",
+        complete(demo_tables(
+            "subsidiary location unit_of_measure_type unit_of_measure calendar location_calendar
+             vendor vendor_calendar customer shift_calendar shift_calendar_window work_center
+             work_center_shift_calendar sched_resource_group sched_resource sched_resource_group_member
+             item item_planning_policy inventory bom bom_item bom_site bom_revision item_source
+             bom_operation bom_operation_line"
+        )),
+        &[500],
+    );
+    paths["/api/demo/demand"]["post"] = demand();
+    paths["/api/demand-forecast.csv"] = forecast();
+    runs(&mut paths);
+    orders(&mut paths, schemas);
+    paths["/api/openapi.json"]["get"] = operation(
+        "Read this OpenAPI document.",
+        object(
+            json!({
+                "openapi":{"type":"string","enum":["3.1.0"]},
+                "info":{"type":"object","additionalProperties":true},
+                "paths":{"type":"object","additionalProperties":true},
+                "components":{"type":"object","additionalProperties":true}
+            }),
+            &["openapi", "info", "paths", "components"],
+        ),
+        &[],
+    );
+    // Unknown paths and unsupported methods use the same envelope on every route.
+    for status in [400, 404, 405, 409, 413, 415, 422, 500] {
+        schemas[format!("Error{status}")] = error_schema(status, "");
+    }
+    paths
+}

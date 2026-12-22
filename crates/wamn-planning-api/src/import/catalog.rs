@@ -2,7 +2,23 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sqlx::{PgConnection, Row};
 
-use crate::tables;
+use super::tables;
+
+/// Each set names its table, parent table and parent field.
+pub(super) const SETS: [(&str, &str, &str); 4] = [
+    ("shift_calendar_window", "shift_calendar", "shift_calendar"),
+    (
+        "shift_calendar_exception",
+        "shift_calendar",
+        "shift_calendar",
+    ),
+    ("work_center_shift_calendar", "work_center", "work_center"),
+    (
+        "sched_resource_group_member",
+        "sched_resource_group",
+        "group",
+    ),
+];
 
 #[derive(Debug)]
 pub(super) struct Column {

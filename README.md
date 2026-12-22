@@ -185,7 +185,116 @@ Otherwise, the `material_unavailable` message names each ejected supply order.
 
 Use `--fail-fast` to stop at the first order error. Configuration, database and engine errors always fail the run.
 
+## Planning API
+
+The service has no login. Use it only on your local machine.
+For the UI, use at most 500 sales orders until the read calls support paging.
+
+### Start the service
+
+Use PostgreSQL 19 from the [quick start](#quick-start), curl 7.82 or later, and jq.
+From the repository root, create a fresh database and start the service.
+
+```bash
+demo="planning_api_$$"
+docker compose exec -T postgres createdb -U wamn "$demo"
+export DATABASE_URL="postgres://wamn:wamn@127.0.0.1:55432/$demo"
+cargo run -p wamn-mrp -- migrate
+printf 'demo=%s\n' "$demo"
+cargo run -p wamn-planning-api
+```
+
+### Plan and schedule 10,000 items
+
+Open a second terminal at the repository root. Copy the `demo=planning_api_...` line printed above
+and run it there. Run the remaining demo commands in that terminal.
+
+The two demo calls generate data without saving it. Pipe each response to the import call.
+Load the catalog first. Then generate 50 sales orders for five items and 12 weeks of forecasts.
+Run MRP with a 400-day horizon.
+
+After a large import or MRP run, PostgreSQL lacks statistics for the new rows.
+The next call can be slow until autovacuum collects them.
+With 500 sales orders, the scheduling run took 273 seconds without statistics and 8 seconds with them.
+The `ANALYZE` commands below collect them immediately before demand generation and scheduling.
+
+```bash
+api=http://127.0.0.1:7820/api
+curl -fsS "$api/demo/catalog" | curl -fsS --json @- "$api/import" | jq '.item'
+docker compose exec -T postgres psql -U wamn -d "$demo" -c 'ANALYZE'
+demand='{"site":"D10-SITE","start_date":"2026-01-05","orders":50,"items":5,
+  "min_qty":1,"max_qty":10,"sales_days":180,"forecast_weeks":12}'
+curl -fsS --json "$demand" "$api/demo/demand" |
+  curl -fsS --json @- "$api/import" | jq
+run='{"snapshot_at":"2026-01-05T08:00:00Z","horizon_days":400}'
+curl -fsS --json "$run" "$api/mrp/run" | jq '{run_id,status,counts}'
+```
+
+Firm the first planned work order and convert it to a work order.
+Run the schedule with the same snapshot time and horizon.
+
+```bash
+planned=$(curl -fsS "$api/mrp" |
+  jq -er 'first(.mrp_planned_order[] | select(.order_type == "work") | .id)')
+firm=$(curl -fsS --json '{}' "$api/mrp/planned-order/$planned/firm" | jq -er '.id')
+curl -fsS --json '{}' "$api/mrp/firm-planned-order/$firm/convert" | jq
+docker compose exec -T postgres psql -U wamn -d "$demo" -c 'ANALYZE'
+curl -fsS --json "$run" "$api/scheduling/run" | jq '{run_id,status,counts}'
+```
+
+Check the item count, the new work order, a planned order and the operation counts.
+The MRP and scheduling calls return results for the published runs by default.
+Append `?run=ID` to either URL to select another run.
+
+```bash
+curl -fsS "$api/catalog" | jq '.item | length'
+curl -fsS "$api/operations" | jq '.work_order[] | {number,quantity}'
+curl -fsS "$api/mrp" | jq '.mrp_planned_order[0]'
+curl -fsS "$api/scheduling" |
+  jq '.sched_operation_schedule | group_by(.status) | map({status: .[0].status, count: length})'
+```
+
+### Change the forecast
+
+Export the baseline forecast for the demo site.
+Increase the first quantity by one unit, upload the file and run MRP again.
+The upload reports one update. Use this awk command only with the simple fields in this demo.
+
+```bash
+curl -fsS "$api/demand-forecast.csv?site=D10-SITE&scenario=baseline" > target/forecast.csv
+awk -F, -v OFS=, 'NR == 2 { $4 += 1 } { print }' target/forecast.csv > target/edited.csv
+curl -fsS -H 'Content-Type: text/csv' --data-binary @target/edited.csv "$api/demand-forecast.csv" | jq
+curl -fsS --json "$run" "$api/mrp/run" | jq '{run_id,status,counts}'
+```
+
+### Try the small demo
+
+Stop the service with Ctrl+C. Repeat [Start the service](#start-the-service) in a new shell for a fresh database.
+In the second terminal, import [examples/demo.json](examples/demo.json) and use the snapshot date 2026-01-05.
+MRP publishes six planned orders. The small demo has no scheduling resources.
+The last call returns HTTP 422 with `invalid_data` because a work center lacks a resource or group.
+
+```bash
+api=http://127.0.0.1:7820/api
+curl -fsS --json @examples/demo.json "$api/import" | jq '.item'
+run='{"snapshot_at":"2026-01-05T08:00:00Z","horizon_days":400}'
+curl -fsS --json "$run" "$api/mrp/run" | jq
+curl -sS --json "$run" "$api/scheduling/run" | jq
+```
+
+### Rebuild the OpenAPI document
+
+`GET /api/openapi.json` serves [docs/openapi.json](docs/openapi.json).
+Stop the service with Ctrl+C. In that shell, use the migrated database in `DATABASE_URL` to rebuild the file.
+Restart the service to serve the new file.
+
+```bash
+cargo run -p wamn-planning-api --example make_openapi
+```
+
 ## Architecture
+
+[wamn-planning-api](crates/wamn-planning-api/) serves the [Planning API](#planning-api) and calls the MRP and scheduling libraries.
 
 ### MRP stages and crates
 

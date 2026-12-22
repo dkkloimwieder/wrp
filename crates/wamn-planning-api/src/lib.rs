@@ -26,6 +26,7 @@ const IMPORT_BYTES: usize = 64 * 1024 * 1024;
 /// Builds the service for one database.
 pub fn router(pool: PgPool) -> Router {
     Router::new()
+        .route("/api/openapi.json", get(openapi))
         .route(
             "/api/import",
             post(import::post).layer(DefaultBodyLimit::max(IMPORT_BYTES)),
@@ -58,6 +59,13 @@ pub fn router(pool: PgPool) -> Router {
             )
         })
         .with_state(pool)
+}
+
+async fn openapi() -> impl axum::response::IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        include_str!("../../../docs/openapi.json"),
+    )
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
