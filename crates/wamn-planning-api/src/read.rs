@@ -162,12 +162,16 @@ fn readable_expression(
     joins: &mut Vec<&'static str>,
 ) -> Option<&'static str> {
     let &(_, expr, needed) = fields.iter().find(|field| field.0 == name)?;
+    add_joins(joins, needed);
+    Some(expr)
+}
+
+fn add_joins(joins: &mut Vec<&'static str>, needed: &[&'static str]) {
     for &join in needed {
         if !joins.contains(&join) {
             joins.push(join);
         }
     }
-    Some(expr)
 }
 
 impl Tables {

@@ -387,7 +387,29 @@ async fn each_table_matches_the_whole_read(pool: PgPool) -> Result {
             let count = rows.as_array().ok_or("Expected rows")?.len();
             for query in ["", "?limit=1000"] {
                 let page = get(&pool, &format!("/api/{path}/table/{table}{query}")).await?;
-                assert_eq!(page, json!({"rows":rows,"total":count}), "{table}");
+                let mut expected = json!({"rows":rows,"total":count});
+                if table == "mrp_planned_order" {
+                    let claims = whole["mrp_firm_planned_order"]
+                        .as_array()
+                        .ok_or("Expected firm orders")?;
+                    for order in expected["rows"].as_array_mut().ok_or("Expected orders")? {
+                        let claim = claims
+                            .iter()
+                            .find(|c| c["origin_planned_order_id"] == order["id"]);
+                        let labels = json!({
+                            "firm_status": if claim.is_some() { "firmed" } else { "not_firmed" },
+                            "firm_planned_order.id": claim.map(|c| &c["id"]),
+                            "converted_purchase_order.id":null, "converted_purchase_order.number":null,
+                            "converted_work_order.id":null, "converted_work_order.number":null,
+                            "converted_transfer_order.id":null, "converted_transfer_order.number":null
+                        });
+                        for (key, value) in labels.as_object().ok_or("Expected fields")? {
+                            assert!(order.get(key).is_none());
+                            order[key] = value.clone();
+                        }
+                    }
+                }
+                assert_eq!(page, expected, "{table}");
             }
         }
     }

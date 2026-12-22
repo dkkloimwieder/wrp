@@ -284,6 +284,8 @@ Use `GET /api/catalog/table/{table}` or `GET /api/operations/table/{table}` to r
 These two routes support filters, sorting and grouping without a `run` parameter.
 Each response includes `rows` and the matching `total` before paging.
 Result tables default to the published run. Use `run=ID` to keep reading the same run across pages.
+Each `mrp_planned_order` page shows `firm_status`, the firm order ID and the ID and number of any converted order.
+You can sort or group by `firm_status`, filter pages, CSV exports and batch firm requests by one or more states (`not_firmed`, `firmed`, `converted`, `cancelled`), and select the new fields explicitly with CSV `columns`.
 Table reads and CSV exports use `search` for a case-insensitive, literal substring of the table's own `number`, `code` or `name`, or of any text column you select with `search_in=item.number,item.name`.
 Use `search_in` when no default exists, and combine sort keys such as `sort=-status.open,transfer_order.delivery_at` to put open lines first and sort by delivery date within each group.
 These calls fetch the second page of planned orders, filter requirements by date, and count operations by status.

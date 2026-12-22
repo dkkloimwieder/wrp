@@ -718,6 +718,16 @@
         ],
         "type": "object"
       },
+      "FirmStatus": {
+        "description": "The current status of the firm order, or not_firmed if there is no firm order.",
+        "enum": [
+          "not_firmed",
+          "firmed",
+          "converted",
+          "cancelled"
+        ],
+        "type": "string"
+      },
       "ForecastError": {
         "additionalProperties": false,
         "properties": {
@@ -1643,6 +1653,196 @@
             "type": "array"
           }
         ]
+      },
+      "PlannedOrderRow": {
+        "additionalProperties": false,
+        "properties": {
+          "available_date": {
+            "format": "date",
+            "type": "string"
+          },
+          "bom_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "bom_revision_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "converted_purchase_order.id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "converted_purchase_order.number": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "converted_transfer_order.id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "converted_transfer_order.number": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "converted_work_order.id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "converted_work_order.number": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "demand_pool_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "firm_planned_order.id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "firm_status": {
+            "$ref": "#/components/schemas/FirmStatus"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "intercompany": {
+            "type": "boolean"
+          },
+          "item_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "item_source_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "mrp_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "order_type": {
+            "enum": [
+              "purchase",
+              "work",
+              "transfer"
+            ],
+            "type": "string"
+          },
+          "past_due": {
+            "type": "boolean"
+          },
+          "projected_available_date": {
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quantity": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "receipt_date": {
+            "format": "date",
+            "type": "string"
+          },
+          "release_date": {
+            "format": "date",
+            "type": "string"
+          },
+          "required_release_date": {
+            "format": "date",
+            "type": "string"
+          },
+          "site_location_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "split_index": {
+            "type": "integer"
+          },
+          "src_site_location_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trigger_type": {
+            "enum": [
+              "mrp_shortage",
+              "safety_stock_refill",
+              "rop_trigger"
+            ],
+            "type": "string"
+          },
+          "vendor_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "available_date",
+          "bom_id",
+          "bom_revision_id",
+          "converted_purchase_order.id",
+          "converted_purchase_order.number",
+          "converted_transfer_order.id",
+          "converted_transfer_order.number",
+          "converted_work_order.id",
+          "converted_work_order.number",
+          "demand_pool_id",
+          "firm_planned_order.id",
+          "firm_status",
+          "id",
+          "intercompany",
+          "item_id",
+          "item_source_id",
+          "mrp_run_id",
+          "order_type",
+          "past_due",
+          "projected_available_date",
+          "quantity",
+          "receipt_date",
+          "release_date",
+          "required_release_date",
+          "site_location_id",
+          "split_index",
+          "src_site_location_id",
+          "trigger_type",
+          "vendor_id"
+        ],
+        "type": "object"
       },
       "Scheduling": {
         "additionalProperties": false,
@@ -11471,7 +11671,7 @@
             }
           },
           {
-            "description": "Comma-separated output columns or keys from x-readable-columns. Grouped rows support keys reached through retained IDs. Prefix with - for descending order. Use -status.open for open rows first. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
+            "description": "Use a comma-separated list of raw table columns or joined keys listed in x-readable-columns. For grouped rows, use group columns, aggregates or listed keys reached through retained IDs. Prefix with - for descending order. Use -status.open for open rows first. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
             "in": "query",
             "name": "sort",
             "schema": {
@@ -13344,12 +13544,26 @@
             }
           },
           {
-            "description": "Comma-separated names. Choose distinct columns in file order. Default to all table columns followed by the readable columns in x-readable-columns.",
+            "description": "Comma-separated names. Choose distinct columns in file order. Default to all table columns followed by the readable columns in x-readable-columns. For mrp_planned_order, select any fields in x-optional-columns explicitly.",
             "in": "query",
             "name": "columns",
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Only for mrp_planned_order. Match any status in a comma-separated list.",
+            "explode": false,
+            "in": "query",
+            "name": "firm_status",
+            "schema": {
+              "items": {
+                "$ref": "#/components/schemas/FirmStatus"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "style": "form"
           }
         ],
         "responses": {
@@ -13475,7 +13689,7 @@
                 },
                 "properties": {
                   "columns": {
-                    "description": "Choose distinct columns in file order. Default to all table columns followed by the readable columns in x-readable-columns.",
+                    "description": "Choose distinct columns in file order. Default to all table columns followed by the readable columns in x-readable-columns. For mrp_planned_order, select any fields in x-optional-columns explicitly.",
                     "oneOf": [
                       {
                         "type": "string"
@@ -13485,6 +13699,20 @@
                           "type": "string"
                         },
                         "minItems": 1,
+                        "type": "array"
+                      }
+                    ]
+                  },
+                  "firm_status": {
+                    "description": "Only for mrp_planned_order. Use a JSON list for multiple statuses.",
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/FirmStatus"
+                      },
+                      {
+                        "items": {
+                          "$ref": "#/components/schemas/FirmStatus"
+                        },
                         "type": "array"
                       }
                     ]
@@ -13632,6 +13860,18 @@
         },
         "summary": "Download CSV using JSON filters."
       },
+      "x-optional-columns": {
+        "mrp_planned_order": [
+          "firm_status",
+          "firm_planned_order.id",
+          "converted_purchase_order.id",
+          "converted_purchase_order.number",
+          "converted_work_order.id",
+          "converted_work_order.number",
+          "converted_transfer_order.id",
+          "converted_transfer_order.number"
+        ]
+      },
       "x-readable-columns": {
         "mrp_action_message": [
           "item.number",
@@ -13767,7 +14007,11 @@
           "src_site_location.number",
           "src_site_location.name",
           "vendor.number",
-          "vendor.name"
+          "vendor.name",
+          "firm_status",
+          "converted_purchase_order.number",
+          "converted_work_order.number",
+          "converted_transfer_order.number"
         ],
         "mrp_planning_control": [],
         "mrp_requirement": [
@@ -13872,7 +14116,12 @@
           "src_site_location.number",
           "src_site_location.name",
           "vendor.number",
-          "vendor.name"
+          "vendor.name",
+          "firm_status",
+          "firm_planned_order.id",
+          "converted_purchase_order.number",
+          "converted_work_order.number",
+          "converted_transfer_order.number"
         ],
         "mrp_requirement": [
           "bom_operation_line.number",
@@ -14583,6 +14832,23 @@
                           },
                           "demand_pool_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
+                          },
+                          "firm_status": {
+                            "oneOf": [
+                              {
+                                "$ref": "#/components/schemas/FirmStatus"
+                              },
+                              {
+                                "items": {
+                                  "$ref": "#/components/schemas/FirmStatus"
+                                },
+                                "type": "array"
+                              },
+                              {
+                                "pattern": "^(not_firmed|firmed|converted|cancelled)(,(not_firmed|firmed|converted|cancelled))+$",
+                                "type": "string"
+                              }
+                            ]
                           },
                           "id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
@@ -15384,7 +15650,7 @@
           },
           {
             "allowEmptyValue": true,
-            "description": "Comma-separated group columns. An empty value gives one group even when no rows match.",
+            "description": "Comma-separated group columns. An empty value gives one group even when no rows match. On mrp_planned_order, group_by=firm_status counts orders in each state.",
             "in": "query",
             "name": "group_by",
             "schema": {
@@ -15392,7 +15658,7 @@
             }
           },
           {
-            "description": "Comma-separated output columns or keys from x-readable-columns. Grouped rows support keys reached through retained IDs. Prefix with - for descending order. Use -status.open for open rows first. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
+            "description": "Use a comma-separated list of raw table columns or joined keys listed in x-readable-columns. For grouped rows, use group columns, aggregates or listed keys reached through retained IDs. Prefix with - for descending order. Use -status.open for open rows first. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
             "in": "query",
             "name": "sort",
             "schema": {
@@ -15417,6 +15683,20 @@
               "minimum": 0,
               "type": "integer"
             }
+          },
+          {
+            "description": "Only for mrp_planned_order. Match any status in a comma-separated list.",
+            "explode": false,
+            "in": "query",
+            "name": "firm_status",
+            "schema": {
+              "items": {
+                "$ref": "#/components/schemas/FirmStatus"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "style": "form"
           }
         ],
         "responses": {
@@ -15442,7 +15722,7 @@
                             "$ref": "#/components/schemas/mrp_run"
                           },
                           {
-                            "$ref": "#/components/schemas/mrp_planned_order"
+                            "$ref": "#/components/schemas/PlannedOrderRow"
                           },
                           {
                             "$ref": "#/components/schemas/mrp_supply"
@@ -15603,7 +15883,12 @@
           "src_site_location.number",
           "src_site_location.name",
           "vendor.number",
-          "vendor.name"
+          "vendor.name",
+          "firm_status",
+          "firm_planned_order.id",
+          "converted_purchase_order.number",
+          "converted_work_order.number",
+          "converted_transfer_order.number"
         ],
         "mrp_requirement": [
           "bom_operation_line.number",
@@ -15707,7 +15992,11 @@
           "src_site_location.number",
           "src_site_location.name",
           "vendor.number",
-          "vendor.name"
+          "vendor.name",
+          "firm_status",
+          "converted_purchase_order.number",
+          "converted_work_order.number",
+          "converted_transfer_order.number"
         ],
         "mrp_planning_control": [],
         "mrp_requirement": [
@@ -15917,7 +16206,7 @@
             }
           },
           {
-            "description": "Comma-separated output columns or keys from x-readable-columns. Grouped rows support keys reached through retained IDs. Prefix with - for descending order. Use -status.open for open rows first. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
+            "description": "Use a comma-separated list of raw table columns or joined keys listed in x-readable-columns. For grouped rows, use group columns, aggregates or listed keys reached through retained IDs. Prefix with - for descending order. Use -status.open for open rows first. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
             "in": "query",
             "name": "sort",
             "schema": {
@@ -17917,7 +18206,7 @@
             }
           },
           {
-            "description": "Comma-separated output columns or keys from x-readable-columns. Grouped rows support keys reached through retained IDs. Prefix with - for descending order. Use -status.open for open rows first. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
+            "description": "Use a comma-separated list of raw table columns or joined keys listed in x-readable-columns. For grouped rows, use group columns, aggregates or listed keys reached through retained IDs. Prefix with - for descending order. Use -status.open for open rows first. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
             "in": "query",
             "name": "sort",
             "schema": {

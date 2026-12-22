@@ -1,6 +1,10 @@
 use serde_json::{Value, json};
 
-use super::{TableColumns, array, complete, nullable, object, reference, tables};
+use super::{
+    TableColumns, array, complete, nullable, object,
+    readable::{FIRM_FIELDS, FIRM_STATUSES},
+    reference, tables,
+};
 
 const JSON: &str = "application/json";
 const CSV: &str = "text/csv";
@@ -147,6 +151,13 @@ fn order_filters(columns: &TableColumns, table: &str) -> Value {
                 props[format!("{name}_{suffix}")] = json!({"type":types});
             }
         }
+    }
+    if table == "mrp_planned_order" {
+        let values = FIRM_STATUSES.join("|");
+        props["firm_status"] = json!({"oneOf":[
+            reference("FirmStatus"),array(reference("FirmStatus")),
+            {"type":"string","pattern":format!("^({values})(,({values}))+$")}
+        ]});
     }
     let mut filters = object(props, &[]);
     filters["description"] = json!(format!(
@@ -382,9 +393,21 @@ fn forecast() -> Value {
     json!({"get":get,"post":post})
 }
 
+fn firm_status_parameter() -> Value {
+    json!({"name":"firm_status","in":"query","style":"form","explode":false,
+        "description":"Only for mrp_planned_order. Match any status in a comma-separated list.",
+        "schema":{"type":"array","minItems":1,"items":reference("FirmStatus")}})
+}
+
 fn table_read(path: &str, whole: &[&str], results: &[&str]) -> Value {
     let names: Vec<_> = whole.iter().chain(results).copied().collect();
-    let mut rows: Vec<_> = names.iter().map(|name| reference(name)).collect();
+    let mut rows: Vec<_> = names
+        .iter()
+        .map(|&name| match name {
+            "mrp_planned_order" => reference("PlannedOrderRow"),
+            _ => reference(name),
+        })
+        .collect();
     rows.push(json!({
         "type":"object","required":["count"],"properties":{"count":{"type":"integer","minimum":0}},
         "additionalProperties":true,
@@ -402,6 +425,9 @@ fn table_read(path: &str, whole: &[&str], results: &[&str]) -> Value {
     let mut group = String::from(
         "Comma-separated group columns. An empty value gives one group even when no rows match.",
     );
+    if path == "/api/mrp" {
+        group.push_str(" On mrp_planned_order, group_by=firm_status counts orders in each state.");
+    }
     if path == "/api/scheduling" {
         group.push_str(" On result tables, append :day to a timestamp column to group by date in the run's planning time zone.");
     }
@@ -421,11 +447,14 @@ fn table_read(path: &str, whole: &[&str], results: &[&str]) -> Value {
          "description":"Use column names as query keys. COLUMN=value matches a typed value. A comma always separates values. Timestamps cannot contain commas. Use null to match empty values. COLUMN_from and COLUMN_to give inclusive bounds for dates, times, timestamps, numbers and integers. Exact column names take precedence. Filters apply before grouping."}),
         json!({"in":"query","name":"group_by","allowEmptyValue":true,"schema":{"type":"string"},"description":group}),
         json!({"in":"query","name":"sort","schema":{"type":"string"},
-         "description":"Comma-separated output columns or keys from x-readable-columns. Grouped rows support keys reached through retained IDs. Prefix with - for descending order. Use -status.open for open rows first. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order."}),
+         "description":"Use a comma-separated list of raw table columns or joined keys listed in x-readable-columns. For grouped rows, use group columns, aggregates or listed keys reached through retained IDs. Prefix with - for descending order. Use -status.open for open rows first. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order."}),
         json!({"in":"query","name":"limit","schema":{"type":"integer","minimum":1,"maximum":10000},
          "description":"Rows default to 100 with a maximum of 1000. Groups default to 1000 with a maximum of 10000."}),
         json!({"in":"query","name":"offset","schema":{"type":"integer","minimum":0,"default":0}})
     ]);
+    if path == "/api/mrp" {
+        params.push(firm_status_parameter());
+    }
     get["parameters"] = Value::Array(params);
     get["responses"]["400"]["description"] = json!(
         "Unknown or repeated parameter, invalid column or invalid value. The message names the parameter."
@@ -470,7 +499,14 @@ fn export(page: &Value, whole: &[&str], results: &[&str]) -> Value {
     sort["description"] = json!(
         "Comma-separated table columns. Prefix with - for descending order. Joined keys are listed in x-sort-columns. Text uses C collation. Nulls come last. The primary key breaks ties."
     );
-    let columns = "Choose distinct columns in file order. Default to all table columns followed by the readable columns in x-readable-columns.";
+    let mut columns = String::from(
+        "Choose distinct columns in file order. Default to all table columns followed by the readable columns in x-readable-columns.",
+    );
+    if params.get("firm_status").is_some() {
+        columns.push_str(
+            " For mrp_planned_order, select any fields in x-optional-columns explicitly.",
+        );
+    }
     params["filters"]["description"] = json!(
         "Use column names as query keys. A comma separates equality values. Use null for missing values. COLUMN_from and COLUMN_to give inclusive bounds for dates, times, timestamps, numbers and integers. Omit limit, offset and group_by."
     );
@@ -499,10 +535,34 @@ fn export(page: &Value, whole: &[&str], results: &[&str]) -> Value {
             "additionalProperties":{"oneOf":[scalar,array(scalar.clone())]}
         }}}
     });
-    json!({"parameters":[params["table"]],"x-readable-columns":readable,"get":get,"post":post})
+    let mut csv =
+        json!({"parameters":[params["table"]],"x-readable-columns":readable,"get":get,"post":post});
+    if let Some(status) = params.get("firm_status") {
+        csv["x-optional-columns"]["mrp_planned_order"] =
+            json!(FIRM_FIELDS.iter().map(|f| f.0).collect::<Vec<_>>());
+        if let Some(query) = csv["get"]["parameters"].as_array_mut() {
+            query.push(status.clone());
+        }
+        csv["post"]["requestBody"]["content"][JSON]["schema"]["properties"]["firm_status"] = json!({
+            "description":"Only for mrp_planned_order. Use a JSON list for multiple statuses.",
+            "oneOf":[reference("FirmStatus"),array(reference("FirmStatus"))]
+        });
+    }
+    csv
 }
 
 pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
+    schemas["FirmStatus"] = json!({"type":"string","enum":FIRM_STATUSES,
+        "description":"The current status of the firm order, or not_firmed if there is no firm order."});
+    let mut planned = schemas["mrp_planned_order"]["properties"].clone();
+    for &(name, _, _) in FIRM_FIELDS {
+        planned[name] = match name {
+            "firm_status" => reference("FirmStatus"),
+            _ if name.ends_with(".id") => nullable(json!({"type":"string","format":"uuid"})),
+            _ => nullable(json!({"type":"string"})),
+        };
+    }
+    schemas["PlannedOrderRow"] = complete(planned);
     let mut paths = json!({});
     for (path, group, whole, results) in [
         ("/api/catalog", "Catalog", tables::CATALOG, &[][..]),

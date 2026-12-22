@@ -19,7 +19,10 @@ pub(super) fn projection(
     selected: Option<&str>,
     joins: &mut Vec<&'static str>,
 ) -> Result<(Vec<String>, String), Error> {
-    let extra = readable::fields(table);
+    let mut extra = readable::fields(table);
+    if table == "mrp_planned_order" && selected.is_some() {
+        extra.extend_from_slice(readable::FIRM_FIELDS);
+    }
     let names: Vec<_> = match selected {
         Some(list) => list.split(',').collect(),
         None => fields
@@ -40,6 +43,7 @@ pub(super) fn projection(
             let expr = super::readable_expression(&extra, name, joins)
                 .ok_or_else(|| invalid("columns"))?;
             let ty = match name {
+                _ if table == "mrp_planned_order" && name.ends_with(".id") => "uuid",
                 "requirement.need_date" => "date",
                 "operation_schedule.line_number" => "integer",
                 _ => "text",

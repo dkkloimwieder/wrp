@@ -1,6 +1,56 @@
 // Each entry gives the readable name, SQL expression and required joins in dependency order.
 pub(super) type Field = (&'static str, &'static str, &'static [&'static str]);
 
+pub(crate) const FIRM_STATUSES: [&str; 4] = ["not_firmed", "firmed", "converted", "cancelled"];
+pub(crate) const CLAIM: &str =
+    "LEFT JOIN mrp_firm_planned_order f ON f.origin_planned_order_id=t.id";
+pub(crate) const FIRM_STATUS: &str = "COALESCE(f.status,'not_firmed')";
+
+// These fields appear on planned-order pages and only on request in CSV.
+pub(crate) const FIRM_FIELDS: &[Field] = &[
+    ("firm_status", FIRM_STATUS, &[CLAIM]),
+    ("firm_planned_order.id", "f.id", &[CLAIM]),
+    (
+        "converted_purchase_order.id",
+        "f.converted_purchase_order_id",
+        &[CLAIM],
+    ),
+    (
+        "converted_purchase_order.number",
+        "po.number",
+        &[
+            CLAIM,
+            "LEFT JOIN purchase_order po ON po.id=f.converted_purchase_order_id",
+        ],
+    ),
+    (
+        "converted_work_order.id",
+        "f.converted_work_order_id",
+        &[CLAIM],
+    ),
+    (
+        "converted_work_order.number",
+        "wo.number",
+        &[
+            CLAIM,
+            "LEFT JOIN work_order wo ON wo.id=f.converted_work_order_id",
+        ],
+    ),
+    (
+        "converted_transfer_order.id",
+        "f.converted_transfer_order_id",
+        &[CLAIM],
+    ),
+    (
+        "converted_transfer_order.number",
+        "tr.number",
+        &[
+            CLAIM,
+            "LEFT JOIN transfer_order tr ON tr.id=f.converted_transfer_order_id",
+        ],
+    ),
+];
+
 const ITEM: &str = "LEFT JOIN item i ON i.id=t.item_id";
 const ITEM_NUMBER: Field = ("item.number", "i.number", &[ITEM]);
 const ITEM_UNIT: Field = (
@@ -168,6 +218,7 @@ fn lookup(out: &mut Vec<Field>, table: &str, column: &str) {
 pub(crate) fn is_text(name: &str) -> bool {
     !name.ends_with("_at")
         && !name.ends_with(".line_number")
+        && name != "firm_planned_order.id"
         && !matches!(name, "status.open" | "requirement.need_date")
 }
 
@@ -612,6 +663,13 @@ pub(crate) fn sort_fields<'a>(
             _ => continue,
         };
         result.push((label.0, label.1, field.2));
+    }
+    if table == "mrp_planned_order" && columns.clone().any(|c| c == "id") {
+        result.extend(
+            FIRM_FIELDS.iter().copied().filter(|(name, _, _)| {
+                !name.starts_with("converted_") || name.ends_with(".number")
+            }),
+        );
     }
     if !inputs {
         for field in fields_for(table, |id| columns.clone().any(|name| name == id)) {

@@ -9,6 +9,8 @@ use serde_json::Value;
 use sqlx::{Arguments, AssertSqlSafe, PgConnection, PgPool, postgres::PgArguments};
 use uuid::Uuid;
 
+use crate::readable::{CLAIM, FIRM_FIELDS, FIRM_STATUS, FIRM_STATUSES};
+
 use super::{
     Column, Error, ExportTimeout, Tables, columns, export, invalid, json,
     parameters::{names, parameters},
@@ -64,7 +66,16 @@ pub(super) async fn read(
     } else {
         None
     };
-    let (source, fields) = filtered(&mut tx, table, params, filters, &mut args).await?;
+    let planned_page = table == "mrp_planned_order" && group.is_none();
+    let (source, fields) = filtered(
+        &mut tx,
+        table,
+        params,
+        filters,
+        group.as_ref().and_then(Value::as_str),
+        &mut args,
+    )
+    .await?;
     let (source, fields, keys) = if let Some(group) = group {
         grouped(
             &source,
@@ -98,9 +109,42 @@ pub(super) async fn read(
         args.len() - 1,
         args.len()
     );
+    let mut fields = fields;
+    let source = if planned_page {
+        planned_orders(&source, &mut fields)
+    } else {
+        source
+    };
     let page = rows(&mut tx, &fields, &source, args).await?;
     tx.commit().await?;
     Ok(json(format!(r#"{{"rows":[{page}],"total":{total}}}"#)))
+}
+
+// Number the limited rows before joining the labels. A hash join can reorder them.
+fn planned_orders(page: &str, fields: &mut Vec<Column>) -> String {
+    let mut joins = Vec::new();
+    let mut labels = String::new();
+    for &(name, expr, needed) in FIRM_FIELDS {
+        super::add_joins(&mut joins, needed);
+        let column = Column {
+            name: name.into(),
+            ty: if name.ends_with(".id") {
+                "uuid"
+            } else {
+                "text"
+            }
+            .into(),
+            key: None,
+        };
+        labels.push_str(&format!(",{expr} AS {}", column.quoted()));
+        fields.push(column);
+    }
+    format!(
+        "(SELECT t.*{labels} FROM
+            (SELECT p.*, row_number() OVER () AS position FROM (SELECT t.* FROM {page}) p) t
+            {}) t ORDER BY t.position",
+        joins.join(" ")
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -140,7 +184,7 @@ pub(crate) async fn order_ids(
         args.add(id).map_err(Error::from_source)?;
         conditions.push(format!("id > ${}", args.len()));
     }
-    let (source, _) = filtered(&mut tx, table, params, conditions, &mut args).await?;
+    let (source, _) = filtered(&mut tx, table, params, conditions, None, &mut args).await?;
     // Count before LIMIT, in the same statement that selects the part.
     args.add(i64::try_from(limit).map_err(Error::from_source)?)
         .map_err(Error::from_source)?;
@@ -162,16 +206,23 @@ async fn filtered(
     table: &str,
     mut params: BTreeMap<String, Value>,
     mut filters: Vec<String>,
+    group: Option<&str>,
     args: &mut PgArguments,
 ) -> Result<(String, Vec<Column>), Error> {
     let search = params.remove("search");
     let search_in = names(params.remove("search_in"), "search_in")?;
-    let fields = columns(db, table).await?;
+    let mut fields = columns(db, table).await?;
+    let mut source = table_source(table, &fields);
+    if table == "mrp_planned_order" {
+        let status = params.remove("firm_status");
+        let by_status = group.is_some_and(|g| g.split(',').any(|name| name == "firm_status"));
+        if by_status || status.is_some() {
+            source = firm_source(status, by_status, &mut fields, args)?;
+        }
+    }
     for (name, value) in params {
         filters.push(filter(db, &fields, &name, value, args).await?);
     }
-    // The path matched a table in the fixed list. Column names come from its catalog.
-    let mut source = table_source(table, &fields);
     if !filters.is_empty() {
         source.push_str(" WHERE ");
         source.push_str(&filters.join(" AND "));
@@ -187,6 +238,45 @@ async fn filtered(
         return Err(invalid("search_in"));
     }
     Ok((source, fields))
+}
+
+// Scope the join so id and other raw filters stay unambiguous. Only grouping
+// needs the computed column in the source, never a default CSV export.
+fn firm_source(
+    status: Option<Value>,
+    by_status: bool,
+    fields: &mut Vec<Column>,
+    args: &mut PgArguments,
+) -> Result<String, Error> {
+    let mut select = "SELECT t.*".to_owned();
+    if by_status {
+        select.push_str(&format!(", {FIRM_STATUS} AS firm_status"));
+        fields.push(Column {
+            name: "firm_status".into(),
+            ty: "text".into(),
+            key: None,
+        });
+    }
+    select.push_str(&format!(" FROM mrp_planned_order t {CLAIM}"));
+    if let Some(value) = status {
+        let list = match value {
+            Value::Array(list) => list,
+            scalar => vec![scalar],
+        };
+        let mut values = Vec::new();
+        for v in &list {
+            let Some(s) = v.as_str().filter(|s| FIRM_STATUSES.contains(s)) else {
+                return Err(invalid("firm_status"));
+            };
+            values.push(s);
+        }
+        args.add(values).map_err(Error::from_source)?;
+        select.push_str(&format!(
+            " WHERE {FIRM_STATUS} = ANY(${}::text[])",
+            args.len()
+        ));
+    }
+    Ok(format!("({select})"))
 }
 
 // Keep joins inside the search so groups, counts and pages see the same raw rows.

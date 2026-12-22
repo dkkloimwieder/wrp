@@ -1,6 +1,8 @@
 #[path = "actions/bulk.rs"]
 mod bulk;
 mod common;
+#[path = "actions/firm_state.rs"]
+mod firm_state;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
