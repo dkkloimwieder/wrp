@@ -137,8 +137,8 @@ Use `--mrp-run ID` to include material pegs and advisory orders from MRP.
 ### Schedule the demo
 
 Continue in the same shell after the [quick start](#quick-start). Use `psql` to update only the scratch database.
-The demo needs run rates, a daily shift and one resource per work center.
-Link the shift to each work center so later MRP runs can estimate production time.
+The demo needs run rates, two daily shifts and one resource per work center.
+Link the shift calendar to each work center so later MRP runs can estimate production time.
 The scheduler uses each resource's own shift calendar.
 
 ```bash
@@ -147,19 +147,22 @@ cargo build -p wamn-sched
 psql "$DATABASE_URL" -X -1 -v ON_ERROR_STOP=1 \
   -c "UPDATE work_order_operation SET run_rate = 10 WHERE run_rate IS NULL" \
   -c "UPDATE bom_operation SET run_rate = 10 WHERE run_rate IS NULL" \
-  -c "INSERT INTO shift_calendar (id, code, name) VALUES (uuidv7(), 'DAY', 'Day shift')" \
+  -c "INSERT INTO shift_calendar (id, code, name) VALUES (uuidv7(), 'TWO_SHIFTS', 'Two daily shifts')" \
   -c "INSERT INTO shift_calendar_window (id, shift_calendar_id, weekday, start_time, end_time)
-      SELECT uuidv7(), id, generate_series(0, 6), '08:00', '16:00' FROM shift_calendar WHERE code = 'DAY'" \
+      SELECT uuidv7(), c.id, generate_series(0, 6), s.start_time, s.end_time
+      FROM shift_calendar c
+      CROSS JOIN (VALUES (time '08:00', time '16:00'), (time '16:00', time '24:00')) s(start_time, end_time)
+      WHERE c.code = 'TWO_SHIFTS'" \
   -c "INSERT INTO work_center_shift_calendar (work_center_id, shift_calendar_id)
-      SELECT w.id, c.id FROM work_center w CROSS JOIN shift_calendar c WHERE c.code = 'DAY'" \
+      SELECT w.id, c.id FROM work_center w CROSS JOIN shift_calendar c WHERE c.code = 'TWO_SHIFTS'" \
   -c "INSERT INTO sched_resource (id, site_location_id, resource_type, work_center_id, code, name, shift_calendar_id)
       SELECT uuidv7(), w.site_location_id, 'work_center', w.id, w.number, w.name, c.id
-      FROM work_center w CROSS JOIN shift_calendar c WHERE c.code = 'DAY'"
+      FROM work_center w CROSS JOIN shift_calendar c WHERE c.code = 'TWO_SHIFTS'"
 mrp_run=$(psql "$DATABASE_URL" -XAtc 'SELECT authoritative_run_id FROM mrp_planning_control')
 wamn-sched run --snapshot-at 2026-01-05T11:00:00Z --mrp-run "$mrp_run" --fail-fast
 ```
 
-The scheduler books the rotor and pump operations.
+The scheduler books both operations, one for the rotor and one for the pump. It reports no exceptions.
 
 ### Run options and ejected orders
 
@@ -211,6 +214,18 @@ Open a second terminal at the repository root. Run the remaining demo commands i
 The two demo calls generate data without saving it. Pipe each response to the import call.
 Load the catalog first. Then generate 50 sales orders for five items and 12 weeks of forecasts.
 Run MRP with a 400-day horizon.
+
+The catalog sets a maximum quantity for each work order and purchase order.
+MRP splits larger quantities into separate orders. Several orders can start on the same day.
+A maximum build fits in two weekday shifts, from 06:00 to 14:00 and from 14:00 to 22:00.
+The generator adds setup and run time across all operations.
+It rounds capacity down to a whole number below 10, a multiple of 5 from 10 to 99 or a multiple of 50 from 100 up.
+The reference lot has 100 units for a shared assembly and 10 for any other build.
+The generator caps this lot at the maximum. Each reference lot takes one working day.
+
+For each purchased part, the generator finds the largest quantity that one maximum order of a direct parent uses.
+It multiplies that quantity by ten and rounds up to a multiple of 100. The minimum is 500 units and the maximum is 5,000.
+The six-day dampener suppresses advice to move split purchases later within a seven-day order period.
 
 Each item's sales span starts `min_days` calendar days after `start_date` plus `days_per_level` days per BOM level (both default to zero).
 Set `horizon_days` on the MRP run to cover the later sales and forecasts.
@@ -771,8 +786,9 @@ scripts/render-plan.sh                         # latest published run in DATABAS
 scripts/render-plan.sh --run <run id> --out plan.html
 ```
 
-With `--workload N`, the script creates a unique scratch database, loads the benchmark workload with N product families, runs MRP and drops the database on exit.
-Keep N small. The page shows every order, and 500 families give about 48,000 bars.
+With `--workload N`, the script creates a scratch database and loads N product families from the benchmark.
+It adds a second weekday shift from 16:00 to midnight. It runs MRP and drops the database on exit.
+Keep N small. The page shows every order, and 500 families give 39,287 bars.
 
 ## Decisions and defaults
 

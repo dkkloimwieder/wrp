@@ -72,6 +72,7 @@ struct Item {
     depth: u32,
     days: u32,
     stock: u32,
+    max_order_qty: u32,
     children: BTreeMap<String, u32>,
     operations: BTreeMap<u32, (String, Decimal, Decimal)>,
 }
@@ -127,6 +128,7 @@ fn catalog_structure_and_lead_times() -> Result<()> {
                         depth,
                         days: r[4].parse()?,
                         stock,
+                        max_order_qty: r[8].parse()?,
                         ..Item::default()
                     }
                 )
@@ -182,7 +184,6 @@ fn catalog_structure_and_lead_times() -> Result<()> {
                 assert!(units <= 1000, "{key} needs {units}");
                 if depth == 20 {
                     paths.push(days);
-                    assert!((75..=120).contains(&days), "{key} takes {days} days");
                     let mut link = Some(item);
                     while let Some(i) = link {
                         assert_eq!(i.stock, 0);
@@ -218,7 +219,7 @@ fn catalog_structure_and_lead_times() -> Result<()> {
             (2..=4).contains(&count("purchased"))
         });
         assert!((1..=2).contains(&item.operations.len()));
-        let lot = if shared { 100 } else { 10 };
+        let lot = item.max_order_qty.min(if shared { 100 } else { 10 });
         let mut seconds = Decimal::ZERO;
         for (_, setup, rate) in item.operations.values() {
             let run = Decimal::from(lot * 3600)
@@ -233,9 +234,15 @@ fn catalog_structure_and_lead_times() -> Result<()> {
             .checked_div(Decimal::from(16 * 3600))
             .context("Lead time overflow")?;
         assert_eq!(Decimal::from(item.days), days.ceil(), "{key}");
-        let max_days = if item.category == "finished" { 4 } else { 2 };
-        assert!((1..=max_days).contains(&item.days), "{key}");
+        assert_eq!(item.days, 1, "{key}");
     }
+    // Longest path for each 20-level product, in product number order.
+    assert_eq!(
+        paths,
+        [
+            73, 77, 78, 76, 80, 75, 78, 80, 73, 75, 79, 79, 76, 78, 78, 78, 79, 78, 78, 75
+        ]
+    );
     eprintln!("largest {largest}, working days {paths:?}");
     Ok(())
 }
@@ -268,7 +275,7 @@ async fn importing_twice_changes_nothing_and_mrp_plans_all_twenty_levels(
 }
 
 async fn check_late_sale(pool: &PgPool, short: Uuid) -> Result<()> {
-    let (due, projected, late): (NaiveDate, NaiveDate, bool) = sqlx::query_as(
+    let pegs: Vec<(NaiveDate, NaiveDate, bool)> = sqlx::query_as(
         "SELECT r.need_date, o.projected_available_date, p.late
          FROM mrp_requirement r
          JOIN mrp_pegging p ON (p.mrp_run_id,p.requirement_id)=(r.mrp_run_id,r.id)
@@ -277,20 +284,28 @@ async fn check_late_sale(pool: &PgPool, short: Uuid) -> Result<()> {
          WHERE r.mrp_run_id=$1 AND r.demand_sales_order_line_id IS NOT NULL",
     )
     .bind(short)
-    .fetch_one(pool)
+    .fetch_all(pool)
     .await?;
-    assert_eq!(due, "2026-02-05".parse::<NaiveDate>()?);
-    assert!(projected > due, "Projected {projected}, due {due}");
-    assert!(late, "MRP should mark the sale late");
-    let messages: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM mrp_action_message a JOIN item i ON i.id=a.item_id
+    assert_eq!(pegs.len(), 5, "Five lots of two cover the sale");
+    for (due, projected, late) in pegs {
+        assert_eq!(due, "2026-02-05".parse::<NaiveDate>()?);
+        assert!(projected > due, "Projected {projected}, due {due}");
+        assert!(late, "MRP should mark each lot late");
+    }
+    let messages: (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(DISTINCT a.supply_id)
+         FROM mrp_action_message a JOIN item i ON i.id=a.item_id
          WHERE a.mrp_run_id=$1 AND i.number=$2 AND a.action_type='late_component'",
     )
     .bind(short)
     .bind(PRODUCT)
     .fetch_one(pool)
     .await?;
-    assert_eq!(messages, 1, "Missing late component message for {PRODUCT}");
+    assert_eq!(
+        messages,
+        (5, 5),
+        "Expected one late component message per lot of {PRODUCT}"
+    );
     Ok(())
 }
 
@@ -334,29 +349,44 @@ async fn check_chain(pool: &PgPool, run: Uuid) -> Result<()> {
         number: String,
         release_date: NaiveDate,
         available_date: NaiveDate,
-        quantity: Decimal,
+        lots: Vec<Decimal>,
         projected_available_date: Option<NaiveDate>,
         past_due: bool,
     }
     let orders: Vec<WorkOrder> = sqlx::query_as(
-        "SELECT i.number, o.release_date, o.available_date, o.quantity,
+        "SELECT i.number, o.release_date, o.available_date,
+                array_agg(o.quantity ORDER BY o.quantity) AS lots,
                 o.projected_available_date, o.past_due
          FROM mrp_planned_order o JOIN item i ON i.id=o.item_id
-         WHERE o.mrp_run_id=$1 AND o.order_type='work'",
+         WHERE o.mrp_run_id=$1 AND o.order_type='work'
+         GROUP BY i.number, o.release_date, o.available_date, o.projected_available_date, o.past_due",
     )
     .bind(run)
     .fetch_all(pool)
     .await?;
     let order = |item: &str| {
         let matches: Vec<_> = orders.iter().filter(|o| o.number == item).collect();
-        assert_eq!(matches.len(), 1, "Expected one work order for {item}");
+        assert_eq!(matches.len(), 1, "Expected one set of dates for {item}");
         matches[0]
     };
     let mut item = PRODUCT;
     let mut deadline = "2027-01-05".parse::<NaiveDate>()?;
     for level in (1..=20).rev() {
         let work = order(item);
-        assert_eq!(work.quantity, Decimal::TEN, "{item}");
+        let expected: &[u32] = match item {
+            PRODUCT => &[2; 5],
+            "D10-A3422" | "D10-A3434" => &[3, 7],
+            "D10-A3429" | "D10-A3435" => &[1, 9],
+            _ => &[10],
+        };
+        assert!(
+            work.lots
+                .iter()
+                .copied()
+                .eq(expected.iter().copied().map(Decimal::from)),
+            "{item} has lots {:?}",
+            work.lots
+        );
         assert_eq!(
             work.projected_available_date,
             Some(work.available_date),
@@ -391,5 +421,149 @@ async fn check_chain(pool: &PgPool, run: Uuid) -> Result<()> {
         (first + Months::new(3)..=first + Months::new(6)).contains(&finished),
         "First purchase {first}, finished {finished}"
     );
+    Ok(())
+}
+
+#[test]
+fn maximum_build_fills_two_shifts_to_the_next_practical_step() -> Result<()> {
+    let mut operations = BTreeMap::<String, BTreeMap<String, (Decimal, Decimal)>>::new();
+    for row in csv::Reader::from_reader(BOM.as_bytes()).records() {
+        let r = row?;
+        operations
+            .entry(r[0].into())
+            .or_default()
+            .insert(r[1].into(), (r[3].parse()?, r[4].parse()?));
+    }
+    let capacity = Decimal::from(57_600);
+    for row in csv::Reader::from_reader(ITEMS.as_bytes()).records() {
+        let r = row?;
+        if &r[2] == "purchased" {
+            continue;
+        }
+        let key = &r[0];
+        let max = r.get(8).context("Missing max_order_qty")?.parse::<u32>()?;
+        let step = match max {
+            1..=9 => 1,
+            10..=99 => 5,
+            _ => 50,
+        };
+        assert!(
+            max > 0 && max.is_multiple_of(step),
+            "{key} has maximum {max}"
+        );
+        for qty in [max, max + step] {
+            let mut seconds = Decimal::ZERO;
+            for &(setup, rate) in operations[key].values() {
+                let run = Decimal::from(qty)
+                    .checked_mul(Decimal::from(3600))
+                    .and_then(|s| s.checked_div(rate))
+                    .context("Invalid run time")?;
+                seconds = seconds
+                    .checked_add(setup)
+                    .and_then(|s| s.checked_add(run))
+                    .context("Time overflow")?;
+            }
+            assert_eq!(
+                seconds <= capacity,
+                qty == max,
+                "{key} takes {seconds} seconds for {qty}"
+            );
+        }
+        assert_eq!(&r[4], "1", "{key}");
+    }
+    Ok(())
+}
+
+#[test]
+fn purchase_maximums_follow_the_largest_direct_parent_use() -> Result<()> {
+    let mut limits = BTreeMap::new();
+    let mut purchases = BTreeMap::new();
+    for row in csv::Reader::from_reader(ITEMS.as_bytes()).records() {
+        let r = row?;
+        let max = r.get(8).context("Missing max_order_qty")?.parse::<u64>()?;
+        limits.insert(r[0].to_owned(), max);
+        if &r[2] == "purchased" {
+            purchases.insert(r[0].to_owned(), 0);
+        }
+    }
+    for row in csv::Reader::from_reader(BOM.as_bytes()).records() {
+        let r = row?;
+        if let Some(largest) = purchases.get_mut(&r[5]) {
+            let used = limits[&r[0]]
+                .checked_mul(r[6].parse()?)
+                .context("Usage overflow")?;
+            *largest = used.max(*largest);
+        }
+    }
+    for (key, used) in purchases {
+        let expected = used
+            .checked_mul(10)
+            .context("Purchase overflow")?
+            .clamp(500, 5000)
+            .next_multiple_of(100);
+        assert_eq!(limits[&key], expected, "{key}");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn planned_orders_respect_source_maximums(pool: PgPool) -> Result<()> {
+    let catalog = common::request(&pool, "GET", "/api/demo/catalog", "", b"").await?;
+    import(&pool, catalog.body.as_bytes()).await?;
+    let run = plan_sale(&pool, "2027-01-05").await?;
+    check_maximum_lead_times(&pool).await?;
+    let (work, bought, invalid): (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE o.order_type='work'),
+                count(*) FILTER (WHERE o.order_type='purchase'),
+                count(*) FILTER (WHERE s.max_order_qty IS NULL OR o.quantity > s.max_order_qty)
+         FROM mrp_planned_order o JOIN item_source s ON s.id=o.item_source_id
+         WHERE o.mrp_run_id=$1",
+    )
+    .bind(run)
+    .fetch_one(&pool)
+    .await?;
+    assert!(work > 0 && bought > 0);
+    assert_eq!(invalid, 0, "Orders with missing or exceeded maximums");
+    let sources: BTreeMap<String, Decimal> = sqlx::query_as(
+        "SELECT i.number, s.max_order_qty FROM item_source s JOIN item i ON i.id=s.item_id",
+    )
+    .fetch_all(&pool)
+    .await?
+    .into_iter()
+    .collect();
+    for row in csv::Reader::from_reader(ITEMS.as_bytes()).records() {
+        let r = row?;
+        assert_eq!(sources[&r[0]], r[8].parse::<Decimal>()?, "{}", &r[0]);
+    }
+    let dampened: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM item_planning_policy p
+         JOIN item_source s USING (item_id, site_location_id)
+         WHERE s.source_type='buy' AND p.lot_sizing_rule='poq'
+           AND p.reschedule_out_dampener_days=p.period_order_days-1",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(dampened, 5000);
+    Ok(())
+}
+
+async fn check_maximum_lead_times(pool: &PgPool) -> Result<()> {
+    // Start on Monday so the next working day is Tuesday on every demo route.
+    let options = wamn_mrp::ExtractOptions::new("2026-01-05T00:00:00Z".parse()?);
+    let snapshot = wamn_mrp::extract(pool, &options).await?.snapshot;
+    let calendars = mrp_core::schedule::CalendarIndex::new(&snapshot)?;
+    let tuesday = "2026-01-06".parse::<NaiveDate>()?;
+    let mut builds = 0;
+    for source in &snapshot.sources {
+        if source.source_type == mrp_core::SourceType::Make {
+            let max = source.max_order_qty.context("Missing build maximum")?;
+            assert!(source.lead_time_per_unit_days.is_some());
+            let route = calendars.for_quantity(source, max)?;
+            let dates = route.forward(snapshot.snapshot_date, 0)?;
+            assert_eq!(dates.receipt_date, tuesday, "{:?}", source.id);
+            builds += 1;
+        }
+    }
+    assert_eq!(builds, 5000);
     Ok(())
 }

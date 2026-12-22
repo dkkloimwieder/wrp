@@ -15,23 +15,32 @@ impl SplitMix64 {
     }
 }
 
+const DAY_SECONDS: u64 = 16 * 3600;
+const SETUP_SECONDS: u64 = 1800;
+
+fn build_limit(ops: u64, rate: Decimal) -> Result<u64> {
+    // All operations on a route have the same setup and rate.
+    let run_seconds = DAY_SECONDS - ops * SETUP_SECONDS;
+    let units = Decimal::from(run_seconds)
+        .checked_mul(rate)
+        .and_then(|n| n.checked_div(Decimal::from(ops * 3600)))
+        .context("Invalid demo capacity")?;
+    let whole = u64::try_from(units.floor())?;
+    Ok(match whole {
+        0..=9 => whole.max(1),
+        10..=99 => whole / 5 * 5,
+        _ => whole / 50 * 50,
+    })
+}
+
 /// Builds item and component CSV text in a stable order.
 pub fn generate() -> Result<(String, String)> {
     let mut rng = SplitMix64(702);
-    let mut items =
-        String::from("number,name,kind,levels,lead_time_days,vendor,period_order_days,stock_qty\n");
+    // Draw purchase lead times first. Write those rows once we know all parent lots.
+    let mut purchases: Vec<_> = (0..5000).map(|_| (10 + rng.below(51), 0_u64)).collect();
+    let mut builds = String::new();
     let mut bom =
         String::from("parent,operation,work_center,setup_time,run_rate,component,quantity\n");
-    for i in 0..5000 {
-        let days = 10 + rng.below(51);
-        let stock = if i % 4 == 0 { 200 } else { 0 };
-        writeln!(
-            items,
-            "D10-P{i:04},Part {i},purchased,0,{days},D10-V{:02},7,{stock}",
-            i % 20
-        )?;
-    }
-
     let mut part = 0;
     let mut next_shared = [0; 3];
     let mut chain_count = 0;
@@ -102,10 +111,7 @@ pub fn generate() -> Result<(String, String)> {
                 lines.push((format!("D10-S{index:03}"), qty));
             }
             let parts = if shared { 3 } else { 2 + rng.below(3) };
-            for _ in 0..parts {
-                lines.push((format!("D10-P{part:04}"), 1 + rng.below(4)));
-                part = (part + 7919) % 5000;
-            }
+            let quantities: Vec<_> = (0..parts).map(|_| 1 + rng.below(4)).collect();
             let ops = 1 + rng.below(2);
             // At 0.333334 units per hour, one unit rounds up to 10,800 seconds.
             let rates: &[&str] = match category {
@@ -114,19 +120,25 @@ pub fn generate() -> Result<(String, String)> {
                 _ => &["1", "1.2", "1.5", "2", "3", "4"],
             };
             let rate = rates[(level + route) % rates.len()].parse::<Decimal>()?;
-            let lot = if shared { 100 } else { 10 };
-            // Each working day has two eight-hour shifts.
-            let setup_s = 1800;
+            let max = build_limit(ops, rate)?;
+            for qty in quantities {
+                lines.push((format!("D10-P{part:04}"), qty));
+                let used = max.checked_mul(qty).context("Component usage overflow")?;
+                let largest = &mut purchases[part].1;
+                *largest = (*largest).max(used);
+                part = (part + 7919) % purchases.len();
+            }
+            let lot = max.min(if shared { 100 } else { 10 });
             let days = Decimal::from(ops * lot * 3600)
                 .checked_div(rate)
-                .and_then(|run| run.checked_add(Decimal::from(ops * setup_s)))
-                .and_then(|total| total.checked_div(Decimal::from(16 * 3600)))
+                .and_then(|run| run.checked_add(Decimal::from(ops * SETUP_SECONDS)))
+                .and_then(|total| total.checked_div(Decimal::from(DAY_SECONDS)))
                 .context("Invalid demo lead time")?
                 .ceil();
             let period = if category == "finished" { "" } else { "7" };
             writeln!(
-                items,
-                "{number},{name},{category},{level},{days},,{period},{stock}"
+                builds,
+                "{number},{name},{category},{level},{days},,{period},{stock},{max}"
             )?;
             let center = rng.below(10);
             for (i, (component, qty)) in lines.iter().enumerate() {
@@ -138,12 +150,29 @@ pub fn generate() -> Result<(String, String)> {
                 let wc = (center + op - 1) % 10;
                 writeln!(
                     bom,
-                    "{number},{op}0,D10-W{wc},{setup_s},{rate},{component},{qty}"
+                    "{number},{op}0,D10-W{wc},{SETUP_SECONDS},{rate},{component},{qty}"
                 )?;
             }
             previous = Some(number);
         }
     }
+    let mut items = String::from(
+        "number,name,kind,levels,lead_time_days,vendor,period_order_days,stock_qty,max_order_qty\n",
+    );
+    for (i, (days, largest)) in purchases.into_iter().enumerate() {
+        let stock = if i % 4 == 0 { 200 } else { 0 };
+        let max = largest
+            .checked_mul(10)
+            .and_then(|n| n.checked_next_multiple_of(100))
+            .context("Purchase quantity overflow")?
+            .clamp(500, 5000);
+        writeln!(
+            items,
+            "D10-P{i:04},Part {i},purchased,0,{days},D10-V{:02},7,{stock},{max}",
+            i % 20
+        )?;
+    }
+    items.push_str(&builds);
     Ok((items, bom))
 }
 

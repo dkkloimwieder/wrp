@@ -61,6 +61,13 @@ if [[ -n $families ]]; then
     echo "CREATE TEMP TABLE workload ON COMMIT DROP AS"
     echo "  SELECT generate_series(1, $families)::int AS n, '2026-01-05'::date AS day0;"
     cat "$root/crates/wamn-mrp/benches/pipeline.sql"
+    # Keep the single shift in the shared benchmark and test fixture.
+    cat <<'SQL'
+UPDATE shift_calendar SET code = 'TWO_SHIFTS', name = 'Two weekday shifts' WHERE code = 'DAY';
+INSERT INTO shift_calendar_window (id, shift_calendar_id, weekday, start_time, end_time)
+SELECT uuidv7(), id, generate_series(0, 4), '16:00', '24:00'
+FROM shift_calendar WHERE code = 'TWO_SHIFTS';
+SQL
     echo "COMMIT;"
   } | psql "$url" -X -v ON_ERROR_STOP=1 -q
   wamn run --snapshot-at 2026-01-05T00:00:00Z

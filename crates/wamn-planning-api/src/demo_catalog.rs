@@ -20,6 +20,7 @@ struct Item {
     vendor: Option<String>,
     period_order_days: Option<u32>,
     stock_qty: u32,
+    max_order_qty: u32,
 }
 
 #[derive(Deserialize)]
@@ -139,14 +140,17 @@ pub(crate) fn document() -> Result<Value, csv::Error> {
                 "uom_type":FAMILY,"stock_uom":UNIT,"purchase_uom":UNIT,"sales_uom":UNIT,"consumption_uom":UNIT
             }),
         );
-        add(
-            "item_planning_policy",
-            json!({
-                "item":number,"site_location":SITE,"planning_method":"mrp",
-                "lot_sizing_rule":if item.period_order_days.is_some() {"poq"}else{"l4l"},
-                "period_order_days":item.period_order_days
-            }),
-        );
+        let mut policy = json!({
+            "item":number,"site_location":SITE,"planning_method":"mrp",
+            "lot_sizing_rule":if item.period_order_days.is_some() {"poq"}else{"l4l"},
+            "period_order_days":item.period_order_days
+        });
+        if item.vendor.is_some()
+            && let Some(days) = item.period_order_days
+        {
+            policy["reschedule_out_dampener_days"] = json!(days.saturating_sub(1));
+        }
+        add("item_planning_policy", policy);
         if item.stock_qty > 0 {
             add(
                 "inventory",
@@ -156,8 +160,10 @@ pub(crate) fn document() -> Result<Value, csv::Error> {
                 }),
             );
         }
-        let mut source =
-            json!({"item":number,"site_location":SITE,"lead_time_days":item.lead_time_days});
+        let mut source = json!({
+            "item":number,"site_location":SITE,"lead_time_days":item.lead_time_days,
+            "max_order_qty":item.max_order_qty.to_string()
+        });
         if let Some(vendor) = item.vendor {
             source["source_type"] = json!("buy");
             source["vendor"] = json!(vendor);
