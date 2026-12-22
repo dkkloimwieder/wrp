@@ -3,6 +3,7 @@
 //! The service calls the planning and scheduling libraries. It holds no
 //! planning or scheduling logic.
 
+mod demo_catalog;
 mod error;
 mod forecast_csv;
 mod import;
@@ -37,6 +38,7 @@ pub fn router(pool: PgPool) -> Router {
         .route("/api/operations", get(read::operations))
         .route("/api/mrp", get(read::mrp))
         .route("/api/scheduling", get(read::scheduling))
+        .route("/api/demo/catalog", get(demo_catalog::get))
         .fallback(async || Error::new(StatusCode::NOT_FOUND, "not_found", "Unknown path."))
         .method_not_allowed_fallback(async || {
             Error::new(
