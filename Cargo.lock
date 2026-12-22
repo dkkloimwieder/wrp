@@ -2084,6 +2084,7 @@ dependencies = [
  "chrono",
  "clap",
  "csv",
+ "futures-util",
  "mrp-core",
  "rand 0.10.5",
  "rust_decimal",

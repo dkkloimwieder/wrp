@@ -1,21 +1,23 @@
-use std::collections::BTreeMap;
-
 use axum::{
-    extract::{Path, Query, rejection::PathRejection},
-    http::{StatusCode, Uri},
+    extract::{Path, Request, rejection::PathRejection},
+    http::StatusCode,
     response::Response,
 };
+use serde_json::Value;
 use sqlx::{Arguments, AssertSqlSafe, PgConnection, PgPool, postgres::PgArguments};
 
 use super::{
-    Column, Error, Tables, columns, invalid, json, primary_key, rows, snapshot, table_source,
+    Column, Error, ExportTimeout, Tables, columns, export, invalid, json,
+    parameters::{names, parameters},
+    primary_key, rows, snapshot, table_source,
 };
 
 pub(super) async fn read(
     pool: PgPool,
     tables: &Tables,
     path: Result<Path<String>, PathRejection>,
-    uri: Uri,
+    request: Request,
+    export: Option<ExportTimeout>,
 ) -> Result<Response, Error> {
     let Path(table) = path.map_err(|_| invalid("table"))?;
     let table = table.as_str();
@@ -23,16 +25,19 @@ pub(super) async fn read(
     if !result && !tables.whole.contains(&table) {
         return Err(Error::new(StatusCode::NOT_FOUND, "Unknown table."));
     }
-    let Query(pairs) =
-        Query::<Vec<(String, String)>>::try_from_uri(&uri).map_err(|_| invalid("query"))?;
-    let mut params = BTreeMap::new();
-    for (name, value) in &pairs {
-        if params.insert(name.as_str(), value.as_str()).is_some() {
-            return Err(invalid(name));
+    let mut params = parameters(request).await?;
+    let selected = if export.is_some() {
+        for key in ["limit", "offset", "group_by"] {
+            if params.contains_key(key) {
+                return Err(invalid(key));
+            }
         }
-    }
+        names(params.remove("columns"), "columns")?
+    } else {
+        None
+    };
     let group = params.remove("group_by");
-    let sort = params.remove("sort");
+    let sort = names(params.remove("sort"), "sort")?;
     let (default, max) = if group.is_some() {
         (1000, 10000)
     } else {
@@ -43,19 +48,22 @@ pub(super) async fn read(
     let mut tx = snapshot(&pool).await?;
     let mut args = PgArguments::default();
     let mut filters = Vec::new();
-    if result {
+    let run = if result {
         let requested = params
             .remove("run")
-            .map(uuid::Uuid::parse_str)
+            .map(|v| uuid::Uuid::parse_str(v.as_str().unwrap_or_default()))
             .transpose()
             .map_err(|_| invalid("run"))?;
         let run = tables.run(&mut tx, requested).await?;
         args.add(run).map_err(Error::from_source)?;
         filters.push(tables.run_filter(table));
-    }
+        run
+    } else {
+        None
+    };
     let fields = columns(&mut tx, table).await?;
     for (name, value) in params {
-        filters.push(filter(&mut tx, &fields, name, value, &mut args).await?);
+        filters.push(filter(&mut tx, &fields, &name, value, &mut args).await?);
     }
     // The path matched a table in the fixed list. Column names come from its catalog.
     let mut source = table_source(table, &fields);
@@ -64,12 +72,27 @@ pub(super) async fn read(
         source.push_str(&filters.join(" AND "));
     }
     let (source, fields, keys) = if let Some(group) = group {
-        grouped(&source, &fields, group, result && tables.prefix == "sched")?
+        grouped(
+            &source,
+            &fields,
+            group.as_str().unwrap_or_default(),
+            result && tables.prefix == "sched",
+        )?
     } else {
         let keys = primary_key(&fields);
         (format!("SELECT * FROM {source}"), fields, keys)
     };
-    let order = ordering(sort, &fields, keys)?;
+    let mut joins = Vec::new();
+    let order = ordering(sort.as_deref(), &fields, keys, &mut joins)?;
+    if let Some(ExportTimeout(timeout)) = export {
+        let (header, output) = export::projection(table, &fields, selected.as_deref(), &mut joins)?;
+        let sql = format!(
+            "SELECT {output} FROM ({source}) t {} {order}",
+            joins.join(" ")
+        );
+        return export::download(tx, table, run, header, sql, args, timeout).await;
+    }
+    let order = format!("{} {order}", joins.join(" "));
     let count = format!("SELECT count(*) FROM ({source}) t");
     let total: i64 = sqlx::query_scalar_with(AssertSqlSafe(count), args.clone())
         .fetch_one(&mut *tx)
@@ -86,11 +109,19 @@ pub(super) async fn read(
     Ok(json(format!(r#"{{"rows":[{page}],"total":{total}}}"#)))
 }
 
-fn number(value: Option<&str>, name: &str, default: i64, min: i64, max: i64) -> Result<i64, Error> {
+fn number(
+    value: Option<Value>,
+    name: &str,
+    default: i64,
+    min: i64,
+    max: i64,
+) -> Result<i64, Error> {
     let Some(value) = value else {
         return Ok(default);
     };
     value
+        .as_str()
+        .unwrap_or_default()
         .parse()
         .ok()
         .filter(|n| (min..=max).contains(n))
@@ -114,7 +145,7 @@ async fn filter(
     db: &mut PgConnection,
     fields: &[Column],
     name: &str,
-    value: &str,
+    value: Value,
     args: &mut PgArguments,
 ) -> Result<String, Error> {
     let find = |name: &str| fields.iter().find(|c| c.name == name);
@@ -127,22 +158,31 @@ async fn filter(
     } else {
         return Err(invalid(name));
     };
-    if value.contains('\0')
-        || (op != "=" && (value.contains(',') || !column.numeric() && !column.temporal()))
-    {
+    if op != "=" && !column.numeric() && !column.temporal() {
         return Err(invalid(name));
     }
     let c = column.quoted();
     let ty = column.base_type();
-    let mut values: Vec<_> = if op == "=" {
-        value.split(',').collect()
-    } else {
-        vec![value]
+    let list = match value {
+        Value::Array(values) if op == "=" => values,
+        v => vec![v],
     };
+    if list.is_empty() {
+        return Ok("FALSE".into());
+    }
     let mut tests = Vec::new();
-    if op == "=" && values.contains(&"null") {
-        tests.push(format!("{c} IS NULL"));
-        values.retain(|v| *v != "null");
+    let mut values = Vec::new();
+    for v in list {
+        match v {
+            Value::Null if op == "=" => {
+                if tests.is_empty() {
+                    tests.push(format!("{c} IS NULL"));
+                }
+            }
+            Value::String(s) if !s.contains('\0') => values.push(s),
+            Value::Number(_) | Value::Bool(_) => values.push(v.to_string()),
+            _ => return Err(invalid(name)),
+        }
     }
     if !values.is_empty() {
         // Validate just the inputs. Errors from the read itself stay database errors.
@@ -153,14 +193,29 @@ async fn filter(
         .bind(&values)
         .bind(&column.ty)
         .bind(ty)
-        .fetch_one(db)
+        .fetch_one(&mut *db)
         .await?;
         if !valid {
             return Err(invalid(name));
         }
+        // Resolve relative dates and zone-free timestamps before CSV changes the zone.
+        if column.temporal() {
+            let sql = format!("SELECT v::{ty}::text FROM unnest($1::text[]) v");
+            values = sqlx::query_scalar(AssertSqlSafe(sql))
+                .bind(&values)
+                .fetch_all(&mut *db)
+                .await?;
+        }
         if values.len() == 1 {
-            args.add(values[0]).map_err(Error::from_source)?;
+            args.add(&values[0]).map_err(Error::from_source)?;
             tests.push(format!("{c} {op} ${}::text::{ty}", args.len()));
+        } else if ty == "uuid" {
+            let ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT $1::text[]::uuid[]")
+                .bind(&values)
+                .fetch_one(db)
+                .await?;
+            args.add(ids).map_err(Error::from_source)?;
+            tests.push(format!("{c} = ANY(${}::uuid[])", args.len()));
         } else {
             args.add(values).map_err(Error::from_source)?;
             tests.push(format!("{c} = ANY(${}::text[]::{ty}[])", args.len()));
@@ -255,7 +310,12 @@ fn grouped(
     Ok((sql, output, keys))
 }
 
-fn ordering(sort: Option<&str>, fields: &[Column], keys: Vec<String>) -> Result<String, Error> {
+fn ordering(
+    sort: Option<&str>,
+    fields: &[Column],
+    keys: Vec<String>,
+    joins: &mut Vec<&'static str>,
+) -> Result<String, Error> {
     let mut order = Vec::new();
     let mut sql = String::new();
     if let Some(sort) = sort {
@@ -265,7 +325,9 @@ fn ordering(sort: Option<&str>, fields: &[Column], keys: Vec<String>) -> Result<
                 None => (part, "ASC"),
             };
             let key = if name == "item.number" && fields.iter().any(|c| c.name == "item_id") {
-                sql = r#"LEFT JOIN item i ON i.id=t."item_id""#.into();
+                if joins.is_empty() {
+                    joins.push(crate::readable::ITEM);
+                }
                 r#"i."number" COLLATE "C""#.into()
             } else {
                 fields

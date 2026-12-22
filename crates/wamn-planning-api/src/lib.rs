@@ -10,7 +10,10 @@ mod error;
 mod forecast_csv;
 mod import;
 mod read;
+mod readable;
 mod tables;
+
+use std::time::Duration;
 
 use axum::{
     Router,
@@ -21,20 +24,28 @@ use axum::{
 use error::Error;
 use sqlx::PgPool;
 
+const EXPORT_SEND_TIMEOUT: Duration = Duration::from_secs(60);
 const IMPORT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Builds the service for one database.
 pub fn router(pool: PgPool) -> Router {
-    routes(pool, read::RUN_ROW_LIMIT)
+    routes(pool, read::RUN_ROW_LIMIT, EXPORT_SEND_TIMEOUT)
 }
 
 /// Builds the service with a smaller limit for tests of whole reads.
 #[cfg(feature = "test-util")]
 pub fn router_with_run_limit(pool: PgPool, limit: i64) -> Router {
-    routes(pool, limit)
+    routes(pool, limit, EXPORT_SEND_TIMEOUT)
 }
 
-fn routes(pool: PgPool, limit: i64) -> Router {
+/// Builds the service with a shorter send timeout for tests of stalled downloads.
+#[cfg(feature = "test-util")]
+pub fn router_with_export_timeout(pool: PgPool, timeout: Duration) -> Router {
+    routes(pool, read::RUN_ROW_LIMIT, timeout)
+}
+
+fn routes(pool: PgPool, limit: i64, timeout: Duration) -> Router {
+    let send_timeout = axum::Extension(read::ExportTimeout(timeout));
     let run_limit = axum::Extension(read::RunLimit(limit));
     Router::new()
         .route("/api/openapi.json", get(openapi))
@@ -62,6 +73,18 @@ fn routes(pool: PgPool, limit: i64) -> Router {
         .route("/api/scheduling", get(read::scheduling).layer(run_limit))
         .route("/api/mrp/table/{table}", get(read::mrp_table))
         .route("/api/scheduling/table/{table}", get(read::scheduling_table))
+        .route(
+            "/api/mrp/export/{table}",
+            get(read::mrp_export)
+                .post(read::mrp_export)
+                .layer(send_timeout),
+        )
+        .route(
+            "/api/scheduling/export/{table}",
+            get(read::scheduling_export)
+                .post(read::scheduling_export)
+                .layer(send_timeout),
+        )
         .route("/api/demo/catalog", get(demo_catalog::get))
         .route("/api/demo/demand", post(demo_demand::post))
         .fallback(async || Error::new(StatusCode::NOT_FOUND, "Unknown path."))

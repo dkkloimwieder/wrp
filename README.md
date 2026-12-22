@@ -260,6 +260,17 @@ curl -fsS "$api/mrp/table/mrp_requirement?need_date_to=2026-02-01" | jq
 curl -fsS "$api/scheduling/table/sched_operation_schedule?group_by=status" | jq
 ```
 
+### Export a table as CSV
+
+Use the same run, filters and sort as a table read. The service streams all matching rows in one snapshot.
+Omit `columns` for all table columns and the readable columns listed in [OpenAPI](docs/openapi.json).
+Use POST for long lists. In JSON filters, commas are literal and `null` matches missing values.
+
+```bash
+curl -fsS "$api/mrp/export/mrp_requirement?columns=item.number,need_date,required_qty,item.base_uom.code&sort=need_date" -o target/requirements.csv
+curl -fsS --json '{"status":["scheduled","unscheduled"],"columns":["order.number_or_type","item.number","line_number","status"]}' "$api/scheduling/export/sched_operation_schedule" -o target/operations.csv
+```
+
 ### Change the forecast
 
 Export the baseline forecast for the demo site.

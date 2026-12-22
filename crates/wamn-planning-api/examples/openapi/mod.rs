@@ -3,6 +3,8 @@
 mod calls;
 #[path = "../../src/import/catalog.rs"]
 mod catalog;
+#[path = "../../src/readable.rs"]
+mod readable;
 #[path = "../../src/tables.rs"]
 mod tables;
 
@@ -283,7 +285,7 @@ pub(super) async fn build(db: &mut PgConnection) -> Result<String> {
     let doc = json!({
         "openapi":"3.1.0",
         "info":{"title":"WAMN Planning API","version":"0.1.0",
-            "description":"Local use only. No login. Unknown paths return 404 (Error404). Unsupported methods return 405 (Error405). Each call waits for completion. Reads return all columns in primary key order. Dates and timestamps can also contain infinity or -infinity. Finite timestamps use UTC with six fractional digits."},
+            "description":"Local use only. No login. Unknown paths return 404 (Error404). Unsupported methods return 405 (Error405). CSV exports stream the matching rows. JSON reads default to all columns in primary key order. Dates and timestamps can also contain infinity or -infinity. Finite JSON timestamps use UTC with six fractional digits."},
         "paths":paths,"components":{"schemas":schemas}
     });
     Ok(serde_json::to_string_pretty(&doc)? + "\n")

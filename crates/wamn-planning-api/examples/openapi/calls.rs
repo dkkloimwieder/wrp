@@ -301,6 +301,66 @@ fn table_read(path: &str, whole: &[&str], results: &[&str]) -> Value {
     get
 }
 
+fn export(page: &Value, whole: &[&str], results: &[&str]) -> Value {
+    let mut readable = json!({});
+    for &table in whole.iter().chain(results) {
+        let names: Vec<_> = super::readable::fields(table)
+            .into_iter()
+            .map(|c| c.0)
+            .collect();
+        readable[table] = json!(names);
+    }
+    let mut get = page.clone();
+    get["summary"] = json!("Download all matching rows as CSV.");
+    get["responses"]["200"] = response(
+        "UTF-8 CSV with a header. Dates use YYYY/MM/DD. Timestamps use YYYY/MM/DD HH24:MI TZ in the scheduling run zone or the system zone. A failed stream ends the connection.",
+        CSV,
+        json!({"type":"string"}),
+    );
+    get["responses"]["200"]["headers"]["Content-Disposition"] = json!({
+        "description":"Attachment named TABLE-RUNID.csv for a selected run or TABLE.csv otherwise.",
+        "schema":{"type":"string"}
+    });
+    let mut params = json!({});
+    for param in page["parameters"].as_array().into_iter().flatten() {
+        if let Some(name) = param["name"].as_str() {
+            params[name] = param.clone();
+        }
+    }
+    let mut sort = params["sort"].clone();
+    sort["description"] = json!(
+        "Comma-separated table columns. Prefix with - for descending order. Only tables with item_id also accept item.number. Text uses C collation. Nulls come last. The primary key breaks ties."
+    );
+    let columns = "Choose distinct columns in file order. Default to all table columns followed by the readable columns in x-readable-columns.";
+    params["filters"]["description"] = json!(
+        "Use column names as query keys. A comma separates equality values. Use null for missing values. COLUMN_from and COLUMN_to give inclusive bounds for dates, timestamps, numbers and integers. Omit limit, offset and group_by."
+    );
+    let mut post = json!({"responses":get["responses"]});
+    get["parameters"] = json!([params["run"],params["filters"],sort,
+        {"name":"columns","in":"query","schema":{"type":"string"},"description":format!("Comma-separated names. {columns}")}
+    ]);
+    post["summary"] = json!("Download CSV using JSON filters.");
+    post["responses"]["413"] = error(413);
+    post["responses"]["415"] = error(415);
+    let names = json!({"oneOf":[{"type":"string"},{"type":"array","minItems":1,"items":{"type":"string"}}]});
+    let scalar = json!({"type":["string","number","boolean","null"]});
+    post["requestBody"] = json!({
+        "required":true,
+        "description":"Send the GET parameters as unique object members. Use COLUMN for equality or COLUMN_from and COLUMN_to for inclusive bounds. Only equality accepts lists of values. An empty list matches nothing. Commas in filter strings are literal. JSON null matches missing values. The string null is text. Use comma-separated names or string lists for columns and sort. Omit limit, offset and group_by.",
+        "content":{(JSON):{"schema":{
+            "type":"object",
+            "properties":{
+                "run":{"type":"string","format":"uuid","description":params["run"]["description"]},
+                "limit":false,"offset":false,"group_by":false,
+                "columns":{"description":columns,"oneOf":names["oneOf"]},
+                "sort":{"description":sort["description"],"oneOf":names["oneOf"]}
+            },
+            "additionalProperties":{"oneOf":[scalar,array(scalar.clone())]}
+        }}}
+    });
+    json!({"parameters":[params["table"]],"x-readable-columns":readable,"get":get,"post":post})
+}
+
 pub(super) fn paths(schemas: &mut Value) -> Value {
     let mut paths = json!({});
     for (path, group) in [
@@ -332,7 +392,9 @@ pub(super) fn paths(schemas: &mut Value) -> Value {
                     super::tables::SCHEDULING_RESULTS,
                 )
             };
-            paths[page]["get"] = table_read(path, whole, results);
+            let read = table_read(path, whole, results);
+            paths[format!("{path}/export/{{table}}")] = export(&read, whole, results);
+            paths[page]["get"] = read;
         }
         paths[path]["get"] = get;
     }

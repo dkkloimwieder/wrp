@@ -11207,7 +11207,7 @@
     }
   },
   "info": {
-    "description": "Local use only. No login. Unknown paths return 404 (Error404). Unsupported methods return 405 (Error405). Each call waits for completion. Reads return all columns in primary key order. Dates and timestamps can also contain infinity or -infinity. Finite timestamps use UTC with six fractional digits.",
+    "description": "Local use only. No login. Unknown paths return 404 (Error404). Unsupported methods return 405 (Error405). CSV exports stream the matching rows. JSON reads default to all columns in primary key order. Dates and timestamps can also contain infinity or -infinity. Finite JSON timestamps use UTC with six fractional digits.",
     "title": "WAMN Planning API",
     "version": "0.1.0"
   },
@@ -12092,6 +12092,357 @@
           }
         },
         "summary": "Read mrp tables in one snapshot."
+      }
+    },
+    "/api/mrp/export/{table}": {
+      "get": {
+        "parameters": [
+          {
+            "description": "Only for mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message. Defaults to the authoritative run. Without one, no rows match.",
+            "in": "query",
+            "name": "run",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use column names as query keys. A comma separates equality values. Use null for missing values. COLUMN_from and COLUMN_to give inclusive bounds for dates, timestamps, numbers and integers. Omit limit, offset and group_by.",
+            "explode": true,
+            "in": "query",
+            "name": "filters",
+            "schema": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Comma-separated table columns. Prefix with - for descending order. Only tables with item_id also accept item.number. Text uses C collation. Nulls come last. The primary key breaks ties.",
+            "in": "query",
+            "name": "sort",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated names. Choose distinct columns in file order. Default to all table columns followed by the readable columns in x-readable-columns.",
+            "in": "query",
+            "name": "columns",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "UTF-8 CSV with a header. Dates use YYYY/MM/DD. Timestamps use YYYY/MM/DD HH24:MI TZ in the scheduling run zone or the system zone. A failed stream ends the connection.",
+            "headers": {
+              "Content-Disposition": {
+                "description": "Attachment named TABLE-RUNID.csv for a selected run or TABLE.csv otherwise.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Unknown or repeated parameter, invalid column or invalid value. The message names the parameter."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Unknown table or run."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Download all matching rows as CSV."
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "table",
+          "required": true,
+          "schema": {
+            "enum": [
+              "mrp_planning_control",
+              "mrp_firm_planned_order",
+              "mrp_firm_planned_order_line",
+              "mrp_run",
+              "mrp_planned_order",
+              "mrp_supply",
+              "mrp_requirement",
+              "mrp_pegging",
+              "mrp_action_message"
+            ],
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": {
+                  "oneOf": [
+                    {
+                      "type": [
+                        "string",
+                        "number",
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    {
+                      "items": {
+                        "type": [
+                          "string",
+                          "number",
+                          "boolean",
+                          "null"
+                        ]
+                      },
+                      "type": "array"
+                    }
+                  ]
+                },
+                "properties": {
+                  "columns": {
+                    "description": "Choose distinct columns in file order. Default to all table columns followed by the readable columns in x-readable-columns.",
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "items": {
+                          "type": "string"
+                        },
+                        "minItems": 1,
+                        "type": "array"
+                      }
+                    ]
+                  },
+                  "group_by": false,
+                  "limit": false,
+                  "offset": false,
+                  "run": {
+                    "description": "Only for mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message. Defaults to the authoritative run. Without one, no rows match.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "sort": {
+                    "description": "Comma-separated table columns. Prefix with - for descending order. Only tables with item_id also accept item.number. Text uses C collation. Nulls come last. The primary key breaks ties.",
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "items": {
+                          "type": "string"
+                        },
+                        "minItems": 1,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "description": "Send the GET parameters as unique object members. Use COLUMN for equality or COLUMN_from and COLUMN_to for inclusive bounds. Only equality accepts lists of values. An empty list matches nothing. Commas in filter strings are literal. JSON null matches missing values. The string null is text. Use comma-separated names or string lists for columns and sort. Omit limit, offset and group_by.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "UTF-8 CSV with a header. Dates use YYYY/MM/DD. Timestamps use YYYY/MM/DD HH24:MI TZ in the scheduling run zone or the system zone. A failed stream ends the connection.",
+            "headers": {
+              "Content-Disposition": {
+                "description": "Attachment named TABLE-RUNID.csv for a selected run or TABLE.csv otherwise.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Unknown or repeated parameter, invalid column or invalid value. The message names the parameter."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Unknown table or run."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Download CSV using JSON filters."
+      },
+      "x-readable-columns": {
+        "mrp_action_message": [
+          "item.number",
+          "item.base_uom.code",
+          "site_location.number",
+          "demand_pool.number"
+        ],
+        "mrp_firm_planned_order": [
+          "item.number",
+          "item.base_uom.code",
+          "site_location.number",
+          "demand_pool.number",
+          "vendor.number",
+          "src_site_location.number",
+          "bom.number",
+          "bom_revision.number",
+          "converted_purchase_order.number",
+          "converted_work_order.number",
+          "converted_transfer_order.number"
+        ],
+        "mrp_firm_planned_order_line": [
+          "item.number",
+          "item.base_uom.code",
+          "site_location.number",
+          "demand_pool.number"
+        ],
+        "mrp_pegging": [
+          "allocation_line.number",
+          "requirement.item.number",
+          "requirement.need_date",
+          "supply.supply_type"
+        ],
+        "mrp_planned_order": [
+          "item.number",
+          "item.base_uom.code",
+          "site_location.number",
+          "demand_pool.number",
+          "vendor.number",
+          "src_site_location.number",
+          "bom.number",
+          "bom_revision.number"
+        ],
+        "mrp_planning_control": [],
+        "mrp_requirement": [
+          "item.number",
+          "item.base_uom.code",
+          "site_location.number",
+          "demand_pool.number",
+          "demand_sales_order_line.number",
+          "demand_sales_order_line_release.number",
+          "demand_transfer_order_line.number",
+          "demand_work_order_operation_line.number",
+          "demand_work_order.number"
+        ],
+        "mrp_run": [
+          "subsidiary.number"
+        ],
+        "mrp_supply": [
+          "item.number",
+          "item.base_uom.code",
+          "site_location.number",
+          "demand_pool.number",
+          "purchase_order_line.number",
+          "purchase_order_line_release.number",
+          "work_order.number",
+          "transfer_order_line.number"
+        ]
       }
     },
     "/api/mrp/firm-planned-order/{id}/convert": {
@@ -13080,6 +13431,397 @@
           }
         },
         "summary": "Read scheduling tables in one snapshot."
+      }
+    },
+    "/api/scheduling/export/{table}": {
+      "get": {
+        "parameters": [
+          {
+            "description": "Only for sched_order, sched_operation_schedule, sched_resource_booking, sched_capacity_load, sched_capacity_load_capability, sched_exception_message. Defaults to the authoritative run. Without one, no rows match.",
+            "in": "query",
+            "name": "run",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use column names as query keys. A comma separates equality values. Use null for missing values. COLUMN_from and COLUMN_to give inclusive bounds for dates, timestamps, numbers and integers. Omit limit, offset and group_by.",
+            "explode": true,
+            "in": "query",
+            "name": "filters",
+            "schema": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Comma-separated table columns. Prefix with - for descending order. Only tables with item_id also accept item.number. Text uses C collation. Nulls come last. The primary key breaks ties.",
+            "in": "query",
+            "name": "sort",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated names. Choose distinct columns in file order. Default to all table columns followed by the readable columns in x-readable-columns.",
+            "in": "query",
+            "name": "columns",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "UTF-8 CSV with a header. Dates use YYYY/MM/DD. Timestamps use YYYY/MM/DD HH24:MI TZ in the scheduling run zone or the system zone. A failed stream ends the connection.",
+            "headers": {
+              "Content-Disposition": {
+                "description": "Attachment named TABLE-RUNID.csv for a selected run or TABLE.csv otherwise.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Unknown or repeated parameter, invalid column or invalid value. The message names the parameter."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Unknown table or run."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Download all matching rows as CSV."
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "table",
+          "required": true,
+          "schema": {
+            "enum": [
+              "equipment",
+              "sched_site_policy",
+              "sched_resource",
+              "sched_resource_group",
+              "sched_resource_group_member",
+              "sched_capability",
+              "sched_resource_capability",
+              "sched_setup_family",
+              "sched_setup_matrix",
+              "sched_bom_operation_policy",
+              "sched_bom_operation_resource_req",
+              "sched_bom_operation_req_capability",
+              "sched_work_order_operation_policy",
+              "sched_work_order_operation_resource_req",
+              "sched_work_order_operation_req_capability",
+              "sched_run",
+              "sched_planning_control",
+              "sched_order",
+              "sched_operation_schedule",
+              "sched_resource_booking",
+              "sched_capacity_load",
+              "sched_capacity_load_capability",
+              "sched_exception_message"
+            ],
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": {
+                  "oneOf": [
+                    {
+                      "type": [
+                        "string",
+                        "number",
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    {
+                      "items": {
+                        "type": [
+                          "string",
+                          "number",
+                          "boolean",
+                          "null"
+                        ]
+                      },
+                      "type": "array"
+                    }
+                  ]
+                },
+                "properties": {
+                  "columns": {
+                    "description": "Choose distinct columns in file order. Default to all table columns followed by the readable columns in x-readable-columns.",
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "items": {
+                          "type": "string"
+                        },
+                        "minItems": 1,
+                        "type": "array"
+                      }
+                    ]
+                  },
+                  "group_by": false,
+                  "limit": false,
+                  "offset": false,
+                  "run": {
+                    "description": "Only for sched_order, sched_operation_schedule, sched_resource_booking, sched_capacity_load, sched_capacity_load_capability, sched_exception_message. Defaults to the authoritative run. Without one, no rows match.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "sort": {
+                    "description": "Comma-separated table columns. Prefix with - for descending order. Only tables with item_id also accept item.number. Text uses C collation. Nulls come last. The primary key breaks ties.",
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "items": {
+                          "type": "string"
+                        },
+                        "minItems": 1,
+                        "type": "array"
+                      }
+                    ]
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "description": "Send the GET parameters as unique object members. Use COLUMN for equality or COLUMN_from and COLUMN_to for inclusive bounds. Only equality accepts lists of values. An empty list matches nothing. Commas in filter strings are literal. JSON null matches missing values. The string null is text. Use comma-separated names or string lists for columns and sort. Omit limit, offset and group_by.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "UTF-8 CSV with a header. Dates use YYYY/MM/DD. Timestamps use YYYY/MM/DD HH24:MI TZ in the scheduling run zone or the system zone. A failed stream ends the connection.",
+            "headers": {
+              "Content-Disposition": {
+                "description": "Attachment named TABLE-RUNID.csv for a selected run or TABLE.csv otherwise.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Unknown or repeated parameter, invalid column or invalid value. The message names the parameter."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Unknown table or run."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Download CSV using JSON filters."
+      },
+      "x-readable-columns": {
+        "equipment": [
+          "site_location.number",
+          "work_center.number"
+        ],
+        "sched_bom_operation_policy": [
+          "bom_operation.number",
+          "setup_family.code"
+        ],
+        "sched_bom_operation_req_capability": [
+          "capability.code"
+        ],
+        "sched_bom_operation_resource_req": [
+          "bom_operation.number",
+          "resource.code",
+          "group.code"
+        ],
+        "sched_capability": [],
+        "sched_capacity_load": [
+          "resource.code",
+          "group.code"
+        ],
+        "sched_capacity_load_capability": [
+          "capability.code"
+        ],
+        "sched_exception_message": [
+          "resource.code",
+          "group.code"
+        ],
+        "sched_operation_schedule": [
+          "work_order_operation.number",
+          "bom_operation.number",
+          "order.number_or_type",
+          "item.number",
+          "work_center.number"
+        ],
+        "sched_order": [
+          "item.number",
+          "item.base_uom.code",
+          "site_location.number",
+          "work_order.number"
+        ],
+        "sched_planning_control": [],
+        "sched_resource": [
+          "site_location.number",
+          "work_center.number",
+          "equipment.number",
+          "employee.number",
+          "shift_calendar.code"
+        ],
+        "sched_resource_booking": [
+          "resource.code",
+          "group.code",
+          "order.number_or_type",
+          "item.number",
+          "operation_schedule.line_number"
+        ],
+        "sched_resource_capability": [
+          "resource.code",
+          "capability.code"
+        ],
+        "sched_resource_group": [
+          "site_location.number",
+          "work_center.number"
+        ],
+        "sched_resource_group_member": [
+          "group.code",
+          "resource.code",
+          "site_location.number"
+        ],
+        "sched_run": [],
+        "sched_setup_family": [],
+        "sched_setup_matrix": [
+          "resource.code",
+          "group.code",
+          "from_setup_family.code",
+          "to_setup_family.code"
+        ],
+        "sched_site_policy": [
+          "site_location.number"
+        ],
+        "sched_work_order_operation_policy": [
+          "work_order_operation.number",
+          "setup_family.code"
+        ],
+        "sched_work_order_operation_req_capability": [
+          "capability.code"
+        ],
+        "sched_work_order_operation_resource_req": [
+          "work_order_operation.number",
+          "resource.code",
+          "group.code"
+        ]
       }
     },
     "/api/scheduling/run": {

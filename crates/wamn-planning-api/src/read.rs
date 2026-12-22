@@ -1,8 +1,10 @@
+mod export;
 mod page;
+mod parameters;
 
 use axum::{
     Extension,
-    extract::{Path, Query, State, rejection::PathRejection},
+    extract::{Path, Query, Request, State, rejection::PathRejection},
     http::{StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
@@ -19,6 +21,9 @@ pub(crate) const RUN_ROW_LIMIT: i64 = 500_000;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RunLimit(pub i64);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExportTimeout(pub std::time::Duration);
 
 struct Tables {
     whole: &'static [&'static str],
@@ -73,17 +78,35 @@ pub(crate) async fn scheduling(
 pub(crate) async fn mrp_table(
     State(pool): State<PgPool>,
     path: Result<Path<String>, PathRejection>,
-    uri: Uri,
+    request: Request,
 ) -> Result<Response, Error> {
-    page::read(pool, &MRP, path, uri).await
+    page::read(pool, &MRP, path, request, None).await
 }
 
 pub(crate) async fn scheduling_table(
     State(pool): State<PgPool>,
     path: Result<Path<String>, PathRejection>,
-    uri: Uri,
+    request: Request,
 ) -> Result<Response, Error> {
-    page::read(pool, &SCHEDULING, path, uri).await
+    page::read(pool, &SCHEDULING, path, request, None).await
+}
+
+pub(crate) async fn mrp_export(
+    State(pool): State<PgPool>,
+    path: Result<Path<String>, PathRejection>,
+    Extension(timeout): Extension<ExportTimeout>,
+    request: Request,
+) -> Result<Response, Error> {
+    page::read(pool, &MRP, path, request, Some(timeout)).await
+}
+
+pub(crate) async fn scheduling_export(
+    State(pool): State<PgPool>,
+    path: Result<Path<String>, PathRejection>,
+    Extension(timeout): Extension<ExportTimeout>,
+    request: Request,
+) -> Result<Response, Error> {
+    page::read(pool, &SCHEDULING, path, request, Some(timeout)).await
 }
 
 async fn snapshot(pool: &PgPool) -> sqlx::Result<Transaction<'static, Postgres>> {

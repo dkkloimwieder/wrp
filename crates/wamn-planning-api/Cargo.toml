@@ -12,6 +12,7 @@ axum.workspace = true
 chrono = { workspace = true, features = ["clock"] }
 clap.workspace = true
 csv.workspace = true
+futures-util = { version = "0.3", default-features = false }
 mrp-core.workspace = true
 rand.workspace = true
 rust_decimal.workspace = true
@@ -20,7 +21,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
 sqlx.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 uuid.workspace = true
 wamn-mrp.workspace = true
 wamn-sched.workspace = true

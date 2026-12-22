@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use futures_util::TryStreamExt;
 use sqlx::PgPool;
 use tokio::net::TcpListener;
 
@@ -38,6 +39,18 @@ async fn main() -> Result<()> {
                 .get::<std::sync::Arc<dyn std::error::Error + Send + Sync>>()
             {
                 eprintln!("Request failed: {error}");
+            }
+            if response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .is_some_and(|v| v == "text/csv; charset=utf-8")
+            {
+                return response.map(|body| {
+                    axum::body::Body::from_stream(
+                        body.into_data_stream()
+                            .inspect_err(|error| eprintln!("CSV export failed: {error}")),
+                    )
+                });
             }
             response
         },
