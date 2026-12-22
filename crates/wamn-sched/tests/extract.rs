@@ -45,7 +45,10 @@ async fn timezone_read_requires_both_transaction_settings(pool: PgPool) -> TestR
     assert_eq!(config.material_mode, MaterialConstraintMode::On);
     assert_eq!(config.priority_policy, PriorityPolicy::PriorityDueDate);
     assert!(data.snapshot.orders.is_empty());
-    assert!(data.warnings.is_empty());
+    assert_eq!(
+        data.warnings,
+        ["Material was not checked, because the run has no MRP run."]
+    );
     Ok(())
 }
 

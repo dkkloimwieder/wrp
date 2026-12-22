@@ -766,6 +766,29 @@ async fn ejected_assembly_ignores_its_peg_until_repaired(pool: PgPool) -> TestRe
     Ok(())
 }
 
+const MATERIAL_WARNING: &str = "Material was not checked, because the run has no MRP run.";
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn missing_mrp_run_warns_only_when_material_is_on(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let mrp = run_mrp(&pool).await?;
+    for run_type in [RunType::Authoritative, RunType::Simulation] {
+        let mut options = RunOptions {
+            run_type,
+            extract: SchedFixture { base: &f }.options(),
+        };
+        assert!(run(&pool, &options).await?.warnings.is_empty());
+
+        options.extract.material_mode = MaterialConstraintMode::On;
+        options.extract.mrp_run_id = Some(mrp.run_id);
+        assert!(run(&pool, &options).await?.warnings.is_empty());
+
+        options.extract.mrp_run_id = None;
+        assert_eq!(run(&pool, &options).await?.warnings, [MATERIAL_WARNING]);
+    }
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn no_run_ignores_inputs_and_an_unknown_open_balance_warns(pool: PgPool) -> TestResult {
     let job = Job::new(&pool).await?;
@@ -776,7 +799,8 @@ async fn no_run_ignores_inputs_and_an_unknown_open_balance_warns(pool: PgPool) -
         data.snapshot.orders[0].operations[0].material_status,
         MaterialStatus::NotRequired
     );
-    assert!(data.snapshot.precedence_edges.is_empty() && data.warnings.is_empty());
+    assert!(data.snapshot.precedence_edges.is_empty());
+    assert_eq!(data.warnings, [MATERIAL_WARNING]);
     let data = job.read().await?;
     assert_eq!(
         data.snapshot.orders[0].operations[0].material_status,

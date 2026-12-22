@@ -218,6 +218,9 @@ pub(crate) async fn extract_for_run(
     if let Some(run) = options.mrp_run_id {
         advisory::load(&mut tx, clock, run, &routes, options.fail_fast, &mut data).await?;
         material::load(&mut tx, clock, run, &mut data).await?;
+    } else if options.material_mode == MaterialConstraintMode::On {
+        data.warnings
+            .push("Material was not checked, because the run has no MRP run.".into());
     }
     data.ejected_orders
         .sort_by(|a, b| a.order.durable_key.cmp(&b.order.durable_key));
