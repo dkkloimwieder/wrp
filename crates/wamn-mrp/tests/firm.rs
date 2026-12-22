@@ -287,6 +287,63 @@ async fn cancelling_live_demand_does_not_change_the_published_lot(pool: PgPool) 
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn firming_skips_line_inserts_only_for_purchases(pool: PgPool) -> TestResult {
+    let factory = Fixture::new(pool.clone()).await?;
+    let pump = factory.item("pump").await?;
+    let motor = factory.item("motor").await?;
+    factory.buy(motor, 1).await?;
+    let bom = factory.bom("pump-bom", pump).await?;
+    factory.component(bom, 1, motor, 2, 0).await?;
+    factory.make(pump, bom, 3).await?;
+    let mut depot = factory.clone();
+    depot.site = factory.site("depot", factory.site.subsidiary, 127).await?;
+    depot.policy(pump, Policy::default()).await?;
+    depot.transfer(pump, factory.site.id, 2).await?;
+    depot
+        .sales_line(depot.sales_order("sale").await?, 1, pump, 10, 0, 10)
+        .await?;
+
+    let run_id = published(&pool).await?;
+    let order = async |order_type: &str| {
+        sqlx::query_scalar(
+            "SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1 AND order_type = $2",
+        )
+        .bind(run_id)
+        .bind(order_type)
+        .fetch_one(&pool)
+        .await
+    };
+    for (order_type, line_type, item, quantity) in [
+        ("work", "component", motor, 20),
+        ("transfer", "transfer_dispatch", pump, 10),
+    ] {
+        let firm = firm_planned_order(&pool, order(order_type).await?).await?;
+        let frozen = lines(&pool, firm.id).await?;
+        assert_eq!(frozen.len(), 1, "{order_type} must keep its input line");
+        assert_eq!(frozen[0].line_type, line_type);
+        assert_eq!(frozen[0].item_id, item);
+        assert_eq!(frozen[0].quantity, Decimal::from(quantity));
+    }
+
+    // A statement trigger catches even an INSERT that selects zero rows.
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_line_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           RAISE EXCEPTION 'purchase firming attempted a line insert';
+         END;
+         $$;
+         CREATE TRIGGER reject_line_insert BEFORE INSERT ON mrp_firm_planned_order_line
+         FOR EACH STATEMENT EXECUTE FUNCTION reject_line_insert();",
+    )
+    .execute(&pool)
+    .await?;
+    let purchase = firm_planned_order(&pool, order("purchase").await?).await?;
+    assert!(purchase.created);
+    assert!(lines(&pool, purchase.id).await?.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn transfer_freezes_source_dispatch_and_purchase_needs_no_lines(pool: PgPool) -> TestResult {
     let src = Fixture::new(pool.clone()).await?;
     let item = src.item("motor").await?;

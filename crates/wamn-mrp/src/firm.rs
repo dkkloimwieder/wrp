@@ -127,7 +127,9 @@ pub async fn firm_planned_order(
     .bind(run_id)
     .fetch_one(&mut *tx)
     .await?;
-    freeze_lines(&mut tx, &firm_planned_order).await?;
+    if firm_planned_order.order_type != "purchase" {
+        freeze_lines(&mut tx, &firm_planned_order).await?;
+    }
     sqlx::query(
         "UPDATE mrp_planning_control SET last_firming_seq = last_firming_seq + 1
          WHERE singleton_key RETURNING last_firming_seq",
