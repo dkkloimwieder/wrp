@@ -124,10 +124,6 @@ async fn rows(
               $$CASE WHEN isfinite(%1$I) THEN
                  to_char(%1$I AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
                 ELSE %1$I::text END AS %1$I$$,attname)
-            WHEN 'date'::regtype THEN format(
-              $$CASE WHEN isfinite(%1$I) THEN to_char(%1$I::timestamp,'YYYY-MM-DD')
-                ELSE %1$I::text END AS %1$I$$,attname)
-            WHEN 'time'::regtype THEN format($$to_char(%1$I,'HH24:MI:SS') AS %1$I$$,attname)
             ELSE quote_ident(attname)
           END, ', ' ORDER BY attnum),
           string_agg(format('t.%I',attname) ||
