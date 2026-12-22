@@ -51,7 +51,14 @@ pub(super) async fn parameters(request: Request) -> Result<BTreeMap<String, Valu
             .map(|(name, value)| {
                 let value = if matches!(
                     name.as_str(),
-                    "run" | "sort" | "columns" | "limit" | "offset" | "group_by"
+                    "run"
+                        | "sort"
+                        | "search"
+                        | "search_in"
+                        | "columns"
+                        | "limit"
+                        | "offset"
+                        | "group_by"
                 ) {
                     Value::String(value)
                 } else if value.contains(',') {

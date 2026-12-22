@@ -669,7 +669,8 @@ async fn bad_parameters_name_the_parameter(pool: PgPool) -> Result {
         (RUNS, "snapshot_at=bad"),
         (RUNS, "snapshot_at_from=January+5%2C+2026+00:00+UTC"),
         (RUNS, "sort=item.number"),
-        (ORDERS, "sort=item.name"),
+        (ORDERS, "sort=item.unknown"),
+        (ORDERS, "sort=item.name&group_by=site_location_id"),
         (ORDERS, "sort="),
         (ORDERS, "sort=sum_quantity"),
         (ORDERS, "sort=quantity,-bad"),
@@ -991,4 +992,357 @@ async fn input_pages_reject_wrong_tables_runs_and_invalid_parameters(pool: PgPoo
         400,
     )
     .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn search_matches_literal_substrings_and_trims_the_term(pool: PgPool) -> Result {
+    let f = Fixture::new(pool.clone()).await?;
+    let found = f.item("first").await?;
+    f.item("second").await?;
+    sqlx::query(r"UPDATE item SET name='LeftMiDdLe%_\,nullRight' WHERE id=$1")
+        .bind(found)
+        .execute(&pool)
+        .await?;
+    for term in ["+iddL+", "%25", "_", "%5C", "%2Cnull", "null", "irsT"] {
+        let page = get(&pool, &format!("/api/catalog/table/item?search={term}")).await?;
+        assert_eq!(page["total"], 1, "{term}");
+        assert_eq!(id(&page["rows"][0], "id")?, found);
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn search_filters_before_paging_and_grouping_and_preserves_null_joins(
+    pool: PgPool,
+) -> Result {
+    let (f, z, a) = purchases(&pool).await?;
+    sqlx::query("UPDATE item SET name='Special gear' WHERE id=$1")
+        .bind(z)
+        .execute(&pool)
+        .await?;
+    let query = "search=GEA&search_in=item.name,order_type&quantity_from=2";
+    let page = get(&pool, &format!("{ORDERS}?{query}&sort=item.name&limit=1")).await?;
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["rows"].as_array().ok_or("Expected rows")?.len(), 1);
+    let grouped = get(
+        &pool,
+        &format!("{ORDERS}?{query}&quantity_to=5&group_by=item_id"),
+    )
+    .await?;
+    assert_eq!(grouped["total"], 1);
+    assert_eq!(grouped["rows"][0]["count"], 1);
+    assert_eq!(grouped["rows"][0]["sum_quantity"], "2");
+    assert_eq!(id(&grouped["rows"][0], "item_id")?, z);
+    let made = f.item("gear").await?;
+    f.make(made, f.bom("route", made).await?, 1).await?;
+    let sources = "/api/catalog/table/item_source";
+    let joined = get(
+        &pool,
+        &format!("{sources}?search=gear&search_in=vendor.name,item.name"),
+    )
+    .await?;
+    assert_eq!(
+        joined,
+        get(&pool, &format!("{sources}?item_id={made},{z}")).await?
+    );
+    assert_eq!(joined["total"], 2);
+    let sale = f.sales_order("document").await?;
+    let line = f.sales_line(sale, 1, a, 3, 0, 4).await?;
+    let release = f.sales_release(line, 1, 3, 4).await?;
+    let path = "/api/operations/table/sales_order_line_release";
+    let query = "search=CUM&search_in=sales_order.number";
+    let sort = "customer.name,sales_order.issued_at,item.number";
+    let page = get(&pool, &format!("{path}?{query}&sort={sort}")).await?;
+    assert_eq!(page["total"], 1);
+    assert_eq!(id(&page["rows"][0], "id")?, release);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn search_errors_name_the_bad_parameter(pool: PgPool) -> Result {
+    for (query, status, key) in [
+        ("search=++", 400, "search"),
+        ("search=x", 422, "search_in"),
+        ("search_in=item.name", 400, "search_in"),
+        ("search=x&search_in=quantity", 400, "search_in"),
+        ("search=x&search_in=item.name,unknown", 400, "search_in"),
+        ("search=x&search_in=item.number,", 400, "search_in"),
+        ("item.number=x", 400, "item.number"),
+    ] {
+        let reply = common::request(&pool, "GET", &format!("{ORDERS}?{query}"), "", b"").await?;
+        assert_eq!(reply.status, status, "{query} {}", reply.body);
+        assert!(reply.body.contains(key), "{query} {}", reply.body);
+    }
+    for name in ["status.open", "transfer_order.delivery_at"] {
+        let path = format!("/api/operations/table/transfer_order_line?search=x&search_in={name}");
+        check_error(&pool, "GET", &path, 400).await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn search_csv_uses_the_same_joined_columns_for_get_and_post(pool: PgPool) -> Result {
+    let (_, z, _) = purchases(&pool).await?;
+    sqlx::query("UPDATE item SET name='Test,Turbine' WHERE id=$1")
+        .bind(z)
+        .execute(&pool)
+        .await?;
+    let path = "/api/mrp/export/mrp_planned_order";
+    let query = "search=t,TUR&search_in=item.name,item.number&columns=item.number,quantity&sort=item.name,quantity";
+    let get = common::request(&pool, "GET", &format!("{path}?{query}"), "", b"").await?;
+    assert_eq!(get.status, 200, "{}", get.body);
+    assert!(get.content_type.starts_with("text/csv"));
+    let number: String = sqlx::query_scalar("SELECT number FROM item WHERE id=$1")
+        .bind(z)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        get.body,
+        format!("item.number,quantity\n{number},2\n{number},10\n")
+    );
+    let body = json!({
+        "search": "T,tur",
+        "search_in": ["item.name","item.number"],
+        "columns": "item.number,quantity",
+        "sort": "item.name,quantity"
+    });
+    let post = common::request(
+        &pool,
+        "POST",
+        path,
+        "application/json",
+        &serde_json::to_vec(&body)?,
+    )
+    .await?;
+    assert_eq!(post.status, 200);
+    assert_eq!(post.body, get.body);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn open_lines_sort_first_then_by_header_date_and_primary_key(pool: PgPool) -> Result {
+    let mut f = Fixture::new(pool.clone()).await?;
+    let origin = f.site("origin", f.site.subsidiary, 31).await?;
+    let item = f.item("gear").await?;
+    let late = f.transfer_order("late", origin.id, 1, 5).await?;
+    let early = f.transfer_order("early", origin.id, 1, 2).await?;
+    let mut ties = [
+        f.transfer_line(late, 1, item, 5, 0, 0).await?,
+        f.transfer_line(late, 2, item, 5, 0, 0).await?,
+    ];
+    ties.sort();
+    let first = f.transfer_line(early, 1, item, 5, 0, 0).await?;
+    f.order_status = "closed";
+    let last = f.transfer_line(early, 2, item, 5, 5, 5).await?;
+    let path = "/api/operations/table/transfer_order_line";
+    let sort = "-status.open,transfer_order.delivery_at,transfer_order.dispatch_at";
+    let page = get(&pool, &format!("{path}?sort={sort}")).await?;
+    assert_eq!(page["total"], 4);
+    assert_eq!(
+        ids(page["rows"].as_array().ok_or("Expected lines")?)?,
+        [first, ties[0], ties[1], last]
+    );
+    assert_eq!(
+        get(&pool, &format!("{path}?sort=id,{sort}")).await?,
+        get(&pool, path).await?
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn shift_window_time_bounds_are_inclusive(pool: PgPool) -> Result {
+    sqlx::raw_sql(
+        "INSERT INTO shift_calendar (id,code,name) VALUES (uuidv7(),'day','Day');
+         INSERT INTO shift_calendar_window (id,shift_calendar_id,weekday,start_time,end_time)
+         SELECT uuidv7(),id,1,t,t+interval '1 hour' FROM shift_calendar
+         CROSS JOIN (VALUES (time '08:00'),(time '10:00')) w(t)",
+    )
+    .execute(&pool)
+    .await?;
+    let path = "/api/catalog/table/shift_calendar_window";
+    let query = "start_time_from=08:00&start_time_to=08:00&end_time=09:00,11:00,null";
+    let page = get(&pool, &format!("{path}?{query}")).await?;
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["rows"][0]["start_time"], "08:00:00");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn groups_sort_by_shift_calendar_code(pool: PgPool) -> Result {
+    let base = Fixture::new(pool.clone()).await?;
+    let s = SchedFixture { base: &base };
+    let night = s.calendar("night").await?;
+    let day = s.calendar("day").await?;
+    s.resource("lathe", night, "other", None).await?;
+    s.resource("mill", day, "other", None).await?;
+    s.resource("press", day, "other", None).await?;
+    let path = "/api/scheduling/table/sched_resource?group_by=shift_calendar_id";
+    for (sort, first, second) in [
+        ("shift_calendar.code", day, night),
+        ("-shift_calendar.code", night, day),
+    ] {
+        let page = get(&pool, &format!("{path}&sort={sort}")).await?;
+        assert_eq!(page["total"], 2);
+        assert_eq!(id(&page["rows"][0], "shift_calendar_id")?, first);
+        assert_eq!(id(&page["rows"][1], "shift_calendar_id")?, second);
+        assert_eq!(page["rows"][0]["count"], if first == day { 2 } else { 1 });
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn grouped_sorts_require_each_join_id(pool: PgPool) -> Result {
+    let mut failures = Vec::new();
+    let order = "order.number_or_type,work_order.number,item.number,item.name";
+    for (table, ids, sort) in [
+        (
+            "mrp_firm_planned_order",
+            "converted_purchase_order_id",
+            "converted_purchase_order.number",
+        ),
+        (
+            "mrp_firm_planned_order",
+            "converted_work_order_id",
+            "converted_work_order.number",
+        ),
+        (
+            "mrp_firm_planned_order",
+            "converted_transfer_order_id",
+            "converted_transfer_order.number",
+        ),
+        (
+            "mrp_requirement",
+            "demand_work_order_operation_line_id",
+            "demand_work_order.number",
+        ),
+        (
+            "mrp_pegging",
+            "allocation_line_id",
+            "allocation_line.number",
+        ),
+        (
+            "mrp_pegging",
+            "mrp_run_id,requirement_id",
+            "requirement.item.number,requirement.item.name,requirement.need_date",
+        ),
+        ("mrp_pegging", "mrp_run_id,supply_id", "supply.supply_type"),
+        ("sched_resource", "shift_calendar_id", "shift_calendar.code"),
+        ("sched_resource", "equipment_id", "equipment.number"),
+        ("sched_resource", "employee_id", "employee.number"),
+        ("sched_resource_group_member", "group_id", "group.code"),
+        (
+            "sched_resource_group_member",
+            "resource_id",
+            "resource.code",
+        ),
+        ("sched_resource_capability", "resource_id", "resource.code"),
+        (
+            "sched_resource_capability",
+            "capability_id",
+            "capability.code",
+        ),
+        (
+            "sched_bom_operation_req_capability",
+            "capability_id",
+            "capability.code",
+        ),
+        (
+            "sched_work_order_operation_req_capability",
+            "capability_id",
+            "capability.code",
+        ),
+        (
+            "sched_capacity_load_capability",
+            "capability_id",
+            "capability.code",
+        ),
+        (
+            "sched_setup_matrix",
+            "from_setup_family_id",
+            "from_setup_family.code",
+        ),
+        (
+            "sched_setup_matrix",
+            "to_setup_family_id",
+            "to_setup_family.code",
+        ),
+        (
+            "sched_bom_operation_policy",
+            "setup_family_id",
+            "setup_family.code",
+        ),
+        (
+            "sched_work_order_operation_policy",
+            "setup_family_id",
+            "setup_family.code",
+        ),
+        (
+            "sched_operation_schedule",
+            "sched_run_id,sched_order_id",
+            order,
+        ),
+        (
+            "sched_operation_schedule",
+            "work_order_operation_id,bom_operation_id",
+            "work_center.number,work_center.name",
+        ),
+        (
+            "sched_resource_booking",
+            "sched_run_id,operation_schedule_id",
+            order,
+        ),
+        (
+            "sched_resource_booking",
+            "sched_run_id,operation_schedule_id",
+            "operation_schedule.line_number",
+        ),
+    ]
+    .into_iter()
+    .chain(
+        [
+            "sched_setup_matrix",
+            "sched_bom_operation_resource_req",
+            "sched_work_order_operation_resource_req",
+            "sched_resource_booking",
+            "sched_capacity_load",
+            "sched_exception_message",
+        ]
+        .into_iter()
+        .flat_map(|table| {
+            [
+                (table, "resource_id", "resource.code"),
+                (table, "group_id", "group.code"),
+            ]
+        }),
+    ) {
+        let area = if table.starts_with("mrp_") {
+            "mrp"
+        } else {
+            "scheduling"
+        };
+        let path = format!("/api/{area}/table/{table}?sort={sort}&group_by=");
+        let url = format!("{path}{ids}");
+        let reply = common::request(&pool, "GET", &url, "", b"").await?;
+        if reply.status != 200 {
+            failures.push(format!("{url} returned {} {}", reply.status, reply.body));
+        }
+        // Dropping even one part of a composite join must invalidate the sort.
+        for missing in ids.split(',') {
+            let retained = ids
+                .split(',')
+                .filter(|id| *id != missing)
+                .collect::<Vec<_>>()
+                .join(",");
+            let reply =
+                common::request(&pool, "GET", &format!("{path}{retained}"), "", b"").await?;
+            assert_eq!(reply.status, 400, "{path}{retained}");
+            assert!(
+                reply.body.contains("Invalid parameter sort."),
+                "{}",
+                reply.body
+            );
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
 }

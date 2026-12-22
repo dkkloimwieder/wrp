@@ -11350,7 +11350,24 @@
             }
           },
           {
-            "description": "Use column names as query keys. COLUMN=value matches a typed value. A comma always separates values. Timestamps cannot contain commas. Use null to match empty values. COLUMN_from and COLUMN_to give inclusive bounds for dates, timestamps, numbers and integers. Exact column names take precedence. Filters apply before grouping.",
+            "description": "Match a literal substring in any search column, ignoring case. Surrounding whitespace is trimmed. Blank terms are invalid. Commas, %, _ and backslashes are literal. All other filters must also match.",
+            "in": "query",
+            "name": "search",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "With search, choose comma-separated text columns from x-search-columns. Defaults to the table's own number, code and name when present. Required if none exist.",
+            "in": "query",
+            "name": "search_in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use column names as query keys. COLUMN=value matches a typed value. A comma always separates values. Timestamps cannot contain commas. Use null to match empty values. COLUMN_from and COLUMN_to give inclusive bounds for dates, times, timestamps, numbers and integers. Exact column names take precedence. Filters apply before grouping.",
             "explode": true,
             "in": "query",
             "name": "filters",
@@ -11372,7 +11389,7 @@
             }
           },
           {
-            "description": "Comma-separated output columns. Prefix a column with - for descending order. A key in x-readable-columns also works when the corresponding foreign key is an output column. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
+            "description": "Comma-separated output columns or keys from x-readable-columns. Grouped rows support keys reached through retained IDs. Prefix with - for descending order. Use -status.open for open rows first. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
             "in": "query",
             "name": "sort",
             "schema": {
@@ -11701,6 +11718,16 @@
             },
             "description": "Request failed."
           },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Search needs search_in because this table has no default search columns."
+          },
           "500": {
             "content": {
               "application/json": {
@@ -11717,115 +11744,618 @@
       "x-readable-columns": {
         "bom": [
           "status.code",
-          "type.code"
+          "status.name",
+          "type.code",
+          "type.name"
         ],
         "bom_item": [
           "bom.number",
-          "item.number",
-          "item.base_uom.code"
-        ],
-        "bom_operation": [
-          "bom_revision.number",
-          "location.number",
-          "status.code",
-          "type.code",
-          "work_center.number"
-        ],
-        "bom_operation_line": [
-          "bom_operation.number",
-          "inventory_type.code",
+          "bom.name",
           "item.number",
           "item.base_uom.code",
+          "item.name"
+        ],
+        "bom_operation": [
+          "bom.number",
+          "bom.name",
+          "site_location.number",
+          "site_location.name",
+          "bom_revision.number",
+          "location.number",
+          "location.name",
+          "status.code",
+          "status.name",
+          "type.code",
+          "type.name",
+          "work_center.number",
+          "work_center.name"
+        ],
+        "bom_operation_line": [
+          "bom_operation.line_number",
+          "bom_revision.number",
+          "bom_revision.revision",
+          "bom.number",
+          "bom.name",
+          "site_location.number",
+          "site_location.name",
+          "work_center.number",
+          "work_center.name",
+          "location.number",
+          "location.name",
+          "bom_operation.number",
+          "inventory_type.code",
+          "inventory_type.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
           "requirement.code",
           "status.code",
+          "status.name",
           "type.code",
+          "type.name",
           "uom.code"
         ],
         "bom_revision": [
           "bom.number",
+          "bom.name",
           "site_location.number",
-          "status.code"
+          "site_location.name",
+          "status.code",
+          "status.name"
         ],
         "bom_site": [
           "bom.number",
-          "site_location.number"
+          "bom.name",
+          "site_location.number",
+          "site_location.name"
         ],
         "calendar_exception": [
-          "calendar.code"
+          "calendar.code",
+          "calendar.name"
         ],
         "customer": [
           "status.code",
-          "type.code"
+          "status.name",
+          "type.code",
+          "type.name"
         ],
         "demand_pool": [
           "status.code",
+          "status.name",
           "subsidiary.number",
-          "type.code"
+          "subsidiary.name",
+          "type.code",
+          "type.name"
         ],
         "item": [
           "consumption_uom.code",
           "purchase_uom.code",
           "sales_uom.code",
           "status.code",
+          "status.name",
           "stock_uom.code",
           "type.code",
+          "type.name",
           "uom_type.code",
+          "uom_type.name",
           "weight_uom.code"
         ],
         "item_planning_policy": [
           "item.number",
           "item.base_uom.code",
-          "site_location.number"
+          "item.name",
+          "site_location.number",
+          "site_location.name"
         ],
         "item_source": [
           "bom.number",
+          "bom.name",
           "bom_revision.number",
           "item.number",
           "item.base_uom.code",
+          "item.name",
           "site_location.number",
+          "site_location.name",
           "src_site_location.number",
-          "vendor.number"
+          "src_site_location.name",
+          "vendor.number",
+          "vendor.name"
         ],
         "location": [
           "parent_location.number",
+          "parent_location.name",
           "site_location.number",
+          "site_location.name",
           "status.code",
+          "status.name",
           "subsidiary.number",
-          "type.code"
+          "subsidiary.name",
+          "type.code",
+          "type.name"
         ],
         "location_calendar": [
           "calendar.code",
-          "site_location.number"
+          "calendar.name",
+          "site_location.number",
+          "site_location.name"
         ],
         "shift_calendar_exception": [
-          "shift_calendar.code"
+          "shift_calendar.code",
+          "shift_calendar.name"
         ],
         "shift_calendar_window": [
-          "shift_calendar.code"
+          "shift_calendar.code",
+          "shift_calendar.name"
         ],
         "subsidiary": [
           "parent_subsidiary.number",
-          "status.code"
+          "status.code",
+          "status.name"
         ],
         "unit_of_measure": [
-          "uom_type.code"
+          "uom_type.code",
+          "uom_type.name"
         ],
         "vendor": [
           "status.code",
-          "type.code"
+          "status.name",
+          "type.code",
+          "type.name"
         ],
         "vendor_calendar": [
           "calendar.code",
-          "vendor.number"
+          "calendar.name",
+          "vendor.number",
+          "vendor.name"
         ],
         "work_center": [
           "site_location.number",
+          "site_location.name",
           "status.code",
-          "type.code"
+          "status.name",
+          "type.code",
+          "type.name"
         ],
         "work_center_shift_calendar": [
           "shift_calendar.code",
-          "work_center.number"
+          "shift_calendar.name",
+          "work_center.number",
+          "work_center.name"
+        ]
+      },
+      "x-search-columns": {
+        "allocation_line_status": [
+          "code",
+          "name"
+        ],
+        "allocation_status": [
+          "code",
+          "name"
+        ],
+        "allocation_type": [
+          "code",
+          "name"
+        ],
+        "bom": [
+          "name",
+          "number",
+          "status.code",
+          "status.name",
+          "type.code",
+          "type.name"
+        ],
+        "bom_item": [
+          "bom.number",
+          "bom.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name"
+        ],
+        "bom_operation": [
+          "number",
+          "bom.number",
+          "bom.name",
+          "site_location.number",
+          "site_location.name",
+          "bom_revision.number",
+          "location.number",
+          "location.name",
+          "status.code",
+          "status.name",
+          "type.code",
+          "type.name",
+          "work_center.number",
+          "work_center.name"
+        ],
+        "bom_operation_line": [
+          "number",
+          "requirement_role",
+          "bom_revision.number",
+          "bom_revision.revision",
+          "bom.number",
+          "bom.name",
+          "site_location.number",
+          "site_location.name",
+          "work_center.number",
+          "work_center.name",
+          "location.number",
+          "location.name",
+          "bom_operation.number",
+          "inventory_type.code",
+          "inventory_type.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "requirement.code",
+          "status.code",
+          "status.name",
+          "type.code",
+          "type.name",
+          "uom.code"
+        ],
+        "bom_operation_line_status": [
+          "code",
+          "name"
+        ],
+        "bom_operation_line_type": [
+          "code",
+          "name"
+        ],
+        "bom_operation_status": [
+          "code",
+          "name"
+        ],
+        "bom_operation_type": [
+          "code",
+          "name"
+        ],
+        "bom_revision": [
+          "number",
+          "revision",
+          "bom.number",
+          "bom.name",
+          "site_location.number",
+          "site_location.name",
+          "status.code",
+          "status.name"
+        ],
+        "bom_revision_status": [
+          "code",
+          "name"
+        ],
+        "bom_site": [
+          "bom.number",
+          "bom.name",
+          "site_location.number",
+          "site_location.name"
+        ],
+        "bom_status": [
+          "code",
+          "name"
+        ],
+        "bom_type": [
+          "code",
+          "name"
+        ],
+        "calendar": [
+          "code",
+          "name",
+          "timezone"
+        ],
+        "calendar_exception": [
+          "reason",
+          "calendar.code",
+          "calendar.name"
+        ],
+        "customer": [
+          "legal_name",
+          "name",
+          "number",
+          "tax_id",
+          "status.code",
+          "status.name",
+          "type.code",
+          "type.name"
+        ],
+        "customer_status": [
+          "code",
+          "name"
+        ],
+        "customer_type": [
+          "code",
+          "name"
+        ],
+        "demand_pool": [
+          "name",
+          "number",
+          "status.code",
+          "status.name",
+          "subsidiary.number",
+          "subsidiary.name",
+          "type.code",
+          "type.name"
+        ],
+        "demand_pool_status": [
+          "code",
+          "name"
+        ],
+        "demand_pool_type": [
+          "code",
+          "name"
+        ],
+        "employee": [
+          "number"
+        ],
+        "inventory_status": [
+          "code",
+          "name"
+        ],
+        "inventory_type": [
+          "code",
+          "name"
+        ],
+        "item": [
+          "description",
+          "name",
+          "number",
+          "reference_number",
+          "consumption_uom.code",
+          "purchase_uom.code",
+          "sales_uom.code",
+          "status.code",
+          "status.name",
+          "stock_uom.code",
+          "type.code",
+          "type.name",
+          "uom_type.code",
+          "uom_type.name",
+          "weight_uom.code"
+        ],
+        "item_planning_policy": [
+          "lot_sizing_rule",
+          "planning_method",
+          "safety_stock_policy",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name"
+        ],
+        "item_source": [
+          "source_type",
+          "bom.number",
+          "bom.name",
+          "bom_revision.number",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "src_site_location.number",
+          "src_site_location.name",
+          "vendor.number",
+          "vendor.name"
+        ],
+        "item_status": [
+          "code",
+          "name"
+        ],
+        "item_type": [
+          "code",
+          "name"
+        ],
+        "location": [
+          "name",
+          "number",
+          "parent_location.number",
+          "parent_location.name",
+          "site_location.number",
+          "site_location.name",
+          "status.code",
+          "status.name",
+          "subsidiary.number",
+          "subsidiary.name",
+          "type.code",
+          "type.name"
+        ],
+        "location_calendar": [
+          "calendar.code",
+          "calendar.name",
+          "site_location.number",
+          "site_location.name"
+        ],
+        "location_status": [
+          "code",
+          "name"
+        ],
+        "location_type": [
+          "code",
+          "name"
+        ],
+        "lot_status": [
+          "code",
+          "name"
+        ],
+        "operation_requirement": [
+          "code",
+          "name"
+        ],
+        "purchase_order_line_release_status": [
+          "code",
+          "name"
+        ],
+        "purchase_order_line_release_type": [
+          "code",
+          "name"
+        ],
+        "purchase_order_line_status": [
+          "code",
+          "name"
+        ],
+        "purchase_order_status": [
+          "code",
+          "name"
+        ],
+        "purchase_order_type": [
+          "code",
+          "name"
+        ],
+        "receipt_line_status": [
+          "code",
+          "name"
+        ],
+        "receipt_status": [
+          "code",
+          "name"
+        ],
+        "receipt_type": [
+          "code",
+          "name"
+        ],
+        "sales_order_line_release_status": [
+          "code",
+          "name"
+        ],
+        "sales_order_line_release_type": [
+          "code",
+          "name"
+        ],
+        "sales_order_line_status": [
+          "code",
+          "name"
+        ],
+        "sales_order_status": [
+          "code",
+          "name"
+        ],
+        "sales_order_type": [
+          "code",
+          "name"
+        ],
+        "shift_calendar": [
+          "code",
+          "name"
+        ],
+        "shift_calendar_exception": [
+          "reason",
+          "shift_calendar.code",
+          "shift_calendar.name"
+        ],
+        "shift_calendar_window": [
+          "shift_calendar.code",
+          "shift_calendar.name"
+        ],
+        "subsidiary": [
+          "legal_name",
+          "name",
+          "number",
+          "tax_id",
+          "parent_subsidiary.number",
+          "status.code",
+          "status.name"
+        ],
+        "subsidiary_status": [
+          "code",
+          "name"
+        ],
+        "system_setting": [
+          "timezone"
+        ],
+        "transfer_order_line_status": [
+          "code",
+          "name"
+        ],
+        "transfer_order_status": [
+          "code",
+          "name"
+        ],
+        "transfer_order_type": [
+          "code",
+          "name"
+        ],
+        "unit_of_measure": [
+          "code",
+          "name",
+          "symbol",
+          "uom_type.code",
+          "uom_type.name"
+        ],
+        "unit_of_measure_type": [
+          "code",
+          "name"
+        ],
+        "vendor": [
+          "account_number",
+          "legal_name",
+          "name",
+          "number",
+          "tax_id",
+          "status.code",
+          "status.name",
+          "type.code",
+          "type.name"
+        ],
+        "vendor_calendar": [
+          "calendar.code",
+          "calendar.name",
+          "vendor.number",
+          "vendor.name"
+        ],
+        "vendor_status": [
+          "code",
+          "name"
+        ],
+        "vendor_type": [
+          "code",
+          "name"
+        ],
+        "work_center": [
+          "name",
+          "number",
+          "site_location.number",
+          "site_location.name",
+          "status.code",
+          "status.name",
+          "type.code",
+          "type.name"
+        ],
+        "work_center_shift_calendar": [
+          "shift_calendar.code",
+          "shift_calendar.name",
+          "work_center.number",
+          "work_center.name"
+        ],
+        "work_center_status": [
+          "code",
+          "name"
+        ],
+        "work_center_type": [
+          "code",
+          "name"
+        ],
+        "work_order_operation_line_status": [
+          "code",
+          "name"
+        ],
+        "work_order_operation_line_type": [
+          "code",
+          "name"
+        ],
+        "work_order_operation_status": [
+          "code",
+          "name"
+        ],
+        "work_order_operation_type": [
+          "code",
+          "name"
+        ],
+        "work_order_status": [
+          "code",
+          "name"
+        ],
+        "work_order_type": [
+          "code",
+          "name"
         ]
       }
     },
@@ -12694,7 +13224,7 @@
             }
           },
           {
-            "description": "Use column names as query keys. A comma separates equality values. Use null for missing values. COLUMN_from and COLUMN_to give inclusive bounds for dates, timestamps, numbers and integers. Omit limit, offset and group_by.",
+            "description": "Use column names as query keys. A comma separates equality values. Use null for missing values. COLUMN_from and COLUMN_to give inclusive bounds for dates, times, timestamps, numbers and integers. Omit limit, offset and group_by.",
             "explode": true,
             "in": "query",
             "name": "filters",
@@ -12707,7 +13237,24 @@
             "style": "form"
           },
           {
-            "description": "Comma-separated table columns. Prefix with - for descending order. Only tables with item_id also accept item.number. Text uses C collation. Nulls come last. The primary key breaks ties.",
+            "description": "Match a literal substring in any search column, ignoring case. Surrounding whitespace is trimmed. Blank terms are invalid. Commas, %, _ and backslashes are literal. All other filters must also match.",
+            "in": "query",
+            "name": "search",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "With search, choose comma-separated text columns from x-search-columns. Defaults to the table's own number, code and name when present. Required if none exist.",
+            "in": "query",
+            "name": "search_in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated table columns. Prefix with - for descending order. Joined keys are listed in x-sort-columns. Text uses C collation. Nulls come last. The primary key breaks ties.",
             "in": "query",
             "name": "sort",
             "schema": {
@@ -12771,6 +13318,16 @@
               }
             },
             "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Search needs search_in because this table has no default search columns."
           },
           "500": {
             "content": {
@@ -12858,8 +13415,28 @@
                     "format": "uuid",
                     "type": "string"
                   },
+                  "search": {
+                    "description": "Match a literal substring in any search column, ignoring case. Surrounding whitespace is trimmed. Blank terms are invalid. Commas, %, _ and backslashes are literal. All other filters must also match.",
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "search_in": {
+                    "description": "With search, choose comma-separated text columns from x-search-columns. Defaults to the table's own number, code and name when present. Required if none exist.",
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "items": {
+                          "type": "string"
+                        },
+                        "minItems": 1,
+                        "type": "array"
+                      }
+                    ]
+                  },
                   "sort": {
-                    "description": "Comma-separated table columns. Prefix with - for descending order. Only tables with item_id also accept item.number. Text uses C collation. Nulls come last. The primary key breaks ties.",
+                    "description": "Comma-separated table columns. Prefix with - for descending order. Joined keys are listed in x-sort-columns. Text uses C collation. Nulls come last. The primary key breaks ties.",
                     "oneOf": [
                       {
                         "type": "string"
@@ -12878,7 +13455,7 @@
               }
             }
           },
-          "description": "Send the GET parameters as unique object members. Use COLUMN for equality or COLUMN_from and COLUMN_to for inclusive bounds. Only equality accepts lists of values. An empty list matches nothing. Commas in filter strings are literal. JSON null matches missing values. The string null is text. Use comma-separated names or string lists for columns and sort. Omit limit, offset and group_by.",
+          "description": "Send the GET parameters as unique object members. Use COLUMN for equality or COLUMN_from and COLUMN_to for inclusive bounds. Only equality accepts lists of values. An empty list matches nothing. Commas in filter strings are literal. JSON null matches missing values. The string null is text. Use comma-separated names or string lists for columns, search_in and sort. Omit limit, offset and group_by.",
           "required": true
         },
         "responses": {
@@ -12949,6 +13526,16 @@
               }
             },
             "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Search needs search_in because this table has no default search columns."
           },
           "500": {
             "content": {
@@ -13029,6 +13616,215 @@
           "purchase_order_line_release.number",
           "work_order.number",
           "transfer_order_line.number"
+        ]
+      },
+      "x-search-columns": {
+        "mrp_action_message": [
+          "action_type",
+          "reason",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name"
+        ],
+        "mrp_firm_planned_order": [
+          "order_type",
+          "status",
+          "bom.number",
+          "bom.name",
+          "bom_revision.number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "src_site_location.number",
+          "src_site_location.name",
+          "vendor.number",
+          "vendor.name",
+          "converted_purchase_order.number",
+          "converted_work_order.number",
+          "converted_transfer_order.number"
+        ],
+        "mrp_firm_planned_order_line": [
+          "line_type",
+          "bom_operation_line.number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name"
+        ],
+        "mrp_pegging": [
+          "pegging_type",
+          "allocation_line.number",
+          "requirement.item.number",
+          "requirement.item.name",
+          "supply.supply_type"
+        ],
+        "mrp_planned_order": [
+          "order_type",
+          "trigger_type",
+          "bom.number",
+          "bom.name",
+          "bom_revision.number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "src_site_location.number",
+          "src_site_location.name",
+          "vendor.number",
+          "vendor.name"
+        ],
+        "mrp_planning_control": [],
+        "mrp_requirement": [
+          "bom_operation_line.number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "demand_sales_order_line.number",
+          "demand_sales_order_line_release.number",
+          "demand_transfer_order_line.number",
+          "demand_work_order_operation_line.number",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "demand_work_order.number"
+        ],
+        "mrp_run": [
+          "engine_version",
+          "error_message",
+          "forecast_scenario",
+          "snapshot_uri",
+          "status",
+          "subsidiary.number",
+          "subsidiary.name"
+        ],
+        "mrp_supply": [
+          "inventory_id",
+          "lot_id",
+          "supply_type",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "lot.id",
+          "purchase_order_line.number",
+          "purchase_order_line_release.number",
+          "site_location.number",
+          "site_location.name",
+          "transfer_order_line.number",
+          "work_order.number"
+        ]
+      },
+      "x-sort-columns": {
+        "mrp_action_message": [
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name"
+        ],
+        "mrp_firm_planned_order": [
+          "bom.number",
+          "bom.name",
+          "bom_revision.number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "src_site_location.number",
+          "src_site_location.name",
+          "vendor.number",
+          "vendor.name",
+          "converted_purchase_order.number",
+          "converted_work_order.number",
+          "converted_transfer_order.number"
+        ],
+        "mrp_firm_planned_order_line": [
+          "bom_operation_line.number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name"
+        ],
+        "mrp_pegging": [
+          "allocation_line.number",
+          "requirement.item.number",
+          "requirement.item.name",
+          "requirement.need_date",
+          "supply.supply_type"
+        ],
+        "mrp_planned_order": [
+          "bom.number",
+          "bom.name",
+          "bom_revision.number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "src_site_location.number",
+          "src_site_location.name",
+          "vendor.number",
+          "vendor.name"
+        ],
+        "mrp_requirement": [
+          "bom_operation_line.number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "demand_sales_order_line.number",
+          "demand_sales_order_line_release.number",
+          "demand_transfer_order_line.number",
+          "demand_work_order_operation_line.number",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "demand_work_order.number"
+        ],
+        "mrp_run": [
+          "subsidiary.number",
+          "subsidiary.name"
+        ],
+        "mrp_supply": [
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "lot.id",
+          "lot.expiration_at",
+          "purchase_order_line.number",
+          "purchase_order_line_release.number",
+          "site_location.number",
+          "site_location.name",
+          "transfer_order_line.number",
+          "work_order.number"
         ]
       }
     },
@@ -13687,7 +14483,24 @@
             }
           },
           {
-            "description": "Use column names as query keys. COLUMN=value matches a typed value. A comma always separates values. Timestamps cannot contain commas. Use null to match empty values. COLUMN_from and COLUMN_to give inclusive bounds for dates, timestamps, numbers and integers. Exact column names take precedence. Filters apply before grouping.",
+            "description": "Match a literal substring in any search column, ignoring case. Surrounding whitespace is trimmed. Blank terms are invalid. Commas, %, _ and backslashes are literal. All other filters must also match.",
+            "in": "query",
+            "name": "search",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "With search, choose comma-separated text columns from x-search-columns. Defaults to the table's own number, code and name when present. Required if none exist.",
+            "in": "query",
+            "name": "search_in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use column names as query keys. COLUMN=value matches a typed value. A comma always separates values. Timestamps cannot contain commas. Use null to match empty values. COLUMN_from and COLUMN_to give inclusive bounds for dates, times, timestamps, numbers and integers. Exact column names take precedence. Filters apply before grouping.",
             "explode": true,
             "in": "query",
             "name": "filters",
@@ -13709,7 +14522,7 @@
             }
           },
           {
-            "description": "Comma-separated output columns. Prefix a column with - for descending order. Include item.number only when item_id is an output column. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
+            "description": "Comma-separated output columns or keys from x-readable-columns. Grouped rows support keys reached through retained IDs. Prefix with - for descending order. Use -status.open for open rows first. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
             "in": "query",
             "name": "sort",
             "schema": {
@@ -13837,6 +14650,16 @@
             },
             "description": "Request failed."
           },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Search needs search_in because this table has no default search columns."
+          },
           "500": {
             "content": {
               "application/json": {
@@ -13849,6 +14672,215 @@
           }
         },
         "summary": "Read one table in one snapshot."
+      },
+      "x-readable-columns": {
+        "mrp_action_message": [
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name"
+        ],
+        "mrp_firm_planned_order": [
+          "bom.number",
+          "bom.name",
+          "bom_revision.number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "src_site_location.number",
+          "src_site_location.name",
+          "vendor.number",
+          "vendor.name",
+          "converted_purchase_order.number",
+          "converted_work_order.number",
+          "converted_transfer_order.number"
+        ],
+        "mrp_firm_planned_order_line": [
+          "bom_operation_line.number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name"
+        ],
+        "mrp_pegging": [
+          "allocation_line.number",
+          "requirement.item.number",
+          "requirement.item.name",
+          "requirement.need_date",
+          "supply.supply_type"
+        ],
+        "mrp_planned_order": [
+          "bom.number",
+          "bom.name",
+          "bom_revision.number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "src_site_location.number",
+          "src_site_location.name",
+          "vendor.number",
+          "vendor.name"
+        ],
+        "mrp_requirement": [
+          "bom_operation_line.number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "demand_sales_order_line.number",
+          "demand_sales_order_line_release.number",
+          "demand_transfer_order_line.number",
+          "demand_work_order_operation_line.number",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "demand_work_order.number"
+        ],
+        "mrp_run": [
+          "subsidiary.number",
+          "subsidiary.name"
+        ],
+        "mrp_supply": [
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "lot.id",
+          "lot.expiration_at",
+          "purchase_order_line.number",
+          "purchase_order_line_release.number",
+          "site_location.number",
+          "site_location.name",
+          "transfer_order_line.number",
+          "work_order.number"
+        ]
+      },
+      "x-search-columns": {
+        "mrp_action_message": [
+          "action_type",
+          "reason",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name"
+        ],
+        "mrp_firm_planned_order": [
+          "order_type",
+          "status",
+          "bom.number",
+          "bom.name",
+          "bom_revision.number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "src_site_location.number",
+          "src_site_location.name",
+          "vendor.number",
+          "vendor.name",
+          "converted_purchase_order.number",
+          "converted_work_order.number",
+          "converted_transfer_order.number"
+        ],
+        "mrp_firm_planned_order_line": [
+          "line_type",
+          "bom_operation_line.number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name"
+        ],
+        "mrp_pegging": [
+          "pegging_type",
+          "allocation_line.number",
+          "requirement.item.number",
+          "requirement.item.name",
+          "supply.supply_type"
+        ],
+        "mrp_planned_order": [
+          "order_type",
+          "trigger_type",
+          "bom.number",
+          "bom.name",
+          "bom_revision.number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "src_site_location.number",
+          "src_site_location.name",
+          "vendor.number",
+          "vendor.name"
+        ],
+        "mrp_planning_control": [],
+        "mrp_requirement": [
+          "bom_operation_line.number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "demand_sales_order_line.number",
+          "demand_sales_order_line_release.number",
+          "demand_transfer_order_line.number",
+          "demand_work_order_operation_line.number",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "demand_work_order.number"
+        ],
+        "mrp_run": [
+          "engine_version",
+          "error_message",
+          "forecast_scenario",
+          "snapshot_uri",
+          "status",
+          "subsidiary.number",
+          "subsidiary.name"
+        ],
+        "mrp_supply": [
+          "inventory_id",
+          "lot_id",
+          "supply_type",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "lot.id",
+          "purchase_order_line.number",
+          "purchase_order_line_release.number",
+          "site_location.number",
+          "site_location.name",
+          "transfer_order_line.number",
+          "work_order.number"
+        ]
       }
     },
     "/api/openapi.json": {
@@ -13976,7 +15008,24 @@
             }
           },
           {
-            "description": "Use column names as query keys. COLUMN=value matches a typed value. A comma always separates values. Timestamps cannot contain commas. Use null to match empty values. COLUMN_from and COLUMN_to give inclusive bounds for dates, timestamps, numbers and integers. Exact column names take precedence. Filters apply before grouping.",
+            "description": "Match a literal substring in any search column, ignoring case. Surrounding whitespace is trimmed. Blank terms are invalid. Commas, %, _ and backslashes are literal. All other filters must also match.",
+            "in": "query",
+            "name": "search",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "With search, choose comma-separated text columns from x-search-columns. Defaults to the table's own number, code and name when present. Required if none exist.",
+            "in": "query",
+            "name": "search_in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use column names as query keys. COLUMN=value matches a typed value. A comma always separates values. Timestamps cannot contain commas. Use null to match empty values. COLUMN_from and COLUMN_to give inclusive bounds for dates, times, timestamps, numbers and integers. Exact column names take precedence. Filters apply before grouping.",
             "explode": true,
             "in": "query",
             "name": "filters",
@@ -13998,7 +15047,7 @@
             }
           },
           {
-            "description": "Comma-separated output columns. Prefix a column with - for descending order. A key in x-readable-columns also works when the corresponding foreign key is an output column. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
+            "description": "Comma-separated output columns or keys from x-readable-columns. Grouped rows support keys reached through retained IDs. Prefix with - for descending order. Use -status.open for open rows first. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
             "in": "query",
             "name": "sort",
             "schema": {
@@ -14159,6 +15208,16 @@
             },
             "description": "Request failed."
           },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Search needs search_in because this table has no default search columns."
+          },
           "500": {
             "content": {
               "application/json": {
@@ -14175,20 +15234,30 @@
       "x-readable-columns": {
         "allocation": [
           "site_location.number",
+          "site_location.name",
           "status.code",
-          "type.code"
+          "status.name",
+          "type.code",
+          "type.name"
         ],
         "allocation_line": [
+          "allocation.expires_at",
+          "allocation.created_at",
+          "site_location.number",
+          "site_location.name",
           "allocation.number",
           "demand_pool.number",
+          "demand_pool.name",
           "demand_sales_order_line.number",
           "demand_sales_order_line_release.number",
           "demand_transfer_order_line.number",
           "demand_work_order_operation_line.number",
           "item.number",
           "item.base_uom.code",
+          "item.name",
           "origin_receipt_line.number",
           "status.code",
+          "status.name",
           "supply_purchase_order_line.number",
           "supply_purchase_order_line_release.number",
           "supply_transfer_order_line.number",
@@ -14197,137 +15266,627 @@
         ],
         "demand_forecast": [
           "demand_pool.number",
+          "demand_pool.name",
           "item.number",
           "item.base_uom.code",
+          "item.name",
           "site_location.number",
+          "site_location.name",
           "uom.code"
         ],
         "inventory": [
+          "bom.number",
+          "bom.name",
           "bom_revision.number",
           "demand_pool.number",
+          "demand_pool.name",
           "item.number",
           "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
           "location.number",
+          "location.name",
+          "lot.id",
+          "lot.expiration_at",
           "status.code",
+          "status.name",
           "type.code",
+          "type.name",
           "uom.code",
+          "work_order_operation.line_number",
+          "work_order_operation.planned_start_at",
+          "work_order_operation.planned_end_at",
+          "work_order.number",
+          "work_order.issued_at",
+          "work_order.planned_start_at",
+          "work_order.planned_end_at",
+          "work_order.required_completion_at",
+          "work_center.number",
+          "work_center.name",
           "work_order_operation.number"
         ],
         "lot": [
           "item.number",
           "item.base_uom.code",
-          "status.code"
+          "item.name",
+          "status.code",
+          "status.name"
         ],
         "production_execution": [
-          "site_location.number"
+          "site_location.number",
+          "site_location.name"
         ],
         "production_execution_operation": [
+          "production_execution.started_at",
+          "production_execution.ended_at",
+          "site_location.number",
+          "site_location.name",
           "production_execution.number",
           "uom.code",
           "work_center.number",
+          "work_center.name",
+          "work_order_operation.line_number",
+          "work_order_operation.planned_start_at",
+          "work_order_operation.planned_end_at",
+          "work_order.number",
+          "work_order.issued_at",
+          "work_order.planned_start_at",
+          "work_order.planned_end_at",
+          "work_order.required_completion_at",
+          "item.number",
+          "item.name",
           "work_order_operation.number"
         ],
         "purchase_order": [
           "site_location.number",
+          "site_location.name",
           "status.code",
+          "status.name",
+          "status.open",
           "subsidiary.number",
+          "subsidiary.name",
           "type.code",
-          "vendor.number"
+          "type.name",
+          "vendor.number",
+          "vendor.name"
         ],
         "purchase_order_line": [
           "demand_pool.number",
+          "demand_pool.name",
           "item.number",
           "item.base_uom.code",
+          "item.name",
+          "purchase_order.issued_at",
+          "purchase_order.closed_at",
+          "vendor.number",
+          "vendor.name",
+          "site_location.number",
+          "site_location.name",
           "purchase_order.number",
           "status.code",
+          "status.name",
+          "status.open",
           "uom.code"
         ],
         "purchase_order_line_release": [
+          "purchase_order_line.line_number",
+          "purchase_order_line.promised_at",
+          "purchase_order_line.requested_at",
+          "purchase_order_line.closed_at",
+          "purchase_order.number",
+          "purchase_order.issued_at",
+          "purchase_order.closed_at",
+          "vendor.number",
+          "vendor.name",
+          "site_location.number",
+          "site_location.name",
+          "item.number",
+          "item.name",
           "purchase_order_line.number",
           "status.code",
-          "type.code"
+          "status.name",
+          "status.open",
+          "type.code",
+          "type.name"
         ],
         "receipt": [
           "purchase_order.number",
           "site_location.number",
+          "site_location.name",
           "status.code",
+          "status.name",
           "transfer_order.number",
-          "type.code"
+          "type.code",
+          "type.name"
         ],
         "receipt_line": [
           "location.number",
+          "location.name",
           "purchase_order_line.number",
           "purchase_order_line_release.number",
+          "receipt.receipt_at",
+          "site_location.number",
+          "site_location.name",
+          "purchase_order.number",
+          "transfer_order.number",
           "receipt.number",
           "status.code",
+          "status.name",
           "transfer_order_line.number",
           "uom.code"
         ],
         "sales_order": [
           "customer.number",
+          "customer.name",
           "site_location.number",
+          "site_location.name",
           "status.code",
+          "status.name",
+          "status.open",
           "subsidiary.number",
-          "type.code"
+          "subsidiary.name",
+          "type.code",
+          "type.name"
         ],
         "sales_order_line": [
           "demand_pool.number",
+          "demand_pool.name",
           "item.number",
           "item.base_uom.code",
+          "item.name",
+          "sales_order.issued_at",
+          "sales_order.closed_at",
+          "customer.number",
+          "customer.name",
+          "site_location.number",
+          "site_location.name",
           "sales_order.number",
           "status.code",
+          "status.name",
+          "status.open",
           "uom.code"
         ],
         "sales_order_line_release": [
+          "sales_order_line.line_number",
+          "sales_order_line.promised_at",
+          "sales_order_line.requested_at",
+          "sales_order_line.closed_at",
+          "sales_order.number",
+          "sales_order.issued_at",
+          "sales_order.closed_at",
+          "customer.number",
+          "customer.name",
+          "site_location.number",
+          "site_location.name",
+          "item.number",
+          "item.name",
           "sales_order_line.number",
           "status.code",
-          "type.code"
+          "status.name",
+          "status.open",
+          "type.code",
+          "type.name"
         ],
         "transfer_order": [
           "dst_site_location.number",
+          "dst_site_location.name",
           "src_site_location.number",
+          "src_site_location.name",
           "status.code",
-          "type.code"
+          "status.name",
+          "status.open",
+          "type.code",
+          "type.name"
         ],
         "transfer_order_line": [
           "demand_pool.number",
+          "demand_pool.name",
           "item.number",
           "item.base_uom.code",
+          "item.name",
           "status.code",
+          "status.name",
+          "status.open",
+          "transfer_order.issued_at",
+          "transfer_order.delivery_at",
+          "transfer_order.dispatch_at",
+          "src_site_location.number",
+          "src_site_location.name",
+          "dst_site_location.number",
+          "dst_site_location.name",
           "transfer_order.number",
           "uom.code"
         ],
         "work_order": [
           "bom.number",
+          "bom.name",
           "bom_revision.number",
           "demand_pool.number",
+          "demand_pool.name",
           "item.number",
           "item.base_uom.code",
+          "item.name",
           "site_location.number",
+          "site_location.name",
           "status.code",
+          "status.name",
+          "status.open",
           "subsidiary.number",
+          "subsidiary.name",
           "type.code",
+          "type.name",
           "uom.code"
         ],
         "work_order_operation": [
           "bom_operation.number",
           "location.number",
+          "location.name",
           "status.code",
+          "status.name",
+          "status.open",
           "type.code",
+          "type.name",
           "uom.code",
           "work_center.number",
+          "work_center.name",
+          "work_order.issued_at",
+          "work_order.planned_start_at",
+          "work_order.planned_end_at",
+          "work_order.required_completion_at",
+          "site_location.number",
+          "site_location.name",
+          "item.number",
+          "item.name",
+          "bom.number",
+          "bom.name",
           "work_order.number"
         ],
         "work_order_operation_line": [
           "bom_operation_line.number",
           "demand_pool.number",
+          "demand_pool.name",
           "inventory_type.code",
+          "inventory_type.name",
           "item.number",
           "item.base_uom.code",
+          "item.name",
           "requirement.code",
           "status.code",
+          "status.name",
+          "status.open",
           "type.code",
+          "type.name",
           "uom.code",
+          "work_order_operation.line_number",
+          "work_order_operation.planned_start_at",
+          "work_order_operation.planned_end_at",
+          "work_order.number",
+          "work_order.issued_at",
+          "work_order.planned_start_at",
+          "work_order.planned_end_at",
+          "work_order.required_completion_at",
+          "work_center.number",
+          "work_center.name",
+          "site_location.number",
+          "site_location.name",
+          "work_order_operation.number"
+        ]
+      },
+      "x-search-columns": {
+        "allocation": [
+          "number",
+          "reference_number",
+          "site_location.number",
+          "site_location.name",
+          "status.code",
+          "status.name",
+          "type.code",
+          "type.name"
+        ],
+        "allocation_line": [
+          "number",
+          "supply_inventory_id",
+          "site_location.number",
+          "site_location.name",
+          "allocation.number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "demand_sales_order_line.number",
+          "demand_sales_order_line_release.number",
+          "demand_transfer_order_line.number",
+          "demand_work_order_operation_line.number",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "origin_receipt_line.number",
+          "status.code",
+          "status.name",
+          "supply_purchase_order_line.number",
+          "supply_purchase_order_line_release.number",
+          "supply_transfer_order_line.number",
+          "supply_work_order.number",
+          "uom.code"
+        ],
+        "demand_forecast": [
+          "scenario",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "uom.code"
+        ],
+        "inventory": [
+          "id",
+          "lot_id",
+          "parent_inventory_id",
+          "bom.number",
+          "bom.name",
+          "bom_revision.number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "location.number",
+          "location.name",
+          "lot.id",
+          "status.code",
+          "status.name",
+          "type.code",
+          "type.name",
+          "uom.code",
+          "work_order.number",
+          "work_center.number",
+          "work_center.name",
+          "work_order_operation.number"
+        ],
+        "lot": [
+          "id",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "status.code",
+          "status.name"
+        ],
+        "production_execution": [
+          "number",
+          "site_location.number",
+          "site_location.name"
+        ],
+        "production_execution_operation": [
+          "number",
+          "site_location.number",
+          "site_location.name",
+          "production_execution.number",
+          "uom.code",
+          "work_center.number",
+          "work_center.name",
+          "work_order.number",
+          "item.number",
+          "item.name",
+          "work_order_operation.number"
+        ],
+        "purchase_order": [
+          "number",
+          "reference_number",
+          "site_location.number",
+          "site_location.name",
+          "status.code",
+          "status.name",
+          "subsidiary.number",
+          "subsidiary.name",
+          "type.code",
+          "type.name",
+          "vendor.number",
+          "vendor.name"
+        ],
+        "purchase_order_line": [
+          "description",
+          "number",
+          "vendor_item_number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "vendor.number",
+          "vendor.name",
+          "site_location.number",
+          "site_location.name",
+          "purchase_order.number",
+          "status.code",
+          "status.name",
+          "uom.code"
+        ],
+        "purchase_order_line_release": [
+          "number",
+          "reference_number",
+          "purchase_order.number",
+          "vendor.number",
+          "vendor.name",
+          "site_location.number",
+          "site_location.name",
+          "item.number",
+          "item.name",
+          "purchase_order_line.number",
+          "status.code",
+          "status.name",
+          "type.code",
+          "type.name"
+        ],
+        "receipt": [
+          "number",
+          "reference_number",
+          "purchase_order.number",
+          "site_location.number",
+          "site_location.name",
+          "status.code",
+          "status.name",
+          "transfer_order.number",
+          "type.code",
+          "type.name"
+        ],
+        "receipt_line": [
+          "number",
+          "location.number",
+          "location.name",
+          "purchase_order_line.number",
+          "purchase_order_line_release.number",
+          "site_location.number",
+          "site_location.name",
+          "purchase_order.number",
+          "transfer_order.number",
+          "receipt.number",
+          "status.code",
+          "status.name",
+          "transfer_order_line.number",
+          "uom.code"
+        ],
+        "sales_order": [
+          "number",
+          "reference_number",
+          "customer.number",
+          "customer.name",
+          "site_location.number",
+          "site_location.name",
+          "status.code",
+          "status.name",
+          "subsidiary.number",
+          "subsidiary.name",
+          "type.code",
+          "type.name"
+        ],
+        "sales_order_line": [
+          "customer_item_number",
+          "description",
+          "number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "customer.number",
+          "customer.name",
+          "site_location.number",
+          "site_location.name",
+          "sales_order.number",
+          "status.code",
+          "status.name",
+          "uom.code"
+        ],
+        "sales_order_line_release": [
+          "number",
+          "reference_number",
+          "sales_order.number",
+          "customer.number",
+          "customer.name",
+          "site_location.number",
+          "site_location.name",
+          "item.number",
+          "item.name",
+          "sales_order_line.number",
+          "status.code",
+          "status.name",
+          "type.code",
+          "type.name"
+        ],
+        "transfer_order": [
+          "number",
+          "reference_number",
+          "dst_site_location.number",
+          "dst_site_location.name",
+          "src_site_location.number",
+          "src_site_location.name",
+          "status.code",
+          "status.name",
+          "type.code",
+          "type.name"
+        ],
+        "transfer_order_line": [
+          "number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "status.code",
+          "status.name",
+          "src_site_location.number",
+          "src_site_location.name",
+          "dst_site_location.number",
+          "dst_site_location.name",
+          "transfer_order.number",
+          "uom.code"
+        ],
+        "work_order": [
+          "number",
+          "reference_number",
+          "bom.number",
+          "bom.name",
+          "bom_revision.number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "status.code",
+          "status.name",
+          "subsidiary.number",
+          "subsidiary.name",
+          "type.code",
+          "type.name",
+          "uom.code"
+        ],
+        "work_order_operation": [
+          "number",
+          "bom_operation.number",
+          "location.number",
+          "location.name",
+          "status.code",
+          "status.name",
+          "type.code",
+          "type.name",
+          "uom.code",
+          "work_center.number",
+          "work_center.name",
+          "site_location.number",
+          "site_location.name",
+          "item.number",
+          "item.name",
+          "bom.number",
+          "bom.name",
+          "work_order.number"
+        ],
+        "work_order_operation_line": [
+          "number",
+          "requirement_role",
+          "bom_operation_line.number",
+          "demand_pool.number",
+          "demand_pool.name",
+          "inventory_type.code",
+          "inventory_type.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "requirement.code",
+          "status.code",
+          "status.name",
+          "type.code",
+          "type.name",
+          "uom.code",
+          "work_order.number",
+          "work_center.number",
+          "work_center.name",
+          "site_location.number",
+          "site_location.name",
           "work_order_operation.number"
         ]
       }
@@ -14423,7 +15982,7 @@
             }
           },
           {
-            "description": "Use column names as query keys. A comma separates equality values. Use null for missing values. COLUMN_from and COLUMN_to give inclusive bounds for dates, timestamps, numbers and integers. Omit limit, offset and group_by.",
+            "description": "Use column names as query keys. A comma separates equality values. Use null for missing values. COLUMN_from and COLUMN_to give inclusive bounds for dates, times, timestamps, numbers and integers. Omit limit, offset and group_by.",
             "explode": true,
             "in": "query",
             "name": "filters",
@@ -14436,7 +15995,24 @@
             "style": "form"
           },
           {
-            "description": "Comma-separated table columns. Prefix with - for descending order. Only tables with item_id also accept item.number. Text uses C collation. Nulls come last. The primary key breaks ties.",
+            "description": "Match a literal substring in any search column, ignoring case. Surrounding whitespace is trimmed. Blank terms are invalid. Commas, %, _ and backslashes are literal. All other filters must also match.",
+            "in": "query",
+            "name": "search",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "With search, choose comma-separated text columns from x-search-columns. Defaults to the table's own number, code and name when present. Required if none exist.",
+            "in": "query",
+            "name": "search_in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated table columns. Prefix with - for descending order. Joined keys are listed in x-sort-columns. Text uses C collation. Nulls come last. The primary key breaks ties.",
             "in": "query",
             "name": "sort",
             "schema": {
@@ -14500,6 +16076,16 @@
               }
             },
             "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Search needs search_in because this table has no default search columns."
           },
           "500": {
             "content": {
@@ -14601,8 +16187,28 @@
                     "format": "uuid",
                     "type": "string"
                   },
+                  "search": {
+                    "description": "Match a literal substring in any search column, ignoring case. Surrounding whitespace is trimmed. Blank terms are invalid. Commas, %, _ and backslashes are literal. All other filters must also match.",
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "search_in": {
+                    "description": "With search, choose comma-separated text columns from x-search-columns. Defaults to the table's own number, code and name when present. Required if none exist.",
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "items": {
+                          "type": "string"
+                        },
+                        "minItems": 1,
+                        "type": "array"
+                      }
+                    ]
+                  },
                   "sort": {
-                    "description": "Comma-separated table columns. Prefix with - for descending order. Only tables with item_id also accept item.number. Text uses C collation. Nulls come last. The primary key breaks ties.",
+                    "description": "Comma-separated table columns. Prefix with - for descending order. Joined keys are listed in x-sort-columns. Text uses C collation. Nulls come last. The primary key breaks ties.",
                     "oneOf": [
                       {
                         "type": "string"
@@ -14621,7 +16227,7 @@
               }
             }
           },
-          "description": "Send the GET parameters as unique object members. Use COLUMN for equality or COLUMN_from and COLUMN_to for inclusive bounds. Only equality accepts lists of values. An empty list matches nothing. Commas in filter strings are literal. JSON null matches missing values. The string null is text. Use comma-separated names or string lists for columns and sort. Omit limit, offset and group_by.",
+          "description": "Send the GET parameters as unique object members. Use COLUMN for equality or COLUMN_from and COLUMN_to for inclusive bounds. Only equality accepts lists of values. An empty list matches nothing. Commas in filter strings are literal. JSON null matches missing values. The string null is text. Use comma-separated names or string lists for columns, search_in and sort. Omit limit, offset and group_by.",
           "required": true
         },
         "responses": {
@@ -14692,6 +16298,16 @@
               }
             },
             "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Search needs search_in because this table has no default search columns."
           },
           "500": {
             "content": {
@@ -14795,6 +16411,295 @@
           "capability.code"
         ],
         "sched_work_order_operation_resource_req": [
+          "work_order_operation.number",
+          "resource.code",
+          "group.code"
+        ]
+      },
+      "x-search-columns": {
+        "equipment": [
+          "name",
+          "number",
+          "site_location.number",
+          "site_location.name",
+          "work_center.number",
+          "work_center.name"
+        ],
+        "sched_bom_operation_policy": [
+          "bom_operation.number",
+          "setup_family.code"
+        ],
+        "sched_bom_operation_req_capability": [
+          "capability.code"
+        ],
+        "sched_bom_operation_resource_req": [
+          "assignment_policy",
+          "phase",
+          "bom_operation.number",
+          "resource.code",
+          "group.code"
+        ],
+        "sched_capability": [
+          "code",
+          "name"
+        ],
+        "sched_capacity_load": [
+          "resource.code",
+          "group.code"
+        ],
+        "sched_capacity_load_capability": [
+          "capability.code"
+        ],
+        "sched_exception_message": [
+          "exception_type",
+          "reason",
+          "resource.code",
+          "group.code"
+        ],
+        "sched_operation_schedule": [
+          "status",
+          "status_reason",
+          "bom_operation.number",
+          "work_order_operation.number",
+          "order.number_or_type",
+          "work_order.number",
+          "item.number",
+          "item.name",
+          "work_center.number",
+          "work_center.name"
+        ],
+        "sched_order": [
+          "durable_key",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "work_order.number"
+        ],
+        "sched_planning_control": [],
+        "sched_resource": [
+          "code",
+          "name",
+          "resource_type",
+          "site_location.number",
+          "site_location.name",
+          "work_center.number",
+          "work_center.name",
+          "equipment.number",
+          "employee.number",
+          "shift_calendar.code"
+        ],
+        "sched_resource_booking": [
+          "phase",
+          "resource.code",
+          "group.code",
+          "order.number_or_type",
+          "work_order.number",
+          "item.number",
+          "item.name"
+        ],
+        "sched_resource_capability": [
+          "resource.code",
+          "capability.code"
+        ],
+        "sched_resource_group": [
+          "code",
+          "name",
+          "site_location.number",
+          "site_location.name",
+          "work_center.number",
+          "work_center.name"
+        ],
+        "sched_resource_group_member": [
+          "site_location.number",
+          "site_location.name",
+          "group.code",
+          "resource.code"
+        ],
+        "sched_run": [
+          "capacity_mode",
+          "direction",
+          "engine_version",
+          "error_message",
+          "material_mode",
+          "planning_timezone",
+          "priority_policy",
+          "snapshot_uri",
+          "status"
+        ],
+        "sched_setup_family": [
+          "code",
+          "name"
+        ],
+        "sched_setup_matrix": [
+          "from_type",
+          "resource.code",
+          "group.code",
+          "from_setup_family.code",
+          "to_setup_family.code"
+        ],
+        "sched_site_policy": [
+          "site_location.number",
+          "site_location.name"
+        ],
+        "sched_work_order_operation_policy": [
+          "work_order.number",
+          "work_center.number",
+          "work_center.name",
+          "site_location.number",
+          "site_location.name",
+          "item.number",
+          "item.name",
+          "work_order_operation.number",
+          "setup_family.code"
+        ],
+        "sched_work_order_operation_req_capability": [
+          "capability.code"
+        ],
+        "sched_work_order_operation_resource_req": [
+          "assignment_policy",
+          "phase",
+          "work_order.number",
+          "work_center.number",
+          "work_center.name",
+          "site_location.number",
+          "site_location.name",
+          "item.number",
+          "item.name",
+          "work_order_operation.number",
+          "resource.code",
+          "group.code"
+        ]
+      },
+      "x-sort-columns": {
+        "equipment": [
+          "site_location.number",
+          "site_location.name",
+          "work_center.number",
+          "work_center.name"
+        ],
+        "sched_bom_operation_policy": [
+          "bom_operation.number",
+          "setup_family.code"
+        ],
+        "sched_bom_operation_req_capability": [
+          "capability.code"
+        ],
+        "sched_bom_operation_resource_req": [
+          "bom_operation.number",
+          "resource.code",
+          "group.code"
+        ],
+        "sched_capacity_load": [
+          "resource.code",
+          "group.code"
+        ],
+        "sched_capacity_load_capability": [
+          "capability.code"
+        ],
+        "sched_exception_message": [
+          "resource.code",
+          "group.code"
+        ],
+        "sched_operation_schedule": [
+          "bom_operation.number",
+          "work_order_operation.number",
+          "order.number_or_type",
+          "work_order.number",
+          "item.number",
+          "item.name",
+          "work_center.number",
+          "work_center.name"
+        ],
+        "sched_order": [
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "work_order.number"
+        ],
+        "sched_resource": [
+          "site_location.number",
+          "site_location.name",
+          "work_center.number",
+          "work_center.name",
+          "equipment.number",
+          "employee.number",
+          "shift_calendar.code"
+        ],
+        "sched_resource_booking": [
+          "resource.code",
+          "group.code",
+          "order.number_or_type",
+          "work_order.number",
+          "item.number",
+          "item.name",
+          "operation_schedule.line_number"
+        ],
+        "sched_resource_capability": [
+          "resource.code",
+          "capability.code"
+        ],
+        "sched_resource_group": [
+          "site_location.number",
+          "site_location.name",
+          "work_center.number",
+          "work_center.name"
+        ],
+        "sched_resource_group_member": [
+          "site_location.number",
+          "site_location.name",
+          "group.code",
+          "resource.code"
+        ],
+        "sched_setup_matrix": [
+          "resource.code",
+          "group.code",
+          "from_setup_family.code",
+          "to_setup_family.code"
+        ],
+        "sched_site_policy": [
+          "site_location.number",
+          "site_location.name"
+        ],
+        "sched_work_order_operation_policy": [
+          "work_order_operation.line_number",
+          "work_order_operation.planned_start_at",
+          "work_order_operation.planned_end_at",
+          "work_order.number",
+          "work_order.issued_at",
+          "work_order.planned_start_at",
+          "work_order.planned_end_at",
+          "work_order.required_completion_at",
+          "work_center.number",
+          "work_center.name",
+          "site_location.number",
+          "site_location.name",
+          "item.number",
+          "item.name",
+          "work_order_operation.number",
+          "setup_family.code"
+        ],
+        "sched_work_order_operation_req_capability": [
+          "capability.code"
+        ],
+        "sched_work_order_operation_resource_req": [
+          "work_order_operation.line_number",
+          "work_order_operation.planned_start_at",
+          "work_order_operation.planned_end_at",
+          "work_order.number",
+          "work_order.issued_at",
+          "work_order.planned_start_at",
+          "work_order.planned_end_at",
+          "work_order.required_completion_at",
+          "work_center.number",
+          "work_center.name",
+          "site_location.number",
+          "site_location.name",
+          "item.number",
+          "item.name",
           "work_order_operation.number",
           "resource.code",
           "group.code"
@@ -15103,7 +17008,24 @@
             }
           },
           {
-            "description": "Use column names as query keys. COLUMN=value matches a typed value. A comma always separates values. Timestamps cannot contain commas. Use null to match empty values. COLUMN_from and COLUMN_to give inclusive bounds for dates, timestamps, numbers and integers. Exact column names take precedence. Filters apply before grouping.",
+            "description": "Match a literal substring in any search column, ignoring case. Surrounding whitespace is trimmed. Blank terms are invalid. Commas, %, _ and backslashes are literal. All other filters must also match.",
+            "in": "query",
+            "name": "search",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "With search, choose comma-separated text columns from x-search-columns. Defaults to the table's own number, code and name when present. Required if none exist.",
+            "in": "query",
+            "name": "search_in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use column names as query keys. COLUMN=value matches a typed value. A comma always separates values. Timestamps cannot contain commas. Use null to match empty values. COLUMN_from and COLUMN_to give inclusive bounds for dates, times, timestamps, numbers and integers. Exact column names take precedence. Filters apply before grouping.",
             "explode": true,
             "in": "query",
             "name": "filters",
@@ -15125,7 +17047,7 @@
             }
           },
           {
-            "description": "Comma-separated output columns. Prefix a column with - for descending order. Include item.number only when item_id is an output column. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
+            "description": "Comma-separated output columns or keys from x-readable-columns. Grouped rows support keys reached through retained IDs. Prefix with - for descending order. Use -status.open for open rows first. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
             "in": "query",
             "name": "sort",
             "schema": {
@@ -15295,6 +17217,16 @@
             },
             "description": "Request failed."
           },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Search needs search_in because this table has no default search columns."
+          },
           "500": {
             "content": {
               "application/json": {
@@ -15307,6 +17239,295 @@
           }
         },
         "summary": "Read one table in one snapshot."
+      },
+      "x-readable-columns": {
+        "equipment": [
+          "site_location.number",
+          "site_location.name",
+          "work_center.number",
+          "work_center.name"
+        ],
+        "sched_bom_operation_policy": [
+          "bom_operation.number",
+          "setup_family.code"
+        ],
+        "sched_bom_operation_req_capability": [
+          "capability.code"
+        ],
+        "sched_bom_operation_resource_req": [
+          "bom_operation.number",
+          "resource.code",
+          "group.code"
+        ],
+        "sched_capacity_load": [
+          "resource.code",
+          "group.code"
+        ],
+        "sched_capacity_load_capability": [
+          "capability.code"
+        ],
+        "sched_exception_message": [
+          "resource.code",
+          "group.code"
+        ],
+        "sched_operation_schedule": [
+          "bom_operation.number",
+          "work_order_operation.number",
+          "order.number_or_type",
+          "work_order.number",
+          "item.number",
+          "item.name",
+          "work_center.number",
+          "work_center.name"
+        ],
+        "sched_order": [
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "work_order.number"
+        ],
+        "sched_resource": [
+          "site_location.number",
+          "site_location.name",
+          "work_center.number",
+          "work_center.name",
+          "equipment.number",
+          "employee.number",
+          "shift_calendar.code"
+        ],
+        "sched_resource_booking": [
+          "resource.code",
+          "group.code",
+          "order.number_or_type",
+          "work_order.number",
+          "item.number",
+          "item.name",
+          "operation_schedule.line_number"
+        ],
+        "sched_resource_capability": [
+          "resource.code",
+          "capability.code"
+        ],
+        "sched_resource_group": [
+          "site_location.number",
+          "site_location.name",
+          "work_center.number",
+          "work_center.name"
+        ],
+        "sched_resource_group_member": [
+          "site_location.number",
+          "site_location.name",
+          "group.code",
+          "resource.code"
+        ],
+        "sched_setup_matrix": [
+          "resource.code",
+          "group.code",
+          "from_setup_family.code",
+          "to_setup_family.code"
+        ],
+        "sched_site_policy": [
+          "site_location.number",
+          "site_location.name"
+        ],
+        "sched_work_order_operation_policy": [
+          "work_order_operation.line_number",
+          "work_order_operation.planned_start_at",
+          "work_order_operation.planned_end_at",
+          "work_order.number",
+          "work_order.issued_at",
+          "work_order.planned_start_at",
+          "work_order.planned_end_at",
+          "work_order.required_completion_at",
+          "work_center.number",
+          "work_center.name",
+          "site_location.number",
+          "site_location.name",
+          "item.number",
+          "item.name",
+          "work_order_operation.number",
+          "setup_family.code"
+        ],
+        "sched_work_order_operation_req_capability": [
+          "capability.code"
+        ],
+        "sched_work_order_operation_resource_req": [
+          "work_order_operation.line_number",
+          "work_order_operation.planned_start_at",
+          "work_order_operation.planned_end_at",
+          "work_order.number",
+          "work_order.issued_at",
+          "work_order.planned_start_at",
+          "work_order.planned_end_at",
+          "work_order.required_completion_at",
+          "work_center.number",
+          "work_center.name",
+          "site_location.number",
+          "site_location.name",
+          "item.number",
+          "item.name",
+          "work_order_operation.number",
+          "resource.code",
+          "group.code"
+        ]
+      },
+      "x-search-columns": {
+        "equipment": [
+          "name",
+          "number",
+          "site_location.number",
+          "site_location.name",
+          "work_center.number",
+          "work_center.name"
+        ],
+        "sched_bom_operation_policy": [
+          "bom_operation.number",
+          "setup_family.code"
+        ],
+        "sched_bom_operation_req_capability": [
+          "capability.code"
+        ],
+        "sched_bom_operation_resource_req": [
+          "assignment_policy",
+          "phase",
+          "bom_operation.number",
+          "resource.code",
+          "group.code"
+        ],
+        "sched_capability": [
+          "code",
+          "name"
+        ],
+        "sched_capacity_load": [
+          "resource.code",
+          "group.code"
+        ],
+        "sched_capacity_load_capability": [
+          "capability.code"
+        ],
+        "sched_exception_message": [
+          "exception_type",
+          "reason",
+          "resource.code",
+          "group.code"
+        ],
+        "sched_operation_schedule": [
+          "status",
+          "status_reason",
+          "bom_operation.number",
+          "work_order_operation.number",
+          "order.number_or_type",
+          "work_order.number",
+          "item.number",
+          "item.name",
+          "work_center.number",
+          "work_center.name"
+        ],
+        "sched_order": [
+          "durable_key",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name",
+          "work_order.number"
+        ],
+        "sched_planning_control": [],
+        "sched_resource": [
+          "code",
+          "name",
+          "resource_type",
+          "site_location.number",
+          "site_location.name",
+          "work_center.number",
+          "work_center.name",
+          "equipment.number",
+          "employee.number",
+          "shift_calendar.code"
+        ],
+        "sched_resource_booking": [
+          "phase",
+          "resource.code",
+          "group.code",
+          "order.number_or_type",
+          "work_order.number",
+          "item.number",
+          "item.name"
+        ],
+        "sched_resource_capability": [
+          "resource.code",
+          "capability.code"
+        ],
+        "sched_resource_group": [
+          "code",
+          "name",
+          "site_location.number",
+          "site_location.name",
+          "work_center.number",
+          "work_center.name"
+        ],
+        "sched_resource_group_member": [
+          "site_location.number",
+          "site_location.name",
+          "group.code",
+          "resource.code"
+        ],
+        "sched_run": [
+          "capacity_mode",
+          "direction",
+          "engine_version",
+          "error_message",
+          "material_mode",
+          "planning_timezone",
+          "priority_policy",
+          "snapshot_uri",
+          "status"
+        ],
+        "sched_setup_family": [
+          "code",
+          "name"
+        ],
+        "sched_setup_matrix": [
+          "from_type",
+          "resource.code",
+          "group.code",
+          "from_setup_family.code",
+          "to_setup_family.code"
+        ],
+        "sched_site_policy": [
+          "site_location.number",
+          "site_location.name"
+        ],
+        "sched_work_order_operation_policy": [
+          "work_order.number",
+          "work_center.number",
+          "work_center.name",
+          "site_location.number",
+          "site_location.name",
+          "item.number",
+          "item.name",
+          "work_order_operation.number",
+          "setup_family.code"
+        ],
+        "sched_work_order_operation_req_capability": [
+          "capability.code"
+        ],
+        "sched_work_order_operation_resource_req": [
+          "assignment_policy",
+          "phase",
+          "work_order.number",
+          "work_center.number",
+          "work_center.name",
+          "site_location.number",
+          "site_location.name",
+          "item.number",
+          "item.name",
+          "work_order_operation.number",
+          "resource.code",
+          "group.code"
+        ]
       }
     },
     "/api/setting/timezone": {

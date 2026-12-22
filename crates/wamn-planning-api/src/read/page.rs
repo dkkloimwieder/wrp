@@ -36,6 +36,8 @@ pub(super) async fn read(
     } else {
         None
     };
+    let search = params.remove("search");
+    let search_in = names(params.remove("search_in"), "search_in")?;
     let group = params.remove("group_by");
     let sort = names(params.remove("sort"), "sort")?;
     let (default, max) = if group.is_some() {
@@ -70,6 +72,23 @@ pub(super) async fn read(
     if !filters.is_empty() {
         source.push_str(" WHERE ");
         source.push_str(&filters.join(" AND "));
+    }
+    if let Some(value) = search {
+        let term = value
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('\0'))
+            .ok_or_else(|| invalid("search"))?;
+        source = searched(
+            table,
+            &fields,
+            source,
+            term,
+            search_in.as_deref(),
+            &mut args,
+        )?;
+    } else if search_in.is_some() {
+        return Err(invalid("search_in"));
     }
     let (source, fields, keys) = if let Some(group) = group {
         grouped(
@@ -107,6 +126,59 @@ pub(super) async fn read(
     let page = rows(&mut tx, &fields, &source, args).await?;
     tx.commit().await?;
     Ok(json(format!(r#"{{"rows":[{page}],"total":{total}}}"#)))
+}
+
+// Keep joins inside the search so groups, counts and pages see the same raw rows.
+// Raw filters run in their own scope to keep unqualified column names unambiguous.
+fn searched(
+    table: &str,
+    fields: &[Column],
+    source: String,
+    term: &str,
+    search_in: Option<&str>,
+    args: &mut PgArguments,
+) -> Result<String, Error> {
+    let raw = |name: &str| fields.iter().find(|c| c.ty == "text" && c.name == name);
+    let mut joins = Vec::new();
+    let mut expressions = Vec::new();
+    if let Some(list) = search_in {
+        let readable = crate::readable::sort_fields(table, fields.iter().map(|c| c.name.as_str()));
+        for name in list.split(',') {
+            let expr = if let Some(c) = raw(name) {
+                format!("t.{}", c.quoted())
+            } else {
+                super::readable_expression(&readable, name, &mut joins)
+                    .filter(|_| crate::readable::is_text(name))
+                    .ok_or_else(|| invalid("search_in"))?
+                    .to_owned()
+            };
+            if !expressions.contains(&expr) {
+                expressions.push(expr);
+            }
+        }
+    } else {
+        for name in ["number", "code", "name"] {
+            if let Some(c) = raw(name) {
+                expressions.push(format!("t.{}", c.quoted()));
+            }
+        }
+        if expressions.is_empty() {
+            return Err(Error::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Specify search_in for a table without number, code or name.",
+            ));
+        }
+    }
+    args.add(term).map_err(Error::from_source)?;
+    let tests = expressions
+        .iter()
+        .map(|expr| format!("strpos(lower({expr}), lower(${}::text)) > 0", args.len()))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    Ok(format!(
+        "(SELECT t.* FROM (SELECT * FROM {source}) t {} WHERE {tests})",
+        joins.join(" ")
+    ))
 }
 
 fn number(
@@ -158,7 +230,8 @@ async fn filter(
     } else {
         return Err(invalid(name));
     };
-    if op != "=" && !column.numeric() && !column.temporal() {
+    if op != "=" && !column.numeric() && !column.temporal() && column.ty != "time without time zone"
+    {
         return Err(invalid(name));
     }
     let c = column.quoted();
@@ -331,7 +404,11 @@ fn ordering(
             } else {
                 let expr = super::readable_expression(&readable, name, joins)
                     .ok_or_else(|| invalid("sort"))?;
-                format!(r#"{expr} COLLATE "C""#)
+                if crate::readable::is_text(name) {
+                    format!(r#"{expr} COLLATE "C""#)
+                } else {
+                    expr.to_owned()
+                }
             };
             order.push(format!("{key} {direction} NULLS LAST"));
         }

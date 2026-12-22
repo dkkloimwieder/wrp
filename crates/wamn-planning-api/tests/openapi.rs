@@ -413,3 +413,55 @@ async fn input_pages_document_only_their_tables_and_supported_sorts(pool: PgPool
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn documented_search_and_sort_keys_work_together(pool: PgPool) -> Result<()> {
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(FILE)?)?;
+    for group in ["catalog", "operations", "mrp", "scheduling"] {
+        let page = &doc["paths"][format!("/api/{group}/table/{{table}}")];
+        let export = &doc["paths"][format!("/api/{group}/export/{{table}}")];
+        let tables = page["get"]["parameters"][0]["schema"]["enum"]
+            .as_array()
+            .context("Tables")?;
+        for table in tables {
+            let name = table.as_str().context("Table name")?;
+            let search = page["x-search-columns"][name]
+                .as_array()
+                .context("Missing search columns")?;
+            let mut params = Vec::new();
+            if !search.is_empty() {
+                let columns = search
+                    .iter()
+                    .map(|k| k.as_str().context("Search key"))
+                    .collect::<Result<Vec<_>>>()?;
+                params.push(format!("search=test&search_in={}", columns.join(",")));
+            }
+            if let Some(keys) = page["x-readable-columns"][name].as_array() {
+                let sort = keys
+                    .iter()
+                    .map(|k| k.as_str().context("Sort key"))
+                    .collect::<Result<Vec<_>>>()?;
+                params.push(format!("sort={}", sort.join(",")));
+            }
+            for route in ["table", "export"] {
+                if route == "export" {
+                    if export.is_null() {
+                        continue;
+                    }
+                    assert_eq!(
+                        export["x-search-columns"][name],
+                        page["x-search-columns"][name]
+                    );
+                    assert_eq!(
+                        export["x-sort-columns"][name],
+                        page["x-readable-columns"][name]
+                    );
+                }
+                let path = format!("/api/{group}/{route}/{name}?{}", params.join("&"));
+                let response = common::request(&pool, "GET", &path, "", &[]).await?;
+                assert_eq!(response.status, 200, "{path} {}", response.body);
+            }
+        }
+    }
+    Ok(())
+}

@@ -68,7 +68,7 @@ fn column(ty: &str) -> Result<Value> {
     })
 }
 
-async fn read_row(db: &mut PgConnection, name: &str) -> Result<Value> {
+async fn read_row(db: &mut PgConnection, name: &str) -> Result<(Value, Vec<String>)> {
     let columns = sqlx::query(
         "SELECT a.attname, a.atttypid::regtype::text AS ty, a.attnotnull,
                 pg_get_expr(c.conbin,c.conrelid) AS rule
@@ -82,9 +82,14 @@ async fn read_row(db: &mut PgConnection, name: &str) -> Result<Value> {
     .fetch_all(db)
     .await?;
     let mut fields = Properties::new();
+    let mut text = std::collections::BTreeSet::new();
     for row in columns {
         let field: String = row.try_get("attname")?;
-        let schema = fields.entry(&field).or_insert(column(row.try_get("ty")?)?);
+        let ty: &str = row.try_get("ty")?;
+        if ty == "text" {
+            text.insert(field.clone());
+        }
+        let schema = fields.entry(&field).or_insert(column(ty)?);
         // PostgreSQL rewrites a simple IN list as equality with ANY.
         if let Some(rule) = row.try_get::<Option<String>, _>("rule")?
             && let Some(values) = rule
@@ -99,7 +104,7 @@ async fn read_row(db: &mut PgConnection, name: &str) -> Result<Value> {
         }
     }
     ensure!(!fields.is_empty(), "Missing columns for {name}.");
-    Ok(complete(Value::Object(fields)))
+    Ok((complete(Value::Object(fields)), text.into_iter().collect()))
 }
 
 fn business_key(target: &str, column: &str, table: &catalog::Table) -> Value {
@@ -231,6 +236,7 @@ fn import_row(
 /// Build stable, two-space JSON from the same migrations as the service.
 pub(super) async fn build(db: &mut PgConnection) -> Result<String> {
     let mut schemas = json!({});
+    let mut text_columns = std::collections::BTreeMap::new();
     let tables = catalog::load(db).await?;
     let mut import = Properties::new();
     let mut counts = Properties::new();
@@ -246,7 +252,9 @@ pub(super) async fn build(db: &mut PgConnection) -> Result<String> {
     ] {
         let mut fields = Properties::new();
         for &name in whole.iter().chain(results) {
-            schemas[name] = read_row(db, name).await?;
+            let (row, text) = read_row(db, name).await?;
+            schemas[name] = row;
+            text_columns.insert(name, text);
             let mut rows = array(reference(name));
             if results.contains(&name) {
                 rows["description"] = json!("Rows for the selected run only.");
@@ -281,7 +289,7 @@ pub(super) async fn build(db: &mut PgConnection) -> Result<String> {
     }
     schemas["Import"] = object(Value::Object(import), &[]);
     schemas["ImportCounts"] = object(Value::Object(counts), &[]);
-    let paths = calls::paths(&mut schemas);
+    let paths = calls::paths(&mut schemas, &text_columns);
     let doc = json!({
         "openapi":"3.1.0",
         "info":{"title":"WAMN Planning API","version":"0.1.0",

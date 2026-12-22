@@ -290,7 +290,7 @@ fn table_read(path: &str, whole: &[&str], results: &[&str]) -> Value {
     let mut get = operation(
         "Read one table in one snapshot.",
         result,
-        &[400, 404, 409, 500],
+        &[400, 404, 409, 422, 500],
     );
     let mut group = String::from(
         "Comma-separated group columns. An empty value gives one group even when no rows match.",
@@ -301,19 +301,20 @@ fn table_read(path: &str, whole: &[&str], results: &[&str]) -> Value {
     let mut params = vec![
         json!({"in":"path","name":"table","required":true,"schema":{"type":"string","enum":names}}),
     ];
-    let sort = if results.is_empty() {
-        "A key in x-readable-columns also works when the corresponding foreign key is an output column."
-    } else {
+    if !results.is_empty() {
         params.push(json!({"in":"query","name":"run","schema":{"type":"string","format":"uuid"},
          "description":format!("Only for {}. Defaults to the authoritative run. Without one, no rows match.", results.join(", "))}));
-        "Include item.number only when item_id is an output column."
-    };
+    }
     params.extend([
+        json!({"in":"query","name":"search","schema":{"type":"string","minLength":1},
+         "description":"Match a literal substring in any search column, ignoring case. Surrounding whitespace is trimmed. Blank terms are invalid. Commas, %, _ and backslashes are literal. All other filters must also match."}),
+        json!({"in":"query","name":"search_in","schema":{"type":"string"},
+         "description":"With search, choose comma-separated text columns from x-search-columns. Defaults to the table's own number, code and name when present. Required if none exist."}),
         json!({"in":"query","name":"filters","style":"form","explode":true,"schema":{"type":"object","additionalProperties":{"type":"string"}},
-         "description":"Use column names as query keys. COLUMN=value matches a typed value. A comma always separates values. Timestamps cannot contain commas. Use null to match empty values. COLUMN_from and COLUMN_to give inclusive bounds for dates, timestamps, numbers and integers. Exact column names take precedence. Filters apply before grouping."}),
+         "description":"Use column names as query keys. COLUMN=value matches a typed value. A comma always separates values. Timestamps cannot contain commas. Use null to match empty values. COLUMN_from and COLUMN_to give inclusive bounds for dates, times, timestamps, numbers and integers. Exact column names take precedence. Filters apply before grouping."}),
         json!({"in":"query","name":"group_by","allowEmptyValue":true,"schema":{"type":"string"},"description":group}),
         json!({"in":"query","name":"sort","schema":{"type":"string"},
-         "description":format!("Comma-separated output columns. Prefix a column with - for descending order. {sort} Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.")}),
+         "description":"Comma-separated output columns or keys from x-readable-columns. Grouped rows support keys reached through retained IDs. Prefix with - for descending order. Use -status.open for open rows first. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order."}),
         json!({"in":"query","name":"limit","schema":{"type":"integer","minimum":1,"maximum":10000},
          "description":"Rows default to 100 with a maximum of 1000. Groups default to 1000 with a maximum of 10000."}),
         json!({"in":"query","name":"offset","schema":{"type":"integer","minimum":0,"default":0}})
@@ -322,6 +323,8 @@ fn table_read(path: &str, whole: &[&str], results: &[&str]) -> Value {
     get["responses"]["400"]["description"] = json!(
         "Unknown or repeated parameter, invalid column or invalid value. The message names the parameter."
     );
+    get["responses"]["422"]["description"] =
+        json!("Search needs search_in because this table has no default search columns.");
     get["responses"]["404"]["description"] = if results.is_empty() {
         json!("Unknown table.")
     } else {
@@ -358,14 +361,14 @@ fn export(page: &Value, whole: &[&str], results: &[&str]) -> Value {
     }
     let mut sort = params["sort"].clone();
     sort["description"] = json!(
-        "Comma-separated table columns. Prefix with - for descending order. Only tables with item_id also accept item.number. Text uses C collation. Nulls come last. The primary key breaks ties."
+        "Comma-separated table columns. Prefix with - for descending order. Joined keys are listed in x-sort-columns. Text uses C collation. Nulls come last. The primary key breaks ties."
     );
     let columns = "Choose distinct columns in file order. Default to all table columns followed by the readable columns in x-readable-columns.";
     params["filters"]["description"] = json!(
-        "Use column names as query keys. A comma separates equality values. Use null for missing values. COLUMN_from and COLUMN_to give inclusive bounds for dates, timestamps, numbers and integers. Omit limit, offset and group_by."
+        "Use column names as query keys. A comma separates equality values. Use null for missing values. COLUMN_from and COLUMN_to give inclusive bounds for dates, times, timestamps, numbers and integers. Omit limit, offset and group_by."
     );
     let mut post = json!({"responses":get["responses"]});
-    get["parameters"] = json!([params["run"],params["filters"],sort,
+    get["parameters"] = json!([params["run"],params["filters"],params["search"],params["search_in"],sort,
         {"name":"columns","in":"query","schema":{"type":"string"},"description":format!("Comma-separated names. {columns}")}
     ]);
     post["summary"] = json!("Download CSV using JSON filters.");
@@ -375,12 +378,14 @@ fn export(page: &Value, whole: &[&str], results: &[&str]) -> Value {
     let scalar = json!({"type":["string","number","boolean","null"]});
     post["requestBody"] = json!({
         "required":true,
-        "description":"Send the GET parameters as unique object members. Use COLUMN for equality or COLUMN_from and COLUMN_to for inclusive bounds. Only equality accepts lists of values. An empty list matches nothing. Commas in filter strings are literal. JSON null matches missing values. The string null is text. Use comma-separated names or string lists for columns and sort. Omit limit, offset and group_by.",
+        "description":"Send the GET parameters as unique object members. Use COLUMN for equality or COLUMN_from and COLUMN_to for inclusive bounds. Only equality accepts lists of values. An empty list matches nothing. Commas in filter strings are literal. JSON null matches missing values. The string null is text. Use comma-separated names or string lists for columns, search_in and sort. Omit limit, offset and group_by.",
         "content":{(JSON):{"schema":{
             "type":"object",
             "properties":{
                 "run":{"type":"string","format":"uuid","description":params["run"]["description"]},
                 "limit":false,"offset":false,"group_by":false,
+                "search":{"description":params["search"]["description"],"type":"string","minLength":1},
+                "search_in":{"description":params["search_in"]["description"],"oneOf":names["oneOf"]},
                 "columns":{"description":columns,"oneOf":names["oneOf"]},
                 "sort":{"description":sort["description"],"oneOf":names["oneOf"]}
             },
@@ -390,7 +395,10 @@ fn export(page: &Value, whole: &[&str], results: &[&str]) -> Value {
     json!({"parameters":[params["table"]],"x-readable-columns":readable,"get":get,"post":post})
 }
 
-pub(super) fn paths(schemas: &mut Value) -> Value {
+pub(super) fn paths(
+    schemas: &mut Value,
+    text_columns: &std::collections::BTreeMap<&str, Vec<String>>,
+) -> Value {
     let mut paths = json!({});
     for (path, group, whole, results) in [
         ("/api/catalog", "Catalog", tables::CATALOG, &[][..]),
@@ -410,20 +418,26 @@ pub(super) fn paths(schemas: &mut Value) -> Value {
         );
         let page = format!("{path}/table/{{table}}");
         let read = table_read(path, whole, results);
-        if results.is_empty() {
-            for &table in whole {
-                if let Some(columns) = schemas[table]["properties"].as_object() {
-                    let keys: Vec<_> =
-                        super::readable::sort_fields(table, columns.keys().map(String::as_str))
-                            .into_iter()
-                            .map(|field| field.0)
-                            .collect();
-                    if !keys.is_empty() {
-                        paths[&page]["x-readable-columns"][table] = json!(keys);
-                    }
+        for &table in whole.iter().chain(results) {
+            if let Some(columns) = schemas[table]["properties"].as_object() {
+                let keys: Vec<_> =
+                    super::readable::sort_fields(table, columns.keys().map(String::as_str))
+                        .into_iter()
+                        .map(|field| field.0)
+                        .collect();
+                let mut search = text_columns[table].clone();
+                search.extend(
+                    keys.iter()
+                        .filter(|key| super::readable::is_text(key))
+                        .map(|key| key.to_string()),
+                );
+                paths[&page]["x-search-columns"][table] = json!(search);
+                if !keys.is_empty() {
+                    paths[&page]["x-readable-columns"][table] = json!(keys);
                 }
             }
-        } else {
+        }
+        if !results.is_empty() {
             get["parameters"] = json!([{"in":"query","name":"run","schema":{"type":"string","format":"uuid"},
                 "description":"Select result rows by run ID. Defaults to the authoritative run. Without one, result lists are empty. Other tables include all rows."}]);
             get["responses"]["404"] = error(404);
@@ -432,7 +446,10 @@ pub(super) fn paths(schemas: &mut Value) -> Value {
                 JSON,
                 reference("Error422"),
             );
-            paths[format!("{path}/export/{{table}}")] = export(&read, whole, results);
+            let mut csv = export(&read, whole, results);
+            csv["x-search-columns"] = paths[&page]["x-search-columns"].clone();
+            csv["x-sort-columns"] = paths[&page]["x-readable-columns"].clone();
+            paths[format!("{path}/export/{{table}}")] = csv;
         }
         paths[page]["get"] = read;
         paths[path]["get"] = get;

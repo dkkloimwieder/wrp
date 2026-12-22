@@ -269,9 +269,16 @@ async fn invalid_requests_return_json_before_the_file(pool: PgPool) -> Result<()
         )
         .await?;
     }
-    error(
+    let sorted = csv(
         &pool,
         &format!("{REQUIREMENTS}?sort=site_location.number"),
+        None,
+    )
+    .await?;
+    assert_eq!(sorted, csv(&pool, REQUIREMENTS, None).await?);
+    error(
+        &pool,
+        &format!("{REQUIREMENTS}?sort=site_location.unknown"),
         None,
         400,
         "sort",
@@ -646,5 +653,40 @@ async fn a_slow_client_can_finish_the_download(pool: PgPool) -> Result<()> {
     reader.read_to_end(&mut bytes).await?;
     service.close().await;
     assert!(bytes.ends_with(b"\r\n0\r\n\r\n"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn scheduling_search_defaults_and_post_validation(pool: PgPool) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO sched_capability (id,code,name)
+                 VALUES (uuidv7(),'LATHE','Turning'),(uuidv7(),'MILL','Milling')",
+    )
+    .execute(&pool)
+    .await?;
+    let get = csv(
+        &pool,
+        &format!("{CAPABILITIES}?search=ath&columns=code"),
+        None,
+    )
+    .await?;
+    let post = csv(
+        &pool,
+        CAPABILITIES,
+        Some(json!({
+            "search":" uRn ", "search_in":"code,name", "columns":"code"
+        })),
+    )
+    .await?;
+    assert_eq!(get, "code\nLATHE\n");
+    assert_eq!(get, post);
+    for (body, key) in [
+        (r#"{"search":null}"#, "search"),
+        (r#"{"search":["x"]}"#, "search"),
+        (r#"{"search":"x","search_in":["id"]}"#, "search_in"),
+        (r#"{"search":"x","search_in":[]}"#, "search_in"),
+    ] {
+        error(&pool, CAPABILITIES, Some(body), 400, key).await?;
+    }
     Ok(())
 }

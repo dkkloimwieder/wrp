@@ -53,35 +53,58 @@ macro_rules! number {
     };
 }
 
+// Reuse exactly the same SQL for each step. Sorting and projection
+// can then share joins even if the next step follows a parent row.
+macro_rules! direct_join {
+    ($name:literal, $table:expr) => {
+        concat!(
+            "LEFT JOIN ",
+            $table,
+            " ",
+            $name,
+            " ON ",
+            $name,
+            ".id=t.",
+            $name,
+            "_id"
+        )
+    };
+}
+
 macro_rules! related {
     ($name:literal, $table:expr, $field:literal) => {
         (
             concat!($name, ".", $field),
             concat!($name, ".", $field),
-            &[concat!(
-                "LEFT JOIN ",
-                $table,
-                " ",
-                $name,
-                " ON ",
-                $name,
-                ".id=t.",
-                $name,
-                "_id"
-            )],
+            &[direct_join!($name, $table)],
         )
     };
 }
 
-fn lookup(table: &str, column: &str) -> Option<Field> {
+macro_rules! keys {
+    ($out:ident, $name:literal, $alias:literal, [$($column:literal),+], $($join:expr),+ $(,)?) => {{
+        const PATH: &[&str] = &[$($join),+];
+        $($out.push((concat!($name, ".", $column), concat!($alias, ".", $column), PATH));)+
+    }};
+}
+
+macro_rules! labels {
+    ($out:ident, $name:literal, $alias:literal, $($join:expr),+ $(,)?) => {
+        keys!($out, $name, $alias, ["number", "name"], $($join),+);
+    };
+}
+
+fn lookup(out: &mut Vec<Field>, table: &str, column: &str) {
     macro_rules! lookups {
         ($($table:literal),*) => {
             match (table, column) {
                 $(
-                    ($table, "type_id") => Some(related!("type", concat!($table, "_type"), "code")),
-                    ($table, "status_id") => Some(related!("status", concat!($table, "_status"), "code")),
+                    ($table, "type_id") => keys!(out, "type", "type", ["code","name"],
+                        direct_join!("type", concat!($table, "_type"))),
+                    ($table, "status_id") => keys!(out, "status", "status", ["code","name"],
+                        direct_join!("status", concat!($table, "_status"))),
                 )*
-                _ => None,
+                _ => {}
             }
         };
     }
@@ -114,25 +137,395 @@ fn lookup(table: &str, column: &str) -> Option<Field> {
         "receipt_line",
         "lot",
         "inventory"
-    )
+    );
+    if column == "status_id" {
+        macro_rules! open {
+            ($($table:literal),*) => {
+                match table {
+                    $($table => out.push(related!("status", concat!($table, "_status"), "open")),)*
+                    _ => {}
+                }
+            };
+        }
+        open!(
+            "purchase_order",
+            "purchase_order_line",
+            "purchase_order_line_release",
+            "sales_order",
+            "sales_order_line",
+            "sales_order_line_release",
+            "transfer_order",
+            "transfer_order_line",
+            "work_order",
+            "work_order_operation",
+            "work_order_operation_line"
+        );
+    }
+}
+
+// Only the fixed readable list reaches this check. Dates, flags and line
+// numbers keep their native order and cannot participate in text search.
+pub(crate) fn is_text(name: &str) -> bool {
+    !name.ends_with("_at")
+        && !name.ends_with(".line_number")
+        && !matches!(name, "status.open" | "requirement.need_date")
+}
+
+fn parent_keys(out: &mut Vec<Field>, table: &str, column: &str) {
+    // Sales and purchasing have the same header, line and release paths.
+    macro_rules! commercial {
+        ($order:literal, $line:literal, $party:literal) => {{
+            const PARTY: &str = concat!(
+                "LEFT JOIN ",
+                $party,
+                " ON ",
+                $party,
+                ".id=",
+                $order,
+                ".",
+                $party,
+                "_id"
+            );
+            const SITE_JOIN: &str = concat!(
+                "LEFT JOIN location site ON site.id=",
+                $order,
+                ".site_location_id"
+            );
+            if column == concat!($order, "_id") {
+                const HEADER: &str = direct_join!($order, $order);
+                keys!(out, $order, $order, ["issued_at", "closed_at"], HEADER);
+                labels!(out, $party, $party, HEADER, PARTY);
+                labels!(out, "site_location", "site", HEADER, SITE_JOIN);
+            } else {
+                const LINE: &str = direct_join!($line, $line);
+                const HEADER: &str = concat!(
+                    "LEFT JOIN ",
+                    $order,
+                    " ON ",
+                    $order,
+                    ".id=",
+                    $line,
+                    ".",
+                    $order,
+                    "_id"
+                );
+                const LINE_ITEM: &str = concat!("LEFT JOIN item i ON i.id=", $line, ".item_id");
+                keys!(
+                    out,
+                    $line,
+                    $line,
+                    ["line_number", "promised_at", "requested_at", "closed_at"],
+                    LINE
+                );
+                keys!(
+                    out,
+                    $order,
+                    $order,
+                    ["number", "issued_at", "closed_at"],
+                    LINE,
+                    HEADER
+                );
+                labels!(out, $party, $party, LINE, HEADER, PARTY);
+                labels!(out, "site_location", "site", LINE, HEADER, SITE_JOIN);
+                labels!(out, "item", "i", LINE, LINE_ITEM);
+            }
+        }};
+    }
+    match (table, column) {
+        ("sales_order_line", "sales_order_id")
+        | ("sales_order_line_release", "sales_order_line_id") => {
+            commercial!("sales_order", "sales_order_line", "customer")
+        }
+        ("purchase_order_line", "purchase_order_id")
+        | ("purchase_order_line_release", "purchase_order_line_id") => {
+            commercial!("purchase_order", "purchase_order_line", "vendor")
+        }
+        ("production_execution_operation", "production_execution_id") => {
+            const HEADER: &str = direct_join!("production_execution", "production_execution");
+            keys!(
+                out,
+                "production_execution",
+                "production_execution",
+                ["started_at", "ended_at"],
+                HEADER
+            );
+            labels!(
+                out,
+                "site_location",
+                "site",
+                HEADER,
+                "LEFT JOIN location site ON site.id=production_execution.site_location_id"
+            );
+        }
+        ("work_order_operation", "work_order_id") => {
+            const HEADER: &str = direct_join!("work_order", "work_order");
+            keys!(
+                out,
+                "work_order",
+                "work_order",
+                [
+                    "issued_at",
+                    "planned_start_at",
+                    "planned_end_at",
+                    "required_completion_at"
+                ],
+                HEADER
+            );
+            labels!(
+                out,
+                "site_location",
+                "site",
+                HEADER,
+                "LEFT JOIN location site ON site.id=work_order.site_location_id"
+            );
+            labels!(
+                out,
+                "item",
+                "i",
+                HEADER,
+                "LEFT JOIN item i ON i.id=work_order.item_id"
+            );
+            labels!(
+                out,
+                "bom",
+                "bom",
+                HEADER,
+                "LEFT JOIN bom ON bom.id=work_order.bom_id"
+            );
+        }
+        (
+            "work_order_operation_line"
+            | "production_execution_operation"
+            | "inventory"
+            | "sched_work_order_operation_policy"
+            | "sched_work_order_operation_resource_req",
+            "work_order_operation_id",
+        ) => {
+            const HEADER: &str = "LEFT JOIN work_order ON work_order.id=wo.work_order_id";
+            keys!(
+                out,
+                "work_order_operation",
+                "wo",
+                ["line_number", "planned_start_at", "planned_end_at"],
+                WORK_OP
+            );
+            keys!(
+                out,
+                "work_order",
+                "work_order",
+                [
+                    "number",
+                    "issued_at",
+                    "planned_start_at",
+                    "planned_end_at",
+                    "required_completion_at"
+                ],
+                WORK_OP,
+                HEADER
+            );
+            if table != "production_execution_operation" {
+                labels!(
+                    out,
+                    "work_center",
+                    "wc",
+                    WORK_OP,
+                    "LEFT JOIN work_center wc ON wc.id=wo.work_center_id"
+                );
+            }
+            if !matches!(table, "inventory" | "production_execution_operation") {
+                labels!(
+                    out,
+                    "site_location",
+                    "site",
+                    WORK_OP,
+                    HEADER,
+                    "LEFT JOIN location site ON site.id=work_order.site_location_id"
+                );
+            }
+            if !matches!(table, "inventory" | "work_order_operation_line") {
+                labels!(
+                    out,
+                    "item",
+                    "i",
+                    WORK_OP,
+                    HEADER,
+                    "LEFT JOIN item i ON i.id=work_order.item_id"
+                );
+            }
+        }
+        ("bom_operation_line", "bom_operation_id") => {
+            const REV: &str = "LEFT JOIN bom_revision br ON br.id=bo.bom_revision_id";
+            keys!(out, "bom_operation", "bo", ["line_number"], BOM_OP);
+            keys!(
+                out,
+                "bom_revision",
+                "br",
+                ["number", "revision"],
+                BOM_OP,
+                REV
+            );
+            labels!(
+                out,
+                "bom",
+                "bom",
+                BOM_OP,
+                REV,
+                "LEFT JOIN bom ON bom.id=br.bom_id"
+            );
+            labels!(
+                out,
+                "site_location",
+                "site",
+                BOM_OP,
+                REV,
+                "LEFT JOIN location site ON site.id=br.site_location_id"
+            );
+            labels!(
+                out,
+                "work_center",
+                "wc",
+                BOM_OP,
+                "LEFT JOIN work_center wc ON wc.id=bo.work_center_id"
+            );
+            labels!(
+                out,
+                "location",
+                "location",
+                BOM_OP,
+                "LEFT JOIN location ON location.id=bo.location_id"
+            );
+        }
+        ("bom_operation", "bom_revision_id") => {
+            const REV: &str = direct_join!("bom_revision", "bom_revision");
+            labels!(
+                out,
+                "bom",
+                "bom",
+                REV,
+                "LEFT JOIN bom ON bom.id=bom_revision.bom_id"
+            );
+            labels!(
+                out,
+                "site_location",
+                "site",
+                REV,
+                "LEFT JOIN location site ON site.id=bom_revision.site_location_id"
+            );
+        }
+        ("inventory", "bom_revision_id") => {
+            const REV: &str = direct_join!("bom_revision", "bom_revision");
+            labels!(
+                out,
+                "bom",
+                "bom",
+                REV,
+                "LEFT JOIN bom ON bom.id=bom_revision.bom_id"
+            );
+        }
+        ("inventory", "location_id") => {
+            labels!(
+                out,
+                "site_location",
+                "site",
+                direct_join!("location", "location"),
+                "LEFT JOIN location site ON site.id=location.site_location_id"
+            );
+        }
+        ("transfer_order_line", "transfer_order_id") => {
+            const HEADER: &str = direct_join!("transfer_order", "transfer_order");
+            keys!(
+                out,
+                "transfer_order",
+                "transfer_order",
+                ["issued_at", "delivery_at", "dispatch_at"],
+                HEADER
+            );
+            labels!(
+                out,
+                "src_site_location",
+                "src_site_location",
+                HEADER,
+                "LEFT JOIN location src_site_location ON src_site_location.id=transfer_order.src_site_location_id"
+            );
+            labels!(
+                out,
+                "dst_site_location",
+                "dst_site_location",
+                HEADER,
+                "LEFT JOIN location dst_site_location ON dst_site_location.id=transfer_order.dst_site_location_id"
+            );
+        }
+        ("allocation_line", "allocation_id") => {
+            const HEADER: &str = direct_join!("allocation", "allocation");
+            keys!(
+                out,
+                "allocation",
+                "allocation",
+                ["expires_at", "created_at"],
+                HEADER
+            );
+            labels!(
+                out,
+                "site_location",
+                "site",
+                HEADER,
+                "LEFT JOIN location site ON site.id=allocation.site_location_id"
+            );
+        }
+        ("receipt_line", "receipt_id") => {
+            const HEADER: &str = direct_join!("receipt", "receipt");
+            keys!(out, "receipt", "receipt", ["receipt_at"], HEADER);
+            labels!(
+                out,
+                "site_location",
+                "site",
+                HEADER,
+                "LEFT JOIN location site ON site.id=receipt.site_location_id"
+            );
+            keys!(
+                out,
+                "purchase_order",
+                "po",
+                ["number"],
+                HEADER,
+                "LEFT JOIN purchase_order po ON po.id=receipt.purchase_order_id"
+            );
+            keys!(
+                out,
+                "transfer_order",
+                "tr",
+                ["number"],
+                HEADER,
+                "LEFT JOIN transfer_order tr ON tr.id=receipt.transfer_order_id"
+            );
+        }
+        _ => {}
+    }
 }
 
 // Only join through IDs that survive grouping. The same ID names have the
 // same targets across catalog and operations, except for status and type.
-pub(crate) fn sort_fields<'a>(table: &str, columns: impl Iterator<Item = &'a str>) -> Vec<Field> {
+pub(crate) fn sort_fields<'a>(
+    table: &str,
+    columns: impl Iterator<Item = &'a str> + Clone,
+) -> Vec<Field> {
     let inputs =
         super::tables::CATALOG.contains(&table) || super::tables::OPERATIONS.contains(&table);
-    let mut result = Vec::new();
-    for column in columns {
+    let mut result = Vec::<Field>::new();
+    for column in columns.clone() {
+        parent_keys(&mut result, table, column);
         let field: Field = match column {
-            "item_id" if !inputs => ITEM_NUMBER,
-            _ if !inputs => continue,
             "item_id" => {
-                result.extend([ITEM_NUMBER, ITEM_UNIT]);
+                result.extend([ITEM_NUMBER, ITEM_UNIT, ("item.name", "i.name", &[ITEM])]);
                 continue;
             }
             "status_id" | "type_id" => {
-                result.extend(lookup(table, column));
+                lookup(&mut result, table, column);
+                continue;
+            }
+            "lot_id" => {
+                const LOT: &str = "LEFT JOIN lot ON lot.id=t.lot_id";
+                keys!(result, "lot", "lot", ["id", "expiration_at"], LOT);
                 continue;
             }
             "subsidiary_id" => number!("subsidiary"),
@@ -193,19 +586,72 @@ pub(crate) fn sort_fields<'a>(table: &str, columns: impl Iterator<Item = &'a str
                 number!("demand_transfer_order_line", "transfer_order_line")
             }
             "uom_type_id" => related!("uom_type", "unit_of_measure_type", "code"),
-            "requirement_id" => related!("requirement", "operation_requirement", "code"),
+            "requirement_id" if inputs => related!("requirement", "operation_requirement", "code"),
             "inventory_type_id" => related!("inventory_type", "inventory_type", "code"),
             "calendar_id" => related!("calendar", "calendar", "code"),
-            "shift_calendar_id" => related!("shift_calendar", "shift_calendar", "code"),
+            "shift_calendar_id" if inputs => related!("shift_calendar", "shift_calendar", "code"),
             _ => continue,
         };
         result.push(field);
+        let label = match column {
+            "site_location_id" => ("site_location.name", "site.name"),
+            "work_center_id" => ("work_center.name", "wc.name"),
+            "src_site_location_id" => ("src_site_location.name", "src_site_location.name"),
+            "dst_site_location_id" => ("dst_site_location.name", "dst_site_location.name"),
+            "parent_location_id" => ("parent_location.name", "parent_location.name"),
+            "location_id" => ("location.name", "location.name"),
+            "vendor_id" => ("vendor.name", "vendor.name"),
+            "customer_id" => ("customer.name", "customer.name"),
+            "bom_id" => ("bom.name", "bom.name"),
+            "inventory_type_id" => ("inventory_type.name", "inventory_type.name"),
+            "uom_type_id" => ("uom_type.name", "uom_type.name"),
+            "calendar_id" => ("calendar.name", "calendar.name"),
+            "shift_calendar_id" => ("shift_calendar.name", "shift_calendar.name"),
+            "demand_pool_id" => ("demand_pool.name", "demand_pool.name"),
+            "subsidiary_id" => ("subsidiary.name", "subsidiary.name"),
+            _ => continue,
+        };
+        result.push((label.0, label.1, field.2));
+    }
+    if !inputs {
+        for field in fields_for(table, |id| columns.clone().any(|name| name == id)) {
+            if result.iter().any(|f| f.0 == field.0) {
+                continue;
+            }
+            result.push(field);
+            // The scheduled order owns the item on schedules and bookings.
+            match field.0 {
+                "item.number" => result.push(("item.name", "i.name", field.2)),
+                "work_center.number" => result.push(("work_center.name", "wc.name", field.2)),
+                "order.number_or_type" => result.push(("work_order.number", "w.number", field.2)),
+                "requirement.item.number" => {
+                    result.push(("requirement.item.name", "i.name", field.2))
+                }
+                _ => {}
+            }
+        }
     }
     result
 }
 
 pub(crate) fn fields(table: &str) -> Vec<Field> {
-    let mut result: Vec<Field> = Vec::new();
+    fields_for(table, |_| true)
+}
+
+// Keep the CSV column order. A grouped sort can use a path only when the
+// group retains every column the join reads from the base row, including run IDs.
+fn fields_for(table: &str, has: impl Fn(&str) -> bool) -> Vec<Field> {
+    let mut result = Vec::new();
+    let mut add = |ids: &[&str], fields: &[Field]| {
+        if ids.iter().all(|id| has(id)) {
+            result.extend_from_slice(fields);
+        }
+    };
+    macro_rules! add_number {
+        ($name:literal $(, $target:literal)?) => {
+            add(&[concat!($name, "_id")], &[number!($name $(, $target)?)])
+        };
+    }
     if matches!(
         table,
         "mrp_requirement"
@@ -216,165 +662,208 @@ pub(crate) fn fields(table: &str) -> Vec<Field> {
             | "mrp_firm_planned_order_line"
             | "sched_order"
     ) {
-        result.extend([ITEM_NUMBER, ITEM_UNIT]);
-        result.push(SITE);
+        add(&["item_id"], &[ITEM_NUMBER, ITEM_UNIT]);
+        add(&["site_location_id"], &[SITE]);
         if table != "sched_order" {
-            result.push(number!("demand_pool"));
+            add_number!("demand_pool");
         }
     }
     match table {
-        "mrp_run" => result.push(number!("subsidiary")),
+        "mrp_run" => add_number!("subsidiary"),
         "mrp_planned_order" | "mrp_firm_planned_order" => {
-            result.push(number!("vendor"));
-            result.push(number!("src_site_location", "location"));
-            result.push(number!("bom"));
-            result.push(number!("bom_revision"));
+            add_number!("vendor");
+            add_number!("src_site_location", "location");
+            add_number!("bom");
+            add_number!("bom_revision");
             if table == "mrp_firm_planned_order" {
-                result.push(number!("converted_purchase_order", "purchase_order"));
-                result.push(number!("converted_work_order", "work_order"));
-                result.push(number!("converted_transfer_order", "transfer_order"));
+                add_number!("converted_purchase_order", "purchase_order");
+                add_number!("converted_work_order", "work_order");
+                add_number!("converted_transfer_order", "transfer_order");
             }
         }
         "mrp_requirement" => {
-            result.push(number!("demand_sales_order_line", "sales_order_line"));
-            result.push(number!(
+            add_number!("demand_sales_order_line", "sales_order_line");
+            add_number!(
                 "demand_sales_order_line_release",
                 "sales_order_line_release"
-            ));
-            result.push(number!("demand_transfer_order_line", "transfer_order_line"));
-            result.push((
-                "demand_work_order_operation_line.number",
-                "l.number",
-                &[DEMAND_LINE],
-            ));
-            result.push((
-                "demand_work_order.number",
-                "w.number",
+            );
+            add_number!("demand_transfer_order_line", "transfer_order_line");
+            add(
+                &["demand_work_order_operation_line_id"],
                 &[
-                    DEMAND_LINE,
-                    "LEFT JOIN work_order_operation wo ON wo.id=l.work_order_operation_id",
-                    "LEFT JOIN work_order w ON w.id=wo.work_order_id",
+                    (
+                        "demand_work_order_operation_line.number",
+                        "l.number",
+                        &[DEMAND_LINE],
+                    ),
+                    (
+                        "demand_work_order.number",
+                        "w.number",
+                        &[
+                            DEMAND_LINE,
+                            "LEFT JOIN work_order_operation wo ON wo.id=l.work_order_operation_id",
+                            "LEFT JOIN work_order w ON w.id=wo.work_order_id",
+                        ],
+                    ),
                 ],
-            ));
+            );
         }
         "mrp_supply" => {
-            result.push(number!("purchase_order_line"));
-            result.push(number!("purchase_order_line_release"));
-            result.push(number!("work_order"));
-            result.push(number!("transfer_order_line"));
+            add_number!("purchase_order_line");
+            add_number!("purchase_order_line_release");
+            add_number!("work_order");
+            add_number!("transfer_order_line");
         }
         "mrp_pegging" => {
-            result.push(number!("allocation_line"));
-            result.push((
-                "requirement.item.number",
-                "i.number",
-                &[REQUIREMENT, "LEFT JOIN item i ON i.id=r.item_id"],
-            ));
-            result.push(("requirement.need_date", "r.need_date", &[REQUIREMENT]));
-            result.push((
-                "supply.supply_type",
-                "s.supply_type",
-                &["LEFT JOIN mrp_supply s ON (s.mrp_run_id,s.id)=(t.mrp_run_id,t.supply_id)"],
-            ));
+            add_number!("allocation_line");
+            add(
+                &["mrp_run_id", "requirement_id"],
+                &[
+                    (
+                        "requirement.item.number",
+                        "i.number",
+                        &[REQUIREMENT, "LEFT JOIN item i ON i.id=r.item_id"],
+                    ),
+                    ("requirement.need_date", "r.need_date", &[REQUIREMENT]),
+                ],
+            );
+            add(
+                &["mrp_run_id", "supply_id"],
+                &[(
+                    "supply.supply_type",
+                    "s.supply_type",
+                    &["LEFT JOIN mrp_supply s ON (s.mrp_run_id,s.id)=(t.mrp_run_id,t.supply_id)"],
+                )],
+            );
         }
         "equipment" | "sched_resource_group" | "sched_resource" => {
-            result.extend([SITE, WORK_CENTER]);
+            add(&["site_location_id"], &[SITE]);
+            add(&["work_center_id"], &[WORK_CENTER]);
             if table == "sched_resource" {
-                result.push(number!("equipment"));
-                result.push(number!("employee"));
-                result.push((
-                    "shift_calendar.code",
-                    "cal.code",
-                    &["LEFT JOIN shift_calendar cal ON cal.id=t.shift_calendar_id"],
-                ));
+                add_number!("equipment");
+                add_number!("employee");
+                add(
+                    &["shift_calendar_id"],
+                    &[(
+                        "shift_calendar.code",
+                        "cal.code",
+                        &["LEFT JOIN shift_calendar cal ON cal.id=t.shift_calendar_id"],
+                    )],
+                );
             }
         }
-        "sched_site_policy" => result.push(SITE),
+        "sched_site_policy" => add(&["site_location_id"], &[SITE]),
         "sched_resource_group_member" => {
-            result.extend([GROUP_CODE, RESOURCE]);
-            result.push((
-                "site_location.number",
-                "site.number",
-                &[
-                    GROUP,
-                    "LEFT JOIN location site ON site.id=g.site_location_id",
-                ],
-            ));
+            add(&["group_id"], &[GROUP_CODE]);
+            add(&["resource_id"], &[RESOURCE]);
+            add(&["site_location_id"], &[SITE]);
         }
         "sched_resource_capability"
         | "sched_bom_operation_req_capability"
         | "sched_work_order_operation_req_capability"
         | "sched_capacity_load_capability" => {
             if table == "sched_resource_capability" {
-                result.push(RESOURCE);
+                add(&["resource_id"], &[RESOURCE]);
             }
-            result.push((
-                "capability.code",
-                "cap.code",
-                &["LEFT JOIN sched_capability cap ON cap.id=t.capability_id"],
-            ));
+            add(
+                &["capability_id"],
+                &[(
+                    "capability.code",
+                    "cap.code",
+                    &["LEFT JOIN sched_capability cap ON cap.id=t.capability_id"],
+                )],
+            );
         }
         "sched_setup_matrix" => {
-            result.extend([RESOURCE, GROUP_CODE]);
-            result.push((
-                "from_setup_family.code",
-                "a.code",
-                &["LEFT JOIN sched_setup_family a ON a.id=t.from_setup_family_id"],
-            ));
-            result.push((
-                "to_setup_family.code",
-                "b.code",
-                &["LEFT JOIN sched_setup_family b ON b.id=t.to_setup_family_id"],
-            ));
+            add(&["resource_id"], &[RESOURCE]);
+            add(&["group_id"], &[GROUP_CODE]);
+            add(
+                &["from_setup_family_id"],
+                &[(
+                    "from_setup_family.code",
+                    "a.code",
+                    &["LEFT JOIN sched_setup_family a ON a.id=t.from_setup_family_id"],
+                )],
+            );
+            add(
+                &["to_setup_family_id"],
+                &[(
+                    "to_setup_family.code",
+                    "b.code",
+                    &["LEFT JOIN sched_setup_family b ON b.id=t.to_setup_family_id"],
+                )],
+            );
         }
         "sched_bom_operation_policy"
         | "sched_work_order_operation_policy"
         | "sched_bom_operation_resource_req"
         | "sched_work_order_operation_resource_req" => {
-            result.push(if table.starts_with("sched_bom") {
-                BOM_NUMBER
+            if table.starts_with("sched_bom") {
+                add(&["bom_operation_id"], &[BOM_NUMBER]);
             } else {
-                WORK_NUMBER
-            });
+                add(&["work_order_operation_id"], &[WORK_NUMBER]);
+            }
             if table.ends_with("_policy") {
-                result.push((
-                    "setup_family.code",
-                    "sf.code",
-                    &["LEFT JOIN sched_setup_family sf ON sf.id=t.setup_family_id"],
-                ));
+                add(
+                    &["setup_family_id"],
+                    &[(
+                        "setup_family.code",
+                        "sf.code",
+                        &["LEFT JOIN sched_setup_family sf ON sf.id=t.setup_family_id"],
+                    )],
+                );
             } else {
-                result.extend([RESOURCE, GROUP_CODE]);
+                add(&["resource_id"], &[RESOURCE]);
+                add(&["group_id"], &[GROUP_CODE]);
             }
         }
-        "sched_order" => result.push(number!("work_order")),
+        "sched_order" => add_number!("work_order"),
         "sched_operation_schedule" => {
             const OWNER: &str = "LEFT JOIN sched_order o ON (o.sched_run_id,o.id)=(t.sched_run_id,t.sched_order_id)";
-            result.extend([WORK_NUMBER, BOM_NUMBER]);
-            result.push((
-                "order.number_or_type",
-                "coalesce(w.number,f.order_type,p.order_type)",
-                &[OWNER, WORK, FIRM, PLAN],
-            ));
-            result.push(("item.number", "i.number", &[OWNER, ORDER_ITEM]));
             const CENTER: &str =
                 "LEFT JOIN work_center wc ON wc.id=coalesce(wo.work_center_id,bo.work_center_id)";
-            result.push((
-                "work_center.number",
-                "wc.number",
-                &[WORK_OP, BOM_OP, CENTER],
-            ));
+            add(&["work_order_operation_id"], &[WORK_NUMBER]);
+            add(&["bom_operation_id"], &[BOM_NUMBER]);
+            add(
+                &["sched_run_id", "sched_order_id"],
+                &[
+                    (
+                        "order.number_or_type",
+                        "coalesce(w.number,f.order_type,p.order_type)",
+                        &[OWNER, WORK, FIRM, PLAN],
+                    ),
+                    ("item.number", "i.number", &[OWNER, ORDER_ITEM]),
+                ],
+            );
+            add(
+                &["work_order_operation_id", "bom_operation_id"],
+                &[(
+                    "work_center.number",
+                    "wc.number",
+                    &[WORK_OP, BOM_OP, CENTER],
+                )],
+            );
         }
         "sched_resource_booking" => {
-            result.extend([RESOURCE, GROUP_CODE]);
-            result.push((
-                "order.number_or_type",
-                "coalesce(w.number,f.order_type,p.order_type)",
-                &[OP, ORDER, WORK, FIRM, PLAN],
-            ));
-            result.push(("item.number", "i.number", &[OP, ORDER, ORDER_ITEM]));
-            result.push(("operation_schedule.line_number", "op.line_number", &[OP]));
+            add(&["resource_id"], &[RESOURCE]);
+            add(&["group_id"], &[GROUP_CODE]);
+            add(
+                &["sched_run_id", "operation_schedule_id"],
+                &[
+                    (
+                        "order.number_or_type",
+                        "coalesce(w.number,f.order_type,p.order_type)",
+                        &[OP, ORDER, WORK, FIRM, PLAN],
+                    ),
+                    ("item.number", "i.number", &[OP, ORDER, ORDER_ITEM]),
+                    ("operation_schedule.line_number", "op.line_number", &[OP]),
+                ],
+            );
         }
-        "sched_capacity_load" | "sched_exception_message" => result.extend([RESOURCE, GROUP_CODE]),
+        "sched_capacity_load" | "sched_exception_message" => {
+            add(&["resource_id"], &[RESOURCE]);
+            add(&["group_id"], &[GROUP_CODE]);
+        }
         _ => {}
     }
     result
