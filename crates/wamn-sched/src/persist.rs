@@ -33,6 +33,9 @@ pub struct PersistSummary {
     pub orders: u64,
 }
 
+// Bound the column arrays and SQLx protocol message for each statement.
+const BATCH_SIZE: usize = 10_000;
+
 // Transpose whole rows so UNNEST never pads a shorter array with NULLs.
 macro_rules! ledger {
     ($row:ident, $table:literal, { $($column:ident: $ty:ty),+ $(,)? }) => {
@@ -42,27 +45,29 @@ macro_rules! ledger {
 
         impl $row {
             async fn insert(db: &mut PgConnection, rows: Vec<Self>) -> Result<u64, Error> {
-                if rows.is_empty() {
-                    return Ok(0);
+                let mut rows = rows.into_iter();
+                let mut total = 0;
+                while !rows.as_slice().is_empty() {
+                    let count = rows.len().min(BATCH_SIZE);
+                    $(let mut $column = Vec::with_capacity(count);)+
+                    for row in rows.by_ref().take(count) {
+                        $($column.push(row.$column);)+
+                    }
+                    let mut sql = QueryBuilder::<Postgres>::new(concat!(
+                        "INSERT INTO ", $table, " (", stringify!($($column),+), ") SELECT ",
+                        stringify!($($column),+), " FROM UNNEST("
+                    ));
+                    let mut args = sql.separated(", ");
+                    $(args.push_bind($column);)+
+                    sql.push(concat!(") WITH ORDINALITY AS input(",
+                        stringify!($($column),+), ") ORDER BY ordinality"));
+                    let written = sql.build().execute(&mut *db).await?.rows_affected();
+                    if usize::try_from(written) != Ok(count) {
+                        return Err(error::invalid_result(concat!("incomplete insert into ", $table)));
+                    }
+                    total += written;
                 }
-                let count = rows.len();
-                $(let mut $column = Vec::with_capacity(count);)+
-                for row in rows {
-                    $($column.push(row.$column);)+
-                }
-                let mut sql = QueryBuilder::<Postgres>::new(concat!(
-                    "INSERT INTO ", $table, " (", stringify!($($column),+), ") SELECT ",
-                    stringify!($($column),+), " FROM UNNEST("
-                ));
-                let mut args = sql.separated(", ");
-                $(args.push_bind($column);)+
-                sql.push(concat!(") WITH ORDINALITY AS input(",
-                    stringify!($($column),+), ") ORDER BY ordinality"));
-                let written = sql.build().execute(db).await?.rows_affected();
-                if usize::try_from(written) != Ok(count) {
-                    return Err(error::invalid_result(concat!("incomplete insert into ", $table)));
-                }
-                Ok(written)
+                Ok(total)
             }
         }
     };
@@ -436,29 +441,32 @@ pub(crate) async fn persist(
                 expirations.push(&lot.expiration_at);
             }
         }
-        exceptions += sqlx::query(
-            "INSERT INTO sched_exception_message
-                 (id, sched_run_id, sched_order_id, operation_schedule_id, exception_type, reason, occur_at)
-             SELECT uuidv7(), s.sched_run_id, s.sched_order_id, s.id, $2,
-                    'Lot ' || l.lot || ' for item ' || l.item || ' expired before use. ' ||
-                    CASE WHEN isfinite(d.expiry) THEN 'The last usable day was ' || (d.expiry - 1) || '.'
-                         ELSE 'There was no last usable day.' END,
-                    s.scheduled_start_at
-             FROM unnest($3::uuid[], $4::text[], $5::text[], $6::text[]) l(op, lot, item, expiration)
-             JOIN sched_operation_schedule s ON s.sched_run_id = $1 AND s.id = l.op
-             CROSS JOIN LATERAL (SELECT (l.expiration::timestamptz AT TIME ZONE $7::text)::date AS expiry) d
-             WHERE (s.scheduled_start_at AT TIME ZONE $7::text)::date >= d.expiry",
-        )
-        .bind(sched_run_id)
-        .bind(EXPIRED_LOT)
-        .bind(operations)
-        .bind(lots)
-        .bind(items)
-        .bind(expirations)
-        .bind(&extracted.planning_timezone)
-        .execute(db)
-        .await?
-        .rows_affected();
+        for start in (0..operations.len()).step_by(BATCH_SIZE) {
+            let end = (start + BATCH_SIZE).min(operations.len());
+            exceptions += sqlx::query(
+                "INSERT INTO sched_exception_message
+                     (id, sched_run_id, sched_order_id, operation_schedule_id, exception_type, reason, occur_at)
+                 SELECT uuidv7(), s.sched_run_id, s.sched_order_id, s.id, $2,
+                        'Lot ' || l.lot || ' for item ' || l.item || ' expired before use. ' ||
+                        CASE WHEN isfinite(d.expiry) THEN 'The last usable day was ' || (d.expiry - 1) || '.'
+                             ELSE 'There was no last usable day.' END,
+                        s.scheduled_start_at
+                 FROM unnest($3::uuid[], $4::text[], $5::text[], $6::text[]) l(op, lot, item, expiration)
+                 JOIN sched_operation_schedule s ON s.sched_run_id = $1 AND s.id = l.op
+                 CROSS JOIN LATERAL (SELECT (l.expiration::timestamptz AT TIME ZONE $7::text)::date AS expiry) d
+                 WHERE (s.scheduled_start_at AT TIME ZONE $7::text)::date >= d.expiry",
+            )
+            .bind(sched_run_id)
+            .bind(EXPIRED_LOT)
+            .bind(&operations[start..end])
+            .bind(&lots[start..end])
+            .bind(&items[start..end])
+            .bind(&expirations[start..end])
+            .bind(&extracted.planning_timezone)
+            .execute(&mut *db)
+            .await?
+            .rows_affected();
+        }
     }
     Ok(PersistSummary {
         operations,

@@ -33,6 +33,9 @@ pub struct PersistSummary {
     pub actions: u64,
 }
 
+// Bound the column arrays and SQLx protocol message for each statement.
+const BATCH_SIZE: usize = 10_000;
+
 // Use one column list for both directions. Transpose complete rows into typed
 // arrays together so UNNEST never pads a shorter column with NULLs.
 macro_rules! ledger {
@@ -43,26 +46,28 @@ macro_rules! ledger {
         }
 
         impl $row {
-            async fn insert(db: &mut PgConnection, run: Uuid, rows: Vec<Self>) -> Result<u64, Error> {
-                if rows.is_empty() {
-                    return Ok(0);
+            async fn insert(db: &mut PgConnection, run: Uuid, rows: Vec<Self>, batch_size: usize) -> Result<u64, Error> {
+                let mut rows = rows.into_iter();
+                let mut total = 0;
+                while !rows.as_slice().is_empty() {
+                    let count = rows.len().min(batch_size);
+                    $(let mut $column = Vec::with_capacity(count);)+
+                    for row in rows.by_ref().take(count) {
+                        $($column.push(row.$column);)+
+                    }
+                    let mut sql = QueryBuilder::<Postgres>::new(concat!(
+                        "INSERT INTO ", $table, " (mrp_run_id, ", stringify!($($column),+), ") SELECT "
+                    ));
+                    sql.push_bind(run).push(", * FROM UNNEST(");
+                    let mut args = sql.separated(", ");
+                    $(args.push_bind($column);)+
+                    let written = sql.push(")").build().execute(&mut *db).await?.rows_affected();
+                    if usize::try_from(written) != Ok(count) {
+                        return Err(error::invalid_result(concat!("incomplete insert into ", $table)));
+                    }
+                    total += written;
                 }
-                let count = rows.len();
-                $(let mut $column = Vec::with_capacity(count);)+
-                for row in rows {
-                    $($column.push(row.$column);)+
-                }
-                let mut sql = QueryBuilder::<Postgres>::new(concat!(
-                    "INSERT INTO ", $table, " (mrp_run_id, ", stringify!($($column),+), ") SELECT "
-                ));
-                sql.push_bind(run).push(", * FROM UNNEST(");
-                let mut args = sql.separated(", ");
-                $(args.push_bind($column);)+
-                let written = sql.push(")").build().execute(db).await?.rows_affected();
-                if usize::try_from(written) != Ok(count) {
-                    return Err(error::invalid_result(concat!("incomplete insert into ", $table)));
-                }
-                Ok(written)
+                Ok(total)
             }
 
             async fn load(db: &mut PgConnection, run: Uuid) -> Result<Vec<Self>, Error> {
@@ -414,6 +419,35 @@ fn validate_result(result: &PlanningResult) -> Result<(), Error> {
     Ok(())
 }
 
+// Keep roots in place and append children as we visit their parents. UUIDs
+// already encode the original requirement order for load_run.
+fn parents_first(needs: &mut Vec<Need>) -> Result<(), Error> {
+    let mut children = BTreeMap::<Uuid, Vec<Need>>::new();
+    needs.retain_mut(|row| {
+        if let Some(parent) = row.parent_requirement_id {
+            children
+                .entry(parent)
+                .or_default()
+                .push(std::mem::take(row));
+            false
+        } else {
+            true
+        }
+    });
+    let mut i = 0;
+    while i < needs.len() && !children.is_empty() {
+        if let Some(rows) = children.remove(&needs[i].id) {
+            needs.extend(rows);
+        }
+        i += 1;
+    }
+    // Missing parents were rejected when resolving the run-local IDs.
+    if !children.is_empty() {
+        return Err(error::invalid_result("cycle in requirement parents"));
+    }
+    Ok(())
+}
+
 /// Writes the complete output of one plan in a READ COMMITTED transaction.
 ///
 /// [crate::run::extract_for_run] already records the snapshot metadata.
@@ -429,6 +463,16 @@ pub(crate) async fn persist(
     run: &RunHandle,
     result: &PlanningResult,
 ) -> Result<PersistSummary, Error> {
+    persist_in_batches(pool, run, result, BATCH_SIZE).await
+}
+
+pub(crate) async fn persist_in_batches(
+    pool: &PgPool,
+    run: &RunHandle,
+    result: &PlanningResult,
+    batch_size: usize,
+) -> Result<PersistSummary, Error> {
+    assert!(batch_size > 0, "persistence batches must be nonempty");
     let run_id = run.run_id();
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
@@ -461,8 +505,7 @@ pub(crate) async fn persist(
 
     validate_result(result)?;
 
-    // Allocate both sets before resolving any links. A parent requirement
-    // may follow its child, so insert all requirements in the same statement.
+    // Allocate both sets before resolving links or reordering requirements.
     let mut ids = Ids {
         supplies: BTreeMap::new(),
         orders: assign(result.planned_orders.iter().map(|r| r.id))?,
@@ -495,7 +538,7 @@ pub(crate) async fn persist(
             trigger_type: r.trigger_type.code().into(),
         });
     }
-    let planned_orders = Order::insert(&mut tx, run_id, orders).await?;
+    let planned_orders = Order::insert(&mut tx, run_id, orders, batch_size).await?;
 
     let mut needs = Vec::with_capacity(result.requirements.len());
     for r in &result.requirements {
@@ -539,6 +582,8 @@ pub(crate) async fn persist(
         needs.push(need);
     }
 
+    parents_first(&mut needs)?;
+
     // Pegs and actions use their deterministic PlanningResult vector positions.
     let mut pegs = Vec::with_capacity(result.peggings.len());
     for r in &result.peggings {
@@ -578,10 +623,10 @@ pub(crate) async fn persist(
         .iter()
         .map(|(source, &id)| ids.supply(source, id))
         .collect::<Result<_, _>>()?;
-    let supplies = Supply::insert(&mut tx, run_id, supplies).await?;
-    let requirements = Need::insert(&mut tx, run_id, needs).await?;
-    let peggings = Peg::insert(&mut tx, run_id, pegs).await?;
-    let actions = Message::insert(&mut tx, run_id, messages).await?;
+    let supplies = Supply::insert(&mut tx, run_id, supplies, batch_size).await?;
+    let requirements = Need::insert(&mut tx, run_id, needs, batch_size).await?;
+    let peggings = Peg::insert(&mut tx, run_id, pegs, batch_size).await?;
+    let actions = Message::insert(&mut tx, run_id, messages, batch_size).await?;
     tx.commit().await?;
     *stage = RunStage::Persisted;
     Ok(PersistSummary {

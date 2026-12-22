@@ -42,6 +42,15 @@ pub mod test_util {
     ) -> Result<crate::PersistSummary, crate::Error> {
         crate::persist::persist(pool, run, result).await
     }
+
+    /// Writes one row per statement to exercise batch boundaries on small plans.
+    pub async fn persist_one_row_batches(
+        pool: &sqlx::PgPool,
+        run: &RunHandle,
+        result: &mrp_core::PlanningResult,
+    ) -> Result<crate::PersistSummary, crate::Error> {
+        crate::persist::persist_in_batches(pool, run, result, 1).await
+    }
 }
 
 use rust_decimal::Decimal;

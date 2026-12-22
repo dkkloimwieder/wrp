@@ -14,7 +14,9 @@ use rust_decimal::Decimal;
 use sqlx::PgPool;
 use uuid::Uuid;
 use wamn_mrp::persist::load_run;
-use wamn_mrp::test_util::{RunHandle, admit, extract_for_run, fail, persist, update_after_extract};
+use wamn_mrp::test_util::{
+    RunHandle, admit, extract_for_run, fail, persist, persist_one_row_batches, update_after_extract,
+};
 use wamn_mrp::{ExtractOptions, PersistSummary, RunOptions, RunType, extract};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -88,6 +90,62 @@ async fn two_sites(pool: &PgPool) -> TestResult<Fixture> {
     dest.sales_line(sale, 1, product, Decimal::new(6_123_456, 6), 0, 1)
         .await?;
     Ok(factory)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_row_batches_preserve_links_when_children_come_first(pool: PgPool) -> TestResult {
+    two_sites(&pool).await?;
+    let (run, mut result) = simulate(&pool).await?;
+    // Exercise a chain whose parents have higher IDs than their children.
+    assert!(result.requirements.len() >= 3);
+    let mut parent = None;
+    for row in result.requirements.iter_mut().rev() {
+        row.parent_requirement_id = parent;
+        parent = Some(row.id);
+    }
+
+    let summary = persist_one_row_batches(&pool, &run, &result).await?;
+    // PostgreSQL records the inserting transaction and command on each row.
+    let (transactions, statements, rows): (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(DISTINCT xmin::text), count(DISTINCT cmin::text), count(*)
+         FROM (
+             SELECT xmin, cmin FROM mrp_planned_order WHERE mrp_run_id = $1
+             UNION ALL SELECT xmin, cmin FROM mrp_supply WHERE mrp_run_id = $1
+             UNION ALL SELECT xmin, cmin FROM mrp_requirement WHERE mrp_run_id = $1
+             UNION ALL SELECT xmin, cmin FROM mrp_pegging WHERE mrp_run_id = $1
+             UNION ALL SELECT xmin, cmin FROM mrp_action_message WHERE mrp_run_id = $1
+         ) AS output",
+    )
+    .bind(run.run_id())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(transactions, 1);
+    assert_eq!(statements, rows);
+    assert_eq!(
+        u64::try_from(rows)?,
+        summary.planned_orders
+            + summary.supplies
+            + summary.requirements
+            + summary.peggings
+            + summary.actions
+    );
+    assert_eq!(load_run(&pool, run.run_id()).await?, result);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn cyclic_requirements_roll_back_earlier_batches(pool: PgPool) -> TestResult {
+    two_sites(&pool).await?;
+    let (run, mut result) = simulate(&pool).await?;
+    result.requirements[0].parent_requirement_id = Some(result.requirements[1].id);
+    result.requirements[1].parent_requirement_id = Some(result.requirements[0].id);
+    let error = persist_one_row_batches(&pool, &run, &result)
+        .await
+        .err()
+        .ok_or("accepted a parent cycle")?;
+    assert!(error.is_invalid_result(), "{error}");
+    assert!(output_ids(&pool, run.run_id()).await?.is_empty());
+    Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
