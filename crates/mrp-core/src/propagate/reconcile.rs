@@ -7,35 +7,30 @@ use rust_decimal::Decimal;
 
 use super::{AssignmentIndex, Assignments};
 use crate::{
-    Pegging, PlanError, PlanningResult, PlanningSnapshot, ReqId, Requirement, SupplyRef, error, qty,
+    CompactPlanningResult, Pegging, PlanError, PlanningSnapshot, ReqId, SupplyRef, compact::Row,
+    error, qty,
 };
 
 /// Classify settled pegs, roll up nonstock needs, then verify both sides of the ledger.
 pub(super) fn run(
     snapshot: &PlanningSnapshot,
-    result: &mut PlanningResult,
+    result: &mut CompactPlanningResult,
     assignments: &AssignmentIndex,
 ) -> Result<(), PlanError> {
     let mut phantoms = BTreeMap::new();
-    for (index, row) in result.requirements.iter_mut().enumerate() {
-        if let Some(input) = assignments.get(row.id) {
+    for index in 0..result.requirements.len() {
+        let row = &mut result.requirements[index];
+        if let Some(input) = assignments.get(index) {
             settle(row, input, &result.peggings, snapshot.snapshot_date)?;
         } else {
             // Only expanded phantoms are absent from the assignment index.
-            phantoms.insert(
-                row.id,
-                Phantom {
-                    index,
-                    children: Vec::new(),
-                    pending: 0,
-                },
-            );
+            phantoms.insert(index, Phantom::default());
         }
     }
     roll_up(&mut result.requirements, phantoms, snapshot.snapshot_date);
-    for row in &result.requirements {
-        if let Some(input) = assignments.get(row.id) {
-            check_requirement(row, input, &result.peggings)?;
+    for (index, row) in result.requirements.iter().enumerate() {
+        if let Some(input) = assignments.get(index) {
+            check_requirement(index, row, input, &result.peggings)?;
         }
     }
 
@@ -43,7 +38,7 @@ pub(super) fn run(
 }
 
 fn settle(
-    row: &mut Requirement,
+    row: &mut Row,
     input: Assignments<'_>,
     pegs: &[Pegging],
     snapshot_date: NaiveDate,
@@ -75,15 +70,15 @@ fn settle(
     Ok(())
 }
 
+#[derive(Default)]
 struct Phantom {
-    index: usize,
     children: Vec<usize>,
     pending: usize,
 }
 
 fn roll_up(
-    rows: &mut [Requirement],
-    mut phantoms: BTreeMap<ReqId, Phantom>,
+    rows: &mut crate::pages::Pages<Row>,
+    mut phantoms: BTreeMap<usize, Phantom>,
     snapshot_date: NaiveDate,
 ) {
     if phantoms.is_empty() {
@@ -92,11 +87,11 @@ fn roll_up(
     // Snapshot parent links can run in either direction in the ledger. Only
     // phantom children still need work, so count those before visiting parents.
     for (index, child) in rows.iter().enumerate() {
-        let Some(parent) = child.parent_requirement_id else {
+        let Some(parent) = child.parent() else {
             continue;
         };
-        let nested = phantoms.contains_key(&child.id);
-        if let Some(phantom) = phantoms.get_mut(&parent) {
+        let nested = phantoms.contains_key(&index);
+        if let Some(phantom) = phantoms.get_mut(&parent.slot()) {
             phantom.children.push(index);
             phantom.pending += usize::from(nested);
         }
@@ -116,7 +111,7 @@ fn roll_up(
             late |= child.covered_late_qty > Decimal::ZERO;
             latest = latest.max(child.projected_coverage_date);
         }
-        let row = &mut rows[phantom.index];
+        let row = &mut rows[id];
         let full = row.required_qty;
         let zero = Decimal::ZERO;
         (
@@ -132,25 +127,25 @@ fn roll_up(
         };
         row.projected_coverage_date = (!uncovered).then_some(latest.unwrap_or(snapshot_date));
         row.at_risk = uncovered || late;
-        if let Some(parent) = row
-            .parent_requirement_id
-            .and_then(|id| phantoms.get_mut(&id))
+        if let Some(parent_id) = row.parent()
+            && let Some(parent) = phantoms.get_mut(&parent_id.slot())
         {
             parent.pending -= 1;
             if parent.pending == 0 {
-                ready.push(rows[parent.index].id);
+                ready.push(parent_id.slot());
             }
         }
     }
     // Cyclic snapshot parent links cannot establish coverage. Keep the full
     // unassigned quantity from netting for these rows and their ancestors.
-    for phantom in phantoms.values().filter(|p| p.pending != 0) {
-        rows[phantom.index].at_risk = true;
+    for (&index, _) in phantoms.iter().filter(|(_, p)| p.pending != 0) {
+        rows[index].at_risk = true;
     }
 }
 
 fn check_requirement(
-    row: &Requirement,
+    index: usize,
+    row: &Row,
     input: Assignments<'_>,
     pegs: &[Pegging],
 ) -> Result<(), PlanError> {
@@ -174,7 +169,7 @@ fn check_requirement(
             on_time = qty::checked_add(on_time, amount)?;
         }
     }
-    let id = row.id;
+    let id = ReqId::from_slot(index);
     let required = row.required_qty;
     if total > required {
         return Err(error::internal_invariant(format!(
@@ -210,7 +205,10 @@ struct Balance {
     available: Decimal,
 }
 
-fn check_supplies(snapshot: &PlanningSnapshot, result: &PlanningResult) -> Result<(), PlanError> {
+fn check_supplies(
+    snapshot: &PlanningSnapshot,
+    result: &CompactPlanningResult,
+) -> Result<(), PlanError> {
     // Unused supplies have zero assigned. Accumulate only referenced balances,
     // so stock outside this run's subsidiary scope never enters the arithmetic.
     let mut balances = BTreeMap::<&SupplyRef, Balance>::new();
@@ -337,7 +335,7 @@ mod tests {
         b.sale(&part, 3, 2);
         b.sale(&part, 3, 5);
         let snapshot = b.build();
-        let mut result = crate::plan(&snapshot)?;
+        let mut result = crate::plan_compact(&snapshot)?;
         // Change only the supply reference. Each requirement still has exactly three.
         result.peggings[1].supply = result.peggings[0].supply.clone();
         let error = super::check_supplies(&snapshot, &result).unwrap_err();

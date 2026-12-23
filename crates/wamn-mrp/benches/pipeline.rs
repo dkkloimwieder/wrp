@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use uuid::Uuid;
-use wamn_mrp::test_util::{PublishOutcome, admit, extract_for_run, persist, publish};
+use wamn_mrp::test_util::{PublishOutcome, admit, extract_for_run, persist_compact, publish};
 use wamn_mrp::{ExtractOptions, PersistSummary, RunOptions, RunType, migrate};
 
 #[tokio::main(flavor = "current_thread")]
@@ -183,11 +183,12 @@ async fn measure(pool: &PgPool, options: &RunOptions) -> Result<(Times, PersistS
     );
 
     let start = Instant::now();
-    let result = mrp_core::plan(&data.snapshot)?;
+    let result = mrp_core::plan_compact(&data.snapshot)?;
     let plan = start.elapsed();
 
     let start = Instant::now();
-    let counts = persist(pool, &handle, &result).await?;
+    let counts = persist_compact(pool, &handle, result).await?;
+    drop(data.snapshot);
     let outcome = publish(pool, &mut handle).await?;
     let persist = start.elapsed();
     ensure!(outcome == PublishOutcome::Published, "Run was stale");

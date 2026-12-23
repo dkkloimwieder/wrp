@@ -7,7 +7,7 @@ use rust_decimal::Decimal;
 
 use super::{AssignmentIndex, Dates, Projected, Timing, peg_date, safety::Margin};
 use crate::{
-    ActionMessage, ActionType, ExtKey, ItemSource, PeggingType, PlanError, PlanningResult,
+    ActionMessage, ActionType, CompactPlanningResult, ExtKey, ItemSource, PeggingType, PlanError,
     PlanningSnapshot, PoolNodeKey, SafetyStockPolicy, SourceType, SupplyOccurrence, SupplyRef,
     SupplyType, net, qty,
     schedule::{CalendarIndex, add_gr_days, receipt_by},
@@ -31,7 +31,7 @@ pub(super) fn run(
     dates: &Dates,
     unassigned: &[net::UnassignedReceipt<'_>],
     mut margins: BTreeMap<&PoolNodeKey, Margin>,
-    result: &mut PlanningResult,
+    result: &mut CompactPlanningResult,
 ) -> Result<(), PlanError> {
     let mut pools = BTreeMap::<&PoolNodeKey, PoolDemand>::new();
     for balance in unassigned {
@@ -70,12 +70,12 @@ pub(super) fn run(
         }
     }
     let mut earliest = BTreeMap::new();
-    for row in &result.requirements {
-        let Some(input) = assignments.get(row.id) else {
+    for (position, row) in result.requirements.iter().enumerate() {
+        let Some(input) = assignments.get(position) else {
             continue;
         };
         if !input.unassigned.is_zero()
-            && let Some(pool) = pools.get_mut(&row.node)
+            && let Some(pool) = pools.get_mut(row.node.as_ref())
         {
             pool.review_uncertain = true;
         }

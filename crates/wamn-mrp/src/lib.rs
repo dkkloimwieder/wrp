@@ -34,13 +34,22 @@ pub mod test_util {
     };
     pub use crate::run::extract_for_run;
 
+    /// Consumes a compact plan using the production writer.
+    pub async fn persist_compact(
+        pool: &sqlx::PgPool,
+        run: &RunHandle,
+        result: mrp_core::CompactPlanningResult<'_>,
+    ) -> Result<crate::PersistSummary, crate::Error> {
+        crate::persist::persist(pool, run, crate::persist::Plan::Compact(result)).await
+    }
+
     /// Writes caller-supplied output to exercise ledger checks and rollback.
     pub async fn persist(
         pool: &sqlx::PgPool,
         run: &RunHandle,
         result: &mrp_core::PlanningResult,
     ) -> Result<crate::PersistSummary, crate::Error> {
-        crate::persist::persist(pool, run, std::borrow::Cow::Borrowed(result)).await
+        crate::persist::persist(pool, run, crate::persist::Plan::Owned(result)).await
     }
 
     /// Writes one row per statement to exercise batch boundaries on small plans.
@@ -49,7 +58,7 @@ pub mod test_util {
         run: &RunHandle,
         result: &mrp_core::PlanningResult,
     ) -> Result<crate::PersistSummary, crate::Error> {
-        crate::persist::persist_in_batches(pool, run, std::borrow::Cow::Borrowed(result), 1).await
+        crate::persist::persist_in_batches(pool, run, crate::persist::Plan::Owned(result), 1).await
     }
 }
 

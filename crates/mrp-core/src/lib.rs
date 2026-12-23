@@ -10,6 +10,7 @@
 
 mod calendar;
 mod capacity;
+mod compact;
 mod error;
 #[cfg(feature = "test-util")]
 #[cfg_attr(
@@ -37,6 +38,8 @@ pub use capacity::{
     CapacityDay, CapacityInput, CapacityLoad, CapacityOperation, ExistingOrder, PlannedOrderLoad,
     RemainingOperation, StoredOperation, WorkCenterCapacity,
 };
+#[doc(inline)]
+pub use compact::{CompactPlanningResult, RequirementView};
 #[doc(inline)]
 pub use error::PlanError;
 #[doc(inline)]
@@ -73,13 +76,21 @@ pub use validate::{validate, validate_catalog_change};
 /// also stops planning. Cycles in actual assignments produce unknown coverage
 /// and a [dependency cycle action](ActionType::DependencyCycle).
 pub fn plan(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
+    Ok(plan_compact(snapshot)?.into_owned())
+}
+
+/// Plans a snapshot for streaming persistence without materializing completed requirements.
+///
+/// # Errors
+/// Returns the same errors as [plan].
+pub fn plan_compact(snapshot: &PlanningSnapshot) -> Result<CompactPlanningResult<'_>, PlanError> {
     plan_stages(snapshot, |_| {})
 }
 
 fn plan_stages(
     snapshot: &PlanningSnapshot,
     mut finished: impl FnMut(&str),
-) -> Result<PlanningResult, PlanError> {
+) -> Result<CompactPlanningResult<'_>, PlanError> {
     // Section 6.2 steps 1–2 validate and build the calendar index and sourcing graph.
     let (calendars, graph) = validate::prepare(snapshot)?;
     finished("prepare");

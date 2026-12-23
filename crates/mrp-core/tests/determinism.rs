@@ -217,11 +217,12 @@ fn assert_scenario(result: &PlanningResult) {
 
 /// Shuffled input rows with ties, a split lot, a phantom and two customers.
 #[test]
-fn row_16_shuffled_rows_give_identical_results() -> Result<(), PlanError> {
+fn row_16_shuffled_rows_give_identical_results() -> Result<(), Box<dyn std::error::Error>> {
     let original = pump_snapshot();
     let expected = plan(&original)?;
     assert_scenario(&expected);
     let normalized = normalize(&expected);
+    let json = serde_json::to_vec(&expected)?;
 
     let mut changed = 0;
     for seed in 0..100 {
@@ -230,7 +231,9 @@ fn row_16_shuffled_rows_give_identical_results() -> Result<(), PlanError> {
         if shuffled != original {
             changed += 1;
         }
-        let actual = plan(&shuffled)?;
+        let compact = mrp_core::plan_compact(&shuffled)?;
+        assert_eq!(serde_json::to_vec(&compact)?, json, "JSON for seed {seed}");
+        let actual = compact.into_owned();
         assert_eq!(actual, expected, "exact result for seed {seed}");
         assert_eq!(
             normalize(&actual),

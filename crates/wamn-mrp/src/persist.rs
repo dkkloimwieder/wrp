@@ -2,13 +2,12 @@
 
 mod load;
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
 use mrp_core::{
-    ActionMessage, ActionTarget, ActionType, DemandRef, EnabledSupply, ExtKey, OrderType,
-    PeggingType, PlannedOrderId, PlanningResult, ReqId, Requirement, SupplyRef, SupplyType,
+    ActionMessage, ActionTarget, ActionType, CompactPlanningResult, DemandRef, EnabledSupply,
+    ExtKey, OrderType, PeggingType, PlannedOrderId, ReqId, RequirementView, SupplyRef, SupplyType,
     TriggerType,
 };
 use rust_decimal::Decimal;
@@ -274,21 +273,92 @@ fn lookup<K: Ord + std::fmt::Debug, V: Clone>(map: &BTreeMap<K, V>, id: K) -> Re
         .ok_or_else(|| error::invalid_result(format!("unknown run-local reference {id:?}")))
 }
 
-// Planner IDs are one-based. Caller-supplied test results may be reordered
-// or sparse, so never size an allocation from an ID.
+// Production streams compact rows. Test callers may supply arbitrary IDs,
+// including sparse or reordered rows, through the same validation and inserts.
+pub(crate) enum Plan<'a> {
+    Compact(CompactPlanningResult<'a>),
+    #[cfg(feature = "test-util")]
+    Owned(&'a mrp_core::PlanningResult),
+}
+
+impl<'a> Plan<'a> {
+    // Caller-supplied rows belong to the test and must survive a retry.
+    fn release(&mut self, release: fn(&mut CompactPlanningResult<'a>)) {
+        match self {
+            Self::Compact(r) => release(r),
+            #[cfg(feature = "test-util")]
+            Self::Owned(_) => {}
+        }
+    }
+
+    fn planned_orders(&self) -> &[mrp_core::PlannedOrder] {
+        match self {
+            Self::Compact(r) => r.planned_orders(),
+            #[cfg(feature = "test-util")]
+            Self::Owned(r) => &r.planned_orders,
+        }
+    }
+    fn peggings(&self) -> &[mrp_core::Pegging] {
+        match self {
+            Self::Compact(r) => r.peggings(),
+            #[cfg(feature = "test-util")]
+            Self::Owned(r) => &r.peggings,
+        }
+    }
+    fn actions(&self) -> &[mrp_core::ActionMessage] {
+        match self {
+            Self::Compact(r) => r.actions(),
+            #[cfg(feature = "test-util")]
+            Self::Owned(r) => &r.actions,
+        }
+    }
+    fn planned_order_loads(&self) -> &[mrp_core::PlannedOrderLoad] {
+        match self {
+            Self::Compact(r) => r.planned_order_loads(),
+            #[cfg(feature = "test-util")]
+            Self::Owned(r) => &r.planned_order_loads,
+        }
+    }
+    fn capacity_loads(&self) -> &[mrp_core::CapacityLoad] {
+        match self {
+            Self::Compact(r) => r.capacity_loads(),
+            #[cfg(feature = "test-util")]
+            Self::Owned(r) => &r.capacity_loads,
+        }
+    }
+
+    fn requirement(&self, i: usize) -> RequirementView<'_> {
+        match self {
+            Self::Compact(r) => r.requirement_at(i),
+            #[cfg(feature = "test-util")]
+            Self::Owned(r) => (&r.requirements[i]).into(),
+        }
+    }
+
+    fn requirements(&self) -> impl ExactSizeIterator<Item = RequirementView<'_>> {
+        let len = match self {
+            Self::Compact(r) => r.requirements().len(),
+            #[cfg(feature = "test-util")]
+            Self::Owned(r) => r.requirements.len(),
+        };
+        (0..len).map(move |i| self.requirement(i))
+    }
+}
+
 enum Index<T> {
     Dense(Vec<T>),
     Sparse(BTreeMap<u64, T>),
 }
 
-fn index<T>(rows: &[T], key: fn(&T) -> u64) -> Result<Index<&T>, Error> {
-    let mut sorted: Vec<_> = rows.iter().collect();
-    sorted.sort_unstable_by_key(|row| key(row));
-    if sorted.iter().zip(1..).all(|(row, n)| key(row) == n) {
+// Store positions so validation never retains a materialized row view.
+fn index(len: usize, key: impl Fn(usize) -> u64) -> Result<Index<usize>, Error> {
+    let mut sorted: Vec<_> = (0..len).collect();
+    sorted.sort_unstable_by_key(|&i| key(i));
+    if sorted.iter().zip(1..).all(|(&i, n)| key(i) == n) {
         return Ok(Index::Dense(sorted));
     }
-    let map: BTreeMap<_, _> = sorted.into_iter().map(|r| (key(r), r)).collect();
-    if map.len() != rows.len() {
+    let map: BTreeMap<_, _> = sorted.into_iter().map(|i| (key(i), i)).collect();
+    if map.len() != len {
         return Err(error::invalid_result("duplicate run-local ID"));
     }
     Ok(Index::Sparse(map))
@@ -466,11 +536,13 @@ pub(crate) fn check_quantity(column: &str, value: Decimal) -> Result<(), Error> 
 // PostgreSQL rounds excess fractional digits on assignment, even if the
 // resulting coverage buckets still add up. Check the whole plan first.
 fn validate_result(
-    result: &PlanningResult,
+    result: &Plan<'_>,
     capacity: Option<&mrp_core::CapacityInput>,
 ) -> Result<Ids, Error> {
-    let orders = index(&result.planned_orders, |r| r.id.0)?;
-    for order in &result.planned_orders {
+    let orders = index(result.planned_orders().len(), |i| {
+        result.planned_orders()[i].id.0
+    })?;
+    for order in result.planned_orders() {
         check_quantity("mrp_planned_order.quantity", order.quantity)?;
     }
     if let Some(input) = capacity {
@@ -481,7 +553,7 @@ fn validate_result(
                 .ok_or_else(|| error::invalid_result("unknown load work center"))
         };
         let mut remaining = BTreeMap::new();
-        for order in &result.planned_orders {
+        for order in result.planned_orders() {
             if order.order_type == OrderType::Work
                 && let Some(route) = order
                     .bom_revision_id
@@ -497,8 +569,8 @@ fn validate_result(
             }
         }
         let mut seconds = BTreeMap::new();
-        for row in &result.planned_order_loads {
-            let order = orders.get(row.planned_order_id.0)?;
+        for row in result.planned_order_loads() {
+            let order = &result.planned_orders()[orders.get(row.planned_order_id.0)?];
             if order.order_type != OrderType::Work
                 || row.load_date < order.release_date
                 || row.load_date >= order.receipt_date
@@ -530,7 +602,7 @@ fn validate_result(
                 "operation load differs from required seconds",
             ));
         }
-        for row in &result.capacity_loads {
+        for row in result.capacity_loads() {
             let wc = center(&row.work_center_id)?;
             if wc.unlimited || row.capacity_s != wc.on(row.load_date).bucket_s {
                 return Err(error::invalid_result(
@@ -551,10 +623,10 @@ fn validate_result(
                 "missing capacity load for operation day",
             ));
         }
-    } else if !result.planned_order_loads.is_empty()
-        || !result.capacity_loads.is_empty()
+    } else if !result.planned_order_loads().is_empty()
+        || !result.capacity_loads().is_empty()
         || result
-            .actions
+            .actions()
             .iter()
             .any(|m| m.action_type == ActionType::CapacityDelay)
     {
@@ -562,8 +634,8 @@ fn validate_result(
             "capacity output with capacity disabled",
         ));
     }
-    let needs = index(&result.requirements, |r| r.id.0)?;
-    for need in &result.requirements {
+    let needs = index(result.requirements().len(), |i| result.requirement(i).id.0)?;
+    for need in result.requirements() {
         check_quantity("mrp_requirement.required_qty", need.required_qty)?;
         check_quantity(
             "mrp_requirement.covered_on_time_qty",
@@ -571,20 +643,20 @@ fn validate_result(
         )?;
         check_quantity("mrp_requirement.covered_late_qty", need.covered_late_qty)?;
         check_quantity("mrp_requirement.uncovered_qty", need.uncovered_qty)?;
-        let planned = match need.demand {
+        let planned = match *need.demand {
             DemandRef::PlannedWorkOrder(id) => Some((id, OrderType::Work)),
             DemandRef::PlannedTransferOrder(id) => Some((id, OrderType::Transfer)),
             _ => None,
         };
         if let Some((id, expected)) = planned
-            && orders.get(id.0)?.order_type != expected
+            && result.planned_orders()[orders.get(id.0)?].order_type != expected
         {
             return Err(error::invalid_result(format!(
                 "demand requires a {expected:?} order at {id:?}"
             )));
         }
     }
-    for peg in &result.peggings {
+    for peg in result.peggings() {
         check_quantity("mrp_pegging.pegged_qty", peg.pegged_qty)?;
         let (SupplyRef::AggregatedInventory(node) | SupplyRef::LotInventory { node, .. }) =
             &peg.supply
@@ -596,14 +668,14 @@ fn validate_result(
                 "a hard stock peg requires an inventory row",
             ));
         }
-        if node != &needs.get(peg.requirement_id.0)?.node {
+        if node != result.requirement(needs.get(peg.requirement_id.0)?).node {
             return Err(error::invalid_result(format!(
                 "free inventory node differs from requirement {:?}",
                 peg.requirement_id
             )));
         }
     }
-    for message in &result.actions {
+    for message in result.actions() {
         if let Some(qty) = message.scheduled_qty {
             check_quantity("mrp_action_message.scheduled_qty", qty)?;
         }
@@ -624,26 +696,26 @@ fn validate_result(
     // Check all conversions before the first INSERT. Register supplies in first
     // reference order, including those referenced only by a message. Only UUID
     // order within each ledger matters to load_run.
-    for r in &result.planned_orders {
+    for r in result.planned_orders() {
         order(r, &orders)?;
     }
-    for r in &result.planned_order_loads {
+    for r in result.planned_order_loads() {
         order_load(r, &orders)?;
     }
-    for r in &result.capacity_loads {
+    for r in result.capacity_loads() {
         center_load(r)?;
     }
-    for r in &result.requirements {
+    for r in result.requirements() {
         if let Some(source) = &r.enables_supply {
             supplies.register(&enabled(source));
         }
         need(r, &orders, &needs, &supplies)?;
     }
-    for r in &result.peggings {
+    for r in result.peggings() {
         supplies.register(&r.supply);
         peg(r, &needs, &supplies, Uuid::nil())?;
     }
-    for r in &result.actions {
+    for r in result.actions() {
         if let Some(source) = target(r) {
             supplies.register(&source);
         }
@@ -661,13 +733,16 @@ fn validate_result(
 }
 
 // Keep roots and siblings in input order. Most runs have no phantom parents.
-fn parents_first(needs: &[Requirement]) -> Result<Option<Vec<usize>>, Error> {
-    if needs.iter().all(|r| r.parent_requirement_id.is_none()) {
+fn parents_first(result: &Plan<'_>) -> Result<Option<Vec<usize>>, Error> {
+    if result
+        .requirements()
+        .all(|r| r.parent_requirement_id.is_none())
+    {
         return Ok(None);
     }
     let mut children = BTreeMap::<ReqId, Vec<usize>>::new();
-    let mut order = Vec::with_capacity(needs.len());
-    for (i, row) in needs.iter().enumerate() {
+    let mut order = Vec::with_capacity(result.requirements().len());
+    for (i, row) in result.requirements().enumerate() {
         if let Some(parent) = row.parent_requirement_id {
             children.entry(parent).or_default().push(i);
         } else {
@@ -676,7 +751,7 @@ fn parents_first(needs: &[Requirement]) -> Result<Option<Vec<usize>>, Error> {
     }
     let mut i = 0;
     while i < order.len() && !children.is_empty() {
-        if let Some(rows) = children.remove(&needs[order[i]].id) {
+        if let Some(rows) = children.remove(&result.requirement(order[i]).id) {
             order.extend(rows);
         }
         i += 1;
@@ -734,7 +809,7 @@ fn center_load(r: &mrp_core::CapacityLoad) -> Result<CenterLoad, Error> {
 }
 
 fn need(
-    r: &Requirement,
+    r: RequirementView<'_>,
     orders: &Index<Uuid>,
     needs: &Index<Uuid>,
     supplies: &Supplies,
@@ -744,7 +819,7 @@ fn need(
         item_id: uuid(&r.node.item_id)?,
         site_location_id: uuid(&r.node.site_location_id)?,
         demand_pool_id: uuid(&r.node.demand_pool_id)?,
-        bom_operation_line_id: optional(&r.bom_operation_line_id)?,
+        bom_operation_line_id: r.bom_operation_line_id.map(uuid).transpose()?,
         enables_supply_id: r
             .enables_supply
             .as_ref()
@@ -763,7 +838,7 @@ fn need(
         at_risk: r.at_risk,
         ..Need::default()
     };
-    match &r.demand {
+    match &*r.demand {
         DemandRef::SalesOrderLine(k) => need.demand_sales_order_line_id = Some(uuid(k)?),
         DemandRef::SalesOrderLineRelease(k) => {
             need.demand_sales_order_line_release_id = Some(uuid(k)?)
@@ -842,7 +917,7 @@ fn message(
 pub(crate) async fn persist(
     pool: &PgPool,
     run: &RunHandle,
-    result: Cow<'_, PlanningResult>,
+    result: Plan<'_>,
 ) -> Result<PersistSummary, Error> {
     persist_in_batches(pool, run, result, BATCH_SIZE).await
 }
@@ -850,7 +925,7 @@ pub(crate) async fn persist(
 pub(crate) async fn persist_in_batches(
     pool: &PgPool,
     run: &RunHandle,
-    mut result: Cow<'_, PlanningResult>,
+    mut result: Plan<'_>,
     batch_size: usize,
 ) -> Result<PersistSummary, Error> {
     assert!(batch_size > 0, "persistence batches must be nonempty");
@@ -897,53 +972,41 @@ pub(crate) async fn persist_in_batches(
         needs,
         supplies: supply_ids,
     } = validate_result(&result, capacity)?;
-    let positions = parents_first(&result.requirements)?;
+    let positions = parents_first(&result)?;
 
-    // Production owns the result. Return each allocation after its last batch.
-    // The test hooks borrow the same rows and leave the caller's vectors intact.
-    let mut rows = result.planned_orders.iter().map(|r| order(r, &orders));
+    let mut rows = result.planned_orders().iter().map(|r| order(r, &orders));
     let planned_orders = Order::insert(&mut tx, run_id, &mut rows, batch_size).await?;
-    if let Cow::Owned(r) = &mut result {
-        r.planned_orders = Vec::new();
-    }
+    result.release(CompactPlanningResult::release_planned_orders);
 
     let mut rows = result
-        .planned_order_loads
+        .planned_order_loads()
         .iter()
         .map(|r| order_load(r, &orders));
     let planned_order_loads = OrderLoad::insert(&mut tx, run_id, &mut rows, batch_size).await?;
-    if let Cow::Owned(r) = &mut result {
-        r.planned_order_loads = Vec::new();
-    }
-    let mut rows = result.capacity_loads.iter().map(center_load);
+    result.release(CompactPlanningResult::release_planned_order_loads);
+    let mut rows = result.capacity_loads().iter().map(center_load);
     let capacity_loads = CenterLoad::insert(&mut tx, run_id, &mut rows, batch_size).await?;
-    if let Cow::Owned(r) = &mut result {
-        r.capacity_loads = Vec::new();
-    }
+    result.release(CompactPlanningResult::release_capacity_loads);
 
     let supplies =
         Supply::insert(&mut tx, run_id, &mut supply_ids.rows(&orders), batch_size).await?;
-    let mut rows = (0..result.requirements.len()).map(|i| {
+    let mut rows = (0..result.requirements().len()).map(|i| {
         let pos = positions.as_ref().map_or(i, |order| order[i]);
-        need(&result.requirements[pos], &orders, &needs, &supply_ids)
+        need(result.requirement(pos), &orders, &needs, &supply_ids)
     });
     let requirements = Need::insert(&mut tx, run_id, &mut rows, batch_size).await?;
+    result.release(CompactPlanningResult::release_requirements);
     drop(positions);
     drop(orders);
-    if let Cow::Owned(r) = &mut result {
-        r.requirements = Vec::new();
-    }
 
     let mut rows = result
-        .peggings
+        .peggings()
         .iter()
         .map(|r| peg(r, &needs, &supply_ids, Uuid::now_v7()));
     let peggings = Peg::insert(&mut tx, run_id, &mut rows, batch_size).await?;
-    if let Cow::Owned(r) = &mut result {
-        r.peggings = Vec::new();
-    }
+    result.release(CompactPlanningResult::release_peggings);
     let mut rows = result
-        .actions
+        .actions()
         .iter()
         .map(|r| message(r, &needs, &supply_ids, Uuid::now_v7()));
     let actions = Message::insert(&mut tx, run_id, &mut rows, batch_size).await?;

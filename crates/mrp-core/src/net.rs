@@ -7,9 +7,11 @@ use chrono::{Days, NaiveDate};
 use rust_decimal::Decimal;
 
 use crate::{
-    BomComponentLine, DemandRef, EnabledSupply, ExtKey, ItemPlanningPolicy, ItemSource,
-    LotSizingRule, PlanError, PlannedOrderId, PlanningMethod, PlanningResult, PlanningSnapshot,
-    PoolNodeKey, ReqId, Requirement, SafetyStockPolicy, SourceType, SupplyOccurrence, SupplyRef,
+    BomComponentLine, CompactPlanningResult, DemandRef, EnabledSupply, ExtKey, ItemPlanningPolicy,
+    ItemSource, LotSizingRule, PlanError, PlannedOrderId, PlanningMethod, PlanningResult,
+    PlanningSnapshot, PoolNodeKey, ReqId, Requirement, SafetyStockPolicy, SourceType,
+    SupplyOccurrence, SupplyRef,
+    compact::Row,
     error,
     graph::{self, SourcingGraph},
     pages::Pages,
@@ -43,7 +45,10 @@ struct PlanState<'a> {
     #[cfg(feature = "test-util")]
     cutoffs: Option<&'a mut BTreeMap<ReqId, NaiveDate>>,
     retained_orders: BTreeSet<EnabledSupply>,
+    // Only requirements are local to the active pool. The other ledgers grow
+    // in visit order across pools.
     result: PlanningResult,
+    completed: Pages<Row<'a>>,
     requirement_keys: Pages<Lineage<'a>>,
     rows: PlanRows,
 }
@@ -184,7 +189,7 @@ pub(crate) fn run<'a>(
     snapshot: &'a PlanningSnapshot,
     graph: &SourcingGraph,
     calendars: &CalendarIndex<'_>,
-) -> Result<(PlanningResult, ProjectionInputs<'a>), PlanError> {
+) -> Result<(CompactPlanningResult<'a>, ProjectionInputs<'a>), PlanError> {
     net_pools(
         snapshot,
         graph,
@@ -212,7 +217,7 @@ fn net_pools<'a>(
     graph: &SourcingGraph,
     calendars: &CalendarIndex<'_>,
     mut plan: PlanState<'a>,
-) -> Result<(PlanningResult, ProjectionInputs<'a>), PlanError> {
+) -> Result<(CompactPlanningResult<'a>, ProjectionInputs<'a>), PlanError> {
     let catalog = Catalog::new(snapshot);
     let mut safety_floors = Vec::new();
     let mut receipts = Vec::new();
@@ -310,7 +315,7 @@ fn net_pools<'a>(
                     policy: policy.safety_stock_policy,
                     safety_stock_qty: policy.safety_stock_qty,
                     protected_qty: protected_qty(policy)?,
-                    requirements: requirements.clone(),
+                    requirements: plan.completed.len()..plan.requirement_keys.len(),
                     unassigned: pool
                         .queue
                         .iter()
@@ -340,6 +345,15 @@ fn net_pools<'a>(
                 &mut plan.result.actions,
                 &mut receipts,
             );
+            drop(pool);
+            let rows = std::mem::take(&mut plan.result.requirements);
+            if let Some(first) = rows.first() {
+                let node = std::sync::Arc::new(first.node.clone());
+                for row in rows {
+                    let key = &plan.requirement_keys[row.id.slot()];
+                    plan.completed.push(Row::new(row, node.clone(), key));
+                }
+            }
         }
         Ok(())
     };
@@ -362,7 +376,14 @@ fn net_pools<'a>(
         });
     }
     Ok((
-        plan.result,
+        CompactPlanningResult {
+            requirements: plan.completed,
+            planned_orders: plan.result.planned_orders,
+            peggings: plan.result.peggings,
+            actions: plan.result.actions,
+            planned_order_loads: plan.result.planned_order_loads,
+            capacity_loads: plan.result.capacity_loads,
+        },
         ProjectionInputs {
             requirement_keys: plan.requirement_keys,
             safety_floors,
@@ -401,10 +422,11 @@ impl<'a> PlanState<'a> {
             cutoffs: None,
             retained_orders,
             requirement_keys: Pages::new(),
+            completed: Pages::new(),
             result: PlanningResult {
                 planned_order_loads: Vec::new(),
                 capacity_loads: Vec::new(),
-                requirements: Vec::with_capacity(snapshot.demands.len().min(remaining)),
+                requirements: Vec::new(),
                 peggings: Vec::with_capacity(snapshot.hard_allocations.len()),
                 planned_orders: Vec::new(),
                 actions: Vec::new(),
@@ -460,7 +482,9 @@ impl<'a> PlanState<'a> {
         pool_id: &ExtKey,
     ) -> Result<Range<usize>, PlanError> {
         Self::prepare_demands(self.snapshot_date, self.calc_horizon_date, pool, policy)?;
-        let first = self.result.requirements.len();
+        self.result
+            .requirements
+            .reserve(pool.demands.len().min(self.rows.remaining));
         for pending in std::mem::take(&mut pool.demands) {
             // Components and dispatches already reserved their rows at explosion.
             if self.rows.limit.is_some() && pending.snapshot().is_some() {
@@ -486,7 +510,7 @@ impl<'a> PlanState<'a> {
                     demand_pool_id: pool_id.clone(),
                 },
             );
-            let row = &self.result.requirements[id.slot()];
+            let row = &self.result.requirements[id.slot() - self.completed.len()];
             if row.need_date > self.calc_horizon_date
                 && row
                     .enables_supply
@@ -496,7 +520,7 @@ impl<'a> PlanState<'a> {
                 pool.future_inputs.insert(id);
             }
         }
-        let requirements = first..self.result.requirements.len();
+        let requirements = 0..self.result.requirements.len();
         if !policy.phantom {
             hard::pre_match(
                 pool,
@@ -524,7 +548,8 @@ impl<'a> PlanState<'a> {
         let id = self.rows.next_requirement;
         self.rows.next_requirement.0 += 1;
         assert!(
-            id.slot() == self.result.requirements.len() && id.slot() == self.requirement_keys.len(),
+            id.slot() == self.completed.len() + self.result.requirements.len()
+                && id.slot() == self.requirement_keys.len(),
             "requirement {id:?} and its business key must be appended together in sequence"
         );
         self.requirement_keys.push(pending.key);
@@ -557,17 +582,17 @@ impl<'a> PlanState<'a> {
             return;
         }
         let ids: BTreeMap<_, _> = self
-            .result
-            .requirements
+            .completed
             .iter()
-            .filter(|r| is_snapshot_requirement(&r.demand, r.parent_requirement_id))
-            .map(|r| (r.demand.clone(), r.id))
+            .enumerate()
+            .filter_map(|(i, row)| {
+                let d = row.details()?;
+                is_snapshot_requirement(&d.demand, d.parent).then(|| (d.demand.clone(), i))
+            })
             .collect();
-        for requirement in &mut self.result.requirements {
-            if is_snapshot_requirement(&requirement.demand, requirement.parent_requirement_id)
-                && let Some(parent) = parents.get(&requirement.demand)
-            {
-                requirement.parent_requirement_id = ids.get(*parent).copied();
+        for (child, parent) in parents {
+            if let (Some(child), Some(&parent)) = (ids.get(child), ids.get(parent)) {
+                self.completed[*child].set_parent(ReqId::from_slot(parent));
             }
         }
     }
@@ -594,7 +619,7 @@ mod tests {
             &graph::build(snapshot)?,
             &CalendarIndex::new(snapshot)?,
         )
-        .map(|(result, _)| result)
+        .map(|(result, _)| result.into_owned())
     }
 
     fn grouped(snapshot: &PlanningSnapshot) -> Result<state::PendingNodes<'_>, PlanError> {

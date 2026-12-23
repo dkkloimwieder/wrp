@@ -26,6 +26,14 @@ fn ledger_slot(id: u64) -> usize {
 }
 
 impl ReqId {
+    #[expect(
+        clippy::expect_used,
+        reason = "the ledger only contains IDs assigned by netting"
+    )]
+    pub(crate) fn from_slot(slot: usize) -> Self {
+        Self(u64::try_from(slot).expect("requirement positions must fit the ID sequence") + 1)
+    }
+
     pub(crate) fn slot(self) -> usize {
         ledger_slot(self.0)
     }

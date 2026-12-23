@@ -27,6 +27,22 @@ impl<T> Pages<T> {
         self.pages[self.len / PAGE].push(row);
         self.len += 1;
     }
+
+    #[cfg(feature = "test-util")]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.pages
+            .iter()
+            .map(|p| p.capacity() * size_of::<T>())
+            .sum()
+    }
+
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &T> {
+        (0..self.len).map(|i| &self[i])
+    }
+
+    pub(crate) fn into_rows(self) -> impl Iterator<Item = T> {
+        self.pages.into_iter().flatten()
+    }
 }
 
 impl<T> std::ops::Index<usize> for Pages<T> {
@@ -34,5 +50,11 @@ impl<T> std::ops::Index<usize> for Pages<T> {
 
     fn index(&self, i: usize) -> &T {
         &self.pages[i / PAGE][i % PAGE]
+    }
+}
+
+impl<T> std::ops::IndexMut<usize> for Pages<T> {
+    fn index_mut(&mut self, i: usize) -> &mut T {
+        &mut self.pages[i / PAGE][i % PAGE]
     }
 }

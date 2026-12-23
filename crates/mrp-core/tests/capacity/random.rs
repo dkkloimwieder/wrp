@@ -510,7 +510,12 @@ fn add_plan_digests(
     let capacity = snapshot.capacity.take();
     for (digest, mode) in digests.iter_mut().zip([None, capacity]) {
         snapshot.capacity = mode;
-        for byte in serde_json::to_vec(&plan(&snapshot)?)? {
+        let json = serde_json::to_vec(&plan(&snapshot)?)?;
+        assert_eq!(
+            serde_json::to_vec(&mrp_core::plan_compact(&snapshot)?)?,
+            json
+        );
+        for byte in json {
             *digest = (*digest ^ u64::from(byte)).wrapping_mul(0x100000001b3);
         }
     }

@@ -640,9 +640,17 @@ async fn row_22_loads_and_delay_survive_one_row_batches(pool: PgPool) -> Result<
         .await?;
         assert!(statements > 1, "{table}");
     }
+    let owned = wamn_mrp::persist::load_run(&pool, run.run_id()).await?;
+    assert_eq!(owned, result);
+
+    let compact_run = admit(&pool, &simulation(options())).await?;
+    wamn_mrp::test_util::update_after_extract(&pool, &compact_run, &data).await?;
+    let compact = mrp_core::plan_compact(&data.snapshot)?;
+    let counts = wamn_mrp::test_util::persist_compact(&pool, &compact_run, compact).await?;
+    assert!(counts.planned_order_loads > 0 && counts.capacity_loads > 0);
     assert_eq!(
-        wamn_mrp::persist::load_run(&pool, run.run_id()).await?,
-        result
+        wamn_mrp::persist::load_run(&pool, compact_run.run_id()).await?,
+        owned
     );
     Ok(())
 }

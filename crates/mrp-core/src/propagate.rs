@@ -6,9 +6,9 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use crate::{
-    ActionMessage, ActionTarget, ActionType, EnabledSupply, ItemSource, OrderType, Pegging,
-    PlanError, PlannedOrder, PlanningResult, PlanningSnapshot, PoolNodeKey, ReqId, Requirement,
-    SourceType, SupplyOccurrence, SupplyRef, SupplyType, error, net, qty,
+    ActionMessage, ActionTarget, ActionType, CompactPlanningResult, EnabledSupply, ItemSource,
+    OrderType, Pegging, PlanError, PlannedOrder, PlanningSnapshot, PoolNodeKey, SourceType,
+    SupplyOccurrence, SupplyRef, SupplyType, error, net, qty,
     schedule::{CalendarIndex, add_gr_days, add_run_days},
 };
 
@@ -118,8 +118,7 @@ impl AssignmentIndex {
         })
     }
 
-    fn get(&self, id: ReqId) -> Option<Assignments<'_>> {
-        let i = id.slot();
+    fn get(&self, i: usize) -> Option<Assignments<'_>> {
         Some(Assignments {
             unassigned: self.unassigned[i]?,
             pegs: &self.indices[self.offsets[i]..self.offsets[i + 1]],
@@ -130,8 +129,8 @@ impl AssignmentIndex {
         clippy::expect_used,
         reason = "only stock requirements enter the graph"
     )]
-    fn stock(&self, id: ReqId) -> Assignments<'_> {
-        self.get(id)
+    fn stock(&self, i: usize) -> Assignments<'_> {
+        self.get(i)
             .expect("only stock requirements can consume supply")
     }
 }
@@ -163,7 +162,7 @@ enum Timing<'a> {
 
 struct Supply<'a> {
     timing: Timing<'a>,
-    inputs: Vec<&'a Requirement>,
+    inputs: Vec<usize>,
 }
 
 fn enabled_key(enabled: &EnabledSupply) -> SupplyRef {
@@ -195,7 +194,7 @@ struct Dependencies<'a> {
 )]
 fn index<'a>(
     snapshot: &'a PlanningSnapshot,
-    result: &'a PlanningResult,
+    result: &'a CompactPlanningResult,
     requirement_keys: crate::pages::Pages<net::Lineage<'_>>,
 ) -> Result<Dependencies<'a>, PlanError> {
     let sites: BTreeSet<_> = snapshot
@@ -254,7 +253,7 @@ fn index<'a>(
     }
 
     let mut expanded_phantoms = Vec::with_capacity(result.requirements.len());
-    for row in &result.requirements {
+    for (position, row) in result.requirements.iter().enumerate() {
         let policy = policies[&(&row.node.item_id, &row.node.site_location_id)];
         let expanded = policy.phantom && !policy.requires_engineering_def;
         expanded_phantoms.push(expanded);
@@ -262,11 +261,11 @@ fn index<'a>(
             // Only the expanded leaves consume supply. They retain enables_supply.
             continue;
         }
-        if let Some(enabled) = &row.enables_supply
-            && let Some(i) = index.slot(&enabled_key(enabled))
+        if let Some(enabled) = row.enabled()
+            && let Some(i) = index.slot(&enabled_key(&enabled))
         {
             // An in-scope dispatch can enable an out-of-scope transfer.
-            supplies[i].inputs.push(row);
+            supplies[i].inputs.push(position);
         }
     }
 
@@ -275,7 +274,7 @@ fn index<'a>(
     for supply in &mut supplies {
         supply
             .inputs
-            .sort_by(|a, b| requirement_keys[a.id.slot()].compare(&requirement_keys[b.id.slot()]));
+            .sort_by(|&a, &b| requirement_keys[a].compare(&requirement_keys[b]));
     }
 
     drop(requirement_keys);
@@ -300,7 +299,7 @@ pub(crate) fn run(
     snapshot: &PlanningSnapshot,
     calendars: &CalendarIndex<'_>,
     inputs: net::ProjectionInputs<'_>,
-    result: &mut PlanningResult,
+    result: &mut CompactPlanningResult,
 ) -> Result<(), PlanError> {
     let dependencies = index(snapshot, result, inputs.requirement_keys)?;
 
@@ -308,7 +307,7 @@ pub(crate) fn run(
         &dependencies.index,
         &dependencies.supplies,
         &dependencies.assignments,
-        &result.peggings,
+        result,
         snapshot.snapshot_date,
         calendars,
     )?;
@@ -327,8 +326,8 @@ pub(crate) fn run(
     for order in &mut result.planned_orders {
         order.projected_available_date = dates[&SupplyRef::Planned(order.id)].date();
     }
-    for row in &result.requirements {
-        let Some(input) = assignments.get(row.id) else {
+    for (position, row) in result.requirements.iter().enumerate() {
+        let Some(input) = assignments.get(position) else {
             continue;
         };
         for &i in input.pegs {
@@ -356,10 +355,11 @@ fn walk<'a>(
     index: &'a SupplyIndex,
     supplies: &[Supply<'_>],
     assignments: &AssignmentIndex,
-    pegs: &[Pegging],
+    result: &CompactPlanningResult,
     snapshot_date: NaiveDate,
     calendars: &CalendarIndex<'_>,
 ) -> Result<(Dates<'a>, Vec<ActionMessage>), PlanError> {
+    let pegs = &result.peggings;
     enum Step {
         Visit(usize),
         Finish(usize),
@@ -394,7 +394,7 @@ fn walk<'a>(
                     let inputs = supplies[key]
                         .inputs
                         .iter()
-                        .flat_map(|row| assignments.stock(row.id).pegs);
+                        .flat_map(|&i| assignments.stock(i).pegs);
                     for &i in inputs.rev() {
                         let Some(child) = index.slot(&pegs[i].supply) else {
                             continue;
@@ -416,10 +416,10 @@ fn walk<'a>(
                         continue;
                     }
                     let supply = &supplies[key];
-                    let inputs = supply.inputs.iter().map(|row| {
+                    let inputs = supply.inputs.iter().map(|&i| {
                         (
-                            row.need_date,
-                            assignments.stock(row.id).coverage(pegs, &dates),
+                            result.requirements[i].need_date,
+                            assignments.stock(i).coverage(pegs, &dates),
                         )
                     });
                     let projected = supply.timing.project(inputs, snapshot_date, calendars)?;

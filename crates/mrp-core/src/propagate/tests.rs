@@ -15,7 +15,7 @@ fn project(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
     let calendars = CalendarIndex::new(snapshot)?;
     let (mut result, inputs) = net::run(snapshot, &graph::build(snapshot)?, &calendars)?;
     super::run(snapshot, &calendars, inputs, &mut result)?;
-    Ok(result)
+    Ok(result.into_owned())
 }
 
 fn requirement<'a>(result: &'a PlanningResult, demand: &DemandRef) -> &'a Requirement {
@@ -1066,10 +1066,10 @@ fn interleaved_assignments_keep_ledger_order_across_empty_and_phantom_rows() -> 
         vec![Some(2.into()), None, Some(5.into()), Some(4.into())],
         &pegs,
     )?;
-    assert_eq!(assignments.stock(ReqId(1)).pegs, [0, 2]);
-    assert!(assignments.get(ReqId(2)).is_none());
-    assert!(assignments.stock(ReqId(3)).pegs.is_empty());
-    let last = assignments.stock(ReqId(4));
+    assert_eq!(assignments.stock(0).pegs, [0, 2]);
+    assert!(assignments.get(1).is_none());
+    assert!(assignments.stock(2).pegs.is_empty());
+    let last = assignments.stock(3);
     assert_eq!(last.pegs, [1, 3, 4]);
     assert_eq!(last.unassigned, 1.into());
     Ok(())

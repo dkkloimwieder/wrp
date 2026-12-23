@@ -43,7 +43,26 @@ pub fn plan_with_stages(
     snapshot: &PlanningSnapshot,
     finished: impl FnMut(&str),
 ) -> Result<PlanningResult, crate::PlanError> {
+    Ok(crate::plan_stages(snapshot, finished)?.into_owned())
+}
+
+/// Runs the compact planner with the same timing hooks as [plan_with_stages].
+///
+/// # Errors
+/// Returns the same errors as [crate::plan].
+pub fn plan_compact_with_stages(
+    snapshot: &PlanningSnapshot,
+    finished: impl FnMut(&str),
+) -> Result<crate::CompactPlanningResult<'_>, crate::PlanError> {
     crate::plan_stages(snapshot, finished)
+}
+
+/// Returns the inline requirement size and total reserved page bytes.
+pub fn requirement_storage(result: &crate::CompactPlanningResult<'_>) -> (usize, usize) {
+    (
+        size_of::<crate::compact::Row>(),
+        result.requirements.allocated_bytes(),
+    )
 }
 
 /// Returns Day 0 plus the signed number of calendar days.

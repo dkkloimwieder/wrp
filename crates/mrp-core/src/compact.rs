@@ -1,0 +1,294 @@
+//! Ordered output for persistence and streaming serialization.
+
+use std::{borrow::Cow, num::NonZeroU64, sync::Arc};
+
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
+use serde::{Serialize, Serializer};
+
+use crate::{
+    ActionMessage, CapacityLoad, DemandRef, EnabledSupply, ExtKey, Pegging, PlannedOrder,
+    PlannedOrderId, PlannedOrderLoad, PlanningResult, PoolNodeKey, ReqId, Requirement,
+    net::Lineage, pages::Pages,
+};
+
+/// Ordered plan borrowing component keys from its snapshot.
+///
+/// Serializes in the same order as [PlanningResult].
+#[derive(Debug, Serialize)]
+pub struct CompactPlanningResult<'a> {
+    pub(crate) planned_orders: Vec<PlannedOrder>,
+    #[serde(serialize_with = "serialize_requirements")]
+    pub(crate) requirements: Pages<Row<'a>>,
+    pub(crate) peggings: Vec<Pegging>,
+    pub(crate) actions: Vec<ActionMessage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) planned_order_loads: Vec<PlannedOrderLoad>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) capacity_loads: Vec<CapacityLoad>,
+}
+
+fn serialize_requirements<S: Serializer>(
+    rows: &Pages<Row<'_>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(rows.iter().enumerate().map(|(i, row)| row.view(i)))
+}
+
+impl CompactPlanningResult<'_> {
+    /// Planned lots in ID order.
+    pub fn planned_orders(&self) -> &[PlannedOrder] {
+        &self.planned_orders
+    }
+    /// Original and derived needs in ID order.
+    pub fn requirements(&self) -> impl ExactSizeIterator<Item = RequirementView<'_>> {
+        self.requirements
+            .iter()
+            .enumerate()
+            .map(|(i, row)| row.view(i))
+    }
+    /// Returns the requirement at a zero-based position.
+    ///
+    /// # Panics
+    /// Panics if the position is outside the requirement ledger.
+    pub fn requirement_at(&self, position: usize) -> RequirementView<'_> {
+        self.requirements[position].view(position)
+    }
+    /// Assignments in matching order.
+    pub fn peggings(&self) -> &[Pegging] {
+        &self.peggings
+    }
+    /// Messages in planner order.
+    pub fn actions(&self) -> &[ActionMessage] {
+        &self.actions
+    }
+    /// Seconds booked by planned order, operation and day.
+    pub fn planned_order_loads(&self) -> &[PlannedOrderLoad] {
+        &self.planned_order_loads
+    }
+    /// Work center loads by day.
+    pub fn capacity_loads(&self) -> &[CapacityLoad] {
+        &self.capacity_loads
+    }
+
+    /// Releases the planned orders after their last batch has been written.
+    pub fn release_planned_orders(&mut self) {
+        self.planned_orders = Vec::new();
+    }
+
+    /// Releases the planned order loads after their last batch has been written.
+    pub fn release_planned_order_loads(&mut self) {
+        self.planned_order_loads = Vec::new();
+    }
+
+    /// Releases the capacity loads after their last batch has been written.
+    pub fn release_capacity_loads(&mut self) {
+        self.capacity_loads = Vec::new();
+    }
+
+    /// Releases the requirement pages after their last batch has been written.
+    pub fn release_requirements(&mut self) {
+        self.requirements = Pages::new();
+    }
+
+    /// Releases the pegs after their last batch has been written.
+    pub fn release_peggings(&mut self) {
+        self.peggings = Vec::new();
+    }
+
+    /// Materializes the result returned by [crate::plan].
+    pub fn into_owned(self) -> PlanningResult {
+        let mut requirements = Vec::with_capacity(self.requirements.len());
+        for (i, row) in self.requirements.into_rows().enumerate() {
+            let r = row.view(i);
+            requirements.push(Requirement {
+                id: r.id,
+                node: r.node.clone(),
+                demand: r.demand.into_owned(),
+                bom_operation_line_id: r.bom_operation_line_id.cloned(),
+                enables_supply: r.enables_supply.map(Cow::into_owned),
+                parent_requirement_id: r.parent_requirement_id,
+                need_date: r.need_date,
+                required_qty: r.required_qty,
+                covered_on_time_qty: r.covered_on_time_qty,
+                covered_late_qty: r.covered_late_qty,
+                uncovered_qty: r.uncovered_qty,
+                projected_coverage_date: r.projected_coverage_date,
+                at_risk: r.at_risk,
+            });
+        }
+        PlanningResult {
+            planned_orders: self.planned_orders,
+            requirements,
+            peggings: self.peggings,
+            actions: self.actions,
+            planned_order_loads: self.planned_order_loads,
+            capacity_loads: self.capacity_loads,
+        }
+    }
+}
+
+// A planned input's order and optional line determine both typed references.
+// Only snapshot demands and phantom paths can have a requirement parent.
+#[derive(Debug)]
+enum Origin<'a> {
+    Planned(NonZeroU64, Option<&'a ExtKey>),
+    Other(Box<Details>),
+}
+
+#[derive(Debug)]
+pub(crate) struct Details {
+    pub(crate) demand: DemandRef,
+    line: Option<ExtKey>,
+    enabled: Option<EnabledSupply>,
+    pub(crate) parent: Option<ReqId>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Row<'a> {
+    pub(crate) node: Arc<PoolNodeKey>,
+    origin: Origin<'a>,
+    pub(crate) need_date: NaiveDate,
+    pub(crate) required_qty: Decimal,
+    pub(crate) covered_on_time_qty: Decimal,
+    pub(crate) covered_late_qty: Decimal,
+    pub(crate) uncovered_qty: Decimal,
+    pub(crate) projected_coverage_date: Option<NaiveDate>,
+    pub(crate) at_risk: bool,
+}
+
+const _: () = assert!(size_of::<Row>() <= 104);
+
+impl<'a> Row<'a> {
+    pub(crate) fn new(r: Requirement, node: Arc<PoolNodeKey>, key: &Lineage<'a>) -> Self {
+        let origin = match key {
+            Lineage::Planned(id, line) => {
+                Origin::Planned(*id, line.map(|l| &l.bom_operation_line_id))
+            }
+            Lineage::Text(_) => Origin::Other(Box::new(Details {
+                demand: r.demand,
+                line: r.bom_operation_line_id,
+                enabled: r.enables_supply,
+                parent: r.parent_requirement_id,
+            })),
+        };
+        Self {
+            node,
+            origin,
+            need_date: r.need_date,
+            required_qty: r.required_qty,
+            covered_on_time_qty: r.covered_on_time_qty,
+            covered_late_qty: r.covered_late_qty,
+            uncovered_qty: r.uncovered_qty,
+            projected_coverage_date: r.projected_coverage_date,
+            at_risk: r.at_risk,
+        }
+    }
+
+    pub(crate) fn details(&self) -> Option<&Details> {
+        match &self.origin {
+            Origin::Other(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_parent(&mut self, parent: ReqId) {
+        if let Origin::Other(d) = &mut self.origin {
+            d.parent = Some(parent);
+        }
+    }
+
+    pub(crate) fn parent(&self) -> Option<ReqId> {
+        self.details().and_then(|d| d.parent)
+    }
+
+    pub(crate) fn enabled(&self) -> Option<Cow<'_, EnabledSupply>> {
+        match &self.origin {
+            Origin::Planned(id, _) => Some(Cow::Owned(EnabledSupply::PlannedOrder(
+                PlannedOrderId(id.get()),
+            ))),
+            Origin::Other(d) => d.enabled.as_ref().map(Cow::Borrowed),
+        }
+    }
+
+    fn view(&self, position: usize) -> RequirementView<'_> {
+        let (demand, line) = match &self.origin {
+            Origin::Planned(id, line) => {
+                let id = PlannedOrderId(id.get());
+                let demand = if line.is_some() {
+                    DemandRef::PlannedWorkOrder(id)
+                } else {
+                    DemandRef::PlannedTransferOrder(id)
+                };
+                (Cow::Owned(demand), *line)
+            }
+            Origin::Other(d) => (Cow::Borrowed(&d.demand), d.line.as_ref()),
+        };
+        RequirementView {
+            id: ReqId::from_slot(position),
+            node: &self.node,
+            demand,
+            bom_operation_line_id: line,
+            enables_supply: self.enabled(),
+            parent_requirement_id: self.parent(),
+            need_date: self.need_date,
+            required_qty: self.required_qty,
+            covered_on_time_qty: self.covered_on_time_qty,
+            covered_late_qty: self.covered_late_qty,
+            uncovered_qty: self.uncovered_qty,
+            projected_coverage_date: self.projected_coverage_date,
+            at_risk: self.at_risk,
+        }
+    }
+}
+
+/// A requirement borrowing the external keys of either result representation.
+#[derive(Debug, Serialize)]
+pub struct RequirementView<'a> {
+    /// Run-local key referenced by pegs, children and actions.
+    pub id: ReqId,
+    /// Item, consuming site and ownership pool.
+    pub node: &'a PoolNodeKey,
+    /// Demand type and external or planned order key.
+    pub demand: Cow<'a, DemandRef>,
+    /// BOM input line retained for lineage and firming.
+    pub bom_operation_line_id: Option<&'a ExtKey>,
+    /// Supply type and key dependent on this need, if any.
+    pub enables_supply: Option<Cow<'a, EnabledSupply>>,
+    /// Parent need retained through expansion.
+    pub parent_requirement_id: Option<ReqId>,
+    /// Date by which the item must be usable.
+    pub need_date: NaiveDate,
+    /// Total required quantity in family base units.
+    pub required_qty: Decimal,
+    /// Quantity covered by known supply on or before need.
+    pub covered_on_time_qty: Decimal,
+    /// Quantity covered by known supply after need.
+    pub covered_late_qty: Decimal,
+    /// Unassigned quantity plus all uncertain assignments.
+    pub uncovered_qty: Decimal,
+    /// Full coverage date, unknown when any quantity remains uncovered.
+    pub projected_coverage_date: Option<NaiveDate>,
+    /// Whether this need is at risk of missing its date.
+    pub at_risk: bool,
+}
+
+impl<'a> From<&'a Requirement> for RequirementView<'a> {
+    fn from(r: &'a Requirement) -> Self {
+        Self {
+            id: r.id,
+            node: &r.node,
+            demand: Cow::Borrowed(&r.demand),
+            bom_operation_line_id: r.bom_operation_line_id.as_ref(),
+            enables_supply: r.enables_supply.as_ref().map(Cow::Borrowed),
+            parent_requirement_id: r.parent_requirement_id,
+            need_date: r.need_date,
+            required_qty: r.required_qty,
+            covered_on_time_qty: r.covered_on_time_qty,
+            covered_late_qty: r.covered_late_qty,
+            uncovered_qty: r.uncovered_qty,
+            projected_coverage_date: r.projected_coverage_date,
+            at_risk: r.at_risk,
+        }
+    }
+}

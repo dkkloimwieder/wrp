@@ -7,7 +7,7 @@ use rust_decimal::Decimal;
 
 use super::{AssignmentIndex, Dates};
 use crate::{
-    ActionMessage, ActionTarget, ActionType, PeggingType, PlanError, PlanningResult,
+    ActionMessage, ActionTarget, ActionType, CompactPlanningResult, PeggingType, PlanError,
     PlanningSnapshot, SafetyStockPolicy, SupplyRef, net::SafetyFloor, qty,
 };
 
@@ -26,7 +26,7 @@ pub(super) fn report<'a>(
     snapshot: &PlanningSnapshot,
     dates: &Dates,
     assignments: &AssignmentIndex,
-    result: &mut PlanningResult,
+    result: &mut CompactPlanningResult,
 ) -> Result<Margin<'a>, PlanError> {
     let snapshot_date = snapshot.snapshot_date;
     let mut changes = BTreeMap::from([(snapshot_date, Decimal::ZERO)]);
@@ -57,8 +57,9 @@ pub(super) fn report<'a>(
     }
     // The balances contain only leftovers. Add each soft peg for just the
     // interval when it was free. Hard reservations never enter the balance.
-    for row in &result.requirements[floor.requirements.clone()] {
-        for &i in assignments.stock(row.id).pegs {
+    for position in floor.requirements.clone() {
+        let row = &result.requirements[position];
+        for &i in assignments.stock(position).pegs {
             let peg = &result.peggings[i];
             if peg.pegging_type == PeggingType::Hard || peg.supply_uncertain {
                 continue;

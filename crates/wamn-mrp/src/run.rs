@@ -3,12 +3,12 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter};
 
-use mrp_core::{RunStatus, plan};
+use mrp_core::{RunStatus, plan_compact};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::control::{self, PublishOutcome, RunHandle};
-use crate::persist::persist;
+use crate::persist::{Plan, persist};
 use crate::{Error, Extracted, PersistSummary, RunOptions, RunType, error, extract, snapshot_file};
 
 /// Committed outcome of a complete planning run.
@@ -107,10 +107,10 @@ async fn run_admitted(pool: &PgPool, handle: &mut RunHandle) -> Result<RunOutcom
         .capacity
         .as_ref()
         .map(|c| c.capacity_buffer_days);
-    let result = plan(&extracted.snapshot)?;
+    let result = plan_compact(&extracted.snapshot)?;
     let plan_capacity = extracted.snapshot.capacity.is_some();
+    let counts = persist(pool, handle, Plan::Compact(result)).await?;
     drop(extracted.snapshot);
-    let counts = persist(pool, handle, std::borrow::Cow::Owned(result)).await?;
     let status = match handle.options().run_type {
         RunType::Authoritative => match control::publish(pool, handle).await? {
             PublishOutcome::Published => RunStatus::Published,

@@ -321,7 +321,18 @@ async fn two_sites_preserve_coverage_planned_orders_and_every_link(pool: PgPool)
 async fn simulations_reproduce_the_same_plan_with_disjoint_v7_ids(pool: PgPool) -> TestResult {
     two_sites(&pool).await?;
     let (a, first) = round_trip(&pool).await?;
-    let (b, second) = round_trip(&pool).await?;
+    // Exercise the production compact writer against the owned test path.
+    let b = wamn_mrp::run(
+        &pool,
+        &RunOptions {
+            extract: ExtractOptions::new(snapshot_at()),
+            run_type: RunType::Simulation,
+            snapshot_uri: None,
+        },
+    )
+    .await?
+    .run_id;
+    let second = load_run(&pool, b).await?;
     assert_eq!(first, second);
     let mut ids = BTreeSet::new();
     for run in [a, b] {
