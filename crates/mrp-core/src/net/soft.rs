@@ -69,16 +69,45 @@ impl Routes<'_> {
         )
     }
 
+    // Only reject an unavoidable count. Source selection and a shorter POQ
+    // window can discard larger trials, and neither spends any rows.
+    fn check_split(
+        &self,
+        rows: &PlanRows,
+        sources: &[&ItemSource],
+        target: Decimal,
+    ) -> Result<(), PlanError> {
+        let Some(limit) = rows.limit else {
+            return Ok(());
+        };
+        let fixed = if self.policy.lot_sizing_rule == LotSizingRule::Foq {
+            self.policy.fixed_order_qty.ok_or_else(|| {
+                error::internal_invariant("validated FOQ policy must have a fixed quantity")
+            })?
+        } else {
+            target
+        };
+        for source in sources {
+            let bounds = self.by_id[&source.id].bounds;
+            if bounds.size(target, fixed)?.count() <= rows.remaining {
+                return Ok(());
+            }
+        }
+        Err(error::plan_row_limit_exceeded(limit))
+    }
+
     fn on(
         &self,
         trigger: &Trigger<'_>,
         pool: &PoolState<'_>,
         booked: &Bookings,
+        rows: &PlanRows,
     ) -> Result<(&ItemSource, ScheduledLots), PlanError> {
         let (day, mut sources) = self.for_schedule(trigger.day);
         if let Some(last) = trigger.last_choice {
             sources.retain(|source| source.valid_on(last));
         }
+        self.check_split(rows, &sources, trigger.target)?;
         let schedule = |route: &Replenishment<'_>, quantities, direct_demand| {
             route.schedule_lots(trigger.trigger_type, direct_demand, day, quantities, booked)
         };
@@ -485,6 +514,10 @@ impl Routes<'_> {
             quantity = total;
             end += 1;
         }
+        // With no pending supply the cutoff cannot reduce this shortage.
+        if pool.queue.is_empty() && pool.beyond_horizon.is_empty() {
+            self.check_split(&plan.rows, &sources, quantity)?;
+        }
         let cutoff = self.earliest(
             TriggerType::MrpShortage,
             direct_demand,
@@ -504,7 +537,8 @@ impl Routes<'_> {
             );
         }
         let members = rows.start..rows.start + end;
-        let target = consume_group(plan, pool, members.clone(), SupplyPass::Through(running))?;
+        let target =
+            self.consume_group(plan, pool, members.clone(), SupplyPass::Through(running))?;
         if target.is_zero() {
             return Ok(());
         }
@@ -535,44 +569,54 @@ impl Routes<'_> {
         for order in &result.planned_orders[before..] {
             pool.running_cutoff = pool.running_cutoff.max(Some(order.available_date));
         }
-        if !consume_group(plan, pool, members, SupplyPass::NewLots(first_lot))?.is_zero() {
+        if !self
+            .consume_group(plan, pool, members, SupplyPass::NewLots(first_lot))?
+            .is_zero()
+        {
             return Err(error::internal_invariant(
                 "the new lots must cover the group",
             ));
         }
         Ok(())
     }
-}
 
-fn consume_group(
-    plan: &mut PlanState<'_>,
-    pool: &mut PoolState<'_>,
-    members: Range<usize>,
-    pass: SupplyPass<'_>,
-) -> Result<Decimal, PlanError> {
-    let mut target = Decimal::ZERO;
-    // Keep the first unconsumed lot between members. Older receipts stay in place.
-    let mut cursor = 0;
-    for requirement in &plan.result.requirements[members] {
-        let mut need = Need {
-            requirement,
-            open: pool.open_qty[&requirement.id],
-            pegs: &mut plan.result.peggings,
-            retained_orders: &mut plan.retained_orders,
-        };
-        if let SupplyPass::Through(day) = pass {
-            need.consume(pool, SupplyPass::Through(day.max(requirement.need_date)))?;
-            if !need.open.is_zero() && day > plan.calc_horizon_date {
-                need.consume(pool, SupplyPass::Beyond(day))?;
+    fn consume_group(
+        &self,
+        plan: &mut PlanState<'_>,
+        pool: &mut PoolState<'_>,
+        members: Range<usize>,
+        pass: SupplyPass<'_>,
+    ) -> Result<Decimal, PlanError> {
+        let mut target = Decimal::ZERO;
+        // Keep the first unconsumed lot between members. Older receipts stay in place.
+        let mut cursor = 0;
+        for requirement in &plan.result.requirements[members] {
+            let mut need = Need {
+                requirement,
+                open: pool.open_qty[&requirement.id],
+                pegs: &mut plan.result.peggings,
+                retained_orders: &mut plan.retained_orders,
+            };
+            if let SupplyPass::Through(day) = pass {
+                let through = day.max(requirement.need_date);
+                need.consume(pool, SupplyPass::Through(through))?;
+                let distant = if self.snapshot.capacity.is_some() {
+                    through
+                } else {
+                    day
+                };
+                if !need.open.is_zero() && distant > plan.calc_horizon_date {
+                    need.consume(pool, SupplyPass::Beyond(distant))?;
+                }
+            } else {
+                need.consume_from(pool, pass, &mut cursor)?;
             }
-        } else {
-            need.consume_from(pool, pass, &mut cursor)?;
+            pool.open_qty.insert(requirement.id, need.open);
+            target = qty::checked_add(target, need.open)?;
         }
-        pool.open_qty.insert(requirement.id, need.open);
-        target = qty::checked_add(target, need.open)?;
+        pool.remove_spent_lots(cursor);
+        Ok(target)
     }
-    pool.remove_spent_lots(cursor);
-    Ok(target)
 }
 
 // An empty list marks an unconditional check on the snapshot or a need date.
@@ -935,7 +979,7 @@ impl Routes<'_> {
         let mut refill_day = None;
         // A pending refill in the ordinary queue can be late even when
         // distant receipts are already available. Reduce the trial quantity
-        // by those receipts first, without counting them in the POQ skip.
+        // by those receipts first.
         let on_time = if self.snapshot.capacity.is_some() && day > plan.calc_horizon_date {
             pool.beyond_horizon
                 .partition_point(|key| pool.supplies[key].netting_date <= Some(day))
@@ -972,7 +1016,9 @@ impl Routes<'_> {
                 }
                 if distant {
                     pool.refill_receipt_date = pool.refill_receipt_date.max(balance.netting_date);
-                } else {
+                }
+                // POQ skips the whole prefix that already reduced the refill.
+                if !distant || self.snapshot.capacity.is_some() {
                     counted += 1;
                 }
                 // Skip expired stock in both the refill and the POQ lookahead.
@@ -1058,7 +1104,7 @@ impl Replenishment<'_> {
                         .is_some_and(|c| c.capacity_buffer_days > 0);
                 let mut deficit = trigger.target;
                 let mut peak = deficit;
-                let supply = pool.queue.iter().map(|key| &pool.supplies[key]);
+                let supply = pool.lookahead(self.snapshot.capacity.is_some());
                 let mut receipts = supply.clone().skip(trigger.counted).peekable();
                 // Stock counted toward a refill is still free for demand in consume.
                 let mut free = supply.map(|s| (s, s.remaining_qty)).peekable();
@@ -1156,7 +1202,7 @@ impl Routes<'_> {
         loads: &mut Vec<crate::PlannedOrderLoad>,
     ) -> Result<(), PlanError> {
         // A fence can move the release past expiry without changing the source.
-        let (source, lots) = self.on(&trigger, pool, booked)?;
+        let (source, lots) = self.on(&trigger, pool, booked, rows)?;
         // The selected trial already sized the split. Reserve its exact count
         // once, before creating orders, supplies or bookings.
         rows.reserve(lots.len())?;

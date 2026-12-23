@@ -16,6 +16,20 @@ pub struct LotBounds {
     multiple: Option<Decimal>,
 }
 
+/// Size of a split before allocating quantities or placing any lots.
+pub(crate) struct SplitSize {
+    minimum: Decimal,
+    total: Decimal,
+    batch_len: usize,
+    batches: usize,
+}
+
+impl SplitSize {
+    pub(crate) fn count(&self) -> usize {
+        self.batch_len.saturating_mul(self.batches)
+    }
+}
+
 /// Validates one source before netting, even if it will have no shortage.
 ///
 /// An [infeasible lot error](PlanError::is_infeasible_lot) identifies the source.
@@ -91,12 +105,7 @@ impl LotBounds {
         self.split_fixed(shortage, shortage)
     }
 
-    /// Repeat whole batches of the fixed quantity, including any surplus.
-    pub(crate) fn split_fixed(
-        &self,
-        shortage: Decimal,
-        fixed: Decimal,
-    ) -> Result<Vec<Decimal>, PlanError> {
+    pub(crate) fn size(&self, shortage: Decimal, fixed: Decimal) -> Result<SplitSize, PlanError> {
         if fixed <= Decimal::ZERO {
             return Err(error::internal_invariant(
                 "lot splitting requires a positive shortage",
@@ -106,17 +115,44 @@ impl LotBounds {
             None => fixed,
             Some(m) => ceil_to_multiple(fixed, m)?,
         };
-        let batch_len = match self.upper {
+        let count = match self.upper {
             Some(upper) => count_needed(fixed, upper)?,
-            None => 1,
+            None => Decimal::ONE,
         };
-        let minimum = checked_mul(Decimal::from(batch_len), self.lower)?;
+        // The quotient's scale is part of the serialized lot quantities.
+        let batch_len = usize::try_from(count).unwrap_or(usize::MAX);
+        let minimum = checked_mul(count, self.lower)?;
         let total = required.max(minimum);
-        let batches = count_needed(shortage, total)?;
-        let lot_count = batch_len.saturating_mul(batches);
+        let batches = if shortage <= total {
+            1
+        } else {
+            usize::try_from(count_needed(shortage, total)?).unwrap_or(usize::MAX)
+        };
+        Ok(SplitSize {
+            minimum,
+            total,
+            batch_len,
+            batches,
+        })
+    }
+
+    /// Repeat whole batches of the fixed quantity, including any surplus.
+    pub(crate) fn split_fixed(
+        &self,
+        shortage: Decimal,
+        fixed: Decimal,
+    ) -> Result<Vec<Decimal>, PlanError> {
+        let size = self.size(shortage, fixed)?;
+        let lot_count = size.count();
         if lot_count > MAX_LOTS_PER_SPLIT {
             return Err(error::lot_limit_exceeded(MAX_LOTS_PER_SPLIT, lot_count));
         }
+        let SplitSize {
+            minimum,
+            total,
+            batch_len,
+            batches,
+        } = size;
         let Some(upper) = self.upper else {
             return Ok(vec![total; lot_count]);
         };
@@ -144,16 +180,16 @@ impl LotBounds {
 
 // Divide only an exact multiple. Rounding the quotient directly can lose
 // the fraction that requires another lot. Unrepresentable counts exceed both guards.
-fn count_needed(quantity: Decimal, capacity: Decimal) -> Result<usize, PlanError> {
-    if quantity <= capacity {
-        return Ok(1);
-    }
+fn count_needed(quantity: Decimal, capacity: Decimal) -> Result<Decimal, PlanError> {
     let full = floor_to_multiple(quantity, capacity)?;
     let count = full
         .checked_div(capacity)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(usize::MAX);
-    Ok(count.saturating_add(usize::from(full < quantity)))
+        .ok_or_else(|| error::lot_limit_exceeded(MAX_LOTS_PER_SPLIT, usize::MAX))?;
+    if full < quantity {
+        checked_add(count, Decimal::ONE)
+    } else {
+        Ok(count)
+    }
 }
 
 #[cfg(test)]

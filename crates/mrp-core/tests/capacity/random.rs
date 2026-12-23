@@ -476,3 +476,35 @@ fn review_7_purchase_receipt_includes_processing() {
     assert_eq!(po.available_date, Some(day(9)));
     assert_eq!(po.gr_processing_days, 1);
 }
+
+// Generated in a detached worktree at 7303a42 by appending this test to
+// capacity/random.rs and running cargo test -p mrp-core --test capacity
+// default_plan_digests with zero expectations. Record the two actual values.
+// FNV-1a over consecutive compact JSON results in seed order, one digest per mode.
+#[test]
+fn default_plan_digests() {
+    let mut digests = [0xcbf29ce484222325_u64; 2];
+    for seed in 0..1000 {
+        let mut s = loaded(seed);
+        // Exercise fractional split quantities as well as whole-unit lots.
+        s.demands[0].quantity += Decimal::new(25, 2);
+        s.sources[1].min_order_qty = Decimal::new(15, 1);
+        s.sources[1].max_order_qty = Some(5.into());
+        assert!(
+            s.supplies
+                .iter()
+                .all(|r| r.available_date <= Some(s.calc_horizon_date))
+        );
+        let capacity = s.capacity.take();
+        for (digest, mode) in digests.iter_mut().zip([None, capacity]) {
+            s.capacity = mode;
+            for byte in serde_json::to_vec(&plan(&s).unwrap()).unwrap() {
+                *digest = (*digest ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+            }
+        }
+    }
+    assert_eq!(
+        digests,
+        [13_124_264_236_880_672_236, 2_599_810_992_284_212_451]
+    );
+}

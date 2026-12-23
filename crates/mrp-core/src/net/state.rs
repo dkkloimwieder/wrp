@@ -142,6 +142,32 @@ impl SupplyBalance<'_> {
 }
 
 impl<'a> PoolState<'a> {
+    // Planned lots in the ordinary queue can arrive after retained receipts.
+    // Merge by date for both POQ passes, taking ordinary supply first on ties.
+    pub(super) fn lookahead(
+        &self,
+        with_capacity: bool,
+    ) -> impl Iterator<Item = &SupplyBalance<'a>> + Clone {
+        let mut ordinary = self.queue.iter().map(|key| &self.supplies[key]).peekable();
+        let mut distant = self
+            .beyond_horizon
+            .iter()
+            .map(|key| &self.supplies[key])
+            .peekable();
+        std::iter::from_fn(move || {
+            if with_capacity
+                && let Some(next) = distant.peek()
+                && ordinary
+                    .peek()
+                    .is_none_or(|s| next.netting_date < s.netting_date)
+            {
+                distant.next()
+            } else {
+                ordinary.next()
+            }
+        })
+    }
+
     // Only a pass that skipped older receipts can leave empty lots in the queue.
     pub(super) fn remove_spent_lots(&mut self, cursor: usize) {
         if cursor > 0 {

@@ -145,3 +145,19 @@ fn a_discarded_trial_can_be_larger_than_the_remaining_plan() {
     assert_eq!(plan(&limited(&s, 2)).unwrap(), expected);
     exceeds(&s, 1);
 }
+
+#[test]
+fn capped_split_preserves_the_serialized_quantity_scale() {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("gear");
+    b.buy(&item, 1);
+    b.sale(&item, Decimal::new(925, 2), 7);
+    let mut s = b.build();
+    s.sources[0].min_order_qty = Decimal::new(15, 1);
+    s.sources[0].max_order_qty = Some(5.into());
+    let result = plan(&s).unwrap();
+    assert_eq!(
+        serde_json::to_string(&result.planned_orders[1].quantity).unwrap(),
+        r#""4.250""#
+    );
+}
