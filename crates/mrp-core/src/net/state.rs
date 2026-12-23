@@ -53,6 +53,8 @@ impl From<DemandOccurrence> for PendingDemand {
 /// One balance per supply, shared by hard matching and the soft supply queue.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct PoolState<'a> {
+    pub(super) demands_ready: bool,
+    pub(super) delays: Vec<crate::ActionMessage>,
     pub(super) demands: Vec<PendingDemand>,
     /// Unassigned quantities in requirement order, independent of dated coverage.
     pub(super) open_qty: BTreeMap<ReqId, Decimal>,

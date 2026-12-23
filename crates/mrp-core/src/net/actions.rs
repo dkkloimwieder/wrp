@@ -51,6 +51,7 @@ pub(super) fn run<'a>(
             });
         }
     }
+    actions.extend_from_slice(&pool.delays);
     // Propagation inserts this pool's receipt advice before its expiry messages.
     let after_actions = actions.len();
     for (key, balance) in &pool.supplies {

@@ -1,0 +1,371 @@
+use super::*;
+struct Generator(u64);
+impl Generator {
+    fn take(&mut self, bound: u16) -> i32 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let [a, b, ..] = self.0.to_be_bytes();
+        i32::from(u16::from_be_bytes([a, b]) % bound)
+    }
+}
+
+// Preserve the exact pre-placement inputs for test 1's recorded JSON checksum.
+pub(super) fn baseline(seed: u64) -> PlanningSnapshot {
+    let mut g = Generator(seed + 1);
+    let mut b = SnapshotBuilder::default();
+    let mut input = CapacityInput::default();
+    for name in ["W", "P"] {
+        let stations = 1 + g.take(3);
+        let hours = if g.take(2) == 0 { 8 } else { 16 };
+        let limit = if g.take(2) == 0 { 90 } else { 100 };
+        let mut c = center(hours, hours * H * i64::from(stations) * limit / 100);
+        c.number = name.to_owned();
+        c.dates.insert(day(g.take(10)), CapacityDay::default());
+        input.work_centers.insert(key(name), c);
+    }
+    let raw = b.item("raw");
+    b.buy(&raw, 2);
+    let part = b.item("part");
+    let a = b.item("A");
+    let other = b.item("B");
+    let mut leads = Vec::new();
+    for node in [&a, &other, &part] {
+        let rev = b.bom(node);
+        b.component(
+            &rev,
+            if node == &part { &raw } else { &part },
+            1 + g.take(2),
+        );
+        b.make(node, &rev, 1);
+        let mut steps = Vec::new();
+        let mut setup = 0;
+        let mut unit = 0;
+        for i in 0..1 + g.take(3) {
+            let wc = if g.take(2) == 0 { "W" } else { "P" };
+            let hour = 1 + g.take(4);
+            let rate = 1 + g.take(2);
+            setup += hour * 2;
+            unit += 2 / rate;
+            steps.push(CapacityOperation {
+                bom_operation_id: key(&format!("{}-{i}", node.item_id.0)),
+                work_center_id: key(wc),
+                setup_s: (i64::from(hour) * H).into(),
+                run_rate: rate.into(),
+            });
+        }
+        leads.push((setup, unit));
+        input.routes.insert(rev, steps);
+        b.free_stock(node, g.take(3));
+        for _ in 0..1 + g.take(3) {
+            b.sale(node, 1 + g.take(8), g.take(15));
+        }
+        if g.take(3) == 0 {
+            b.po(node, 1 + g.take(4), g.take(12));
+        }
+    }
+    let mut s = b.build();
+    s.calendars[0].workday_mask = 31;
+    for (i, (setup, unit)) in leads.into_iter().enumerate() {
+        let source = &mut s.sources[i + 1];
+        source.lead_time_fixed_days = Some(Decimal::from(setup) / Decimal::from(32));
+        source.lead_time_per_unit_days = Some(Decimal::from(unit) / Decimal::from(32));
+        source.max_order_qty = Some((1 + g.take(6)).into());
+        let policy = &mut s.policies[i + 1];
+        if g.take(4) == 0 {
+            policy.lot_sizing_rule = LotSizingRule::Poq;
+            policy.period_order_days = Some(4);
+        }
+        policy.safety_stock_qty = g.take(3).into();
+        policy.planning_time_fence_days = u32::from(g.take(2) != 0);
+        policy.gr_processing_days = u32::from(g.take(2) != 0);
+    }
+    s.capacity = Some(input);
+    s
+}
+
+use chrono::Datelike;
+use mrp_core::{EnabledSupply, SupplyType};
+fn offset(d: NaiveDate) -> i32 {
+    i32::try_from((d - day(0)).num_days())
+        .unwrap_or_else(|_| unreachable!("fixture date within i32 days"))
+}
+
+pub(super) fn convert(mut s: PlanningSnapshot, r: &PlanningResult, half: bool) -> PlanningSnapshot {
+    let mut b = SnapshotBuilder::default();
+    let mut stored = BTreeMap::new();
+    let mut selected = Vec::new();
+    for (i, o) in r.planned_orders.iter().enumerate() {
+        if half && i % 2 == 0 {
+            continue;
+        }
+        selected.push(o);
+        let receipt = offset(o.receipt_date);
+        match o.order_type {
+            OrderType::Work => {
+                let start = offset(o.release_date);
+                let days = (start..receipt)
+                    .filter(|d| {
+                        s.calendars[0].workday_mask
+                            & (1 << day(*d).weekday().num_days_from_monday())
+                            != 0
+                    })
+                    .count();
+                let job = b.work_order(
+                    &o.node,
+                    o.quantity,
+                    start,
+                    receipt,
+                    Some(
+                        u32::try_from(days)
+                            .unwrap_or_else(|_| unreachable!("fixture duration within u32 days")),
+                    ),
+                );
+                for req in &r.requirements {
+                    if req.enables_supply == Some(EnabledSupply::PlannedOrder(o.id)) {
+                        b.work_order_input(
+                            &job,
+                            &req.node,
+                            req.required_qty,
+                            offset(req.need_date),
+                        );
+                    }
+                }
+                for l in r
+                    .planned_order_loads
+                    .iter()
+                    .filter(|l| l.planned_order_id == o.id)
+                {
+                    stored
+                        .entry((o.id, &l.bom_operation_id))
+                        .or_insert_with(|| StoredOperation {
+                            work_center_id: l.work_center_id.clone(),
+                            days: BTreeMap::new(),
+                        })
+                        .days
+                        .insert(l.load_date, l.load_s);
+                }
+            }
+            OrderType::Purchase => {
+                b.po(&o.node, o.quantity, receipt);
+            }
+            OrderType::Transfer => unreachable!("no transfers in generated shop"),
+        }
+    }
+    let extra = b.build();
+    for (mut row, o) in extra.supplies.into_iter().zip(selected) {
+        if row.supply_type == SupplyType::PurchaseOrderLine {
+            row.id.0.insert_str(0, "converted-");
+        }
+        row.bom_id = o.bom_id.clone();
+        row.vendor_id = o.vendor_id.clone();
+        row.available_date = Some(o.available_date);
+        row.gr_processing_days = s
+            .policies
+            .iter()
+            .find(|p| p.item_id == o.node.item_id)
+            .unwrap_or_else(|| unreachable!("each fixture item has a policy"))
+            .gr_processing_days;
+        s.supplies.push(row);
+    }
+    s.demands.extend(extra.demands);
+    if let Some(c) = &mut s.capacity {
+        c.stored_operations.extend(stored.into_values());
+    }
+    s
+}
+
+fn cases() -> u64 {
+    let cases = std::env::var("MRP_CAPACITY_CASES").map_or(1000, |v| v.parse().unwrap_or_default());
+    assert!(cases > 0, "MRP_CAPACITY_CASES must be a positive integer");
+    cases
+}
+fn loaded(seed: u64) -> PlanningSnapshot {
+    let mut s = baseline(seed);
+    // The builder created these purchases before the site and policy were finalized.
+    let site = mrp_core::Calendar::new(&s.calendars[0]);
+    for po in &mut s.supplies {
+        let Some(policy) = s.policies.iter().find(|p| p.item_id == po.node.item_id) else {
+            unreachable!("fixture purchase has a policy")
+        };
+        let Some(receipt) = po.fixed_receipt_date else {
+            unreachable!("fixture purchase has a date")
+        };
+        po.gr_processing_days = policy.gr_processing_days;
+        po.available_date = Some(
+            mrp_core::schedule::add_gr_days(&site, receipt, po.gr_processing_days)
+                .unwrap_or_else(|_| unreachable!("fixture calendar has weekly openings")),
+        );
+    }
+    let mut g = Generator(seed + 301);
+    for wc in ["W", "P"] {
+        cap(&mut s).stored_operations.push(stored(
+            wc,
+            day(g.take(6)),
+            i64::from(1 + g.take(40)) * H,
+        ));
+    }
+    s
+}
+#[test]
+fn capacity_12_random_load_and_sequence() {
+    let mut full = 0;
+    let mut overbooked = 0;
+    let mut positive = 0;
+    for seed in 0..cases() {
+        let mut s = loaded(seed);
+        let r = plan(&s).unwrap();
+        let c = s.capacity.as_ref().unwrap();
+        let mut totals = BTreeMap::new();
+        for op in &c.stored_operations {
+            for (&date, &seconds) in &op.days {
+                totals.entry((&op.work_center_id, date)).or_insert((0, 0)).0 += seconds;
+            }
+        }
+        let mut station = BTreeMap::new();
+        let mut operations = BTreeMap::new();
+        for l in &r.planned_order_loads {
+            assert!(l.load_s > 0);
+            let wc = &c.work_centers[&l.work_center_id];
+            let hours = wc.on(l.load_date);
+            assert!([8 * H, 16 * H].contains(&hours.station_s));
+            let used = station
+                .entry((l.planned_order_id, l.load_date))
+                .or_insert(0);
+            *used += l.load_s * (16 * H / hours.station_s);
+            assert!(*used <= 16 * H, "seed {seed}");
+            totals
+                .entry((&l.work_center_id, l.load_date))
+                .or_insert((0, 0))
+                .1 += l.load_s;
+            operations
+                .entry((l.planned_order_id, &l.bom_operation_id))
+                .or_insert_with(Vec::new)
+                .push(l);
+        }
+        let expected: Vec<_> = totals
+            .into_iter()
+            .map(|((id, date), (existing, new))| {
+                let capacity = c.work_centers[id].on(date).bucket_s;
+                assert!(new <= (capacity - existing).max(0), "seed {seed}");
+                mrp_core::CapacityLoad {
+                    work_center_id: id.clone(),
+                    load_date: date,
+                    capacity_s: capacity,
+                    existing_s: existing,
+                    load_s: existing + new,
+                }
+            })
+            .collect();
+        assert_eq!(r.capacity_loads, expected, "seed {seed}");
+        full += usize::from(expected.iter().any(|l| l.load_s == l.capacity_s));
+        overbooked += usize::from(expected.iter().any(|l| l.load_s > l.capacity_s));
+        positive += usize::from(
+            expected
+                .iter()
+                .any(|l| l.capacity_s > 0 && l.load_s >= l.capacity_s),
+        );
+        for o in &r.planned_orders {
+            if let Some(rev) = &o.bom_revision_id {
+                let mut prev = o.release_date;
+                for step in &c.routes[rev] {
+                    let rows = operations.remove(&(o.id, &step.bom_operation_id)).unwrap();
+                    let mut total = 0;
+                    for l in rows {
+                        assert_eq!(l.work_center_id, step.work_center_id);
+                        assert!(
+                            l.load_date >= prev && l.load_date < o.receipt_date,
+                            "seed {seed}"
+                        );
+                        prev = l.load_date;
+                        total += l.load_s;
+                    }
+                    assert_eq!(total, step.required_s(o.quantity).unwrap());
+                }
+            }
+        }
+        assert!(operations.is_empty());
+        s.demands.reverse();
+        s.policies.reverse();
+        s.sources.reverse();
+        s.supplies.reverse();
+        s.boms.reverse();
+        cap(&mut s).stored_operations.reverse();
+        assert_eq!(r, plan(&s).unwrap(), "seed {seed}");
+    }
+    eprintln!(
+        "{} seeds with full days {full}, overbooked {overbooked}, at or above positive capacity {positive}",
+        cases()
+    );
+}
+#[derive(Default, Debug)]
+struct Counts {
+    cases: u64,
+    lots: usize,
+    units: Decimal,
+    by_item: BTreeMap<String, (usize, Decimal)>,
+}
+impl Counts {
+    fn add<'a>(&mut self, orders: impl IntoIterator<Item = &'a mrp_core::PlannedOrder>) {
+        let start = self.lots;
+        for o in orders {
+            self.lots += 1;
+            self.units += o.quantity;
+            let (lots, units) = self.by_item.entry(o.node.item_id.0.clone()).or_default();
+            *lots += 1;
+            *units += o.quantity;
+        }
+        self.cases += u64::from(self.lots > start);
+    }
+}
+#[test]
+fn capacity_13_convert_and_replan() {
+    let mut before = [Counts::default(), Counts::default()];
+    let mut all = [Counts::default(), Counts::default()];
+    let mut half = [Counts::default(), Counts::default()];
+    let mut only = Vec::new();
+    let mut omitted = [Counts::default(), Counts::default()];
+    for seed in 0..cases() {
+        let mut repeated = [false; 2];
+        for i in 0..2 {
+            let mut s = loaded(seed);
+            if i == 0 {
+                s.capacity = None;
+            }
+            let r = plan(&s).unwrap();
+            if i == 1 {
+                assert!(!r.planned_order_loads.is_empty());
+            }
+            before[i].add(&r.planned_orders);
+            let again = plan(&convert(s.clone(), &r, false)).unwrap();
+            all[i].add(&again.planned_orders);
+            half[i].add(&plan(&convert(s, &r, true)).unwrap().planned_orders);
+            omitted[i].add(r.planned_orders.iter().step_by(2));
+            repeated[i] = !again.planned_orders.is_empty();
+            if repeated[i] {
+                if i == 1 && !repeated[0] {
+                    only.push(seed);
+                }
+                eprintln!(
+                    "seed {seed} mode {i} repeated {:?}",
+                    again
+                        .planned_orders
+                        .iter()
+                        .map(|o| (&o.node.item_id.0, o.quantity, o.trigger_type))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+    eprintln!(
+        "{} seeds off/on initial {before:?}, full {all:?}, half {half:?}, omitted {omitted:?}, only {only:?}",
+        cases()
+    );
+    assert!(all[1].cases <= all[0].cases + cases() / 1000);
+}
+
+#[test]
+fn review_7_purchase_receipt_includes_processing() {
+    let s = loaded(2);
+    let po = s.supplies.iter().find(|r| r.id == key("po-20")).unwrap();
+    assert_eq!(po.available_date, Some(day(9)));
+    assert_eq!(po.gr_processing_days, 1);
+}

@@ -23,6 +23,7 @@ mod forecast;
 mod hard;
 mod hold;
 mod phantom;
+mod ready;
 mod soft;
 mod state;
 
@@ -32,6 +33,7 @@ pub(crate) use state::receipt_timing;
 /// Run-local output and the pools still waiting for their parents to finish.
 #[derive(Debug)]
 struct PlanState<'a> {
+    bookings: crate::capacity::Bookings,
     snapshot_date: NaiveDate,
     calc_horizon_date: NaiveDate,
     pending: state::PendingNodes<'a>,
@@ -196,7 +198,7 @@ fn net_pools<'a>(
         .iter()
         .map(|site| (&site.site_location_id, &site.subsidiary_id))
         .collect();
-    for node in &graph.order {
+    let mut visit = |node: &crate::NodeKey, plan: &mut PlanState<'a>| -> Result<(), PlanError> {
         let Some(mut pools) = plan.pending.remove(node) else {
             return Err(error::internal_invariant(format!(
                 "each graph node must have exactly one turn in netting: {node:?}"
@@ -209,7 +211,7 @@ fn net_pools<'a>(
                     "validated pool must have a policy for {node:?}"
                 )));
             }
-            continue;
+            return Ok(());
         };
         // Engineering holds block new orders but leave the common floor in force.
         let protect_floor = !policy.phantom
@@ -221,7 +223,7 @@ fn net_pools<'a>(
             pools.entry(snapshot.common_pool_id.clone()).or_default();
         }
         if pools.is_empty() {
-            continue;
+            return Ok(());
         }
         let sources = catalog
             .sources
@@ -240,9 +242,9 @@ fn net_pools<'a>(
                     demand_pool_id: pool_id,
                 });
             if policy.requires_engineering_def {
-                hold::run(&mut plan, &mut pool, requirements.clone(), policy.phantom)?;
+                hold::run(plan, &mut pool, requirements.clone(), policy.phantom)?;
             } else if policy.phantom {
-                phantom::expand(&mut plan, &pool, requirements.clone(), &catalog, |day| {
+                phantom::expand(plan, &pool, requirements.clone(), &catalog, |day| {
                     let (day, valid) = sources_for(sources, day, snapshot);
                     choose(valid.into_iter().map(|source| (source, ())), |_| None)
                         .map(|(source, ())| source)
@@ -253,14 +255,14 @@ fn net_pools<'a>(
                     && let (Some(routes), Some(common_pool)) = (&routes, &common)
                 {
                     routes
-                        .reorder(&mut plan, &mut pool, requirements.clone(), common_pool)
+                        .reorder(plan, &mut pool, requirements.clone(), common_pool)
                         .map_err(|e| e.at_lot_limit(node))?;
                 }
                 let floor = common
                     .as_ref()
                     .filter(|_| policy.safety_stock_qty > Decimal::ZERO);
                 soft::run(
-                    &mut plan,
+                    plan,
                     &mut pool,
                     requirements.clone(),
                     routes.as_ref(),
@@ -270,7 +272,7 @@ fn net_pools<'a>(
                 if let Some(routes) = &routes {
                     let new_orders = first_order..plan.result.planned_orders.len();
                     explode::run(
-                        &mut plan,
+                        plan,
                         &pool,
                         new_orders,
                         &catalog,
@@ -316,8 +318,26 @@ fn net_pools<'a>(
                 &mut receipts,
             );
         }
+        Ok(())
+    };
+    if snapshot.capacity.is_some() {
+        ready::visit(graph, &catalog, &mut plan, visit)?;
+    } else {
+        for node in &graph.order {
+            visit(node, &mut plan)?;
+        }
     }
     plan.resolve_parents(snapshot);
+    if let Some(input) = &snapshot.capacity {
+        plan.result.capacity_loads = plan.bookings.totals(input);
+        plan.result.planned_order_loads.sort_unstable_by(|a, b| {
+            (a.planned_order_id, &a.bom_operation_id, a.load_date).cmp(&(
+                b.planned_order_id,
+                &b.bom_operation_id,
+                b.load_date,
+            ))
+        });
+    }
     Ok((
         plan.result,
         ProjectionInputs {
@@ -346,6 +366,7 @@ impl<'a> PlanState<'a> {
     ) -> Result<Self, PlanError> {
         let (pending, retained_orders) = state::group(snapshot, graph, calendars)?;
         Ok(Self {
+            bookings: crate::capacity::Bookings::preload(snapshot)?,
             snapshot_date: snapshot.snapshot_date,
             calc_horizon_date: snapshot.calc_horizon_date,
             pending,
@@ -354,6 +375,8 @@ impl<'a> PlanState<'a> {
             retained_orders,
             requirement_keys: BTreeMap::new(),
             result: PlanningResult {
+                planned_order_loads: Vec::new(),
+                capacity_loads: Vec::new(),
                 requirements: Vec::with_capacity(snapshot.demands.len()),
                 peggings: Vec::with_capacity(snapshot.hard_allocations.len()),
                 planned_orders: Vec::new(),
@@ -364,40 +387,49 @@ impl<'a> PlanState<'a> {
         })
     }
 
+    fn prepare_demands(
+        today: NaiveDate,
+        horizon: NaiveDate,
+        pool: &mut state::PoolState<'_>,
+        policy: &ItemPlanningPolicy,
+    ) -> Result<(), PlanError> {
+        if pool.demands_ready {
+            return Ok(());
+        }
+        // All parents have now contributed their demands to this pool.
+        pool.sort_demands();
+        forecast::consume(&mut pool.demands, policy)?;
+        let first_bucket = today
+            .checked_sub_days(Days::new(policy.forecast_consume_back_days.into()))
+            .unwrap_or(NaiveDate::MIN);
+        let forecast_window = first_bucket..=horizon;
+        pool.demands.retain(|pending| {
+            // Buckets outside the window participate only in matching. Later
+            // sales still need a requirement if the caller supplied a lock.
+            let date = pending.occurrence.need_date;
+            let excluded = pending.phantom_parent.is_none()
+                && match &pending.occurrence.demand {
+                    DemandRef::Forecast(_) => !forecast_window.contains(&date),
+                    sale @ (DemandRef::SalesOrderLine(_) | DemandRef::SalesOrderLineRelease(_)) => {
+                        date > horizon && !pool.allocations.iter().any(|a| &a.demand == sale)
+                    }
+                    _ => false,
+                };
+            !excluded && !pending.occurrence.quantity.is_zero()
+        });
+        pool.demands_ready = true;
+        Ok(())
+    }
     fn prepare_pool(
         &mut self,
         pool: &mut state::PoolState<'_>,
         policy: &ItemPlanningPolicy,
     ) -> Result<Range<usize>, PlanError> {
-        // All parents have now contributed their demands to this pool.
-        pool.sort_demands();
-        forecast::consume(&mut pool.demands, policy)?;
-        let first_bucket = self
-            .snapshot_date
-            .checked_sub_days(Days::new(policy.forecast_consume_back_days.into()))
-            .unwrap_or(NaiveDate::MIN);
-        let forecast_window = first_bucket..=self.calc_horizon_date;
+        Self::prepare_demands(self.snapshot_date, self.calc_horizon_date, pool, policy)?;
         let first = self.result.requirements.len();
         for pending in pool.demands.drain(..) {
-            // Buckets outside the window participate only in matching. Later
-            // sales still need a requirement if the caller supplied a lock.
             let date = pending.occurrence.need_date;
-            if pending.phantom_parent.is_none()
-                && match &pending.occurrence.demand {
-                    DemandRef::Forecast(_) => !forecast_window.contains(&date),
-                    sale @ (DemandRef::SalesOrderLine(_) | DemandRef::SalesOrderLineRelease(_)) => {
-                        date > self.calc_horizon_date
-                            && !pool.allocations.iter().any(|a| &a.demand == sale)
-                    }
-                    _ => false,
-                }
-            {
-                continue;
-            }
             let quantity = pending.occurrence.quantity;
-            if quantity.is_zero() {
-                continue;
-            }
             let priority = (pending.occurrence.priority, pending.rank);
             let basis = pending.basis;
             let retained = date > self.calc_horizon_date

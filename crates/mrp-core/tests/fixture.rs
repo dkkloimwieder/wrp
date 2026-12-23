@@ -347,6 +347,8 @@ fn result([sale, input]: [ReqId; 2], [job, purchase]: [PlannedOrderId; 2]) -> Pl
         ..late.clone()
     };
     PlanningResult {
+        planned_order_loads: Vec::new(),
+        capacity_loads: Vec::new(),
         planned_orders: vec![work, buy],
         requirements: vec![customer, component],
         peggings: vec![peg, input_peg],

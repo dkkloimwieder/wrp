@@ -13,7 +13,9 @@ use super::{
 use crate::{
     EnabledSupply, ExtKey, ItemPlanningPolicy, ItemSource, LotSizingRule, NodeKey, OrderType,
     Pegging, PeggingType, PlanError, PlannedOrder, PlannedOrderId, PlanningSnapshot, PoolNodeKey,
-    Requirement, SourceType, SupplyRef, TriggerType, error,
+    Requirement, SourceType, SupplyRef, TriggerType,
+    capacity::{Bookings, Placement, Production},
+    error,
     lot_sizing::{self, LotBounds},
     qty,
     schedule::{CalendarIndex, Schedule},
@@ -30,12 +32,13 @@ pub(super) struct Routes<'a> {
     by_id: BTreeMap<&'a ExtKey, Replenishment<'a>>,
 }
 
-type ScheduledLots = Vec<(Decimal, Schedule)>;
+type Lot = (Decimal, Schedule, Option<Placement>);
+type ScheduledLots = Vec<Lot>;
 
 // The full need is covered only when the last split is available.
-fn latest_available(lots: &[(Decimal, Schedule)]) -> Result<NaiveDate, PlanError> {
+fn latest_available(lots: &[Lot]) -> Result<NaiveDate, PlanError> {
     lots.iter()
-        .map(|(_, schedule)| schedule.available_date)
+        .map(|(_, schedule, _)| schedule.available_date)
         .max()
         .ok_or_else(|| error::internal_invariant("a positive order target must produce a lot"))
 }
@@ -58,6 +61,7 @@ impl Routes<'_> {
         &self,
         trigger: &Trigger<'_>,
         pool: &PoolState<'_>,
+        booked: &Bookings,
     ) -> Result<(&ItemSource, ScheduledLots), PlanError> {
         let (day, mut sources) = self.for_schedule(trigger.day);
         if let Some(last) = trigger.last_choice {
@@ -67,24 +71,26 @@ impl Routes<'_> {
             let mut candidates = Vec::with_capacity(sources.len());
             for &source in &sources {
                 let route = &self.by_id[&source.id];
-                let (quantities, _) = route.lots(request, pool, None)?;
-                let lots = route.schedule_lots(request.trigger_type, day, quantities)?;
+                let (quantities, _) = route.lots(request, pool, booked, None)?;
+                let lots = route.schedule_lots(request.trigger_type, day, quantities, booked)?;
                 let available = latest_available(&lots)?;
-                candidates.push((source, (lots, available)));
+                candidates.push((source, (lots, available, source.source_type)));
             }
-            choose(candidates, |(lots, available)| {
-                Some(self.timing(request, lots, *available))
+            choose(candidates, |(lots, available, ty)| {
+                Some(self.timing(request, lots, *available, *ty))
             })
             .ok_or_else(|| error::missing_route(self.node.clone(), day, Box::new([])))
         };
-        let (source, (mut lots, available)) = select(trigger)?;
+        let (source, (mut lots, available, _)) = select(trigger)?;
         if self.policy.lot_sizing_rule != LotSizingRule::Poq || available <= trigger.day {
             return Ok((source, lots));
         }
 
         let first_cutoff = match trigger.cutoff {
             Some(date) => date,
-            None => self.attainable_day(trigger.trigger_type, trigger.day, trigger.target)?,
+            None => {
+                self.attainable_day(trigger.trigger_type, trigger.day, trigger.target, booked)?
+            }
         };
         // Shorten the chosen window on the same source before checking the trigger alone.
         if let Some(next) = trigger.following.first()
@@ -92,23 +98,23 @@ impl Routes<'_> {
         {
             let route = &self.by_id[&source.id];
             let (quantities, shortened_cutoff) =
-                route.lots(trigger, pool, Some((self, available, first_cutoff)))?;
+                route.lots(trigger, pool, booked, Some((self, available, first_cutoff)))?;
             // Rounding can leave the same lots even when a cutoff shortened the window.
             if let Some(cutoff) = shortened_cutoff {
-                if quantities.iter().ne(lots.iter().map(|(qty, _)| qty)) {
-                    lots = route.schedule_lots(trigger.trigger_type, day, quantities)?;
+                if quantities.iter().ne(lots.iter().map(|(qty, _, _)| qty)) {
+                    lots = route.schedule_lots(trigger.trigger_type, day, quantities, booked)?;
                 }
                 if latest_available(&lots)? > cutoff {
                     let target = qty::checked_add(trigger.target, trigger.floor)?;
                     let quantities = route.split_target(target)?;
-                    lots = route.schedule_lots(trigger.trigger_type, day, quantities)?;
+                    lots = route.schedule_lots(trigger.trigger_type, day, quantities, booked)?;
                 }
             }
         }
         // If the final lots still miss the trigger, compare all sources for its target alone.
         let available = latest_available(&lots)?;
         if available > first_cutoff && available > trigger.day {
-            let (source, (lots, _)) = select(&Trigger {
+            let (source, (lots, _, _)) = select(&Trigger {
                 following: &[],
                 floor: Decimal::ZERO,
                 ..*trigger
@@ -121,11 +127,19 @@ impl Routes<'_> {
     fn timing(
         &self,
         trigger: &Trigger<'_>,
-        lots: &[(Decimal, Schedule)],
+        lots: &[Lot],
         available: NaiveDate,
+        ty: SourceType,
     ) -> Timing {
         if trigger.trigger_type == TriggerType::RopTrigger {
             return Timing::Reorder(available);
+        }
+        if self.snapshot.capacity.is_some() && ty == SourceType::Make {
+            return if available <= trigger.day {
+                Timing::OnTime(available)
+            } else {
+                Timing::Late(available)
+            };
         }
         // A refill can release at the fence and still miss the day stock falls short.
         if trigger.trigger_type == TriggerType::SafetyStockRefill && available > trigger.day {
@@ -135,7 +149,7 @@ impl Routes<'_> {
         let fence = i64::from(self.policy.planning_time_fence_days);
         if lots
             .iter()
-            .all(|(_, schedule)| (schedule.required_release_date - start).num_days() >= fence)
+            .all(|(_, schedule, _)| (schedule.required_release_date - start).num_days() >= fence)
         {
             Timing::OnTime(available)
         } else {
@@ -143,16 +157,17 @@ impl Routes<'_> {
         }
     }
 
-    // For L4L and POQ, one maximum lot can take longer than several smaller
-    // splits. Keep that time in the cutoff even if a late receipt reduces the gap.
+    // Legacy L4L and POQ use one maximum lot. With capacity, split the
+    // entire initial gap so the cutoff includes contention between siblings.
     fn attainable_day(
         &self,
         trigger: TriggerType,
         day: NaiveDate,
         quantity: Decimal,
+        booked: &Bookings,
     ) -> Result<NaiveDate, PlanError> {
         let (day, sources) = self.for_schedule(day);
-        self.earliest(trigger, day, quantity, &sources)
+        self.earliest(trigger, day, quantity, &sources, booked)
     }
 
     fn earliest(
@@ -161,19 +176,22 @@ impl Routes<'_> {
         day: NaiveDate,
         quantity: Decimal,
         sources: &[&ItemSource],
+        booked: &Bookings,
     ) -> Result<NaiveDate, PlanError> {
         let mut earliest = None;
         for source in sources {
             let route = &self.by_id[&source.id];
             let target = match self.policy.lot_sizing_rule {
-                LotSizingRule::L4l | LotSizingRule::Poq => route
-                    .bounds
-                    .upper()
-                    .map_or(quantity, |max| quantity.min(max)),
-                LotSizingRule::Foq | LotSizingRule::MinMax => quantity,
+                LotSizingRule::L4l | LotSizingRule::Poq if self.snapshot.capacity.is_none() => {
+                    route
+                        .bounds
+                        .upper()
+                        .map_or(quantity, |max| quantity.min(max))
+                }
+                _ => quantity,
             };
             let quantities = route.split_target(target)?;
-            let lots = route.schedule_lots(trigger, day, quantities)?;
+            let lots = route.schedule_lots(trigger, day, quantities, booked)?;
             let available = latest_available(&lots)?;
             if earliest.is_none_or(|date| available < date) {
                 earliest = Some(available);
@@ -322,7 +340,7 @@ pub(super) fn run(
             }
             continue;
         }
-        let cutoff = need.consume(pool, SupplyPass::Free(routes))?;
+        let cutoff = need.consume(pool, SupplyPass::Free(routes, &plan.bookings))?;
         if !need.open.is_zero()
             && let Some(routes) = routes
         {
@@ -342,6 +360,8 @@ pub(super) fn run(
                 pool,
                 &mut plan.next_planned_order,
                 &mut result.planned_orders,
+                &mut plan.bookings,
+                &mut result.planned_order_loads,
             )?;
             need.consume(pool, SupplyPass::NewLots(first))?;
             if !need.open.is_zero() {
@@ -409,7 +429,13 @@ impl Routes<'_> {
             quantity = total;
             end += 1;
         }
-        let cutoff = self.earliest(TriggerType::MrpShortage, schedule_day, quantity, &sources)?;
+        let cutoff = self.earliest(
+            TriggerType::MrpShortage,
+            schedule_day,
+            quantity,
+            &sources,
+            &plan.bookings,
+        )?;
         let running = pool.running_cutoff.map_or(cutoff, |date| date.max(cutoff));
         pool.running_cutoff = Some(running);
         #[cfg(feature = "test-util")]
@@ -445,6 +471,8 @@ impl Routes<'_> {
             pool,
             &mut plan.next_planned_order,
             &mut result.planned_orders,
+            &mut plan.bookings,
+            &mut result.planned_order_loads,
         )?;
         for order in &result.planned_orders[before..] {
             pool.running_cutoff = pool.running_cutoff.max(Some(order.available_date));
@@ -501,7 +529,7 @@ fn refill_due(pool: &PoolState<'_>, lots: &[SupplyRef]) -> bool {
 enum SupplyPass<'a> {
     Beyond(NaiveDate),
     Through(NaiveDate),
-    Free(Option<&'a Routes<'a>>),
+    Free(Option<&'a Routes<'a>>, &'a Bookings),
     NewLots(PlannedOrderId),
 }
 
@@ -556,13 +584,14 @@ impl Need<'_> {
                 {
                     break;
                 }
-                SupplyPass::Free(Some(routes)) if balance.netting_date > Some(day) => {
+                SupplyPass::Free(Some(routes), booked) if balance.netting_date > Some(day) => {
                     // Only on-time supply reduces the quantity used to set the cutoff.
                     if attainable_day.is_none() {
                         attainable_day = Some(routes.attainable_day(
                             TriggerType::MrpShortage,
                             day,
                             self.open,
+                            booked,
                         )?);
                     }
                     if balance.netting_date > attainable_day {
@@ -648,10 +677,54 @@ impl Replenishment<'_> {
         trigger: TriggerType,
         day: NaiveDate,
         quantities: Vec<Decimal>,
+        booked: &Bookings,
     ) -> Result<ScheduledLots, PlanError> {
+        if let Some(input) = &self.snapshot.capacity
+            && self.source.source_type == SourceType::Make
+            && let Some(route) = self
+                .source
+                .bom_revision_id
+                .as_ref()
+                .and_then(|id| input.routes.get(id))
+            && !route.is_empty()
+        {
+            let production = Production {
+                input,
+                route,
+                snapshot: self.snapshot,
+                policy: self.policy,
+                site: self.calendars.site(&self.source.site_location_id)?,
+                day,
+                trigger,
+            };
+            let mut trial = Bookings::default();
+            return quantities
+                .into_iter()
+                .map(|quantity| {
+                    let (schedule, placement) =
+                        production.place(quantity, booked, &mut trial, || {
+                            // Only the ideal release survives a failed backward attempt.
+                            // A legacy forward receipt might be outside the site calendar.
+                            let route = self.calendars.for_quantity(self.source, quantity)?;
+                            let gr = self.policy.gr_processing_days;
+                            if trigger == TriggerType::MrpShortage {
+                                return route.backward(day, gr);
+                            }
+                            let today = production
+                                .site
+                                .next_working_day(self.snapshot.snapshot_date)?;
+                            if trigger == TriggerType::RopTrigger || day <= today {
+                                return Ok(today);
+                            }
+                            Ok(today.max(route.backward(day, gr)?))
+                        })?;
+                    Ok((quantity, schedule, Some(placement)))
+                })
+                .collect();
+        }
         quantities
             .into_iter()
-            .map(|quantity| Ok((quantity, self.schedule(trigger, day, quantity)?)))
+            .map(|quantity| Ok((quantity, self.schedule(trigger, day, quantity)?, None)))
             .collect()
     }
 
@@ -698,6 +771,15 @@ impl Routes<'_> {
         let mut position = Decimal::ZERO;
         for key in &pool.queue {
             position = qty::checked_add(position, pool.supplies[key].remaining_qty)?;
+        }
+        if self.snapshot.capacity.is_some() {
+            // Include dependable work even if its input chain was not retained
+            // for ordinary netting beyond the calculation horizon.
+            for balance in pool.supplies.values().filter(|b| {
+                b.receipt.is_some() && !b.uncertain && b.netting_date > Some(plan.calc_horizon_date)
+            }) {
+                position = qty::checked_add(position, balance.remaining_qty)?;
+            }
         }
         for row in &plan.result.requirements[requirements] {
             if row.need_date > plan.snapshot_date {
@@ -746,6 +828,8 @@ impl Routes<'_> {
             pool,
             &mut plan.next_planned_order,
             &mut plan.result.planned_orders,
+            &mut plan.bookings,
+            &mut plan.result.planned_order_loads,
         )
     }
 
@@ -767,8 +851,12 @@ impl Routes<'_> {
             let balance = &pool.supplies[key];
             if balance.netting_date > Some(day) {
                 if refill_day.is_none() {
-                    refill_day =
-                        Some(self.attainable_day(TriggerType::SafetyStockRefill, day, gap)?);
+                    refill_day = Some(self.attainable_day(
+                        TriggerType::SafetyStockRefill,
+                        day,
+                        gap,
+                        &plan.bookings,
+                    )?);
                 }
                 if balance.netting_date > refill_day.max(pool.running_cutoff) {
                     break;
@@ -789,7 +877,12 @@ impl Routes<'_> {
         for (_, balance) in pool.distant_floor_supply() {
             // POQ needs the cutoff before the first late receipt reduces the gap.
             if refill_day.is_none() && balance.netting_date > Some(day) {
-                refill_day = Some(self.attainable_day(TriggerType::SafetyStockRefill, day, gap)?);
+                refill_day = Some(self.attainable_day(
+                    TriggerType::SafetyStockRefill,
+                    day,
+                    gap,
+                    &plan.bookings,
+                )?);
             }
             if balance.remaining_qty >= gap {
                 return Ok(());
@@ -811,6 +904,8 @@ impl Routes<'_> {
             pool,
             &mut plan.next_planned_order,
             &mut plan.result.planned_orders,
+            &mut plan.bookings,
+            &mut plan.result.planned_order_loads,
         )
     }
 }
@@ -839,6 +934,7 @@ impl Replenishment<'_> {
         &self,
         trigger: &Trigger<'_>,
         pool: &PoolState<'_>,
+        booked: &Bookings,
         chosen: Option<(&Routes<'_>, NaiveDate, NaiveDate)>,
     ) -> Result<(Vec<Decimal>, Option<NaiveDate>), PlanError> {
         if trigger.trigger_type == TriggerType::RopTrigger {
@@ -900,6 +996,7 @@ impl Replenishment<'_> {
                                 TriggerType::MrpShortage,
                                 row.need_date,
                                 open.min(unmet),
+                                booked,
                             )?;
                             if available > cutoff {
                                 shortened_cutoff =
@@ -945,19 +1042,21 @@ impl Routes<'_> {
         pool: &mut PoolState<'_>,
         next: &mut PlannedOrderId,
         orders: &mut Vec<PlannedOrder>,
+        booked: &mut Bookings,
+        loads: &mut Vec<crate::PlannedOrderLoad>,
     ) -> Result<(), PlanError> {
         // A fence can move the release past expiry without changing the source.
-        let (source, lots) = self.on(&trigger, pool)?;
+        let (source, lots) = self.on(&trigger, pool, booked)?;
         let intercompany = self.by_id[&source.id].intercompany;
         let order_type = match source.source_type {
             SourceType::Buy => OrderType::Purchase,
             SourceType::Make => OrderType::Work,
             SourceType::Transfer => OrderType::Transfer,
         };
-        for (split_index, (quantity, schedule)) in (1..).zip(lots) {
+        for (split_index, (quantity, schedule, placement)) in (1..).zip(lots) {
             let id = *next;
             next.0 += 1;
-            orders.push(PlannedOrder {
+            let order = PlannedOrder {
                 id,
                 node: trigger.node.clone(),
                 item_source_id: source.id.clone(),
@@ -976,7 +1075,14 @@ impl Routes<'_> {
                 projected_available_date: None,
                 past_due: schedule.past_due,
                 trigger_type: trigger.trigger_type,
-            });
+            };
+            if let (Some(input), Some(placement)) = (&self.snapshot.capacity, placement)
+                && let Some(message) =
+                    placement.commit(input, &order, trigger.day, booked, loads)?
+            {
+                pool.delays.push(message);
+            }
+            orders.push(order);
             let key = SupplyRef::Planned(id);
             let balance = SupplyBalance {
                 durable_key: format!("order:planned:{:020}", id.0).into(),

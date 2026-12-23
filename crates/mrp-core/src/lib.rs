@@ -32,7 +32,10 @@ mod validate;
 #[doc(inline)]
 pub use calendar::Calendar;
 #[doc(inline)]
-pub use capacity::{CapacityDay, CapacityInput, CapacityOperation, WorkCenterCapacity};
+pub use capacity::{
+    CapacityDay, CapacityInput, CapacityLoad, CapacityOperation, ExistingOrder, PlannedOrderLoad,
+    RemainingOperation, StoredOperation, WorkCenterCapacity,
+};
 #[doc(inline)]
 pub use error::PlanError;
 #[doc(inline)]
@@ -59,7 +62,7 @@ pub use validate::validate;
 /// Always validates the snapshot, then matches supply, plans replenishment
 /// and propagates input delays through actual assignments. Reordering input
 /// rows leaves the result unchanged, including run-local IDs and the order
-/// of all four vectors documented on [PlanningResult].
+/// of the vectors documented on [PlanningResult].
 ///
 /// # Errors
 ///

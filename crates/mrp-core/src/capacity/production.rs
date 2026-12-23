@@ -1,0 +1,198 @@
+//! Convert a make lot to operation seconds and map its bookings to site dates.
+
+use super::{
+    Bookings, CapacityInput, CapacityOperation, PlannedOrderLoad, RemainingOperation,
+    place::{Direction, Shop, Slice},
+};
+use crate::{
+    ActionMessage, ActionTarget, ActionType, Calendar, ItemPlanningPolicy, PlanError, PlannedOrder,
+    PlanningSnapshot, TriggerType, error,
+    schedule::{self, Schedule},
+};
+use chrono::{Days, NaiveDate};
+use rust_decimal::Decimal;
+
+pub(crate) struct Production<'a> {
+    pub input: &'a CapacityInput,
+    pub route: &'a [CapacityOperation],
+    pub snapshot: &'a PlanningSnapshot,
+    pub policy: &'a ItemPlanningPolicy,
+    pub site: Calendar<'a>,
+    pub day: NaiveDate,
+    pub trigger: TriggerType,
+}
+
+pub(crate) struct Placement {
+    slices: Vec<Slice>,
+    delay: Option<(NaiveDate, String)>,
+}
+
+impl Production<'_> {
+    fn dates(&self, rows: &[Slice]) -> Result<(NaiveDate, NaiveDate, NaiveDate), PlanError> {
+        let first = rows
+            .first()
+            .ok_or_else(|| error::internal_invariant("positive make lot must book work"))?
+            .date;
+        let last = rows
+            .last()
+            .ok_or_else(|| error::internal_invariant("positive make lot must book work"))?
+            .date;
+        let release = self.site.prev_working_day(first)?;
+        let receipt = self.site.add_working_days(last, 1)?;
+        let available = schedule::add_gr_days(&self.site, receipt, self.policy.gr_processing_days)?;
+        Ok((release, receipt, available))
+    }
+
+    pub fn place(
+        &self,
+        quantity: Decimal,
+        booked: &Bookings,
+        trial: &mut Bookings,
+        fallback: impl FnOnce() -> Result<NaiveDate, PlanError>,
+    ) -> Result<(Schedule, Placement), PlanError> {
+        let today = self.snapshot.snapshot_date;
+        let fence = self.policy.planning_time_fence_days;
+        let boundary = today
+            .checked_add_days(Days::new(fence.into()))
+            .ok_or_else(|| error::invalid_snapshot("planning_time_fence_days", fence))?;
+        // A closed site date before this would move release behind the fence.
+        let first = self.site.next_working_day(boundary)?;
+        let shop = Shop {
+            input: self.input,
+            booked,
+            unloaded: false,
+            trial,
+            first,
+            horizon: self.snapshot.calc_horizon_date,
+        };
+        let steps = self
+            .route
+            .iter()
+            .map(|op| {
+                Ok(RemainingOperation {
+                    work_center_id: op.work_center_id.clone(),
+                    remaining_s: op.required_s(quantity)?,
+                })
+            })
+            .collect::<Result<Vec<_>, PlanError>>()?;
+        let mut blocked = vec![false; steps.len()];
+        let deadline = if self.trigger == TriggerType::RopTrigger {
+            None
+        } else {
+            Some(schedule::receipt_by(
+                &self.site,
+                self.day,
+                self.policy.gr_processing_days,
+            )?)
+        };
+        let (slices, backward) = Self::schedule(&shop, &steps, deadline, &mut blocked)?;
+        let (release_date, receipt_date, available_date) = self.dates(&slices)?;
+        let required_release_date = if backward { release_date } else { fallback()? };
+        let schedule = Schedule {
+            required_release_date,
+            release_date,
+            receipt_date,
+            available_date,
+            past_due: required_release_date < today,
+        };
+        let mut delay = None;
+        if deadline.is_some() && !backward && blocked.contains(&true) {
+            let solo = Shop {
+                unloaded: true,
+                ..shop
+            };
+            let (rows, _) = Self::schedule(&solo, &steps, deadline, &mut vec![false; steps.len()])?;
+            let (_, _, alone) = self.dates(&rows)?;
+            if available_date > alone {
+                let mut names = Vec::new();
+                for (op, short) in self.route.iter().zip(blocked) {
+                    let name = self.input.work_centers[&op.work_center_id].number.as_str();
+                    if short && !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+                delay = Some((
+                    alone,
+                    format!("Insufficient capacity at {}.", names.join(", ")),
+                ));
+            }
+        }
+        for row in &slices {
+            trial.book(
+                self.input,
+                &steps[row.index].work_center_id,
+                row.date,
+                row.seconds,
+                Some(booked),
+                false,
+            )?;
+        }
+        Ok((schedule, Placement { slices, delay }))
+    }
+
+    fn schedule(
+        shop: &Shop<'_>,
+        steps: &[RemainingOperation],
+        deadline: Option<NaiveDate>,
+        blocked: &mut [bool],
+    ) -> Result<(Vec<Slice>, bool), PlanError> {
+        if let Some(date) = deadline
+            && let Some(rows) = shop.walk(steps, Direction::Backward, date, blocked, false)?
+        {
+            return Ok((rows, true));
+        }
+        let rows = shop
+            .walk(steps, Direction::Forward, shop.first, blocked, false)?
+            .ok_or_else(|| {
+                error::internal_invariant("forward search returns a schedule or an error")
+            })?;
+        Ok((rows, false))
+    }
+}
+
+impl Placement {
+    pub fn commit(
+        self,
+        input: &CapacityInput,
+        order: &PlannedOrder,
+        need: NaiveDate,
+        booked: &mut Bookings,
+        loads: &mut Vec<PlannedOrderLoad>,
+    ) -> Result<Option<ActionMessage>, PlanError> {
+        let revision = order
+            .bom_revision_id
+            .as_ref()
+            .ok_or_else(|| error::internal_invariant("placed lot has a rated revision"))?;
+        for row in self.slices {
+            let op = &input.routes[revision][row.index];
+            booked.book(
+                input,
+                &op.work_center_id,
+                row.date,
+                row.seconds,
+                None,
+                false,
+            )?;
+            loads.push(PlannedOrderLoad {
+                planned_order_id: order.id,
+                bom_operation_id: op.bom_operation_id.clone(),
+                work_center_id: op.work_center_id.clone(),
+                load_date: row.date,
+                load_s: row.seconds,
+            });
+        }
+        Ok(self
+            .delay
+            .filter(|_| order.available_date > need)
+            .map(|(alone, reason)| ActionMessage {
+                node: order.node.clone(),
+                target: ActionTarget::PlannedOrder(order.id),
+                action_type: ActionType::CapacityDelay,
+                scheduled_date: Some(order.available_date),
+                suggested_date: Some(alone),
+                scheduled_qty: Some(order.quantity),
+                suggested_qty: None,
+                reason,
+            }))
+    }
+}

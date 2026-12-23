@@ -212,6 +212,7 @@ codes!(ActionType {
     Cancel => "cancel",
     DecreaseQty => "decrease_qty",
     ReviewDisplacedReceipt => "review_displaced_receipt",
+    CapacityDelay => "capacity_delay",
     ExpiringStock => "expiring_stock",
 });
 codes!(SupplyType {

@@ -38,6 +38,9 @@ pub(super) fn prepare(
     }
     let calendars = CalendarIndex::new(snapshot)?;
     calendars.validate()?;
+    if let Some(input) = &snapshot.capacity {
+        input.validate_hours()?;
+    }
     validate_master_data(snapshot, &calendars)?;
     validate_occurrences(snapshot, &calendars)?;
     let graph = graph::build(snapshot)?;
@@ -172,6 +175,11 @@ fn validate_master_data(
                 let first = snapshot.snapshot_date;
                 let day = first.max(source.effective_date.unwrap_or(first));
                 let revision = validate_make(key, source, day, &revisions)?;
+                if policy.replenishes_stock()
+                    && let Some(input) = &snapshot.capacity
+                {
+                    input.validate_route(&revision.id)?;
+                }
                 if checked_revisions.insert(&revision.id) {
                     validate_components(revision)?;
                     required.extend(

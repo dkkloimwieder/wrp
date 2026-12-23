@@ -103,6 +103,8 @@ pub enum ActionType {
     LateComponent,
     /// Ideal release precedes day zero.
     PastDueRelease,
+    /// Other bookings delay this lot beyond its target date.
+    CapacityDelay,
     /// Engineering must define the outstanding supply.
     EngineeringHold,
     /// Reserved inventory cannot yet be used.
@@ -128,8 +130,9 @@ pub enum ActionType {
 /// Complete business result of one planning run.
 ///
 /// [Planning](crate::plan) visits parents before components and transfer origins,
-/// choosing the smallest ready [node](crate::NodeKey) at each step. Within each
-/// node it visits pools by ascending pool ID.
+/// choosing the smallest ready [node](crate::NodeKey) at each step. With capacity
+/// enabled, the earliest open need takes precedence over the node key. Within
+/// each node the planner visits pools by ascending pool ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanningResult {
     /// Planned replenishment lots in ascending [PlannedOrderId] order.
@@ -151,7 +154,8 @@ pub struct PlanningResult {
     /// Netting messages in pool visit order followed by propagation messages.
     ///
     /// Each pool emits blocked allocations in hard peg order, holds or
-    /// shortages by [ReqId], past-due releases by [PlannedOrderId], then quantity
+    /// shortages by [ReqId], past-due releases and capacity delays each by
+    /// [PlannedOrderId], then quantity
     /// advice and displaced receipt reviews, each by [SupplyRef]. Expiring
     /// stock follows the reviews in ascending lot ID order. Propagation
     /// appends dependency cycles first and late components second, each by
@@ -160,6 +164,12 @@ pub struct PlanningResult {
     /// visit order, then by date. Rescheduling recommendations come last in
     /// business key order, then by supply type and ID.
     pub actions: Vec<ActionMessage>,
+    /// Seconds by planned order, operation and local date, in key order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned_order_loads: Vec<crate::PlannedOrderLoad>,
+    /// Nonempty days by finite work center and local date, in key order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capacity_loads: Vec<crate::CapacityLoad>,
 }
 
 /// One planned lot with ideal, attainable and projected dates.

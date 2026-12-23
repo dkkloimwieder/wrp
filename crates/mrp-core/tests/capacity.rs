@@ -1,0 +1,772 @@
+//! Capacity in MRP, revision 2. Day zero is Monday.
+use chrono::NaiveDate;
+use mrp_core::{
+    ActionType, CapacityDay, CapacityInput, CapacityOperation, ExistingOrder, ExtKey,
+    LotSizingRule, OrderType, PlanningMethod, PlanningResult, PlanningSnapshot, RemainingOperation,
+    StoredOperation, WorkCenterCapacity,
+    fixture::{SnapshotBuilder, day},
+    plan,
+};
+use rust_decimal::Decimal;
+use std::collections::BTreeMap;
+
+#[path = "capacity/random.rs"]
+mod random;
+
+const H: i64 = 3600;
+fn key(s: &str) -> ExtKey {
+    ExtKey(s.into())
+}
+fn center(hours: i64, bucket: i64) -> WorkCenterCapacity {
+    let mut weekly = [CapacityDay::default(); 7];
+    weekly[..5].fill(CapacityDay {
+        station_s: hours * H,
+        bucket_s: bucket,
+    });
+    WorkCenterCapacity {
+        number: "Mill".into(),
+        unlimited: false,
+        weekly,
+        dates: BTreeMap::new(),
+    }
+}
+fn op(name: &str, wc: &str, hours: i64) -> CapacityOperation {
+    CapacityOperation {
+        bom_operation_id: key(name),
+        work_center_id: key(wc),
+        setup_s: ((hours - 1) * H).into(),
+        run_rate: Decimal::ONE,
+    }
+}
+fn shop(hours: i64, n: i32, due: i32) -> PlanningSnapshot {
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("product");
+    let rev = b.bom(&item);
+    b.make(
+        &item,
+        &rev,
+        u32::try_from((hours + 15) / 16)
+            .unwrap_or_else(|_| unreachable!("small positive fixture lead")),
+    );
+    if n > 0 {
+        b.sale(&item, n, due);
+    }
+    let mut s = b.build();
+    s.calendars[0].workday_mask = 31;
+    s.sources[0].max_order_qty = Some(Decimal::ONE);
+    let mut c = CapacityInput::default();
+    c.routes.insert(rev, vec![op("weld", "W", hours)]);
+    c.work_centers.insert(key("W"), center(16, 16 * H));
+    s.capacity = Some(c);
+    s
+}
+fn cap(s: &mut PlanningSnapshot) -> &mut CapacityInput {
+    s.capacity
+        .as_mut()
+        .unwrap_or_else(|| unreachable!("shop must have capacity"))
+}
+
+#[test]
+fn capacity_01_old_snapshots_and_disabled_plans() {
+    let mut checksum = 0u64;
+    for seed in 0..1000 {
+        let mut s = random::baseline(seed);
+        s.capacity = None;
+        let old = serde_json::to_string(&s).unwrap();
+        assert!(!old.contains("\"capacity\""));
+        let r = plan(&s).unwrap();
+        assert_eq!(r, plan(&serde_json::from_str(&old).unwrap()).unwrap());
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(!json.contains("load_s"));
+        for byte in json.bytes() {
+            checksum = checksum.wrapping_mul(31).wrapping_add(u64::from(byte));
+        }
+    }
+    // Recorded before adding placement, over the complete ordered JSON results.
+    assert_eq!(checksum, 17_497_327_885_598_524_483);
+}
+
+#[test]
+fn capacity_02_many_stations_preserve_dates() {
+    for h in [1, 16, 17, 32, 51] {
+        let mut s = shop(h, 5, 8);
+        cap(&mut s)
+            .work_centers
+            .insert(key("W"), center(16, 100 * H));
+        let r = plan(&s).unwrap();
+        s.capacity = None;
+        assert_eq!(r.planned_orders, plan(&s).unwrap().planned_orders);
+    }
+}
+
+#[test]
+fn capacity_07_saturday_overtime() {
+    let mut s = shop(20, 1, 7);
+    let regular = plan(&s).unwrap();
+    assert_dates(&regular, &[(3, 3, 7)]);
+    assert_eq!(
+        loads(&regular),
+        [(1, "weld", day(3), 4 * H), (1, "weld", day(4), 16 * H)]
+    );
+    cap(&mut s)
+        .work_centers
+        .get_mut(&key("W"))
+        .unwrap()
+        .dates
+        .insert(
+            day(5),
+            CapacityDay {
+                station_s: 8 * H,
+                bucket_s: 8 * H,
+            },
+        );
+    let r = plan(&s).unwrap();
+    assert_dates(&r, &[(4, 4, 7)]);
+
+    assert_eq!(r.planned_orders[0].release_date, day(4));
+    assert_eq!(
+        loads(&r),
+        [(1, "weld", day(4), 12 * H), (1, "weld", day(5), 8 * H)]
+    );
+}
+
+#[test]
+fn capacity_18_downtime_ends_search() {
+    let mut s = shop(1, 1, 1);
+    let c = cap(&mut s).work_centers.get_mut(&key("W")).unwrap();
+    c.dates = (0..=2010)
+        .map(|d| (day(d), CapacityDay::default()))
+        .collect();
+    assert!(plan(&s).unwrap_err().to_string().contains("Mill"));
+}
+
+fn stored(wc: &str, date: NaiveDate, seconds: i64) -> StoredOperation {
+    StoredOperation {
+        work_center_id: key(wc),
+        days: BTreeMap::from([(date, seconds)]),
+    }
+}
+fn loads(r: &PlanningResult) -> Vec<(u64, &str, NaiveDate, i64)> {
+    r.planned_order_loads
+        .iter()
+        .map(|l| {
+            (
+                l.planned_order_id.0,
+                l.bom_operation_id.0.as_str(),
+                l.load_date,
+                l.load_s,
+            )
+        })
+        .collect()
+}
+fn assert_dates(r: &PlanningResult, expected: &[(i32, i32, i32)]) {
+    assert_eq!(r.planned_orders.len(), expected.len());
+    for (o, &(required, release, receipt)) in r.planned_orders.iter().zip(expected) {
+        assert_eq!(
+            (
+                o.required_release_date,
+                o.release_date,
+                o.receipt_date,
+                o.available_date
+            ),
+            (day(required), day(release), day(receipt), day(receipt))
+        );
+    }
+}
+fn dates(r: &PlanningResult) -> Vec<NaiveDate> {
+    let mut v: Vec<_> = r.planned_orders.iter().map(|o| o.available_date).collect();
+    v.sort();
+    v
+}
+#[test]
+fn capacity_03_existing_work_advances_component() {
+    let mut s = shop(20, 1, 7);
+    let mut b = SnapshotBuilder::default();
+    let parent = b.item("product");
+    let child = b.item("raw");
+    let rev = b.bom(&parent);
+    b.component(&rev, &child, 1);
+    b.buy(&child, 0);
+    let mut more = b.build();
+    s.policies.push(more.policies.remove(1));
+    s.sources.push(more.sources.remove(0));
+    s.boms[0].components = more.boms.remove(0).components;
+    cap(&mut s)
+        .work_centers
+        .insert(key("W"), center(16, 103680));
+    cap(&mut s)
+        .stored_operations
+        .push(stored("W", day(4), 20 * H));
+    let r = plan(&s).unwrap();
+    assert_eq!(
+        loads(&r),
+        [(1, "weld", day(3), 40320), (1, "weld", day(4), 31680)]
+    );
+    assert_eq!(r.requirements[1].need_date, day(3));
+    assert_eq!(r.planned_orders[0].receipt_date, day(7));
+    let fri = &r.capacity_loads[1];
+    assert_eq!(
+        (fri.capacity_s, fri.existing_s, fri.load_s),
+        (103680, 72000, 103680)
+    );
+}
+#[test]
+fn capacity_04_weld_then_paint() {
+    let mut s = shop(20, 1, 7);
+    cap(&mut s)
+        .work_centers
+        .insert(key("P"), center(16, 16 * H));
+    cap(&mut s)
+        .routes
+        .values_mut()
+        .next()
+        .unwrap()
+        .push(op("paint", "P", 6));
+    for shift in [0, 1] {
+        let r = plan(&s).unwrap();
+        assert_eq!(
+            loads(&r),
+            [
+                (1, "paint", day(4 - shift), 6 * H),
+                (1, "weld", day(3 - shift), 10 * H),
+                (1, "weld", day(4 - shift), 10 * H)
+            ]
+        );
+        assert_eq!(r.planned_orders[0].release_date, day(3 - shift));
+        assert_eq!(dates(&r), [day(if shift == 0 { 7 } else { 4 })]);
+        cap(&mut s)
+            .stored_operations
+            .push(stored("P", day(4), 16 * H));
+    }
+}
+#[test]
+fn capacity_05_one_station_per_lot() {
+    for h in [16, 8] {
+        let mut s = shop(h * 2, 1, 7);
+        cap(&mut s)
+            .work_centers
+            .insert(key("W"), center(h, h * 2 * H));
+        let r = plan(&s).unwrap();
+        assert_dates(&r, &[(3, 3, 7)]);
+
+        assert_eq!(
+            loads(&r),
+            [(1, "weld", day(3), h * H), (1, "weld", day(4), h * H)]
+        );
+    }
+}
+#[test]
+fn capacity_06_limit_splits_day() {
+    let mut s = shop(16, 1, 7);
+    cap(&mut s).work_centers.insert(key("W"), center(16, 51840));
+    let r = plan(&s).unwrap();
+    assert_dates(&r, &[(3, 3, 7)]);
+
+    assert_eq!(
+        loads(&r),
+        [(1, "weld", day(3), 5760), (1, "weld", day(4), 51840)]
+    );
+}
+#[test]
+fn capacity_08_closed_day_crosses_fence() {
+    let mut s = shop(20, 1, 7);
+    s.snapshot_date = day(3);
+    s.policies[0].planning_time_fence_days = 2;
+    cap(&mut s)
+        .work_centers
+        .get_mut(&key("W"))
+        .unwrap()
+        .dates
+        .insert(
+            day(5),
+            CapacityDay {
+                station_s: 8 * H,
+                bucket_s: 8 * H,
+            },
+        );
+    let r = plan(&s).unwrap();
+    assert_eq!(
+        loads(&r),
+        [(1, "weld", day(7), 16 * H), (1, "weld", day(8), 4 * H)]
+    );
+    assert_eq!(dates(&r), [day(9)]);
+    assert_eq!(r.planned_orders[0].required_release_date, day(3));
+    assert!(r.actions.is_empty());
+}
+#[test]
+fn capacity_10_five_splits_and_three_delays() {
+    let s = shop(16, 5, 2);
+    let r = plan(&s).unwrap();
+    assert_dates(&r, &[(1, 1, 2), (0, 0, 1), (1, 2, 3), (1, 3, 4), (1, 4, 7)]);
+
+    assert_eq!(dates(&r), [1, 2, 3, 4, 7].map(day));
+    assert_eq!(
+        loads(&r),
+        [1, 0, 2, 3, 4]
+            .into_iter()
+            .zip(1..)
+            .map(|(d, n)| (n, "weld", day(d), 16 * H))
+            .collect::<Vec<_>>()
+    );
+    assert!(r.planned_orders.iter().all(|o| !o.past_due));
+    assert_eq!(r.actions.len(), 3);
+    for ((a, d), id) in r.actions.iter().zip([3, 4, 7]).zip(3..) {
+        assert_eq!(
+            a.target,
+            mrp_core::ActionTarget::PlannedOrder(mrp_core::PlannedOrderId(id))
+        );
+        assert_eq!(a.action_type, ActionType::CapacityDelay);
+        assert_eq!(
+            (a.scheduled_date, a.suggested_date),
+            (Some(day(d)), Some(day(2)))
+        );
+        assert!(a.reason.contains("Mill"));
+    }
+    assert!(
+        plan(&random::convert(s, &r, false))
+            .unwrap()
+            .planned_orders
+            .is_empty()
+    );
+}
+#[test]
+fn capacity_11_cutoff_uses_all_splits() {
+    let mut s = shop(20, 3, 3);
+    cap(&mut s).work_centers.insert(key("W"), center(16, 51840));
+    let r = plan(&s).unwrap();
+    assert_dates(&r, &[(1, 1, 3), (0, 0, 2), (1, 0, 7)]);
+
+    assert_eq!(dates(&r), [day(2), day(3), day(7)]);
+    assert_eq!(r.actions.len(), 1);
+    let a = &r.actions[0];
+    assert_eq!(a.action_type, ActionType::CapacityDelay);
+    assert_eq!(
+        a.target,
+        mrp_core::ActionTarget::PlannedOrder(mrp_core::PlannedOrderId(3))
+    );
+    assert_eq!(
+        (a.scheduled_date, a.suggested_date),
+        (Some(day(7)), Some(day(3)))
+    );
+    assert_eq!(
+        loads(&r),
+        [
+            (1, "weld", day(1), 20160),
+            (1, "weld", day(2), 51840),
+            (2, "weld", day(0), 40320),
+            (2, "weld", day(1), 31680),
+            (3, "weld", day(0), 11520),
+            (3, "weld", day(3), 51840),
+            (3, "weld", day(4), 8640)
+        ]
+    );
+    assert!(
+        plan(&random::convert(s.clone(), &r, false))
+            .unwrap()
+            .planned_orders
+            .is_empty()
+    );
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("product");
+    b.po(&item, 1, 4);
+    b.po(&item, 2, 7);
+    s.supplies = b.build().supplies;
+    assert!(plan(&s).unwrap().planned_orders.is_empty());
+}
+#[test]
+fn capacity_14_vendor_and_discarded_attempts() {
+    let mut s = shop(16, 1, 2);
+    cap(&mut s)
+        .stored_operations
+        .extend([stored("W", day(0), 16 * H), stored("W", day(1), 8 * H)]);
+    let r = plan(&s).unwrap();
+    assert_eq!(
+        loads(&r),
+        [(1, "weld", day(1), 8 * H), (1, "weld", day(2), 8 * H)]
+    );
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("product");
+    b.buy(&item, 2);
+    let mut vendor = b.build().sources.remove(0);
+    vendor.priority = 2;
+    s.sources.push(vendor);
+    let r = plan(&s).unwrap();
+    assert_eq!(r.planned_orders[0].order_type, OrderType::Purchase);
+    assert_eq!(dates(&r), [day(2)]);
+    assert!(r.planned_order_loads.is_empty());
+    assert!(r.capacity_loads.iter().all(|l| l.existing_s == l.load_s));
+    let mut s = shop(16, 1, 1);
+    s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[0].period_order_days = Some(3);
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("product");
+    b.sale(&item, 1, 2);
+    s.demands.extend(b.build().demands);
+    let r = plan(&s).unwrap();
+    assert_eq!(
+        loads(&r),
+        [(1, "weld", day(0), 16 * H), (2, "weld", day(1), 16 * H)]
+    );
+    assert_eq!(r.planned_orders[1].split_index, 1);
+}
+#[test]
+fn capacity_15_sale_before_refill() {
+    for (first, second) in [("A", "B"), ("B", "A")] {
+        let mut b = SnapshotBuilder::default();
+        let mut input = CapacityInput::default();
+        input.work_centers.insert(key("W"), center(16, 16 * H));
+        for id in [first, second] {
+            let node = b.item(id);
+            let rev = b.bom(&node);
+            b.make(&node, &rev, 1);
+            input.routes.insert(rev, vec![op(id, "W", 16)]);
+            if id == second {
+                b.sale(&node, 1, 1);
+            }
+        }
+        let mut s = b.build();
+        s.capacity = Some(input);
+        s.policies[0].safety_stock_qty = Decimal::ONE;
+        let r = plan(&s).unwrap();
+        assert_eq!(
+            loads(&r),
+            [(1, second, day(0), 16 * H), (2, first, day(1), 16 * H)]
+        );
+        s.policies.reverse();
+        s.sources.reverse();
+        s.boms.reverse();
+        assert_eq!(r, plan(&s).unwrap());
+    }
+}
+#[test]
+fn capacity_16_unlimited_mixed_station_days() {
+    let mut s = shop(10, 2, 2);
+    let mut short = center(8, 0);
+    short.unlimited = true;
+    cap(&mut s).work_centers.insert(key("P"), short);
+    cap(&mut s)
+        .work_centers
+        .get_mut(&key("W"))
+        .unwrap()
+        .unlimited = true;
+    cap(&mut s)
+        .routes
+        .values_mut()
+        .next()
+        .unwrap()
+        .push(op("paint", "P", 3));
+    let r = plan(&s).unwrap();
+    assert_eq!(
+        loads(&r),
+        [
+            (1, "paint", day(1), 3 * H),
+            (1, "weld", day(1), 10 * H),
+            (2, "paint", day(1), 3 * H),
+            (2, "weld", day(1), 10 * H)
+        ]
+    );
+    assert!(r.capacity_loads.is_empty());
+}
+#[test]
+fn capacity_17_reorder_after_horizon() {
+    let mut s = shop(15, 0, 0);
+    s.sources[0].max_order_qty = None;
+    let p = &mut s.policies[0];
+    p.planning_method = PlanningMethod::Rop;
+    p.lot_sizing_rule = LotSizingRule::Foq;
+    p.fixed_order_qty = Some(Decimal::TWO);
+    p.reorder_point_qty = Some(Decimal::ONE);
+    s.display_horizon_date = day(1);
+    s.calc_horizon_date = day(1);
+    cap(&mut s)
+        .stored_operations
+        .extend([stored("W", day(0), 16 * H), stored("W", day(1), 16 * H)]);
+    let r = plan(&s).unwrap();
+    assert_eq!(loads(&r), [(1, "weld", day(2), 16 * H)]);
+    assert_eq!(dates(&r), [day(3)]);
+    assert!(r.actions.is_empty());
+    assert!(
+        plan(&random::convert(s, &r, false))
+            .unwrap()
+            .planned_orders
+            .is_empty()
+    );
+}
+#[test]
+fn capacity_existing_remaining_overload_and_overdue() {
+    let mut s = shop(16, 1, 1);
+    cap(&mut s).add_started_order(
+        ExistingOrder {
+            id: key("started"),
+            receipt_date: day(1),
+            operations: vec![RemainingOperation {
+                work_center_id: key("W"),
+                remaining_s: 2 * H,
+            }],
+        },
+        vec![[(day(-2), 6 * H), (day(-1), 4 * H)].into()],
+    );
+    for (id, d, h) in [("overdue", 0, 8), ("later", 2, 16), ("early", 1, 16)] {
+        cap(&mut s).existing_orders.push(ExistingOrder {
+            id: key(id),
+            receipt_date: day(d),
+            operations: vec![RemainingOperation {
+                work_center_id: key("W"),
+                remaining_s: h * H,
+            }],
+        });
+    }
+    let r = plan(&s).unwrap();
+    assert_eq!(
+        r.capacity_loads
+            .iter()
+            .map(|l| (l.load_date, l.existing_s, l.load_s))
+            .collect::<Vec<_>>(),
+        [
+            (day(0), 18 * H, 18 * H),
+            (day(1), 16 * H, 16 * H),
+            (day(2), 8 * H, 16 * H),
+            (day(3), 0, 8 * H)
+        ]
+    );
+    cap(&mut s).existing_orders.reverse();
+    assert_eq!(plan(&s).unwrap(), r);
+}
+
+#[test]
+#[ignore = "Release timing for a large synthetic plan"]
+fn capacity_timing() {
+    // Keep the station count fixed so the full prefix grows from 625
+    // to 3,125 working days. Each demand stays below the split limit.
+    for per_group in [1000, 5000] {
+        let mut s = shop(1, 0, 0);
+        s.calc_horizon_date = day(2700);
+        cap(&mut s)
+            .work_centers
+            .insert(key("W"), center(16, 16 * H * 10));
+        let mut b = SnapshotBuilder::default();
+        let item = b.item("product");
+        for i in 0..100 {
+            b.sale(&item, per_group, i);
+        }
+        s.demands = b.build().demands;
+        let mut input = s.capacity.take();
+        for enabled in [false, true] {
+            if enabled {
+                s.capacity = input.take();
+            }
+            let start = std::time::Instant::now();
+            let r = plan(&s).unwrap();
+            eprintln!(
+                "capacity {enabled}, {} lots in {:?}",
+                r.planned_orders.len(),
+                start.elapsed()
+            );
+            let count = usize::try_from(per_group * 100).unwrap();
+            assert_eq!(r.planned_orders.len(), count);
+            if enabled {
+                assert_eq!(r.planned_order_loads.len(), count);
+                assert_eq!(r.capacity_loads.len(), count / 160);
+                assert!(r.capacity_loads.iter().all(|row| row.load_s == 160 * H));
+            }
+        }
+    }
+}
+
+#[test]
+fn capacity_18_weekly_limit_and_unlimited_closure() {
+    let mut s = shop(1, 1, 1);
+    let wc = cap(&mut s).work_centers.get_mut(&key("W")).unwrap();
+    wc.weekly.fill(CapacityDay::default());
+    wc.dates.insert(
+        day(0),
+        CapacityDay {
+            station_s: H,
+            bucket_s: H,
+        },
+    );
+    assert!(
+        mrp_core::validate(&s)
+            .unwrap_err()
+            .to_string()
+            .contains("Mill")
+    );
+    cap(&mut s)
+        .work_centers
+        .get_mut(&key("W"))
+        .unwrap()
+        .unlimited = true;
+    assert_eq!(loads(&plan(&s).unwrap()), [(1, "weld", day(0), H)]);
+    cap(&mut s)
+        .work_centers
+        .get_mut(&key("W"))
+        .unwrap()
+        .dates
+        .clear();
+    assert!(plan(&s).unwrap_err().to_string().contains("Mill"));
+}
+
+#[test]
+fn capacity_invalid_calendar_or_duplicate_operation() {
+    let mut s = shop(1, 1, 1);
+    let route = cap(&mut s).routes.values_mut().next().unwrap();
+    route.push(route[0].clone());
+    assert!(plan(&s).is_err());
+    cap(&mut s).routes.values_mut().next().unwrap().pop();
+    cap(&mut s).work_centers.get_mut(&key("W")).unwrap().weekly[0].bucket_s = -1;
+    assert!(plan(&s).is_err());
+    s.capacity = None;
+    assert!(plan(&s).is_ok());
+}
+
+#[test]
+fn review_1_insufficient_hours_reconstruct_the_whole_order() {
+    for receipt in [0, 1] {
+        let mut s = shop(6, 1, 1);
+        let c = cap(&mut s);
+        c.work_centers.insert(key("P"), center(16, 16 * H));
+        c.add_started_order(
+            ExistingOrder {
+                id: key("started"),
+                receipt_date: day(receipt),
+                operations: vec![
+                    RemainingOperation {
+                        work_center_id: key("P"),
+                        remaining_s: 2 * H,
+                    },
+                    RemainingOperation {
+                        work_center_id: key("W"),
+                        remaining_s: 12 * H,
+                    },
+                ],
+            },
+            vec![[(day(4), 3 * H)].into(), [(day(0), 10 * H)].into()],
+        );
+        let r = plan(&s).unwrap();
+        assert_eq!(
+            loads(&r),
+            [(1, "weld", day(0), 4 * H), (1, "weld", day(1), 2 * H)],
+            "receipt {receipt}"
+        );
+        assert_eq!(
+            r.capacity_loads
+                .iter()
+                .map(|l| (l.work_center_id.0.as_str(), l.load_date, l.existing_s))
+                .collect::<Vec<_>>(),
+            [
+                ("P", day(0), 2 * H),
+                ("W", day(0), 12 * H),
+                ("W", day(1), 0)
+            ]
+        );
+    }
+}
+
+#[test]
+fn review_2_unused_legacy_forward_dates() {
+    let mut s = shop(1, 1, 1);
+    s.sources[0].lead_time_days = 3;
+    s.calendars[0].exceptions = (3..369).map(|d| (day(d), false)).collect();
+    cap(&mut s)
+        .stored_operations
+        .push(stored("W", day(0), 16 * H));
+    let r = plan(&s).unwrap();
+    let o = &r.planned_orders[0];
+    assert_eq!(
+        (
+            o.required_release_date,
+            o.release_date,
+            o.receipt_date,
+            o.available_date
+        ),
+        (day(-4), day(1), day(2), day(2))
+    );
+    assert!(o.past_due);
+}
+
+#[test]
+fn review_4_retired_center_keeps_frozen_work() {
+    let mut s = shop(1, 0, 0);
+    cap(&mut s).work_centers.insert(key("old"), center(0, 0));
+    cap(&mut s)
+        .stored_operations
+        .push(stored("old", day(0), 10 * H));
+    let r = plan(&s).unwrap();
+    let l = &r.capacity_loads[0];
+    assert_eq!(
+        (l.load_date, l.capacity_s, l.existing_s, l.load_s),
+        (day(0), 0, 10 * H, 10 * H)
+    );
+    cap(&mut s).work_centers.remove(&key("old"));
+    assert!(plan(&s).is_err());
+}
+
+#[test]
+fn review_5_zero_bucket_is_not_contention() {
+    let mut s = shop(1, 1, 0);
+    let c = cap(&mut s);
+    for id in ["prep", "X"] {
+        let mut wc = center(16, 16 * H);
+        wc.number = id.into();
+        c.work_centers.insert(key(id), wc);
+    }
+    c.work_centers.get_mut(&key("W")).unwrap().dates.insert(
+        day(1),
+        CapacityDay {
+            station_s: 1,
+            bucket_s: 0,
+        },
+    );
+    let route = c.routes.values_mut().next().unwrap();
+    route.insert(0, op("setup", "prep", 16));
+    route.push(op("finish", "X", 1));
+    c.stored_operations
+        .extend([stored("X", day(2), 16 * H), stored("W", day(0), 16 * H)]);
+    let r = plan(&s).unwrap();
+    let delay = r
+        .actions
+        .iter()
+        .find(|a| a.action_type == ActionType::CapacityDelay)
+        .unwrap();
+    assert!(
+        delay.reason.contains("X") && !delay.reason.contains("Mill"),
+        "{}",
+        delay.reason
+    );
+    cap(&mut s).stored_operations.pop();
+    assert_eq!(plan(&s).unwrap().actions, r.actions);
+}
+
+#[test]
+#[ignore = "release comparison of 10,000 lots with and without long closures"]
+fn review_6_skip_shutdown_in_both_directions() {
+    for backward in [false, true] {
+        let mut times = Vec::new();
+        for length in [0, 900] {
+            let mut s = shop(1, 10_000, if backward { 910 } else { 0 });
+            s.calc_horizon_date = day(920);
+            let mut wc = center(16, 10_000 * H);
+            let start = if backward { 910 - length } else { 0 };
+            wc.dates = (start..start + length)
+                .map(|d| (day(d), CapacityDay::default()))
+                .collect();
+            cap(&mut s).work_centers.insert(key("W"), wc);
+            let start = std::time::Instant::now();
+            let r = plan(&s).unwrap();
+            times.push(start.elapsed());
+            assert_eq!(r.planned_orders.len(), 10000);
+            let d = if backward {
+                if length == 0 { 907 } else { 9 }
+            } else {
+                length
+            };
+            assert!(
+                r.planned_order_loads
+                    .iter()
+                    .all(|row| row.load_date == day(d))
+            );
+        }
+        eprintln!("backward {backward} open and 900 closed days {times:?}");
+        assert!(times[1] < times[0] * 5, "backward {backward} {times:?}");
+    }
+}

@@ -263,6 +263,8 @@ pub async fn load_run(pool: &PgPool, run: Uuid) -> Result<PlanningResult, Error>
         ids.supplies.insert(row.id, ids.supply(row)?);
     }
     Ok(PlanningResult {
+        planned_order_loads: Vec::new(),
+        capacity_loads: Vec::new(),
         planned_orders: orders
             .into_iter()
             .map(|r| ids.order(r))

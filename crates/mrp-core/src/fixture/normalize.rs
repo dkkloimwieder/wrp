@@ -18,6 +18,8 @@ pub struct NormalizedResult {
     requirements: Vec<Arc<Need>>,
     peggings: Vec<Peg>,
     actions: Vec<Message>,
+    loads: Vec<(Arc<Order>, OperationLoad)>,
+    totals: Vec<crate::CapacityLoad>,
 }
 
 // Share descriptions across all references to a lot or need. Arc orders and
@@ -277,6 +279,17 @@ fn describe_action(row: &ActionMessage, orders: &Orders, needs: &Needs) -> Messa
     }
 }
 
+type OperationLoad = (ExtKey, ExtKey, NaiveDate, i64);
+
+fn load(row: &crate::PlannedOrderLoad) -> OperationLoad {
+    (
+        row.bom_operation_id.clone(),
+        row.work_center_id.clone(),
+        row.load_date,
+        row.load_s,
+    )
+}
+
 fn ledger(result: &PlanningResult, orders: &Orders) -> NormalizedResult {
     let needs = describe_requirements(&result.requirements, orders);
     let peggings = sorted(
@@ -293,6 +306,13 @@ fn ledger(result: &PlanningResult, orders: &Orders) -> NormalizedResult {
     );
 
     NormalizedResult {
+        loads: sorted(
+            result
+                .planned_order_loads
+                .iter()
+                .map(|r| (orders[&r.planned_order_id].clone(), load(r))),
+        ),
+        totals: sorted(result.capacity_loads.iter().cloned()),
         planned_orders: sorted(orders.values().cloned()),
         requirements: sorted(needs.into_values()),
         peggings,
@@ -308,6 +328,7 @@ enum Link {
     Enables(Arc<Need>),
     Peg(Peg),
     InputPeg(Peg),
+    Load(OperationLoad),
     ActionMessage(Message),
 }
 
@@ -354,6 +375,12 @@ fn planned_order_links(
                 .or_default()
                 .push(Link::ActionMessage(describe_action(row, orders, &needs)));
         }
+    }
+    for row in &result.planned_order_loads {
+        links
+            .entry(row.planned_order_id)
+            .or_default()
+            .push(Link::Load(load(row)));
     }
     for rows in links.values_mut() {
         rows.sort_unstable();
