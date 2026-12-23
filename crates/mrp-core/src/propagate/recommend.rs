@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
-use super::{Assignments, Dates, Projected, Timing, peg_date, safety::Margin};
+use super::{AssignmentIndex, Dates, Projected, Timing, peg_date, safety::Margin};
 use crate::{
     ActionMessage, ActionType, ExtKey, ItemSource, PeggingType, PlanError, PlanningResult,
-    PlanningSnapshot, PoolNodeKey, ReqId, SafetyStockPolicy, SourceType, SupplyOccurrence,
-    SupplyRef, SupplyType, net, qty,
+    PlanningSnapshot, PoolNodeKey, SafetyStockPolicy, SourceType, SupplyOccurrence, SupplyRef,
+    SupplyType, net, qty,
     schedule::{CalendarIndex, add_gr_days, receipt_by},
 };
 
@@ -27,7 +27,7 @@ struct PoolDemand {
 pub(super) fn run(
     snapshot: &PlanningSnapshot,
     calendars: &CalendarIndex<'_>,
-    assignments: &BTreeMap<ReqId, Assignments>,
+    assignments: AssignmentIndex,
     dates: &Dates,
     unassigned: &[net::UnassignedReceipt<'_>],
     mut margins: BTreeMap<&PoolNodeKey, Margin>,
@@ -71,7 +71,7 @@ pub(super) fn run(
     }
     let mut earliest = BTreeMap::new();
     for row in &result.requirements {
-        let Some(input) = assignments.get(&row.id) else {
+        let Some(input) = assignments.get(row.id) else {
             continue;
         };
         if !input.unassigned.is_zero()
@@ -79,7 +79,7 @@ pub(super) fn run(
         {
             pool.review_uncertain = true;
         }
-        for &i in &input.pegs {
+        for &i in input.pegs {
             let peg = &result.peggings[i];
             let projected = peg_date(peg, dates);
             if peg.pegging_type == PeggingType::Soft
@@ -108,6 +108,7 @@ pub(super) fn run(
             }
         }
     }
+    drop(assignments);
     // Decide which receipts must stay early before moving any receipts later.
     for group in unassigned.chunk_by(|a, b| a.receipt.node == b.receipt.node) {
         if let Some(pool) = pools.get_mut(&group[0].receipt.node)

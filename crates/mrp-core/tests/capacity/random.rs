@@ -495,16 +495,86 @@ fn default_plan_digests() {
                 .iter()
                 .all(|r| r.available_date <= Some(s.calc_horizon_date))
         );
-        let capacity = s.capacity.take();
-        for (digest, mode) in digests.iter_mut().zip([None, capacity]) {
-            s.capacity = mode;
-            for byte in serde_json::to_vec(&plan(&s).unwrap()).unwrap() {
-                *digest = (*digest ^ u64::from(byte)).wrapping_mul(0x100000001b3);
-            }
-        }
+        add_plan_digests(s, &mut digests).unwrap();
     }
     assert_eq!(
         digests,
         [13_124_264_236_880_672_236, 2_599_810_992_284_212_451]
+    );
+}
+
+fn add_plan_digests(
+    mut snapshot: PlanningSnapshot,
+    digests: &mut [u64; 2],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let capacity = snapshot.capacity.take();
+    for (digest, mode) in digests.iter_mut().zip([None, capacity]) {
+        snapshot.capacity = mode;
+        for byte in serde_json::to_vec(&plan(&snapshot)?)? {
+            *digest = (*digest ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+    Ok(())
+}
+
+// Recorded on f3948a6. Cover paths absent from the random shop in both modes.
+#[test]
+fn transfer_phantom_and_cycle_digests() {
+    let mut b = SnapshotBuilder::default();
+    let product = b.item("product");
+    let kit = b.item("kit");
+    let part = b.item("part");
+    let origin = b.site(&key("daily"));
+    let remote = b.item_at("part", &origin);
+    let route = b.bom(&product);
+    b.component(&route, &kit, 1);
+    b.make(&product, &route, 1);
+    let parts = b.bom(&kit);
+    b.component(&parts, &part, 2);
+    b.make(&kit, &parts, 0);
+    b.transfer(&part, &origin, 1);
+    b.buy(&remote, 3);
+    b.forecast(&product, 7, 4);
+    let sale = b.sale(&product, 3, 3);
+    let reserved = b.hard_inventory(&product, 1);
+    b.hard_allocation(&reserved, &sale, 1);
+    let mut project = product.clone();
+    project.demand_pool_id = key("project");
+    b.sale(&project, 2, 3);
+    b.po(&project, 1, 1);
+
+    // Historical jobs can depend on one another even with purchase routes.
+    let a = b.item("a");
+    let other = b.item("b");
+    b.buy(&a, 20);
+    b.buy(&other, 20);
+    let first = b.work_order(&a, 1, 0, 2, Some(2));
+    let second = b.work_order(&other, 1, 0, 1, Some(1));
+    b.work_order_input(&first, &other, 1, 0);
+    b.work_order_input(&second, &a, 1, 0);
+    // Both pools have unassigned receipts before the cycle messages.
+    b.po(&a, 1, 8);
+    b.po(&other, 2, 8);
+    b.sale(&other, 1, 12);
+
+    let mut snapshot = b.build();
+    snapshot.policies[1].phantom = true;
+    snapshot.opening_stock[0].expiring.insert(
+        key("lot"),
+        mrp_core::ExpiringStock {
+            free_qty: 1.into(),
+            last_usable_date: day(1),
+        },
+    );
+    snapshot.policies[0].pool_isolated = true;
+    let mut input = CapacityInput::default();
+    input.routes.insert(route, vec![op("weld", "W", 16)]);
+    input.work_centers.insert(key("W"), center(8, 8 * H));
+    snapshot.capacity = Some(input);
+    let mut digests = [0xcbf29ce484222325_u64; 2];
+    add_plan_digests(snapshot, &mut digests).unwrap();
+    assert_eq!(
+        digests,
+        [4_329_983_718_779_203_872, 4_153_905_296_592_391_691]
     );
 }

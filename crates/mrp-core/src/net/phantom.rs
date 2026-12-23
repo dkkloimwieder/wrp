@@ -24,7 +24,7 @@ pub(super) fn expand<'a>(
             catalog,
             source(row.need_date)?,
             ComponentParent {
-                durable_key: &plan.requirement_keys[&row.id],
+                durable_key: &plan.requirement_keys[row.id.slot()],
                 node: &row.node,
                 basis: pool.phantom_basis[&row.id],
                 need_date: row.need_date,

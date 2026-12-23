@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
-use super::Assignments;
+use super::{AssignmentIndex, Assignments};
 use crate::{
     Pegging, PlanError, PlanningResult, PlanningSnapshot, ReqId, Requirement, SupplyRef, error, qty,
 };
@@ -14,11 +14,11 @@ use crate::{
 pub(super) fn run(
     snapshot: &PlanningSnapshot,
     result: &mut PlanningResult,
-    assignments: &BTreeMap<ReqId, Assignments>,
+    assignments: &AssignmentIndex,
 ) -> Result<(), PlanError> {
     let mut phantoms = BTreeMap::new();
     for (index, row) in result.requirements.iter_mut().enumerate() {
-        if let Some(input) = assignments.get(&row.id) {
+        if let Some(input) = assignments.get(row.id) {
             settle(row, input, &result.peggings, snapshot.snapshot_date)?;
         } else {
             // Only expanded phantoms are absent from the assignment index.
@@ -34,16 +34,17 @@ pub(super) fn run(
     }
     roll_up(&mut result.requirements, phantoms, snapshot.snapshot_date);
     for row in &result.requirements {
-        if let Some(input) = assignments.get(&row.id) {
+        if let Some(input) = assignments.get(row.id) {
             check_requirement(row, input, &result.peggings)?;
         }
     }
+
     check_supplies(snapshot, result)
 }
 
 fn settle(
     row: &mut Requirement,
-    input: &Assignments,
+    input: Assignments<'_>,
     pegs: &[Pegging],
     snapshot_date: NaiveDate,
 ) -> Result<(), PlanError> {
@@ -51,7 +52,7 @@ fn settle(
     let mut late = Decimal::ZERO;
     let mut uncovered = input.unassigned;
     let mut latest = None;
-    for &index in &input.pegs {
+    for &index in input.pegs {
         let peg = &pegs[index];
         let bucket = if peg.supply_uncertain {
             &mut uncovered
@@ -150,7 +151,7 @@ fn roll_up(
 
 fn check_requirement(
     row: &Requirement,
-    input: &Assignments,
+    input: Assignments<'_>,
     pegs: &[Pegging],
 ) -> Result<(), PlanError> {
     // Recompute from the dates independently of the late flags used to settle.
@@ -158,7 +159,7 @@ fn check_requirement(
     let mut on_time = Decimal::ZERO;
     let mut late = Decimal::ZERO;
     let mut uncertain = Decimal::ZERO;
-    for &index in &input.pegs {
+    for &index in input.pegs {
         let peg = &pegs[index];
         let amount = peg.pegged_qty;
         total = qty::checked_add(total, amount)?;
@@ -213,7 +214,17 @@ fn check_supplies(snapshot: &PlanningSnapshot, result: &PlanningResult) -> Resul
     // Unused supplies have zero assigned. Accumulate only referenced balances,
     // so stock outside this run's subsidiary scope never enters the arithmetic.
     let mut balances = BTreeMap::<&SupplyRef, Balance>::new();
+    let mut planned = vec![Decimal::ZERO; result.planned_orders.len()];
     for peg in &result.peggings {
+        if let SupplyRef::Planned(id) = peg.supply {
+            let Some(sum) = planned.get_mut(id.slot()) else {
+                return Err(error::internal_invariant(format!(
+                    "unknown planned supply {id:?}"
+                )));
+            };
+            *sum = qty::checked_add(*sum, peg.pegged_qty)?;
+            continue;
+        }
         let balance = balances.entry(&peg.supply).or_default();
         balance.pegged = qty::checked_add(balance.pegged, peg.pegged_qty)?;
     }
@@ -256,15 +267,19 @@ fn check_supplies(snapshot: &PlanningSnapshot, result: &PlanningResult) -> Resul
             balance.available = receipt.remaining_qty;
         }
     }
-    for order in &result.planned_orders {
-        if let Some(balance) = balances.get_mut(&SupplyRef::Planned(order.id)) {
-            balance.available = order.quantity;
-        }
-    }
     for (key, Balance { pegged, available }) in balances {
         if pegged > available {
             return Err(error::internal_invariant(format!(
                 "supply {key:?} has {pegged} pegged but only {available} available"
+            )));
+        }
+    }
+    for (order, pegged) in result.planned_orders.iter().zip(planned) {
+        if pegged > order.quantity {
+            return Err(error::internal_invariant(format!(
+                "supply {:?} has {pegged} pegged but only {} available",
+                SupplyRef::Planned(order.id),
+                order.quantity
             )));
         }
     }
@@ -290,7 +305,7 @@ mod tests {
             unreachable!("expected a stock peg to corrupt");
         };
         peg.pegged_qty = amount.into();
-        propagate::run(&snapshot, &calendars, &inputs, &mut result)
+        propagate::run(&snapshot, &calendars, inputs, &mut result)
     }
 
     #[test]
@@ -312,5 +327,26 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("supply AggregatedInventory"));
         assert!(message.contains("has 6 pegged but only 5 available"));
+    }
+
+    #[test]
+    fn two_requirements_cannot_overdraw_one_planned_supply() -> Result<(), PlanError> {
+        let mut b = SnapshotBuilder::default();
+        let part = b.item("part");
+        b.buy(&part, 1);
+        b.sale(&part, 3, 2);
+        b.sale(&part, 3, 5);
+        let snapshot = b.build();
+        let mut result = crate::plan(&snapshot)?;
+        // Change only the supply reference. Each requirement still has exactly three.
+        result.peggings[1].supply = result.peggings[0].supply.clone();
+        let error = super::check_supplies(&snapshot, &result).unwrap_err();
+        assert!(error.is_internal_invariant());
+        assert!(
+            error
+                .to_string()
+                .contains("has 6 pegged but only 3 available")
+        );
+        Ok(())
     }
 }

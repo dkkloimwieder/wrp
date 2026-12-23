@@ -72,11 +72,22 @@ pub use validate::validate;
 /// also stops planning. Cycles in actual assignments produce unknown coverage
 /// and a [dependency cycle action](ActionType::DependencyCycle).
 pub fn plan(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
+    plan_stages(snapshot, |_| {})
+}
+
+fn plan_stages(
+    snapshot: &PlanningSnapshot,
+    mut finished: impl FnMut(&str),
+) -> Result<PlanningResult, PlanError> {
     // Section 6.2 steps 1–2 validate and build the calendar index and sourcing graph.
     let (calendars, graph) = validate::prepare(snapshot)?;
+    finished("prepare");
     // Steps 3–4 group by pool and net each node in graph order.
     let (mut result, inputs) = net::run(snapshot, &graph, &calendars)?;
+    finished("net");
+    drop(graph);
     // Steps 5–6 propagate delays, reconcile coverage and check conservation.
-    propagate::run(snapshot, &calendars, &inputs, &mut result)?;
+    propagate::run(snapshot, &calendars, inputs, &mut result)?;
+    finished("propagate");
     Ok(result)
 }

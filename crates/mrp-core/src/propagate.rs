@@ -35,7 +35,36 @@ impl Projected {
     }
 }
 
-type Dates = BTreeMap<SupplyRef, Projected>;
+// External keys precede planned orders in SupplyRef order. Preserve that order
+// so sorting message targets by position has exactly the original tie breaks.
+struct SupplyIndex(BTreeMap<SupplyRef, usize>);
+
+impl SupplyIndex {
+    fn slot(&self, key: &SupplyRef) -> Option<usize> {
+        match key {
+            SupplyRef::Planned(id) => Some(self.0.len() + id.slot()),
+            SupplyRef::External { .. } => self.0.get(key).copied(),
+            _ => None,
+        }
+    }
+}
+
+struct Dates<'a> {
+    index: &'a SupplyIndex,
+    values: Vec<Option<Projected>>,
+}
+
+impl std::ops::Index<&SupplyRef> for Dates<'_> {
+    type Output = Projected;
+    #[expect(
+        clippy::expect_used,
+        reason = "access before projection is an internal bug"
+    )]
+    fn index(&self, key: &SupplyRef) -> &Projected {
+        let date = self.index.slot(key).and_then(|i| self.values[i].as_ref());
+        date.expect("every in-scope receipt and order must have a settled projection")
+    }
+}
 
 fn peg_date(peg: &Pegging, dates: &Dates) -> Projected {
     if peg.supply_uncertain {
@@ -49,12 +78,70 @@ fn peg_date(peg: &Pegging, dates: &Dates) -> Projected {
     }
 }
 
-struct Assignments {
-    unassigned: Decimal,
-    pegs: Vec<usize>,
+struct AssignmentIndex {
+    // None marks an expanded phantom, which has no assignments.
+    unassigned: Vec<Option<Decimal>>,
+    offsets: Vec<usize>,
+    indices: Vec<usize>,
 }
 
-impl Assignments {
+impl AssignmentIndex {
+    fn build(mut unassigned: Vec<Option<Decimal>>, pegs: &[Pegging]) -> Result<Self, PlanError> {
+        // Count, prefix sum, then fill backwards. This preserves even interleaved
+        // hard and soft assignments without reordering the public ledger.
+        let mut offsets = vec![0; unassigned.len() + 1];
+        for peg in pegs {
+            let i = peg.requirement_id.slot();
+            let Some(Some(open)) = unassigned.get_mut(i) else {
+                return Err(error::internal_invariant(format!(
+                    "peg must belong to a stock requirement: {peg:?}"
+                )));
+            };
+            *open = qty::checked_sub(*open, peg.pegged_qty)?;
+            offsets[i] += 1;
+        }
+        let mut end = 0;
+        for offset in &mut offsets {
+            end += *offset;
+            *offset = end;
+        }
+        let mut indices = vec![0; pegs.len()];
+        for (i, peg) in pegs.iter().enumerate().rev() {
+            let offset = &mut offsets[peg.requirement_id.slot()];
+            *offset -= 1;
+            indices[*offset] = i;
+        }
+        Ok(Self {
+            unassigned,
+            offsets,
+            indices,
+        })
+    }
+
+    fn get(&self, id: ReqId) -> Option<Assignments<'_>> {
+        let i = id.slot();
+        Some(Assignments {
+            unassigned: self.unassigned[i]?,
+            pegs: &self.indices[self.offsets[i]..self.offsets[i + 1]],
+        })
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "only stock requirements enter the graph"
+    )]
+    fn stock(&self, id: ReqId) -> Assignments<'_> {
+        self.get(id)
+            .expect("only stock requirements can consume supply")
+    }
+}
+
+struct Assignments<'a> {
+    unassigned: Decimal,
+    pegs: &'a [usize],
+}
+
+impl Assignments<'_> {
     fn coverage(&self, pegs: &[Pegging], dates: &Dates) -> Projected {
         if self.unassigned > Decimal::ZERO {
             return Projected::Unknown;
@@ -93,15 +180,23 @@ fn enabled_key(enabled: &EnabledSupply) -> SupplyRef {
 }
 
 struct Dependencies<'a> {
-    supplies: BTreeMap<SupplyRef, Supply<'a>>,
-    assignments: BTreeMap<ReqId, Assignments>,
+    index: SupplyIndex,
+    supplies: Vec<Supply<'a>>,
+    assignments: AssignmentIndex,
 }
 
 /// Index actual inputs independently of today's sourcing routes.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::panic_in_result_fn,
+        reason = "sequential ledger IDs are assigned internally by netting"
+    )
+)]
 fn index<'a>(
     snapshot: &'a PlanningSnapshot,
     result: &'a PlanningResult,
-    requirement_keys: &BTreeMap<ReqId, String>,
+    requirement_keys: Vec<String>,
 ) -> Result<Dependencies<'a>, PlanError> {
     let sites: BTreeSet<_> = snapshot
         .sites
@@ -120,75 +215,79 @@ fn index<'a>(
         .map(|p| ((&p.item_id, &p.site_location_id), p))
         .collect();
     let sources: BTreeMap<_, _> = snapshot.sources.iter().map(|s| (&s.id, s)).collect();
-    let mut supplies = BTreeMap::new();
-    for receipt in &snapshot.supplies {
-        if sites.contains(&receipt.node.site_location_id) {
-            let key = SupplyRef::External {
-                supply_type: receipt.supply_type,
-                id: receipt.id.clone(),
-            };
-            supplies.insert(
-                key,
-                Supply {
-                    timing: Timing::Existing(receipt),
-                    inputs: vec![],
-                },
-            );
-        }
+    let mut external: Vec<_> = snapshot
+        .supplies
+        .iter()
+        .filter(|receipt| sites.contains(&receipt.node.site_location_id))
+        .collect();
+    external.sort_unstable_by_key(|receipt| (receipt.supply_type, &receipt.id));
+    let mut supplies = Vec::with_capacity(external.len() + result.planned_orders.len());
+    let mut positions = BTreeMap::new();
+    for receipt in external {
+        let key = SupplyRef::External {
+            supply_type: receipt.supply_type,
+            id: receipt.id.clone(),
+        };
+        positions.insert(key, supplies.len());
+        supplies.push(Supply {
+            timing: Timing::Existing(receipt),
+            inputs: vec![],
+        });
     }
-    for order in &result.planned_orders {
+    let index = SupplyIndex(positions);
+    for (i, order) in result.planned_orders.iter().enumerate() {
+        assert!(
+            order.id.slot() == i,
+            "planned supply {:?} must occupy order slot {i}",
+            order.id
+        );
         let policy = policies[&(&order.node.item_id, &order.node.site_location_id)];
         let timing = Timing::Planned {
             order,
             source: sources[&order.item_source_id],
             gr_days: policy.gr_processing_days,
         };
-        supplies.insert(
-            SupplyRef::Planned(order.id),
-            Supply {
-                timing,
-                inputs: vec![],
-            },
-        );
+        supplies.push(Supply {
+            timing,
+            inputs: vec![],
+        });
     }
 
-    let mut assignments = BTreeMap::new();
-    // Netting emits requirements in ReqId order and pegs in stable assignment order.
+    let mut expanded_phantoms = Vec::with_capacity(result.requirements.len());
     for row in &result.requirements {
         let policy = policies[&(&row.node.item_id, &row.node.site_location_id)];
-        if policy.phantom && !policy.requires_engineering_def {
+        let expanded = policy.phantom && !policy.requires_engineering_def;
+        expanded_phantoms.push(expanded);
+        if expanded {
             // Only the expanded leaves consume supply. They retain enables_supply.
             continue;
         }
-        assignments.insert(
-            row.id,
-            Assignments {
-                unassigned: row.required_qty,
-                pegs: vec![],
-            },
-        );
         if let Some(enabled) = &row.enables_supply
-            && let Some(supply) = supplies.get_mut(&enabled_key(enabled))
+            && let Some(i) = index.slot(&enabled_key(enabled))
         {
             // An in-scope dispatch can enable an out-of-scope transfer.
-            supply.inputs.push(row);
+            supplies[i].inputs.push(row);
         }
     }
+
     // A job's inputs can belong to different graph nodes. Visit them by
     // their business lineage so node visitation cannot choose a cycle target.
-    for supply in supplies.values_mut() {
-        supply.inputs.sort_by_key(|row| &requirement_keys[&row.id]);
+    for supply in &mut supplies {
+        supply
+            .inputs
+            .sort_by_key(|row| &requirement_keys[row.id.slot()]);
     }
-    for (i, peg) in result.peggings.iter().enumerate() {
-        let Some(row) = assignments.get_mut(&peg.requirement_id) else {
-            return Err(error::internal_invariant(format!(
-                "peg must belong to a stock requirement: {peg:?}"
-            )));
-        };
-        row.unassigned = qty::checked_sub(row.unassigned, peg.pegged_qty)?;
-        row.pegs.push(i);
-    }
+
+    drop(requirement_keys);
+    let unassigned = result
+        .requirements
+        .iter()
+        .zip(expanded_phantoms)
+        .map(|(row, expanded)| (!expanded).then_some(row.required_qty))
+        .collect();
+    let assignments = AssignmentIndex::build(unassigned, &result.peggings)?;
     Ok(Dependencies {
+        index,
         supplies,
         assignments,
     })
@@ -200,16 +299,21 @@ fn index<'a>(
 pub(crate) fn run(
     snapshot: &PlanningSnapshot,
     calendars: &CalendarIndex<'_>,
-    inputs: &net::ProjectionInputs<'_>,
+    inputs: net::ProjectionInputs<'_>,
     result: &mut PlanningResult,
 ) -> Result<(), PlanError> {
-    let dependencies = index(snapshot, result, &inputs.requirement_keys)?;
+    let dependencies = index(snapshot, result, inputs.requirement_keys)?;
+
     let (dates, actions) = walk(
-        &dependencies,
+        &dependencies.index,
+        &dependencies.supplies,
+        &dependencies.assignments,
         &result.peggings,
         snapshot.snapshot_date,
         calendars,
     )?;
+
+    drop(dependencies.supplies);
     let assignments = dependencies.assignments;
     result.actions.extend(actions);
 
@@ -224,10 +328,10 @@ pub(crate) fn run(
         order.projected_available_date = dates[&SupplyRef::Planned(order.id)].date();
     }
     for row in &result.requirements {
-        let Some(input) = assignments.get(&row.id) else {
+        let Some(input) = assignments.get(row.id) else {
             continue;
         };
-        for &i in &input.pegs {
+        for &i in input.pegs {
             let peg = &mut result.peggings[i];
             let projected = peg_date(peg, &dates);
             peg.effective_avail_date = projected.date();
@@ -235,92 +339,95 @@ pub(crate) fn run(
             peg.late = projected.date().is_some_and(|d| d > row.need_date);
         }
     }
+
     reconcile::run(snapshot, result, &assignments)?;
     recommend::run(
         snapshot,
         calendars,
-        &assignments,
+        assignments,
         &dates,
         &inputs.receipts,
         margins,
         result,
-    )?;
-    Ok(())
+    )
 }
 
-fn walk(
-    dependencies: &Dependencies<'_>,
+fn walk<'a>(
+    index: &'a SupplyIndex,
+    supplies: &[Supply<'_>],
+    assignments: &AssignmentIndex,
     pegs: &[Pegging],
     snapshot_date: NaiveDate,
     calendars: &CalendarIndex<'_>,
-) -> Result<(Dates, Vec<ActionMessage>), PlanError> {
-    enum Step<'a> {
-        Visit(&'a SupplyRef),
-        Finish(&'a SupplyRef),
+) -> Result<(Dates<'a>, Vec<ActionMessage>), PlanError> {
+    enum Step {
+        Visit(usize),
+        Finish(usize),
     }
-    let Dependencies {
-        supplies,
-        assignments,
-    } = dependencies;
-    let mut dates = Dates::new();
+    let mut dates = Dates {
+        index,
+        values: vec![None; supplies.len()],
+    };
     let mut cycles = BTreeSet::new();
     let mut delayed = BTreeSet::new();
-    let mut visiting = BTreeSet::new();
+    let mut visiting = vec![false; supplies.len()];
     let mut stack = Vec::new();
     // Every cycle includes an existing receipt because planned routes form
     // a DAG. Visit those roots first, in business order, before any remaining lots.
-    let mut roots: Vec<_> = supplies.keys().collect();
-    roots.sort_unstable_by_key(|key| match supplies[*key].timing {
-        Timing::Existing(receipt) => (false, receipt.durable_key.as_str(), *key),
-        Timing::Planned { .. } => (true, "", *key),
+    let first_planned = index.0.len();
+    let mut roots: Vec<_> = (0..first_planned).collect();
+    roots.sort_unstable_by_key(|&key| match supplies[key].timing {
+        Timing::Existing(receipt) => (receipt.durable_key.as_str(), key),
+        Timing::Planned { .. } => ("", key),
     });
-    for root in roots {
+    for root in roots.into_iter().chain(first_planned..supplies.len()) {
         stack.push(Step::Visit(root));
         while let Some(step) = stack.pop() {
             match step {
                 Step::Visit(key) => {
-                    if dates.contains_key(key) {
+                    if dates.values[key].is_some() {
                         continue;
                     }
-                    visiting.insert(key);
+                    visiting[key] = true;
                     stack.push(Step::Finish(key));
                     // Reverse both lists so the stack visits the first assignment first.
                     let inputs = supplies[key]
                         .inputs
                         .iter()
-                        .flat_map(|row| &assignments[&row.id].pegs);
+                        .flat_map(|row| assignments.stock(row.id).pegs);
                     for &i in inputs.rev() {
-                        let child = &pegs[i].supply;
-                        if visiting.contains(child) {
+                        let Some(child) = index.slot(&pegs[i].supply) else {
+                            continue;
+                        };
+                        if visiting[child] {
                             // Parallel pegs on the same back edge close only one cycle.
                             // The pending finishes carry Unknown back along the path.
                             cycles.insert((child, key));
-                            dates.insert(child.clone(), Projected::Unknown);
-                        } else if matches!(
-                            child,
-                            SupplyRef::External { .. } | SupplyRef::Planned(_)
-                        ) {
+                            dates.values[child] = Some(Projected::Unknown);
+                        } else {
                             stack.push(Step::Visit(child));
                         }
                     }
                 }
                 Step::Finish(key) => {
-                    visiting.remove(key);
-                    if dates.contains_key(key) {
+                    visiting[key] = false;
+                    if dates.values[key].is_some() {
                         // A back edge already settled this supply and owns its message.
                         continue;
                     }
                     let supply = &supplies[key];
-                    let inputs = supply
-                        .inputs
-                        .iter()
-                        .map(|row| (row.need_date, assignments[&row.id].coverage(pegs, &dates)));
+                    let inputs = supply.inputs.iter().map(|row| {
+                        (
+                            row.need_date,
+                            assignments.stock(row.id).coverage(pegs, &dates),
+                        )
+                    });
                     let projected = supply.timing.project(inputs, snapshot_date, calendars)?;
                     // Only dependent supplies can have a late component.
                     if !supply.inputs.is_empty() && supply.timing.late_or_unknown(projected) {
                         delayed.insert(key);
                     }
-                    dates.insert(key.clone(), projected);
+                    dates.values[key] = Some(projected);
                 }
             }
         }
@@ -339,7 +446,7 @@ fn walk(
     for key in delayed {
         let timing = &supplies[key].timing;
         let item = &timing.node().item_id.0;
-        let date = dates[key].date();
+        let date = dates.values[key].and_then(Projected::date);
         let reason = match (date, timing) {
             (Some(day), _) => format!("Item {item} is projected to be available late on {day}."),
             (None, Timing::Existing(receipt))

@@ -16,12 +16,33 @@ pub struct ReqId(
     pub u64,
 );
 
+// Netting assigns both sequences from one, in append order. The corresponding
+// vectors already fit in memory, so these internal positions must fit usize.
+#[expect(clippy::expect_used, reason = "only netting assigns run-local IDs")]
+fn ledger_slot(id: u64) -> usize {
+    id.checked_sub(1)
+        .and_then(|slot| usize::try_from(slot).ok())
+        .expect("run-local IDs start at one and must fit their ledger")
+}
+
+impl ReqId {
+    pub(crate) fn slot(self) -> usize {
+        ledger_slot(self.0)
+    }
+}
+
 /// Sequential planned order identifier mapped to a UUID during persistence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PlannedOrderId(
     /// Sequence number within the run.
     pub u64,
 );
+
+impl PlannedOrderId {
+    pub(crate) fn slot(self) -> usize {
+        ledger_slot(self.0)
+    }
+}
 
 /// Item and site sharing a planning policy and sourcing route.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

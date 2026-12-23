@@ -35,6 +35,17 @@ pub use crate::net::group_cutoffs;
 #[doc(inline)]
 pub use normalize::{NormalizedResult, normalize};
 
+/// Plans a snapshot and reports each completed stage to a benchmark.
+///
+/// # Errors
+/// Returns the same errors as [crate::plan].
+pub fn plan_with_stages(
+    snapshot: &PlanningSnapshot,
+    finished: impl FnMut(&str),
+) -> Result<PlanningResult, crate::PlanError> {
+    crate::plan_stages(snapshot, finished)
+}
+
 /// Returns Day 0 plus the signed number of calendar days.
 ///
 /// # Panics

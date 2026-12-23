@@ -14,7 +14,7 @@ fn project(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
     validate(snapshot)?;
     let calendars = CalendarIndex::new(snapshot)?;
     let (mut result, inputs) = net::run(snapshot, &graph::build(snapshot)?, &calendars)?;
-    super::run(snapshot, &calendars, &inputs, &mut result)?;
+    super::run(snapshot, &calendars, inputs, &mut result)?;
     Ok(result)
 }
 
@@ -1045,5 +1045,32 @@ fn planned_lot_in_a_cycle_makes_mixed_customer_coverage_unknown() -> Result<(), 
     assert_eq!(pegs[1].pegged_qty, 1.into());
     assert!(pegs[1].supply_uncertain);
     assert_eq!(row.projected_coverage_date, None);
+    Ok(())
+}
+
+#[test]
+fn interleaved_assignments_keep_ledger_order_across_empty_and_phantom_rows() -> Result<(), PlanError>
+{
+    use crate::{PeggingType, PlannedOrderId, ReqId};
+    let pegs = [1, 4, 1, 4, 4].map(|id| Pegging {
+        requirement_id: ReqId(id),
+        pegging_type: PeggingType::Soft,
+        allocation_line_id: None,
+        supply: SupplyRef::Planned(PlannedOrderId(1)),
+        effective_avail_date: None,
+        supply_uncertain: false,
+        pegged_qty: 1.into(),
+        late: false,
+    });
+    let assignments = super::AssignmentIndex::build(
+        vec![Some(2.into()), None, Some(5.into()), Some(4.into())],
+        &pegs,
+    )?;
+    assert_eq!(assignments.stock(ReqId(1)).pegs, [0, 2]);
+    assert!(assignments.get(ReqId(2)).is_none());
+    assert!(assignments.stock(ReqId(3)).pegs.is_empty());
+    let last = assignments.stock(ReqId(4));
+    assert_eq!(last.pegs, [1, 3, 4]);
+    assert_eq!(last.unassigned, 1.into());
     Ok(())
 }

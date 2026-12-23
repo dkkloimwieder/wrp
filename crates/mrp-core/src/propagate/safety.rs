@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
-use super::{Assignments, Dates};
+use super::{AssignmentIndex, Dates};
 use crate::{
     ActionMessage, ActionTarget, ActionType, PeggingType, PlanError, PlanningResult,
-    PlanningSnapshot, ReqId, SafetyStockPolicy, SupplyRef, net::SafetyFloor, qty,
+    PlanningSnapshot, SafetyStockPolicy, SupplyRef, net::SafetyFloor, qty,
 };
 
 /// Free stock above the protected quantity after each day's needs.
@@ -25,7 +25,7 @@ pub(super) fn report<'a>(
     floor: &'a SafetyFloor,
     snapshot: &PlanningSnapshot,
     dates: &Dates,
-    assignments: &BTreeMap<ReqId, Assignments>,
+    assignments: &AssignmentIndex,
     result: &mut PlanningResult,
 ) -> Result<Margin<'a>, PlanError> {
     let snapshot_date = snapshot.snapshot_date;
@@ -58,7 +58,7 @@ pub(super) fn report<'a>(
     // The balances contain only leftovers. Add each soft peg for just the
     // interval when it was free. Hard reservations never enter the balance.
     for row in &result.requirements[floor.requirements.clone()] {
-        for &i in &assignments[&row.id].pegs {
+        for &i in assignments.stock(row.id).pegs {
             let peg = &result.peggings[i];
             if peg.pegging_type == PeggingType::Hard || peg.supply_uncertain {
                 continue;

@@ -41,7 +41,7 @@ struct PlanState<'a> {
     cutoffs: Option<&'a mut BTreeMap<ReqId, NaiveDate>>,
     retained_orders: BTreeSet<EnabledSupply>,
     result: PlanningResult,
-    requirement_keys: BTreeMap<ReqId, String>,
+    requirement_keys: Vec<String>,
     rows: PlanRows,
 }
 
@@ -125,7 +125,7 @@ impl<'a> Catalog<'a> {
 #[derive(Debug)]
 pub(crate) struct ProjectionInputs<'a> {
     pub(crate) receipts: Vec<UnassignedReceipt<'a>>,
-    pub(crate) requirement_keys: BTreeMap<ReqId, String>,
+    pub(crate) requirement_keys: Vec<String>,
     pub(crate) safety_floors: Vec<SafetyFloor>,
 }
 
@@ -397,7 +397,7 @@ impl<'a> PlanState<'a> {
             #[cfg(feature = "test-util")]
             cutoffs: None,
             retained_orders,
-            requirement_keys: BTreeMap::new(),
+            requirement_keys: Vec::new(),
             result: PlanningResult {
                 planned_order_loads: Vec::new(),
                 capacity_loads: Vec::new(),
@@ -499,7 +499,11 @@ impl<'a> PlanState<'a> {
         let demand = pending.occurrence;
         let id = self.rows.next_requirement;
         self.rows.next_requirement.0 += 1;
-        self.requirement_keys.insert(id, demand.durable_key);
+        assert!(
+            id.slot() == self.result.requirements.len() && id.slot() == self.requirement_keys.len(),
+            "requirement {id:?} and its business key must be appended together in sequence"
+        );
+        self.requirement_keys.push(demand.durable_key);
         self.result.requirements.push(Requirement {
             id,
             node: demand.node,
