@@ -109,7 +109,8 @@ Follow [Compare two schedules](#compare-two-schedules) to set capacity through t
 `system_setting.max_plan_rows` limits the total number of planned orders plus requirements in one run.
 It applies with capacity on or off. Use a positive whole number. The default is empty, so there is no limit.
 An unlimited run can use all available memory and stop the service.
-Allow 5 GB of memory for each million planned orders.
+Allow 1.2 GB of memory for each million planned orders with capacity off, and 2 GB with capacity on.
+A run with 10 million planned orders and capacity off used 11.1 GB.
 If two runs overlap, allow enough memory for both.
 
 For example, this command limits each run to 10 million rows.
