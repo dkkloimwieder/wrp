@@ -1394,7 +1394,9 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
    * Never target a lot line with `excess_within_horizon`, `cancel` or `decrease_qty`.
 
 ### 4.5 Persistence, Serialized Publication & Idempotent Firming (`wamn_mrp`)
-* **Batch writes.** Release the snapshot after planning. Validate the full result before the first output insert.
+* **Batch writes.** The compact result borrows source and component keys from the snapshot.
+  Release the snapshot after you write the result.
+  Validate the full result before the first output insert.
   In one transaction, build and write up to 10,000 rows per statement.
   Write planned orders, planned order loads, capacity loads, supplies, requirements, pegs and messages in that order.
   Write parent requirements before their children. Release each result vector after its last batch.
