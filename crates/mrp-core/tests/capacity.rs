@@ -97,6 +97,42 @@ fn capacity_02_many_stations_preserve_dates() {
         s.capacity = None;
         assert_eq!(r.planned_orders, plan(&s).unwrap().planned_orders);
     }
+
+    let mut b = SnapshotBuilder::default();
+    let product = b.item("product");
+    let part = b.item("part");
+    let raw = b.item("raw");
+    let assembly = b.bom(&product);
+    let fabrication = b.bom(&part);
+    b.component(&assembly, &part, 1);
+    b.component(&fabrication, &raw, 1);
+    b.make(&product, &assembly, 1);
+    b.make(&part, &fabrication, 2);
+    b.buy(&raw, 1);
+    b.sale(&product, 1, 8);
+    let mut s = b.build();
+    s.calendars[0].workday_mask = 31;
+    // Two one-hour runs per route, plus 14 and 18 hours of setup respectively.
+    for (source, setup) in s.sources.iter_mut().zip([14, 18]) {
+        source.lead_time_fixed_days = Some(Decimal::from(setup) / Decimal::from(16));
+        source.lead_time_per_unit_days = Some(Decimal::from(2) / Decimal::from(16));
+    }
+    let off = plan(&s).unwrap();
+    let mut c = CapacityInput::default();
+    for wc in ["W", "P"] {
+        c.work_centers.insert(key(wc), center(16, 160 * H));
+    }
+    c.routes
+        .insert(assembly, vec![op("weld", "W", 10), op("paint", "P", 6)]);
+    c.routes
+        .insert(fabrication, vec![op("cut", "W", 12), op("polish", "P", 8)]);
+    s.capacity = Some(c);
+    let mut on = plan(&s).unwrap();
+    assert_eq!(on.planned_orders.len(), 3);
+    assert_eq!(on.planned_order_loads.len(), 5);
+    on.planned_order_loads.clear();
+    on.capacity_loads.clear();
+    assert_eq!(on, off);
 }
 
 #[test]

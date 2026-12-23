@@ -840,16 +840,15 @@ Keep their dates and coverage unchanged. Existing work can exceed a bucket. A fu
 In a simulation for one subsidiary, start with the work centers at its sites.
 Include an order from any subsidiary if an outstanding operation uses one of those centers.
 For an order without operations, use the order's subsidiary to decide whether to warn.
-Keep reusable stored hours only at centers in the selected subsidiary.
 When reconstructing an order, place all outstanding operations in sequence, including those at centers outside the scope.
-Load calendars for those extra centers without bringing in unrelated orders that use them.
+Keep the calendars and stored hours of included orders at every selected center and every extra center needed for reconstruction.
+The extra centers do not bring in unrelated orders.
 
 1. Use stored hours for a firm planned order. After conversion, require exactly one firm order linked to the open work order.
    Match the item, site, BOM revision, quantity and planned start and end dates.
-   Compare the work order and BOM operations in line number order, including closed operations.
-   Renumbering lines preserves eligibility if the relative sequence stays the same.
-   Match each BOM operation, work center, target quantity and planned dates.
-   Check the stored days in that sequence. Each operation's last booked day must fall on or before the next operation's first booked day.
+   Match each work order operation, including closed operations, to its bookings by BOM operation ID and work center.
+   Check target quantity and planned dates. Ignore the current BOM sequence.
+   Check the stored days in work order line number order. Each operation's last booked day must fall on or before the next operation's first booked day.
    For each outstanding operation, compare its full duration before progress with its stored total in seconds.
    If any check fails, reconstruct the whole order. Otherwise reuse the stored hours and adjust for progress.
 2. For each open operation, convert progress to base units. Use the order quantity if the operation has no target.
@@ -1379,6 +1378,7 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
 Rows 190 through 213 cover capacity. Unless a row says otherwise, use one station with a 100% limit.
 Open from 06:00 to 22:00 Monday through Friday. Take the snapshot before the shift.
 Rows 212 and 213 measure direct production lateness. Compare each sales release's last production finish with local midnight at the start of its need date.
+Count production only when pegged to the sales requirement itself. Component requirements under a phantom inherit the sales reference but do not count.
 Count a line once and use its largest delay. Evaluate only lines where the schedule covers all directly pegged production.
 For orders, compare the last finish with the due time. Round each positive delay up to whole days before averaging late cases.
 
@@ -1593,7 +1593,7 @@ For orders, compare the last finish with the due time. Round each positive delay
 | 207. Downtime extends beyond the forward search limit. | Fail the run and name the work center. |
 | 208. Combine overnight shifts, a holiday, downtime during overtime, inactive resources and different calendars. Test absent, empty and overlapping groups. | Split at midnight. Apply exceptions by precedence and count only active stations. Use the fallback only for missing links. Reject an empty group on a finite route. Count shared time in each center and warn once. |
 | 209. Set a system limit and a work center override. Override the capacity switch for one run. | Use the center limit where present and the system limit elsewhere. Record the effective switch in `mrp_run`. |
-| 210. Firm and convert a lot. Test line renumbering, operation order, stored days, quantity and planned dates. Separately complete 8 of 10 units at one unit per hour. | Keep bookings after renumbering alone. Reconstruct if the sequence changes, stored days contradict it, or quantity or dates change. For partial progress, keep two hours on the last stored days. |
+| 210. Firm and convert a lot. Test line renumbering, operation order, stored days, quantity and planned dates. Separately complete 8 of 10 units at one unit per hour. | Keep bookings after renumbering or reordering the live BOM alone. Reconstruct if stored days contradict the work order sequence, or if operation seconds, quantity or dates change. For partial progress, keep two hours on the last stored days. |
 | 211. Persist and reload a plan with existing and new load. | Match the pure result to the second for each operation and each center by day. |
 | 212. On Thursday, plan three items with one job of 16 hours each for sales next Tuesday. Schedule both plans with finite capacity. | With MRP capacity off, release all on Monday and count two late lines. With it on, release on Thursday, Friday and Monday. Evaluate the same lines and count none late. |
 | 213. Summarize five orders with late work and one unscheduled order. Include two releases on one line, a split line and a purchase. | Two orders each finish one day late after rounding. Of four lines, three use production and one lacks a complete schedule. Both evaluated lines run late by an average of 1.5 days and a maximum of two. |

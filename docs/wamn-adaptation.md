@@ -96,7 +96,8 @@ MRP reads no scheduler bookings. It counts shared resources at each center and w
 
 In a subsidiary simulation, select work centers through `location.subsidiary_id`.
 Include orders from other subsidiaries when any outstanding operation uses a selected center.
-Keep stored hours only for selected centers. If MRP must reconstruct an order, include all its outstanding operations and their calendars.
+If MRP must reconstruct an order, include all its outstanding operations and their calendars.
+Keep stored hours of included orders at both selected centers and extra centers used for reconstruction.
 The extra calendars do not expand the order selection.
 
 For all open work orders, include `work_order_operation` targets, units, setup and rates.
@@ -106,8 +107,9 @@ Count an operation as running when its execution step starts by the snapshot and
 Convert quantities to base units before comparing completed units with built output.
 Reject incompatible units even when no quantity remains.
 Keep `bom_operation_id` and the work center link through conversion so MRP can match the original bookings.
-Sort the BOM and work order operations by their respective `line_number` values. Preserve their relative sequence when renumbering lines.
-Check stored dates for every operation, including closed ones. Consecutive operations can share a day.
+Compare the full duration of each outstanding operation with its own stored seconds, even if several operations share a center.
+Check stored dates in `work_order_operation.line_number` order, including closed operations. Ignore the current BOM sequence.
+Consecutive operations can share a day.
 If one operation's last booked day follows the next operation's first booked day, reconstruct the whole order.
 The catalog permits manual operations without BOM links. Reconstruct hours when operations no longer match.
 

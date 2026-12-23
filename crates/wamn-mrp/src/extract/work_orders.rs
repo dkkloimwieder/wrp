@@ -331,6 +331,7 @@ impl Input {
 
 #[derive(sqlx::FromRow)]
 struct Booking {
+    firm_id: Uuid,
     job: Option<Uuid>,
     bom_operation_id: Uuid,
     work_center_id: Uuid,
@@ -372,6 +373,7 @@ type BookedDays = BTreeMap<Uuid, BTreeMap<NaiveDate, i64>>;
 async fn load_bookings(
     db: &mut PgConnection,
     timezone: &str,
+    scope: Option<&BTreeSet<Uuid>>,
     input: &mut CapacityInput,
 ) -> Result<BTreeMap<Uuid, BookedDays>, Error> {
     let mut converted = BTreeMap::<Uuid, BookedDays>::new();
@@ -379,9 +381,15 @@ async fn load_bookings(
         .bind(timezone)
         .fetch_all(&mut *db)
         .await?;
-    for rows in bookings.chunk_by(|a, b| a.job == b.job) {
-        // SQL matched the relative order, but the BOM may have changed before
-        // conversion. Even closed steps must agree with the original dates.
+    for rows in bookings.chunk_by(|a, b| a.firm_id == b.firm_id) {
+        // Converted jobs are selected below by their outstanding steps.
+        if rows[0].job.is_none()
+            && let Some(centers) = scope
+            && !rows.iter().any(|s| centers.contains(&s.work_center_id))
+        {
+            continue;
+        }
+        // Even closed steps must agree with the original dates.
         if rows[0].job.is_some()
             && rows.windows(2).any(|pair| {
                 pair[0]
@@ -433,7 +441,7 @@ pub(super) async fn load_capacity(
         None
     };
     let mut calendars = scope.clone();
-    let mut converted = load_bookings(db, timezone, input).await?;
+    let mut converted = load_bookings(db, timezone, scope.as_ref(), input).await?;
     let steps = sqlx::query_as::<_, Step>(concat!(
         include_str!("capacity_steps.sql"),
         include_str!("operation_progress.sql"),
@@ -523,9 +531,9 @@ pub(super) async fn load_capacity(
             ids.extend(rows.iter().filter_map(|s| s.work_center_id));
         }
     }
-    if let Some(scope) = scope {
-        // Stored work needs no placement on private centers.
-        let keys: BTreeSet<_> = scope.into_iter().map(key).collect();
+    if let Some(ids) = &calendars {
+        // Reconstruction competes for hours at every center on its route.
+        let keys: BTreeSet<_> = ids.iter().copied().map(key).collect();
         input
             .stored_operations
             .retain(|op| keys.contains(&op.work_center_id));

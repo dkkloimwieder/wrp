@@ -68,7 +68,9 @@ WITH run AS (
     LEFT JOIN sales_order_line_release rel ON rel.id = r.demand_sales_order_line_release_id
     LEFT JOIN mrp_pegging peg ON peg.mrp_run_id = r.mrp_run_id AND peg.requirement_id = r.id
     LEFT JOIN production p ON p.mrp_run_id = peg.mrp_run_id AND p.id = peg.supply_id
-    WHERE r.demand_sales_order_line_id IS NOT NULL OR r.demand_sales_order_line_release_id IS NOT NULL
+    -- Phantom components inherit the sale but their production is indirect.
+    WHERE r.parent_requirement_id IS NULL
+      AND (r.demand_sales_order_line_id IS NOT NULL OR r.demand_sales_order_line_release_id IS NOT NULL)
     GROUP BY coalesce(r.demand_sales_order_line_id, rel.sales_order_line_id)
 ), sales_summary AS (
     SELECT count(*) AS total, count(*) FILTER (WHERE made) AS made,

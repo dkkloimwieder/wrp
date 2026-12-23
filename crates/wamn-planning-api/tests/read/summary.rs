@@ -181,6 +181,43 @@ async fn direct_production_lateness(pool: PgPool) -> Result {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn phantom_component_production_is_indirect(pool: PgPool) -> Result {
+    use super::fixture::mrp::planning::Policy;
+
+    let f = Fixture::new(pool.clone()).await?;
+    let kit = f.item("kit").await?;
+    f.policy(
+        kit,
+        Policy {
+            phantom: true,
+            ..Policy::default()
+        },
+    )
+    .await?;
+    let bom = f.bom("kit", kit).await?;
+    f.make(kit, bom, 0).await?;
+    let part = f.item("part").await?;
+    f.component(bom, 10, part, 1, 0).await?;
+    f.make(part, f.bom("part", part).await?, 1).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, kit, 1, 0, 3)
+        .await?;
+    let options = wamn_mrp::RunOptions {
+        extract: wamn_mrp::ExtractOptions::new(snapshot_at()),
+        run_type: wamn_mrp::RunType::Authoritative,
+        snapshot_uri: None,
+    };
+    let mrp = wamn_mrp::run(&pool, &options).await?.run_id;
+    let run = schedule(&pool, Some(mrp), "UTC").await?;
+    let data = get(&pool, &format!("{PATH}?run={run}")).await?;
+    assert_eq!(
+        data["sales_lines"],
+        json!({"total":1,"made":0,"evaluated":0,
+        "unscheduled":0,"late":0,"average_days_late":null,"max_days_late":null})
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn sales_need_starts_at_the_first_midnight(pool: PgPool) -> Result {
     let f = Fixture::new(pool.clone()).await?;
     let zone = "Atlantic/Azores";
