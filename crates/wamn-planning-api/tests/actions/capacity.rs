@@ -202,3 +202,35 @@ async fn capacity_rejects_nondecimal_bases_and_keeps_json_type_errors(pool: PgPo
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn capacity_buffer_is_optional_and_reported_by_runs(pool: PgPool) -> Result<()> {
+    let mut body = json!({"plan_capacity":true,"capacity_limit_pct":100});
+    for (value, expected) in [(None, 0), (Some(3), 3), (None, 3), (Some(0), 0)] {
+        if let Some(days) = value {
+            body["capacity_buffer_days"] = json!(days);
+        } else {
+            body.as_object_mut()
+                .context("setting")?
+                .remove("capacity_buffer_days");
+        }
+        let response = call(&pool, "PUT", SETTING, &serde_json::to_vec(&body)?, 200).await?;
+        assert_eq!(response["capacity_buffer_days"], expected);
+        assert_eq!(
+            get(&pool, "/api/catalog").await?["system_setting"][0]["capacity_buffer_days"],
+            expected
+        );
+        assert_eq!(plan(&pool).await?["capacity_buffer_days"], expected);
+        let off = post(
+            &pool,
+            MRP,
+            json!({"snapshot_at":SNAPSHOT,"plan_capacity":false}),
+            200,
+        )
+        .await?;
+        assert_eq!(off.get("capacity_buffer_days"), Some(&Value::Null));
+    }
+    body["capacity_buffer_days"] = json!(-1);
+    call(&pool, "PUT", SETTING, &serde_json::to_vec(&body)?, 422).await?;
+    Ok(())
+}

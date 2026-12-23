@@ -20,6 +20,8 @@ pub struct RunOutcome {
     pub plan_capacity: bool,
     /// System percentage at extraction before work center overrides, absent when disabled.
     pub capacity_limit_pct: Option<String>,
+    /// Preferred buffer in site working days at extraction, absent when capacity is disabled.
+    pub capacity_buffer_days: Option<u32>,
     /// Status at completion of the run.
     pub status: RunStatus,
     /// Authoritative admission number, or zero for a simulation.
@@ -100,6 +102,11 @@ async fn run_admitted(pool: &PgPool, handle: &mut RunHandle) -> Result<RunOutcom
     handle.plan_capacity = used_capacity;
     let (snapshot, capacity_limit_pct) = snapshot?;
     let extracted = record_snapshot(pool, handle, snapshot).await?;
+    let capacity_buffer_days = extracted
+        .snapshot
+        .capacity
+        .as_ref()
+        .map(|c| c.capacity_buffer_days);
     let result = plan(&extracted.snapshot)?;
     let plan_capacity = extracted.snapshot.capacity.is_some();
     drop(extracted.snapshot);
@@ -117,6 +124,7 @@ async fn run_admitted(pool: &PgPool, handle: &mut RunHandle) -> Result<RunOutcom
     Ok(RunOutcome {
         run_id: handle.run_id(),
         plan_capacity,
+        capacity_buffer_days,
         capacity_limit_pct,
         status,
         admission_seq: handle.admission_seq(),

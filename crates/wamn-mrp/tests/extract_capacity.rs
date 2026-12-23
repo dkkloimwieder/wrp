@@ -1921,6 +1921,55 @@ async fn row_11_horizon_foq_distant_job(pool: PgPool) -> Result<()> {
     distant_job(pool, true, HorizonPolicy::Foq).await
 }
 
+async fn one_day_buffer(pool: &PgPool) -> Result<()> {
+    sqlx::query("UPDATE system_setting SET capacity_buffer_days=1")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_10_buffer_foq_stocked(pool: PgPool) -> Result<()> {
+    one_day_buffer(&pool).await?;
+    replan_commitment(pool, HorizonCase::Stocked, true, HorizonPolicy::Foq).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_10_buffer_foq_purchase(pool: PgPool) -> Result<()> {
+    one_day_buffer(&pool).await?;
+    replan_commitment(pool, HorizonCase::Purchase, true, HorizonPolicy::Foq).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_10_buffer_separate_l4l_stocked(pool: PgPool) -> Result<()> {
+    one_day_buffer(&pool).await?;
+    replan_commitment(pool, HorizonCase::Stocked, true, HorizonPolicy::SeparateL4l).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_10_buffer_separate_l4l_purchase(pool: PgPool) -> Result<()> {
+    one_day_buffer(&pool).await?;
+    replan_commitment(
+        pool,
+        HorizonCase::Purchase,
+        true,
+        HorizonPolicy::SeparateL4l,
+    )
+    .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_11_buffer_foq_distant_job(pool: PgPool) -> Result<()> {
+    one_day_buffer(&pool).await?;
+    distant_job(pool, true, HorizonPolicy::Foq).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_11_buffer_separate_l4l_distant_job(pool: PgPool) -> Result<()> {
+    one_day_buffer(&pool).await?;
+    distant_job(pool, true, HorizonPolicy::SeparateL4l).await
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_12_horizon_foq_stocked_off(pool: PgPool) -> Result<()> {
     replan_commitment(pool, HorizonCase::Stocked, false, HorizonPolicy::Foq).await
@@ -2231,5 +2280,64 @@ async fn row_12_horizon_refill_trials_the_gap_after_all_on_time_supply(pool: PgP
         refills,
         [(Decimal::from(16), day(4)), (Decimal::from(16), day(7))]
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn buffer_07_firm_and_converted_work_keep_receipt_and_load(pool: PgPool) -> Result<()> {
+    let (f, _) = route(&pool).await?;
+    sqlx::raw_sql(
+        "UPDATE bom_operation SET run_rate=1,setup_time=0;
+        UPDATE system_setting SET capacity_buffer_days=1;",
+    )
+    .execute(&pool)
+    .await?;
+    let first = plan_sale(&f, 20, 20, 7).await?;
+    let initial = wamn_mrp::persist::load_run(&pool, first).await?;
+    assert_eq!(initial.planned_orders[0].receipt_date, day(7));
+    let firms = firm_run(&pool, first).await?;
+    assert_eq!(firms.len(), 1);
+    for converted in [false, true] {
+        let query = if converted {
+            wamn_mrp::convert_firm_planned_order(&pool, firms[0]).await?;
+            "SELECT planned_end_at::date FROM work_order"
+        } else {
+            "SELECT receipt_date FROM mrp_firm_planned_order"
+        };
+        let receipt: chrono::NaiveDate = sqlx::query_scalar(query).fetch_one(&pool).await?;
+        assert_eq!(receipt, day(7));
+        let rerun = run(
+            &pool,
+            &RunOptions {
+                run_type: RunType::Authoritative,
+                ..simulation(options())
+            },
+        )
+        .await?;
+        let result = wamn_mrp::persist::load_run(&pool, rerun.run_id).await?;
+        assert!(result.planned_orders.is_empty());
+        assert!(result.actions.is_empty(), "{:?}", result.actions);
+        let hours: Vec<_> = result
+            .capacity_loads
+            .iter()
+            .map(|l| (l.load_date, l.existing_s, l.load_s))
+            .collect();
+        assert_eq!(hours, [(day(2), 14400, 14400), (day(3), 57600, 57600)]);
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn buffer_08_capacity_off_ignores_buffer(pool: PgPool) -> Result<()> {
+    let (f, _) = route(&pool).await?;
+    plan_sale(&f, 20, 20, 7).await?;
+    let opts = ExtractOptions::new(at(0));
+    let zero = extract(&pool, &opts).await?.snapshot;
+    sqlx::query("UPDATE system_setting SET capacity_buffer_days=1")
+        .execute(&pool)
+        .await?;
+    let one = extract(&pool, &opts).await?.snapshot;
+    assert!(one.capacity.is_none());
+    assert_eq!(plan(&zero)?, plan(&one)?);
     Ok(())
 }

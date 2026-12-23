@@ -10710,6 +10710,9 @@
       "system_setting": {
         "additionalProperties": false,
         "properties": {
+          "capacity_buffer_days": {
+            "type": "integer"
+          },
           "capacity_limit_pct": {
             "description": "Decimal without trailing fractional zeros.",
             "type": "string"
@@ -10725,6 +10728,7 @@
           }
         },
         "required": [
+          "capacity_buffer_days",
           "capacity_limit_pct",
           "plan_capacity",
           "singleton_key",
@@ -15724,6 +15728,14 @@
                       "description": "Zero for a simulation.",
                       "type": "integer"
                     },
+                    "capacity_buffer_days": {
+                      "description": "Preferred buffer in site working days at extraction. Null when capacity is off.",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
                     "capacity_limit_pct": {
                       "description": "System percentage at extraction before work center overrides. Null when capacity is off. Historical run rows retain only plan_capacity.",
                       "type": [
@@ -15792,6 +15804,7 @@
                   },
                   "required": [
                     "admission_seq",
+                    "capacity_buffer_days",
                     "capacity_limit_pct",
                     "counts",
                     "plan_capacity",
@@ -19209,6 +19222,15 @@
               "schema": {
                 "additionalProperties": false,
                 "properties": {
+                  "capacity_buffer_days": {
+                    "description": "Preferred site working days of buffer for make lots covering sales or forecasts. Omit or send null to keep the current value.",
+                    "maximum": 2147483647,
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
                   "capacity_limit_pct": {
                     "description": "Percentage from 1 to 100 inclusive, as a number or decimal string.",
                     "maximum": 100,
@@ -19223,8 +19245,8 @@
                   }
                 },
                 "required": [
-                  "capacity_limit_pct",
-                  "plan_capacity"
+                  "plan_capacity",
+                  "capacity_limit_pct"
                 ],
                 "type": "object"
               }
@@ -19239,6 +19261,11 @@
                 "schema": {
                   "additionalProperties": false,
                   "properties": {
+                    "capacity_buffer_days": {
+                      "maximum": 2147483647,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
                     "capacity_limit_pct": {
                       "description": "Decimal percentage without trailing fractional zeros.",
                       "type": "string"
@@ -19248,6 +19275,7 @@
                     }
                   },
                   "required": [
+                    "capacity_buffer_days",
                     "capacity_limit_pct",
                     "plan_capacity"
                   ],

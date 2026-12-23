@@ -15,9 +15,16 @@ mod production;
 pub(crate) use bookings::Bookings;
 pub(crate) use production::{Placement, Production};
 
+fn no_buffer(days: &u32) -> bool {
+    *days == 0
+}
+
 /// Capacity inputs from the same snapshot as the planning routes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapacityInput {
+    /// Extra site working days before receipt for lots covering sales or forecasts.
+    #[serde(default, skip_serializing_if = "no_buffer")]
+    pub capacity_buffer_days: u32,
     /// Calendars keyed by work center ID.
     pub work_centers: BTreeMap<ExtKey, WorkCenterCapacity>,
     /// Active operations in line order, keyed by fully rated BOM revision ID.

@@ -106,6 +106,7 @@ impl From<wamn_sched::Error> for Error {
 pub(crate) struct Capacity {
     plan_capacity: bool,
     capacity_limit_pct: Value,
+    capacity_buffer_days: Option<i32>,
 }
 
 pub(crate) async fn capacity(
@@ -130,16 +131,22 @@ pub(crate) async fn capacity(
     if !(Decimal::ONE..=Decimal::ONE_HUNDRED).contains(&limit) {
         return Err(bad_limit());
     }
-    let saved: Decimal = sqlx::query_scalar(
-        "UPDATE system_setting SET plan_capacity=$1, capacity_limit_pct=$2
-         WHERE singleton_key RETURNING capacity_limit_pct",
+    if input.capacity_buffer_days.is_some_and(|days| days < 0) {
+        return Err(invalid("capacity_buffer_days must be nonnegative."));
+    }
+    let (saved, days): (Decimal, i32) = sqlx::query_as(
+        "UPDATE system_setting SET plan_capacity=$1, capacity_limit_pct=$2,
+             capacity_buffer_days=coalesce($3,capacity_buffer_days)
+         WHERE singleton_key RETURNING capacity_limit_pct, capacity_buffer_days",
     )
     .bind(input.plan_capacity)
     .bind(limit)
+    .bind(input.capacity_buffer_days)
     .fetch_one(&pool)
     .await?;
     Ok(Json(
-        json!({"plan_capacity": input.plan_capacity, "capacity_limit_pct":saved.normalize().to_string()}),
+        json!({"plan_capacity": input.plan_capacity, "capacity_limit_pct":saved.normalize().to_string(),
+            "capacity_buffer_days":days}),
     ))
 }
 
@@ -178,6 +185,7 @@ pub(crate) async fn mrp(State(pool): State<PgPool>, JsonBody(input): JsonBody<Mr
     Ok(Json(json!({
         "run_id": run.run_id.to_string(), "status": run.status,
         "plan_capacity": run.plan_capacity, "capacity_limit_pct":run.capacity_limit_pct,
+        "capacity_buffer_days":run.capacity_buffer_days,
         "admission_seq": run.admission_seq, "warnings": run.warnings,
         "counts": {
             "planned_order_loads": counts.planned_order_loads, "capacity_loads": counts.capacity_loads,

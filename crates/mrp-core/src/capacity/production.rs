@@ -20,6 +20,8 @@ pub(crate) struct Production<'a> {
     pub site: Calendar<'a>,
     pub day: NaiveDate,
     pub trigger: TriggerType,
+    pub need: NaiveDate,
+    pub buffer_days: u32,
 }
 
 pub(crate) struct Placement {
@@ -28,7 +30,11 @@ pub(crate) struct Placement {
 }
 
 impl Production<'_> {
-    fn dates(&self, rows: &[Slice]) -> Result<(NaiveDate, NaiveDate, NaiveDate), PlanError> {
+    fn dates(
+        &self,
+        rows: &[Slice],
+        buffer: u32,
+    ) -> Result<(NaiveDate, NaiveDate, NaiveDate), PlanError> {
         let first = rows
             .first()
             .ok_or_else(|| error::internal_invariant("positive make lot must book work"))?
@@ -38,18 +44,22 @@ impl Production<'_> {
             .ok_or_else(|| error::internal_invariant("positive make lot must book work"))?
             .date;
         let release = self.site.prev_working_day(first)?;
-        let receipt = self.site.add_working_days(last, 1)?;
+        let receipt_days = buffer
+            .checked_add(1)
+            .ok_or_else(|| error::arithmetic_overflow("capacity buffer"))?;
+        let receipt = self.site.add_working_days(last, receipt_days)?;
         let available = schedule::add_gr_days(&self.site, receipt, self.policy.gr_processing_days)?;
         Ok((release, receipt, available))
     }
 
+    // None asks the caller to retry the entire split with a smaller buffer.
     pub fn place(
         &self,
         quantity: Decimal,
         booked: &Bookings,
         trial: &mut Bookings,
         fallback: impl FnOnce() -> Result<NaiveDate, PlanError>,
-    ) -> Result<(Schedule, Placement), PlanError> {
+    ) -> Result<Option<(Schedule, Placement, u32)>, PlanError> {
         let today = self.snapshot.snapshot_date;
         let fence = self.policy.planning_time_fence_days;
         let boundary = today
@@ -85,8 +95,13 @@ impl Production<'_> {
                 self.policy.gr_processing_days,
             )?)
         };
-        let (slices, backward) = Self::schedule(&shop, &steps, deadline, &mut blocked)?;
-        let (release_date, receipt_date, available_date) = self.dates(&slices)?;
+        let (slices, buffer, backward) =
+            match self.backward(&shop, &steps, deadline, &mut blocked)? {
+                Some((rows, days)) => (rows, days, true),
+                None if self.buffer_days > 0 => return Ok(None),
+                None => (forward(&shop, &steps, &mut blocked)?, 0, false),
+            };
+        let (release_date, receipt_date, available_date) = self.dates(&slices, buffer)?;
         let required_release_date = if backward { release_date } else { fallback()? };
         let schedule = Schedule {
             required_release_date,
@@ -101,8 +116,12 @@ impl Production<'_> {
                 unloaded: true,
                 ..shop
             };
-            let (rows, _) = Self::schedule(&solo, &steps, deadline, &mut vec![false; steps.len()])?;
-            let (_, _, alone) = self.dates(&rows)?;
+            let mut ignored = vec![false; steps.len()];
+            let rows = match self.backward(&solo, &steps, deadline, &mut ignored)? {
+                Some((rows, _)) => rows,
+                None => forward(&solo, &steps, &mut ignored)?,
+            };
+            let (_, _, alone) = self.dates(&rows, 0)?;
             if available_date > alone {
                 let mut names = Vec::new();
                 for (op, short) in self.route.iter().zip(blocked) {
@@ -127,27 +146,53 @@ impl Production<'_> {
                 false,
             )?;
         }
-        Ok((schedule, Placement { slices, delay }))
+        Ok(Some((schedule, Placement { slices, delay }, buffer)))
     }
 
-    fn schedule(
+    fn backward(
+        &self,
         shop: &Shop<'_>,
         steps: &[RemainingOperation],
         deadline: Option<NaiveDate>,
         blocked: &mut [bool],
-    ) -> Result<(Vec<Slice>, bool), PlanError> {
-        if let Some(date) = deadline
-            && let Some(rows) = shop.walk(steps, Direction::Backward, date, blocked, false)?
-        {
-            return Ok((rows, true));
+    ) -> Result<Option<(Vec<Slice>, u32)>, PlanError> {
+        let Some(mut date) = deadline else {
+            return Ok(None);
+        };
+        // Stop at the fence even if the configured buffer exceeds the whole window.
+        let mut buffer = 0;
+        while buffer < self.buffer_days && date > shop.first {
+            date = self.site.sub_working_days(date, 1)?;
+            buffer += 1;
         }
-        let rows = shop
-            .walk(steps, Direction::Forward, shop.first, blocked, false)?
-            .ok_or_else(|| {
-                error::internal_invariant("forward search returns a schedule or an error")
-            })?;
-        Ok((rows, false))
+        loop {
+            if let Some(rows) = shop.walk(steps, Direction::Backward, date, blocked, false)? {
+                // A source gap can move the scheduling day beyond the original need.
+                // A late zero-day placement can also be due to a buffered sibling.
+                if self.buffer_days == 0
+                    || self.day <= self.need
+                    || self.dates(&rows, buffer)?.2 <= self.need
+                {
+                    return Ok(Some((rows, buffer)));
+                }
+            }
+            if buffer == 0 {
+                return Ok(None);
+            }
+            blocked.fill(false);
+            buffer -= 1;
+            date = self.site.add_working_days(date, 1)?;
+        }
     }
+}
+
+fn forward(
+    shop: &Shop<'_>,
+    steps: &[RemainingOperation],
+    blocked: &mut [bool],
+) -> Result<Vec<Slice>, PlanError> {
+    shop.walk(steps, Direction::Forward, shop.first, blocked, false)?
+        .ok_or_else(|| error::internal_invariant("forward search returns a schedule or an error"))
 }
 
 impl Placement {

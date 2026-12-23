@@ -342,23 +342,99 @@ impl Counts {
         self.cases += u64::from(self.lots > start);
     }
 }
+
+// Count a make lot once if its planned availability misses any need it supplies.
+fn late_and_delayed(r: &PlanningResult) -> (usize, usize) {
+    let needs: BTreeMap<_, _> = r
+        .requirements
+        .iter()
+        .map(|row| (row.id, row.need_date))
+        .collect();
+    let late = r
+        .planned_orders
+        .iter()
+        .filter(|o| {
+            o.order_type == OrderType::Work
+                && r.peggings.iter().any(|p| {
+                    p.supply == mrp_core::SupplyRef::Planned(o.id)
+                        && o.available_date > needs[&p.requirement_id]
+                })
+        })
+        .count();
+    (
+        late,
+        r.actions
+            .iter()
+            .filter(|a| a.action_type == ActionType::CapacityDelay)
+            .count(),
+    )
+}
+
+#[test]
+fn review_single_group_never_adds_late_lots_or_delays() {
+    for seed in 0..cases() {
+        let mut s = loaded(seed);
+        // Keep the random routes, lot limits, fences, calendars and occupied hours.
+        s.demands.truncate(1);
+        let mut g = Generator(seed + 101);
+        s.demands[0].quantity = (1 + g.take(24)).into();
+        s.supplies.clear();
+        s.opening_stock.clear();
+        for bom in &mut s.boms {
+            bom.components.clear();
+        }
+        for policy in &mut s.policies {
+            policy.safety_stock_qty = Decimal::ZERO;
+        }
+        let zero = plan(&s).unwrap();
+        assert_eq!(zero.requirements.len(), 1);
+        assert!(!zero.planned_orders.is_empty());
+        cap(&mut s).capacity_buffer_days = 1;
+        let one = plan(&s).unwrap();
+        let (late, delays) = late_and_delayed(&zero);
+        let (buffered_late, buffered_delays) = late_and_delayed(&one);
+        assert!(
+            buffered_late <= late,
+            "seed {seed}: late lots {late} -> {buffered_late}"
+        );
+        assert!(
+            buffered_delays <= delays,
+            "seed {seed}: delays {delays} -> {buffered_delays}"
+        );
+    }
+}
+
 #[test]
 fn capacity_13_convert_and_replan() {
-    let mut before = [Counts::default(), Counts::default()];
-    let mut all = [Counts::default(), Counts::default()];
-    let mut half = [Counts::default(), Counts::default()];
+    let mut before: [Counts; 3] = Default::default();
+    let mut all: [Counts; 3] = Default::default();
+    let mut half: [Counts; 3] = Default::default();
     let mut only = Vec::new();
-    let mut omitted = [Counts::default(), Counts::default()];
+    let mut more_late = 0;
+    let mut more_delays = 0;
+    let mut either = 0;
+    let mut omitted: [Counts; 3] = Default::default();
     for seed in 0..cases() {
-        let mut repeated = [false; 2];
-        for i in 0..2 {
+        let mut repeated = [false; 3];
+        let mut unbuffered = (0, 0);
+        for i in 0..3 {
             let mut s = loaded(seed);
             if i == 0 {
                 s.capacity = None;
+            } else if i == 2 {
+                cap(&mut s).capacity_buffer_days = 1;
             }
             let r = plan(&s).unwrap();
-            if i == 1 {
+            if i > 0 {
                 assert!(!r.planned_order_loads.is_empty());
+            }
+            if i == 1 {
+                unbuffered = late_and_delayed(&r);
+            } else if i == 2 {
+                let (late, delays) = late_and_delayed(&r);
+                more_late += usize::from(late > unbuffered.0);
+                more_delays += usize::from(delays > unbuffered.1);
+                either += usize::from(late > unbuffered.0 || delays > unbuffered.1);
             }
             before[i].add(&r.planned_orders);
             let again = plan(&convert(s.clone(), &r, false)).unwrap();
@@ -367,8 +443,8 @@ fn capacity_13_convert_and_replan() {
             omitted[i].add(r.planned_orders.iter().step_by(2));
             repeated[i] = !again.planned_orders.is_empty();
             if repeated[i] {
-                if i == 1 && !repeated[0] {
-                    only.push(seed);
+                if i > 0 && !repeated[0] {
+                    only.push((i, seed));
                 }
                 eprintln!(
                     "seed {seed} mode {i} repeated {:?}",
@@ -382,10 +458,15 @@ fn capacity_13_convert_and_replan() {
         }
     }
     eprintln!(
-        "{} seeds off/on initial {before:?}, full {all:?}, half {half:?}, omitted {omitted:?}, only {only:?}",
+        "{} seeds off/buffer 0/buffer 1 initial {before:?}, full {all:?}, half {half:?}, omitted {omitted:?}, only {only:?}",
         cases()
     );
-    assert!(all[1].cases <= all[0].cases + cases() / 1000);
+    eprintln!(
+        "Competing groups: {more_late} cases with more late make lots, {more_delays} with more capacity delays, {either} with either increase"
+    );
+    for on in &all[1..] {
+        assert!(on.cases <= all[0].cases + cases() / 1000);
+    }
 }
 
 #[test]

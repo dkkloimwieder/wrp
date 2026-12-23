@@ -101,6 +101,7 @@ fn runs(paths: &mut Value) {
     result["plan_capacity"] =
         json!({"type":"boolean","description":"The effective setting for this run."});
     result["capacity_limit_pct"] = json!({"type":["string","null"],"description":"System percentage at extraction before work center overrides. Null when capacity is off. Historical run rows retain only plan_capacity."});
+    result["capacity_buffer_days"] = json!({"type":["integer","null"],"minimum":0,"description":"Preferred buffer in site working days at extraction. Null when capacity is off."});
     paths["/api/mrp/run"]["post"] = write(
         "Run MRP. A stale plan still returns success.",
         object(mrp, &[]),
@@ -694,14 +695,17 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
         error_schema(422, "ImportError"),
     );
     paths["/api/import"]["post"] = import;
-    let capacity = complete(json!({
+    let capacity = json!({
         "plan_capacity":{"type":"boolean"},
         "capacity_limit_pct":{"type":["number","string"],"minimum":1,"maximum":100,"description":"Percentage from 1 to 100 inclusive, as a number or decimal string."}
-    }));
+    });
     let mut saved = capacity.clone();
-    saved["properties"]["capacity_limit_pct"] = json!({"type":"string","description":"Decimal percentage without trailing fractional zeros."});
+    saved["capacity_buffer_days"] = json!({"type":"integer","minimum":0,"maximum":i32::MAX});
+    saved["capacity_limit_pct"] = json!({"type":"string","description":"Decimal percentage without trailing fractional zeros."});
+    let mut capacity = object(capacity, &["plan_capacity", "capacity_limit_pct"]);
+    capacity["properties"]["capacity_buffer_days"] = json!({"type":["integer","null"],"minimum":0,"maximum":i32::MAX,"description":"Preferred site working days of buffer for make lots covering sales or forecasts. Omit or send null to keep the current value."});
     paths["/api/setting/capacity"]["put"] =
-        write("Set the MRP capacity defaults.", capacity, saved);
+        write("Set the MRP capacity defaults.", capacity, complete(saved));
     let timezone =
         complete(json!({"timezone":{"type":"string","description":"PostgreSQL time zone name."}}));
     paths["/api/setting/timezone"]["put"] =

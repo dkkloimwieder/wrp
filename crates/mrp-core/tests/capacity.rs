@@ -10,6 +10,8 @@ use mrp_core::{
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
 
+#[path = "capacity/buffer.rs"]
+mod buffer;
 #[path = "capacity/random.rs"]
 mod random;
 

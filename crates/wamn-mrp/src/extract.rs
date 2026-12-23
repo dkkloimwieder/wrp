@@ -199,10 +199,11 @@ pub(crate) async fn extract_snapshot(
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
     // The system limit is non-null. A null result here means this run opted out.
-    let (base_firming_seq, common_pool, timezone, capacity_limit_pct): (i64, Uuid, String, Option<String>) =
+    let (base_firming_seq, common_pool, timezone, capacity_limit_pct, buffer_days): (i64, Uuid, String, Option<String>, i32) =
         sqlx::query_as(
             "SELECT c.last_firming_seq, p.id, s.timezone,
-                CASE WHEN coalesce($1, s.plan_capacity) THEN trim_scale(s.capacity_limit_pct)::text END
+                CASE WHEN coalesce($1, s.plan_capacity) THEN trim_scale(s.capacity_limit_pct)::text END,
+                s.capacity_buffer_days
          FROM mrp_planning_control c JOIN system_setting s USING (singleton_key)
          CROSS JOIN demand_pool p
          WHERE c.singleton_key AND p.is_default
@@ -259,7 +260,7 @@ pub(crate) async fn extract_snapshot(
             .iter()
             .filter_map(|op| op.route_center(&replenishing))
             .collect();
-        let (input, missing) = capacity::load(
+        let (mut input, missing) = capacity::load(
             &mut tx,
             options,
             &timezone,
@@ -268,6 +269,8 @@ pub(crate) async fn extract_snapshot(
             &mut warnings,
         )
         .await?;
+        input.capacity_buffer_days = u32::try_from(buffer_days)
+            .map_err(|_| error::unknown("capacity_buffer_days", buffer_days))?;
         snapshot.capacity = Some(input);
         missing_orders = missing;
     }

@@ -25,6 +25,7 @@ async fn limits_and_run_output_guards(pool: PgPool) -> Result<()> {
     f.make(item, bom, 2).await?;
     for statement in [
         "UPDATE system_setting SET capacity_limit_pct = 0.99",
+        "UPDATE system_setting SET capacity_buffer_days = -1",
         "UPDATE work_center SET capacity_limit_pct = 100.01",
     ] {
         rejects(&pool, statement, "23514").await;
