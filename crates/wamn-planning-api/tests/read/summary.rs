@@ -193,3 +193,91 @@ async fn run_selection_errors(pool: PgPool) -> Result {
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_23_capacity_releases_and_direct_production_lateness(pool: PgPool) -> Result {
+    let f = Fixture::new(pool.clone()).await?;
+    let s = super::SchedFixture { base: &f };
+    let shift = s.calendar("day").await?;
+    s.resource("station", shift, "work_center", Some(f.site.work_center))
+        .await?;
+    let sale = f.sales_order("sale").await?;
+    let mut lines = Vec::new();
+    for n in 1..=3 {
+        let item = f.item(&format!("item-{n}")).await?;
+        f.make(item, f.bom(&format!("route-{n}"), item).await?, 1)
+            .await?;
+        lines.push(f.sales_line(sale, n, item, 16, 0, 8).await?);
+    }
+    lines.sort();
+    sqlx::raw_sql(
+        "UPDATE calendar SET workday_mask=31;
+         UPDATE system_setting SET capacity_limit_pct=100;
+         UPDATE bom_operation SET run_rate=1, setup_time=0;
+         INSERT INTO work_center_shift_calendar SELECT w.id,c.id FROM work_center w CROSS JOIN shift_calendar c;
+         INSERT INTO shift_calendar_window SELECT uuidv7(),id,d,'06:00','22:00',NULL
+         FROM shift_calendar CROSS JOIN generate_series(0,4) d;"
+    ).execute(&pool).await?;
+    let mut options = wamn_mrp::RunOptions {
+        extract: wamn_mrp::ExtractOptions::new(at(3)),
+        run_type: wamn_mrp::RunType::Authoritative,
+        snapshot_uri: None,
+    };
+    for enabled in [false, true] {
+        options.extract.plan_capacity = Some(enabled);
+        let mrp = wamn_mrp::run(&pool, &options).await?.run_id;
+        let releases: Vec<i32> = sqlx::query_scalar(
+            "SELECT release_date - date '2026-01-05' FROM mrp_planned_order WHERE mrp_run_id=$1 ORDER BY 1"
+        ).bind(mrp).fetch_all(&pool).await?;
+        assert_eq!(releases, if enabled { [3, 4, 7] } else { [7, 7, 7] });
+        let schedule = wamn_sched::run(
+            &pool,
+            &wamn_sched::RunOptions {
+                run_type: wamn_sched::RunType::Authoritative,
+                extract: wamn_sched::ExtractOptions {
+                    snapshot_at: at(3),
+                    horizon_end_at: at(15),
+                    mrp_run_id: Some(mrp),
+                    material_mode: sched_core::MaterialConstraintMode::On,
+                    ..s.options()
+                },
+            },
+        )
+        .await?;
+        let summary = get(&pool, &format!("{PATH}?run={}", schedule.run_id)).await?;
+        assert_eq!(summary["mrp_run_id"], json!(mrp.to_string()));
+        assert_eq!(summary["plan_capacity"], enabled);
+        let sales = &summary["sales_lines"];
+        assert_eq!(sales["total"], 3);
+        assert_eq!(sales["evaluated"], 3, "{summary}");
+        assert_eq!(sales["late"], if enabled { 0 } else { 2 });
+        let evaluated: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT demand_sales_order_line_id FROM mrp_requirement
+             WHERE mrp_run_id=$1 AND demand_sales_order_line_id IS NOT NULL ORDER BY 1",
+        )
+        .bind(mrp)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(evaluated, lines);
+        if enabled {
+            let ids: Vec<Uuid> =
+                sqlx::query_scalar("SELECT id FROM mrp_planned_order WHERE mrp_run_id=$1")
+                    .bind(mrp)
+                    .fetch_all(&pool)
+                    .await?;
+            for id in ids {
+                wamn_mrp::firm_planned_order(&pool, id).await?;
+            }
+            let rerun = wamn_mrp::run(&pool, &options).await?.run_id;
+            let days: Vec<i32> = sqlx::query_scalar(
+                "SELECT load_date - date '2026-01-05' FROM mrp_capacity_load
+                 WHERE mrp_run_id=$1 AND existing_s=57600 ORDER BY 1",
+            )
+            .bind(rerun)
+            .fetch_all(&pool)
+            .await?;
+            assert_eq!(days, releases);
+        }
+    }
+    Ok(())
+}

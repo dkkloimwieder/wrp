@@ -7,7 +7,7 @@ use mrp_core::{CapacityDay, CapacityInput, ExtKey, PlanningSnapshot, WorkCenterC
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{ExtractOptions, horizon, key};
+use super::{ExtractOptions, horizon, key, work_orders};
 use crate::{Error, error};
 
 #[derive(sqlx::FromRow)]
@@ -27,7 +27,7 @@ async fn days(
     end: DateTime<Utc>,
     timezone: &str,
     exceptions: bool,
-    scope: Option<Uuid>,
+    centers: Option<&[Uuid]>,
 ) -> Result<Vec<Day>, Error> {
     Ok(sqlx::query_as(concat!(
         include_str!("capacity_stations.sql"),
@@ -38,7 +38,7 @@ async fn days(
     .bind(end)
     .bind(timezone)
     .bind(exceptions)
-    .bind(scope)
+    .bind(centers)
     .fetch_all(db)
     .await?)
 }
@@ -49,12 +49,21 @@ pub(super) async fn load(
     timezone: &str,
     horizon: NaiveDate,
     warnings: &mut Vec<String>,
-) -> Result<CapacityInput, Error> {
+) -> Result<(CapacityInput, usize), Error> {
     let mut input = CapacityInput::default();
-    let scope = options.scope_subsidiary_id;
+    let (missing, centers) = work_orders::load_capacity(db, options, timezone, &mut input).await?;
+    let centers = centers.as_deref();
     // Any seven days in UTC give the regular wall-clock week without DST.
     let start = DateTime::UNIX_EPOCH;
-    let week = days(db, start, start + TimeDelta::weeks(1), "UTC", false, scope).await?;
+    let week = days(
+        db,
+        start,
+        start + TimeDelta::weeks(1),
+        "UTC",
+        false,
+        centers,
+    )
+    .await?;
     if let Some(first) = week.first()
         && first.shared_resources > 0
     {
@@ -84,11 +93,15 @@ pub(super) async fn load(
             bucket_s: row.bucket_s,
         };
     }
-    if input.work_centers.is_empty() {
-        return Ok(input);
+    // A conversion can fall back to reconstruction even when it has stored days.
+    for op in input.existing_orders.iter().flat_map(|job| &job.operations) {
+        check_center(&input, &op.work_center_id)?;
     }
-    // Exclusive midnight after the last possible placement. Even infinite
-    // calendar exceptions are clipped before expanding the individual days.
+    if input.work_centers.is_empty() {
+        return Ok((input, missing));
+    }
+    // Include the final day of the forward search. Beyond it, even distant
+    // existing work uses the weekly pattern without dated exceptions.
     let end = horizon
         .checked_add_days(Days::new(1831))
         .ok_or_else(error::horizon)?;
@@ -97,7 +110,7 @@ pub(super) async fn load(
         .bind(timezone)
         .fetch_one(&mut *db)
         .await?;
-    for row in days(db, options.snapshot_at, end, timezone, true, scope).await? {
+    for row in days(db, options.snapshot_at, end, timezone, true, centers).await? {
         let center = input
             .work_centers
             .get_mut(&key(row.work_center_id))
@@ -110,7 +123,7 @@ pub(super) async fn load(
             center.dates.insert(row.day, day);
         }
     }
-    Ok(input)
+    Ok((input, missing))
 }
 
 fn check_center(input: &CapacityInput, id: &ExtKey) -> Result<(), Error> {
@@ -150,34 +163,13 @@ fn check_routes(snapshot: &PlanningSnapshot, input: &CapacityInput) -> Result<us
     Ok(missing)
 }
 
-pub(super) async fn check(
-    db: &mut PgConnection,
+pub(super) fn check(
     snapshot: &PlanningSnapshot,
     input: &CapacityInput,
-    scope: Option<Uuid>,
+    orders: usize,
     warnings: &mut Vec<String>,
 ) -> Result<(), Error> {
     let missing = check_routes(snapshot, input)?;
-    // A null list means the whole order lacks usable timing. Check only
-    // operations with remaining work, including those running right now.
-    let rows = sqlx::query_scalar::<_, Option<Vec<Uuid>>>(concat!(
-        include_str!("capacity_steps.sql"),
-        include_str!("operation_progress.sql"),
-        include_str!("capacity_orders.sql")
-    ))
-    .bind(scope)
-    .fetch_all(db)
-    .await?;
-    let mut orders = 0;
-    for centers in rows {
-        if let Some(ids) = centers {
-            for id in ids {
-                check_center(input, &key(id))?;
-            }
-        } else {
-            orders += 1;
-        }
-    }
     if missing > 0 || orders > 0 {
         let routes_label = if missing == 1 { "route" } else { "routes" };
         let orders_label = if orders == 1 { "order" } else { "orders" };

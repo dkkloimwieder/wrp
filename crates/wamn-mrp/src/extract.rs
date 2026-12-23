@@ -250,30 +250,24 @@ pub(crate) async fn extract_snapshot(
     };
     let revisions = master::load_routes(&mut tx, &timezone, &mut snapshot).await?;
     let mut warnings = Vec::new();
+    let mut missing_orders = 0;
     if plan_capacity {
-        snapshot.capacity = Some(
-            capacity::load(
-                &mut tx,
-                options,
-                &timezone,
-                snapshot.calc_horizon_date,
-                &mut warnings,
-            )
-            .await?,
-        );
+        let (input, missing) = capacity::load(
+            &mut tx,
+            options,
+            &timezone,
+            snapshot.calc_horizon_date,
+            &mut warnings,
+        )
+        .await?;
+        snapshot.capacity = Some(input);
+        missing_orders = missing;
     }
     if !revisions.is_empty() {
         master::load_durations(&mut tx, revisions, &mut snapshot).await?;
     }
     if let Some(input) = &snapshot.capacity {
-        capacity::check(
-            &mut tx,
-            &snapshot,
-            input,
-            options.scope_subsidiary_id,
-            &mut warnings,
-        )
-        .await?;
+        capacity::check(&snapshot, input, missing_orders, &mut warnings)?;
     }
     let mut data = Extracted {
         snapshot,

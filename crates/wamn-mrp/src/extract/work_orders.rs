@@ -7,13 +7,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
 use mrp_core::{
-    DemandOccurrence, DemandRef, EnabledSupply, PoolNodeKey, SupplyOccurrence, SupplyType,
+    CapacityInput, CapacityOperation, DemandOccurrence, DemandRef, EnabledSupply, ExistingOrder,
+    ExtKey, PoolNodeKey, RemainingOperation, StoredOperation, SupplyOccurrence, SupplyType,
 };
 use rust_decimal::{Decimal, RoundingStrategy};
 use sqlx::{FromRow, PgConnection, Row};
 use uuid::Uuid;
 
-use super::{Occurrences, duration, key, node, working_days};
+use super::{ExtractOptions, Occurrences, duration, key, node, working_days};
 use crate::{Error, base_quantity, error};
 
 #[derive(Clone, sqlx::FromRow)]
@@ -326,4 +327,208 @@ impl Input {
             bom_operation_line_id: self.bom_operation_line_id.map(key),
         })
     }
+}
+
+#[derive(sqlx::FromRow)]
+struct Booking {
+    job: Option<Uuid>,
+    bom_operation_id: Uuid,
+    work_center_id: Uuid,
+    days: Vec<(NaiveDate, i64)>,
+}
+
+#[derive(sqlx::FromRow)]
+struct Step {
+    firm: bool,
+    id: Uuid,
+    subsidiary_id: Uuid,
+    receipt_date: Option<NaiveDate>,
+    operation_id: Option<Uuid>,
+    work_center_id: Option<Uuid>,
+    number: String,
+    bad_unit: bool,
+    target_base: Decimal,
+    remaining: Decimal,
+    needs_setup: bool,
+    rated: bool,
+    rate: Option<Decimal>,
+    setup: Option<Decimal>,
+}
+
+impl Step {
+    fn timing(&self, center: Uuid, operation: Uuid) -> Result<CapacityOperation, Error> {
+        let invalid = |reason| error::invalid_duration(&self.number, center, reason);
+        Ok(CapacityOperation {
+            bom_operation_id: key(operation),
+            work_center_id: key(center),
+            setup_s: self.setup.ok_or_else(|| invalid("invalid setup_time"))?,
+            run_rate: self.rate.ok_or_else(|| invalid("invalid run_rate"))?,
+        })
+    }
+}
+
+type BookedDays = BTreeMap<Uuid, BTreeMap<NaiveDate, i64>>;
+
+async fn load_bookings(
+    db: &mut PgConnection,
+    timezone: &str,
+    input: &mut CapacityInput,
+) -> Result<BTreeMap<Uuid, BookedDays>, Error> {
+    let mut converted = BTreeMap::<Uuid, BookedDays>::new();
+    let bookings = sqlx::query_as::<_, Booking>(include_str!("capacity_stored.sql"))
+        .bind(timezone)
+        .fetch_all(&mut *db)
+        .await?;
+    for rows in bookings.chunk_by(|a, b| a.job == b.job) {
+        // SQL matched the relative order, but the BOM may have changed before
+        // conversion. Even closed steps must agree with the original dates.
+        if rows[0].job.is_some()
+            && rows.windows(2).any(|pair| {
+                pair[0]
+                    .days
+                    .last()
+                    .zip(pair[1].days.first())
+                    .is_some_and(|(end, start)| end.0 > start.0)
+            })
+        {
+            continue;
+        }
+        for booking in rows {
+            let days = booking.days.iter().copied().collect();
+            if let Some(job) = booking.job {
+                converted
+                    .entry(job)
+                    .or_default()
+                    .insert(booking.bom_operation_id, days);
+            } else {
+                input.stored_operations.push(StoredOperation {
+                    work_center_id: key(booking.work_center_id),
+                    days,
+                });
+            }
+        }
+    }
+    Ok(converted)
+}
+
+// Keep progress separate from the receipt and material calculations. The
+// scheduler omits running steps, but their remaining time still occupies MRP
+// capacity. A job can have work even when it supplies no more stock.
+pub(super) async fn load_capacity(
+    db: &mut PgConnection,
+    options: &ExtractOptions,
+    timezone: &str,
+    input: &mut CapacityInput,
+) -> Result<(usize, Option<Vec<Uuid>>), Error> {
+    let scope = if let Some(owner) = options.scope_subsidiary_id {
+        let ids = sqlx::query_scalar::<_, Uuid>(
+            "SELECT w.id FROM work_center w JOIN location l ON l.id=w.site_location_id
+             WHERE l.subsidiary_id=$1",
+        )
+        .bind(owner)
+        .fetch_all(&mut *db)
+        .await?;
+        Some(ids.into_iter().collect::<BTreeSet<_>>())
+    } else {
+        None
+    };
+    let mut calendars = scope.clone();
+    let mut converted = load_bookings(db, timezone, input).await?;
+    let steps = sqlx::query_as::<_, Step>(concat!(
+        include_str!("capacity_steps.sql"),
+        include_str!("operation_progress.sql"),
+        include_str!("capacity_orders.sql")
+    ))
+    .bind(timezone)
+    .bind(options.snapshot_at)
+    .fetch_all(db)
+    .await?;
+
+    let mut missing = 0;
+    for rows in steps.chunk_by(|a, b| (a.firm, a.id) == (b.firm, b.id)) {
+        let first = &rows[0];
+        // Extra centers needed for placement must not pull in unrelated jobs.
+        if let Some(centers) = &scope
+            && !rows.iter().any(|s| match s.work_center_id {
+                Some(id) => centers.contains(&id),
+                None => Some(s.subsidiary_id) == options.scope_subsidiary_id,
+            })
+        {
+            continue;
+        }
+        if let Some(step) = rows.iter().find(|s| s.bad_unit) {
+            let Some(center) = step.work_center_id else {
+                return Err(error::wrong_uom());
+            };
+            return Err(error::invalid_duration(
+                &step.number,
+                center,
+                "incompatible quantity unit",
+            ));
+        }
+        let Some(receipt_date) = first.receipt_date.filter(|_| rows.iter().all(|s| s.rated)) else {
+            missing += 1;
+            continue;
+        };
+        let mut stored = if first.firm {
+            None
+        } else {
+            converted.remove(&first.id)
+        };
+        let mut operations = Vec::new();
+        let mut days = Vec::new();
+        for step in rows {
+            let (Some(center), Some(operation)) = (step.work_center_id, step.operation_id) else {
+                unreachable!("a rated operation has an identity and work center");
+            };
+            let mut timing = step.timing(center, operation)?;
+            if let Some(bookings) = &mut stored {
+                let mut booked = bookings.remove(&operation).unwrap_or_default();
+                let total = booked
+                    .values()
+                    .try_fold(0_i64, |a, b| a.checked_add(*b))
+                    .ok_or_else(|| {
+                        error::invalid_duration(&step.number, center, "duration out of range")
+                    })?;
+                // Compare the full duration before removing setup or progress.
+                if timing.required_s(step.target_base)? != total {
+                    booked.clear();
+                }
+                days.push(booked);
+            }
+            if !step.needs_setup {
+                timing.setup_s = Decimal::ZERO;
+            }
+            let remaining_s = timing.required_s(step.remaining)?;
+            operations.push(RemainingOperation {
+                work_center_id: timing.work_center_id,
+                remaining_s,
+            });
+        }
+        let prefix = if first.firm { "firm" } else { "work" };
+        let order = ExistingOrder {
+            id: ExtKey(format!("{prefix}:{}", first.id)),
+            receipt_date,
+            operations,
+        };
+        let before = input.existing_orders.len();
+        if stored.is_some() {
+            input.add_started_order(order, days);
+        } else {
+            input.existing_orders.push(order);
+        }
+        if let Some(ids) = &mut calendars
+            && input.existing_orders.len() > before
+        {
+            ids.extend(rows.iter().filter_map(|s| s.work_center_id));
+        }
+    }
+    if let Some(scope) = scope {
+        // Stored work needs no placement on private centers.
+        let keys: BTreeSet<_> = scope.into_iter().map(key).collect();
+        input
+            .stored_operations
+            .retain(|op| keys.contains(&op.work_center_id));
+    }
+    Ok((missing, calendars.map(|ids| ids.into_iter().collect())))
 }

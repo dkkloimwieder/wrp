@@ -515,7 +515,7 @@ async fn firm_hours_need_capacity_only_when_reconstructed(pool: PgPool) -> Resul
     assert!(error.is_zero_capacity(), "{error}");
     sqlx::query(
         "INSERT INTO mrp_firm_planned_order_load
-                 SELECT f.id,o.id,o.work_center_id,f.release_date,100 FROM mrp_firm_planned_order f
+                 SELECT f.id,o.id,o.work_center_id,f.release_date,1029 FROM mrp_firm_planned_order f
                  JOIN bom_operation o ON o.bom_revision_id=f.bom_revision_id",
     )
     .execute(&pool)
@@ -526,6 +526,20 @@ async fn firm_hours_need_capacity_only_when_reconstructed(pool: PgPool) -> Resul
         .await?;
     wamn_mrp::convert_firm_planned_order(&pool, firm).await?;
     assert!(extract(&pool, &options()).await?.warnings.is_empty());
+    let input = hours(&pool).await?;
+    assert!(input.existing_orders.is_empty());
+    assert_eq!(input.stored_operations[0].days, [(day(1), 1029)].into());
+    sqlx::query("UPDATE work_order_operation SET run_rate=8")
+        .execute(&pool)
+        .await?;
+    let error = extract(&pool, &options())
+        .await
+        .err()
+        .context("changed duration requires reconstruction")?;
+    assert!(error.is_zero_capacity(), "{error}");
+    sqlx::query("UPDATE work_order_operation SET run_rate=7")
+        .execute(&pool)
+        .await?;
     sqlx::query("UPDATE work_order SET planned_end_at=planned_end_at + interval '1 day'")
         .execute(&pool)
         .await?;
@@ -852,5 +866,435 @@ async fn rejects_load_on_another_operations_center(pool: PgPool) -> Result<()> {
             .await
             .is_err_and(|e| e.is_invalid_result())
     );
+    Ok(())
+}
+
+async fn plan_lots(f: &Fixture, qty: i32, limit: i32, setup: i32) -> Result<Uuid> {
+    let pool = &f.pool;
+    sqlx::raw_sql(
+        "UPDATE system_setting SET capacity_limit_pct=100;
+         UPDATE calendar SET workday_mask=31;",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("UPDATE bom_operation SET run_rate=1,setup_time=$1")
+        .bind(setup)
+        .execute(pool)
+        .await?;
+    let item = sqlx::query_scalar("UPDATE item_source SET max_order_qty=$1 RETURNING item_id")
+        .bind(limit)
+        .fetch_one(pool)
+        .await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, qty, 0, 2)
+        .await?;
+    let opts = RunOptions {
+        run_type: RunType::Authoritative,
+        ..simulation(options())
+    };
+    Ok(run(pool, &opts).await?.run_id)
+}
+
+async fn firm_run(pool: &PgPool, first: Uuid) -> Result<Vec<Uuid>> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM mrp_planned_order WHERE mrp_run_id=$1 ORDER BY receipt_date",
+    )
+    .bind(first)
+    .fetch_all(pool)
+    .await?;
+    let mut firms = Vec::new();
+    for id in ids {
+        firms.push(wamn_mrp::firm_planned_order(pool, id).await?.id);
+    }
+    Ok(firms)
+}
+
+async fn firm_lots(pool: &PgPool, qty: i32, limit: i32, setup: i32) -> Result<Vec<Uuid>> {
+    let (f, _) = route(pool).await?;
+    firm_run(pool, plan_lots(&f, qty, limit, setup).await?).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_10_five_firm_then_converted_lots_cover_the_sale(pool: PgPool) -> Result<()> {
+    let (f, _) = route(&pool).await?;
+    let first = plan_lots(&f, 80, 16, 0).await?;
+    let result = wamn_mrp::persist::load_run(&pool, first).await?;
+    let mut dates: Vec<_> = result
+        .planned_orders
+        .iter()
+        .map(|o| o.available_date)
+        .collect();
+    dates.sort();
+    assert_eq!(dates, [1, 2, 3, 4, 7].map(day));
+    assert_eq!(
+        result
+            .actions
+            .iter()
+            .filter(|m| m.action_type == mrp_core::ActionType::CapacityDelay)
+            .count(),
+        3
+    );
+    assert!(result.planned_orders.iter().all(|o| !o.past_due));
+    let firms = firm_run(&pool, first).await?;
+    for convert in [false, true] {
+        if convert {
+            for id in &firms {
+                wamn_mrp::convert_firm_planned_order(&pool, *id).await?;
+            }
+        }
+        let rerun = run(
+            &pool,
+            &RunOptions {
+                run_type: RunType::Authoritative,
+                ..simulation(options())
+            },
+        )
+        .await?;
+        assert_eq!(rerun.counts.planned_orders, 0);
+        let days: Vec<chrono::NaiveDate> = sqlx::query_scalar(
+            "SELECT load_date FROM mrp_capacity_load WHERE mrp_run_id=$1 AND existing_s=57600 AND load_s=existing_s ORDER BY 1"
+        ).bind(rerun.run_id).fetch_all(&pool).await?;
+        assert_eq!(days, [0, 1, 2, 3, 4].map(day));
+    }
+    Ok(())
+}
+
+async fn hours(pool: &PgPool) -> Result<mrp_core::CapacityInput> {
+    extract(pool, &options())
+        .await?
+        .snapshot
+        .capacity
+        .context("missing capacity")
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_21_keep_latest_stored_days_after_progress(pool: PgPool) -> Result<()> {
+    let firms = firm_lots(&pool, 10, 10, 28800).await?;
+    sqlx::query("UPDATE shift_calendar_window SET end_time='14:00'")
+        .execute(&pool)
+        .await?;
+    let firm = hours(&pool).await?.stored_operations;
+    assert_eq!(firm.len(), 1);
+    assert_eq!(firm[0].days, [(day(0), 7200), (day(1), 57600)].into());
+    wamn_mrp::convert_firm_planned_order(&pool, firms[0]).await?;
+    sqlx::query("UPDATE work_order SET planned_start_at=planned_start_at + interval '7 hours'")
+        .execute(&pool)
+        .await?;
+    assert_eq!(hours(&pool).await?.stored_operations, firm);
+    sqlx::raw_sql(
+        "UPDATE work_order SET built_quantity=6;
+         INSERT INTO production_execution (number,site_location_id) SELECT 'exec',site_location_id FROM work_order;
+         INSERT INTO production_execution_operation
+           (production_execution_id,line_number,number,work_order_operation_id,work_center_id,completed_quantity,started_at)
+         SELECT e.id,n,'op-'||n,o.id,o.work_center_id,qty,'2026-01-04'
+         FROM production_execution e CROSS JOIN work_order_operation o CROSS JOIN (VALUES(1,3),(2,5)) x(n,qty);"
+    ).execute(&pool).await?;
+    let started = hours(&pool).await?;
+    assert!(started.existing_orders.is_empty());
+    assert_eq!(started.stored_operations[0].days, [(day(1), 7200)].into());
+    sqlx::query("UPDATE work_order SET built_quantity=10")
+        .execute(&pool)
+        .await?;
+    assert!(hours(&pool).await?.stored_operations.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_21_edits_reconstruct_the_converted_job(pool: PgPool) -> Result<()> {
+    let firms = firm_lots(&pool, 10, 10, 0).await?;
+    wamn_mrp::convert_firm_planned_order(&pool, firms[0]).await?;
+    for (sql, date, seconds) in [
+        ("UPDATE work_order SET quantity=11", 2, 36000),
+        (
+            "UPDATE work_order SET quantity=10, planned_end_at=planned_end_at + interval '1 day'",
+            3,
+            36000,
+        ),
+        (
+            "UPDATE work_order SET planned_end_at=required_completion_at, planned_start_at=planned_start_at - interval '1 day'",
+            2,
+            36000,
+        ),
+        (
+            "UPDATE work_order SET planned_start_at=issued_at; UPDATE work_order_operation SET run_rate=2",
+            2,
+            18000,
+        ),
+        (
+            "UPDATE work_order_operation SET run_rate=1,planned_start_at=planned_start_at - interval '1 day'",
+            2,
+            36000,
+        ),
+        (
+            "UPDATE work_order_operation SET planned_start_at=planned_start_at + interval '1 day',bom_operation_id=NULL",
+            2,
+            36000,
+        ),
+    ] {
+        sqlx::raw_sql(sql).execute(&pool).await?;
+        let input = hours(&pool).await?;
+        assert!(input.stored_operations.is_empty(), "{sql}");
+        assert_eq!(input.existing_orders.len(), 1, "{sql}");
+        let job = &input.existing_orders[0];
+        assert_eq!(job.receipt_date, day(date));
+        assert_eq!(job.operations[0].remaining_s, seconds);
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn running_step_uses_base_units_once_and_only_idle_work_needs_setup(
+    pool: PgPool,
+) -> Result<()> {
+    let (f, _) = route(&pool).await?;
+    let item = sqlx::query_scalar("SELECT id FROM item")
+        .fetch_one(&pool)
+        .await?;
+    f.work_order("job", item, 12, 0, 1, 3).await?;
+    sqlx::query(
+        "UPDATE work_order_operation SET quantity=1, uom_id=$1, run_rate=1, setup_time=0.5",
+    )
+    .bind(f.case)
+    .execute(&pool)
+    .await?;
+    sqlx::raw_sql(
+        "INSERT INTO production_execution (number,site_location_id) SELECT 'exec',site_location_id FROM work_order;
+         INSERT INTO production_execution_operation
+           (production_execution_id,line_number,number,work_order_operation_id,work_center_id,started_at)
+         SELECT e.id,n,'op-'||n,o.id,o.work_center_id,'2026-01-05'
+         FROM production_execution e CROSS JOIN work_order_operation o CROSS JOIN generate_series(1,2) n;"
+    ).execute(&pool).await?;
+    for (sql, seconds) in [
+        ("UPDATE work_order SET planned_end_at=NULL", 3600),
+        (
+            "UPDATE production_execution SET ended_at='2026-01-05'",
+            3601,
+        ),
+        ("UPDATE work_order SET built_quantity=3", 2700),
+        (
+            "UPDATE production_execution_operation SET completed_quantity=0.375",
+            900,
+        ),
+    ] {
+        sqlx::query(sql).execute(&pool).await?;
+        let input = hours(&pool).await?;
+        assert_eq!(input.existing_orders.len(), 1);
+        assert_eq!(input.existing_orders[0].operations[0].remaining_s, seconds);
+    }
+    sqlx::query("UPDATE work_order SET required_completion_at=NULL")
+        .execute(&pool)
+        .await?;
+    let data = extract(&pool, &options()).await?;
+    assert!(data.warnings.iter().any(|w| w.contains("1 order")));
+    assert!(
+        data.snapshot
+            .capacity
+            .context("missing capacity")?
+            .existing_orders
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn scoped_run_counts_other_sites_open_work_on_its_center(pool: PgPool) -> Result<()> {
+    let (f, _) = route(&pool).await?;
+    let mut other = Fixture::named(pool.clone(), "other").await?;
+    let item = other.item("gear").await?;
+    other.work_order("private", item, 3, 0, 1, 3).await?;
+    other.site.work_center = f.site.work_center;
+    other.work_order("shared", item, 2, 0, 1, 3).await?;
+    other.work_order("finished", item, 2, 2, 1, 3).await?;
+    for status in ["closed", "cancelled"] {
+        other.order_status = status;
+        other.work_order(status, item, 3, 0, 1, 3).await?;
+    }
+    sqlx::query("UPDATE work_order_operation SET run_rate=1")
+        .execute(&pool)
+        .await?;
+    let mut opts = options();
+    opts.scope_subsidiary_id = Some(f.site.subsidiary);
+    let data = extract(&pool, &opts).await?;
+    let loads = plan(&data.snapshot)?.capacity_loads;
+    assert_eq!(loads.len(), 1);
+    assert_eq!(loads[0].existing_s, 7200);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn missing_steps_warn_once_but_closed_steps_are_finished(pool: PgPool) -> Result<()> {
+    let (f, _) = route(&pool).await?;
+    let item = sqlx::query_scalar("SELECT id FROM item")
+        .fetch_one(&pool)
+        .await?;
+    let job = f.work_order("empty", item, 2, 0, 1, 3).await?;
+    sqlx::query("DELETE FROM work_order_operation WHERE work_order_id=$1")
+        .bind(job.id)
+        .execute(&pool)
+        .await?;
+    let mut done = f.clone();
+    done.operation_status = "closed";
+    done.work_order("finished", item, 2, 0, 1, 3).await?;
+    let data = extract(&pool, &options()).await?;
+    assert_eq!(data.warnings.len(), 1);
+    assert!(data.warnings[0].contains("1 order"));
+    assert!(
+        data.snapshot
+            .capacity
+            .context("missing capacity")?
+            .existing_orders
+            .is_empty()
+    );
+    Ok(())
+}
+
+async fn two_step_firm(pool: &PgPool) -> Result<Uuid> {
+    let (f, _) = route(pool).await?;
+    sqlx::query(
+        "INSERT INTO bom_operation (bom_revision_id,line_number,number,work_center_id,type_id,status_id)
+         SELECT bom_revision_id,20,'paint',work_center_id,type_id,status_id FROM bom_operation"
+    ).execute(pool).await?;
+    let run = plan_lots(&f, 16, 16, 0).await?;
+    Ok(firm_run(pool, run).await?[0])
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn reversed_route_cannot_reuse_contradictory_days(pool: PgPool) -> Result<()> {
+    let firm = two_step_firm(&pool).await?;
+    sqlx::query("UPDATE bom_operation SET line_number=30 WHERE line_number=10")
+        .execute(&pool)
+        .await?;
+    wamn_mrp::convert_firm_planned_order(&pool, firm).await?;
+    let input = hours(&pool).await?;
+    assert!(input.stored_operations.is_empty());
+    assert_eq!(input.existing_orders[0].operations.len(), 2);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn renumbering_preserves_relative_operation_sequence(pool: PgPool) -> Result<()> {
+    let firm = two_step_firm(&pool).await?;
+    wamn_mrp::convert_firm_planned_order(&pool, firm).await?;
+    sqlx::query("UPDATE bom_operation SET line_number=line_number*10")
+        .execute(&pool)
+        .await?;
+    let input = hours(&pool).await?;
+    assert_eq!(input.stored_operations.len(), 2);
+    assert!(input.existing_orders.is_empty());
+    sqlx::query("UPDATE work_order_operation SET line_number=30 WHERE line_number=10")
+        .execute(&pool)
+        .await?;
+    assert!(hours(&pool).await?.stored_operations.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn scoped_run_keeps_private_step_after_shared_work(pool: PgPool) -> Result<()> {
+    let (f, _) = route(&pool).await?;
+    let other = Fixture::named(pool.clone(), "other").await?;
+    let item = other.item("gear").await?;
+    let job = other.work_order("shared", item, 16, 0, 0, 2).await?;
+    other.work_order("unrated", item, 1, 0, 0, 2).await?;
+    sqlx::query("UPDATE work_order_operation SET line_number=20, run_rate=1 WHERE id=$1")
+        .bind(job.operation)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO work_order_operation (work_order_id,line_number,number,work_center_id,quantity,uom_id,type_id,status_id,run_rate)
+         SELECT work_order_id,10,'shared-step',$1,quantity,uom_id,type_id,status_id,1 FROM work_order_operation WHERE id=$2"
+    ).bind(f.site.work_center).bind(job.operation).execute(&pool).await?;
+    sqlx::query("INSERT INTO work_center_shift_calendar SELECT $1,id FROM shift_calendar")
+        .bind(other.site.work_center)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE system_setting SET capacity_limit_pct=100")
+        .execute(&pool)
+        .await?;
+    let mut opts = options();
+    opts.scope_subsidiary_id = Some(f.site.subsidiary);
+    let data = extract(&pool, &opts).await?;
+    assert!(data.warnings.is_empty(), "{:?}", data.warnings);
+    let loads = plan(&data.snapshot)?.capacity_loads;
+    let load = loads
+        .iter()
+        .find(|l| l.work_center_id.0 == f.site.work_center.to_string())
+        .context("no shared load")?;
+    assert_eq!((load.load_date, load.existing_s), (day(0), 57600));
+    assert_eq!(
+        center(&data.snapshot, other.site.work_center)?
+            .on(day(1))
+            .bucket_s,
+        57600
+    );
+    sqlx::query("DELETE FROM work_center_shift_calendar WHERE work_center_id=$1")
+        .bind(other.site.work_center)
+        .execute(&pool)
+        .await?;
+    assert!(
+        extract(&pool, &opts)
+            .await
+            .is_err_and(|e| e.is_zero_capacity())
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn incompatible_units_cannot_hide_behind_zero_remaining(pool: PgPool) -> Result<()> {
+    let (f, _) = route(&pool).await?;
+    let item = sqlx::query_scalar("SELECT id FROM item")
+        .fetch_one(&pool)
+        .await?;
+    f.work_order("job", item, 1, 1, 1, 2).await?;
+    let other = Fixture::named(pool.clone(), "other").await?;
+    sqlx::query("UPDATE work_order_operation SET uom_id=$1,run_rate=1")
+        .bind(other.uom)
+        .execute(&pool)
+        .await?;
+    assert!(
+        extract(&pool, &options())
+            .await
+            .is_err_and(|e| e.is_invalid_duration())
+    );
+    sqlx::query("UPDATE work_order_operation SET uom_id=$1")
+        .bind(f.uom)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE work_order SET uom_id=$1")
+        .bind(other.uom)
+        .execute(&pool)
+        .await?;
+    assert!(
+        extract(&pool, &options())
+            .await
+            .is_err_and(|e| e.is_invalid_duration())
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn distant_work_uses_the_week_after_the_forward_search(pool: PgPool) -> Result<()> {
+    let (f, _) = route(&pool).await?;
+    let item = sqlx::query_scalar("SELECT id FROM item")
+        .fetch_one(&pool)
+        .await?;
+    f.work_order("distant", item, 1, 0, 2099, 2101).await?;
+    sqlx::query("UPDATE work_order_operation SET run_rate=1")
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO shift_calendar_exception (id,shift_calendar_id,start_at,end_at,available)
+                 SELECT uuidv7(),id,$1,'infinity',false FROM shift_calendar",
+    )
+    .bind(at(2000))
+    .execute(&pool)
+    .await?;
+    let data = extract(&pool, &options()).await?;
+    let c = center(&data.snapshot, f.site.work_center)?;
+    assert_eq!(c.on(day(2100)).bucket_s, c.weekly[0].bucket_s);
+    assert!(
+        c.dates
+            .keys()
+            .all(|d| *d <= data.snapshot.calc_horizon_date + Days::new(1830))
+    );
+    assert_eq!(plan(&data.snapshot)?.capacity_loads[0].load_date, day(2100));
     Ok(())
 }

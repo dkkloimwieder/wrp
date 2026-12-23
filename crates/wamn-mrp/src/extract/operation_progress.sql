@@ -21,6 +21,7 @@
     JOIN unit_of_measure u ON u.id = coalesce(a.source, s.unit)
 ), progress AS (
     SELECT work_operation_id,
+           max(qty) FILTER (WHERE quantity_type = 'target') AS target_base,
            coalesce(array_agg(bad_execution_unit ORDER BY bad_execution_unit)
                FILTER (WHERE bad_execution_unit IS NOT NULL), '{}') AS bad_execution_units,
            greatest(0, max(qty) FILTER (WHERE quantity_type = 'target')

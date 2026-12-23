@@ -567,3 +567,52 @@ async fn check_maximum_lead_times(pool: &PgPool) -> Result<()> {
     assert_eq!(builds, 5000);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "Release timing for 25,000 open work orders"]
+async fn time_existing_work(pool: PgPool) -> Result<()> {
+    let catalog = common::request(&pool, "GET", "/api/demo/catalog", "", b"").await?;
+    import(&pool, catalog.body.as_bytes()).await?;
+    sqlx::raw_sql(
+        "WITH routes AS (
+             SELECT s.site_location_id, s.item_id, s.bom_id, r.id AS bom_revision_id,
+                    row_number() OVER (ORDER BY i.number) AS n, count(*) OVER () AS total,
+                    i.stock_uom_id, l.subsidiary_id
+             FROM item_source s JOIN item i ON i.id=s.item_id JOIN location l ON l.id=s.site_location_id
+             JOIN bom_revision r ON r.bom_id=s.bom_id AND r.site_location_id=s.site_location_id
+             WHERE s.source_type='make'
+         )
+         INSERT INTO work_order (number, subsidiary_id, site_location_id, item_id, uom_id,
+             bom_id,bom_revision_id,quantity,planned_start_at,planned_end_at,type_id,status_id)
+         SELECT 'test-'||j,subsidiary_id,site_location_id,item_id,stock_uom_id,bom_id,bom_revision_id,
+                10,'2026-01-05',date '2026-01-06' + (j%120),
+                (SELECT id FROM work_order_type WHERE code='standard'),
+                (SELECT id FROM work_order_status WHERE code='open')
+         FROM routes CROSS JOIN LATERAL generate_series(n::int,25000,total::int) j;
+         INSERT INTO work_order_operation (work_order_id,line_number,number,bom_operation_id,work_center_id,
+             setup_time,run_rate,quantity,uom_id,type_id,status_id)
+         SELECT w.id,o.line_number,w.number||'-'||o.line_number,o.id,o.work_center_id,o.setup_time,o.run_rate,
+                w.quantity,w.uom_id,(SELECT id FROM work_order_operation_type WHERE code='standard'),
+                (SELECT id FROM work_order_operation_status WHERE code='open')
+         FROM work_order w JOIN bom_operation o ON o.bom_revision_id=w.bom_revision_id;
+         ANALYZE work_order; ANALYZE work_order_operation;"
+    ).execute(&pool).await?;
+    let ops: i64 = sqlx::query_scalar("SELECT count(*) FROM work_order_operation")
+        .fetch_one(&pool)
+        .await?;
+    for on in [false, true] {
+        let mut options = wamn_mrp::ExtractOptions::new("2026-01-05T00:00:00Z".parse()?);
+        options.plan_capacity = Some(on);
+        let start = std::time::Instant::now();
+        let data = wamn_mrp::extract(&pool, &options).await?;
+        eprintln!(
+            "capacity {on}, {ops} operations, extraction {:?}",
+            start.elapsed()
+        );
+        assert_eq!(data.snapshot.capacity.is_some(), on);
+        if let Some(input) = data.snapshot.capacity {
+            assert_eq!(input.existing_orders.len(), 25_000);
+        }
+    }
+    Ok(())
+}

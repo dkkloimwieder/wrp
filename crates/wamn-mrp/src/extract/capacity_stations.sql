@@ -11,13 +11,12 @@ WITH stations AS (
                 )
            END AS station
     FROM work_center w
-    JOIN location l ON l.id = w.site_location_id
     CROSS JOIN system_setting s
     LEFT JOIN sched_resource_group g ON g.work_center_id = w.id
     LEFT JOIN sched_resource_group_member m ON m.group_id = g.id
     LEFT JOIN sched_resource r ON r.id = m.resource_id
         OR (g.id IS NULL AND r.work_center_id = w.id)
-    WHERE $5::uuid IS NULL OR l.subsidiary_id = $5
+    WHERE $5::uuid[] IS NULL OR w.id = ANY($5)
 ), bindings AS (
     -- Expand each distinct combination of calendars just once.
     SELECT DISTINCT station, c.id AS shift_calendar_id

@@ -1,0 +1,38 @@
+-- Do not join daily rows to executions. Only a unique, unchanged conversion
+-- can inherit the firm's bookings. Include closed steps in the identity check.
+WITH firms AS (
+    SELECT f.*, count(*) OVER (PARTITION BY converted_work_order_id) AS links
+    FROM mrp_firm_planned_order f
+    WHERE status IN ('firmed', 'converted') AND order_type = 'work'
+), eligible AS (
+    SELECT f.id, f.converted_work_order_id AS job
+    FROM firms f
+    LEFT JOIN work_order w ON w.id = f.converted_work_order_id
+    LEFT JOIN work_order_status ws ON ws.id = w.status_id
+    LEFT JOIN unit_of_measure u ON u.id = w.uom_id
+    WHERE f.status = 'firmed' OR (
+        ws.open AND f.links = 1 AND w.item_id = f.item_id AND w.site_location_id = f.site_location_id
+        AND w.bom_revision_id = f.bom_revision_id AND w.quantity * u.conversion_rate = f.quantity
+        AND (w.planned_start_at AT TIME ZONE $1)::date = f.release_date
+        AND (w.planned_end_at AT TIME ZONE $1)::date = f.receipt_date
+        AND ARRAY(
+            SELECT (o.bom_operation_id, o.work_center_id,
+                    (o.planned_start_at AT TIME ZONE $1)::date, (o.planned_end_at AT TIME ZONE $1)::date,
+                    coalesce(o.quantity * ou.conversion_rate, w.quantity * u.conversion_rate))
+            FROM work_order_operation o
+            JOIN unit_of_measure ou ON ou.id = coalesce(o.uom_id, w.uom_id)
+            WHERE o.work_order_id = w.id ORDER BY o.line_number
+        ) = ARRAY(
+            SELECT (h.bom_operation_id, h.work_center_id, f.release_date, f.receipt_date, f.quantity)
+            FROM mrp_firm_planned_order_load h JOIN bom_operation b ON b.id = h.bom_operation_id
+            WHERE h.firm_planned_order_id = f.id
+            GROUP BY h.bom_operation_id, h.work_center_id, b.line_number ORDER BY b.line_number
+        )
+    )
+)
+SELECT f.job, h.bom_operation_id, h.work_center_id,
+       array_agg((h.load_date, h.load_s) ORDER BY h.load_date) AS days
+FROM eligible f JOIN mrp_firm_planned_order_load h ON h.firm_planned_order_id = f.id
+JOIN bom_operation b ON b.id = h.bom_operation_id
+GROUP BY f.id, f.job, h.bom_operation_id, h.work_center_id, b.line_number
+ORDER BY f.id, b.line_number, h.bom_operation_id
