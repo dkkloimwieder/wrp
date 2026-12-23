@@ -18359,6 +18359,196 @@
         "summary": "Run the schedule."
       }
     },
+    "/api/scheduling/summary": {
+      "get": {
+        "description": "Sales lines measure direct production lateness and are null without a linked MRP run. Compare each directly pegged order's last finish with its own release or line need date in the schedule's planning time zone. Count each line once using the greatest delay. Goods are usable the day after production. Exclude goods processing, purchases and indirect component demand. For both orders and lines, round each positive delay up to whole 24-hour days before averaging.",
+        "parameters": [
+          {
+            "description": "Scheduling run ID. Defaults to the published schedule. Without a published schedule, omitting run returns 409.",
+            "in": "query",
+            "name": "run",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "mrp_run_id": {
+                      "description": "MRP run linked to the schedule, or null if there is none.",
+                      "format": "uuid",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "orders": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "average_days_late": {
+                          "description": "Mean of the rounded delays of late orders only. Null if none are late.",
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "late": {
+                          "description": "Fully scheduled orders whose last operation ends after the order's due time.",
+                          "type": "integer"
+                        },
+                        "max_days_late": {
+                          "description": "Largest rounded delay of a late order. Null if none are late.",
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "total": {
+                          "description": "All orders in the scheduling run.",
+                          "type": "integer"
+                        },
+                        "unscheduled": {
+                          "description": "Orders with no operations or at least one operation without a scheduled finish.",
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "average_days_late",
+                        "late",
+                        "max_days_late",
+                        "total",
+                        "unscheduled"
+                      ],
+                      "type": "object"
+                    },
+                    "plan_capacity": {
+                      "description": "Whether the linked MRP run planned by capacity, or null if there is no linked run.",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "run_id": {
+                      "description": "Selected scheduling run.",
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "sales_lines": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "average_days_late": {
+                          "description": "Mean of the rounded delays of late evaluated lines only. Null if none are late.",
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "evaluated": {
+                          "description": "Made lines for which every directly pegged production order is fully scheduled.",
+                          "type": "integer"
+                        },
+                        "late": {
+                          "description": "Evaluated lines where production finishes after the earliest instant of the local need date for any release or order.",
+                          "type": "integer"
+                        },
+                        "made": {
+                          "description": "Lines pegged directly to at least one work order or firm or planned make order.",
+                          "type": "integer"
+                        },
+                        "max_days_late": {
+                          "description": "Largest rounded delay of a late evaluated line. Null if none are late.",
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "total": {
+                          "description": "Distinct sales lines with requirements in the linked MRP run, including purchases and uncovered lines.",
+                          "type": "integer"
+                        },
+                        "unscheduled": {
+                          "description": "Made lines with at least one directly pegged production order missing from the schedule or not fully scheduled.",
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "average_days_late",
+                        "evaluated",
+                        "late",
+                        "made",
+                        "max_days_late",
+                        "total",
+                        "unscheduled"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "mrp_run_id",
+                    "orders",
+                    "plan_capacity",
+                    "run_id",
+                    "sales_lines"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Summarize schedule orders and direct production lateness."
+      }
+    },
     "/api/scheduling/table/{table}": {
       "get": {
         "parameters": [

@@ -127,6 +127,42 @@ fn runs(paths: &mut Value) {
     paths["/api/scheduling/run"]["post"] = schedule;
 }
 
+fn scheduling_summary() -> Value {
+    let orders = complete(json!({
+        "total":{"type":"integer","description":"All orders in the scheduling run."},
+        "unscheduled":{"type":"integer","description":"Orders with no operations or at least one operation without a scheduled finish."},
+        "late":{"type":"integer","description":"Fully scheduled orders whose last operation ends after the order's due time."},
+        "average_days_late":{"type":["number","null"],"description":"Mean of the rounded delays of late orders only. Null if none are late."},
+        "max_days_late":{"type":["integer","null"],"description":"Largest rounded delay of a late order. Null if none are late."}
+    }));
+    let lines = nullable(complete(json!({
+        "total":{"type":"integer","description":"Distinct sales lines with requirements in the linked MRP run, including purchases and uncovered lines."},
+        "made":{"type":"integer","description":"Lines pegged directly to at least one work order or firm or planned make order."},
+        "evaluated":{"type":"integer","description":"Made lines for which every directly pegged production order is fully scheduled."},
+        "unscheduled":{"type":"integer","description":"Made lines with at least one directly pegged production order missing from the schedule or not fully scheduled."},
+        "late":{"type":"integer","description":"Evaluated lines where production finishes after the earliest instant of the local need date for any release or order."},
+        "average_days_late":{"type":["number","null"],"description":"Mean of the rounded delays of late evaluated lines only. Null if none are late."},
+        "max_days_late":{"type":["integer","null"],"description":"Largest rounded delay of a late evaluated line. Null if none are late."}
+    })));
+    let result = complete(json!({
+        "run_id":{"type":"string","format":"uuid","description":"Selected scheduling run."},
+        "mrp_run_id":{"type":["string","null"],"format":"uuid","description":"MRP run linked to the schedule, or null if there is none."},
+        "plan_capacity":{"type":["boolean","null"],"description":"Whether the linked MRP run planned by capacity, or null if there is no linked run."},
+        "orders":orders, "sales_lines":lines
+    }));
+    let mut get = operation(
+        "Summarize schedule orders and direct production lateness.",
+        result,
+        &[400, 404, 409, 500],
+    );
+    get["parameters"] = json!([{"in":"query","name":"run","schema":{"type":"string","format":"uuid"},
+        "description":"Scheduling run ID. Defaults to the published schedule. Without a published schedule, omitting run returns 409."}]);
+    get["description"] = json!(
+        "Sales lines measure direct production lateness and are null without a linked MRP run. Compare each directly pegged order's last finish with its own release or line need date in the schedule's planning time zone. Count each line once using the greatest delay. Goods are usable the day after production. Exclude goods processing, purchases and indirect component demand. For both orders and lines, round each positive delay up to whole 24-hour days before averaging."
+    );
+    get
+}
+
 fn order_filters(columns: &TableColumns, table: &str) -> Value {
     let mut props = json!({
         "search":{"type":"string","minLength":1,"description":"Case-insensitive literal substring. Specify search_in for these order tables."},
@@ -564,6 +600,7 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
     }
     schemas["PlannedOrderRow"] = complete(planned);
     let mut paths = json!({});
+    paths["/api/scheduling/summary"]["get"] = scheduling_summary();
     for (path, group, whole, results) in [
         ("/api/catalog", "Catalog", tables::CATALOG, &[][..]),
         ("/api/operations", "Operations", tables::OPERATIONS, &[][..]),

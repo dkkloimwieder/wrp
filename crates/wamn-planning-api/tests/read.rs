@@ -1,6 +1,8 @@
 mod common;
 #[path = "../../wamn-sched/tests/common/mod.rs"]
 mod fixture;
+#[path = "read/summary.rs"]
+mod summary;
 
 use std::collections::BTreeSet;
 

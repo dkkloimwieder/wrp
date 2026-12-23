@@ -90,6 +90,24 @@ pub(crate) async fn scheduling(
     read(pool, uri, SCHEDULING.whole, Some((&SCHEDULING, limit.0))).await
 }
 
+pub(crate) async fn scheduling_summary(
+    State(pool): State<PgPool>,
+    uri: Uri,
+) -> Result<Response, Error> {
+    let requested = requested_run(&uri, true)?;
+    let mut tx = snapshot(&pool).await?;
+    let run = SCHEDULING
+        .run(&mut tx, requested)
+        .await?
+        .ok_or_else(|| Error::new(StatusCode::CONFLICT, "No schedule is published."))?;
+    let body = sqlx::query_scalar(include_str!("read/summary.sql"))
+        .bind(run)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(json(body))
+}
+
 pub(crate) async fn catalog_table(
     State(pool): State<PgPool>,
     path: Result<Path<String>, PathRejection>,
@@ -231,19 +249,23 @@ impl Tables {
     }
 }
 
+fn requested_run(uri: &Uri, accepts_run: bool) -> Result<Option<Uuid>, Error> {
+    let invalid_query = || Error::new(StatusCode::BAD_REQUEST, "Invalid query parameters.");
+    let Query(params) = Query::<Parameters>::try_from_uri(uri).map_err(|_| invalid_query())?;
+    match params.run {
+        Some(_) if !accepts_run => Err(invalid_query()),
+        Some(id) => Uuid::parse_str(&id).map(Some).map_err(|_| invalid_query()),
+        None => Ok(None),
+    }
+}
+
 async fn read(
     pool: PgPool,
     uri: Uri,
     whole: &[&str],
     plan: Option<(&Tables, i64)>,
 ) -> Result<Response, Error> {
-    let invalid_query = || Error::new(StatusCode::BAD_REQUEST, "Invalid query parameters.");
-    let Query(params) = Query::<Parameters>::try_from_uri(&uri).map_err(|_| invalid_query())?;
-    let requested = match params.run {
-        Some(_) if plan.is_none() => return Err(invalid_query()),
-        Some(id) => Some(Uuid::parse_str(&id).map_err(|_| invalid_query())?),
-        None => None,
-    };
+    let requested = requested_run(&uri, plan.is_some())?;
     let mut tx = snapshot(&pool).await?;
     let mut body = String::from("{");
     let mut sources = whole

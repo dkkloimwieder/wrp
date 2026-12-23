@@ -275,6 +275,7 @@ async fn planning_responses_match_the_document(pool: PgPool) -> Result<()> {
         "/api/operations",
         "/api/mrp",
         "/api/scheduling",
+        "/api/scheduling/summary",
     ] {
         api.get(path).await?;
     }
