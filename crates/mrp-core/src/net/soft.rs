@@ -306,6 +306,7 @@ pub(super) fn run(
         }
     }
     let groups = routes.filter(|r| r.policy.combines_needs());
+    let with_capacity = routes.filter(|r| r.snapshot.capacity.is_some());
     for i in requirements.clone() {
         let date = plan.result.requirements[i].need_date;
         // Give all requirements due through that day first claim on the free stock.
@@ -331,8 +332,18 @@ pub(super) fn run(
         if need.open.is_zero() {
             continue;
         }
-        if let Some(routes) = groups {
+        // Inputs of newly planned parents can fall beyond the horizon without
+        // being retained inputs. Count both queues before trying the open gap.
+        let distant_on_time = with_capacity.is_some()
+            && date > plan.calc_horizon_date
+            && !pool.beyond_horizon.is_empty();
+        if groups.is_some() || distant_on_time {
             need.consume(pool, SupplyPass::Through(date.max(plan.snapshot_date)))?;
+            if distant_on_time && !need.open.is_zero() {
+                need.consume(pool, SupplyPass::Beyond(date))?;
+            }
+        }
+        if let Some(routes) = groups {
             pool.open_qty.insert(requirement.id, need.open);
             if !need.open.is_zero() {
                 let floor = floor.map_or(Decimal::ZERO, |_| routes.policy.safety_stock_qty);
@@ -340,7 +351,25 @@ pub(super) fn run(
             }
             continue;
         }
-        let cutoff = need.consume(pool, SupplyPass::Free(routes, &plan.bookings))?;
+        let mut cutoff = need.consume(pool, SupplyPass::Free(routes, &plan.bookings))?;
+        if !need.open.is_zero()
+            && let Some(routes) = with_capacity
+            && !pool.beyond_horizon.is_empty()
+        {
+            // The first late ordinary receipt fixes the cutoff before it reduces
+            // the gap. Otherwise only on-time supply has been taken so far.
+            let day = match cutoff {
+                Some(day) => day,
+                None => routes.attainable_day(
+                    TriggerType::MrpShortage,
+                    date,
+                    need.open,
+                    &plan.bookings,
+                )?,
+            };
+            need.consume(pool, SupplyPass::Beyond(day))?;
+            cutoff = Some(day);
+        }
         if !need.open.is_zero()
             && let Some(routes) = routes
         {

@@ -1683,8 +1683,33 @@ fn short_run(capacity: bool) -> RunOptions {
     }
 }
 
-async fn replan_commitment(pool: PgPool, case: HorizonCase, capacity: bool) -> Result<()> {
+#[derive(Clone, Copy, Debug)]
+enum HorizonPolicy {
+    Grouped,
+    Foq,
+    SeparateL4l,
+}
+
+async fn assembly_policy(pool: &PgPool, policy: HorizonPolicy) -> Result<()> {
+    let update = match policy {
+        HorizonPolicy::Grouped => return Ok(()),
+        HorizonPolicy::Foq => {
+            "UPDATE item_planning_policy SET lot_sizing_rule='foq', fixed_order_qty=16"
+        }
+        HorizonPolicy::SeparateL4l => "UPDATE item_planning_policy SET combine_days=0",
+    };
+    sqlx::query(update).execute(pool).await?;
+    Ok(())
+}
+
+async fn replan_commitment(
+    pool: PgPool,
+    case: HorizonCase,
+    capacity: bool,
+    policy: HorizonPolicy,
+) -> Result<()> {
     let (f, bom, item) = closed_station(&pool).await?;
+    assembly_policy(&pool, policy).await?;
     let component = if matches!(case, HorizonCase::Refill) {
         sqlx::query("UPDATE item_planning_policy SET safety_stock_qty=16")
             .execute(&pool)
@@ -1783,22 +1808,22 @@ async fn replan_commitment(pool: PgPool, case: HorizonCase, capacity: bool) -> R
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_10_horizon_stocked(pool: PgPool) -> Result<()> {
-    replan_commitment(pool, HorizonCase::Stocked, true).await
+    replan_commitment(pool, HorizonCase::Stocked, true, HorizonPolicy::Grouped).await
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_11_horizon_purchase(pool: PgPool) -> Result<()> {
-    replan_commitment(pool, HorizonCase::Purchase, true).await
+    replan_commitment(pool, HorizonCase::Purchase, true, HorizonPolicy::Grouped).await
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_12_horizon_refill(pool: PgPool) -> Result<()> {
-    replan_commitment(pool, HorizonCase::Refill, true).await
+    replan_commitment(pool, HorizonCase::Refill, true, HorizonPolicy::Grouped).await
 }
 
-#[sqlx::test(migrations = "../../migrations")]
-async fn row_13_horizon_distant_job_cannot_cover_sale(pool: PgPool) -> Result<()> {
+async fn distant_job(pool: PgPool, capacity: bool, policy: HorizonPolicy) -> Result<()> {
     let (f, bom, item) = closed_station(&pool).await?;
+    assembly_policy(&pool, policy).await?;
     let part = f.item("part").await?;
     f.buy(part, 0).await?;
     f.component(bom, 1, part, 1, 0).await?;
@@ -1807,9 +1832,9 @@ async fn row_13_horizon_distant_job_cannot_cover_sale(pool: PgPool) -> Result<()
         .sales_line(f.sales_order("sale").await?, 1, item, 16, 0, 1)
         .await?;
     let later = f.work_order("later", item, 16, 0, 365, 366).await?;
-    let snapshot = extract(&pool, &short_run(true).extract).await?.snapshot;
+    let snapshot = extract(&pool, &short_run(capacity).extract).await?.snapshot;
     let job = mrp_core::EnabledSupply::WorkOrder(ExtKey(later.id.to_string()));
-    assert!(snapshot.retained_orders.contains(&job));
+    assert_eq!(snapshot.retained_orders.contains(&job), capacity);
     let receipt = snapshot
         .supplies
         .iter()
@@ -1824,36 +1849,204 @@ async fn row_13_horizon_distant_job_cannot_cover_sale(pool: PgPool) -> Result<()
     let lot = &result.planned_orders[0];
     assert_eq!(lot.node.item_id, ExtKey(item.to_string()));
     assert_eq!(lot.order_type, mrp_core::OrderType::Work);
-    assert_eq!((lot.release_date, lot.receipt_date), (day(3), day(4)));
+    let start = if capacity { 3 } else { 0 };
+    assert_eq!(
+        (lot.release_date, lot.receipt_date),
+        (day(start), day(start + 1))
+    );
     let need = result
         .requirement(&mrp_core::DemandRef::SalesOrderLine(ExtKey(
             sale.to_string(),
         )))
         .context("missing sale")?;
-    assert_eq!(need.projected_coverage_date, Some(day(4)));
+    assert_eq!(need.projected_coverage_date, Some(day(start + 1)));
     assert!(result.peggings.iter().any(|p| p.requirement_id == need.id
         && p.supply == mrp_core::SupplyRef::Planned(lot.id)
         && p.pegged_qty == Decimal::from(16)));
     assert_eq!(
         (lot.quantity, lot.available_date),
-        (Decimal::from(16), day(4))
+        (Decimal::from(16), day(start + 1))
     );
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn row_13_horizon_distant_job_cannot_cover_sale(pool: PgPool) -> Result<()> {
+    distant_job(pool, true, HorizonPolicy::Grouped).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn row_14_horizon_stocked_off(pool: PgPool) -> Result<()> {
-    replan_commitment(pool, HorizonCase::Stocked, false).await
+    replan_commitment(pool, HorizonCase::Stocked, false, HorizonPolicy::Grouped).await
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_14_horizon_purchase_off(pool: PgPool) -> Result<()> {
-    replan_commitment(pool, HorizonCase::Purchase, false).await
+    replan_commitment(pool, HorizonCase::Purchase, false, HorizonPolicy::Grouped).await
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_14_horizon_refill_off(pool: PgPool) -> Result<()> {
-    replan_commitment(pool, HorizonCase::Refill, false).await
+    replan_commitment(pool, HorizonCase::Refill, false, HorizonPolicy::Grouped).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_10_horizon_foq_stocked(pool: PgPool) -> Result<()> {
+    replan_commitment(pool, HorizonCase::Stocked, true, HorizonPolicy::Foq).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_10_horizon_foq_purchase(pool: PgPool) -> Result<()> {
+    replan_commitment(pool, HorizonCase::Purchase, true, HorizonPolicy::Foq).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_10_horizon_separate_l4l_stocked(pool: PgPool) -> Result<()> {
+    replan_commitment(pool, HorizonCase::Stocked, true, HorizonPolicy::SeparateL4l).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_10_horizon_separate_l4l_purchase(pool: PgPool) -> Result<()> {
+    replan_commitment(
+        pool,
+        HorizonCase::Purchase,
+        true,
+        HorizonPolicy::SeparateL4l,
+    )
+    .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_11_horizon_foq_distant_job(pool: PgPool) -> Result<()> {
+    distant_job(pool, true, HorizonPolicy::Foq).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_12_horizon_foq_stocked_off(pool: PgPool) -> Result<()> {
+    replan_commitment(pool, HorizonCase::Stocked, false, HorizonPolicy::Foq).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_12_horizon_foq_purchase_off(pool: PgPool) -> Result<()> {
+    replan_commitment(pool, HorizonCase::Purchase, false, HorizonPolicy::Foq).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_12_horizon_separate_l4l_stocked_off(pool: PgPool) -> Result<()> {
+    replan_commitment(
+        pool,
+        HorizonCase::Stocked,
+        false,
+        HorizonPolicy::SeparateL4l,
+    )
+    .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_12_horizon_separate_l4l_purchase_off(pool: PgPool) -> Result<()> {
+    replan_commitment(
+        pool,
+        HorizonCase::Purchase,
+        false,
+        HorizonPolicy::SeparateL4l,
+    )
+    .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_12_horizon_foq_distant_job_off(pool: PgPool) -> Result<()> {
+    distant_job(pool, false, HorizonPolicy::Foq).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_12_horizon_separate_l4l_ignores_attainable_purchase_off(pool: PgPool) -> Result<()> {
+    let (f, _, item) = closed_station(&pool).await?;
+    assembly_policy(&pool, HorizonPolicy::SeparateL4l).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 48, 0, 1)
+        .await?;
+    f.purchase_line(f.purchase_order("supply").await?, 1, item, 48, 0, 3)
+        .await?;
+    let snapshot = extract(&pool, &short_run(false).extract).await?.snapshot;
+    assert_eq!(snapshot.calc_horizon_date, day(2));
+    assert_eq!(snapshot.supplies[0].available_date, Some(day(3)));
+    let result = plan(&snapshot)?;
+    assert_eq!(result.planned_orders.len(), 1);
+    let lot = &result.planned_orders[0];
+    assert_eq!(
+        (lot.quantity, lot.available_date),
+        (Decimal::from(48), day(3))
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn separate_horizon_cutoff_uses_only_the_gap_after_on_time_supply(
+    pool: PgPool,
+) -> Result<()> {
+    let (f, _, item) = closed_station(&pool).await?;
+    assembly_policy(&pool, HorizonPolicy::SeparateL4l).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 33, 0, 1)
+        .await?;
+    let po = f.purchase_order("supply").await?;
+    f.purchase_line(po, 1, item, 16, 0, 1).await?;
+    // The remaining 17 hours reach D7. The ordinary late unit must not shorten
+    // the cutoff to D4, and using the original 33 hours would admit D8.
+    f.purchase_line(po, 2, item, 1, 0, 2).await?;
+    f.purchase_line(po, 3, item, 8, 0, 7).await?;
+    f.purchase_line(po, 4, item, 8, 0, 8).await?;
+    let snapshot = extract(&pool, &short_run(true).extract).await?.snapshot;
+    let result = plan(&snapshot)?;
+    assert_eq!(result.planned_orders.len(), 1);
+    assert_eq!(result.planned_orders[0].quantity, Decimal::from(8));
+    assert_eq!(result.requirements[0].projected_coverage_date, Some(day(7)));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn separate_horizon_needs_share_only_the_unreserved_balance(pool: PgPool) -> Result<()> {
+    use common::allocation::{Demand, Supply};
+
+    let (f, _, item) = closed_station(&pool).await?;
+    sqlx::query("UPDATE item_planning_policy SET lot_sizing_rule='poq', period_order_days=1, combine_days=0")
+        .execute(&pool).await?;
+    let sale = f.sales_order("sale").await?;
+    f.sales_line(sale, 1, item, 8, 0, 0).await?;
+    f.sales_line(sale, 2, item, 10, 0, 1).await?;
+    let reserved = f.sales_line(sale, 3, item, 4, 0, 7).await?;
+    let po = f.purchase_order("supply").await?;
+    f.purchase_line(po, 1, item, 2, 0, 2).await?;
+    let late = f.purchase_line(po, 2, item, 16, 0, 4).await?;
+    f.lock(
+        f.allocation("reserved").await?,
+        1,
+        item,
+        Supply::Purchase(late, None),
+        Demand::Sales(reserved, None),
+        4,
+    )
+    .await?;
+    let snapshot = extract(&pool, &short_run(true).extract).await?.snapshot;
+    let result = plan(&snapshot)?;
+    let receipt = mrp_core::SupplyRef::External {
+        supply_type: mrp_core::SupplyType::PurchaseOrderLine,
+        id: ExtKey(late.to_string()),
+    };
+    let shared: Vec<_> = result
+        .peggings
+        .iter()
+        .filter(|p| p.supply == receipt)
+        .map(|p| (p.requirement_id, p.pegged_qty))
+        .collect();
+    assert_eq!(
+        shared,
+        [
+            (result.requirements[0].id, Decimal::from(6)),
+            (result.requirements[1].id, Decimal::from(6))
+        ]
+    );
+    assert_eq!(result.planned_orders.len(), 1);
+    assert_eq!(result.planned_orders[0].quantity, Decimal::from(4));
+    Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]

@@ -567,6 +567,65 @@ fn capacity_11_cutoff_uses_all_splits() {
     s.supplies = b.build().supplies;
     assert!(plan(&s).unwrap().planned_orders.is_empty());
 }
+
+fn check_component_cutoff_after_horizon(combine_days: u32) -> Result<(), mrp_core::PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let product = b.item("product");
+    let part = b.item("part");
+    let assembly = b.bom(&product);
+    let fabrication = b.bom(&part);
+    b.component(&assembly, &part, 17);
+    b.make(&product, &assembly, 1);
+    b.make(&part, &fabrication, 1);
+    b.sale(&product, 1, 1);
+    let on_time = b.po(&part, 16, 4);
+    let late = b.po(&part, 1, 7);
+    let mut s = b.build();
+    s.display_horizon_date = day(1);
+    s.calc_horizon_date = day(3);
+    s.calendars[0].workday_mask = 31;
+    s.policies[1].combine_days = combine_days;
+    let mut capacity = CapacityInput::default();
+    for (rev, name, opens) in [(assembly, "assemble", 4), (fabrication, "cut", 3)] {
+        let mut station = center(16, 16 * H);
+        for d in 0..opens {
+            station.dates.insert(day(d), CapacityDay::default());
+        }
+        capacity.work_centers.insert(key(name), station);
+        capacity.routes.insert(rev, vec![op(name, name, 1)]);
+    }
+    s.capacity = Some(capacity);
+    let result = plan(&s)?;
+    assert_eq!(result.planned_orders[0].release_date, day(4));
+    assert_eq!(result.requirements[1].need_date, day(4));
+    // All 17 would take until D7. After the D4 receipt, one hour on D3 suffices.
+    assert_eq!(result.planned_orders.len(), 2);
+    let lot = &result.planned_orders[1];
+    assert_eq!(lot.node, part);
+    assert_eq!(
+        (lot.quantity, lot.release_date, lot.available_date),
+        (Decimal::ONE, day(3), day(4))
+    );
+    assert!(
+        result
+            .peggings
+            .iter()
+            .any(|p| p.supply == on_time && p.pegged_qty == Decimal::from(16))
+    );
+    assert!(!result.peggings.iter().any(|p| p.supply == late));
+    Ok(())
+}
+
+#[test]
+fn separate_component_cutoff_after_horizon() -> Result<(), mrp_core::PlanError> {
+    check_component_cutoff_after_horizon(0)
+}
+
+#[test]
+fn grouped_component_cutoff_after_horizon() -> Result<(), mrp_core::PlanError> {
+    check_component_cutoff_after_horizon(1)
+}
+
 #[test]
 fn capacity_14_vendor_and_discarded_attempts() {
     let mut s = shop(16, 1, 2);
