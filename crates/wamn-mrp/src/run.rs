@@ -43,11 +43,8 @@ pub struct RunOutcome {
 /// # Ok(()) }
 /// ```
 ///
-/// ```compile_fail
-/// # async fn partial(pool: &sqlx::PgPool, handle: &wamn_mrp::RunHandle, mut result: mrp_core::PlanningResult) -> Result<(), wamn_mrp::Error> {
-/// result.peggings.clear();
-/// wamn_mrp::persist::persist(pool, handle, &result).await?;
-/// # Ok(()) }
+/// ```compile_fail,E0603
+/// use wamn_mrp::persist::persist;
 /// ```
 ///
 /// The snapshot and its firming counter come from the same extraction.
@@ -104,7 +101,9 @@ async fn run_admitted(pool: &PgPool, handle: &mut RunHandle) -> Result<RunOutcom
     let (snapshot, capacity_limit_pct) = snapshot?;
     let extracted = record_snapshot(pool, handle, snapshot).await?;
     let result = plan(&extracted.snapshot)?;
-    let counts = persist(pool, handle, &result).await?;
+    let plan_capacity = extracted.snapshot.capacity.is_some();
+    drop(extracted.snapshot);
+    let counts = persist(pool, handle, std::borrow::Cow::Owned(result)).await?;
     let status = match handle.options().run_type {
         RunType::Authoritative => match control::publish(pool, handle).await? {
             PublishOutcome::Published => RunStatus::Published,
@@ -117,7 +116,7 @@ async fn run_admitted(pool: &PgPool, handle: &mut RunHandle) -> Result<RunOutcom
     };
     Ok(RunOutcome {
         run_id: handle.run_id(),
-        plan_capacity: extracted.snapshot.capacity.is_some(),
+        plan_capacity,
         capacity_limit_pct,
         status,
         admission_seq: handle.admission_seq(),

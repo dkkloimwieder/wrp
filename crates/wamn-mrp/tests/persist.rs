@@ -136,7 +136,7 @@ async fn one_row_batches_preserve_links_when_children_come_first(pool: PgPool) -
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn cyclic_requirements_roll_back_earlier_batches(pool: PgPool) -> TestResult {
+async fn cyclic_requirements_are_rejected_before_writing(pool: PgPool) -> TestResult {
     two_sites(&pool).await?;
     let (run, mut result) = simulate(&pool).await?;
     result.requirements[0].parent_requirement_id = Some(result.requirements[1].id);
@@ -147,6 +147,80 @@ async fn cyclic_requirements_roll_back_earlier_batches(pool: PgPool) -> TestResu
         .ok_or("accepted a parent cycle")?;
     assert!(error.is_invalid_result(), "{error}");
     assert!(output_ids(&pool, run.run_id()).await?.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn second_requirement_batch_failure_rolls_back_and_allows_retry(pool: PgPool) -> TestResult {
+    two_sites(&pool).await?;
+    let (run, result) = simulate(&pool).await?;
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_second_requirement() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF (SELECT count(*) FROM mrp_requirement) = 1 THEN
+             RAISE EXCEPTION 'rejected second requirement batch';
+           END IF;
+           RETURN NULL;
+         END;
+         $$;
+         CREATE TRIGGER reject_second_requirement BEFORE INSERT ON mrp_requirement
+         FOR EACH STATEMENT EXECUTE FUNCTION reject_second_requirement();",
+    )
+    .execute(&pool)
+    .await?;
+    let error = persist_one_row_batches(&pool, &run, &result)
+        .await
+        .err()
+        .ok_or("expected failure in the second requirement batch")?;
+    assert!(
+        error.is_database()
+            && error
+                .to_string()
+                .contains("rejected second requirement batch"),
+        "{error}"
+    );
+    assert!(output_ids(&pool, run.run_id()).await?.is_empty());
+    let loads: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM mrp_planned_order_load WHERE mrp_run_id = $1)
+             OR EXISTS (SELECT FROM mrp_capacity_load WHERE mrp_run_id = $1)",
+    )
+    .bind(run.run_id())
+    .fetch_one(&pool)
+    .await?;
+    assert!(!loads);
+
+    sqlx::query("DROP TRIGGER reject_second_requirement ON mrp_requirement")
+        .execute(&pool)
+        .await?;
+    persist_one_row_batches(&pool, &run, &result).await?;
+    assert_eq!(load_run(&pool, run.run_id()).await?, result);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn sparse_local_ids_preserve_links_and_reject_duplicates(pool: PgPool) -> TestResult {
+    use mrp_core::{PlannedOrderId, ReqId};
+
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("gear").await?;
+    f.buy(item, 0).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 3, 0, 2)
+        .await?;
+    let (run, mut result) = simulate(&pool).await?;
+    let original = result.clone();
+    result.planned_orders[0].id = PlannedOrderId(u64::MAX);
+    result.requirements[0].id = ReqId(0);
+    result.peggings[0].requirement_id = ReqId(0);
+    result.peggings[0].supply = SupplyRef::Planned(PlannedOrderId(u64::MAX));
+    result.requirements.push(result.requirements[0].clone());
+    assert!(
+        persist(&pool, &run, &result)
+            .await
+            .is_err_and(|e| e.is_invalid_result())
+    );
+    result.requirements.pop();
+    persist(&pool, &run, &result).await?;
+    assert_eq!(load_run(&pool, run.run_id()).await?, original);
     Ok(())
 }
 
@@ -780,6 +854,16 @@ async fn last_insert_failure_rolls_back_every_ledger(pool: PgPool) -> TestResult
 async fn malformed_external_key_or_dangling_link_is_a_structured_error(pool: PgPool) -> TestResult {
     two_sites(&pool).await?;
     let (run, mut result) = simulate(&pool).await?;
+    // A rollback would also leave empty ledgers. Reject even an attempted write.
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_order() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'insert before validation'; END;
+         $$;
+         CREATE TRIGGER reject_order BEFORE INSERT ON mrp_planned_order
+         FOR EACH STATEMENT EXECUTE FUNCTION reject_order();",
+    )
+    .execute(&pool)
+    .await?;
     let reference = &mut result.peggings[0].requirement_id;
     let original = *reference;
     *reference = mrp_core::ReqId(u64::MAX);
@@ -972,6 +1056,7 @@ async fn all_output_references_round_trip(pool: PgPool) -> TestResult {
     use mrp_core::{ActionTarget, ReqId};
     let f = two_sites(&pool).await?;
     let (run, mut result) = simulate(&pool).await?;
+    let (single, _) = simulate(&pool).await?;
     let order = |ty| {
         result
             .planned_orders
@@ -1074,7 +1159,7 @@ async fn all_output_references_round_trip(pool: PgPool) -> TestResult {
     result.peggings = [
         SupplyRef::AggregatedInventory(need.node.clone()),
         SupplyRef::HardInventory {
-            inventory_id: ExtKey(stock),
+            inventory_id: ExtKey(stock.clone()),
         },
         external(SupplyType::PurchaseOrderLine, po),
         external(SupplyType::PurchaseOrderLineRelease, release),
@@ -1111,9 +1196,64 @@ async fn all_output_references_round_trip(pool: PgPool) -> TestResult {
         ..action.clone()
     })
     .collect();
-    // Nine pegged supplies, one enabled only and one message target only.
-    assert_eq!(persist(&pool, &run, &result).await?.supplies, 11);
+    // Test 15. Nine pegged supplies, one enabled only and one message target only.
+    let summary = persist(&pool, &run, &result).await?;
+    assert_eq!(summary.supplies, 11);
     assert_eq!(load_run(&pool, run.run_id()).await?, result);
+    assert_eq!(
+        persist_one_row_batches(&pool, &single, &result).await?,
+        summary
+    );
+    assert_eq!(load_run(&pool, single.run_id()).await?, result);
+    for id in [run.run_id(), single.run_id()] {
+        // The fixture has one planned order of each type. Each run gets fresh IDs.
+        let planned = sqlx::query_as::<_, (String, Uuid)>(
+            "SELECT order_type, id FROM mrp_planned_order WHERE mrp_run_id = $1",
+        )
+        .bind(id)
+        .fetch_all(&pool)
+        .await?
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
+        let sources = sqlx::query_as::<_, (String, String)>(
+            "SELECT supply_type,
+                    coalesce(work_order_id::text, transfer_order_line_id::text,
+                             firm_planned_order_id::text, planned_order_id::text,
+                             inventory_id, purchase_order_line_id::text,
+                             purchase_order_line_release_id::text,
+                             concat_ws('/', item_id, site_location_id, demand_pool_id))
+             FROM mrp_supply WHERE mrp_run_id = $1 ORDER BY id",
+        )
+        .bind(id)
+        .fetch_all(&pool)
+        .await?;
+        // UUIDs follow first reference in requirements, pegs, then actions.
+        assert_eq!(
+            sources,
+            [
+                ("work_order", job.id.to_string()),
+                ("transfer_awaiting_dispatch", line.to_string()),
+                ("firm_planned_order", firm.id.to_string()),
+                ("planned_order", planned["work"].to_string()),
+                ("planned_order", planned["transfer"].to_string()),
+                (
+                    "inventory",
+                    format!(
+                        "{}/{}/{}",
+                        need.node.item_id.0,
+                        need.node.site_location_id.0,
+                        need.node.demand_pool_id.0
+                    )
+                ),
+                ("inventory", stock.clone()),
+                ("purchase_order_line", po.to_string()),
+                ("purchase_order_line_release", release.to_string()),
+                ("transfer_in_transit", line.to_string()),
+                ("planned_order", planned["purchase"].to_string()),
+            ]
+            .map(|(ty, source)| (ty.to_owned(), source))
+        );
+    }
     for ty in [
         "inventory",
         "transfer_in_transit",

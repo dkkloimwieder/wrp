@@ -40,7 +40,7 @@ pub mod test_util {
         run: &RunHandle,
         result: &mrp_core::PlanningResult,
     ) -> Result<crate::PersistSummary, crate::Error> {
-        crate::persist::persist(pool, run, result).await
+        crate::persist::persist(pool, run, std::borrow::Cow::Borrowed(result)).await
     }
 
     /// Writes one row per statement to exercise batch boundaries on small plans.
@@ -49,7 +49,7 @@ pub mod test_util {
         run: &RunHandle,
         result: &mrp_core::PlanningResult,
     ) -> Result<crate::PersistSummary, crate::Error> {
-        crate::persist::persist_in_batches(pool, run, result, 1).await
+        crate::persist::persist_in_batches(pool, run, std::borrow::Cow::Borrowed(result), 1).await
     }
 }
 
