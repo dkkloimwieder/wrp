@@ -83,7 +83,7 @@ async fn new_schedule_does_not_compare_every_order_with_every_finish(pool: PgPoo
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn direct_production_lateness(pool: PgPool) -> Result {
+async fn row_213_direct_production_lateness(pool: PgPool) -> Result {
     let f = Fixture::new(pool.clone()).await?;
     wamn_mrp::set_planning_timezone(&pool, "Asia/Tokyo").await?;
     let item = f.item("made").await?;
@@ -128,7 +128,7 @@ async fn direct_production_lateness(pool: PgPool) -> Result {
           ('early',$4::uuid,NULL::uuid,NULL::uuid,timestamptz '2026-01-07 10:00Z'),
           ('later',NULL,$5,NULL,'2026-01-08 15:00Z'),
           ('split-work',$6,NULL,NULL,'2026-01-07 15:00Z'),
-          ('split-plan',NULL,NULL,$7,'2026-01-07 15:00Z'),
+          ('split-plan',NULL,NULL,$7,'2026-01-09 15:00Z'),
           ('partial',$8,NULL,NULL,'2026-01-12 15:00Z')) v",
     )
     .bind(run)
@@ -141,8 +141,9 @@ async fn direct_production_lateness(pool: PgPool) -> Result {
     .bind(partial.id)
     .execute(&pool)
     .await?;
-    // Tokyo midnight is 15:00 UTC the previous day. The first release is just over
-    // a day late, the second exactly on time. The split line is one second late.
+    // Tokyo midnight falls at 15:00 UTC on the previous day.
+    // The first release misses the end of its need date by one second.
+    // The split line misses its own by 24 hours and one second.
     sqlx::query(
         "INSERT INTO sched_operation_schedule
          (id,sched_run_id,sched_order_id,bom_operation_id,line_number,scheduled_end_at,status)
@@ -152,7 +153,7 @@ async fn direct_production_lateness(pool: PgPool) -> Result {
           ('early',10,timestamptz '2026-01-07 15:00:01Z'),
           ('later',10,'2026-01-08 15:00Z'),
           ('split-work',10,'2026-01-07 14:00Z'),
-          ('split-plan',10,'2026-01-07 15:00:01Z'),
+          ('split-plan',10,'2026-01-09 15:00:01Z'),
           ('partial',10,'2026-01-18 12:00Z'),
           ('partial',20,NULL)) v(key,line,finish) ON o.durable_key=v.key
          WHERE o.sched_run_id=$1",
@@ -226,14 +227,45 @@ async fn phantom_component_production_is_indirect(pool: PgPool) -> Result {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn sales_need_starts_at_the_first_midnight(pool: PgPool) -> Result {
+async fn sales_need_date_with_25_hours(pool: PgPool) -> Result {
+    // October 25 starts at 00:00 UTC. The next day starts at 01:00 UTC.
+    azores_sales_delays(
+        &pool,
+        293,
+        &[
+            ("2026-10-25 00:30Z", None),
+            ("2026-10-25 14:00-01", None),
+            ("2026-10-26 00:00-01", None),
+            ("2026-10-26 00:00:01-01", Some(1)),
+            ("2026-10-27 14:00-01", Some(2)),
+        ],
+    )
+    .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn sales_delay_starts_at_the_first_midnight_after_the_need_date(pool: PgPool) -> Result {
+    // October 24 ends at the first of two midnights on October 25.
+    // The finishes fall 30 minutes and 24 hours 30 minutes after that midnight.
+    azores_sales_delays(
+        &pool,
+        292,
+        &[
+            ("2026-10-25 00:30Z", Some(1)),
+            ("2026-10-26 00:30Z", Some(2)),
+        ],
+    )
+    .await
+}
+
+async fn azores_sales_delays(pool: &PgPool, need: i32, cases: &[(&str, Option<i32>)]) -> Result {
     let f = Fixture::new(pool.clone()).await?;
     let zone = "Atlantic/Azores";
-    wamn_mrp::set_planning_timezone(&pool, zone).await?;
+    wamn_mrp::set_planning_timezone(pool, zone).await?;
     let item = f.item("made").await?;
     f.buy(item, 1).await?;
     let work = f.work_order("work", item, 1, 0, 290, 291).await?;
-    f.sales_line(f.sales_order("sale").await?, 1, item, 1, 0, 293)
+    f.sales_line(f.sales_order("sale").await?, 1, item, 1, 0, need)
         .await?;
     let mut extract = wamn_mrp::ExtractOptions::new(at(287));
     extract.plan_capacity = Some(true);
@@ -242,29 +274,38 @@ async fn sales_need_starts_at_the_first_midnight(pool: PgPool) -> Result {
         run_type: wamn_mrp::RunType::Authoritative,
         snapshot_uri: None,
     };
-    let mrp = wamn_mrp::run(&pool, &options).await?.run_id;
-    let run = schedule(&pool, Some(mrp), zone).await?;
-    // The two local midnights on October 25 occur at 00:00 and 01:00 UTC.
-    sqlx::query(
-        "WITH placed AS (
-             INSERT INTO sched_order
-             (id,sched_run_id,work_order_id,durable_key,item_id,site_location_id,qty,priority,due_at)
-             SELECT uuidv7(),$1,id,number,item_id,site_location_id,quantity,1,required_completion_at
-             FROM work_order WHERE id=$2 RETURNING id
-         )
-         INSERT INTO sched_operation_schedule
-         (id,sched_run_id,sched_order_id,work_order_operation_id,line_number,scheduled_end_at,status)
-         SELECT uuidv7(),$1,id,$3,10,'2026-10-25 00:30Z','scheduled' FROM placed",
-    )
-    .bind(run)
-    .bind(work.id)
-    .bind(work.operation)
-    .execute(&pool).await?;
-    let data = finish_and_summarize(&pool, run).await?;
-    assert_eq!(data["sales_lines"]["evaluated"], 1);
-    assert_eq!(data["sales_lines"]["late"], 1);
-    assert_eq!(data["sales_lines"]["max_days_late"], 1);
-    assert_eq!(data["plan_capacity"], true);
+    let mrp = wamn_mrp::run(pool, &options).await?.run_id;
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for &(finish, days) in cases {
+        let run = schedule(pool, Some(mrp), zone).await?;
+        sqlx::query(
+            "WITH placed AS (
+                 INSERT INTO sched_order
+                 (id,sched_run_id,work_order_id,durable_key,item_id,site_location_id,qty,priority,due_at)
+                 SELECT uuidv7(),$1,id,number,item_id,site_location_id,quantity,1,required_completion_at
+                 FROM work_order WHERE id=$2 RETURNING id
+             )
+             INSERT INTO sched_operation_schedule
+             (id,sched_run_id,sched_order_id,work_order_operation_id,line_number,scheduled_end_at,status)
+             SELECT uuidv7(),$1,id,$3,10,$4::text::timestamptz,'scheduled' FROM placed",
+        )
+        .bind(run)
+        .bind(work.id)
+        .bind(work.operation)
+        .bind(finish)
+        .execute(pool)
+        .await?;
+        let data = finish_and_summarize(pool, run).await?;
+        assert_eq!(data["plan_capacity"], true);
+        actual.push((finish, data["sales_lines"].clone()));
+        let line = json!({
+            "total":1,"made":1,"evaluated":1,"unscheduled":0,
+            "late":i32::from(days.is_some()),"average_days_late":days,"max_days_late":days
+        });
+        expected.push((finish, line));
+    }
+    assert_eq!(actual, expected);
     Ok(())
 }
 
@@ -320,7 +361,7 @@ async fn run_selection_errors(pool: PgPool) -> Result {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn row_23_capacity_releases_and_direct_production_lateness(pool: PgPool) -> Result {
+async fn row_212_capacity_releases_and_direct_production_lateness(pool: PgPool) -> Result {
     let f = Fixture::new(pool.clone()).await?;
     let s = super::SchedFixture { base: &f };
     let shift = s.calendar("day").await?;
@@ -375,7 +416,10 @@ async fn row_23_capacity_releases_and_direct_production_lateness(pool: PgPool) -
         let sales = &summary["sales_lines"];
         assert_eq!(sales["total"], 3);
         assert_eq!(sales["evaluated"], 3, "{summary}");
-        assert_eq!(sales["late"], if enabled { 0 } else { 2 });
+        assert_eq!(sales["late"], if enabled { 0 } else { 1 });
+        let days = if enabled { Value::Null } else { json!(1) };
+        assert_eq!(sales["average_days_late"], days);
+        assert_eq!(sales["max_days_late"], days);
         let evaluated: Vec<Uuid> = sqlx::query_scalar(
             "SELECT DISTINCT demand_sales_order_line_id FROM mrp_requirement
              WHERE mrp_run_id=$1 AND demand_sales_order_line_id IS NOT NULL ORDER BY 1",

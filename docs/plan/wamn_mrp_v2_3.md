@@ -1478,10 +1478,15 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
 
 Rows 190 through 227 cover capacity and schedule summaries. Unless a row says otherwise, use one station with a 100% limit.
 Open from 06:00 to 22:00 Monday through Friday. Take the snapshot before the shift.
-Rows 212 and 213 measure direct production lateness. Compare each sales release's last production finish with local midnight at the start of its need date.
-Count production only when pegged to the sales requirement itself. Component requirements under a phantom inherit the sales reference but do not count.
-Count a line once and use its largest delay. Evaluate only lines where the schedule covers all directly pegged production.
-For orders, compare the last finish with the due time. Round each positive delay up to whole days before averaging late cases.
+Rows 212 and 213 measure direct production lateness. Count only production that MRP assigns directly to the sales requirement.
+Component requirements under a phantom inherit the sales reference but do not count.
+Evaluate a line only if the schedule covers all its direct production.
+For each line or release, the need date ends at midnight on the next calendar day in the schedule's planning time zone.
+If midnight occurs twice, use the first one. A finish exactly at that midnight counts as on time.
+If direct production ends later, the line is late. Count the seconds from that midnight to the last finish.
+Count each evaluated line once and use its largest delay across releases.
+For orders, compare the last finish with the due time.
+Round each positive delay up to whole 24-hour days before you average the late cases.
 `GET /api/scheduling/summary?run=ID` returns HTTP 409 with code `conflict` for a running or failed run.
 The message names the status. Without a run ID, the API uses the published schedule or returns HTTP 409 if none exists.
 
@@ -1711,8 +1716,8 @@ For each buffer setting, allow at most one more such case than with capacity off
 | 209. Set a system limit and a work center override. Override the capacity switch for one run. | Use the center limit where present and the system limit elsewhere. Record the effective switch in `mrp_run`. |
 | 210. Firm and convert a lot. Test line renumbering, operation order, stored days, quantity and planned dates. Separately complete 8 of 10 units at one unit per hour. | Keep bookings after renumbering or reordering the live BOM alone. Reconstruct if stored days contradict the work order sequence, or if operation seconds, quantity or dates change. For partial progress, keep two hours on the last stored days. |
 | 211. Persist and reload a plan with existing and new load. | Match the pure result to the second for each operation and each center by day. |
-| 212. On Thursday, plan three items with one job of 16 hours each for sales next Tuesday. Schedule both plans with finite capacity. | With MRP capacity off, release all on Monday and count two late lines. With it on, release on Thursday, Friday and Monday. Evaluate the same lines and count none late. |
-| 213. Summarize five orders with late work and one unscheduled order. Include two releases on one line, a split line and a purchase. | Two orders each finish one day late after rounding. Of four lines, three use production and one lacks a complete schedule. Both evaluated lines run late by an average of 1.5 days and a maximum of two. |
+| 212. On Thursday, plan three items with one job of 16 hours each for sales next Tuesday. Schedule both plans with finite capacity. | With MRP capacity off, release all jobs on Monday. Only the Wednesday finish at 22:00 misses the end of Tuesday. Count one line as one day late. With capacity on, release on Thursday, Friday and Monday. Evaluate the same three lines and count none late. |
+| 213. Summarize five orders. One lacks a full schedule. Include two releases on one line, a split line and a purchase. | Two orders each finish one day late after rounding. Of four lines, three use production and one lacks a full schedule. Evaluate two lines. The first release misses the end of its need date by one second. The split line misses its own by 24 hours and one second. Round the delays up to 1 and 2 days. The average is 1.5 days and the maximum is 2 days. |
 | 214. Thursday is full. A 20-hour operation is due for receipt on Monday. | Book 4 hours on Tuesday and 16 on Wednesday. Leave Friday free. |
 | 215. Two stations have 12 hours free in total on Thursday. A 40-hour operation is due for receipt on Monday. | Book 12 hours on Tuesday, 16 on Wednesday and 12 on Thursday. |
 | 216. A 20-hour operation is due for receipt on Tuesday. | Book 4 hours on Friday and 16 on Monday across the closed weekend. |

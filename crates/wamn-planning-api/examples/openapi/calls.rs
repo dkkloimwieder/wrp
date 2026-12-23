@@ -148,7 +148,7 @@ fn scheduling_summary() -> Value {
         "made":{"type":"integer","description":"Lines pegged directly to at least one work order or firm or planned make order."},
         "evaluated":{"type":"integer","description":"Made lines for which every directly pegged production order is fully scheduled."},
         "unscheduled":{"type":"integer","description":"Made lines with at least one directly pegged production order missing from the schedule or not fully scheduled."},
-        "late":{"type":"integer","description":"Evaluated lines where production finishes after the earliest instant of the local need date for any release or order."},
+        "late":{"type":"integer","description":"Count an evaluated line if direct production ends after local midnight on the day after the line or release need date."},
         "average_days_late":{"type":["number","null"],"description":"Mean of the rounded delays of late evaluated lines only. Null if none are late."},
         "max_days_late":{"type":["integer","null"],"description":"Largest rounded delay of a late evaluated line. Null if none are late."}
     })));
@@ -166,7 +166,15 @@ fn scheduling_summary() -> Value {
     get["parameters"] = json!([{"in":"query","name":"run","schema":{"type":"string","format":"uuid"},
         "description":"Scheduling run ID. Defaults to the published schedule. Without a published schedule, omitting run returns 409. A running or failed run returns 409 with the status in the message."}]);
     get["description"] = json!(
-        "Sales lines measure direct production lateness and are null without a linked MRP run. Compare each directly pegged order's last finish with its own release or line need date in the schedule's planning time zone. Count each line once using the greatest delay. Goods are usable the day after production. Exclude goods processing, purchases and indirect component demand. For both orders and lines, round each positive delay up to whole 24-hour days before averaging."
+        "Without a linked MRP run, sales_lines is null. \
+         For sales lines, count only production that MRP assigns directly to the line or release. \
+         Exclude goods processing, purchases and indirect component demand. \
+         Each line or release has a need date. It ends at midnight on the next calendar day \
+         in the schedule's planning time zone. If midnight occurs twice, use the first one. \
+         A finish exactly at that midnight counts as on time. \
+         If production ends later, count the seconds from that midnight to the last finish. \
+         Count each line once and use its largest delay. \
+         For both orders and lines, round each positive delay up to whole 24-hour days before averaging."
     );
     get
 }

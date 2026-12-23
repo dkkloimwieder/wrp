@@ -47,11 +47,12 @@ WITH run AS (
     -- this subquery separate without materializing every supply.
     OFFSET 0
 ), midnights AS MATERIALIZED (
-    -- Compute once per need date. As in capacity_days.sql, take the earlier
-    -- midnight when the clock moves back and midnight occurs twice.
-    SELECT r.need_date, least(r.need_date::timestamp AT TIME ZONE run.planning_timezone,
-                             ((r.need_date - interval '1 microsecond') AT TIME ZONE run.planning_timezone)
-                                 + interval '1 microsecond') AS start_at
+    -- Advance the local date before applying the time zone.
+    -- If midnight occurs twice, use the first one as in capacity_days.sql.
+    SELECT r.need_date,
+           least((r.need_date + 1)::timestamp AT TIME ZONE run.planning_timezone,
+                 ((r.need_date + 1 - interval '1 microsecond') AT TIME ZONE run.planning_timezone)
+                     + interval '1 microsecond') AS end_at
     FROM run
     JOIN mrp_requirement r ON r.mrp_run_id = run.mrp_run_id
     WHERE r.demand_sales_order_line_id IS NOT NULL OR r.demand_sales_order_line_release_id IS NOT NULL
@@ -61,7 +62,7 @@ WITH run AS (
     -- before grouping, so a later need cannot hide an earlier missed date.
     SELECT bool_or(p.id IS NOT NULL) AS made,
            bool_and(p.finish IS NOT NULL) FILTER (WHERE p.id IS NOT NULL) AS evaluated,
-           max(p.finish - d.start_at) AS delay
+           max(p.finish - d.end_at) AS delay
     FROM run
     JOIN mrp_requirement r ON r.mrp_run_id = run.mrp_run_id
     JOIN midnights d ON d.need_date = r.need_date

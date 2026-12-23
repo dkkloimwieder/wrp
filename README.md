@@ -418,10 +418,16 @@ For sales lines, **direct production lateness** measures only production that MR
 It excludes purchases and goods processing. Compare `sales_lines.total`, `made`, `evaluated` and `unscheduled` before comparing `late`.
 A made line has at least one work order, firm production order or planned production order.
 Only lines with a complete schedule for every such order count as evaluated. Other made lines count as unscheduled.
-Compare each release's last finish with the start of its need date in the planning time zone.
-Count each evaluated line once with its largest delay. A finish after that midnight counts as late.
 
-Both summaries round positive delays up to whole days.
+A sales release sets a delivery date for part or all of a line.
+MRP records the day when the customer needs the goods as the need date for the line or release.
+If an open line has no date, MRP uses the snapshot date as its need date.
+The need date ends at midnight on the next calendar day in the schedule's planning time zone.
+If midnight occurs twice, use the first one. A finish exactly at that midnight counts as on time.
+If direct production ends later, the line is late. Count the seconds from that midnight to the last finish.
+Count each evaluated line once and use its largest delay across releases.
+
+Both summaries round each positive delay up to whole 24-hour days, even when the clocks change.
 `average_days_late` and `max_days_late` cover late cases only and return `null` when none run late.
 Without a linked MRP run, `mrp_run_id`, `plan_capacity` and `sales_lines` return `null`.
 
