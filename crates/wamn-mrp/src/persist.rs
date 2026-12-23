@@ -405,7 +405,7 @@ fn validate_result(
             let order = lookup(&orders, row.planned_order_id)?;
             if order.order_type != OrderType::Work
                 || row.load_date < order.release_date
-                || row.load_date > order.receipt_date
+                || row.load_date >= order.receipt_date
                 || row.load_s <= 0
             {
                 return Err(error::invalid_result("invalid work order load or date"));

@@ -100,6 +100,18 @@ pub(crate) async fn scheduling_summary(
         .run(&mut tx, requested)
         .await?
         .ok_or_else(|| Error::new(StatusCode::CONFLICT, "No schedule is published."))?;
+    if let Some(status) = sqlx::query_scalar::<_, String>(
+        "SELECT status FROM sched_run WHERE id=$1 AND status IN ('running','failed')",
+    )
+    .bind(run)
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        return Err(Error::new(
+            StatusCode::CONFLICT,
+            format!("The scheduling run has status '{status}'."),
+        ));
+    }
     let body = sqlx::query_scalar(include_str!("read/summary.sql"))
         .bind(run)
         .fetch_one(&mut *tx)

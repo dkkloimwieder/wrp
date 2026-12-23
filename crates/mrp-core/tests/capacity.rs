@@ -87,7 +87,7 @@ fn capacity_01_old_snapshots_and_disabled_plans() {
 }
 
 #[test]
-fn capacity_02_many_stations_preserve_dates() {
+fn capacity_02_many_stations_preserve_dates_unless_rounding_adds_a_day() {
     for h in [1, 16, 17, 32, 51] {
         let mut s = shop(h, 5, 8);
         cap(&mut s)
@@ -133,6 +133,29 @@ fn capacity_02_many_stations_preserve_dates() {
     on.planned_order_loads.clear();
     on.capacity_loads.clear();
     assert_eq!(on, off);
+
+    // Move half a second between operations, keeping the route at exactly 16 hours.
+    let mut s = shop(16, 1, 8);
+    let c = cap(&mut s);
+    c.work_centers.insert(key("W"), center(16, 160 * H));
+    let route = c.routes.values_mut().next().unwrap();
+    *route = vec![op("weld", "W", 8), op("paint", "W", 8)];
+    route[0].setup_s += Decimal::new(5, 1);
+    route[1].setup_s -= Decimal::new(5, 1);
+    let on = plan(&s).unwrap();
+    s.capacity = None;
+    let off = plan(&s).unwrap();
+    assert_dates(&off, &[(7, 7, 8)]);
+    // Rounding each operation up puts one second on the preceding Friday.
+    assert_dates(&on, &[(4, 4, 8)]);
+    assert_eq!(
+        loads(&on),
+        [
+            (1, "paint", day(7), 8 * H),
+            (1, "weld", day(4), 1),
+            (1, "weld", day(7), 8 * H),
+        ]
+    );
 }
 
 #[test]

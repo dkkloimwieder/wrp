@@ -1,4 +1,4 @@
-use super::{Fixture, PgPool, Result, Uuid, at, check_error, get, json, snapshot_at};
+use super::{Fixture, PgPool, Result, Uuid, Value, at, check_error, get, json, snapshot_at};
 
 const PATH: &str = "/api/scheduling/summary";
 
@@ -16,6 +16,14 @@ async fn schedule(pool: &PgPool, mrp: Option<Uuid>, zone: &str) -> Result<Uuid> 
     .bind(zone)
     .fetch_one(pool)
     .await?)
+}
+
+async fn finish_and_summarize(pool: &PgPool, run: Uuid) -> Result<Value> {
+    sqlx::query("UPDATE sched_run SET status='published' WHERE id=$1")
+        .bind(run)
+        .execute(pool)
+        .await?;
+    get(pool, &format!("{PATH}?run={run}")).await
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -170,7 +178,7 @@ async fn direct_production_lateness(pool: PgPool) -> Result {
     // Later conversion cannot change which order was scheduled in this run.
     wamn_mrp::convert_firm_planned_order(&pool, later.id).await?;
     let other = schedule(&pool, Some(mrp), "Asia/Tokyo").await?;
-    let data = get(&pool, &format!("{PATH}?run={other}")).await?;
+    let data = finish_and_summarize(&pool, other).await?;
     assert_eq!(
         data["sales_lines"],
         json!({"total":4,"made":3,"evaluated":0,
@@ -208,7 +216,7 @@ async fn phantom_component_production_is_indirect(pool: PgPool) -> Result {
     };
     let mrp = wamn_mrp::run(&pool, &options).await?.run_id;
     let run = schedule(&pool, Some(mrp), "UTC").await?;
-    let data = get(&pool, &format!("{PATH}?run={run}")).await?;
+    let data = finish_and_summarize(&pool, run).await?;
     assert_eq!(
         data["sales_lines"],
         json!({"total":1,"made":0,"evaluated":0,
@@ -252,7 +260,7 @@ async fn sales_need_starts_at_the_first_midnight(pool: PgPool) -> Result {
     .bind(work.id)
     .bind(work.operation)
     .execute(&pool).await?;
-    let data = get(&pool, &format!("{PATH}?run={run}")).await?;
+    let data = finish_and_summarize(&pool, run).await?;
     assert_eq!(data["sales_lines"]["evaluated"], 1);
     assert_eq!(data["sales_lines"]["late"], 1);
     assert_eq!(data["sales_lines"]["max_days_late"], 1);
@@ -264,12 +272,36 @@ async fn sales_need_starts_at_the_first_midnight(pool: PgPool) -> Result {
 async fn no_linked_plan_or_late_orders(pool: PgPool) -> Result {
     let run = schedule(&pool, None, "UTC").await?;
     assert_eq!(
-        get(&pool, &format!("{PATH}?run={run}")).await?,
+        finish_and_summarize(&pool, run).await?,
         json!({
             "run_id":run.to_string(),"mrp_run_id":null,"plan_capacity":null,"sales_lines":null,
             "orders":{"total":0,"unscheduled":0,"late":0,"average_days_late":null,"max_days_late":null}
         })
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn summary_rejects_running_and_failed_runs(pool: PgPool) -> Result {
+    let failed = schedule(&pool, None, "UTC").await?;
+    sqlx::query("UPDATE sched_run SET status='failed' WHERE id=$1")
+        .bind(failed)
+        .execute(&pool)
+        .await?;
+    let running = schedule(&pool, None, "UTC").await?;
+    for (run, status) in [(failed, "failed"), (running, "running")] {
+        let path = format!("{PATH}?run={run}");
+        let response = super::common::request(&pool, "GET", &path, "application/json", b"").await?;
+        assert_eq!(response.status, 409, "{status}");
+        let error: Value = serde_json::from_str(&response.body)?;
+        assert_eq!(error["code"], "conflict");
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(status)),
+            "{error}"
+        );
+    }
     Ok(())
 }
 

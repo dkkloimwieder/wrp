@@ -163,7 +163,7 @@ fn scheduling_summary() -> Value {
         &[400, 404, 409, 500],
     );
     get["parameters"] = json!([{"in":"query","name":"run","schema":{"type":"string","format":"uuid"},
-        "description":"Scheduling run ID. Defaults to the published schedule. Without a published schedule, omitting run returns 409."}]);
+        "description":"Scheduling run ID. Defaults to the published schedule. Without a published schedule, omitting run returns 409. A running or failed run returns 409 with the status in the message."}]);
     get["description"] = json!(
         "Sales lines measure direct production lateness and are null without a linked MRP run. Compare each directly pegged order's last finish with its own release or line need date in the schedule's planning time zone. Count each line once using the greatest delay. Goods are usable the day after production. Exclude goods processing, purchases and indirect component demand. For both orders and lines, round each positive delay up to whole 24-hour days before averaging."
     );

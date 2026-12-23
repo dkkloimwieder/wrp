@@ -821,6 +821,26 @@ async fn rejects_load_before_release_with_matching_totals(pool: PgPool) -> Resul
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn rejects_load_on_receipt_date_with_matching_totals(pool: PgPool) -> Result<()> {
+    capacity_sale(&pool).await?;
+    let (handle, mut result) = plan_for_validation(&pool).await?;
+    let order = &mut result.planned_orders[0];
+    order.receipt_date = result
+        .planned_order_loads
+        .iter()
+        .filter(|load| load.planned_order_id == order.id)
+        .map(|load| load.load_date)
+        .max()
+        .context("missing load for planned order")?;
+    assert!(
+        wamn_mrp::test_util::persist(&pool, &handle, &result)
+            .await
+            .is_err_and(|e| e.is_invalid_result())
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn rejects_capacity_above_snapshot_bucket(pool: PgPool) -> Result<()> {
     capacity_sale(&pool).await?;
     let (handle, mut result) = plan_for_validation(&pool).await?;
