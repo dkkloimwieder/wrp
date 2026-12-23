@@ -106,6 +106,11 @@ async fn read_row(db: &mut PgConnection, name: &str) -> Result<(Value, ColumnTyp
         }
     }
     ensure!(!fields.is_empty(), "Missing columns for {name}.");
+    if tables::mrp_load(name) {
+        for label in ["work_center.number", "work_center.name"] {
+            fields.insert(label.into(), column("text")?);
+        }
+    }
     Ok((complete(Value::Object(fields)), types))
 }
 

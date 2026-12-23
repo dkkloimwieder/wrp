@@ -10,7 +10,7 @@ use mrp_core::{
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{Code, Message, Need, Order, Peg, Supply, lookup};
+use super::{CenterLoad, Code, Message, Need, Order, OrderLoad, Peg, Supply, lookup};
 use crate::{
     Error, error,
     extract::{key, node},
@@ -240,6 +240,8 @@ pub async fn load_run(pool: &PgPool, run: Uuid) -> Result<PlanningResult, Error>
         return Err(error::unknown_run(run));
     }
     let orders = Order::load(&mut tx, run).await?;
+    let detail = OrderLoad::load(&mut tx, run).await?;
+    let totals = CenterLoad::load(&mut tx, run).await?;
     let supplies = Supply::load(&mut tx, run).await?;
     let needs = Need::load(&mut tx, run).await?;
     let pegs = Peg::load(&mut tx, run).await?;
@@ -263,8 +265,28 @@ pub async fn load_run(pool: &PgPool, run: Uuid) -> Result<PlanningResult, Error>
         ids.supplies.insert(row.id, ids.supply(row)?);
     }
     Ok(PlanningResult {
-        planned_order_loads: Vec::new(),
-        capacity_loads: Vec::new(),
+        planned_order_loads: detail
+            .into_iter()
+            .map(|r| {
+                Ok(mrp_core::PlannedOrderLoad {
+                    planned_order_id: lookup(&ids.orders, r.planned_order_id)?.0,
+                    bom_operation_id: key(r.bom_operation_id),
+                    work_center_id: key(r.work_center_id),
+                    load_date: r.load_date,
+                    load_s: r.load_s,
+                })
+            })
+            .collect::<Result<_, Error>>()?,
+        capacity_loads: totals
+            .into_iter()
+            .map(|r| mrp_core::CapacityLoad {
+                work_center_id: key(r.work_center_id),
+                load_date: r.load_date,
+                capacity_s: r.capacity_s,
+                existing_s: r.existing_s,
+                load_s: r.load_s,
+            })
+            .collect(),
         planned_orders: orders
             .into_iter()
             .map(|r| ids.order(r))

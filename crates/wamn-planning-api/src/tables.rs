@@ -108,6 +108,13 @@ pub(crate) const MRP: &[&str] = &[
     "mrp_run",
 ];
 
+pub(crate) fn mrp_load(table: &str) -> bool {
+    matches!(
+        table,
+        "mrp_planned_order_load" | "mrp_firm_planned_order_load" | "mrp_capacity_load"
+    )
+}
+
 pub(crate) const MRP_RESULTS: &[&str] = &[
     "mrp_planned_order",
     "mrp_supply",

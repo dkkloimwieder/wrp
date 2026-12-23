@@ -16,6 +16,10 @@ use crate::{Error, Extracted, PersistSummary, RunOptions, RunType, error, extrac
 pub struct RunOutcome {
     /// Ledger entry for the run.
     pub run_id: Uuid,
+    /// Effective capacity setting in the recorded snapshot.
+    pub plan_capacity: bool,
+    /// System percentage at extraction before work center overrides, absent when disabled.
+    pub capacity_limit_pct: Option<String>,
     /// Status at completion of the run.
     pub status: RunStatus,
     /// Authoritative admission number, or zero for a simulation.
@@ -76,12 +80,13 @@ pub async fn run(pool: &PgPool, options: &RunOptions) -> Result<RunOutcome, Erro
         let _ = control::fail(pool, &mut handle, &error.to_string()).await;
     }
     let mut outcome = outcome?;
-    if let Err(error) = sqlx::query(
-        "ANALYZE mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message",
-    )
-    .execute(pool)
-    .await
-    {
+    let analyze = if outcome.plan_capacity {
+        "ANALYZE mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message,
+                 mrp_planned_order_load, mrp_capacity_load"
+    } else {
+        "ANALYZE mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message"
+    };
+    if let Err(error) = sqlx::query(analyze).execute(pool).await {
         let reason = match error {
             sqlx::Error::Database(db) => db.message().to_owned(),
             other => other.to_string(),
@@ -96,7 +101,8 @@ async fn run_admitted(pool: &PgPool, handle: &mut RunHandle) -> Result<RunOutcom
     let snapshot =
         extract::extract_snapshot(pool, &handle.options().extract, &mut used_capacity).await;
     handle.plan_capacity = used_capacity;
-    let extracted = record_snapshot(pool, handle, snapshot?).await?;
+    let (snapshot, capacity_limit_pct) = snapshot?;
+    let extracted = record_snapshot(pool, handle, snapshot).await?;
     let result = plan(&extracted.snapshot)?;
     let counts = persist(pool, handle, &result).await?;
     let status = match handle.options().run_type {
@@ -111,6 +117,8 @@ async fn run_admitted(pool: &PgPool, handle: &mut RunHandle) -> Result<RunOutcom
     };
     Ok(RunOutcome {
         run_id: handle.run_id(),
+        plan_capacity: extracted.snapshot.capacity.is_some(),
+        capacity_limit_pct,
         status,
         admission_seq: handle.admission_seq(),
         warnings: extracted.warnings,

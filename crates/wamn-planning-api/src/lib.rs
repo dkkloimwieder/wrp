@@ -53,6 +53,7 @@ fn routes(pool: PgPool, limit: i64, timeout: Duration) -> Router {
             "/api/import",
             post(import::post).layer(DefaultBodyLimit::max(IMPORT_BYTES)),
         )
+        .route("/api/setting/capacity", put(actions::capacity))
         .route("/api/setting/timezone", put(timezone))
         .route(
             "/api/demand-forecast.csv",

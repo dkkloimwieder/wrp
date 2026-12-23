@@ -345,7 +345,7 @@ impl Column {
 }
 
 async fn columns(db: &mut PgConnection, table: &str) -> sqlx::Result<Vec<Column>> {
-    sqlx::query_as(
+    let mut fields: Vec<Column> = sqlx::query_as(
         "SELECT a.attname AS name, format_type(a.atttypid,a.atttypmod) AS ty,
                 array_position(i.indkey::smallint[],a.attnum) AS key
          FROM pg_catalog.pg_attribute a
@@ -355,11 +355,27 @@ async fn columns(db: &mut PgConnection, table: &str) -> sqlx::Result<Vec<Column>
     )
     .bind(table)
     .fetch_all(db)
-    .await
+    .await?;
+    if tables::mrp_load(table) {
+        for name in ["work_center.number", "work_center.name"] {
+            fields.push(Column {
+                name: name.into(),
+                ty: "text".into(),
+                key: None,
+            });
+        }
+    }
+    Ok(fields)
 }
 
 // Hide the backtrace before filtering, grouping, sorting or returning a run.
 fn table_source(table: &str, columns: &[Column]) -> String {
+    if tables::mrp_load(table) {
+        return format!(
+            r#"(SELECT l.*, wc.number AS "work_center.number", wc.name AS "work_center.name"
+            FROM {table} l JOIN work_center wc ON wc.id=l.work_center_id)"#
+        );
+    }
     if !columns.iter().any(|c| c.name == "error_message") {
         return table.to_owned();
     }

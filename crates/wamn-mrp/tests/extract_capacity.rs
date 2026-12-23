@@ -561,3 +561,296 @@ async fn undated_job_without_legacy_calendar_still_warns(pool: PgPool) -> Result
     assert!(data.warnings.iter().any(|w| w.contains("1 order")));
     Ok(())
 }
+
+async fn capacity_sale(pool: &PgPool) -> Result<()> {
+    let (f, _) = route(pool).await?;
+    sqlx::raw_sql(
+        "UPDATE system_setting SET capacity_limit_pct=100;
+                   UPDATE item_source SET max_order_qty=112",
+    )
+    .execute(pool)
+    .await?;
+    let item: Uuid = sqlx::query_scalar("SELECT id FROM item")
+        .fetch_one(pool)
+        .await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 336, 0, 2)
+        .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_22_loads_and_delay_survive_one_row_batches(pool: PgPool) -> Result<()> {
+    use wamn_mrp::test_util::{admit, extract_for_run, persist_one_row_batches};
+    capacity_sale(&pool).await?;
+    let run = admit(&pool, &simulation(options())).await?;
+    let mut data = extract_for_run(&pool, &run).await?;
+    let input = data
+        .snapshot
+        .capacity
+        .as_mut()
+        .context("missing capacity")?;
+    input.stored_operations.push(mrp_core::StoredOperation {
+        work_center_id: input
+            .work_centers
+            .keys()
+            .next()
+            .context("no center")?
+            .clone(),
+        days: [(day(0), 123)].into(),
+    });
+    let result = plan(&data.snapshot)?;
+    assert!(
+        result
+            .actions
+            .iter()
+            .any(|a| a.action_type == mrp_core::ActionType::CapacityDelay)
+    );
+    assert!(result.capacity_loads.iter().any(|r| r.existing_s == 123));
+    assert!(result.planned_order_loads.len() > 3);
+    persist_one_row_batches(&pool, &run, &result).await?;
+    for table in ["mrp_planned_order_load", "mrp_capacity_load"] {
+        let statements: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(DISTINCT cmin::text) FROM {table}"
+        )))
+        .fetch_one(&pool)
+        .await?;
+        assert!(statements > 1, "{table}");
+    }
+    assert_eq!(
+        wamn_mrp::persist::load_run(&pool, run.run_id()).await?,
+        result
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn capacity_output_requires_enabled_snapshot(pool: PgPool) -> Result<()> {
+    use wamn_mrp::test_util::{admit, extract_for_run, persist};
+    capacity_sale(&pool).await?;
+    let run = admit(&pool, &simulation(ExtractOptions::new(at(0)))).await?;
+    let off = extract_for_run(&pool, &run).await?;
+    let on = plan(&extract(&pool, &options()).await?.snapshot)?;
+    assert!(
+        persist(&pool, &run, &on)
+            .await
+            .is_err_and(|e| e.is_invalid_result())
+    );
+    let result = plan(&off.snapshot)?;
+    persist(&pool, &run, &result).await?;
+    let empty: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT FROM mrp_capacity_load)
+         AND NOT EXISTS (SELECT FROM mrp_planned_order_load)",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(empty);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn load_dates_and_daily_totals_checked_against_snapshot(pool: PgPool) -> Result<()> {
+    use wamn_mrp::test_util::{admit, extract_for_run, persist};
+    capacity_sale(&pool).await?;
+    let run = admit(&pool, &simulation(options())).await?;
+    let result = plan(&extract_for_run(&pool, &run).await?.snapshot)?;
+    sqlx::query("UPDATE work_center SET plan_capacity=false")
+        .execute(&pool)
+        .await?;
+    let mut invalid = result.clone();
+    invalid.capacity_loads.clear();
+    assert!(
+        persist(&pool, &run, &invalid)
+            .await
+            .is_err_and(|e| e.is_invalid_result())
+    );
+    let mut invalid = result.clone();
+    invalid.capacity_loads[0].existing_s += 1;
+    assert!(
+        persist(&pool, &run, &invalid)
+            .await
+            .is_err_and(|e| e.is_invalid_result())
+    );
+    let mut invalid = result.clone();
+    for order in &mut invalid.planned_orders {
+        order.receipt_date = day(-1);
+    }
+    assert!(
+        persist(&pool, &run, &invalid)
+            .await
+            .is_err_and(|e| e.is_invalid_result())
+    );
+    persist(&pool, &run, &result).await?;
+    let unlimited = admit(&pool, &simulation(options())).await?;
+    let result = plan(&extract_for_run(&pool, &unlimited).await?.snapshot)?;
+    assert!(result.capacity_loads.is_empty() && !result.planned_order_loads.is_empty());
+    persist(&pool, &unlimited, &result).await?;
+    assert_eq!(
+        wamn_mrp::persist::load_run(&pool, unlimited.run_id()).await?,
+        result
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn published_loads_are_guarded_and_firmed_once(pool: PgPool) -> Result<()> {
+    capacity_sale(&pool).await?;
+    run(
+        &pool,
+        &RunOptions {
+            run_type: RunType::Authoritative,
+            ..simulation(options())
+        },
+    )
+    .await?;
+    for table in ["mrp_planned_order_load", "mrp_capacity_load"] {
+        for sql in [
+            format!("UPDATE {table} SET load_s=load_s"),
+            format!("DELETE FROM {table}"),
+        ] {
+            let err = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .err()
+                .context("published load was writable")?;
+            assert_eq!(
+                err.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("MR001")
+            );
+        }
+    }
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM mrp_planned_order ORDER BY id LIMIT 1")
+        .fetch_one(&pool)
+        .await?;
+    let firm = wamn_mrp::firm_planned_order(&pool, id).await?;
+    sqlx::query("UPDATE mrp_firm_planned_order SET status='cancelled'")
+        .execute(&pool)
+        .await?;
+    assert!(!wamn_mrp::firm_planned_order(&pool, id).await?.created);
+    let copied: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mrp_firm_planned_order_load f
+        JOIN mrp_planned_order_load p USING (bom_operation_id,work_center_id,load_date,load_s)
+        WHERE f.firm_planned_order_id=$1 AND p.planned_order_id=$2",
+    )
+    .bind(firm.id)
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
+    assert!(copied > 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn capacity_off_persists_while_load_tables_are_locked(pool: PgPool) -> Result<()> {
+    capacity_sale(&pool).await?;
+    let mut blocker = pool.begin().await?;
+    sqlx::query("LOCK TABLE mrp_capacity_load, mrp_planned_order_load IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await?;
+    let runner = PgPool::connect_with(
+        pool.connect_options()
+            .as_ref()
+            .clone()
+            .options([("lock_timeout", "100ms")]),
+    )
+    .await?;
+    let outcome = run(&runner, &simulation(ExtractOptions::new(at(0)))).await?;
+    assert!(outcome.counts.planned_orders > 0);
+    assert!(!outcome.warnings.iter().any(|w| w.contains("ANALYZE")));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn capacity_off_skips_load_statistics(pool: PgPool) -> Result<()> {
+    capacity_sale(&pool).await?;
+    for (enabled, analyzed) in [(false, 0), (true, 2)] {
+        let mut opts = options();
+        opts.plan_capacity = Some(enabled);
+        run(&pool, &simulation(opts)).await?;
+        let tables: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_class WHERE oid IN
+             ('mrp_capacity_load'::regclass, 'mrp_planned_order_load'::regclass) AND reltuples >= 0"
+        ).fetch_one(&pool).await?;
+        assert_eq!(tables, analyzed);
+    }
+    Ok(())
+}
+
+async fn plan_for_validation(
+    pool: &PgPool,
+) -> Result<(wamn_mrp::test_util::RunHandle, mrp_core::PlanningResult)> {
+    let handle = wamn_mrp::test_util::admit(pool, &simulation(options())).await?;
+    let data = wamn_mrp::test_util::extract_for_run(pool, &handle).await?;
+    Ok((handle, plan(&data.snapshot)?))
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn rejects_load_before_release_with_matching_totals(pool: PgPool) -> Result<()> {
+    capacity_sale(&pool).await?;
+    let (handle, mut result) = plan_for_validation(&pool).await?;
+    result.planned_orders[0].release_date = result.planned_orders[0].receipt_date;
+    assert!(
+        wamn_mrp::test_util::persist(&pool, &handle, &result)
+            .await
+            .is_err_and(|e| e.is_invalid_result())
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn rejects_capacity_above_snapshot_bucket(pool: PgPool) -> Result<()> {
+    capacity_sale(&pool).await?;
+    let (handle, mut result) = plan_for_validation(&pool).await?;
+    result.capacity_loads[0].capacity_s *= 2;
+    assert!(
+        wamn_mrp::test_util::persist(&pool, &handle, &result)
+            .await
+            .is_err_and(|e| e.is_invalid_result())
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn rejects_load_from_another_revision(pool: PgPool) -> Result<()> {
+    let (f, _) = route(&pool).await?;
+    let item: Uuid = sqlx::query_scalar("SELECT id FROM item")
+        .fetch_one(&pool)
+        .await?;
+    let other = f.bom("other", item).await?;
+    f.sales_line(f.sales_order("sale").await?, 1, item, 1, 0, 4)
+        .await?;
+    let (handle, mut result) = plan_for_validation(&pool).await?;
+    result.planned_order_loads[0].bom_operation_id = ExtKey(other.operation.to_string());
+    assert!(
+        wamn_mrp::test_util::persist(&pool, &handle, &result)
+            .await
+            .is_err_and(|e| e.is_invalid_result())
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn rejects_load_on_another_operations_center(pool: PgPool) -> Result<()> {
+    capacity_sale(&pool).await?;
+    sqlx::raw_sql(
+        "INSERT INTO work_center (site_location_id,number,name,type_id,status_id)
+         SELECT site_location_id,'PAINT','Paint',type_id,status_id FROM work_center;
+         INSERT INTO work_center_shift_calendar SELECT w.id,c.id FROM work_center w CROSS JOIN shift_calendar c WHERE w.number='PAINT';
+         INSERT INTO bom_operation (bom_revision_id,line_number,number,work_center_id,type_id,status_id,run_rate)
+         SELECT o.bom_revision_id,20,'paint',w.id,o.type_id,o.status_id,7 FROM bom_operation o CROSS JOIN work_center w WHERE w.number='PAINT';"
+    ).execute(&pool).await?;
+    let (handle, mut result) = plan_for_validation(&pool).await?;
+    let wrong = result
+        .planned_order_loads
+        .iter()
+        .find(|r| r.work_center_id != result.planned_order_loads[0].work_center_id)
+        .context("no second center")?
+        .bom_operation_id
+        .clone();
+    result.planned_order_loads[0].bom_operation_id = wrong;
+    assert!(
+        wamn_mrp::test_util::persist(&pool, &handle, &result)
+            .await
+            .is_err_and(|e| e.is_invalid_result())
+    );
+    Ok(())
+}

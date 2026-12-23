@@ -131,6 +131,17 @@ pub async fn firm_planned_order(
         freeze_lines(&mut tx, &firm_planned_order).await?;
     }
     sqlx::query(
+        "INSERT INTO mrp_firm_planned_order_load
+             (firm_planned_order_id, bom_operation_id, work_center_id, load_date, load_s)
+         SELECT $1, bom_operation_id, work_center_id, load_date, load_s
+         FROM mrp_planned_order_load WHERE mrp_run_id = $2 AND planned_order_id = $3",
+    )
+    .bind(firm_planned_order.id)
+    .bind(run_id)
+    .bind(planned_order_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
         "UPDATE mrp_planning_control SET last_firming_seq = last_firming_seq + 1
          WHERE singleton_key RETURNING last_firming_seq",
     )

@@ -23,6 +23,10 @@ pub use load::load_run;
 pub struct PersistSummary {
     /// Planned lots.
     pub planned_orders: u64,
+    /// Operation days booked by new lots.
+    pub planned_order_loads: u64,
+    /// Loaded days of finite centers.
+    pub capacity_loads: u64,
     /// Distinct supplies referenced by this run.
     pub supplies: u64,
     /// Original and derived needs.
@@ -39,7 +43,10 @@ const BATCH_SIZE: usize = 10_000;
 // Use one column list for both directions. Transpose complete rows into typed
 // arrays together so UNNEST never pads a shorter column with NULLs.
 macro_rules! ledger {
-    ($row:ident, $table:literal, { $($column:ident: $ty:ty),+ $(,)? }) => {
+    ($row:ident, $table:literal, $columns:tt) => {
+        ledger!($row, $table, "id", $columns);
+    };
+    ($row:ident, $table:literal, $order:literal, { $($column:ident: $ty:ty),+ $(,)? }) => {
         #[derive(Default, sqlx::FromRow)]
         struct $row {
             $($column: $ty),+
@@ -73,7 +80,7 @@ macro_rules! ledger {
             async fn load(db: &mut PgConnection, run: Uuid) -> Result<Vec<Self>, Error> {
                 Ok(sqlx::query_as(concat!(
                     "SELECT ", stringify!($($column),+), " FROM ", $table,
-                    " WHERE mrp_run_id = $1 ORDER BY id"
+                    " WHERE mrp_run_id = $1 ORDER BY ", $order
                 )).bind(run).fetch_all(db).await?)
             }
         }
@@ -101,6 +108,22 @@ ledger!(Order, "mrp_planned_order", {
     projected_available_date: Option<NaiveDate>,
     past_due: bool,
     trigger_type: String,
+});
+
+ledger!(OrderLoad, "mrp_planned_order_load", "planned_order_id, bom_operation_id, load_date", {
+    planned_order_id: Uuid,
+    bom_operation_id: Uuid,
+    work_center_id: Uuid,
+    load_date: NaiveDate,
+    load_s: i64,
+});
+
+ledger!(CenterLoad, "mrp_capacity_load", "work_center_id, load_date", {
+    work_center_id: Uuid,
+    load_date: NaiveDate,
+    capacity_s: i64,
+    existing_s: i64,
+    load_s: i64,
 });
 
 ledger!(Supply, "mrp_supply", {
@@ -361,11 +384,86 @@ fn check_quantity(column: &str, value: Decimal) -> Result<(), Error> {
 
 // PostgreSQL rounds excess fractional digits on assignment, even if the
 // resulting coverage buckets still add up. Check the whole plan first.
-fn validate_result(result: &PlanningResult) -> Result<(), Error> {
-    let mut types = BTreeMap::new();
+fn validate_result(
+    result: &PlanningResult,
+    capacity: Option<&mrp_core::CapacityInput>,
+) -> Result<(), Error> {
+    let mut orders = BTreeMap::new();
     for order in &result.planned_orders {
-        types.insert(order.id, order.order_type);
+        orders.insert(order.id, order);
         check_quantity("mrp_planned_order.quantity", order.quantity)?;
+    }
+    if let Some(input) = capacity {
+        let center = |id: &ExtKey| {
+            input
+                .work_centers
+                .get(id)
+                .ok_or_else(|| error::invalid_result("unknown load work center"))
+        };
+        let mut seconds = BTreeMap::new();
+        for row in &result.planned_order_loads {
+            let order = lookup(&orders, row.planned_order_id)?;
+            if order.order_type != OrderType::Work
+                || row.load_date < order.release_date
+                || row.load_date > order.receipt_date
+                || row.load_s <= 0
+            {
+                return Err(error::invalid_result("invalid work order load or date"));
+            }
+            let route = order
+                .bom_revision_id
+                .as_ref()
+                .and_then(|id| input.routes.get(id));
+            if !route.is_some_and(|ops| {
+                ops.iter().any(|op| {
+                    op.bom_operation_id == row.bom_operation_id
+                        && op.work_center_id == row.work_center_id
+                })
+            }) {
+                return Err(error::invalid_result(
+                    "load operation or work center differs from the planned route",
+                ));
+            }
+            if !center(&row.work_center_id)?.unlimited {
+                let total = seconds
+                    .entry((&row.work_center_id, row.load_date))
+                    .or_insert(0_i64);
+                *total = total
+                    .checked_add(row.load_s)
+                    .ok_or_else(|| error::invalid_result("daily load overflow"))?;
+            }
+        }
+        for row in &result.capacity_loads {
+            let wc = center(&row.work_center_id)?;
+            if wc.unlimited || row.capacity_s != wc.on(row.load_date).bucket_s {
+                return Err(error::invalid_result(
+                    "daily capacity differs from the snapshot",
+                ));
+            }
+            let new = seconds
+                .remove(&(&row.work_center_id, row.load_date))
+                .unwrap_or_default();
+            if row.existing_s.checked_add(new) != Some(row.load_s) {
+                return Err(error::invalid_result(
+                    "capacity load disagrees with operation days",
+                ));
+            }
+        }
+        if !seconds.is_empty() {
+            return Err(error::invalid_result(
+                "missing capacity load for operation day",
+            ));
+        }
+    } else if !result.planned_order_loads.is_empty()
+        || !result.capacity_loads.is_empty()
+        || result
+            .actions
+            .iter()
+            .any(|m| m.action_type == ActionType::CapacityDelay)
+    {
+        return Err(error::invalid_result(
+            "capacity output with capacity disabled",
+        ));
     }
     let mut nodes = BTreeMap::new();
     for need in &result.requirements {
@@ -382,7 +480,7 @@ fn validate_result(result: &PlanningResult) -> Result<(), Error> {
             _ => None,
         };
         if let Some((id, expected)) = planned
-            && lookup(&types, id)? != expected
+            && lookup(&orders, id)?.order_type != expected
         {
             return Err(error::invalid_result(format!(
                 "demand requires a {expected:?} order at {id:?}"
@@ -458,7 +556,7 @@ fn parents_first(needs: &mut Vec<Need>) -> Result<(), Error> {
 ///
 /// Rejects missing or finished runs, provisional snapshot metadata, repeated
 /// persistence, invalid references and quantities that cannot be stored exactly.
-/// Database errors roll back all five ledgers together.
+/// Database errors roll back all ledgers together.
 pub(crate) async fn persist(
     pool: &PgPool,
     run: &RunHandle,
@@ -480,13 +578,13 @@ pub(crate) async fn persist_in_batches(
         .await?;
     control::lock_running(&mut tx, run_id).await?;
     let mut stage = run.stage.lock().await;
-    match *stage {
+    let capacity = match &*stage {
         RunStage::Admitted | RunStage::SnapshotCommitPending => {
             return Err(error::invalid_result("run snapshot metadata is not final"));
         }
         RunStage::Persisted => return Err(error::invalid_result("run was already persisted")),
-        RunStage::SnapshotRecorded => {}
-    }
+        RunStage::SnapshotRecorded { capacity } => capacity.as_ref(),
+    };
     // A retry after a successful commit would assign fresh UUIDs and silently
     // double the quantities. Check under the same run lock as the inserts.
     let populated: bool = sqlx::query_scalar(
@@ -498,13 +596,21 @@ pub(crate) async fn persist_in_batches(
     .bind(run_id)
     .fetch_one(&mut *tx)
     .await?;
-    if populated {
+    if populated
+        || (capacity.is_some()
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM mrp_capacity_load WHERE mrp_run_id = $1)",
+            )
+            .bind(run_id)
+            .fetch_one(&mut *tx)
+            .await?)
+    {
         return Err(error::invalid_result(
             "run already contains planning output",
         ));
     }
 
-    validate_result(result)?;
+    validate_result(result, capacity)?;
 
     // Allocate both sets before resolving links or reordering requirements.
     let mut ids = Ids {
@@ -540,6 +646,34 @@ pub(crate) async fn persist_in_batches(
         });
     }
     let planned_orders = Order::insert(&mut tx, run_id, orders, batch_size).await?;
+
+    let (planned_order_loads, capacity_loads) = if capacity.is_some() {
+        let mut detail = Vec::with_capacity(result.planned_order_loads.len());
+        for r in &result.planned_order_loads {
+            detail.push(OrderLoad {
+                planned_order_id: lookup(&ids.orders, r.planned_order_id)?,
+                bom_operation_id: uuid(&r.bom_operation_id)?,
+                work_center_id: uuid(&r.work_center_id)?,
+                load_date: r.load_date,
+                load_s: r.load_s,
+            });
+        }
+        let planned_order_loads = OrderLoad::insert(&mut tx, run_id, detail, batch_size).await?;
+        let mut totals = Vec::with_capacity(result.capacity_loads.len());
+        for r in &result.capacity_loads {
+            totals.push(CenterLoad {
+                work_center_id: uuid(&r.work_center_id)?,
+                load_date: r.load_date,
+                capacity_s: r.capacity_s,
+                existing_s: r.existing_s,
+                load_s: r.load_s,
+            });
+        }
+        let capacity_loads = CenterLoad::insert(&mut tx, run_id, totals, batch_size).await?;
+        (planned_order_loads, capacity_loads)
+    } else {
+        (0, 0)
+    };
 
     let mut needs = Vec::with_capacity(result.requirements.len());
     for r in &result.requirements {
@@ -632,6 +766,8 @@ pub(crate) async fn persist_in_batches(
     *stage = RunStage::Persisted;
     Ok(PersistSummary {
         planned_orders,
+        planned_order_loads,
+        capacity_loads,
         supplies,
         requirements,
         peggings,

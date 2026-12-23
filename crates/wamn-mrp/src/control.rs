@@ -63,7 +63,9 @@ pub struct RunHandle {
 pub(crate) enum RunStage {
     Admitted,
     SnapshotCommitPending,
-    SnapshotRecorded,
+    SnapshotRecorded {
+        capacity: Option<mrp_core::CapacityInput>,
+    },
     Persisted,
 }
 
@@ -308,7 +310,18 @@ pub(crate) async fn record_snapshot(
     // An uncertain commit must allow neither a different snapshot nor persistence.
     *stage = RunStage::SnapshotCommitPending;
     tx.commit().await?;
-    *stage = RunStage::SnapshotRecorded;
+    *stage = RunStage::SnapshotRecorded {
+        // Validate against the original calendars and routes even after catalog edits.
+        capacity: extracted
+            .snapshot
+            .capacity
+            .as_ref()
+            .map(|input| mrp_core::CapacityInput {
+                work_centers: input.work_centers.clone(),
+                routes: input.routes.clone(),
+                ..Default::default()
+            }),
+    };
     Ok(())
 }
 

@@ -187,20 +187,22 @@ fn elapsed_days(start: NaiveDate, end: NaiveDate) -> Option<u32> {
 /// Returns an error on database failures, invalid calendars or units, an
 /// unknown timezone, or a sourcing graph with no finite planning horizon.
 pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracted, Error> {
-    extract_snapshot(pool, options, &mut None).await
+    Ok(extract_snapshot(pool, options, &mut None).await?.0)
 }
 
 pub(crate) async fn extract_snapshot(
     pool: &PgPool,
     options: &ExtractOptions,
     used_capacity: &mut Option<bool>,
-) -> Result<Extracted, Error> {
+) -> Result<(Extracted, Option<String>), Error> {
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
-    let (base_firming_seq, common_pool, timezone, plan_capacity): (i64, Uuid, String, bool) =
+    // The system limit is non-null. A null result here means this run opted out.
+    let (base_firming_seq, common_pool, timezone, capacity_limit_pct): (i64, Uuid, String, Option<String>) =
         sqlx::query_as(
-            "SELECT c.last_firming_seq, p.id, s.timezone, coalesce($1, s.plan_capacity)
+            "SELECT c.last_firming_seq, p.id, s.timezone,
+                CASE WHEN coalesce($1, s.plan_capacity) THEN trim_scale(s.capacity_limit_pct)::text END
          FROM mrp_planning_control c JOIN system_setting s USING (singleton_key)
          CROSS JOIN demand_pool p
          WHERE c.singleton_key AND p.is_default
@@ -209,6 +211,7 @@ pub(crate) async fn extract_snapshot(
         .bind(options.plan_capacity)
         .fetch_one(&mut *tx)
         .await?;
+    let plan_capacity = capacity_limit_pct.is_some();
     *used_capacity = Some(plan_capacity);
     let snapshot_date: NaiveDate =
         sqlx::query_scalar("SELECT ($1::timestamptz AT TIME ZONE $2::text)::date")
@@ -341,5 +344,5 @@ pub(crate) async fn extract_snapshot(
     .await?;
     horizon::warnings(&data.snapshot, &estimates, &candidates, &mut data.warnings)?;
     tx.commit().await?;
-    Ok(data)
+    Ok((data, capacity_limit_pct))
 }

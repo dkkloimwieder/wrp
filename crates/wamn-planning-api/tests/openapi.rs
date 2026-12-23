@@ -224,6 +224,13 @@ async fn planning_responses_match_the_document(pool: PgPool) -> Result<()> {
         pool,
         doc: serde_json::from_str(&std::fs::read_to_string(FILE)?)?,
     };
+    api.call(
+        "PUT",
+        "/api/setting/capacity",
+        r#"{"plan_capacity":false,"capacity_limit_pct":90}"#,
+        200,
+    )
+    .await?;
     api.call("PUT", "/api/setting/timezone", r#"{"timezone":"UTC"}"#, 200)
         .await?;
     api.get("/api/demo/catalog").await?;

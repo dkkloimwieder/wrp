@@ -6,6 +6,7 @@ use axum::{
     http::StatusCode,
 };
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
+use rust_decimal::Decimal;
 use sched_core::{CapacityMode, Direction, MaterialConstraintMode, PriorityPolicy};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -60,6 +61,7 @@ impl From<wamn_mrp::Error> for Error {
             || error.is_invalid_quantity()
             || error.is_wrong_uom()
             || error.is_missing_calendar()
+            || error.is_zero_capacity()
             || error.is_invalid_duration()
             || error.is_inactive_bom_site()
             || error.is_missing_bom_operation()
@@ -101,16 +103,60 @@ impl From<wamn_sched::Error> for Error {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct Capacity {
+    plan_capacity: bool,
+    capacity_limit_pct: Value,
+}
+
+pub(crate) async fn capacity(
+    State(pool): State<PgPool>,
+    JsonBody(input): JsonBody<Capacity>,
+) -> Response {
+    let bad_limit = || invalid("capacity_limit_pct must be a decimal between 1 and 100.");
+    let limit = match &input.capacity_limit_pct {
+        Value::String(s) if s.contains('_') => return Err(bad_limit()),
+        Value::String(s) => Decimal::from_str_exact(s),
+        Value::Number(n) => {
+            let text = n.as_str();
+            if let Some((base, _)) = text.split_once(['e', 'E']) {
+                Decimal::from_str_exact(base).and_then(|_| Decimal::from_scientific(text))
+            } else {
+                Decimal::from_str_exact(text)
+            }
+        }
+        _ => return Err(Error::bad_request()),
+    }
+    .map_err(|_| bad_limit())?;
+    if !(Decimal::ONE..=Decimal::ONE_HUNDRED).contains(&limit) {
+        return Err(bad_limit());
+    }
+    let saved: Decimal = sqlx::query_scalar(
+        "UPDATE system_setting SET plan_capacity=$1, capacity_limit_pct=$2
+         WHERE singleton_key RETURNING capacity_limit_pct",
+    )
+    .bind(input.plan_capacity)
+    .bind(limit)
+    .fetch_one(&pool)
+    .await?;
+    Ok(Json(
+        json!({"plan_capacity": input.plan_capacity, "capacity_limit_pct":saved.normalize().to_string()}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Mrp {
     snapshot_at: Option<DateTime<Utc>>,
     horizon_days: Option<i64>,
     forecast_scenario: Option<String>,
+    plan_capacity: Option<bool>,
     #[serde(default)]
     simulation: bool,
 }
 
 pub(crate) async fn mrp(State(pool): State<PgPool>, JsonBody(input): JsonBody<Mrp>) -> Response {
     let mut extract = wamn_mrp::ExtractOptions::new(input.snapshot_at.unwrap_or_else(Utc::now));
+    extract.plan_capacity = input.plan_capacity;
     if let Some(days) = input.horizon_days {
         extract.display_horizon_days =
             u32::try_from(days).map_err(|_| invalid("Planning horizon is out of range."))?;
@@ -131,8 +177,10 @@ pub(crate) async fn mrp(State(pool): State<PgPool>, JsonBody(input): JsonBody<Mr
     let counts = run.counts;
     Ok(Json(json!({
         "run_id": run.run_id.to_string(), "status": run.status,
+        "plan_capacity": run.plan_capacity, "capacity_limit_pct":run.capacity_limit_pct,
         "admission_seq": run.admission_seq, "warnings": run.warnings,
         "counts": {
+            "planned_order_loads": counts.planned_order_loads, "capacity_loads": counts.capacity_loads,
             "planned_orders": counts.planned_orders, "supplies": counts.supplies,
             "requirements": counts.requirements, "peggings": counts.peggings, "actions": counts.actions
         }

@@ -43,6 +43,8 @@ async fn round_trip(pool: &PgPool) -> TestResult<(Uuid, PlanningResult)> {
         summary,
         PersistSummary {
             planned_orders: result.planned_orders.len().try_into()?,
+            planned_order_loads: result.planned_order_loads.len().try_into()?,
+            capacity_loads: result.capacity_loads.len().try_into()?,
             supplies: sqlx::query_scalar::<_, i64>(
                 "SELECT count(*) FROM mrp_supply WHERE mrp_run_id = $1"
             )

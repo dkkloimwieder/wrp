@@ -7393,6 +7393,12 @@
             "format": "uuid",
             "type": "string"
           },
+          "work_center.name": {
+            "type": "string"
+          },
+          "work_center.number": {
+            "type": "string"
+          },
           "work_center_id": {
             "format": "uuid",
             "type": "string"
@@ -7404,6 +7410,8 @@
           "load_date",
           "load_s",
           "mrp_run_id",
+          "work_center.name",
+          "work_center.number",
           "work_center_id"
         ],
         "type": "object"
@@ -7630,6 +7638,12 @@
           "load_s": {
             "type": "integer"
           },
+          "work_center.name": {
+            "type": "string"
+          },
+          "work_center.number": {
+            "type": "string"
+          },
           "work_center_id": {
             "format": "uuid",
             "type": "string"
@@ -7640,6 +7654,8 @@
           "firm_planned_order_id",
           "load_date",
           "load_s",
+          "work_center.name",
+          "work_center.number",
           "work_center_id"
         ],
         "type": "object"
@@ -7864,6 +7880,12 @@
             "format": "uuid",
             "type": "string"
           },
+          "work_center.name": {
+            "type": "string"
+          },
+          "work_center.number": {
+            "type": "string"
+          },
           "work_center_id": {
             "format": "uuid",
             "type": "string"
@@ -7875,6 +7897,8 @@
           "load_s",
           "mrp_run_id",
           "planned_order_id",
+          "work_center.name",
+          "work_center.number",
           "work_center_id"
         ],
         "type": "object"
@@ -14046,7 +14070,10 @@
           "site_location.number",
           "demand_pool.number"
         ],
-        "mrp_capacity_load": [],
+        "mrp_capacity_load": [
+          "work_center.number",
+          "work_center.name"
+        ],
         "mrp_firm_planned_order": [
           "item.number",
           "item.base_uom.code",
@@ -14066,7 +14093,10 @@
           "site_location.number",
           "demand_pool.number"
         ],
-        "mrp_firm_planned_order_load": [],
+        "mrp_firm_planned_order_load": [
+          "work_center.number",
+          "work_center.name"
+        ],
         "mrp_pegging": [
           "allocation_line.number",
           "requirement.item.number",
@@ -14083,7 +14113,10 @@
           "bom.number",
           "bom_revision.number"
         ],
-        "mrp_planned_order_load": [],
+        "mrp_planned_order_load": [
+          "work_center.number",
+          "work_center.name"
+        ],
         "mrp_planning_control": [],
         "mrp_requirement": [
           "item.number",
@@ -15629,6 +15662,13 @@
                       "null"
                     ]
                   },
+                  "plan_capacity": {
+                    "description": "Override the system setting for this run.",
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
                   "simulation": {
                     "default": false,
                     "description": "Save results without publishing them.",
@@ -15661,13 +15701,26 @@
                       "description": "Zero for a simulation.",
                       "type": "integer"
                     },
+                    "capacity_limit_pct": {
+                      "description": "System percentage at extraction before work center overrides. Null when capacity is off. Historical run rows retain only plan_capacity.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
                     "counts": {
                       "additionalProperties": false,
                       "properties": {
                         "actions": {
                           "type": "integer"
                         },
+                        "capacity_loads": {
+                          "type": "integer"
+                        },
                         "peggings": {
+                          "type": "integer"
+                        },
+                        "planned_order_loads": {
                           "type": "integer"
                         },
                         "planned_orders": {
@@ -15682,12 +15735,18 @@
                       },
                       "required": [
                         "actions",
+                        "capacity_loads",
                         "peggings",
+                        "planned_order_loads",
                         "planned_orders",
                         "requirements",
                         "supplies"
                       ],
                       "type": "object"
+                    },
+                    "plan_capacity": {
+                      "description": "The effective setting for this run.",
+                      "type": "boolean"
                     },
                     "run_id": {
                       "format": "uuid",
@@ -15710,7 +15769,9 @@
                   },
                   "required": [
                     "admission_seq",
+                    "capacity_limit_pct",
                     "counts",
+                    "plan_capacity",
                     "run_id",
                     "status",
                     "warnings"
@@ -19115,6 +19176,126 @@
           "resource.code",
           "group.code"
         ]
+      }
+    },
+    "/api/setting/capacity": {
+      "put": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "capacity_limit_pct": {
+                    "description": "Percentage from 1 to 100 inclusive, as a number or decimal string.",
+                    "maximum": 100,
+                    "minimum": 1,
+                    "type": [
+                      "number",
+                      "string"
+                    ]
+                  },
+                  "plan_capacity": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "capacity_limit_pct",
+                  "plan_capacity"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "capacity_limit_pct": {
+                      "description": "Decimal percentage without trailing fractional zeros.",
+                      "type": "string"
+                    },
+                    "plan_capacity": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "capacity_limit_pct",
+                    "plan_capacity"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Set the MRP capacity defaults."
       }
     },
     "/api/setting/timezone": {

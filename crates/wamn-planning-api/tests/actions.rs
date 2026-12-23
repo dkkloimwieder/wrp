@@ -1,5 +1,7 @@
 #[path = "actions/bulk.rs"]
 mod bulk;
+#[path = "actions/capacity.rs"]
+mod capacity;
 mod common;
 #[path = "actions/firm_state.rs"]
 mod firm_state;

@@ -245,6 +245,8 @@ async fn pipelines_supersede_without_changing_prior_output(pool: PgPool) -> Test
         first.counts,
         PersistSummary {
             planned_orders: 1,
+            planned_order_loads: 0,
+            capacity_loads: 0,
             supplies: 1,
             requirements: 1,
             peggings: 1,
