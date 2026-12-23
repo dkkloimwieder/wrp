@@ -20,7 +20,7 @@ fn error_schema(status: u16, detail: &str) -> Value {
         405 => ("method_not_allowed", "This method is not allowed."),
         409 => (
             "conflict",
-            "An active run, a stale order, a cancelled order, an unavailable plan or a transaction conflict prevents this action.",
+            "An active run, a stale order, a cancelled order, an unavailable plan, a required catalog row or a transaction conflict prevents this action.",
         ),
         413 => ("payload_too_large", "The request body is too large."),
         415 => (
@@ -599,6 +599,76 @@ fn export(page: &Value, whole: &[&str], results: &[&str]) -> Value {
     csv
 }
 
+fn catalog_edits(paths: &mut Value, schemas: &Value, types: &TableColumns) {
+    let write_row = |table: &str| {
+        let mut row = schemas[table].clone();
+        for (field, ty) in &types[table] {
+            if ty == "numeric" {
+                row["properties"][field]["description"] = json!(
+                    "Decimal string in the item family base unit. Up to six fractional places, including trailing zeros (for example 12.250000)."
+                );
+            }
+        }
+        row
+    };
+    let policy = "/api/catalog/item-planning-policy/{item_id}/{site_location_id}";
+    let source = "/api/catalog/item-source/{id}";
+    let create = "/api/catalog/item-source";
+    let mut new_source = write_row("item_source")["properties"].take();
+    if let Some(fields) = new_source.as_object_mut() {
+        fields.remove("id");
+    }
+    let mut post = write(
+        "Create a source and assign its UUID.",
+        complete(new_source),
+        reference("item_source"),
+    );
+    let source_rules = "Use vendor_id for buy, bom_id and optionally bom_revision_id for make, or a different src_site_location_id for transfer. Set other references to null. Active lots must satisfy the minimum, maximum and multiple together. Priority ties and overlapping dates are allowed. The import key must stay unique.";
+    let checks = "Send all editable fields, including nulls. Use base-unit decimal strings with up to six fractional places. Validation uses the current planning date and default MRP horizon without expanding daily capacity. For active sources in that horizon, fixed batches and the smallest reorder under min_max must fit the split limit and individual lots must fit storage. Affected make operations must have valid timing. Changes take effect on the next extraction.";
+    post["description"] = json!(format!("{checks} {source_rules}"));
+    paths[create]["post"] = post;
+    for (path, table, keys, summary, rules) in [
+        (
+            policy,
+            "item_planning_policy",
+            &["item_id", "site_location_id"][..],
+            "Create or replace an item planning policy.",
+            "MRP allows l4l, foq or poq. ROP requires reorder_point_qty and foq or min_max. Supply fixed_order_qty for foq, period_order_days for poq or max_stock_qty for min_max. Create a usable source before enabling planning.",
+        ),
+        (
+            source,
+            "item_source",
+            &["id"][..],
+            "Replace an existing source.",
+            source_rules,
+        ),
+    ] {
+        let mut input = write_row(table);
+        if let Some(fields) = input["required"].as_array_mut() {
+            fields.retain(|f| f != "item_id" && f != "site_location_id" && f != "id");
+        }
+        let mut put = write(summary, input, reference(table));
+        put["description"] = json!(format!(
+            "{checks} Omit keys or send their existing values. There is no version check. The last write wins, so a stale row can overwrite another edit. {rules}"
+        ));
+        put["responses"]["404"] = error(404);
+        let mut delete = operation(
+            "Delete an unused row and return its previous values.",
+            reference(table),
+            &[400, 404, 409, 422, 500],
+        );
+        delete["description"] = json!(if path == source {
+            "A referenced or required source returns 409. Provide replacement coverage if necessary and set active=false to retain its ID."
+        } else {
+            "Checks this item and site across all dates. HTTP 409 names a dependency or a new planning error caused by shortening the horizon."
+        });
+        let parameters: Vec<_> = keys.iter().map(|key| {
+            json!({"in":"path","name":key,"required":true,"schema":{"type":"string","format":"uuid"}})
+        }).collect();
+        paths[path] = json!({"parameters":parameters,"put":put,"delete":delete});
+    }
+}
+
 pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
     schemas["FirmStatus"] = json!({"type":"string","enum":FIRM_STATUSES,
         "description":"The current status of the firm order, or not_firmed if there is no firm order."});
@@ -695,6 +765,7 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
         error_schema(422, "ImportError"),
     );
     paths["/api/import"]["post"] = import;
+    catalog_edits(&mut paths, schemas, types);
     let capacity = json!({
         "plan_capacity":{"type":"boolean"},
         "capacity_limit_pct":{"type":["number","string"],"minimum":1,"maximum":100,"description":"Percentage from 1 to 100 inclusive, as a number or decimal string."}

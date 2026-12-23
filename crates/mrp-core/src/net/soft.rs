@@ -880,6 +880,23 @@ impl Replenishment<'_> {
     }
 }
 
+impl ItemPlanningPolicy {
+    /// Returns the unsplit reorder quantity at or below the reorder point.
+    pub fn reorder_target(&self, position: Decimal) -> Result<Decimal, PlanError> {
+        match self.lot_sizing_rule {
+            LotSizingRule::Foq => self
+                .fixed_order_qty
+                .ok_or_else(|| error::invalid_snapshot("fixed_order_qty", &self.item_id)),
+            LotSizingRule::MinMax => qty::checked_sub(
+                self.max_stock_qty
+                    .ok_or_else(|| error::invalid_snapshot("max_stock_qty", &self.item_id))?,
+                position,
+            ),
+            _ => Err(error::invalid_snapshot("lot_sizing_rule", &self.item_id)),
+        }
+    }
+}
+
 impl Routes<'_> {
     /// Evaluate the common pool once, after hard matching and before soft assignment.
     pub(super) fn reorder(
@@ -919,29 +936,7 @@ impl Routes<'_> {
         if position > point {
             return Ok(());
         }
-        let target = match policy.lot_sizing_rule {
-            LotSizingRule::Foq => {
-                let Some(fixed) = policy.fixed_order_qty else {
-                    return Err(error::internal_invariant(
-                        "validated FOQ policy must have a fixed quantity",
-                    ));
-                };
-                fixed
-            }
-            LotSizingRule::MinMax => {
-                let Some(max) = policy.max_stock_qty else {
-                    return Err(error::internal_invariant(
-                        "validated min/max policy must have a stock maximum",
-                    ));
-                };
-                qty::checked_sub(max, position)?
-            }
-            _ => {
-                return Err(error::internal_invariant(
-                    "validated ROP policy must use FOQ or min/max",
-                ));
-            }
-        };
+        let target = policy.reorder_target(position)?;
         self.plan_lots(
             Trigger {
                 node,

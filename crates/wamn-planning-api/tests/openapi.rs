@@ -508,3 +508,52 @@ fn order_filters_document_scalar_and_list_types_by_column() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn catalog_writes_require_every_mutable_field_and_return_the_read_schema() -> Result<()> {
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(FILE)?)?;
+    for (path, table, method) in [
+        ("/api/catalog/item-source", "item_source", "post"),
+        ("/api/catalog/item-source/{id}", "item_source", "put"),
+        (
+            "/api/catalog/item-planning-policy/{item_id}/{site_location_id}",
+            "item_planning_policy",
+            "put",
+        ),
+    ] {
+        let route = &doc["paths"][path];
+        let input = &route[method]["requestBody"]["content"][JSON]["schema"];
+        if method == "post" {
+            assert!(input["properties"].get("id").is_none());
+        }
+        let qty = if table == "item_source" {
+            "min_order_qty"
+        } else {
+            "fixed_order_qty"
+        };
+        let description = input["properties"][qty]["description"]
+            .as_str()
+            .context("quantity")?;
+        assert!(description.contains("12.250000"), "{description}");
+        let required = input["required"].as_array().context("Required fields")?;
+        for field in doc["components"]["schemas"][table]["properties"]
+            .as_object()
+            .context("Read fields")?
+            .keys()
+        {
+            let key = field == "id"
+                || (method == "put" && matches!(field.as_str(), "item_id" | "site_location_id"));
+            assert_eq!(required.contains(&json!(field)), !key, "{path} {field}");
+        }
+        for verb in [method, "delete"] {
+            if verb == "delete" && method == "post" {
+                continue;
+            }
+            assert_eq!(
+                route[verb]["responses"]["200"]["content"][JSON]["schema"]["$ref"],
+                format!("#/components/schemas/{table}")
+            );
+        }
+    }
+    Ok(())
+}

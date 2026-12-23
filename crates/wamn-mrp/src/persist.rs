@@ -259,7 +259,7 @@ codes!(SupplyType {
     PlannedOrder => "planned_order",
 });
 
-fn uuid(key: &ExtKey) -> Result<Uuid, Error> {
+pub(crate) fn uuid(key: &ExtKey) -> Result<Uuid, Error> {
     Uuid::parse_str(&key.0)
         .map_err(|_| error::invalid_result(format!("expected a UUID for external key {:?}", key.0)))
 }
@@ -453,7 +453,7 @@ fn supply(orders: &Index<Uuid>, source: &SupplyRef, id: Uuid) -> Result<Supply, 
     Ok(row)
 }
 
-fn check_quantity(column: &str, value: Decimal) -> Result<(), Error> {
+pub(crate) fn check_quantity(column: &str, value: Decimal) -> Result<(), Error> {
     // numeric(18, 6) allows twelve integer digits. Ignore only trailing zeros.
     if value.normalize().scale() > 6 || value.abs() >= Decimal::from(1_000_000_000_000_i64) {
         return Err(error::invalid_result(format!(

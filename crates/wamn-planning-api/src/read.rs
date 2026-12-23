@@ -412,17 +412,25 @@ fn primary_key(columns: &[Column]) -> Vec<String> {
     keys.into_iter().map(Column::sort).collect()
 }
 
+pub(crate) async fn returning(db: &mut PgConnection, table: &str) -> sqlx::Result<String> {
+    Ok(projection(&columns(db, table).await?))
+}
+
+fn projection(columns: &[Column]) -> String {
+    columns
+        .iter()
+        .map(Column::output)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 async fn rows(
     db: &mut PgConnection,
     columns: &[Column],
     source: &str,
     args: PgArguments,
 ) -> sqlx::Result<String> {
-    let output = columns
-        .iter()
-        .map(Column::output)
-        .collect::<Vec<_>>()
-        .join(",");
+    let output = projection(columns);
     let sql = format!(
         "SELECT COALESCE(string_agg(row_to_json(r)::text, ','), '')
         FROM (SELECT {output} FROM {source}) r"

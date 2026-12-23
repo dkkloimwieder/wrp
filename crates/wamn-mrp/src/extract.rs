@@ -2,6 +2,8 @@
 
 mod allocations;
 mod capacity;
+mod catalog;
+pub use catalog::Catalog;
 mod duration;
 mod firm_planned_orders;
 mod forecasts;
@@ -198,6 +200,17 @@ pub(crate) async fn extract_snapshot(
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
+    let result = read_inputs(&mut tx, options, used_capacity, None).await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+async fn read_inputs(
+    db: &mut sqlx::PgConnection,
+    options: &ExtractOptions,
+    used_capacity: &mut Option<bool>,
+    editing: Option<&mut catalog::Faults>,
+) -> Result<(Extracted, Option<String>), Error> {
     // The capacity percentage is non-null. A null result here means this run opted out.
     let (base_firming_seq, common_pool, timezone, capacity_limit_pct, buffer_days, max_plan_rows) =
         sqlx::query_as::<_, (i64, Uuid, String, Option<String>, i32, Option<i64>)>(
@@ -210,7 +223,7 @@ pub(crate) async fn extract_snapshot(
          ORDER BY c.singleton_key, p.id",
         )
         .bind(options.plan_capacity)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *db)
         .await?;
     let plan_capacity = capacity_limit_pct.is_some();
     *used_capacity = Some(plan_capacity);
@@ -218,7 +231,7 @@ pub(crate) async fn extract_snapshot(
         sqlx::query_scalar("SELECT ($1::timestamptz AT TIME ZONE $2::text)::date")
             .bind(options.snapshot_at)
             .bind(&timezone)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *db)
             .await
             .map_err(
                 |e| match e.as_database_error().and_then(|db| db.code()).as_deref() {
@@ -238,9 +251,9 @@ pub(crate) async fn extract_snapshot(
         calc_horizon_date: display_horizon_date,
         common_pool_id: key(common_pool),
         scope_subsidiary_id: options.scope_subsidiary_id.map(key),
-        sites: master::sites(&mut tx).await?,
-        calendars: master::calendars(&mut tx).await?,
-        policies: master::policies(&mut tx).await?,
+        sites: master::sites(db, editing.is_some()).await?,
+        calendars: master::calendars(db).await?,
+        policies: master::policies(db).await?,
         sources: Vec::new(),
         boms: Vec::new(),
         opening_stock: Vec::new(),
@@ -250,9 +263,20 @@ pub(crate) async fn extract_snapshot(
         hard_allocations: Vec::new(),
         retained_orders: Default::default(),
     };
-    let revisions = master::load_routes(&mut tx, &timezone, &mut snapshot).await?;
-    let operations = master::operations(&mut tx, revisions).await?;
+    let catalog_only = editing.is_some();
+    let revisions = master::load_routes(db, &timezone, &mut snapshot, editing).await?;
     let mut warnings = Vec::new();
+    if catalog_only {
+        return Ok((
+            Extracted {
+                snapshot,
+                base_firming_seq,
+                warnings,
+            },
+            capacity_limit_pct,
+        ));
+    }
+    let operations = master::operations(db, revisions).await?;
     let mut replenishing = BTreeSet::new();
     let mut missing_orders = 0;
     if plan_capacity {
@@ -262,7 +286,7 @@ pub(crate) async fn extract_snapshot(
             .filter_map(|op| op.route_center(&replenishing))
             .collect();
         let (mut input, missing) = capacity::load(
-            &mut tx,
+            db,
             options,
             &timezone,
             snapshot.calc_horizon_date,
@@ -275,7 +299,7 @@ pub(crate) async fn extract_snapshot(
         snapshot.capacity = Some(input);
         missing_orders = missing;
     }
-    master::load_durations(&mut tx, operations, &replenishing, &mut snapshot).await?;
+    master::load_durations(db, operations, &replenishing, &mut snapshot).await?;
     if let Some(input) = &snapshot.capacity {
         capacity::check(&replenishing, input, missing_orders, &mut warnings)?;
     }
@@ -284,12 +308,12 @@ pub(crate) async fn extract_snapshot(
         base_firming_seq,
         warnings,
     };
-    let inventory = stock::load(&mut tx, options.snapshot_at, &timezone, snapshot_date).await?;
+    let inventory = stock::load(db, options.snapshot_at, &timezone, snapshot_date).await?;
     let mut rows = Occurrences::new(&data.snapshot)?;
-    let pending_inputs = work_orders::load(&mut tx, &timezone, &mut rows).await?;
-    let releases = orders::load(&mut tx, &timezone, options, &mut rows, &mut data.warnings).await?;
-    transfers::load(&mut tx, &timezone, &mut rows, &mut data.warnings).await?;
-    firm_planned_orders::load(&mut tx, &mut rows).await?;
+    let pending_inputs = work_orders::load(db, &timezone, &mut rows).await?;
+    let releases = orders::load(db, &timezone, options, &mut rows, &mut data.warnings).await?;
+    transfers::load(db, &timezone, &mut rows, &mut data.warnings).await?;
+    firm_planned_orders::load(db, &mut rows).await?;
     let Occurrences {
         supplies,
         demands,
@@ -326,7 +350,7 @@ pub(crate) async fn extract_snapshot(
         }
     }
     let reserved = allocations::load(
-        &mut tx,
+        db,
         options.snapshot_at,
         &inventory,
         releases,
@@ -337,7 +361,7 @@ pub(crate) async fn extract_snapshot(
     .await?;
     stock::aggregate(inventory, &reserved, &mut data.snapshot)?;
     forecasts::load(
-        &mut tx,
+        db,
         options,
         common_pool,
         future_demands,
@@ -347,6 +371,5 @@ pub(crate) async fn extract_snapshot(
     )
     .await?;
     horizon::warnings(&data.snapshot, &estimates, &candidates, &mut data.warnings)?;
-    tx.commit().await?;
     Ok((data, capacity_limit_pct))
 }

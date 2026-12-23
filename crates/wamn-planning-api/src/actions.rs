@@ -116,14 +116,20 @@ fn present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Value>, D::
     Value::deserialize(de).map(Some)
 }
 
+pub(crate) fn decimal_string(text: &str) -> Option<Decimal> {
+    if text.contains('_') {
+        return None;
+    }
+    Decimal::from_str_exact(text).ok()
+}
+
 pub(crate) async fn capacity(
     State(pool): State<PgPool>,
     JsonBody(input): JsonBody<Capacity>,
 ) -> Response {
     let bad_limit = || invalid("capacity_limit_pct must be a decimal between 1 and 100.");
     let limit = match &input.capacity_limit_pct {
-        Value::String(s) if s.contains('_') => return Err(bad_limit()),
-        Value::String(s) => Decimal::from_str_exact(s),
+        Value::String(s) => decimal_string(s),
         Value::Number(n) => {
             let text = n.as_str();
             if let Some((base, _)) = text.split_once(['e', 'E']) {
@@ -131,10 +137,11 @@ pub(crate) async fn capacity(
             } else {
                 Decimal::from_str_exact(text)
             }
+            .ok()
         }
         _ => return Err(Error::bad_request()),
     }
-    .map_err(|_| bad_limit())?;
+    .ok_or_else(bad_limit)?;
     if !(Decimal::ONE..=Decimal::ONE_HUNDRED).contains(&limit) {
         return Err(bad_limit());
     }

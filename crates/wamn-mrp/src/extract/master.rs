@@ -15,13 +15,15 @@ use uuid::Uuid;
 use super::{duration, horizon, key};
 use crate::{Error, error};
 
-pub(super) async fn sites(db: &mut PgConnection) -> Result<Vec<SiteDef>, Error> {
+pub(super) async fn sites(db: &mut PgConnection, editing: bool) -> Result<Vec<SiteDef>, Error> {
+    // On edits, let CalendarIndex report a missing calendar when a route uses that site.
     let rows = sqlx::query_as::<_, (Uuid, Uuid, Option<Uuid>)>(
         "SELECT l.id, l.subsidiary_id, c.id
          FROM location l LEFT JOIN location_calendar lc ON lc.site_location_id = l.id
          LEFT JOIN calendar c ON c.id = lc.calendar_id AND c.active
-         WHERE l.site ORDER BY l.id",
+         WHERE l.site AND (NOT $1 OR c.id IS NOT NULL) ORDER BY l.id",
     )
+    .bind(editing)
     .fetch_all(db)
     .await?;
     rows.into_iter()
@@ -271,6 +273,7 @@ pub(super) async fn load_routes(
     db: &mut PgConnection,
     timezone: &str,
     snapshot: &mut PlanningSnapshot,
+    mut editing: Option<&mut super::catalog::Faults>,
 ) -> Result<Vec<Uuid>, Error> {
     let start = snapshot.snapshot_date;
     let mut pending = sources(db, timezone).await?;
@@ -321,10 +324,10 @@ pub(super) async fn load_routes(
             snapshot.sources.push(source);
         }
         if !revisions.is_empty() {
-            load_components(db, &mut revisions).await?;
+            load_components(db, &mut revisions, editing.is_some()).await?;
             snapshot.boms.extend(revisions.into_values());
         }
-        snapshot.calc_horizon_date = horizon::calculate(snapshot, &gaps)?;
+        snapshot.calc_horizon_date = horizon::calculate(snapshot, &gaps, editing.as_deref_mut())?;
     }
     snapshot.sources.extend(unresolved);
     snapshot.sources.extend(pending);
@@ -476,13 +479,18 @@ pub(super) async fn load_durations(
 async fn load_components(
     db: &mut PgConnection,
     revisions: &mut BTreeMap<Uuid, BomRevisionDef>,
+    editing: bool,
 ) -> Result<(), Error> {
     // quantity_per_unit stays in line units per parent stock unit. The
     // line UOM's conversion_rate supplies comp_rate (base units per line
     // unit). Core multiplies before dividing and applies scrap exactly once.
+    // Keep the edge in the edit graph even for a broken component. Zero fails
+    // the core positivity checks if the edit uses this revision. Runs still
+    // report missing values during extraction.
     let rows = sqlx::query(
-        "SELECT o.bom_revision_id, l.id, l.number, l.item_id, l.quantity_per_unit,
-                l.scrap_allowance_rate, u.conversion_rate
+        "SELECT o.bom_revision_id, l.id, l.number, l.item_id,
+                coalesce(l.quantity_per_unit, $2) AS quantity_per_unit,
+                l.scrap_allowance_rate, coalesce(u.conversion_rate, $2) AS conversion_rate
          FROM bom_operation o
          JOIN bom_operation_status os ON os.id = o.status_id
          JOIN bom_operation_line l ON l.bom_operation_id = o.id
@@ -495,6 +503,7 @@ async fn load_components(
          ORDER BY o.bom_revision_id, o.line_number, l.line_number, l.id",
     )
     .bind(revisions.keys().copied().collect::<Vec<_>>())
+    .bind(editing.then_some(Decimal::ZERO))
     .fetch_all(db)
     .await?;
     for row in rows {

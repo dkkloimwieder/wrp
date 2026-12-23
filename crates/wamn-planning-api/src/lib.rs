@@ -73,6 +73,18 @@ fn routes(pool: PgPool, limit: i64, timeout: Duration) -> Router {
             "/api/mrp/firm-planned-order/{id}/convert",
             post(actions::convert),
         )
+        .route(
+            "/api/catalog/item-planning-policy/{item_id}/{site_location_id}",
+            put(import::edit::policy).delete(import::edit::delete_policy),
+        )
+        .route(
+            "/api/catalog/item-source",
+            post(import::edit::create_source),
+        )
+        .route(
+            "/api/catalog/item-source/{id}",
+            put(import::edit::source).delete(import::edit::delete_source),
+        )
         .route("/api/catalog", get(read::catalog))
         .route("/api/operations", get(read::operations))
         .route("/api/mrp", get(read::mrp).layer(run_limit))

@@ -15,12 +15,13 @@ pub(super) async fn prepare(
     table: &Table,
     batch: &mut Batch,
     errors: &mut Vec<RowError>,
+    by_id: bool,
 ) -> sqlx::Result<()> {
     let fields: HashMap<_, _> = table
         .columns
         .iter()
-        .filter(|(c, _)| *c != "id" || supplied_id(name))
-        .map(|(c, col)| (table.field(c), (c, col)))
+        .filter(|(c, _)| by_id || *c != "id" || supplied_id(name))
+        .map(|(c, col)| (if by_id { c.as_str() } else { table.field(c) }, (c, col)))
         .collect();
     let mut checks = BTreeMap::<&str, Vec<(usize, &str, String)>>::new();
     for (i, row) in batch.rows.iter_mut().enumerate() {
@@ -31,7 +32,7 @@ pub(super) async fn prepare(
             };
             let valid = if value.is_null() {
                 !col.required
-            } else if col.target.is_some() {
+            } else if !by_id && col.target.is_some() {
                 true
             } else {
                 let text = value.as_str().unwrap_or_default();
@@ -42,8 +43,16 @@ pub(super) async fn prepare(
                     "smallint" => value.as_i64().is_some_and(|n| i16::try_from(n).is_ok()),
                     ty => {
                         let numeric = ty.starts_with("numeric");
-                        if value.is_string() && !text.contains('\0') || numeric && value.is_number()
-                        {
+                        let accepted = if by_id && numeric {
+                            value
+                                .as_str()
+                                .and_then(crate::actions::decimal_string)
+                                .is_some()
+                        } else {
+                            value.is_string() && !text.contains('\0')
+                                || numeric && value.is_number()
+                        };
+                        if accepted {
                             checks.entry(ty).or_default().push((
                                 i,
                                 column,
@@ -61,7 +70,12 @@ pub(super) async fn prepare(
                 }
             };
             if !valid {
-                errors.push(RowError::new(name, i, &key, expected(&col.sql_type)));
+                let reason = if by_id && col.sql_type.starts_with("numeric") {
+                    "Expected a decimal string in the family base unit.".into()
+                } else {
+                    expected(&col.sql_type)
+                };
+                errors.push(RowError::new(name, i, &key, reason));
             }
             row.insert(column.clone(), value);
         }
@@ -70,7 +84,9 @@ pub(super) async fn prepare(
     // values before comparing keys so equivalent offsets match the same row.
     for (ty, values) in checks {
         let numeric = ty.starts_with("numeric");
-        let normalized = if numeric {
+        let normalized = if numeric && by_id {
+            format!("CASE WHEN v::numeric = v::{ty} THEN v END")
+        } else if numeric {
             "CASE WHEN v::numeric NOT IN ('NaN','Infinity','-Infinity') THEN v END".into()
         } else {
             format!("to_json(v::{ty}) #>> '{{}}'")
@@ -101,7 +117,12 @@ pub(super) async fn prepare(
                     batch.rows[i].insert(column.into(), Value::String(text));
                 }
                 Some(_) => {}
-                None => errors.push(RowError::new(name, i, table.field(column), expected(ty))),
+                None => errors.push(RowError::new(
+                    name,
+                    i,
+                    if by_id { column } else { table.field(column) },
+                    expected(ty),
+                )),
             }
         }
     }

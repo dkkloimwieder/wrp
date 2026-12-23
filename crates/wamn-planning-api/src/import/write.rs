@@ -62,6 +62,23 @@ fn json(value: &impl serde::Serialize) -> sqlx::Result<String> {
     serde_json::to_string(value).map_err(|e| sqlx::Error::Encode(Box::new(e)))
 }
 
+// A single complete row has already been checked and resolved by UUID.
+pub(super) async fn save(
+    db: &mut PgConnection,
+    name: &str,
+    table: &Table,
+    row: &Row,
+) -> sqlx::Result<()> {
+    execute(
+        db,
+        &statement(name, table),
+        std::slice::from_ref(row),
+        false,
+    )
+    .await?;
+    Ok(())
+}
+
 async fn execute(
     db: &mut PgConnection,
     sql: &str,
@@ -204,15 +221,7 @@ pub(super) async fn merge(
                 .map(|(_, field)| field.to_string())
                 .unwrap_or_default()
         } else if let Some(check) = constraint {
-            let columns: Vec<String> = sqlx::query_scalar(
-                "SELECT a.attname FROM pg_constraint c JOIN pg_attribute a
-             ON a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey)
-             WHERE c.conrelid=$1::regclass AND c.conname=$2 ORDER BY a.attnum",
-            )
-            .bind(name)
-            .bind(check)
-            .fetch_all(&mut *db)
-            .await?;
+            let columns = constraint_columns(db, name, check).await?;
             columns
                 .iter()
                 .find(|c| row.contains_key(*c))
@@ -238,4 +247,20 @@ pub(super) async fn merge(
         deleted,
         ..Count::default()
     })
+}
+
+pub(super) async fn constraint_columns(
+    db: &mut PgConnection,
+    name: &str,
+    check: &str,
+) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar(
+        "SELECT a.attname FROM pg_constraint c JOIN pg_attribute a
+         ON a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey)
+         WHERE c.conrelid=$1::regclass AND c.conname=$2 ORDER BY a.attnum",
+    )
+    .bind(name)
+    .bind(check)
+    .fetch_all(db)
+    .await
 }

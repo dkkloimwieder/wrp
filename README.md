@@ -442,6 +442,38 @@ curl -fsS "$api/mrp/export/mrp_requirement?columns=item.number,need_date,require
 curl -fsS --json '{"status":["scheduled","unscheduled"],"columns":["order.number_or_type","item.number","line_number","status"]}' "$api/scheduling/export/sched_operation_schedule" -o target/operations.csv
 ```
 
+### Edit an item policy or source
+
+| Method | Path | Result |
+| --- | --- | --- |
+| PUT | `/api/catalog/item-planning-policy/{item_id}/{site_location_id}` | Create or replace the policy at this site. |
+| DELETE | `/api/catalog/item-planning-policy/{item_id}/{site_location_id}` | Remove an unused policy. |
+| POST | `/api/catalog/item-source` | Create a source with a new UUID. Include `item_id` and `site_location_id` and omit `id`. |
+| PUT | `/api/catalog/item-source/{id}` | Replace the source for the same item and destination site. |
+| DELETE | `/api/catalog/item-source/{id}` | Remove an unused source. |
+
+Start with a row from `GET /api/catalog`. Send every editable field, including `null` for empty optional values.
+On PUT you can omit the keys or send their existing UUIDs. There is no version check. The last write wins, so sending a stale row can overwrite another editor's changes.
+Send quantities as decimal strings in the item's family base unit. Up to six fractional places are allowed, including trailing zeros such as `"12.250000"`.
+Each call returns HTTP 200 and the stored or deleted row. A missing or invalid field gives 422 with the field name and reason.
+An unknown path key gives 404. A required row gives 409 on deletion. If orders reference a source, provide another usable source if needed and set `active` to `false`.
+
+Create the source before enabling planning. MRP and reorder-point policies need an active route. Phantoms need a make route.
+Engineering hold (`requires_engineering_def`) waives the route requirement.
+Equal priorities and overlapping dates are allowed. MRP ranks sources by timing and priority and breaks ties by ID.
+Each source must remain distinct under the [import key](docs/openapi.json), including the effective timestamp.
+
+The API checks the edited item and site and any routes affected by the new calculation horizon.
+It uses today's planning date and the default 180-day display horizon. You can repair independent routing errors one item at a time.
+For active sources in that horizon, the API checks lot precision and the 10,000-lot limit for a fixed batch or the smallest min/max reorder (maximum stock minus reorder point).
+It also checks affected operation times, required routes, component and origin policies, and sourcing cycles.
+If two cycles share an item, repairing one can expose the other and cause the edit to be rejected. Put the shared item on engineering hold while repairing the routes.
+Policy deletion checks the item and site across all dates and rejects new errors caused by a shorter horizon. HTTP 409 names a dependency such as an open order, firm order, forecast, stock, active BOM input or transfer origin.
+Edits do not simulate demand or expand daily capacity. A run can still fail on capacity, demand-dependent splits or different run options.
+Day fields retain their database ranges. Very large values can make a subsequent run calculate an impractically long horizon.
+Writes share the import lock. A run keeps its extracted snapshot. The next extraction sees committed changes.
+Deleting a source before a running plan saves its first reference can still make that save fail. Deactivate the source to preserve its ID.
+
 ### Change the forecast
 
 Export the baseline forecast for the demo site.

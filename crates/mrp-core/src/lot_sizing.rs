@@ -136,17 +136,28 @@ impl LotBounds {
         })
     }
 
+    /// Checks one batch against the split limit and returns its rounded total without allocating lots.
+    pub fn split_total(&self, quantity: Decimal) -> Result<Decimal, PlanError> {
+        Ok(self.checked_size(quantity, quantity)?.total)
+    }
+
+    fn checked_size(&self, shortage: Decimal, fixed: Decimal) -> Result<SplitSize, PlanError> {
+        let size = self.size(shortage, fixed)?;
+        let lot_count = size.count();
+        if lot_count > MAX_LOTS_PER_SPLIT {
+            return Err(error::lot_limit_exceeded(MAX_LOTS_PER_SPLIT, lot_count));
+        }
+        Ok(size)
+    }
+
     /// Repeat whole batches of the fixed quantity, including any surplus.
     pub(crate) fn split_fixed(
         &self,
         shortage: Decimal,
         fixed: Decimal,
     ) -> Result<Vec<Decimal>, PlanError> {
-        let size = self.size(shortage, fixed)?;
+        let size = self.checked_size(shortage, fixed)?;
         let lot_count = size.count();
-        if lot_count > MAX_LOTS_PER_SPLIT {
-            return Err(error::lot_limit_exceeded(MAX_LOTS_PER_SPLIT, lot_count));
-        }
         let SplitSize {
             minimum,
             total,
@@ -289,6 +300,20 @@ mod tests {
                 .split_fixed(60_001.into(), Decimal::TEN)
                 .is_err_and(|error| error.is_lot_limit_exceeded())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn split_total_checks_the_limit_and_uncapped_rounding() -> Result<(), PlanError> {
+        let capped = validate(&source(0, Some(1), None))?;
+        assert_eq!(capped.split_total(10_000.into())?, Decimal::from(10_000));
+        assert!(
+            capped
+                .split_total(10_001.into())
+                .is_err_and(|e| e.is_lot_limit_exceeded())
+        );
+        let uncapped = validate(&source(0, None, Some(6)))?;
+        assert_eq!(uncapped.split_total(Decimal::TEN)?, Decimal::from(12));
         Ok(())
     }
 

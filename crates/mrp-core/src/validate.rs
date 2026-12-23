@@ -46,7 +46,7 @@ pub(super) fn prepare(
     if let Some(input) = &snapshot.capacity {
         input.validate_hours()?;
     }
-    validate_master_data(snapshot, &calendars)?;
+    validate_master_data(snapshot, &calendars, |_| true)?;
     validate_occurrences(snapshot, &calendars)?;
     let graph = graph::build(snapshot)?;
     Ok((calendars, graph))
@@ -81,9 +81,55 @@ fn node(item: &ExtKey, site: &ExtKey) -> NodeKey {
     }
 }
 
+/// Checks the edited item and other routes affected by a change in the calculation horizon.
+///
+/// The two catalog snapshots must come from the same planning date, without
+/// operational rows. Extraction checks cycles while computing each horizon.
+/// Unchanged items remain available for component and transfer policy lookups.
+/// For policy deletion pass no edited node.
+/// Returns the edited and newly included sources for lot and operation checks.
+pub fn validate_catalog_change<'a>(
+    before: &PlanningSnapshot,
+    after: &'a PlanningSnapshot,
+    edited: Option<&NodeKey>,
+) -> Result<Vec<&'a ItemSource>, PlanError> {
+    let mut affected: BTreeSet<_> = edited.cloned().into_iter().collect();
+    let previous = (before.calc_horizon_date != after.calc_horizon_date).then(|| {
+        before
+            .sources
+            .iter()
+            .map(|s| (&s.id, s))
+            .collect::<BTreeMap<_, _>>()
+    });
+    let mut routes = Vec::new();
+    for source in after.sources.iter().filter(|s| s.active) {
+        let key = node(&source.item_id, &source.site_location_id);
+        let included = graph::intersects_horizon(source, after);
+        if Some(&key) != edited {
+            let Some(old) = previous.as_ref().and_then(|map| map.get(&source.id)) else {
+                continue;
+            };
+            if graph::intersects_horizon(old, before) == included
+                && old.bom_revision_id == source.bom_revision_id
+            {
+                continue;
+            }
+            affected.insert(key);
+        }
+        if included {
+            routes.push(source);
+        }
+    }
+    validate_master_data(after, &CalendarIndex::new(after)?, |key| {
+        affected.contains(key)
+    })?;
+    Ok(routes)
+}
+
 fn validate_master_data(
     snapshot: &PlanningSnapshot,
     calendars: &CalendarIndex<'_>,
+    affected: impl Fn(&NodeKey) -> bool,
 ) -> Result<(), PlanError> {
     let policies = unique(
         snapshot
@@ -119,8 +165,10 @@ fn validate_master_data(
         .collect();
 
     for (key, policy) in &policies {
-        calendars.site(&key.site_location_id)?;
-        validate_policy(key, policy)?;
+        if affected(key) {
+            calendars.site(&key.site_location_id)?;
+            validate_policy(key, policy)?;
+        }
     }
 
     // A stored source identifies a historical order, independent of current coverage.
@@ -144,10 +192,13 @@ fn validate_master_data(
 
     let mut routes = BTreeMap::<NodeKey, Vec<&ItemSource>>::new();
     for source in sources.into_values() {
+        let key = node(&source.item_id, &source.site_location_id);
+        if !affected(&key) {
+            continue;
+        }
         validate_source(source, calendars)?;
         // Retain neighboring sources outside the horizon for gap diagnostics.
         if source.active {
-            let key = node(&source.item_id, &source.site_location_id);
             routes.entry(key).or_default().push(source);
         }
     }
@@ -163,7 +214,7 @@ fn validate_master_data(
         .collect();
     let mut checked_revisions = BTreeSet::new();
     for (key, policy) in &policies {
-        if foreign.contains(&key.site_location_id) || !policy.requires_route() {
+        if !affected(key) || foreign.contains(&key.site_location_id) || !policy.requires_route() {
             continue;
         }
         let candidates = routes.get(key).map(Vec::as_slice).unwrap_or_default();

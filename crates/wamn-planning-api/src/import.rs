@@ -1,4 +1,5 @@
 mod catalog;
+pub(crate) mod edit;
 mod resolve;
 mod write;
 
@@ -45,6 +46,17 @@ impl RowError {
     }
 }
 
+async fn lock(db: &mut sqlx::PgConnection) -> sqlx::Result<()> {
+    // Serialize imports, including matches on keys without a unique index.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('wamn-planning-api/import',0))")
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+        .execute(&mut *db)
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn post(
     State(pool): State<PgPool>,
     JsonBody(document): JsonBody<Row>,
@@ -60,13 +72,7 @@ pub(crate) async fn apply(
     let mut errors = Vec::new();
     let mut batches = unpack(document, &mut errors);
     let mut tx = pool.begin().await?;
-    // Serialize imports, including matches on keys without a unique index.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('wamn-planning-api/import',0))")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
-        .execute(&mut *tx)
-        .await?;
+    lock(&mut tx).await?;
     let tables = catalog::load(&mut tx).await?;
     let mut order = Vec::new();
     let mut remaining: Vec<_> = batches.keys().map(String::as_str).collect();
@@ -88,7 +94,7 @@ pub(crate) async fn apply(
         let mut batch = batches
             .remove(name)
             .ok_or_else(|| Error::from_source(format!("Missing import batch for {name}.")))?;
-        resolve::prepare(&mut tx, name, table, &mut batch, &mut errors).await?;
+        resolve::prepare(&mut tx, name, table, &mut batch, &mut errors, false).await?;
         let mut targets: Vec<_> = table
             .columns
             .values()

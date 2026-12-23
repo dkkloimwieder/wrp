@@ -620,7 +620,7 @@
       },
       "Error409": {
         "additionalProperties": false,
-        "description": "An active run, a stale order, a cancelled order, an unavailable plan or a transaction conflict prevents this action.",
+        "description": "An active run, a stale order, a cancelled order, an unavailable plan, a required catalog row or a transaction conflict prevents this action.",
         "properties": {
           "code": {
             "enum": [
@@ -11739,6 +11739,781 @@
           }
         },
         "summary": "Read catalog tables in one snapshot."
+      }
+    },
+    "/api/catalog/item-planning-policy/{item_id}/{site_location_id}": {
+      "delete": {
+        "description": "Checks this item and site across all dates. HTTP 409 names a dependency or a new planning error caused by shortening the horizon.",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/item_planning_policy"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Delete an unused row and return its previous values."
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "item_id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        {
+          "in": "path",
+          "name": "site_location_id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "description": "Send all editable fields, including nulls. Use base-unit decimal strings with up to six fractional places. Validation uses the current planning date and default MRP horizon without expanding daily capacity. For active sources in that horizon, fixed batches and the smallest reorder under min_max must fit the split limit and individual lots must fit storage. Affected make operations must have valid timing. Changes take effect on the next extraction. Omit keys or send their existing values. There is no version check. The last write wins, so a stale row can overwrite another edit. MRP allows l4l, foq or poq. ROP requires reorder_point_qty and foq or min_max. Supply fixed_order_qty for foq, period_order_days for poq or max_stock_qty for min_max. Create a usable source before enabling planning.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "combine_days": {
+                    "type": "integer"
+                  },
+                  "fixed_order_qty": {
+                    "description": "Decimal string in the item family base unit. Up to six fractional places, including trailing zeros (for example 12.250000).",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "forecast_consume_back_days": {
+                    "type": "integer"
+                  },
+                  "forecast_consume_fwd_days": {
+                    "type": "integer"
+                  },
+                  "gr_processing_days": {
+                    "type": "integer"
+                  },
+                  "item_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "lot_sizing_rule": {
+                    "enum": [
+                      "l4l",
+                      "foq",
+                      "poq",
+                      "min_max"
+                    ],
+                    "type": "string"
+                  },
+                  "max_stock_qty": {
+                    "description": "Decimal string in the item family base unit. Up to six fractional places, including trailing zeros (for example 12.250000).",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "period_order_days": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "phantom": {
+                    "type": "boolean"
+                  },
+                  "planning_method": {
+                    "enum": [
+                      "none",
+                      "mrp",
+                      "rop"
+                    ],
+                    "type": "string"
+                  },
+                  "planning_time_fence_days": {
+                    "type": "integer"
+                  },
+                  "pool_isolated": {
+                    "type": "boolean"
+                  },
+                  "reorder_point_qty": {
+                    "description": "Decimal string in the item family base unit. Up to six fractional places, including trailing zeros (for example 12.250000).",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requires_engineering_def": {
+                    "type": "boolean"
+                  },
+                  "reschedule_in_dampener_days": {
+                    "type": "integer"
+                  },
+                  "reschedule_out_dampener_days": {
+                    "type": "integer"
+                  },
+                  "safety_stock_policy": {
+                    "enum": [
+                      "soft",
+                      "hard"
+                    ],
+                    "type": "string"
+                  },
+                  "safety_stock_qty": {
+                    "description": "Decimal string in the item family base unit. Up to six fractional places, including trailing zeros (for example 12.250000).",
+                    "type": "string"
+                  },
+                  "site_location_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "combine_days",
+                  "fixed_order_qty",
+                  "forecast_consume_back_days",
+                  "forecast_consume_fwd_days",
+                  "gr_processing_days",
+                  "lot_sizing_rule",
+                  "max_stock_qty",
+                  "period_order_days",
+                  "phantom",
+                  "planning_method",
+                  "planning_time_fence_days",
+                  "pool_isolated",
+                  "reorder_point_qty",
+                  "requires_engineering_def",
+                  "reschedule_in_dampener_days",
+                  "reschedule_out_dampener_days",
+                  "safety_stock_policy",
+                  "safety_stock_qty"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/item_planning_policy"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Create or replace an item planning policy."
+      }
+    },
+    "/api/catalog/item-source": {
+      "post": {
+        "description": "Send all editable fields, including nulls. Use base-unit decimal strings with up to six fractional places. Validation uses the current planning date and default MRP horizon without expanding daily capacity. For active sources in that horizon, fixed batches and the smallest reorder under min_max must fit the split limit and individual lots must fit storage. Affected make operations must have valid timing. Changes take effect on the next extraction. Use vendor_id for buy, bom_id and optionally bom_revision_id for make, or a different src_site_location_id for transfer. Set other references to null. Active lots must satisfy the minimum, maximum and multiple together. Priority ties and overlapping dates are allowed. The import key must stay unique.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "active": {
+                    "type": "boolean"
+                  },
+                  "bom_id": {
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "bom_revision_id": {
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "effective_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "expiration_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "item_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "lead_time_days": {
+                    "type": "integer"
+                  },
+                  "max_order_qty": {
+                    "description": "Decimal string in the item family base unit. Up to six fractional places, including trailing zeros (for example 12.250000).",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "min_order_qty": {
+                    "description": "Decimal string in the item family base unit. Up to six fractional places, including trailing zeros (for example 12.250000).",
+                    "type": "string"
+                  },
+                  "order_multiple": {
+                    "description": "Decimal string in the item family base unit. Up to six fractional places, including trailing zeros (for example 12.250000).",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "priority": {
+                    "type": "integer"
+                  },
+                  "site_location_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "source_type": {
+                    "enum": [
+                      "buy",
+                      "make",
+                      "transfer"
+                    ],
+                    "type": "string"
+                  },
+                  "src_site_location_id": {
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "vendor_id": {
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "active",
+                  "bom_id",
+                  "bom_revision_id",
+                  "effective_at",
+                  "expiration_at",
+                  "item_id",
+                  "lead_time_days",
+                  "max_order_qty",
+                  "min_order_qty",
+                  "order_multiple",
+                  "priority",
+                  "site_location_id",
+                  "source_type",
+                  "src_site_location_id",
+                  "vendor_id"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/item_source"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Create a source and assign its UUID."
+      }
+    },
+    "/api/catalog/item-source/{id}": {
+      "delete": {
+        "description": "A referenced or required source returns 409. Provide replacement coverage if necessary and set active=false to retain its ID.",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/item_source"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Delete an unused row and return its previous values."
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "description": "Send all editable fields, including nulls. Use base-unit decimal strings with up to six fractional places. Validation uses the current planning date and default MRP horizon without expanding daily capacity. For active sources in that horizon, fixed batches and the smallest reorder under min_max must fit the split limit and individual lots must fit storage. Affected make operations must have valid timing. Changes take effect on the next extraction. Omit keys or send their existing values. There is no version check. The last write wins, so a stale row can overwrite another edit. Use vendor_id for buy, bom_id and optionally bom_revision_id for make, or a different src_site_location_id for transfer. Set other references to null. Active lots must satisfy the minimum, maximum and multiple together. Priority ties and overlapping dates are allowed. The import key must stay unique.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "active": {
+                    "type": "boolean"
+                  },
+                  "bom_id": {
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "bom_revision_id": {
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "effective_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "expiration_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "item_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "lead_time_days": {
+                    "type": "integer"
+                  },
+                  "max_order_qty": {
+                    "description": "Decimal string in the item family base unit. Up to six fractional places, including trailing zeros (for example 12.250000).",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "min_order_qty": {
+                    "description": "Decimal string in the item family base unit. Up to six fractional places, including trailing zeros (for example 12.250000).",
+                    "type": "string"
+                  },
+                  "order_multiple": {
+                    "description": "Decimal string in the item family base unit. Up to six fractional places, including trailing zeros (for example 12.250000).",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "priority": {
+                    "type": "integer"
+                  },
+                  "site_location_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "source_type": {
+                    "enum": [
+                      "buy",
+                      "make",
+                      "transfer"
+                    ],
+                    "type": "string"
+                  },
+                  "src_site_location_id": {
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "vendor_id": {
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "active",
+                  "bom_id",
+                  "bom_revision_id",
+                  "effective_at",
+                  "expiration_at",
+                  "lead_time_days",
+                  "max_order_qty",
+                  "min_order_qty",
+                  "order_multiple",
+                  "priority",
+                  "source_type",
+                  "src_site_location_id",
+                  "vendor_id"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/item_source"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Replace an existing source."
       }
     },
     "/api/catalog/table/{table}": {

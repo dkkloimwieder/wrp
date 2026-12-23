@@ -74,6 +74,14 @@ pub(super) async fn load(db: &mut PgConnection) -> sqlx::Result<BTreeMap<String,
         .chain(tables::SCHEDULING_INPUTS)
         .copied()
         .collect();
+    load_tables(db, &names).await
+}
+
+// Reading defaults and index predicates takes a lock on each named table.
+pub(super) async fn load_tables(
+    db: &mut PgConnection,
+    names: &[&str],
+) -> sqlx::Result<BTreeMap<String, Table>> {
     let mut tables = BTreeMap::<String, Table>::new();
     // Follow each pair of columns to the referenced id. For example,
     // bom_revision.bom_id reaches bom.id through bom_site.bom_id.
@@ -100,7 +108,7 @@ pub(super) async fn load(db: &mut PgConnection) -> sqlx::Result<BTreeMap<String,
           AND a.attnum>0 AND NOT a.attisdropped AND a.attgenerated=''
     ",
     )
-    .bind(&names)
+    .bind(names)
     .fetch_all(&mut *db)
     .await?;
     for row in rows {

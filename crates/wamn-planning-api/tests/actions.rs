@@ -2,6 +2,8 @@
 mod bulk;
 #[path = "actions/capacity.rs"]
 mod capacity;
+#[path = "actions/catalog.rs"]
+mod catalog;
 mod common;
 #[path = "actions/firm_state.rs"]
 mod firm_state;

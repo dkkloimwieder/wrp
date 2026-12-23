@@ -90,8 +90,28 @@ pub(super) fn gaps(
 }
 
 pub(super) fn calculate(
+    snapshot: &mut PlanningSnapshot,
+    gaps: &BTreeMap<NodeKey, Vec<Gap>>,
+    mut editing: Option<&mut super::catalog::Faults>,
+) -> Result<NaiveDate, Error> {
+    loop {
+        let mut failed = None;
+        match try_calculate(snapshot, gaps, &mut failed) {
+            Err(error) => {
+                let Some(faults) = editing.as_deref_mut() else {
+                    return Err(error);
+                };
+                faults.record(snapshot, failed, error)?;
+            }
+            Ok(date) => return Ok(date),
+        }
+    }
+}
+
+fn try_calculate(
     snapshot: &PlanningSnapshot,
     gaps: &BTreeMap<NodeKey, Vec<Gap>>,
+    failed: &mut Option<NodeKey>,
 ) -> Result<NaiveDate, Error> {
     let graph = graph::build(snapshot).map_err(error::scheduling)?;
     let calendars = CalendarIndex::new(snapshot).map_err(error::scheduling)?;
@@ -123,6 +143,10 @@ pub(super) fn calculate(
     let mut horizons = BTreeMap::new();
     let mut latest = boundary;
     for node in graph.order.iter().rev() {
+        let mut scheduling = |error| {
+            *failed = Some(node.clone());
+            error::scheduling(error)
+        };
         let key = (&node.item_id, &node.site_location_id);
         let mut end = boundary;
         let mut gap_limit = snapshot.display_horizon_date;
@@ -146,13 +170,13 @@ pub(super) fn calculate(
                 } else {
                     boundary
                 };
-                let route = calendars.for_source(source).map_err(error::scheduling)?;
+                let route = calendars.for_source(source).map_err(&mut scheduling)?;
                 // Only this node's lead from the display date qualifies a gap.
                 // The ordinary horizon still includes dependencies and the fence.
                 if node_gaps.is_some() {
                     let unfenced = route
                         .forward(snapshot.display_horizon_date, 0)
-                        .map_err(error::scheduling)?;
+                        .map_err(&mut scheduling)?;
                     gap_limit = gap_limit.max(unfenced.receipt_date);
                 }
                 let order = route
@@ -161,7 +185,7 @@ pub(super) fn calculate(
                         processing,
                         policy.planning_time_fence_days,
                     )
-                    .map_err(error::scheduling)?;
+                    .map_err(&mut scheduling)?;
                 end = end.latest(Dates {
                     at_boundary_date: order.available_date,
                     after_boundary_date: start.after_boundary_date.and_then(|date| {
@@ -180,10 +204,13 @@ pub(super) fn calculate(
             };
             if days > 1 {
                 let extra = Days::new(days.saturating_sub(1).into());
-                end.at_boundary_date = end
-                    .at_boundary_date
-                    .checked_add_days(extra)
-                    .ok_or_else(error::horizon)?;
+                end.at_boundary_date =
+                    end.at_boundary_date
+                        .checked_add_days(extra)
+                        .ok_or_else(|| {
+                            *failed = Some(node.clone());
+                            error::horizon()
+                        })?;
                 end.after_boundary_date = end
                     .after_boundary_date
                     .and_then(|date| date.checked_add_days(extra));
