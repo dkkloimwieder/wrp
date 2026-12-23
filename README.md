@@ -14,11 +14,38 @@ Milestone 3 adds [production scheduling](docs/plan/wamn_sched_v0_8.md) with Post
 
 Use stable Rust with rustfmt and Clippy, Docker Compose, Bash and awk. Run the commands from the repository root in one shell.
 
+You can set two optional environment variables before you start PostgreSQL.
+A small machine needs neither variable.
+
+- `POSTGRES_SHARED_BUFFERS` sets `shared_buffers`, the memory PostgreSQL uses to cache data. The default is `128MB`.
+- `POSTGRES_MAX_WAL_SIZE` sets `max_wal_size`, a soft limit on the write-ahead log (WAL).
+  PostgreSQL records changes in this log. The default is `1GB`. The log can grow beyond this limit.
+
+For large MRP runs, you can add these example values to the local `.env` file in the repository root.
+Create the file if it does not exist.
+
+```dotenv
+POSTGRES_SHARED_BUFFERS=8GB
+POSTGRES_MAX_WAL_SIZE=16GB
+```
+
+Each later `docker compose up` needs the same values to keep these settings.
+Docker Compose reads `.env` each time. Git ignores this file.
+
+After a large run, PostgreSQL can keep log files in the `pg_wal` directory for reuse.
+They can still take up to about `max_wal_size` of disk space (16 GB in this example).
+
 The gate runs rustfmt, Clippy with warnings as errors, and all workspace tests. It starts PostgreSQL 19. If you omit `DATABASE_URL`, the gate uses the URL in [.env.example](.env.example). Each database test creates its own database.
 
 ```bash
 docker compose up -d --wait
 scripts/gate.sh
+```
+
+To see the active values, run these `SHOW` commands in the container.
+
+```bash
+docker compose exec -T postgres psql -U wamn -d wamn -c 'SHOW shared_buffers' -c 'SHOW max_wal_size'
 ```
 
 The demo creates a separate database on the same server. The seed command requires an empty item table. For another demo in the same shell, choose a fresh database name.

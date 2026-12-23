@@ -1,6 +1,12 @@
 services:
   postgres:
     image: postgres:19
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-128MB}
+      - -c
+      - max_wal_size=${POSTGRES_MAX_WAL_SIZE:-1GB}
     environment:
       POSTGRES_USER: wamn
       POSTGRES_PASSWORD: wamn
