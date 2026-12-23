@@ -1358,6 +1358,13 @@
             },
             "type": "array"
           },
+          "mrp_capacity_load": {
+            "description": "Rows for the selected run only.",
+            "items": {
+              "$ref": "#/components/schemas/mrp_capacity_load"
+            },
+            "type": "array"
+          },
           "mrp_firm_planned_order": {
             "items": {
               "$ref": "#/components/schemas/mrp_firm_planned_order"
@@ -1367,6 +1374,12 @@
           "mrp_firm_planned_order_line": {
             "items": {
               "$ref": "#/components/schemas/mrp_firm_planned_order_line"
+            },
+            "type": "array"
+          },
+          "mrp_firm_planned_order_load": {
+            "items": {
+              "$ref": "#/components/schemas/mrp_firm_planned_order_load"
             },
             "type": "array"
           },
@@ -1381,6 +1394,13 @@
             "description": "Rows for the selected run only.",
             "items": {
               "$ref": "#/components/schemas/mrp_planned_order"
+            },
+            "type": "array"
+          },
+          "mrp_planned_order_load": {
+            "description": "Rows for the selected run only.",
+            "items": {
+              "$ref": "#/components/schemas/mrp_planned_order_load"
             },
             "type": "array"
           },
@@ -1413,10 +1433,13 @@
         },
         "required": [
           "mrp_action_message",
+          "mrp_capacity_load",
           "mrp_firm_planned_order",
           "mrp_firm_planned_order_line",
+          "mrp_firm_planned_order_load",
           "mrp_pegging",
           "mrp_planned_order",
+          "mrp_planned_order_load",
           "mrp_planning_control",
           "mrp_requirement",
           "mrp_run",
@@ -6124,12 +6147,23 @@
       "import_work_center": {
         "additionalProperties": false,
         "properties": {
+          "capacity_limit_pct": {
+            "description": "Use a decimal string to preserve precision.",
+            "type": [
+              "string",
+              "number",
+              "null"
+            ]
+          },
           "name": {
             "description": "Required for a new row.",
             "type": "string"
           },
           "number": {
             "type": "string"
+          },
+          "plan_capacity": {
+            "type": "boolean"
           },
           "site_location": {
             "description": "Site number.",
@@ -7251,7 +7285,8 @@
               "cancel",
               "decrease_qty",
               "review_displaced_receipt",
-              "expiring_stock"
+              "expiring_stock",
+              "capacity_delay"
             ],
             "type": "string"
           },
@@ -7335,6 +7370,41 @@
           "suggested_date",
           "suggested_qty",
           "supply_id"
+        ],
+        "type": "object"
+      },
+      "mrp_capacity_load": {
+        "additionalProperties": false,
+        "properties": {
+          "capacity_s": {
+            "type": "integer"
+          },
+          "existing_s": {
+            "type": "integer"
+          },
+          "load_date": {
+            "format": "date",
+            "type": "string"
+          },
+          "load_s": {
+            "type": "integer"
+          },
+          "mrp_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "work_center_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "capacity_s",
+          "existing_s",
+          "load_date",
+          "load_s",
+          "mrp_run_id",
+          "work_center_id"
         ],
         "type": "object"
       },
@@ -7542,6 +7612,38 @@
         ],
         "type": "object"
       },
+      "mrp_firm_planned_order_load": {
+        "additionalProperties": false,
+        "properties": {
+          "bom_operation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "firm_planned_order_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "load_date": {
+            "format": "date",
+            "type": "string"
+          },
+          "load_s": {
+            "type": "integer"
+          },
+          "work_center_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "bom_operation_id",
+          "firm_planned_order_id",
+          "load_date",
+          "load_s",
+          "work_center_id"
+        ],
+        "type": "object"
+      },
       "mrp_pegging": {
         "additionalProperties": false,
         "properties": {
@@ -7737,6 +7839,43 @@
           "src_site_location_id",
           "trigger_type",
           "vendor_id"
+        ],
+        "type": "object"
+      },
+      "mrp_planned_order_load": {
+        "additionalProperties": false,
+        "properties": {
+          "bom_operation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "load_date": {
+            "format": "date",
+            "type": "string"
+          },
+          "load_s": {
+            "type": "integer"
+          },
+          "mrp_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "planned_order_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "work_center_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "bom_operation_id",
+          "load_date",
+          "load_s",
+          "mrp_run_id",
+          "planned_order_id",
+          "work_center_id"
         ],
         "type": "object"
       },
@@ -7961,6 +8100,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "plan_capacity": {
+            "type": "boolean"
+          },
           "simulation": {
             "type": "boolean"
           },
@@ -7999,6 +8141,7 @@
           "error_message",
           "forecast_scenario",
           "id",
+          "plan_capacity",
           "simulation",
           "snapshot_at",
           "snapshot_uri",
@@ -10543,6 +10686,13 @@
       "system_setting": {
         "additionalProperties": false,
         "properties": {
+          "capacity_limit_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "plan_capacity": {
+            "type": "boolean"
+          },
           "singleton_key": {
             "type": "boolean"
           },
@@ -10551,6 +10701,8 @@
           }
         },
         "required": [
+          "capacity_limit_pct",
+          "plan_capacity",
           "singleton_key",
           "timezone"
         ],
@@ -10932,6 +11084,13 @@
       "work_center": {
         "additionalProperties": false,
         "properties": {
+          "capacity_limit_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -10941,6 +11100,9 @@
           },
           "number": {
             "type": "string"
+          },
+          "plan_capacity": {
+            "type": "boolean"
           },
           "site_location_id": {
             "format": "uuid",
@@ -10954,9 +11116,11 @@
           }
         },
         "required": [
+          "capacity_limit_pct",
           "id",
           "name",
           "number",
+          "plan_capacity",
           "site_location_id",
           "status_id",
           "type_id"
@@ -13497,7 +13661,7 @@
       "get": {
         "parameters": [
           {
-            "description": "Only for mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message. Defaults to the authoritative run. Without one, no rows match.",
+            "description": "Only for mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message, mrp_planned_order_load, mrp_capacity_load. Defaults to the authoritative run. Without one, no rows match.",
             "in": "query",
             "name": "run",
             "schema": {
@@ -13648,12 +13812,15 @@
               "mrp_planning_control",
               "mrp_firm_planned_order",
               "mrp_firm_planned_order_line",
+              "mrp_firm_planned_order_load",
               "mrp_run",
               "mrp_planned_order",
               "mrp_supply",
               "mrp_requirement",
               "mrp_pegging",
-              "mrp_action_message"
+              "mrp_action_message",
+              "mrp_planned_order_load",
+              "mrp_capacity_load"
             ],
             "type": "string"
           }
@@ -13721,7 +13888,7 @@
                   "limit": false,
                   "offset": false,
                   "run": {
-                    "description": "Only for mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message. Defaults to the authoritative run. Without one, no rows match.",
+                    "description": "Only for mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message, mrp_planned_order_load, mrp_capacity_load. Defaults to the authoritative run. Without one, no rows match.",
                     "format": "uuid",
                     "type": "string"
                   },
@@ -13879,6 +14046,7 @@
           "site_location.number",
           "demand_pool.number"
         ],
+        "mrp_capacity_load": [],
         "mrp_firm_planned_order": [
           "item.number",
           "item.base_uom.code",
@@ -13898,6 +14066,7 @@
           "site_location.number",
           "demand_pool.number"
         ],
+        "mrp_firm_planned_order_load": [],
         "mrp_pegging": [
           "allocation_line.number",
           "requirement.item.number",
@@ -13914,6 +14083,7 @@
           "bom.number",
           "bom_revision.number"
         ],
+        "mrp_planned_order_load": [],
         "mrp_planning_control": [],
         "mrp_requirement": [
           "item.number",
@@ -13952,6 +14122,10 @@
           "site_location.number",
           "site_location.name"
         ],
+        "mrp_capacity_load": [
+          "work_center.number",
+          "work_center.name"
+        ],
         "mrp_firm_planned_order": [
           "order_type",
           "status",
@@ -13984,6 +14158,11 @@
           "site_location.number",
           "site_location.name"
         ],
+        "mrp_firm_planned_order_load": [
+          "bom_operation.number",
+          "work_center.number",
+          "work_center.name"
+        ],
         "mrp_pegging": [
           "pegging_type",
           "allocation_line.number",
@@ -14012,6 +14191,11 @@
           "converted_purchase_order.number",
           "converted_work_order.number",
           "converted_transfer_order.number"
+        ],
+        "mrp_planned_order_load": [
+          "bom_operation.number",
+          "work_center.number",
+          "work_center.name"
         ],
         "mrp_planning_control": [],
         "mrp_requirement": [
@@ -14066,6 +14250,10 @@
           "site_location.number",
           "site_location.name"
         ],
+        "mrp_capacity_load": [
+          "work_center.number",
+          "work_center.name"
+        ],
         "mrp_firm_planned_order": [
           "bom.number",
           "bom.name",
@@ -14095,6 +14283,11 @@
           "site_location.number",
           "site_location.name"
         ],
+        "mrp_firm_planned_order_load": [
+          "bom_operation.number",
+          "work_center.number",
+          "work_center.name"
+        ],
         "mrp_pegging": [
           "allocation_line.number",
           "requirement.item.number",
@@ -14122,6 +14315,11 @@
           "converted_purchase_order.number",
           "converted_work_order.number",
           "converted_transfer_order.number"
+        ],
+        "mrp_planned_order_load": [
+          "bom_operation.number",
+          "work_center.number",
+          "work_center.name"
         ],
         "mrp_requirement": [
           "bom_operation_line.number",
@@ -15599,18 +15797,21 @@
                 "mrp_planning_control",
                 "mrp_firm_planned_order",
                 "mrp_firm_planned_order_line",
+                "mrp_firm_planned_order_load",
                 "mrp_run",
                 "mrp_planned_order",
                 "mrp_supply",
                 "mrp_requirement",
                 "mrp_pegging",
-                "mrp_action_message"
+                "mrp_action_message",
+                "mrp_planned_order_load",
+                "mrp_capacity_load"
               ],
               "type": "string"
             }
           },
           {
-            "description": "Only for mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message. Defaults to the authoritative run. Without one, no rows match.",
+            "description": "Only for mrp_planned_order, mrp_supply, mrp_requirement, mrp_pegging, mrp_action_message, mrp_planned_order_load, mrp_capacity_load. Defaults to the authoritative run. Without one, no rows match.",
             "in": "query",
             "name": "run",
             "schema": {
@@ -15719,6 +15920,9 @@
                             "$ref": "#/components/schemas/mrp_firm_planned_order_line"
                           },
                           {
+                            "$ref": "#/components/schemas/mrp_firm_planned_order_load"
+                          },
+                          {
                             "$ref": "#/components/schemas/mrp_run"
                           },
                           {
@@ -15735,6 +15939,12 @@
                           },
                           {
                             "$ref": "#/components/schemas/mrp_action_message"
+                          },
+                          {
+                            "$ref": "#/components/schemas/mrp_planned_order_load"
+                          },
+                          {
+                            "$ref": "#/components/schemas/mrp_capacity_load"
                           },
                           {
                             "additionalProperties": true,
@@ -15833,6 +16043,10 @@
           "site_location.number",
           "site_location.name"
         ],
+        "mrp_capacity_load": [
+          "work_center.number",
+          "work_center.name"
+        ],
         "mrp_firm_planned_order": [
           "bom.number",
           "bom.name",
@@ -15862,6 +16076,11 @@
           "site_location.number",
           "site_location.name"
         ],
+        "mrp_firm_planned_order_load": [
+          "bom_operation.number",
+          "work_center.number",
+          "work_center.name"
+        ],
         "mrp_pegging": [
           "allocation_line.number",
           "requirement.item.number",
@@ -15889,6 +16108,11 @@
           "converted_purchase_order.number",
           "converted_work_order.number",
           "converted_transfer_order.number"
+        ],
+        "mrp_planned_order_load": [
+          "bom_operation.number",
+          "work_center.number",
+          "work_center.name"
         ],
         "mrp_requirement": [
           "bom_operation_line.number",
@@ -15937,6 +16161,10 @@
           "site_location.number",
           "site_location.name"
         ],
+        "mrp_capacity_load": [
+          "work_center.number",
+          "work_center.name"
+        ],
         "mrp_firm_planned_order": [
           "order_type",
           "status",
@@ -15969,6 +16197,11 @@
           "site_location.number",
           "site_location.name"
         ],
+        "mrp_firm_planned_order_load": [
+          "bom_operation.number",
+          "work_center.number",
+          "work_center.name"
+        ],
         "mrp_pegging": [
           "pegging_type",
           "allocation_line.number",
@@ -15997,6 +16230,11 @@
           "converted_purchase_order.number",
           "converted_work_order.number",
           "converted_transfer_order.number"
+        ],
+        "mrp_planned_order_load": [
+          "bom_operation.number",
+          "work_center.number",
+          "work_center.name"
         ],
         "mrp_planning_control": [],
         "mrp_requirement": [

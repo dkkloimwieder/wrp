@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{Days, NaiveDate};
 use mrp_core::{
-    DemandOccurrence, DemandRef, ExtKey, ItemSource, LotSizingRule, NodeKey, PlanningSnapshot,
-    SourceType, graph, schedule::CalendarIndex,
+    DemandOccurrence, DemandRef, ExtKey, ItemPlanningPolicy, ItemSource, LotSizingRule, NodeKey,
+    PlanningSnapshot, SourceType, graph, schedule::CalendarIndex,
 };
 
 use crate::{Error, error};
@@ -214,12 +214,9 @@ pub(super) fn calculate(
     Ok(latest.at_boundary_date.max(last_need))
 }
 
-// Check the final coverage and index processing days by eligible make source.
-// Forecast extraction and release warnings must use exactly the same sources.
-pub(super) fn coverage(
+pub(super) fn route_policies(
     snapshot: &PlanningSnapshot,
-    warnings: &mut Vec<String>,
-) -> BTreeMap<ExtKey, u32> {
+) -> BTreeMap<(&ExtKey, &ExtKey), &ItemPlanningPolicy> {
     let sites: BTreeSet<_> = snapshot
         .sites
         .iter()
@@ -231,12 +228,21 @@ pub(super) fn coverage(
         })
         .map(|s| &s.site_location_id)
         .collect();
-    let policies: BTreeMap<_, _> = snapshot
+    snapshot
         .policies
         .iter()
         .filter(|p| p.requires_route() && sites.contains(&p.site_location_id))
         .map(|p| ((&p.item_id, &p.site_location_id), p))
-        .collect();
+        .collect()
+}
+
+// Check the final coverage and index processing days by eligible make source.
+// Forecast extraction and release warnings must use exactly the same sources.
+pub(super) fn coverage(
+    snapshot: &PlanningSnapshot,
+    warnings: &mut Vec<String>,
+) -> BTreeMap<ExtKey, u32> {
+    let policies = route_policies(snapshot);
     let mut ends = BTreeMap::new();
     let mut estimates = BTreeMap::new();
     for source in &snapshot.sources {

@@ -121,7 +121,13 @@ pub(super) async fn load(
         out.supplies.push(supply);
     }
     if !undated.is_empty() {
-        estimate_durations(db, &undated, &mut out.supplies).await?;
+        estimate_durations(
+            db,
+            &undated,
+            &mut out.supplies,
+            out.snapshot.capacity.is_some(),
+        )
+        .await?;
     }
     Ok(pending)
 }
@@ -138,6 +144,7 @@ async fn estimate_durations(
     db: &mut PgConnection,
     undated: &BTreeMap<Uuid, usize>,
     supplies: &mut [SupplyOccurrence],
+    plan_capacity: bool,
 ) -> Result<(), Error> {
     // Keep invalid rows even when a missing rate rules out an estimate.
     // Return NULL for invalid numbers so sqlx never decodes nonfinite decimals.
@@ -168,6 +175,20 @@ async fn estimate_durations(
     .await?;
     let seconds = duration::weekly_seconds(db, rows.iter().map(|o| &o.duration)).await?;
     for operations in rows.chunk_by(|a, b| a.work_order_id == b.work_order_id) {
+        if plan_capacity
+            && operations
+                .iter()
+                .any(|op| !op.duration.has_shifts(&seconds))
+        {
+            // No legacy estimate for the job. Still reject invalid timing and units.
+            for op in operations {
+                op.duration.setup_and_rate()?;
+                if op.conversion_rate.is_none() {
+                    return Err(op.duration.invalid("incompatible operation unit"));
+                }
+            }
+            continue;
+        }
         let first = &operations[0];
         let index = undated[&first.work_order_id];
         let supply = &mut supplies[index];

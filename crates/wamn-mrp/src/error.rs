@@ -65,6 +65,8 @@ enum ErrorType {
     MissingCalendar(uuid::Uuid),
     #[error("cannot estimate duration for operation {0} at work center {1}: {2}")]
     InvalidDuration(String, uuid::Uuid, &'static str),
+    #[error("work center {0} has zero capacity for the entire week")]
+    ZeroCapacity(String),
     #[error("planning horizon is out of range")]
     Horizon,
     #[error("cannot compute planning horizon: {0}")]
@@ -224,6 +226,10 @@ pub(crate) fn invalid_duration(operation: &str, center: uuid::Uuid, reason: &'st
     capture(ErrorType::InvalidDuration(operation.into(), center, reason))
 }
 
+pub(crate) fn zero_capacity(number: &str) -> Error {
+    capture(ErrorType::ZeroCapacity(number.into()))
+}
+
 pub(crate) fn horizon() -> Error {
     capture(ErrorType::Horizon)
 }
@@ -373,6 +379,10 @@ impl Error {
     /// Returns whether an operation or its shifts prevented a duration estimate.
     pub fn is_invalid_duration(&self) -> bool {
         matches!(self.error_type, ErrorType::InvalidDuration(..))
+    }
+    /// Returns whether a limited work center has no regular capacity.
+    pub fn is_zero_capacity(&self) -> bool {
+        matches!(self.error_type, ErrorType::ZeroCapacity(_))
     }
     /// Returns whether date arithmetic, a cycle or a calendar prevented horizon calculation.
     pub fn is_invalid_horizon(&self) -> bool {

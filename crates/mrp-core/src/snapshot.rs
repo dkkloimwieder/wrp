@@ -15,6 +15,9 @@ use crate::{DemandRef, EnabledSupply, ExtKey, OrderType, PoolNodeKey, SupplyRef,
 /// All data needed to replay one planning run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanningSnapshot {
+    /// Work center time and operation rates when capacity planning is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<crate::CapacityInput>,
     /// Day zero for scheduling and overdue checks.
     pub snapshot_date: NaiveDate,
     /// Last day shown to the planner.

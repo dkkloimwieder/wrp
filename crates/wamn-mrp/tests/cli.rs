@@ -702,3 +702,17 @@ async fn new_york_conversion_preserves_today_purchase_without_reordering(
     assert_eq!(result.requirements[0].covered_on_time_qty, Decimal::TEN);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn capacity_override_is_local_to_run_or_simulation(pool: PgPool) -> Result<()> {
+    for (command, value, expected) in [("run", "on", true), ("simulate", "off", false)] {
+        let run = id(&success(&pool, &[command, "--capacity", value])?)?;
+        let used: bool = sqlx::query_scalar("SELECT plan_capacity FROM mrp_run WHERE id=$1")
+            .bind(run)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(used, expected);
+    }
+    failure(&pool, &["run", "--capacity", "yes"])?;
+    Ok(())
+}

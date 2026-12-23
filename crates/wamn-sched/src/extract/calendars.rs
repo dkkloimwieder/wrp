@@ -17,45 +17,19 @@ pub(super) async fn load(
     timezone: &str,
     end: DateTime<Utc>,
 ) -> Result<Vec<PreExpandedCalendar>, Error> {
-    // A 24-hour shift can cross two midnights when the next day is short.
-    // Resolve both wall times before rejecting windows reversed by a DST gap.
-    let rows = sqlx::query(
-        "WITH dates AS (
-             SELECT d::date AS day
-             FROM generate_series(
-                 date_trunc('day', $1::timestamptz AT TIME ZONE $3::text) - interval '2 days',
-                 date_trunc('day', $2::timestamptz AT TIME ZONE $3::text) + interval '1 day',
-                 interval '1 day') d
-         ), shifts AS (
-             SELECT w.shift_calendar_id,
-                    (day + w.start_time) AT TIME ZONE $3 AS start_at,
-                    CASE WHEN w.end_time IS NULL THEN
-                        ((day + w.start_time) AT TIME ZONE $3)
-                            + make_interval(secs => w.duration_s)
-                    ELSE (day + (w.end_time <= w.start_time)::int + w.end_time)
-                            AT TIME ZONE $3 END AS end_at
-             FROM dates JOIN shift_calendar_window w ON w.weekday = extract(isodow FROM day) - 1
-         ), windows AS (
-             SELECT shift_calendar_id, tstzrange(start_at, end_at) AS span, true AS available
-             FROM shifts WHERE start_at < end_at
-             UNION ALL
-             SELECT shift_calendar_id, tstzrange(start_at, end_at), available
-             FROM shift_calendar_exception WHERE start_at < $2 AND end_at > $1
-         ), hours AS (
-             SELECT shift_calendar_id,
-                    range_agg(span) FILTER (WHERE available)
-                    - coalesce(range_agg(span) FILTER (WHERE NOT available), '{}') AS open_intervals
-             FROM windows GROUP BY shift_calendar_id
-         )
-         SELECT c.id, lower(r) AS start_at, upper(r) AS end_at
-         FROM shift_calendar c
-         LEFT JOIN hours h ON h.shift_calendar_id = c.id
-         LEFT JOIN LATERAL unnest(h.open_intervals * tstzmultirange(tstzrange($1, $2))) r ON true
-         WHERE c.active ORDER BY c.id, lower(r), upper(r)",
-    )
+    let rows = sqlx::query(concat!(
+        "WITH bindings AS (
+            SELECT id AS station, id AS shift_calendar_id FROM shift_calendar WHERE active
+         )",
+        include_str!("../../../wamn-mrp/src/extract/shift_intervals.sql"),
+        "SELECT c.id, lower(i.span) AS start_at, upper(i.span) AS end_at
+         FROM shift_calendar c LEFT JOIN intervals i ON i.station = c.id
+         WHERE c.active ORDER BY c.id, lower(i.span), upper(i.span)"
+    ))
     .bind(clock.snapshot_at)
     .bind(end)
     .bind(timezone)
+    .bind(true)
     .fetch_all(db)
     .await?;
     let mut calendars = BTreeMap::new();

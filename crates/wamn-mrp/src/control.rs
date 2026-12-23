@@ -51,6 +51,8 @@ pub struct RunHandle {
     run_id: Uuid,
     admission_seq: i64,
     options: RunOptions,
+    // Preserve the effective setting even when extraction fails before recording metadata.
+    pub(crate) plan_capacity: Option<bool>,
     pub(crate) stage: Mutex<RunStage>,
     session: Option<PgConnection>,
 }
@@ -202,6 +204,7 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
         run_id,
         admission_seq,
         options: options.clone(),
+        plan_capacity: None,
         stage: Mutex::new(RunStage::Admitted),
         // Allow even a single-connection pool to service subsequent stages.
         session: (!simulation).then(|| conn.detach()),
@@ -291,13 +294,15 @@ pub(crate) async fn record_snapshot(
     }
     write()?;
     sqlx::query(
-        "UPDATE mrp_run SET base_firming_seq = $2, calc_horizon_date = $3, snapshot_uri = $4
+        "UPDATE mrp_run SET base_firming_seq = $2, calc_horizon_date = $3, snapshot_uri = $4,
+             plan_capacity = $5
          WHERE id = $1",
     )
     .bind(run.run_id)
     .bind(extracted.base_firming_seq)
     .bind(extracted.snapshot.calc_horizon_date)
     .bind(&run.options.snapshot_uri)
+    .bind(extracted.snapshot.capacity.is_some())
     .execute(&mut *tx)
     .await?;
     // An uncertain commit must allow neither a different snapshot nor persistence.
@@ -316,11 +321,13 @@ pub async fn fail(pool: &PgPool, run: &mut RunHandle, message: &str) -> Result<(
     let mut tx = pool.begin().await?;
     lock_running(&mut tx, run.run_id).await?;
     sqlx::query(
-        "UPDATE mrp_run SET status = 'failed', error_message = $2, completed_at = now()
+        "UPDATE mrp_run SET status = 'failed', error_message = $2, completed_at = now(),
+             plan_capacity = coalesce($3, plan_capacity)
          WHERE id = $1",
     )
     .bind(run.run_id)
     .bind(message.replace('\0', "\u{fffd}"))
+    .bind(run.plan_capacity)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

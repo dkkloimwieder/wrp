@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
 use mrp_core::{
-    BomComponentLine, BomRevisionDef, CalendarDef, ExtKey, ItemPlanningPolicy, ItemSource,
-    LotSizingRule, PlanningMethod, PlanningSnapshot, SafetyStockPolicy, SiteDef, SourceType,
+    BomComponentLine, BomRevisionDef, CalendarDef, CapacityOperation, ExtKey, ItemPlanningPolicy,
+    ItemSource, LotSizingRule, PlanningMethod, PlanningSnapshot, SafetyStockPolicy, SiteDef,
+    SourceType,
 };
 use rust_decimal::Decimal;
 use sqlx::{PgConnection, Row, postgres::PgRow};
@@ -270,7 +271,7 @@ pub(super) async fn load_routes(
     db: &mut PgConnection,
     timezone: &str,
     snapshot: &mut PlanningSnapshot,
-) -> Result<(), Error> {
+) -> Result<Vec<Uuid>, Error> {
     let start = snapshot.snapshot_date;
     let mut pending = sources(db, timezone).await?;
     let gaps = horizon::gaps(snapshot, &pending);
@@ -341,29 +342,27 @@ pub(super) async fn load_routes(
             });
     }
     snapshot.boms.retain(|r| selected.contains_key(&r.id));
-    if !selected.is_empty() {
-        load_durations(db, selected.into_values().collect(), &mut snapshot.sources).await?;
-    }
-    Ok(())
+    Ok(selected.into_values().collect())
 }
 
 #[derive(sqlx::FromRow)]
 struct Operation {
+    id: Uuid,
     bom_revision_id: Uuid,
     #[sqlx(flatten)]
     duration: duration::Operation,
 }
 
-async fn load_durations(
+pub(super) async fn load_durations(
     db: &mut PgConnection,
     revisions: Vec<Uuid>,
-    sources: &mut [ItemSource],
+    snapshot: &mut PlanningSnapshot,
 ) -> Result<(), Error> {
     // Keep invalid rows even when a missing rate rules out an estimate.
     // Return NULL for invalid numbers so sqlx never decodes nonfinite decimals.
-    let rows = sqlx::query_as::<_, Operation>(
+    let mut rows = sqlx::query_as::<_, Operation>(
         "WITH operations AS (
-             SELECT o.bom_revision_id, o.line_number, o.number, o.work_center_id,
+             SELECT o.id, o.bom_revision_id, o.line_number, o.number, o.work_center_id,
                     o.run_rate IS NOT NULL AS has_rate,
                     CASE WHEN o.run_rate > 0 AND o.run_rate < 'Infinity' THEN o.run_rate END AS rate,
                     CASE WHEN o.setup_time IS NULL THEN 0
@@ -372,7 +371,7 @@ async fn load_durations(
              FROM bom_operation o JOIN bom_operation_status s ON s.id = o.status_id
              WHERE o.bom_revision_id = ANY($1) AND s.code = 'active'
          )
-         SELECT o.bom_revision_id, o.number, o.work_center_id, c.workday_mask,
+         SELECT o.id, o.bom_revision_id, o.number, o.work_center_id, c.workday_mask,
                 o.rate, o.setup
          FROM operations o JOIN bom_revision r ON r.id = o.bom_revision_id
          JOIN location_calendar lc ON lc.site_location_id = r.site_location_id
@@ -384,6 +383,32 @@ async fn load_durations(
     .fetch_all(&mut *db)
     .await?;
     let seconds = duration::weekly_seconds(db, rows.iter().map(|o| &o.duration)).await?;
+    if let Some(input) = &mut snapshot.capacity {
+        // A resource can have working time even when the center has no
+        // regular shifts for the legacy estimate. Keep its operation rates
+        // and fall back to the source lead for the entire revision.
+        let mut fixed_lead = BTreeSet::new();
+        for op in &rows {
+            let (setup_s, run_rate) = op.duration.setup_and_rate()?;
+            if !op.duration.has_shifts(&seconds) {
+                fixed_lead.insert(op.bom_revision_id);
+            }
+            let work_center_id = key(op.duration.work_center_id);
+            if input.work_centers.contains_key(&work_center_id) {
+                input
+                    .routes
+                    .entry(key(op.bom_revision_id))
+                    .or_default()
+                    .push(CapacityOperation {
+                        bom_operation_id: key(op.id),
+                        work_center_id,
+                        setup_s,
+                        run_rate,
+                    });
+            }
+        }
+        rows.retain(|op| !fixed_lead.contains(&op.bom_revision_id));
+    }
     let mut estimates = BTreeMap::<_, (Decimal, Decimal)>::new();
     for op in rows {
         let timing = op.duration.timing(&seconds)?;
@@ -403,7 +428,7 @@ async fn load_durations(
             .and_then(|d| per_unit.checked_add(d))
             .ok_or_else(overflow)?;
     }
-    for source in sources {
+    for source in &mut snapshot.sources {
         if let Some(id) = &source.bom_revision_id
             && let Some(&(fixed, per_unit)) = estimates.get(id)
         {

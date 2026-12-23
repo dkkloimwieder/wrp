@@ -40,7 +40,7 @@ fn timestamp(
 async fn open_steps(db: &mut PgConnection, clock: Clock) -> sqlx::Result<Vec<PgRow>> {
     // Subtract in base units. Divide only the balance in millionths so
     // even a tiny remainder rounds up without rounding each completion.
-    sqlx::query(
+    sqlx::query(concat!(
         "WITH steps AS (
              SELECT w.id AS work_order_id, w.number, w.item_id, w.site_location_id, w.quantity,
                     w.required_completion_at AS due_at, w.required_completion_at::text AS raw_due,
@@ -68,35 +68,9 @@ async fn open_steps(db: &mut PgConnection, clock: Clock) -> sqlx::Result<Vec<PgR
                  WHERE e.work_order_operation_id = o.id
                    AND h.ended_at IS NULL AND e.ended_at IS NULL AND e.started_at <= $1
              )
-         ), amounts AS (
-             SELECT s.work_operation_id, a.quantity_type, a.qty, a.source
-             FROM steps s CROSS JOIN LATERAL (VALUES
-                 ('target', coalesce(s.target, s.quantity),
-                  CASE WHEN s.target IS NULL THEN s.order_unit ELSE s.unit END),
-                 ('built', s.built_quantity, s.order_unit)
-             ) AS a(quantity_type, qty, source)
-             UNION ALL
-             SELECT s.work_operation_id, 'completed', e.completed_quantity, e.uom_id
-             FROM steps s JOIN production_execution_operation e
-               ON e.work_order_operation_id = s.work_operation_id
-         ), converted AS (
-             SELECT a.work_operation_id, a.quantity_type,
-                    CASE WHEN a.quantity_type = 'completed' AND a.source IS NOT NULL
-                              AND u.uom_type_id <> s.uom_type_id THEN u.code END AS bad_execution_unit,
-                    CASE WHEN a.quantity_type <> 'completed' OR u.uom_type_id = s.uom_type_id
-                         THEN a.qty * u.conversion_rate END AS qty
-             FROM amounts a JOIN steps s USING (work_operation_id)
-             JOIN unit_of_measure u ON u.id = coalesce(a.source, s.unit)
-         ), progress AS (
-             SELECT work_operation_id,
-                    coalesce(array_agg(bad_execution_unit ORDER BY bad_execution_unit)
-                        FILTER (WHERE bad_execution_unit IS NOT NULL), '{}') AS bad_execution_units,
-                    greatest(0, max(qty) FILTER (WHERE quantity_type = 'target')
-                        - greatest(max(qty) FILTER (WHERE quantity_type = 'built'),
-                                   sum(qty) FILTER (WHERE quantity_type = 'completed'))) AS remaining
-             FROM converted GROUP BY work_operation_id
-         )
-         SELECT s.*, p.bad_execution_units,
+         )",
+        include_str!("../../../wamn-mrp/src/extract/operation_progress.sql"),
+        "SELECT s.*, p.bad_execution_units,
                 ARRAY(
                     SELECT (l.number, l.quantity_per_unit::text) FROM work_order_operation_line l
                     JOIN work_order_operation_line_type t ON t.id = l.type_id
@@ -110,8 +84,8 @@ async fn open_steps(db: &mut PgConnection, clock: Clock) -> sqlx::Result<Vec<PgR
          FROM steps s JOIN progress p USING (work_operation_id)
          JOIN unit_of_measure t ON t.id = s.unit
          CROSS JOIN LATERAL (SELECT p.remaining * 1000000 AS n) scaled
-         ORDER BY s.work_order_id, s.line_number",
-    )
+         ORDER BY s.work_order_id, s.line_number"
+    ))
     .bind(clock.snapshot_at)
     .fetch_all(db)
     .await

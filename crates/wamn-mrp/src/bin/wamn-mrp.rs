@@ -70,6 +70,9 @@ struct PlanArgs {
     /// Number of days in the display horizon.
     #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u32).range(1..))]
     horizon_days: u32,
+    /// Override the system capacity setting for this run.
+    #[arg(long, value_parser = ["on", "off"])]
+    capacity: Option<String>,
     /// Write a new snapshot document at this path.
     #[arg(long)]
     snapshot_file: Option<String>,
@@ -85,6 +88,7 @@ async fn plan(
     let options = RunOptions {
         run_type,
         extract: ExtractOptions {
+            plan_capacity: args.capacity.map(|value| value == "on"),
             display_horizon_days: args.horizon_days,
             scope_subsidiary_id: subsidiary,
             ..ExtractOptions::new(instant)

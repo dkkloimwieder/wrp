@@ -9,6 +9,7 @@
 #![cfg_attr(not(test), warn(clippy::unreachable, clippy::panic_in_result_fn))]
 
 mod calendar;
+mod capacity;
 mod error;
 #[cfg(feature = "test-util")]
 #[cfg_attr(
@@ -30,6 +31,8 @@ mod validate;
 
 #[doc(inline)]
 pub use calendar::Calendar;
+#[doc(inline)]
+pub use capacity::{CapacityDay, CapacityInput, CapacityOperation, WorkCenterCapacity};
 #[doc(inline)]
 pub use error::PlanError;
 #[doc(inline)]

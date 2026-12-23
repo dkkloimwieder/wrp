@@ -104,6 +104,7 @@ pub(crate) const MRP: &[&str] = &[
     "mrp_planning_control",
     "mrp_firm_planned_order",
     "mrp_firm_planned_order_line",
+    "mrp_firm_planned_order_load",
     "mrp_run",
 ];
 
@@ -113,6 +114,8 @@ pub(crate) const MRP_RESULTS: &[&str] = &[
     "mrp_requirement",
     "mrp_pegging",
     "mrp_action_message",
+    "mrp_planned_order_load",
+    "mrp_capacity_load",
 ];
 
 pub(crate) const SCHEDULING_INPUTS: &[&str] = &[

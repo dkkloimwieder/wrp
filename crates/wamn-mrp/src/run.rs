@@ -92,7 +92,11 @@ pub async fn run(pool: &PgPool, options: &RunOptions) -> Result<RunOutcome, Erro
 }
 
 async fn run_admitted(pool: &PgPool, handle: &mut RunHandle) -> Result<RunOutcome, Error> {
-    let extracted = extract_for_run(pool, handle).await?;
+    let mut used_capacity = None;
+    let snapshot =
+        extract::extract_snapshot(pool, &handle.options().extract, &mut used_capacity).await;
+    handle.plan_capacity = used_capacity;
+    let extracted = record_snapshot(pool, handle, snapshot?).await?;
     let result = plan(&extracted.snapshot)?;
     let counts = persist(pool, handle, &result).await?;
     let status = match handle.options().run_type {
@@ -122,9 +126,18 @@ async fn run_admitted(pool: &PgPool, handle: &mut RunHandle) -> Result<RunOutcom
 ///
 /// Propagates extraction and ledger errors. Returns a snapshot I/O error for
 /// unsupported destinations, existing files or failed writes.
+#[cfg(feature = "test-util")]
 pub async fn extract_for_run(pool: &PgPool, run: &RunHandle) -> Result<Extracted, Error> {
+    let extracted = extract(pool, &run.options().extract).await?;
+    record_snapshot(pool, run, extracted).await
+}
+
+async fn record_snapshot(
+    pool: &PgPool,
+    run: &RunHandle,
+    extracted: Extracted,
+) -> Result<Extracted, Error> {
     let options = run.options();
-    let extracted = extract(pool, &options.extract).await?;
     let mut created = None;
     let result = control::record_snapshot(pool, run, &extracted, || {
         let Some(uri) = &options.snapshot_uri else {

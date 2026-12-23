@@ -1,6 +1,7 @@
 //! Read a consistent planning snapshot from the operational catalog.
 
 mod allocations;
+mod capacity;
 mod duration;
 mod firm_planned_orders;
 mod forecasts;
@@ -27,6 +28,8 @@ use crate::{Error, error};
 /// Parameters shared by every loader in one extraction.
 #[derive(Debug, Clone)]
 pub struct ExtractOptions {
+    /// Override the system capacity setting for this extraction.
+    pub plan_capacity: Option<bool>,
     /// Caller-supplied instant defining Day 0 and allocation expiry.
     pub snapshot_at: DateTime<Utc>,
     /// Calendar days from Day 0 to the display horizon.
@@ -41,6 +44,7 @@ impl ExtractOptions {
     /// Starts a consolidated baseline run with a 180-day display horizon.
     pub fn new(snapshot_at: DateTime<Utc>) -> Self {
         Self {
+            plan_capacity: None,
             snapshot_at,
             display_horizon_days: 180,
             scope_subsidiary_id: None,
@@ -183,18 +187,29 @@ fn elapsed_days(start: NaiveDate, end: NaiveDate) -> Option<u32> {
 /// Returns an error on database failures, invalid calendars or units, an
 /// unknown timezone, or a sourcing graph with no finite planning horizon.
 pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracted, Error> {
+    extract_snapshot(pool, options, &mut None).await
+}
+
+pub(crate) async fn extract_snapshot(
+    pool: &PgPool,
+    options: &ExtractOptions,
+    used_capacity: &mut Option<bool>,
+) -> Result<Extracted, Error> {
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
-    let (base_firming_seq, common_pool, timezone): (i64, Uuid, String) = sqlx::query_as(
-        "SELECT c.last_firming_seq, p.id, s.timezone
+    let (base_firming_seq, common_pool, timezone, plan_capacity): (i64, Uuid, String, bool) =
+        sqlx::query_as(
+            "SELECT c.last_firming_seq, p.id, s.timezone, coalesce($1, s.plan_capacity)
          FROM mrp_planning_control c JOIN system_setting s USING (singleton_key)
          CROSS JOIN demand_pool p
          WHERE c.singleton_key AND p.is_default
          ORDER BY c.singleton_key, p.id",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
+        )
+        .bind(options.plan_capacity)
+        .fetch_one(&mut *tx)
+        .await?;
+    *used_capacity = Some(plan_capacity);
     let snapshot_date: NaiveDate =
         sqlx::query_scalar("SELECT ($1::timestamptz AT TIME ZONE $2::text)::date")
             .bind(options.snapshot_at)
@@ -212,6 +227,7 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
         .checked_add_days(Days::new(options.display_horizon_days.into()))
         .ok_or_else(error::horizon)?;
     let mut snapshot = PlanningSnapshot {
+        capacity: None,
         snapshot_date,
         display_horizon_date,
         calc_horizon_date: display_horizon_date,
@@ -229,11 +245,37 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
         hard_allocations: Vec::new(),
         retained_orders: Default::default(),
     };
-    master::load_routes(&mut tx, &timezone, &mut snapshot).await?;
+    let revisions = master::load_routes(&mut tx, &timezone, &mut snapshot).await?;
+    let mut warnings = Vec::new();
+    if plan_capacity {
+        snapshot.capacity = Some(
+            capacity::load(
+                &mut tx,
+                options,
+                &timezone,
+                snapshot.calc_horizon_date,
+                &mut warnings,
+            )
+            .await?,
+        );
+    }
+    if !revisions.is_empty() {
+        master::load_durations(&mut tx, revisions, &mut snapshot).await?;
+    }
+    if let Some(input) = &snapshot.capacity {
+        capacity::check(
+            &mut tx,
+            &snapshot,
+            input,
+            options.scope_subsidiary_id,
+            &mut warnings,
+        )
+        .await?;
+    }
     let mut data = Extracted {
         snapshot,
         base_firming_seq,
-        warnings: Vec::new(),
+        warnings,
     };
     let inventory = stock::load(&mut tx, options.snapshot_at, &timezone, snapshot_date).await?;
     let mut rows = Occurrences::new(&data.snapshot)?;

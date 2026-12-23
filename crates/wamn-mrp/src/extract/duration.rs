@@ -48,7 +48,7 @@ pub(super) async fn weekly_seconds<'a>(
 #[derive(sqlx::FromRow)]
 pub(super) struct Operation {
     number: String,
-    work_center_id: Uuid,
+    pub(super) work_center_id: Uuid,
     workday_mask: i16,
     rate: Option<Decimal>,
     setup: Option<Decimal>,
@@ -66,12 +66,23 @@ impl Operation {
         error::invalid_duration(&self.number, self.work_center_id, reason)
     }
 
-    pub(super) fn timing(&self, seconds: &BTreeMap<Uuid, Decimal>) -> Result<Timing, Error> {
+    pub(super) fn setup_and_rate(&self) -> Result<(Decimal, Decimal), Error> {
         // An invalid setup can be the only reason a row with a missing rate was selected.
         let setup = self
             .setup
             .ok_or_else(|| self.invalid("invalid setup_time"))?;
         let rate = self.rate.ok_or_else(|| self.invalid("invalid run_rate"))?;
+        Ok((setup, rate))
+    }
+
+    pub(super) fn has_shifts(&self, seconds: &BTreeMap<Uuid, Decimal>) -> bool {
+        seconds
+            .get(&self.work_center_id)
+            .is_some_and(|week| !week.is_zero())
+    }
+
+    pub(super) fn timing(&self, seconds: &BTreeMap<Uuid, Decimal>) -> Result<Timing, Error> {
+        let (setup, rate) = self.setup_and_rate()?;
         let &week = seconds
             .get(&self.work_center_id)
             .ok_or_else(|| self.invalid("no shift calendar"))?;
