@@ -6,9 +6,13 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use crate::{
-    ActionMessage, ActionTarget, ActionType, CompactPlanningResult, EnabledSupply, ItemSource,
-    OrderType, Pegging, PlanError, PlannedOrder, PlanningSnapshot, PoolNodeKey, SourceType,
-    SupplyOccurrence, SupplyRef, SupplyType, error, net, qty,
+    ActionMessage, ActionTarget, ActionType, CompactPlanningResult, EnabledSupply, OrderType,
+    PlanError, PlannedOrderId, PlanningSnapshot, PoolNodeKey, SourceType, SupplyOccurrence,
+    SupplyRef, SupplyType,
+    compact::{Order, Peg},
+    error, net,
+    pages::Pages,
+    qty,
     schedule::{CalendarIndex, add_gr_days, add_run_days},
 };
 
@@ -66,15 +70,16 @@ impl std::ops::Index<&SupplyRef> for Dates<'_> {
     }
 }
 
-fn peg_date(peg: &Pegging, dates: &Dates) -> Projected {
+fn peg_date(peg: &Peg, dates: &Dates) -> Projected {
     if peg.supply_uncertain {
         return Projected::Unknown;
     }
-    match peg.supply {
+    let supply = peg.supply();
+    match *supply {
         SupplyRef::AggregatedInventory(_)
         | SupplyRef::LotInventory { .. }
         | SupplyRef::HardInventory { .. } => Projected::Immediate,
-        SupplyRef::External { .. } | SupplyRef::Planned(_) => dates[&peg.supply],
+        SupplyRef::External { .. } | SupplyRef::Planned(_) => dates[&supply],
     }
 }
 
@@ -86,11 +91,11 @@ struct AssignmentIndex {
 }
 
 impl AssignmentIndex {
-    fn build(mut unassigned: Vec<Option<Decimal>>, pegs: &[Pegging]) -> Result<Self, PlanError> {
+    fn build(mut unassigned: Vec<Option<Decimal>>, pegs: &Pages<Peg>) -> Result<Self, PlanError> {
         // Count, prefix sum, then fill backwards. This preserves even interleaved
         // hard and soft assignments without reordering the public ledger.
         let mut offsets = vec![0; unassigned.len() + 1];
-        for peg in pegs {
+        for peg in pegs.iter() {
             let i = peg.requirement_id.slot();
             let Some(Some(open)) = unassigned.get_mut(i) else {
                 return Err(error::internal_invariant(format!(
@@ -141,7 +146,7 @@ struct Assignments<'a> {
 }
 
 impl Assignments<'_> {
-    fn coverage(&self, pegs: &[Pegging], dates: &Dates) -> Projected {
+    fn coverage(&self, pegs: &Pages<Peg>, dates: &Dates) -> Projected {
         if self.unassigned > Decimal::ZERO {
             return Projected::Unknown;
         }
@@ -154,8 +159,8 @@ impl Assignments<'_> {
 enum Timing<'a> {
     Existing(&'a SupplyOccurrence),
     Planned {
-        order: &'a PlannedOrder,
-        source: &'a ItemSource,
+        order: &'a Order<'a>,
+        id: PlannedOrderId,
         gr_days: u32,
     },
 }
@@ -185,13 +190,6 @@ struct Dependencies<'a> {
 }
 
 /// Index actual inputs independently of today's sourcing routes.
-#[cfg_attr(
-    not(test),
-    expect(
-        clippy::panic_in_result_fn,
-        reason = "sequential ledger IDs are assigned internally by netting"
-    )
-)]
 fn index<'a>(
     snapshot: &'a PlanningSnapshot,
     result: &'a CompactPlanningResult,
@@ -213,7 +211,6 @@ fn index<'a>(
         .iter()
         .map(|p| ((&p.item_id, &p.site_location_id), p))
         .collect();
-    let sources: BTreeMap<_, _> = snapshot.sources.iter().map(|s| (&s.id, s)).collect();
     let mut external: Vec<_> = snapshot
         .supplies
         .iter()
@@ -235,15 +232,10 @@ fn index<'a>(
     }
     let index = SupplyIndex(positions);
     for (i, order) in result.planned_orders.iter().enumerate() {
-        assert!(
-            order.id.slot() == i,
-            "planned supply {:?} must occupy order slot {i}",
-            order.id
-        );
         let policy = policies[&(&order.node.item_id, &order.node.site_location_id)];
         let timing = Timing::Planned {
             order,
-            source: sources[&order.item_source_id],
+            id: PlannedOrderId::from_slot(i),
             gr_days: policy.gr_processing_days,
         };
         supplies.push(Supply {
@@ -323,8 +315,9 @@ pub(crate) fn run(
         let margin = safety::report(floor, snapshot, &dates, &assignments, result)?;
         margins.insert(&floor.node, margin);
     }
-    for order in &mut result.planned_orders {
-        order.projected_available_date = dates[&SupplyRef::Planned(order.id)].date();
+    for i in 0..result.planned_orders.len() {
+        let key = SupplyRef::Planned(PlannedOrderId::from_slot(i));
+        result.planned_orders[i].projected_available_date = dates[&key].date();
     }
     for (position, row) in result.requirements.iter().enumerate() {
         let Some(input) = assignments.get(position) else {
@@ -396,7 +389,7 @@ fn walk<'a>(
                         .iter()
                         .flat_map(|&i| assignments.stock(i).pegs);
                     for &i in inputs.rev() {
-                        let Some(child) = index.slot(&pegs[i].supply) else {
+                        let Some(child) = index.slot(&pegs[i].supply()) else {
                             continue;
                         };
                         if visiting[child] {
@@ -497,7 +490,7 @@ impl Timing<'_> {
     ) -> Result<ActionMessage, PlanError> {
         let (target, quantity) = match self {
             Self::Existing(receipt) => (net::receipt_target(receipt)?, receipt.remaining_qty),
-            Self::Planned { order, .. } => (ActionTarget::PlannedOrder(order.id), order.quantity),
+            Self::Planned { order, id, .. } => (ActionTarget::PlannedOrder(*id), order.quantity),
         };
         Ok(ActionMessage {
             node: self.node().clone(),
@@ -518,11 +511,7 @@ impl Timing<'_> {
         calendars: &CalendarIndex<'_>,
     ) -> Result<Projected, PlanError> {
         match self {
-            Self::Planned {
-                order,
-                source,
-                gr_days,
-            } => {
+            Self::Planned { order, gr_days, .. } => {
                 let latest = inputs.map(|(_, date)| date).max();
                 if latest == Some(Projected::Unknown) {
                     return Ok(Projected::Unknown);
@@ -532,7 +521,7 @@ impl Timing<'_> {
                     return Ok(Projected::On(order.available_date));
                 };
                 let schedule = calendars
-                    .for_quantity(source, order.quantity)?
+                    .for_quantity(order.source, order.quantity)?
                     .forward(start, *gr_days)?;
                 Ok(Projected::On(
                     order.available_date.max(schedule.available_date),

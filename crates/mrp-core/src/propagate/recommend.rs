@@ -7,9 +7,9 @@ use rust_decimal::Decimal;
 
 use super::{AssignmentIndex, Dates, Projected, Timing, peg_date, safety::Margin};
 use crate::{
-    ActionMessage, ActionType, CompactPlanningResult, ExtKey, ItemSource, PeggingType, PlanError,
-    PlanningSnapshot, PoolNodeKey, SafetyStockPolicy, SourceType, SupplyOccurrence, SupplyRef,
-    SupplyType, net, qty,
+    ActionMessage, ActionType, CompactPlanningResult, ExtKey, ItemSource, PlanError,
+    PlannedOrderId, PlanningSnapshot, PoolNodeKey, SafetyStockPolicy, SourceType, SupplyOccurrence,
+    SupplyRef, SupplyType, net, qty,
     schedule::{CalendarIndex, add_gr_days, receipt_by},
 };
 
@@ -38,8 +38,8 @@ pub(super) fn run(
         pools.entry(&balance.receipt.node).or_default();
     }
     let mut delayed = BTreeSet::new();
-    for order in &result.planned_orders {
-        let Some(pool) = pools.get_mut(&order.node) else {
+    for (i, order) in result.planned_orders.iter().enumerate() {
+        let Some(pool) = pools.get_mut(order.node.as_ref()) else {
             continue;
         };
         pool.review_uncertain = true;
@@ -47,7 +47,7 @@ pub(super) fn run(
             .projected_available_date
             .is_none_or(|d| d > order.available_date)
         {
-            delayed.insert(SupplyRef::Planned(order.id));
+            delayed.insert(SupplyRef::Planned(PlannedOrderId::from_slot(i)));
         }
     }
     // Input delays can persist through firming and conversion.
@@ -82,9 +82,9 @@ pub(super) fn run(
         for &i in input.pegs {
             let peg = &result.peggings[i];
             let projected = peg_date(peg, dates);
-            if peg.pegging_type == PeggingType::Soft
+            if !peg.hard()
                 && (peg.late || projected == Projected::Unknown)
-                && delayed.contains(&peg.supply)
+                && delayed.contains(peg.supply().as_ref())
             {
                 pools
                     .entry(&row.node)
@@ -93,8 +93,10 @@ pub(super) fn run(
                     .push((projected, peg.pegged_qty));
             }
             // An alternative does not cancel advice on the assigned receipt.
-            if let (SupplyRef::External { supply_type, id }, Projected::On(available)) =
-                (&peg.supply, projected)
+            if let (
+                std::borrow::Cow::Borrowed(SupplyRef::External { supply_type, id }),
+                Projected::On(available),
+            ) = (peg.supply(), projected)
             {
                 let (need, _, reserved) = earliest.entry((*supply_type, id)).or_insert((
                     row.need_date,
@@ -102,7 +104,7 @@ pub(super) fn run(
                     Decimal::ZERO,
                 ));
                 *need = (*need).min(row.need_date);
-                if peg.pegging_type == PeggingType::Hard {
+                if peg.hard() {
                     *reserved = qty::checked_add(*reserved, peg.pegged_qty)?;
                 }
             }

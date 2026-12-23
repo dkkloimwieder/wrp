@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use chrono::NaiveDate;
 use mrp_core::{
     ActionMessage, ActionTarget, ActionType, CompactPlanningResult, DemandRef, EnabledSupply,
-    ExtKey, OrderType, PeggingType, PlannedOrderId, ReqId, RequirementView, SupplyRef, SupplyType,
-    TriggerType,
+    ExtKey, OrderType, PeggingType, PeggingView, PlannedOrderId, PlannedOrderView, ReqId,
+    RequirementView, SupplyRef, SupplyType, TriggerType,
 };
 use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
@@ -263,8 +263,8 @@ pub(crate) fn uuid(key: &ExtKey) -> Result<Uuid, Error> {
         .map_err(|_| error::invalid_result(format!("expected a UUID for external key {:?}", key.0)))
 }
 
-fn optional(key: &Option<ExtKey>) -> Result<Option<Uuid>, Error> {
-    key.as_ref().map(uuid).transpose()
+fn optional(key: Option<&ExtKey>) -> Result<Option<Uuid>, Error> {
+    key.map(uuid).transpose()
 }
 
 fn lookup<K: Ord + std::fmt::Debug, V: Clone>(map: &BTreeMap<K, V>, id: K) -> Result<V, Error> {
@@ -291,19 +291,34 @@ impl<'a> Plan<'a> {
         }
     }
 
-    fn planned_orders(&self) -> &[mrp_core::PlannedOrder] {
+    fn planned_order(&self, i: usize) -> PlannedOrderView<'_> {
         match self {
-            Self::Compact(r) => r.planned_orders(),
+            Self::Compact(r) => r.planned_order_at(i),
             #[cfg(feature = "test-util")]
-            Self::Owned(r) => &r.planned_orders,
+            Self::Owned(r) => (&r.planned_orders[i]).into(),
         }
     }
-    fn peggings(&self) -> &[mrp_core::Pegging] {
-        match self {
-            Self::Compact(r) => r.peggings(),
+
+    fn planned_orders(&self) -> impl ExactSizeIterator<Item = PlannedOrderView<'_>> {
+        let len = match self {
+            Self::Compact(r) => r.planned_orders().len(),
             #[cfg(feature = "test-util")]
-            Self::Owned(r) => &r.peggings,
-        }
+            Self::Owned(r) => r.planned_orders.len(),
+        };
+        (0..len).map(move |i| self.planned_order(i))
+    }
+
+    fn peggings(&self) -> impl ExactSizeIterator<Item = PeggingView<'_>> {
+        let len = match self {
+            Self::Compact(r) => r.peggings().len(),
+            #[cfg(feature = "test-util")]
+            Self::Owned(r) => r.peggings.len(),
+        };
+        (0..len).map(move |i| match self {
+            Self::Compact(r) => r.pegging_at(i),
+            #[cfg(feature = "test-util")]
+            Self::Owned(r) => (&r.peggings[i]).into(),
+        })
     }
     fn actions(&self) -> &[mrp_core::ActionMessage] {
         match self {
@@ -539,9 +554,12 @@ fn validate_result(
     result: &Plan<'_>,
     capacity: Option<&mrp_core::CapacityInput>,
 ) -> Result<Ids, Error> {
-    let orders = index(result.planned_orders().len(), |i| {
-        result.planned_orders()[i].id.0
-    })?;
+    // Compact order IDs are defined by their position. Only test inputs can be sparse.
+    let orders = match result {
+        Plan::Compact(r) => Index::Dense((0..r.planned_orders().len()).collect()),
+        #[cfg(feature = "test-util")]
+        Plan::Owned(r) => index(r.planned_orders.len(), |i| r.planned_orders[i].id.0)?,
+    };
     for order in result.planned_orders() {
         check_quantity("mrp_planned_order.quantity", order.quantity)?;
     }
@@ -555,10 +573,7 @@ fn validate_result(
         let mut remaining = BTreeMap::new();
         for order in result.planned_orders() {
             if order.order_type == OrderType::Work
-                && let Some(route) = order
-                    .bom_revision_id
-                    .as_ref()
-                    .and_then(|id| input.routes.get(id))
+                && let Some(route) = order.bom_revision_id.and_then(|id| input.routes.get(id))
             {
                 for op in route {
                     remaining.insert(
@@ -570,7 +585,7 @@ fn validate_result(
         }
         let mut seconds = BTreeMap::new();
         for row in result.planned_order_loads() {
-            let order = &result.planned_orders()[orders.get(row.planned_order_id.0)?];
+            let order = result.planned_order(orders.get(row.planned_order_id.0)?);
             if order.order_type != OrderType::Work
                 || row.load_date < order.release_date
                 || row.load_date >= order.receipt_date
@@ -649,7 +664,7 @@ fn validate_result(
             _ => None,
         };
         if let Some((id, expected)) = planned
-            && result.planned_orders()[orders.get(id.0)?].order_type != expected
+            && result.planned_order(orders.get(id.0)?).order_type != expected
         {
             return Err(error::invalid_result(format!(
                 "demand requires a {expected:?} order at {id:?}"
@@ -659,7 +674,7 @@ fn validate_result(
     for peg in result.peggings() {
         check_quantity("mrp_pegging.pegged_qty", peg.pegged_qty)?;
         let (SupplyRef::AggregatedInventory(node) | SupplyRef::LotInventory { node, .. }) =
-            &peg.supply
+            peg.supply.as_ref()
         else {
             continue;
         };
@@ -762,19 +777,19 @@ fn parents_first(result: &Plan<'_>) -> Result<Option<Vec<usize>>, Error> {
     Ok(Some(order))
 }
 
-fn order(r: &mrp_core::PlannedOrder, orders: &Index<Uuid>) -> Result<Order, Error> {
+fn order(r: PlannedOrderView<'_>, orders: &Index<Uuid>) -> Result<Order, Error> {
     Ok(Order {
         id: orders.get(r.id.0)?,
         item_id: uuid(&r.node.item_id)?,
         site_location_id: uuid(&r.node.site_location_id)?,
         demand_pool_id: uuid(&r.node.demand_pool_id)?,
-        item_source_id: uuid(&r.item_source_id)?,
+        item_source_id: uuid(r.item_source_id)?,
         order_type: r.order_type.code().into(),
         intercompany: r.intercompany,
-        vendor_id: optional(&r.vendor_id)?,
-        src_site_location_id: optional(&r.src_site_location_id)?,
-        bom_id: optional(&r.bom_id)?,
-        bom_revision_id: optional(&r.bom_revision_id)?,
+        vendor_id: optional(r.vendor_id)?,
+        src_site_location_id: optional(r.src_site_location_id)?,
+        bom_id: optional(r.bom_id)?,
+        bom_revision_id: optional(r.bom_revision_id)?,
         split_index: i32::try_from(r.split_index)
             .map_err(|_| error::invalid_result("split index exceeds PostgreSQL integer range"))?,
         quantity: r.quantity,
@@ -859,7 +874,7 @@ fn need(
 }
 
 fn peg(
-    r: &mrp_core::Pegging,
+    r: PeggingView<'_>,
     needs: &Index<Uuid>,
     supplies: &Supplies,
     id: Uuid,
@@ -868,7 +883,7 @@ fn peg(
         id,
         requirement_id: needs.get(r.requirement_id.0)?,
         pegging_type: r.pegging_type.code().into(),
-        allocation_line_id: optional(&r.allocation_line_id)?,
+        allocation_line_id: optional(r.allocation_line_id)?,
         supply_id: supplies.get(&r.supply)?,
         effective_avail_date: r.effective_avail_date,
         supply_uncertain: r.supply_uncertain,
@@ -974,8 +989,10 @@ pub(crate) async fn persist_in_batches(
     } = validate_result(&result, capacity)?;
     let positions = parents_first(&result)?;
 
-    let mut rows = result.planned_orders().iter().map(|r| order(r, &orders));
-    let planned_orders = Order::insert(&mut tx, run_id, &mut rows, batch_size).await?;
+    let planned_orders = {
+        let mut rows = result.planned_orders().map(|r| order(r, &orders));
+        Order::insert(&mut tx, run_id, &mut rows, batch_size).await?
+    };
     result.release(CompactPlanningResult::release_planned_orders);
 
     let mut rows = result
@@ -998,12 +1015,12 @@ pub(crate) async fn persist_in_batches(
     result.release(CompactPlanningResult::release_requirements);
     drop(positions);
     drop(orders);
-
-    let mut rows = result
-        .peggings()
-        .iter()
-        .map(|r| peg(r, &needs, &supply_ids, Uuid::now_v7()));
-    let peggings = Peg::insert(&mut tx, run_id, &mut rows, batch_size).await?;
+    let peggings = {
+        let mut rows = result
+            .peggings()
+            .map(|r| peg(r, &needs, &supply_ids, Uuid::now_v7()));
+        Peg::insert(&mut tx, run_id, &mut rows, batch_size).await?
+    };
     result.release(CompactPlanningResult::release_peggings);
     let mut rows = result
         .actions()

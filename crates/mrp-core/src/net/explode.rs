@@ -1,7 +1,5 @@
 //! Derive component and dispatch needs from new lots in creation order (section 4.3).
 
-use std::ops::Range;
-
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
@@ -19,12 +17,11 @@ use crate::{
 pub(super) fn run<'a>(
     plan: &mut PlanState<'a>,
     pool: &PoolState<'_>,
-    new_orders: Range<usize>,
     catalog: &Catalog<'a>,
     dependencies: &Dependencies,
     routes: &Routes<'_>,
 ) -> Result<(), PlanError> {
-    for order in &plan.result.planned_orders[new_orders] {
+    for order in &plan.result.planned_orders {
         // A POQ split can leave an entire lot for the floor without a peg.
         let priority = match pool.planned_order_priority.get(&order.id) {
             Some(&priority) => priority,

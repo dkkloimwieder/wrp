@@ -1,5 +1,13 @@
 //! Ordered output for persistence and streaming serialization.
 
+mod orders;
+mod pegs;
+
+pub(crate) use orders::Order;
+pub use orders::PlannedOrderView;
+pub use pegs::PeggingView;
+pub(crate) use pegs::{Peg, Supply};
+
 use std::{borrow::Cow, num::NonZeroU64, sync::Arc};
 
 use chrono::NaiveDate;
@@ -7,25 +15,37 @@ use rust_decimal::Decimal;
 use serde::{Serialize, Serializer};
 
 use crate::{
-    ActionMessage, CapacityLoad, DemandRef, EnabledSupply, ExtKey, Pegging, PlannedOrder,
-    PlannedOrderId, PlannedOrderLoad, PlanningResult, PoolNodeKey, ReqId, Requirement,
-    net::Lineage, pages::Pages,
+    ActionMessage, CapacityLoad, DemandRef, EnabledSupply, ExtKey, PlannedOrderId,
+    PlannedOrderLoad, PlanningResult, PoolNodeKey, ReqId, Requirement, net::Lineage, pages::Pages,
 };
 
-/// Ordered plan borrowing component keys from its snapshot.
+/// Ordered plan borrowing source and component keys from its snapshot.
 ///
 /// Serializes in the same order as [PlanningResult].
 #[derive(Debug, Serialize)]
 pub struct CompactPlanningResult<'a> {
-    pub(crate) planned_orders: Vec<PlannedOrder>,
+    #[serde(serialize_with = "serialize_orders")]
+    pub(crate) planned_orders: Pages<Order<'a>>,
     #[serde(serialize_with = "serialize_requirements")]
     pub(crate) requirements: Pages<Row<'a>>,
-    pub(crate) peggings: Vec<Pegging>,
+    #[serde(serialize_with = "serialize_pegs")]
+    pub(crate) peggings: Pages<Peg>,
     pub(crate) actions: Vec<ActionMessage>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) planned_order_loads: Vec<PlannedOrderLoad>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) capacity_loads: Vec<CapacityLoad>,
+}
+
+fn serialize_orders<S: Serializer>(
+    rows: &Pages<Order<'_>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(rows.iter().enumerate().map(|(i, row)| row.view(i)))
+}
+
+fn serialize_pegs<S: Serializer>(rows: &Pages<Peg>, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(rows.iter().map(Peg::view))
 }
 
 fn serialize_requirements<S: Serializer>(
@@ -37,9 +57,21 @@ fn serialize_requirements<S: Serializer>(
 
 impl CompactPlanningResult<'_> {
     /// Planned lots in ID order.
-    pub fn planned_orders(&self) -> &[PlannedOrder] {
-        &self.planned_orders
+    pub fn planned_orders(&self) -> impl ExactSizeIterator<Item = PlannedOrderView<'_>> {
+        self.planned_orders
+            .iter()
+            .enumerate()
+            .map(|(i, row)| row.view(i))
     }
+
+    /// Returns the planned order at a zero-based position.
+    ///
+    /// # Panics
+    /// Panics if the position is outside the order ledger.
+    pub fn planned_order_at(&self, position: usize) -> PlannedOrderView<'_> {
+        self.planned_orders[position].view(position)
+    }
+
     /// Original and derived needs in ID order.
     pub fn requirements(&self) -> impl ExactSizeIterator<Item = RequirementView<'_>> {
         self.requirements
@@ -55,8 +87,15 @@ impl CompactPlanningResult<'_> {
         self.requirements[position].view(position)
     }
     /// Assignments in matching order.
-    pub fn peggings(&self) -> &[Pegging] {
-        &self.peggings
+    pub fn peggings(&self) -> impl ExactSizeIterator<Item = PeggingView<'_>> {
+        self.peggings.iter().map(Peg::view)
+    }
+    /// Returns the assignment at a zero-based position.
+    ///
+    /// # Panics
+    /// Panics if the position is outside the peg ledger.
+    pub fn pegging_at(&self, position: usize) -> PeggingView<'_> {
+        self.peggings[position].view()
     }
     /// Messages in planner order.
     pub fn actions(&self) -> &[ActionMessage] {
@@ -73,7 +112,7 @@ impl CompactPlanningResult<'_> {
 
     /// Releases the planned orders after their last batch has been written.
     pub fn release_planned_orders(&mut self) {
-        self.planned_orders = Vec::new();
+        self.planned_orders = Pages::new();
     }
 
     /// Releases the planned order loads after their last batch has been written.
@@ -93,11 +132,19 @@ impl CompactPlanningResult<'_> {
 
     /// Releases the pegs after their last batch has been written.
     pub fn release_peggings(&mut self) {
-        self.peggings = Vec::new();
+        self.peggings = Pages::new();
     }
 
     /// Materializes the result returned by [crate::plan].
     pub fn into_owned(self) -> PlanningResult {
+        let mut planned_orders = Vec::with_capacity(self.planned_orders.len());
+        for (i, row) in self.planned_orders.into_rows().enumerate() {
+            planned_orders.push(row.view(i).into());
+        }
+        let mut peggings = Vec::with_capacity(self.peggings.len());
+        for row in self.peggings.into_rows() {
+            peggings.push(row.view().into());
+        }
         let mut requirements = Vec::with_capacity(self.requirements.len());
         for (i, row) in self.requirements.into_rows().enumerate() {
             let r = row.view(i);
@@ -118,9 +165,9 @@ impl CompactPlanningResult<'_> {
             });
         }
         PlanningResult {
-            planned_orders: self.planned_orders,
+            planned_orders,
             requirements,
-            peggings: self.peggings,
+            peggings,
             actions: self.actions,
             planned_order_loads: self.planned_order_loads,
             capacity_loads: self.capacity_loads,

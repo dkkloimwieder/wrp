@@ -65,6 +65,20 @@ pub fn requirement_storage(result: &crate::CompactPlanningResult<'_>) -> (usize,
     )
 }
 
+/// Returns the inline size and allocated page bytes for orders and pegs.
+pub fn order_and_peg_storage(result: &crate::CompactPlanningResult<'_>) -> [(usize, usize); 2] {
+    [
+        (
+            size_of::<crate::compact::Order>(),
+            result.planned_orders.allocated_bytes(),
+        ),
+        (
+            size_of::<crate::compact::Peg>(),
+            result.peggings.allocated_bytes(),
+        ),
+    ]
+}
+
 /// Returns Day 0 plus the signed number of calendar days.
 ///
 /// # Panics

@@ -11,7 +11,7 @@ use crate::{
     ItemSource, LotSizingRule, PlanError, PlannedOrderId, PlanningMethod, PlanningResult,
     PlanningSnapshot, PoolNodeKey, ReqId, Requirement, SafetyStockPolicy, SourceType,
     SupplyOccurrence, SupplyRef,
-    compact::Row,
+    compact::{Order, Peg, Row},
     error,
     graph::{self, SourcingGraph},
     pages::Pages,
@@ -45,8 +45,7 @@ struct PlanState<'a> {
     #[cfg(feature = "test-util")]
     cutoffs: Option<&'a mut BTreeMap<ReqId, NaiveDate>>,
     retained_orders: BTreeSet<EnabledSupply>,
-    // Only requirements are local to the active pool. The other ledgers grow
-    // in visit order across pools.
+    // Owned requirements, orders and pegs live only for the active pool.
     result: PlanningResult,
     completed: Pages<Row<'a>>,
     requirement_keys: Pages<Lineage<'a>>,
@@ -219,6 +218,9 @@ fn net_pools<'a>(
     mut plan: PlanState<'a>,
 ) -> Result<(CompactPlanningResult<'a>, ProjectionInputs<'a>), PlanError> {
     let catalog = Catalog::new(snapshot);
+    let by_id: BTreeMap<_, _> = snapshot.sources.iter().map(|s| (&s.id, s)).collect();
+    let mut planned_orders = Pages::new();
+    let mut peggings = Pages::new();
     let mut safety_floors = Vec::new();
     let mut receipts = Vec::new();
     let subsidiaries: BTreeMap<_, _> = snapshot
@@ -262,13 +264,13 @@ fn net_pools<'a>(
             soft::replenishment(snapshot, node, policy, sources, calendars, &subsidiaries)?;
         for (pool_id, mut pool) in pools {
             let requirements = plan.prepare_pool(&mut pool, policy, &pool_id)?;
-            let first_order = plan.result.planned_orders.len();
-            let common =
-                (protect_floor && pool_id == snapshot.common_pool_id).then(|| PoolNodeKey {
-                    item_id: node.item_id.clone(),
-                    site_location_id: node.site_location_id.clone(),
-                    demand_pool_id: pool_id,
-                });
+            let pool_node = std::sync::Arc::new(PoolNodeKey {
+                item_id: node.item_id.clone(),
+                site_location_id: node.site_location_id.clone(),
+                demand_pool_id: pool_id,
+            });
+            let common = (protect_floor && pool_node.demand_pool_id == snapshot.common_pool_id)
+                .then(|| (*pool_node).clone());
             if policy.requires_engineering_def {
                 hold::run(plan, &mut pool, requirements.clone(), policy.phantom)?;
             } else if policy.phantom {
@@ -298,15 +300,7 @@ fn net_pools<'a>(
                 )
                 .map_err(|e| e.at_lot_limit(node, plan.rows.limit, plan.rows.remaining))?;
                 if let Some(routes) = &routes {
-                    let new_orders = first_order..plan.result.planned_orders.len();
-                    explode::run(
-                        plan,
-                        &pool,
-                        new_orders,
-                        &catalog,
-                        &graph.nodes[node],
-                        routes,
-                    )?;
+                    explode::run(plan, &pool, &catalog, &graph.nodes[node], routes)?;
                 }
             }
             if let Some(node) = common {
@@ -340,19 +334,28 @@ fn net_pools<'a>(
                 &pool,
                 policy,
                 &plan.result.requirements[requirements],
-                &plan.result.planned_orders[first_order..],
+                &plan.result.planned_orders,
                 snapshot,
                 &mut plan.result.actions,
                 &mut receipts,
             );
             drop(pool);
-            let rows = std::mem::take(&mut plan.result.requirements);
-            if let Some(first) = rows.first() {
-                let node = std::sync::Arc::new(first.node.clone());
-                for row in rows {
-                    let key = &plan.requirement_keys[row.id.slot()];
-                    plan.completed.push(Row::new(row, node.clone(), key));
-                }
+            let mut keys = BTreeSet::new();
+            for peg in std::mem::take(&mut plan.result.peggings) {
+                peggings.push(Peg::new(peg, &mut keys));
+            }
+            for order in std::mem::take(&mut plan.result.planned_orders) {
+                let source = by_id[&order.item_source_id];
+                planned_orders.push(Order::new(
+                    order,
+                    planned_orders.len(),
+                    pool_node.clone(),
+                    source,
+                ));
+            }
+            for row in std::mem::take(&mut plan.result.requirements) {
+                let key = &plan.requirement_keys[row.id.slot()];
+                plan.completed.push(Row::new(row, pool_node.clone(), key));
             }
         }
         Ok(())
@@ -378,8 +381,8 @@ fn net_pools<'a>(
     Ok((
         CompactPlanningResult {
             requirements: plan.completed,
-            planned_orders: plan.result.planned_orders,
-            peggings: plan.result.peggings,
+            planned_orders,
+            peggings,
             actions: plan.result.actions,
             planned_order_loads: plan.result.planned_order_loads,
             capacity_loads: plan.result.capacity_loads,
@@ -427,7 +430,7 @@ impl<'a> PlanState<'a> {
                 planned_order_loads: Vec::new(),
                 capacity_loads: Vec::new(),
                 requirements: Vec::new(),
-                peggings: Vec::with_capacity(snapshot.hard_allocations.len()),
+                peggings: Vec::new(),
                 planned_orders: Vec::new(),
                 actions: Vec::new(),
             },

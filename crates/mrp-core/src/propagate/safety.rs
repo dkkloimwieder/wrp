@@ -7,8 +7,8 @@ use rust_decimal::Decimal;
 
 use super::{AssignmentIndex, Dates};
 use crate::{
-    ActionMessage, ActionTarget, ActionType, CompactPlanningResult, PeggingType, PlanError,
-    PlanningSnapshot, SafetyStockPolicy, SupplyRef, net::SafetyFloor, qty,
+    ActionMessage, ActionTarget, ActionType, CompactPlanningResult, PlanError, PlanningSnapshot,
+    SafetyStockPolicy, SupplyRef, net::SafetyFloor, qty,
 };
 
 /// Free stock above the protected quantity after each day's needs.
@@ -61,16 +61,17 @@ pub(super) fn report<'a>(
         let row = &result.requirements[position];
         for &i in assignments.stock(position).pegs {
             let peg = &result.peggings[i];
-            if peg.pegging_type == PeggingType::Hard || peg.supply_uncertain {
+            if peg.hard() || peg.supply_uncertain {
                 continue;
             }
             // Receipts admitted only for retained needs never entered free stock.
-            if matches!(peg.supply, SupplyRef::External { .. })
+            let supply = peg.supply();
+            if matches!(*supply, SupplyRef::External { .. })
                 && peg.effective_avail_date > Some(snapshot.calc_horizon_date)
             {
                 continue;
             }
-            if let Some(date) = available(&peg.supply)
+            if let Some(date) = available(&supply)
                 && date < row.need_date
             {
                 let start = changes.entry(date).or_default();

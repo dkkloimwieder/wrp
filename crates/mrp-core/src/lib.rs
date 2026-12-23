@@ -39,7 +39,7 @@ pub use capacity::{
     RemainingOperation, StoredOperation, WorkCenterCapacity,
 };
 #[doc(inline)]
-pub use compact::{CompactPlanningResult, RequirementView};
+pub use compact::{CompactPlanningResult, PeggingView, PlannedOrderView, RequirementView};
 #[doc(inline)]
 pub use error::PlanError;
 #[doc(inline)]
@@ -79,7 +79,7 @@ pub fn plan(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
     Ok(plan_compact(snapshot)?.into_owned())
 }
 
-/// Plans a snapshot for streaming persistence without materializing completed requirements.
+/// Plans a snapshot for streaming persistence without materializing the full owned result.
 ///
 /// # Errors
 /// Returns the same errors as [plan].

@@ -1052,7 +1052,9 @@ fn planned_lot_in_a_cycle_makes_mixed_customer_coverage_unknown() -> Result<(), 
 fn interleaved_assignments_keep_ledger_order_across_empty_and_phantom_rows() -> Result<(), PlanError>
 {
     use crate::{PeggingType, PlannedOrderId, ReqId};
-    let pegs = [1, 4, 1, 4, 4].map(|id| Pegging {
+    let mut pegs = crate::pages::Pages::new();
+    let mut keys = std::collections::BTreeSet::new();
+    let soft = |id| Pegging {
         requirement_id: ReqId(id),
         pegging_type: PeggingType::Soft,
         allocation_line_id: None,
@@ -1061,16 +1063,63 @@ fn interleaved_assignments_keep_ledger_order_across_empty_and_phantom_rows() -> 
         supply_uncertain: false,
         pegged_qty: 1.into(),
         late: false,
-    });
+    };
+    let hard = Pegging {
+        pegging_type: PeggingType::Hard,
+        supply: SupplyRef::HardInventory {
+            inventory_id: crate::ExtKey("stock".into()),
+        },
+        allocation_line_id: Some(crate::ExtKey("line".into())),
+        ..soft(1)
+    };
+    for _ in 0..65_534 {
+        pegs.push(crate::compact::Peg::new(soft(5), &mut keys));
+    }
+    for p in [hard.clone(), soft(4), soft(1), soft(4), soft(4)] {
+        pegs.push(crate::compact::Peg::new(p, &mut keys));
+    }
     let assignments = super::AssignmentIndex::build(
-        vec![Some(2.into()), None, Some(5.into()), Some(4.into())],
+        vec![
+            Some(2.into()),
+            None,
+            Some(5.into()),
+            Some(4.into()),
+            Some(65_534.into()),
+        ],
         &pegs,
     )?;
-    assert_eq!(assignments.stock(0).pegs, [0, 2]);
+    let [first, second] = *assignments.stock(0).pegs else {
+        unreachable!("expected both assignments across the page boundary")
+    };
+    assert_eq!(Pegging::from(pegs[first].view()), hard);
+    assert_eq!(Pegging::from(pegs[second].view()), soft(1));
     assert!(assignments.get(1).is_none());
     assert!(assignments.stock(2).pegs.is_empty());
     let last = assignments.stock(3);
-    assert_eq!(last.pegs, [1, 3, 4]);
+    assert_eq!(last.pegs, [65_535, 65_537, 65_538]);
     assert_eq!(last.unassigned, 1.into());
+    Ok(())
+}
+
+#[test]
+fn identical_split_dates_can_project_to_different_days() -> Result<(), PlanError> {
+    let mut b = SnapshotBuilder::default();
+    let parent = b.item("assembly");
+    let part = b.item("part");
+    let bom = b.bom(&parent);
+    b.make(&parent, &bom, 1);
+    b.component(&bom, &part, 1);
+    b.buy(&part, 5);
+    b.free_stock(&part, 1);
+    b.sale(&parent, 2, 2);
+    let mut snapshot = b.build();
+    snapshot.sources[0].max_order_qty = Some(1.into());
+    let result = project(&snapshot)?;
+    let [first, second, _] = result.planned_orders.as_slice() else {
+        unreachable!("expected two jobs and a purchase");
+    };
+    assert_eq!(first.available_date, second.available_date);
+    assert_eq!(first.projected_available_date, Some(day(2)));
+    assert_eq!(second.projected_available_date, Some(day(6)));
     Ok(())
 }

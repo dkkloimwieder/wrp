@@ -66,6 +66,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     })?;
     let (body, pages) = mrp_core::fixture::requirement_storage(&result);
     eprintln!("requirement body={body} bytes pages={pages} bytes");
+    for (name, (body, pages)) in ["order", "peg"]
+        .into_iter()
+        .zip(mrp_core::fixture::order_and_peg_storage(&result))
+    {
+        eprintln!("{name} body={body} bytes pages={pages} bytes");
+    }
     let counts = format!(
         "orders={} requirements={} pegs={} messages={} order_loads={} capacity_loads={}",
         result.planned_orders().len(),

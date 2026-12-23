@@ -36,7 +36,7 @@ impl<T> Pages<T> {
             .sum()
     }
 
-    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &T> {
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &T> + DoubleEndedIterator {
         (0..self.len).map(|i| &self[i])
     }
 

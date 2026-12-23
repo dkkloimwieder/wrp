@@ -47,6 +47,11 @@ pub struct PlannedOrderId(
 );
 
 impl PlannedOrderId {
+    #[expect(clippy::expect_used, reason = "only netting assigns run-local IDs")]
+    pub(crate) fn from_slot(slot: usize) -> Self {
+        Self(u64::try_from(slot).expect("order positions must fit the ID sequence") + 1)
+    }
+
     pub(crate) fn slot(self) -> usize {
         ledger_slot(self.0)
     }

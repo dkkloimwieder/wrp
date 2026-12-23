@@ -7,8 +7,11 @@ use rust_decimal::Decimal;
 
 use super::{AssignmentIndex, Assignments};
 use crate::{
-    CompactPlanningResult, Pegging, PlanError, PlanningSnapshot, ReqId, SupplyRef, compact::Row,
-    error, qty,
+    CompactPlanningResult, PlanError, PlanningSnapshot, ReqId, SupplyRef,
+    compact::{Peg, Row, Supply},
+    error,
+    pages::Pages,
+    qty,
 };
 
 /// Classify settled pegs, roll up nonstock needs, then verify both sides of the ledger.
@@ -40,7 +43,7 @@ pub(super) fn run(
 fn settle(
     row: &mut Row,
     input: Assignments<'_>,
-    pegs: &[Pegging],
+    pegs: &Pages<Peg>,
     snapshot_date: NaiveDate,
 ) -> Result<(), PlanError> {
     let mut on_time = Decimal::ZERO;
@@ -147,7 +150,7 @@ fn check_requirement(
     index: usize,
     row: &Row,
     input: Assignments<'_>,
-    pegs: &[Pegging],
+    pegs: &Pages<Peg>,
 ) -> Result<(), PlanError> {
     // Recompute from the dates independently of the late flags used to settle.
     let mut total = Decimal::ZERO;
@@ -213,18 +216,15 @@ fn check_supplies(
     // so stock outside this run's subsidiary scope never enters the arithmetic.
     let mut balances = BTreeMap::<&SupplyRef, Balance>::new();
     let mut planned = vec![Decimal::ZERO; result.planned_orders.len()];
-    for peg in &result.peggings {
-        if let SupplyRef::Planned(id) = peg.supply {
-            let Some(sum) = planned.get_mut(id.slot()) else {
-                return Err(error::internal_invariant(format!(
-                    "unknown planned supply {id:?}"
-                )));
-            };
-            *sum = qty::checked_add(*sum, peg.pegged_qty)?;
-            continue;
-        }
-        let balance = balances.entry(&peg.supply).or_default();
-        balance.pegged = qty::checked_add(balance.pegged, peg.pegged_qty)?;
+    for peg in result.peggings.iter() {
+        let sum = match &peg.supply {
+            Supply::Planned(id) => planned.get_mut(id.slot()).ok_or_else(|| {
+                error::internal_invariant(format!("unknown planned supply {id:?}"))
+            })?,
+            Supply::Other(key) => &mut balances.entry(key).or_default().pegged,
+            Supply::Reserved(pair) => &mut balances.entry(&pair.0).or_default().pegged,
+        };
+        *sum = qty::checked_add(*sum, peg.pegged_qty)?;
     }
     // Match netting's small-fractions-first order for split free stock balances.
     let mut opening: Vec<_> = snapshot.opening_stock.iter().collect();
@@ -272,11 +272,11 @@ fn check_supplies(
             )));
         }
     }
-    for (order, pegged) in result.planned_orders.iter().zip(planned) {
+    for (i, (order, pegged)) in result.planned_orders.iter().zip(planned).enumerate() {
         if pegged > order.quantity {
             return Err(error::internal_invariant(format!(
                 "supply {:?} has {pegged} pegged but only {} available",
-                SupplyRef::Planned(order.id),
+                SupplyRef::Planned(crate::PlannedOrderId::from_slot(i)),
                 order.quantity
             )));
         }
@@ -299,10 +299,8 @@ mod tests {
         snapshot.policies[0].planning_method = PlanningMethod::None;
         let (calendars, graph) = validate::prepare(&snapshot)?;
         let (mut result, inputs) = net::run(&snapshot, &graph, &calendars)?;
-        let Some(peg) = result.peggings.last_mut() else {
-            unreachable!("expected a stock peg to corrupt");
-        };
-        peg.pegged_qty = amount.into();
+        let last = result.peggings.len() - 1;
+        result.peggings[last].pegged_qty = amount.into();
         propagate::run(&snapshot, &calendars, inputs, &mut result)
     }
 
