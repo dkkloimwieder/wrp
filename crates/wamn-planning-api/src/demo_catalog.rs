@@ -1,5 +1,9 @@
 //! Fixed demo data for the import endpoint.
-use axum::Json;
+use axum::{
+    Json,
+    extract::Query,
+    http::{StatusCode, Uri},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -11,6 +15,11 @@ const UNIT: &str = "D10-EA";
 const FAMILY: &str = "D10-COUNT";
 const CALENDAR: &str = "D10-WEEK";
 const SHIFT: &str = "D10-SHIFTS";
+
+#[derive(Deserialize)]
+struct Parameters {
+    max_order_factor: Option<u32>,
+}
 
 #[derive(Deserialize)]
 struct Item {
@@ -35,7 +44,7 @@ struct Line {
 }
 
 /// Builds the import document from the embedded CSV files.
-pub(crate) fn document() -> Result<Value, csv::Error> {
+fn document(max_order_factor: u32) -> Result<Value, Error> {
     let mut tables = BTreeMap::<&str, Vec<Value>>::new();
     let mut add = |table, row| tables.entry(table).or_default().push(row);
     add(
@@ -131,7 +140,7 @@ pub(crate) fn document() -> Result<Value, csv::Error> {
     for row in
         csv::Reader::from_reader(include_str!("../demo/item.csv").as_bytes()).deserialize::<Item>()
     {
-        let item = row?;
+        let item = row.map_err(Error::from_source)?;
         let number = item.number;
         add(
             "item",
@@ -160,9 +169,13 @@ pub(crate) fn document() -> Result<Value, csv::Error> {
                 }),
             );
         }
+        let max_order_qty = item
+            .max_order_qty
+            .checked_mul(max_order_factor)
+            .ok_or_else(|| Error::from_source("Demo maximum order quantity overflow."))?;
         let mut source = json!({
             "item":number,"site_location":SITE,"lead_time_days":item.lead_time_days,
-            "max_order_qty":item.max_order_qty.to_string()
+            "max_order_qty":max_order_qty.to_string()
         });
         if let Some(vendor) = item.vendor {
             source["source_type"] = json!("buy");
@@ -190,7 +203,7 @@ pub(crate) fn document() -> Result<Value, csv::Error> {
     for row in
         csv::Reader::from_reader(include_str!("../demo/bom.csv").as_bytes()).deserialize::<Line>()
     {
-        let r = row?;
+        let r = row.map_err(Error::from_source)?;
         let op = format!("{}-OP{}", r.parent, r.operation);
         if op != previous {
             add(
@@ -222,6 +235,17 @@ pub(crate) fn document() -> Result<Value, csv::Error> {
     ))
 }
 
-pub(crate) async fn get() -> Result<Json<Value>, Error> {
-    document().map(Json).map_err(Error::from_source)
+pub(crate) async fn get(uri: Uri) -> Result<Json<Value>, Error> {
+    let invalid = || {
+        Error::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Supply max_order_factor once as a whole number from 1 to 1000.",
+        )
+    };
+    let Query(params) = Query::<Parameters>::try_from_uri(&uri).map_err(|_| invalid())?;
+    let factor = params.max_order_factor.unwrap_or(1);
+    if !(1..=1000).contains(&factor) {
+        return Err(invalid());
+    }
+    document(factor).map(Json)
 }

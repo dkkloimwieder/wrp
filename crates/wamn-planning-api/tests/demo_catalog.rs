@@ -289,6 +289,94 @@ async fn import(pool: &PgPool, body: &[u8]) -> Result<Value> {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn invalid_max_order_factors_return_422(pool: PgPool) -> Result<()> {
+    for value in [
+        "0",
+        "1001",
+        "-1",
+        "text",
+        "1.0",
+        "1.5",
+        "",
+        "1&max_order_factor=2",
+    ] {
+        let path = format!("/api/demo/catalog?max_order_factor={value}");
+        let response = common::request(&pool, "GET", &path, "", b"").await?;
+        assert_eq!(response.status, 422, "{path}");
+        assert_eq!(response.content_type, "application/json");
+        let error: Value = serde_json::from_str(&response.body)?;
+        assert_eq!(error["code"], "invalid_data");
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("max_order_factor"))
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn max_order_factor_accepts_both_bounds(pool: PgPool) -> Result<()> {
+    let catalog = common::request(&pool, "GET", "/api/demo/catalog", "", b"").await?;
+    assert_eq!(catalog.status, 200);
+    let path = "/api/demo/catalog?max_order_factor=1";
+    let one = common::request(&pool, "GET", path, "", b"").await?;
+    assert!(
+        one.body == catalog.body,
+        "Factor 1 differs from the default"
+    );
+    let path = "/api/demo/catalog?max_order_factor=1000";
+    let largest = common::request(&pool, "GET", path, "", b"").await?;
+    assert_eq!(largest.status, 200);
+    let mut expected: Value = serde_json::from_str(&catalog.body)?;
+    for source in expected["item_source"]
+        .as_array_mut()
+        .context("Missing sources")?
+    {
+        let max = source["max_order_qty"]
+            .as_str()
+            .context("Missing maximum")?
+            .parse::<u64>()?;
+        let scaled = max.checked_mul(1000).context("Maximum overflow")?;
+        source["max_order_qty"] = json!(scaled.to_string());
+    }
+    assert!(
+        largest.body == serde_json::to_string(&expected)?,
+        "Only maximums should change"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn reimport_with_max_order_factor_changes_only_source_maximums(pool: PgPool) -> Result<()> {
+    let catalog = common::request(&pool, "GET", "/api/demo/catalog", "", b"").await?;
+    let first = import(&pool, catalog.body.as_bytes()).await?;
+    assert_eq!(first["item_source"]["inserted"], 10_000);
+    const SOURCES: &str = "SELECT (to_jsonb(s) - 'max_order_qty')::text, max_order_qty FROM item_source s ORDER BY id";
+    let before: Vec<(String, Decimal)> = sqlx::query_as(SOURCES).fetch_all(&pool).await?;
+
+    let path = "/api/demo/catalog?max_order_factor=10";
+    let ten = common::request(&pool, "GET", path, "", b"").await?;
+    assert_eq!(ten.status, 200);
+    let second = import(&pool, ten.body.as_bytes()).await?;
+    for table in first.as_object().context("Missing import counts")?.keys() {
+        assert_eq!(second[table]["inserted"], 0, "{table}");
+        let updates = if table == "item_source" { 10_000 } else { 0 };
+        assert_eq!(second[table]["updated"], updates, "{table}");
+        if let Some(deleted) = second[table].get("deleted") {
+            assert_eq!(deleted, 0, "{table}");
+        }
+    }
+    let after: Vec<(String, Decimal)> = sqlx::query_as(SOURCES).fetch_all(&pool).await?;
+    assert_eq!(after.len(), before.len());
+    for ((source, max), (updated, new_max)) in before.into_iter().zip(after) {
+        assert_eq!(source, updated);
+        assert_eq!(Some(new_max), max.checked_mul(Decimal::TEN), "{source}");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn importing_twice_changes_nothing_and_mrp_plans_all_twenty_levels(
     pool: PgPool,
 ) -> Result<()> {

@@ -13024,6 +13024,19 @@
     },
     "/api/demo/catalog": {
       "get": {
+        "parameters": [
+          {
+            "description": "Multiply every make and purchase maximum order quantity by this factor. Lead times stay unchanged. Supply the parameter at most once.",
+            "in": "query",
+            "name": "max_order_factor",
+            "schema": {
+              "default": 1,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -13221,6 +13234,16 @@
               }
             },
             "description": "Success"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Request failed."
           },
           "500": {
             "content": {
