@@ -20,6 +20,7 @@ pub(super) fn expand<'a>(
     for row in &plan.result.requirements[requirements] {
         explode::components(
             &mut plan.pending,
+            &mut plan.rows,
             catalog,
             source(row.need_date)?,
             ComponentParent {

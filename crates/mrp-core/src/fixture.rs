@@ -67,6 +67,7 @@ impl Default for SnapshotBuilder {
         Self {
             sequence: 0,
             snapshot: PlanningSnapshot {
+                max_plan_rows: None,
                 capacity: None,
                 snapshot_date: day(0),
                 display_horizon_date: day(90),

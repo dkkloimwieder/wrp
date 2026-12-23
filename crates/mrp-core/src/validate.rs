@@ -24,6 +24,11 @@ pub fn validate(snapshot: &PlanningSnapshot) -> Result<(), PlanError> {
 pub(super) fn prepare(
     snapshot: &PlanningSnapshot,
 ) -> Result<(CalendarIndex<'_>, graph::SourcingGraph), PlanError> {
+    if let Some(limit) = snapshot.max_plan_rows
+        && limit < 1
+    {
+        return Err(error::invalid_snapshot("max_plan_rows", limit));
+    }
     if !(snapshot.snapshot_date..=snapshot.calc_horizon_date)
         .contains(&snapshot.display_horizon_date)
     {

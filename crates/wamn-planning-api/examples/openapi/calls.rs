@@ -704,8 +704,13 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
     saved["capacity_limit_pct"] = json!({"type":"string","description":"Decimal percentage without trailing fractional zeros."});
     let mut capacity = object(capacity, &["plan_capacity", "capacity_limit_pct"]);
     capacity["properties"]["capacity_buffer_days"] = json!({"type":["integer","null"],"minimum":0,"maximum":i32::MAX,"description":"Preferred site working days of buffer for make lots covering sales or forecasts. Omit or send null to keep the current value."});
-    paths["/api/setting/capacity"]["put"] =
-        write("Set the MRP capacity defaults.", capacity, complete(saved));
+    capacity["properties"]["max_plan_rows"] = json!({"type":["integer","null"],"format":"int64","minimum":1,"description":"Limit on planned orders plus requirements, with or without capacity planning. Null clears the limit. Omit to keep the current setting."});
+    saved["max_plan_rows"] = json!({"type":["integer","null"],"format":"int64","minimum":1});
+    paths["/api/setting/capacity"]["put"] = write(
+        "Set MRP capacity defaults and the plan row limit.",
+        capacity,
+        complete(saved),
+    );
     let timezone =
         complete(json!({"timezone":{"type":"string","description":"PostgreSQL time zone name."}}));
     paths["/api/setting/timezone"]["put"] =

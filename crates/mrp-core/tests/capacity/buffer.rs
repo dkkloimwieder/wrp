@@ -246,6 +246,24 @@ fn buffer_does_not_follow_a_sale_through_a_transfer() {
 }
 
 #[test]
+fn plan_row_limit_counts_only_the_lots_kept_after_a_buffer_retry() {
+    let mut s = shop(1, 64, 4);
+    s.sources[0].max_order_qty = Some(32.into());
+    let expected = plan(&s).unwrap();
+    // The first buffered lot leaves no room for its sibling. Retrying both
+    // without the buffer fits the four days and uses exactly three rows.
+    cap(&mut s).capacity_buffer_days = 1;
+    s.max_plan_rows = Some(3);
+    let result = plan(&s).unwrap();
+    assert_eq!(result.requirements.len(), 1);
+    assert_eq!(result.planned_orders.len(), 2);
+    assert_eq!(result, expected);
+
+    s.max_plan_rows = Some(2);
+    assert!(plan(&s).unwrap_err().is_plan_row_limit_exceeded());
+}
+
+#[test]
 fn review_split_retries_the_whole_group_before_delaying_a_lot() {
     let mut s = shop(1, 64, 4);
     s.sources[0].max_order_qty = Some(32.into());

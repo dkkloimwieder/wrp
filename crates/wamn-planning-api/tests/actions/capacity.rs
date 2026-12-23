@@ -234,3 +234,98 @@ async fn capacity_buffer_is_optional_and_reported_by_runs(pool: PgPool) -> Resul
     call(&pool, "PUT", SETTING, &serde_json::to_vec(&body)?, 422).await?;
     Ok(())
 }
+
+async fn set_rows(pool: &PgPool, capacity: bool, limit: Value, status: u16) -> Result<Value> {
+    let body = json!({"plan_capacity":capacity,"capacity_limit_pct":100,"max_plan_rows":limit});
+    call(pool, "PUT", SETTING, &serde_json::to_vec(&body)?, status).await
+}
+
+async fn check_failed_run(pool: &PgPool, published: &Value, limit: i64) -> Result<()> {
+    let error = post(pool, MRP, json!({"snapshot_at":SNAPSHOT}), 422).await?;
+    let message = error["message"].as_str().context("message")?;
+    assert!(
+        message.contains(&format!("max_plan_rows = {limit}")),
+        "{message}"
+    );
+    assert!(message.contains("shorter horizon"));
+    assert!(message.contains("less demand"));
+    assert!(message.contains("larger maximum order quantity"));
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM mrp_run ORDER BY admission_seq DESC LIMIT 1")
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(status, "failed");
+    let current = get(pool, "/api/mrp").await?;
+    assert_eq!(
+        current["mrp_planning_control"][0]["authoritative_run_id"],
+        published["run_id"]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_13_max_plan_rows_includes_every_stored_requirement(pool: PgPool) -> Result<()> {
+    catalog(&pool).await?;
+    let settings = get(&pool, "/api/catalog").await?;
+    assert_eq!(
+        settings["system_setting"][0].get("max_plan_rows"),
+        Some(&Value::Null)
+    );
+    for bad in [json!(0), json!(-1), json!(1.5)] {
+        set_rows(&pool, true, bad, 422).await?;
+    }
+    plan(&pool).await?;
+    let result = get(&pool, "/api/mrp").await?;
+    let count = i64::try_from(
+        rows(&result, "mrp_planned_order")?.len() + rows(&result, "mrp_requirement")?.len(),
+    )?;
+    for capacity in [true, false] {
+        let saved = set_rows(&pool, capacity, json!(count), 200).await?;
+        assert_eq!(saved["max_plan_rows"], count);
+        let body = json!({"plan_capacity":capacity,"capacity_limit_pct":100});
+        let kept = call(&pool, "PUT", SETTING, &serde_json::to_vec(&body)?, 200).await?;
+        assert_eq!(kept["max_plan_rows"], count);
+        let published = plan(&pool).await?;
+        assert_eq!(published["status"], "published");
+        set_rows(&pool, capacity, json!(count - 1), 200).await?;
+        check_failed_run(&pool, &published, count - 1).await?;
+        let cleared = set_rows(&pool, capacity, Value::Null, 200).await?;
+        assert_eq!(cleared.get("max_plan_rows"), Some(&Value::Null));
+        plan(&pool).await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_max_plan_rows_stops_one_split(pool: PgPool) -> Result<()> {
+    catalog(&pool).await?;
+    // The unsplit demo fits. Splitting the ten-unit transfer alone needs 20 orders.
+    let limit = 15;
+    set_rows(&pool, true, json!(limit), 200).await?;
+    let published = plan(&pool).await?;
+    assert_eq!(published["status"], "published");
+    sqlx::query("UPDATE item_source SET max_order_qty=0.5 WHERE source_type='transfer'")
+        .execute(&pool)
+        .await?;
+    check_failed_run(&pool, &published, limit).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn capacity_buffer_and_plan_limit_can_be_updated_independently(pool: PgPool) -> Result<()> {
+    let mut body = json!({"plan_capacity":true,"capacity_limit_pct":100,
+        "capacity_buffer_days":2,"max_plan_rows":15});
+    let saved = call(&pool, "PUT", SETTING, &serde_json::to_vec(&body)?, 200).await?;
+    assert_eq!(saved["capacity_buffer_days"], 2);
+    assert_eq!(saved["max_plan_rows"], 15);
+
+    body.as_object_mut()
+        .context("setting")?
+        .remove("max_plan_rows");
+    body["capacity_buffer_days"] = json!(1);
+    let kept = call(&pool, "PUT", SETTING, &serde_json::to_vec(&body)?, 200).await?;
+    assert_eq!(kept["max_plan_rows"], 15);
+    let cleared = set_rows(&pool, true, Value::Null, 200).await?;
+    assert_eq!(cleared.get("max_plan_rows"), Some(&Value::Null));
+    assert_eq!(cleared["capacity_buffer_days"], 1);
+    Ok(())
+}

@@ -42,8 +42,28 @@ struct PlanState<'a> {
     retained_orders: BTreeSet<EnabledSupply>,
     result: PlanningResult,
     requirement_keys: BTreeMap<ReqId, String>,
+    rows: PlanRows,
+}
+
+/// Reserve rows once, including dependent requirements waiting in child pools.
+#[derive(Debug)]
+struct PlanRows {
+    limit: Option<i64>,
+    remaining: usize,
     next_requirement: ReqId,
-    next_planned_order: PlannedOrderId,
+    next_order: PlannedOrderId,
+}
+
+impl PlanRows {
+    fn reserve(&mut self, count: usize) -> Result<(), PlanError> {
+        if let Some(limit) = self.limit {
+            self.remaining = self
+                .remaining
+                .checked_sub(count)
+                .ok_or_else(|| error::plan_row_limit_exceeded(limit))?;
+        }
+        Ok(())
+    }
 }
 
 /// Item and site lookups shared by netting and explosion.
@@ -256,7 +276,7 @@ fn net_pools<'a>(
                 {
                     routes
                         .reorder(plan, &mut pool, requirements.clone(), common_pool)
-                        .map_err(|e| e.at_lot_limit(node))?;
+                        .map_err(|e| e.at_lot_limit(node, plan.rows.limit, plan.rows.remaining))?;
                 }
                 let floor = common
                     .as_ref()
@@ -268,7 +288,7 @@ fn net_pools<'a>(
                     routes.as_ref(),
                     floor,
                 )
-                .map_err(|e| e.at_lot_limit(node))?;
+                .map_err(|e| e.at_lot_limit(node, plan.rows.limit, plan.rows.remaining))?;
                 if let Some(routes) = &routes {
                     let new_orders = first_order..plan.result.planned_orders.len();
                     explode::run(
@@ -350,10 +370,10 @@ fn net_pools<'a>(
 
 // Until snapshot links are resolved at the end of the run, only phantom children
 // have a parent ID. Planned order references are never valid snapshot demand keys.
-fn is_snapshot_requirement(row: &Requirement) -> bool {
-    row.parent_requirement_id.is_none()
+fn is_snapshot_requirement(demand: &DemandRef, parent: Option<ReqId>) -> bool {
+    parent.is_none()
         && !matches!(
-            row.demand,
+            demand,
             DemandRef::PlannedWorkOrder(_) | DemandRef::PlannedTransferOrder(_)
         )
 }
@@ -365,6 +385,10 @@ impl<'a> PlanState<'a> {
         calendars: &CalendarIndex<'_>,
     ) -> Result<Self, PlanError> {
         let (pending, retained_orders) = state::group(snapshot, graph, calendars)?;
+        let remaining = snapshot
+            .max_plan_rows
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(usize::MAX);
         Ok(Self {
             bookings: crate::capacity::Bookings::preload(snapshot)?,
             snapshot_date: snapshot.snapshot_date,
@@ -377,13 +401,17 @@ impl<'a> PlanState<'a> {
             result: PlanningResult {
                 planned_order_loads: Vec::new(),
                 capacity_loads: Vec::new(),
-                requirements: Vec::with_capacity(snapshot.demands.len()),
+                requirements: Vec::with_capacity(snapshot.demands.len().min(remaining)),
                 peggings: Vec::with_capacity(snapshot.hard_allocations.len()),
                 planned_orders: Vec::new(),
                 actions: Vec::new(),
             },
-            next_requirement: ReqId(1),
-            next_planned_order: PlannedOrderId(1),
+            rows: PlanRows {
+                limit: snapshot.max_plan_rows,
+                remaining,
+                next_requirement: ReqId(1),
+                next_order: PlannedOrderId(1),
+            },
         })
     }
 
@@ -428,6 +456,13 @@ impl<'a> PlanState<'a> {
         Self::prepare_demands(self.snapshot_date, self.calc_horizon_date, pool, policy)?;
         let first = self.result.requirements.len();
         for pending in pool.demands.drain(..) {
+            // Count inputs after forecast consumption and horizon filtering.
+            // Components and dispatches already reserved their rows at explosion.
+            if self.rows.limit.is_some()
+                && is_snapshot_requirement(&pending.occurrence.demand, pending.phantom_parent)
+            {
+                self.rows.reserve(1)?;
+            }
             let date = pending.occurrence.need_date;
             let quantity = pending.occurrence.quantity;
             let priority = (pending.occurrence.priority, pending.rank);
@@ -462,8 +497,8 @@ impl<'a> PlanState<'a> {
 
     fn add_requirement(&mut self, pending: state::PendingDemand) -> ReqId {
         let demand = pending.occurrence;
-        let id = self.next_requirement;
-        self.next_requirement.0 += 1;
+        let id = self.rows.next_requirement;
+        self.rows.next_requirement.0 += 1;
         self.requirement_keys.insert(id, demand.durable_key);
         self.result.requirements.push(Requirement {
             id,
@@ -498,11 +533,11 @@ impl<'a> PlanState<'a> {
             .result
             .requirements
             .iter()
-            .filter(|r| is_snapshot_requirement(r))
+            .filter(|r| is_snapshot_requirement(&r.demand, r.parent_requirement_id))
             .map(|r| (r.demand.clone(), r.id))
             .collect();
         for requirement in &mut self.result.requirements {
-            if is_snapshot_requirement(requirement)
+            if is_snapshot_requirement(&requirement.demand, requirement.parent_requirement_id)
                 && let Some(parent) = parents.get(&requirement.demand)
             {
                 requirement.parent_requirement_id = ids.get(*parent).copied();

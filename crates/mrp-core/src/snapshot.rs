@@ -15,6 +15,9 @@ use crate::{DemandRef, EnabledSupply, ExtKey, OrderType, PoolNodeKey, SupplyRef,
 /// All data needed to replay one planning run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanningSnapshot {
+    /// Maximum planned orders plus requirements, including phantom parents and children.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_plan_rows: Option<i64>,
     /// Work center time and operation rates when capacity planning is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<crate::CapacityInput>,

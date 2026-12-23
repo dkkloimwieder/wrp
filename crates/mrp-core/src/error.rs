@@ -23,8 +23,16 @@ enum ErrorType {
     Cycle(Vec<NodeKey>),
     #[error("no positive lot satisfies the constraints of source {0:?}")]
     InfeasibleLot(ExtKey),
+    #[error(
+        "plan exceeds max_plan_rows = {0} planned orders plus requirements. Use a shorter horizon, less demand or a larger maximum order quantity to make the run smaller."
+    )]
+    PlanRowLimitExceeded(i64),
     #[error("a single split would exceed the limit of {limit} lots")]
-    LotLimitExceeded { limit: usize, node: Option<NodeKey> },
+    LotLimitExceeded {
+        limit: usize,
+        count: usize,
+        node: Option<NodeKey>,
+    },
     #[error("insufficient working days in the scheduling window for calendar {0:?}")]
     CalendarExhausted(ExtKey),
     #[error("missing {field} for scheduling {id:?}")]
@@ -75,8 +83,16 @@ pub(crate) fn infeasible_lot(item_source_id: ExtKey) -> PlanError {
     capture(ErrorType::InfeasibleLot(item_source_id))
 }
 
-pub(crate) fn lot_limit_exceeded(limit: usize) -> PlanError {
-    capture(ErrorType::LotLimitExceeded { limit, node: None })
+pub(crate) fn plan_row_limit_exceeded(limit: i64) -> PlanError {
+    capture(ErrorType::PlanRowLimitExceeded(limit))
+}
+
+pub(crate) fn lot_limit_exceeded(limit: usize, count: usize) -> PlanError {
+    capture(ErrorType::LotLimitExceeded {
+        limit,
+        count,
+        node: None,
+    })
 }
 
 /// Report a calendar with too few working days in the scheduling window.
@@ -146,8 +162,20 @@ pub(crate) fn requirement_rounds_to_zero() -> PlanError {
 }
 
 impl PlanError {
-    pub(crate) fn at_lot_limit(mut self, owner: &NodeKey) -> Self {
-        if let ErrorType::LotLimitExceeded { node, .. } = &mut self.error_type {
+    pub(crate) fn at_lot_limit(
+        mut self,
+        owner: &NodeKey,
+        limit: Option<i64>,
+        remaining: usize,
+    ) -> Self {
+        if let ErrorType::LotLimitExceeded { count, node, .. } = &mut self.error_type {
+            // A failed trial spends no rows. Prefer the configured limit when
+            // the split that stopped planning also exceeds the remaining rows.
+            if let Some(limit) = limit
+                && *count > remaining
+            {
+                return plan_row_limit_exceeded(limit);
+            }
             *node = Some(owner.clone());
         }
         self
@@ -194,6 +222,11 @@ impl PlanError {
     /// Whether a source has no feasible positive lot.
     pub fn is_infeasible_lot(&self) -> bool {
         matches!(self.error_type, ErrorType::InfeasibleLot(_))
+    }
+
+    /// Whether planned orders and requirements exceeded the configured run limit.
+    pub fn is_plan_row_limit_exceeded(&self) -> bool {
+        matches!(self.error_type, ErrorType::PlanRowLimitExceeded(_))
     }
 
     /// Whether a single shortage requires more lots than the splitter allows.

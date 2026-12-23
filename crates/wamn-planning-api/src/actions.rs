@@ -107,6 +107,13 @@ pub(crate) struct Capacity {
     plan_capacity: bool,
     capacity_limit_pct: Value,
     capacity_buffer_days: Option<i32>,
+    // Preserve explicit null so callers can clear a previously configured limit.
+    #[serde(default, deserialize_with = "present")]
+    max_plan_rows: Option<Value>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(de).map(Some)
 }
 
 pub(crate) async fn capacity(
@@ -134,20 +141,34 @@ pub(crate) async fn capacity(
     if input.capacity_buffer_days.is_some_and(|days| days < 0) {
         return Err(invalid("capacity_buffer_days must be nonnegative."));
     }
-    let (saved, days): (Decimal, i32) = sqlx::query_as(
+    let rows = match &input.max_plan_rows {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_i64()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| invalid("max_plan_rows must be a positive integer or null."))?,
+        ),
+    };
+    let (saved, days, max_plan_rows): (Decimal, i32, Option<i64>) = sqlx::query_as(
         "UPDATE system_setting SET plan_capacity=$1, capacity_limit_pct=$2,
-             capacity_buffer_days=coalesce($3,capacity_buffer_days)
-         WHERE singleton_key RETURNING capacity_limit_pct, capacity_buffer_days",
+             capacity_buffer_days=coalesce($3,capacity_buffer_days),
+             max_plan_rows=CASE WHEN $4 THEN $5 ELSE max_plan_rows END
+         WHERE singleton_key RETURNING capacity_limit_pct, capacity_buffer_days, max_plan_rows",
     )
     .bind(input.plan_capacity)
     .bind(limit)
     .bind(input.capacity_buffer_days)
+    .bind(input.max_plan_rows.is_some())
+    .bind(rows)
     .fetch_one(&pool)
     .await?;
-    Ok(Json(
-        json!({"plan_capacity": input.plan_capacity, "capacity_limit_pct":saved.normalize().to_string(),
-            "capacity_buffer_days":days}),
-    ))
+    Ok(Json(json!({
+        "plan_capacity": input.plan_capacity,
+        "capacity_limit_pct": saved.normalize().to_string(),
+        "capacity_buffer_days": days,
+        "max_plan_rows": max_plan_rows,
+    })))
 }
 
 #[derive(Deserialize)]

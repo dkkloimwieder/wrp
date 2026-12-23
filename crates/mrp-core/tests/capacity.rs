@@ -570,6 +570,28 @@ fn capacity_11_cutoff_uses_all_splits() {
     assert!(plan(&s).unwrap().planned_orders.is_empty());
 }
 
+#[test]
+fn plan_row_limit_allows_a_receipt_on_the_attainable_day_after_the_horizon() {
+    let mut s = shop(1, 12, 0);
+    s.display_horizon_date = day(11);
+    s.calc_horizon_date = day(11);
+    s.calendars[0].workday_mask = 127;
+    let mut station = center(1, H);
+    station.weekly = [station.weekly[0]; 7];
+    cap(&mut s).work_centers.insert(key("W"), station);
+    let mut b = SnapshotBuilder::default();
+    let item = b.item("product");
+    let receipt = b.po(&item, 12, 12);
+    s.supplies = b.build().supplies;
+    s.max_plan_rows = Some(1);
+
+    let result = plan(&s).unwrap();
+    assert_eq!(result.requirements.len(), 1);
+    assert!(result.planned_orders.is_empty());
+    assert_eq!(result.peggings[0].supply, receipt);
+    assert_eq!(result.peggings[0].pegged_qty, Decimal::from(12));
+}
+
 fn check_component_cutoff_after_horizon(combine_days: u32) -> Result<(), mrp_core::PlanError> {
     let mut b = SnapshotBuilder::default();
     let product = b.item("product");

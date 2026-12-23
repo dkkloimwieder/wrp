@@ -10717,6 +10717,12 @@
             "description": "Decimal without trailing fractional zeros.",
             "type": "string"
           },
+          "max_plan_rows": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "plan_capacity": {
             "type": "boolean"
           },
@@ -10730,6 +10736,7 @@
         "required": [
           "capacity_buffer_days",
           "capacity_limit_pct",
+          "max_plan_rows",
           "plan_capacity",
           "singleton_key",
           "timezone"
@@ -19240,6 +19247,15 @@
                       "string"
                     ]
                   },
+                  "max_plan_rows": {
+                    "description": "Limit on planned orders plus requirements, with or without capacity planning. Null clears the limit. Omit to keep the current setting.",
+                    "format": "int64",
+                    "minimum": 1,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
                   "plan_capacity": {
                     "type": "boolean"
                   }
@@ -19270,6 +19286,14 @@
                       "description": "Decimal percentage without trailing fractional zeros.",
                       "type": "string"
                     },
+                    "max_plan_rows": {
+                      "format": "int64",
+                      "minimum": 1,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
                     "plan_capacity": {
                       "type": "boolean"
                     }
@@ -19277,6 +19301,7 @@
                   "required": [
                     "capacity_buffer_days",
                     "capacity_limit_pct",
+                    "max_plan_rows",
                     "plan_capacity"
                   ],
                   "type": "object"
@@ -19346,7 +19371,7 @@
             "description": "Request failed."
           }
         },
-        "summary": "Set the MRP capacity defaults."
+        "summary": "Set MRP capacity defaults and the plan row limit."
       }
     },
     "/api/setting/timezone": {

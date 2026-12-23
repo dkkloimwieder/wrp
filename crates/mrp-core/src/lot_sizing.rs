@@ -76,30 +76,6 @@ impl LotBounds {
             .is_none_or(|limit| quantity <= limit)
     }
 
-    /// Repeat the legal split of one fixed quantity until it covers the shortage.
-    pub(crate) fn split_fixed(
-        &self,
-        shortage: Decimal,
-        fixed: Decimal,
-    ) -> Result<Vec<Decimal>, PlanError> {
-        let mut lots = self.split(fixed)?;
-        let batch_len = lots.len();
-        let mut remaining = shortage;
-        loop {
-            // Keep the whole batch, even if its first lot covers the last units.
-            for &lot in &lots[..batch_len] {
-                if remaining <= lot {
-                    return Ok(lots);
-                }
-                remaining = checked_sub(remaining, lot)?;
-            }
-            if lots.len() + batch_len > MAX_LOTS_PER_SPLIT {
-                return Err(error::lot_limit_exceeded(MAX_LOTS_PER_SPLIT));
-            }
-            lots.extend_from_within(..batch_len);
-        }
-    }
-
     /// Splits a positive shortage into the fewest feasible lots.
     ///
     /// Section 4.1 specifies only the total for a maximum without a multiple.
@@ -112,44 +88,44 @@ impl LotBounds {
     /// Returns an [invariant error](PlanError::is_internal_invariant) for a
     /// zero or negative shortage or if lot capacity cannot cover the total.
     pub fn split(&self, shortage: Decimal) -> Result<Vec<Decimal>, PlanError> {
-        if shortage <= Decimal::ZERO {
+        self.split_fixed(shortage, shortage)
+    }
+
+    /// Repeat whole batches of the fixed quantity, including any surplus.
+    pub(crate) fn split_fixed(
+        &self,
+        shortage: Decimal,
+        fixed: Decimal,
+    ) -> Result<Vec<Decimal>, PlanError> {
+        if fixed <= Decimal::ZERO {
             return Err(error::internal_invariant(
                 "lot splitting requires a positive shortage",
             ));
         }
-
         let required = match self.multiple {
-            None => shortage,
-            Some(m) => ceil_to_multiple(shortage, m)?,
+            None => fixed,
+            Some(m) => ceil_to_multiple(fixed, m)?,
         };
-        let Some(upper) = self.upper else {
-            return Ok(vec![required.max(self.lower)]);
+        let batch_len = match self.upper {
+            Some(upper) => count_needed(fixed, upper)?,
+            None => 1,
         };
-
-        // Divide only an exact multiple. Rounding S / U directly can lose
-        // the fraction that requires one more lot.
-        let full = floor_to_multiple(shortage, upper)?;
-        // A whole lot count too large for Decimal also exceeds the split limit.
-        let limit_exceeded = || error::lot_limit_exceeded(MAX_LOTS_PER_SPLIT);
-        let count = full.checked_div(upper).ok_or_else(limit_exceeded)?;
-        let count = if full < shortage {
-            checked_add(count, Decimal::ONE)?
-        } else {
-            count
-        };
-        let lot_count = usize::try_from(count).map_err(|_| limit_exceeded())?;
-        if lot_count > MAX_LOTS_PER_SPLIT {
-            return Err(limit_exceeded());
-        }
-        let minimum = checked_mul(count, self.lower)?;
+        let minimum = checked_mul(Decimal::from(batch_len), self.lower)?;
         let total = required.max(minimum);
+        let batches = count_needed(shortage, total)?;
+        let lot_count = batch_len.saturating_mul(batches);
+        if lot_count > MAX_LOTS_PER_SPLIT {
+            return Err(error::lot_limit_exceeded(MAX_LOTS_PER_SPLIT, lot_count));
+        }
+        let Some(upper) = self.upper else {
+            return Ok(vec![total; lot_count]);
+        };
         let mut remaining = checked_sub(total, minimum)?;
         let capacity = checked_sub(upper, self.lower)?;
-
         let mut lots = Vec::new();
         lots.try_reserve_exact(lot_count)
             .map_err(|_| error::arithmetic_overflow("lot count"))?;
-        for _ in 0..lot_count {
+        for _ in 0..batch_len {
             let extra = remaining.min(capacity);
             lots.push(checked_add(self.lower, extra)?);
             remaining = checked_sub(remaining, extra)?;
@@ -159,8 +135,25 @@ impl LotBounds {
                 "lot capacity must cover the order total",
             ));
         }
+        for _ in 1..batches {
+            lots.extend_from_within(..batch_len);
+        }
         Ok(lots)
     }
+}
+
+// Divide only an exact multiple. Rounding the quotient directly can lose
+// the fraction that requires another lot. Unrepresentable counts exceed both guards.
+fn count_needed(quantity: Decimal, capacity: Decimal) -> Result<usize, PlanError> {
+    if quantity <= capacity {
+        return Ok(1);
+    }
+    let full = floor_to_multiple(quantity, capacity)?;
+    let count = full
+        .checked_div(capacity)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(usize::MAX);
+    Ok(count.saturating_add(usize::from(full < quantity)))
 }
 
 #[cfg(test)]

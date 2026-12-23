@@ -6,7 +6,7 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use super::{
-    Catalog, PlanState,
+    Catalog, PlanRows, PlanState,
     soft::Routes,
     state::{DemandRank, PendingDemand, PendingNodes, PoolState, Priority},
 };
@@ -37,6 +37,7 @@ pub(super) fn run(
             OrderType::Work => {
                 components(
                     &mut plan.pending,
+                    &mut plan.rows,
                     catalog,
                     routes.source(&order.item_source_id),
                     ComponentParent {
@@ -56,6 +57,7 @@ pub(super) fn run(
                     .external_sources
                     .contains(&order.item_source_id)
                 {
+                    plan.rows.reserve(1)?;
                     dispatch(&mut plan.pending, order, key, priority)?;
                 }
             }
@@ -80,6 +82,7 @@ pub(super) struct ComponentParent<'a> {
 /// Expand one BOM level using the selected revision, conversion rates and child pool policies.
 pub(super) fn components(
     pending: &mut PendingNodes<'_>,
+    rows: &mut PlanRows,
     catalog: &Catalog<'_>,
     source: &ItemSource,
     parent: ComponentParent<'_>,
@@ -93,7 +96,9 @@ pub(super) fn components(
             source.id
         )));
     };
-    for line in &catalog.components[revision] {
+    let lines = &catalog.components[revision];
+    rows.reserve(lines.len())?;
+    for line in lines {
         let child = catalog.policies[&(&line.component_item_id, site)];
         let pool = if child.pool_isolated {
             &parent.node.demand_pool_id

@@ -716,3 +716,16 @@ async fn capacity_override_is_local_to_run_or_simulation(pool: PgPool) -> Result
     failure(&pool, &["run", "--capacity", "yes"])?;
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn max_plan_rows_can_be_set_and_cleared(pool: PgPool) -> Result<()> {
+    success(&pool, SEED)?;
+    failure(&pool, &["set-max-plan-rows", "0"])?;
+    success(&pool, &["set-max-plan-rows", "1"])?;
+    let error = failure(&pool, RUN)?;
+    assert!(error.contains("max_plan_rows = 1"), "{error}");
+    assert!(error.contains("shorter horizon, less demand or a larger maximum order quantity"));
+    success(&pool, &["set-max-plan-rows", "none"])?;
+    success(&pool, RUN)?;
+    Ok(())
+}

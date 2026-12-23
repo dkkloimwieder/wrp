@@ -7,7 +7,7 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use super::{
-    PlanState,
+    PlanRows, PlanState,
     state::{DemandRank, PoolState, SupplyBalance},
 };
 use crate::{
@@ -397,7 +397,7 @@ pub(super) fn run(
         if !need.open.is_zero()
             && let Some(routes) = routes
         {
-            let first = plan.next_planned_order;
+            let first = plan.rows.next_order;
             routes.plan_lots(
                 Trigger {
                     node: &requirement.node,
@@ -412,7 +412,7 @@ pub(super) fn run(
                     counted: 0,
                 },
                 pool,
-                &mut plan.next_planned_order,
+                &mut plan.rows,
                 &mut result.planned_orders,
                 &mut plan.bookings,
                 &mut result.planned_order_loads,
@@ -509,7 +509,7 @@ impl Routes<'_> {
             return Ok(());
         }
 
-        let first_lot = plan.next_planned_order;
+        let first_lot = plan.rows.next_order;
         let result = &mut plan.result;
         let before = result.planned_orders.len();
         let day = result.requirements[rows.start].need_date;
@@ -527,7 +527,7 @@ impl Routes<'_> {
                 counted: 0,
             },
             pool,
-            &mut plan.next_planned_order,
+            &mut plan.rows,
             &mut result.planned_orders,
             &mut plan.bookings,
             &mut result.planned_order_loads,
@@ -912,7 +912,7 @@ impl Routes<'_> {
                 counted: 0,
             },
             pool,
-            &mut plan.next_planned_order,
+            &mut plan.rows,
             &mut plan.result.planned_orders,
             &mut plan.bookings,
             &mut plan.result.planned_order_loads,
@@ -999,7 +999,7 @@ impl Routes<'_> {
                 counted,
             },
             pool,
-            &mut plan.next_planned_order,
+            &mut plan.rows,
             &mut plan.result.planned_orders,
             &mut plan.bookings,
             &mut plan.result.planned_order_loads,
@@ -1150,13 +1150,16 @@ impl Routes<'_> {
         &self,
         trigger: Trigger<'_>,
         pool: &mut PoolState<'_>,
-        next: &mut PlannedOrderId,
+        rows: &mut PlanRows,
         orders: &mut Vec<PlannedOrder>,
         booked: &mut Bookings,
         loads: &mut Vec<crate::PlannedOrderLoad>,
     ) -> Result<(), PlanError> {
         // A fence can move the release past expiry without changing the source.
         let (source, lots) = self.on(&trigger, pool, booked)?;
+        // The selected trial already sized the split. Reserve its exact count
+        // once, before creating orders, supplies or bookings.
+        rows.reserve(lots.len())?;
         let intercompany = self.by_id[&source.id].intercompany;
         let order_type = match source.source_type {
             SourceType::Buy => OrderType::Purchase,
@@ -1164,8 +1167,8 @@ impl Routes<'_> {
             SourceType::Transfer => OrderType::Transfer,
         };
         for (split_index, (quantity, schedule, placement)) in (1..).zip(lots) {
-            let id = *next;
-            next.0 += 1;
+            let id = rows.next_order;
+            rows.next_order.0 += 1;
             let order = PlannedOrder {
                 id,
                 node: trigger.node.clone(),

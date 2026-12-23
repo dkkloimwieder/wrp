@@ -28,6 +28,8 @@ enum Command {
     Migrate,
     /// Set the database planning timezone using a PostgreSQL timezone name.
     SetTimezone { name: String },
+    /// Limit planned orders plus requirements. Pass "none" to clear the limit.
+    SetMaxPlanRows { limit: String },
     /// Load a two-site example into a migrated database with no items.
     SeedDemo {
         /// First planning day (YYYY-MM-DD, defaults to today in UTC).
@@ -138,6 +140,24 @@ async fn main() -> Result<()> {
         Command::SetTimezone { name } => {
             wamn_mrp::set_planning_timezone(&pool, &name).await?;
             println!("Planning timezone  {name}");
+        }
+        Command::SetMaxPlanRows { limit } => {
+            let rows = if limit == "none" {
+                None
+            } else {
+                Some(
+                    limit
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|&n| n >= 1)
+                        .context("Use a positive integer or none for max_plan_rows")?,
+                )
+            };
+            sqlx::query("UPDATE system_setting SET max_plan_rows=$1 WHERE singleton_key")
+                .bind(rows)
+                .execute(&pool)
+                .await?;
+            println!("Maximum plan rows  {limit}");
         }
         Command::Run(args) => plan(&pool, args, RunType::Authoritative, None).await?,
         Command::Simulate {
