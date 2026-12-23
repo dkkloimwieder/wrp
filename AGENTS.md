@@ -185,6 +185,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0004_wamn_sched.sql` creates the scheduling tables for resources, runs and results. It protects the output of finished runs.
 - `migrations/0005_combine_days.sql` adds `combine_days` to the planning policy.
 - `migrations/0006_plan_capacity.sql` adds capacity settings, the run switch, daily load tables and the `capacity_delay` message.
+- `migrations/0007_capacity_buffer.sql` adds `capacity_buffer_days` and `max_plan_rows` to `system_setting`.
 
 ### Scheduling milestone 3
 

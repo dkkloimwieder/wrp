@@ -58,6 +58,7 @@ The command reads `DATABASE_URL` or accepts `--database-url`. A snapshot capture
 
 - `migrate` applies pending database migrations (schema changes).
 - `set-timezone NAME` checks the name against `pg_timezone_names` and writes `system_setting.timezone` for MRP and scheduling. The command fails during an authoritative MRP run.
+- `set-max-plan-rows LIMIT` sets the [row limit for MRP runs](#limit-the-size-of-an-mrp-run). Use `none` to remove it.
 - `seed-demo` loads two sites and their orders. Use `--snapshot-date` to choose the first planning
   day.
 - `run` plans all sites and attempts to publish the result.
@@ -102,6 +103,25 @@ Existing orders can exceed this limit. MRP adds no work to a full day.
 `system_setting.capacity_limit_pct` defaults to 90. Each work center uses that limit unless you import its own `capacity_limit_pct`.
 Set `work_center.plan_capacity` to `false` for unlimited capacity there. Each lot still uses at most one station at a time.
 Follow [Compare two schedules](#compare-two-schedules) to set capacity through the API and generate both summaries from the same demand.
+
+### Limit the size of an MRP run
+
+`system_setting.max_plan_rows` limits the total number of planned orders plus requirements in one run.
+It applies with capacity on or off. Use a positive whole number. The default is empty, so there is no limit.
+An unlimited run can use all available memory and stop the service.
+Allow 5 GB of memory for each million planned orders.
+If two runs overlap, allow enough memory for both.
+
+For example, this command limits each run to 10 million rows.
+
+```bash
+wamn-mrp set-max-plan-rows 10000000
+```
+
+To remove the limit, use `wamn-mrp set-max-plan-rows none`.
+If a plan exceeds the limit, MRP stops during planning and keeps the published plan.
+The command reports the limit. The API returns HTTP 422 with the same message.
+To reduce the row count, shorten the horizon, reduce demand or increase the maximum order quantity.
 
 ### Read the demo
 
@@ -244,15 +264,16 @@ The 120-day sales window starts on July 4, 180 days after the January 5 snapshot
 The catalog gives each of ten work centers three resources. Use a fresh database because import keeps resources from earlier catalogs.
 The catalog sets a maximum quantity for each work order and purchase order.
 MRP splits larger quantities into separate orders. Several orders can start on the same day.
-A maximum build fits in two weekday shifts, from 06:00 to 14:00 and from 14:00 to 22:00.
+At the default factor of 1, a maximum build lot fills at most two weekday shifts, from 06:00 to 14:00 and from 14:00 to 22:00.
 The generator adds setup and run time across all operations.
 It rounds capacity down to a whole number below 10, a multiple of 5 from 10 to 99 or a multiple of 50 from 100 up.
 The reference lot has 100 units for a shared assembly and 10 for any other build.
 The generator caps this lot at the maximum. Each reference lot takes one working day.
 
-For each purchased part, the generator finds the largest quantity that one maximum order of a direct parent uses.
+At factor 1, the generator finds the largest quantity of each purchased part that one maximum order of a direct parent uses.
 It multiplies that quantity by ten and rounds up to a multiple of 100. The minimum is 500 units and the maximum is 5,000.
 The six-day dampener suppresses advice to move split purchases later within a seven-day order period.
+For large demand, [choose the maximum order quantities](#choose-maximum-order-quantities-for-large-demand) before the catalog import.
 
 Each item's sales span starts `min_days` calendar days after `start_date` plus `days_per_level` days per BOM level (both default to zero).
 Set `horizon_days` on the MRP run to cover the later sales and forecasts.
@@ -300,17 +321,43 @@ curl -fsS "$api/scheduling" |
   jq '.sched_operation_schedule | group_by(.status) | map({status: .[0].status, count: length})'
 ```
 
+### Choose maximum order quantities for large demand
+
+`GET /api/demo/catalog` accepts `max_order_factor` once as a whole number from 1 to 1,000.
+The default is 1. An invalid or repeated value gives HTTP 422.
+To multiply the maximum quantities for all work orders and purchase orders by ten, replace the catalog import in the demo with this command.
+
+```bash
+curl -fsS "$api/demo/catalog?max_order_factor=10" | curl -fsS --json @- "$api/import" | jq '.item'
+```
+
+If you import the catalog again with another factor, only the maximum order quantities change.
+For large demand, start at 1 and choose the smallest factor that keeps the order count manageable.
+A larger factor can give fewer orders, but a larger build lot can take more working days.
+MRP uses the lead times stored in the catalog to extend the calculation horizon.
+The factor does not change those lead times, so the horizon can be too short for a large lot.
+
 ### Compare two schedules
 
 Use `PUT /api/setting/capacity` to change the system defaults. The API accepts percentages from 1 through 100 and returns HTTP 422 outside that range.
-This optional call enables capacity for subsequent MRP runs.
+With capacity on, `capacity_buffer_days` lets MRP finish work early on new make lots that cover sales or forecasts.
+Use a whole number of site working days. The default and minimum are zero.
+For example, a site works Monday through Friday. For a Monday receipt with a one-day buffer, MRP tries to finish on Thursday.
+If the hours do not fit, MRP reduces the buffer before it searches forward.
+To enable capacity and request one buffer day, use this optional call.
 
 ```bash
-curl -fsS -X PUT --json '{"plan_capacity":true,"capacity_limit_pct":90}' "$api/setting/capacity" | jq
+curl -fsS -X PUT --json '{"plan_capacity":true,"capacity_limit_pct":90,"capacity_buffer_days":1}' "$api/setting/capacity" | jq
 ```
 
+The same call accepts `"max_plan_rows":10000000` to set the row limit or `"max_plan_rows":null` to remove it.
+If you omit either optional field, MRP keeps its value. If you send `null` for the buffer, MRP keeps the current buffer.
+To turn the buffer off, set it to zero.
+The settings response includes both values.
+
 For one run, send `"plan_capacity":true` or `"plan_capacity":false` to `POST /api/mrp/run`.
-Omit the field to use the system setting. The response includes the effective switch.
+Omit the field to use the system setting. The response includes the effective switch and `capacity_buffer_days`.
+With capacity off, the run reports `null` for the buffer.
 
 Use `api` and `run` from the [catalog demo](#plan-and-schedule-10000-items) after the two imports.
 For the comparison, keep the default 90% limit at all ten work centers. Skip the optional settings call.
@@ -468,6 +515,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0004](migrations/0004_wamn_sched.sql) creates the scheduling tables for resources, runs and results. It protects the output of finished runs.
 - [0005](migrations/0005_combine_days.sql) adds `combine_days` to `item_planning_policy`. The default is one day.
 - [0006](migrations/0006_plan_capacity.sql) adds capacity settings, the run switch, daily load tables and the `capacity_delay` message.
+- [0007](migrations/0007_capacity_buffer.sql) adds `capacity_buffer_days` and `max_plan_rows` to `system_setting`.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.
@@ -567,7 +615,9 @@ The timezone command requests the same advisory lock in shared mode. Simulations
   With capacity on, extraction also keeps open work orders and transfers awaiting dispatch beyond the horizon, including firm planned production and transfer orders.
   It follows their open inputs, dispatches and supplying orders even when a later sale reserves all the output.
 - Future inputs. Under default 9, retained needs can use dependable receipts beyond the calculation horizon through their need date.
-  Groups can use the remaining eligible receipts through the running cutoff. With capacity on, the reorder position also counts distant dependable receipts.
+  Groups can use the remaining eligible receipts through the running cutoff.
+  With capacity on, FOQ needs and L4L or POQ needs with `combine_days = 0` can use them through their own cutoffs.
+  The reorder position also counts distant dependable receipts with capacity on.
 - Transfers. The source calendar controls dispatch, transit uses elapsed days and the destination calendar controls receipt. A zero-day transfer needs a shared working day within the 366-day search limit.
 - Transfer demand. Only units awaiting dispatch need origin stock, in the same pool on the dispatch date. A transfer from outside a simulation scope needs no local origin supply.
 - Scheduling. The engine works backward from the target date through destination processing and lead time. A required order start before Day 0 triggers `past_due_release` and forward scheduling from the first permitted release day.
@@ -686,6 +736,7 @@ Rows 30 to 57 cover receipt advice, 58 to 85 cover lot stock and 86 to 118 cover
 Rows 119 to 140 cover source priority and 141 to 155 cover lot sizing and replenishment.
 Rows 156 to 167 cover horizon extraction and 168 to 170 cover forecast consumption.
 Rows 171 to 189 cover grouped needs and receipts. Rows 190 to 227 cover capacity and schedule summaries.
+Rows 228 to 243 cover the buffer, separate needs, large runs and the demo catalog.
 Tests for the first 29 scenarios use `row_NN_` names.
 Each cell names one representative test in [mrp-core](crates/mrp-core/tests/) or [wamn-mrp](crates/wamn-mrp/tests/). A dash means that crate has no named test for the row.
 
@@ -953,7 +1004,7 @@ The MRP document or an explicit user decision sets these rules.
 | 6c | Combined needs | MRP groups L4L and POQ shortages for `combine_days` calendar days. The database defaults to 1. Old snapshots use 0. For values above 1, set `reschedule_out_dampener_days` to `combine_days - 1`. | quantities, dates, coverage |
 | 7 | Source interval | Both effective and expiration dates count. Sources can overlap. In a gap, use the last earlier day with a valid source in the calculation period. If none came earlier, use the first later day with a valid source. | quantities, dates, coverage |
 | 8 | Phantom rows | Each phantom keeps an intermediate requirement without pegs. Its children inherit demand and supply links, its leaves determine coverage and risk, and firming freezes only the leaves. | coverage, firm planned orders |
-| 9 | Planned order surplus | Planned order surplus stays available from its attainable date, even beyond the cutoff. Hard allocations from demand inside the horizon retain work order inputs and transfer dispatches. With capacity on, extraction also retains these needs for committed orders beyond the horizon. Planned orders that supply these needs retain their inputs too. Each retained need takes eligible receipts beyond the horizon before free stock or other ordinary supply. Only dependable free receipts available by the need date qualify. Eligible receipts include purchase receipts, firm planned purchase orders and goods in transit. For work orders and transfers awaiting dispatch, the snapshot must include all open inputs and list the supplying order in `snapshot.retained_orders`. This also applies to firm planned production and transfer orders. The planner requires the entry even when the order has no open inputs. Work order input lines, firm planned order lines and dispatch requirements at the origin site become retained needs. Apply the same rule to those needs at each level. Groups can use remaining eligible receipts through the running cutoff. Separate needs exclude them. With capacity on, safety stock uses the later of the running cutoff and the attainable refill date for distant receipts. With capacity off, only the running cutoff applies to distant receipts. With capacity on, the reorder position counts dependable receipts beyond the horizon. | quantities, dates, coverage |
+| 9 | Planned order surplus | Planned order surplus stays available from its attainable date, even beyond the cutoff. Hard allocations from demand inside the horizon retain work order inputs and transfer dispatches. With capacity on, extraction also retains these needs for committed orders beyond the horizon. Planned orders that supply these needs retain their inputs too. Each retained need takes eligible receipts beyond the horizon before free stock or other ordinary supply. Only dependable free receipts available by the need date qualify. Eligible receipts include purchase receipts, firm planned purchase orders and goods in transit. For work orders and transfers awaiting dispatch, the snapshot must include all open inputs and list the supplying order in `snapshot.retained_orders`. This also applies to firm planned production and transfer orders. The planner requires the entry even when the order has no open inputs. Work order input lines, firm planned order lines and dispatch requirements at the origin site become retained needs. Apply the same rule to those needs at each level. Groups can use remaining eligible receipts through the running cutoff. Only with capacity on can separate MRP needs use these remaining receipts through their own cutoffs. With capacity on, safety stock uses the later of the running cutoff and the attainable refill date for distant receipts. With capacity off, safety stock uses only the running cutoff for distant receipts. With capacity on, the reorder position counts dependable receipts beyond the horizon. | quantities, dates, coverage |
 | 10 | Distant receipts | Extraction retains open receipts beyond the calculation horizon. A late peg can prompt date advice. Unused balances receive no excess, cancellation or quantity advice. | dates, coverage |
 | 11 | Uncertain balances | If the pool generates planned orders or leaves demand unassigned, unused uncertain supply gets `review_displaced_receipt`. Otherwise report excess with `excess_within_horizon`. Never recommend `cancel` or `decrease_qty` for an uncertain balance. | none |
 | 12 | Engineering and reservations | Blocked allocations remain uncovered and trigger `blocked_allocation`. Only unassigned demand enters `engineering_hold`, so uncertain hard assignments receive no duplicate hold. | coverage, allocation |

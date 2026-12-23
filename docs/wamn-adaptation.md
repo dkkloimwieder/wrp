@@ -79,6 +79,14 @@ The catalog lacks both capacity columns on `work_center`. Add them to the WAMN m
 | `mrp_run` | Records the effective switch. Older runs default to false. | No column. |
 
 Require a nonnull switch on each table and a nonnull system limit. Accept limits from 1 through 100 inclusive.
+
+Keep both columns from [migration 0007](../migrations/0007_capacity_buffer.sql) on the single row in `system_setting`.
+
+| Column | PostgreSQL type and default | Use in MRP |
+| --- | --- | --- |
+| `capacity_buffer_days` | `integer NOT NULL DEFAULT 0` | Accept zero or more site working days. With capacity on, copy the value to `CapacityInput.capacity_buffer_days` for new make lots that cover sales or forecasts. |
+| `max_plan_rows` | `bigint`, default `NULL` | Accept a positive limit on planned orders plus requirements. Null means no limit. Copy the value to `PlanningSnapshot.max_plan_rows` on every run. |
+
 With capacity off, keep the weekly lead time estimate and skip the following capacity reads and checks.
 
 With capacity on, MRP reads three scheduling tables from migration 0004 in its extraction transaction.
@@ -334,7 +342,9 @@ The planner cannot recover rows that the caller omits.
   The planner requires this entry even for an order with no open inputs.
   Include verified distant receipts even at nodes without retained needs. After the ordinary queue,
   groups can use their remaining free units through the running cutoff. Apply the safety stock rule above to refills.
-  Separate needs exclude them. With capacity on, the reorder position includes all dependable unreserved receipts beyond the horizon.
+  With capacity on, separate MRP needs can use the remaining units through their individual cutoffs.
+  Count all on-time supply before setting each cutoff. With capacity off, separate needs skip these remaining units.
+  With capacity on, the reorder position includes all dependable unreserved receipts beyond the horizon.
 
 ## Preserve output and quantities
 
