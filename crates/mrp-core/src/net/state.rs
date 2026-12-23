@@ -75,6 +75,8 @@ pub(super) struct PoolState<'a> {
     pub(super) future_inputs: BTreeSet<ReqId>,
     /// Latest receipt date accepted by a shortage group in this pool.
     pub(super) running_cutoff: Option<NaiveDate>,
+    /// Latest distant receipt counted toward safety stock, for projection only.
+    pub(super) refill_receipt_date: Option<NaiveDate>,
     /// Verified receipts after the calculation horizon.
     pub(super) beyond_horizon: VecDeque<SupplyRef>,
 }
@@ -154,7 +156,9 @@ impl<'a> PoolState<'a> {
         self.beyond_horizon
             .iter()
             .map(|key| (key, &self.supplies[key]))
-            .take_while(|(_, balance)| balance.netting_date <= self.running_cutoff)
+            .take_while(|(_, balance)| {
+                balance.netting_date <= self.running_cutoff.max(self.refill_receipt_date)
+            })
     }
 
     pub(super) fn sort_demands(&mut self) {

@@ -266,6 +266,7 @@ impl Reservations<'_> {
             .collect();
         let mut orders = BTreeMap::new();
         let mut candidates = BTreeMap::<_, Vec<_>>::new();
+        let mut pending = Vec::new();
         for row in &snapshot.supplies {
             let Some(order) = row.dependent_order() else {
                 continue;
@@ -288,29 +289,32 @@ impl Reservations<'_> {
                 && row
                     .fixed_receipt_date
                     .is_some_and(|d| d >= snapshot.snapshot_date)
-                && supplies
+                && row.remaining_qty > Decimal::ZERO
+            {
+                // Follow committed production and transfers like hard matches.
+                // Planned descendants can need them after extraction.
+                if snapshot.capacity.is_some() {
+                    pending.push(order.clone());
+                } else if supplies
                     .balances
                     .get(&id)
                     .is_some_and(|(_, free)| *free > Decimal::ZERO)
-            {
-                if groups.contains(&(&row.node.item_id, &row.node.site_location_id))
-                    && !missing.contains(&order)
                 {
-                    required.insert(order.clone());
+                    if groups.contains(&(&row.node.item_id, &row.node.site_location_id))
+                        && !missing.contains(&order)
+                    {
+                        required.insert(order.clone());
+                    }
+                    candidates
+                        .entry(row.node.clone())
+                        .or_default()
+                        .push((date, order.clone()));
                 }
-                candidates
-                    .entry(row.node.clone())
-                    .or_default()
-                    .push((date, order.clone()));
             }
             orders.insert(id, order);
         }
         let supplying_order = |lock: &HardAllocation| orders.get(&lock.supply).cloned();
-        let mut pending: Vec<_> = snapshot
-            .hard_allocations
-            .iter()
-            .filter_map(supplying_order)
-            .collect();
+        pending.extend(snapshot.hard_allocations.iter().filter_map(supplying_order));
         if pending.is_empty() {
             return required;
         }

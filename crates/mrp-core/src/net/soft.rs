@@ -847,47 +847,56 @@ impl Routes<'_> {
         let mut gap = policy.safety_stock_qty;
         let mut counted = 0;
         let mut refill_day = None;
-        for key in &pool.queue {
-            let balance = &pool.supplies[key];
-            if balance.netting_date > Some(day) {
-                if refill_day.is_none() {
-                    refill_day = Some(self.attainable_day(
-                        TriggerType::SafetyStockRefill,
-                        day,
-                        gap,
-                        &plan.bookings,
-                    )?);
-                }
-                if balance.netting_date > refill_day.max(pool.running_cutoff) {
+        // A pending refill in the ordinary queue can be late even when
+        // distant receipts are already available. Reduce the trial quantity
+        // by those receipts first, without counting them in the POQ skip.
+        let on_time = if self.snapshot.capacity.is_some() && day > plan.calc_horizon_date {
+            pool.beyond_horizon
+                .partition_point(|key| pool.supplies[key].netting_date <= Some(day))
+        } else {
+            0
+        };
+        for (queue, distant) in [
+            (pool.beyond_horizon.range(..on_time), true),
+            (pool.queue.iter(), false),
+            (pool.beyond_horizon.range(on_time..), true),
+        ] {
+            for key in queue {
+                let balance = &pool.supplies[key];
+                if distant
+                    && self.snapshot.capacity.is_none()
+                    && balance.netting_date > pool.running_cutoff
+                {
                     break;
                 }
+                if balance.netting_date > Some(day) {
+                    if refill_day.is_none() {
+                        refill_day = Some(self.attainable_day(
+                            TriggerType::SafetyStockRefill,
+                            day,
+                            gap,
+                            &plan.bookings,
+                        )?);
+                    }
+                    if balance.netting_date > refill_day.max(pool.running_cutoff) {
+                        // A planned lot can arrive later than a distant receipt.
+                        break;
+                    }
+                }
+                if distant {
+                    pool.refill_receipt_date = pool.refill_receipt_date.max(balance.netting_date);
+                } else {
+                    counted += 1;
+                }
+                // Skip expired stock in both the refill and the POQ lookahead.
+                if balance.last_usable_date.is_some_and(|last| last < day) {
+                    continue;
+                }
+                if balance.remaining_qty >= gap {
+                    return Ok(());
+                }
+                gap = qty::checked_sub(gap, balance.remaining_qty)?;
             }
-            counted += 1;
-            // Skip expired stock in both the refill and the POQ lookahead.
-            if balance.last_usable_date.is_some_and(|last| last < day) {
-                continue;
-            }
-            if balance.remaining_qty >= gap {
-                return Ok(());
-            }
-            gap = qty::checked_sub(gap, balance.remaining_qty)?;
-        }
-        // A pending refill can arrive later than the first distant receipt.
-        // Only the ordinary queue contributes to the POQ skip count.
-        for (_, balance) in pool.distant_floor_supply() {
-            // POQ needs the cutoff before the first late receipt reduces the gap.
-            if refill_day.is_none() && balance.netting_date > Some(day) {
-                refill_day = Some(self.attainable_day(
-                    TriggerType::SafetyStockRefill,
-                    day,
-                    gap,
-                    &plan.bookings,
-                )?);
-            }
-            if balance.remaining_qty >= gap {
-                return Ok(());
-            }
-            gap = qty::checked_sub(gap, balance.remaining_qty)?;
         }
         self.plan_lots(
             Trigger {
