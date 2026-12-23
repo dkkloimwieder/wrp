@@ -1,4 +1,5 @@
 //! Rebuild the fixed demo files with cargo run -p wamn-planning-api --example make_demo_catalog.
+//! The CSV files describe items and operations. `src/demo_catalog.rs` adds the resources for each work center.
 use anyhow::{Context, Result};
 use rust_decimal::Decimal;
 use std::fmt::Write;

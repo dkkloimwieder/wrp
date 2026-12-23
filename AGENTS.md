@@ -173,6 +173,7 @@ All sites share one planning timezone. During an authoritative run, `set-timezon
 The repository separates planning, database access, and migrations.
 
 - `crates/mrp-core/` is the pure planning library. It has no database, no network, no clock, and no async code.
+- `crates/mrp-core/src/capacity.rs` and its submodules reserve existing hours and place make lots by work center and day when capacity planning is on.
 - `crates/wamn-mrp/` is the Postgres layer and the `wamn-mrp` command.
 - `crates/sched-core/` schedules operations and verifies results in memory.
 - `crates/wamn-sched/` reads scheduling inputs, stores results and provides the `wamn-sched` command.
@@ -183,6 +184,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0003_sched_base_standin.sql` adds the base catalog stand-ins for employees, equipment and production executions.
 - `migrations/0004_wamn_sched.sql` creates the scheduling tables for resources, runs and results. It protects the output of finished runs.
 - `migrations/0005_combine_days.sql` adds `combine_days` to the planning policy.
+- `migrations/0006_plan_capacity.sql` adds capacity settings, the run switch, daily load tables and the `capacity_delay` message.
 
 ### Scheduling milestone 3
 

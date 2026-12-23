@@ -34,15 +34,23 @@ Build in-memory PlanningSnapshot     -> Result<PlanningResult,            Assign
   Firming and conversion each assign new IDs, so ties follow the creation time of the new orders.
   If lots are firmed or converted out of planning sequence, ties can change once at firming and again at conversion.
 
-### What an Authoritative Run Promises (Infinite Capacity)
+### What an Authoritative Run Promises
+
+Capacity planning limits the hours that new production lots can use at each work center each day.
+It defaults to off. With capacity off, MRP assumes infinite capacity and produces the same plan as before.
+It skips capacity data and checks. Older snapshots without `capacity` also use this rule.
+With capacity on, MRP reserves hours for existing orders first and plans new lots in one pass from parents to components.
+An earlier release moves component needs earlier. The scheduler assigns specific resources and times.
+
 1. **Need:** How much is needed, by whom, in which `demand_pool`, and on which date?
 2. **Coverage:** How much is covered on time vs. late by hard allocations, existing supply, firm
    planned orders, or new planned orders—and how much remains uncovered (unassigned or assigned to
    uncertain supply)?
 3. **Risk Propagation:** Which shortages or late components put a parent assembly or customer order at risk, and what is its **projected full coverage date** under current supply assignments?
-4. **Regeneration Continuity:** When a planner firms a planned order and freezes its lines, converts
-   it to an operational order, posts a partial receipt/consumption, and reruns MRP, every quantity
-   reconciles with zero duplicate supply or lost component demand.
+4. **Regeneration continuity.** Firm the order, freeze its lines and convert it.
+   After partial progress, the next run counts the remaining output and inputs.
+   Section 4.3 describes when a change in receipt eligibility can trigger another order.
+5. **Daily load.** With capacity on, which lots miss their dates because other work uses the available hours?
 
 ---
 
@@ -119,8 +127,21 @@ Build in-memory PlanningSnapshot     -> Result<PlanningResult,            Assign
 
 Migration 0001 supplies the core shift calendars, `work_center_shift_calendar` and `system_setting`.
 The single row in `system_setting` sets the time zone for all sites. It defaults to `UTC`.
+Migration 0006 adds the capacity switch and load limit, the percentage of open time that MRP can book.
+`ExtractOptions.plan_capacity` overrides the system switch for one run. With `None`, read the system switch.
+When the run uses capacity, a work center with `plan_capacity = false` has unlimited hours for competing lots.
+A null work center limit uses the system percentage.
 
 ```sql
+ALTER TABLE system_setting
+    ADD COLUMN plan_capacity boolean NOT NULL DEFAULT false,
+    ADD COLUMN capacity_limit_pct numeric NOT NULL DEFAULT 90
+        CHECK (capacity_limit_pct BETWEEN 1 AND 100);
+
+ALTER TABLE work_center
+    ADD COLUMN plan_capacity boolean NOT NULL DEFAULT true,
+    ADD COLUMN capacity_limit_pct numeric CHECK (capacity_limit_pct BETWEEN 1 AND 100);
+
 CREATE TABLE calendar (
     id                uuid PRIMARY KEY,
     code              text NOT NULL UNIQUE,
@@ -326,6 +347,15 @@ CREATE TABLE mrp_firm_planned_order_line (
 );
 CREATE INDEX mrp_firm_planned_order_line_node_idx
     ON mrp_firm_planned_order_line (item_id, site_location_id, demand_pool_id, need_date);
+
+CREATE TABLE mrp_firm_planned_order_load (
+    firm_planned_order_id uuid NOT NULL REFERENCES mrp_firm_planned_order(id) ON DELETE CASCADE,
+    bom_operation_id      uuid NOT NULL REFERENCES bom_operation(id),
+    work_center_id        uuid NOT NULL REFERENCES work_center(id),
+    load_date             date NOT NULL,
+    load_s                bigint NOT NULL CHECK (load_s > 0),
+    PRIMARY KEY (firm_planned_order_id, bom_operation_id, load_date)
+);
 ```
 
 ### 3.3 Immutable Run & Output Ledger (`audit_log.retention = "none"`, write-once after publication)
@@ -353,6 +383,7 @@ CREATE TABLE mrp_run (
     calc_horizon_date     date NOT NULL,
     forecast_scenario     text NOT NULL DEFAULT 'baseline',
     simulation            boolean NOT NULL DEFAULT false,
+    plan_capacity         boolean NOT NULL DEFAULT false,  -- effective run setting
     started_at            timestamptz NOT NULL DEFAULT now(),
     completed_at          timestamptz,
     error_message         text,
@@ -537,7 +568,7 @@ CREATE TABLE mrp_action_message (
                           'blocked_allocation', 'dependency_cycle',
                           'reschedule_in', 'reschedule_out',
                           'excess_within_horizon', 'cancel', 'decrease_qty',
-                          'review_displaced_receipt', 'expiring_stock'
+                          'review_displaced_receipt', 'expiring_stock', 'capacity_delay'
                       )),
     scheduled_date    date,
     suggested_date    date,
@@ -554,6 +585,32 @@ CREATE TABLE mrp_action_message (
 );
 CREATE INDEX mrp_action_run_idx
     ON mrp_action_message (mrp_run_id, action_type, item_id, site_location_id);
+
+CREATE TABLE mrp_planned_order_load (
+    mrp_run_id       uuid NOT NULL REFERENCES mrp_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    planned_order_id uuid NOT NULL,
+    bom_operation_id uuid NOT NULL REFERENCES bom_operation(id),
+    work_center_id   uuid NOT NULL REFERENCES work_center(id),
+    load_date        date NOT NULL,
+    load_s           bigint NOT NULL CHECK (load_s > 0),
+    PRIMARY KEY (planned_order_id, bom_operation_id, load_date),
+    FOREIGN KEY (mrp_run_id, planned_order_id) REFERENCES mrp_planned_order(mrp_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE
+);
+CREATE INDEX mrp_planned_order_load_run_idx ON mrp_planned_order_load (mrp_run_id, planned_order_id);
+
+CREATE TABLE mrp_capacity_load (
+    mrp_run_id     uuid NOT NULL REFERENCES mrp_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    work_center_id uuid NOT NULL REFERENCES work_center(id),
+    load_date      date NOT NULL,
+    capacity_s     bigint NOT NULL CHECK (capacity_s >= 0),
+    existing_s     bigint NOT NULL CHECK (existing_s >= 0),
+    load_s         bigint NOT NULL CHECK (load_s > 0),
+    PRIMARY KEY (mrp_run_id, work_center_id, load_date),
+    CHECK (load_s BETWEEN existing_s AND greatest(existing_s, capacity_s))
+);
 ```
 
 ---
@@ -561,12 +618,16 @@ CREATE INDEX mrp_action_run_idx
 ## 4. Functional Semantics & Engine Pipeline
 
 ### 4.1 Scheduling, Calendars & Precision Contract
+
+Use lead times for purchases, transfers and make lots without capacity bookings.
+For make lots with bookings, use the daily placement rules below.
+
 * **Planning time zone.** MRP and scheduling read `system_setting.timezone`. Convert
   `mrp_run.snapshot_at` to the local date in that zone to get Day 0 (`snapshot_date`).
   `wamn-mrp set-timezone` checks the name against `pg_timezone_names` before writing it.
 * **Calendar Precedence & Bounded Search:**
   * `buy`: Vendor calendar (if assigned, else destination site calendar) for procurement `lead_time_days`; destination site calendar for `gr_processing_days`.
-  * `make` uses the producing site calendar for the lot's lead time and `gr_processing_days`.
+  * `make` uses the producing site calendar for lead time estimates, release, receipt and goods processing (`gr_processing_days`).
   * `transfer`: Source site calendar for `dispatch_date`; elapsed/transit days for `lead_time_days`; destination site calendar for `receipt_date` and `gr_processing_days`. For zero-day transfers (`lead_time_days = 0`), search forward for a common working day within a bounded window (e.g., 366 days) and return `PlanError::SchedulingConflict` if sites have disjoint working weeks.
 * **Make lead time.** At each extraction, use the active `bom_operation` rows of the selected
   BOM revision. Calculate two `Option<Decimal>` fields on `ItemSource` in the snapshot only.
@@ -593,9 +654,11 @@ CREATE INDEX mrp_action_run_idx
   * If the revision has no active operation or any active operation lacks a rate, leave both
     fields empty and use `lead_time_days`. Buy and transfer sources always use `lead_time_days`.
     Reject a snapshot with only one field, a negative value or an estimate on a buy or transfer source.
-  * Only when making an estimate, reject a work center with no active shift calendar or zero
-    weekly seconds. For invalid operation or work center data, fail the run and name the operation
-    and work center. If the lead in days does not fit in `u32`, fail planning and name the source.
+  * With capacity off, reject a rated route if a center lacks an active shift calendar or has zero weekly seconds.
+    With capacity on, a resource can still supply hours there. Keep the rates for daily placement.
+    Use `lead_time_days` for the whole revision whenever a calculation needs the lead time estimate in this case.
+    For invalid operation or work center data, fail the run and name the operation and work center.
+    If the lead in days does not fit in `u32`, fail planning and name the source.
 * **Backward Scheduling, Forward Recovery & Child Need Dates:**
   * Work backward from the date set in section 4.3 through `gr_processing_days` to `receipt_date`.
     Subtract the lot's lead time to get `required_release_date`. Section 4.3 explains when
@@ -616,6 +679,46 @@ CREATE INDEX mrp_action_run_idx
   * A split can contain at most 10,000 lots including all FOQ repetitions. Exceeding this limit returns an explicit planning error.
   * For a nonstock parent without a stock UOM, use the family base unit as its production unit with `parent_stock_rate = 1`.
   * Multiply before dividing in checked `Decimal` arithmetic (`(parent_qty * qty_per_unit * comp_rate) / parent_stock_rate * (1 + scrap_allowance_rate)`), rounding half-up to 6 decimal places once at the final requirement; reject ambiguous rounding and initially positive requirements that round to `0`. Exhaustion of a previously representable gross requirement at six-place base-unit precision leaves zero remaining demand.
+
+#### Daily placement of make lots
+
+A route lists the active operations of the selected bill of materials (BOM) revision in line order.
+Use this rule with capacity on and a rate for every active operation.
+Keep the lead time rule above for a route without active operations or with a missing rate. Book no hours for that route.
+
+A **station** represents one resource. A **station day** equals the longest open time of any one station at the center that day.
+The **bucket** sets the daily limit at one center. Multiply the sum of open seconds by `capacity_limit_pct / 100`.
+Round the bucket down once to whole seconds. For example, two stations open for 16 hours each provide 28.8 hours at 90%.
+For each operation, compute `setup_time + quantity * 3600 / run_rate`. Round up once to whole seconds.
+Use checked arithmetic without floating point.
+
+1. Set the first allowed release to Day 0 plus `planning_time_fence_days` in calendar days.
+   Start the search interval on the first site working day on or after this boundary.
+2. For demand or a safety stock refill, find the last site working day on or before the target date.
+   Subtract goods processing in site working days to get the receipt deadline.
+   Start on the last open day before that deadline and work backward from the last operation to the first.
+   Each operation must finish before the next starts. Two operations can share a day.
+3. Take the least of the remaining operation seconds, free bucket seconds and the time left in the lot's station day.
+   Each booking uses a fraction of a day. Divide its seconds by the center's station day in seconds (`station_s`). Sum these fractions across operations and centers.
+   Keep the sum at most one, rounding remaining time down if necessary.
+   Skip full or closed days. An unlimited center ignores the bucket but still uses station time and follows operation order.
+4. If the lot cannot fit, discard the attempt. Start again at the first allowed site working day and take the first free hours in route order.
+   A reorder point lot always starts with this forward search.
+   Stop 1,830 calendar days after `calc_horizon_date`. If work remains, fail the run and name the work center.
+5. Release on the first booked date or the preceding site working day if the site closes that day.
+   Overtime counts on closed site days only if the release respects the fence.
+   Set receipt to the first site working day strictly after the last booking. Then add goods processing.
+   Set `required_release_date` to the release for a successful backward search.
+   Otherwise use the required date from the lead time rule without capacity.
+   Only a required release before Day 0 sets `past_due`. Set each component's need date to `release_date`.
+
+**Limits of daily placement.** MRP can use hours on both sides of a full day. Setup can span closed hours.
+The scheduler pauses a job during closed hours but never interrupts it for another job.
+MRP checks neither station assignment nor sequence within a day.
+It ignores efficiency factors, capabilities and resource requirements of individual operations.
+Demand that extraction excludes after the calculation horizon reserves no hours.
+Retained inputs can still generate bookings beyond the horizon. Use a longer horizon for a full shop.
+A lot for demand inside the horizon can still finish beyond it.
 
 ### 4.2 Normative Snapshot Extraction (`wamn_mrp` $\to$ `PlanningSnapshot`)
 Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** quantities (inventory, releases, WO lines, allocations, forecasts) to each item's UOM family base unit before aggregation:
@@ -652,9 +755,10 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
      means the work order unit. Use that quantity as `q` and the rate in that unit per hour.
      Check all supplied rates and setup times on every open operation under section 4.1.
      With no open operation or any missing rate, leave the duration unknown.
-     Otherwise check the work centers, use `day_s` and setup seconds from section 4.1,
-     and reject an incompatible unit. Sum all operations, round the total days half-up to
-     nine decimal places, then round up once to whole days.
+     With capacity on, leave the duration estimate unknown if any open operation's work center lacks regular shifts.
+     Still validate operation rates, setup times and units.
+     For a duration estimate, check the work centers and units. Use `day_s` and setup seconds from section 4.1.
+     Sum all operations, round the total days half-up to nine decimal places, then round up once to whole days.
      `remaining_run_days = ceil(round_half_up(sum((setup_time + q * 3600 / run_rate) / day_s), 9))`.
    * In the line unit, compute `remaining = max(0, expected * (1 + scrap) - consumed)`. Apply `scrap_allowance_rate` once to `expected_quantity` before subtracting actual `consumed_quantity`. Convert the balance to base units, then round half-up once to 6 decimal places.
    * Material can be issued in advance. Once all gross input is issued, remaining input is zero even with unfinished output. If the original gross requirement rounds to a positive base quantity and the remaining balance rounds to zero, treat the input as exhausted. Never infer consumption from remaining output. Record additional requirements explicitly.
@@ -712,6 +816,56 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
      for the full calculation interval for each such BOM. A missing revision gives
      `MissingRoute` with the item, site, first day of that source in the interval and source ID.
 
+6. **Capacity input.** With capacity on, build `PlanningSnapshot.capacity` in the same transaction.
+   * Read progress for all open work orders, including orders with both planned dates.
+     Use `work_order_operation` targets and sum `production_execution_operation.completed_quantity` per operation after unit conversion.
+     Reject incompatible order, operation or execution units even when the remaining quantity is zero.
+   * Use active resources from the work center's `sched_resource_group` through `sched_resource_group_member`.
+     Without a group, use the center's own active `sched_resource`. Only when neither link exists, use one station with the work center calendars.
+     An empty group supplies zero hours. Check finite centers on fully rated replenishment routes and on existing orders that require reconstruction.
+     If any such center has zero bucket seconds throughout the regular week, fail the run and name the center.
+   * Use the scheduler's shift rules. Merge overlaps per station. Overtime overrides shifts and downtime overrides both.
+     Count overnight hours on the local dates they occupy. Account for daylight saving changes and exclude time before `snapshot_at`.
+     Keep dated exceptions through the last forward search day, 1,830 calendar days after `calc_horizon_date`.
+     After that day, use only the regular weekly pattern, even for existing work and stored bookings.
+   * Add at most one warning to `RunOutcome.warnings` with counts of routes and orders without hours.
+     Missing operations, rates or a receipt date can prevent a booking.
+     Warn once about resources that belong to several centers. Each center counts all their hours.
+
+#### Hours of existing orders
+
+Before placing new lots, reserve hours for firm planned production orders and open work orders.
+Keep their dates and coverage unchanged. Existing work can exceed a bucket. A full or overbooked day offers no time to new lots.
+
+In a simulation for one subsidiary, start with the work centers at its sites.
+Include an order from any subsidiary if an outstanding operation uses one of those centers.
+For an order without operations, use the order's subsidiary to decide whether to warn.
+Keep reusable stored hours only at centers in the selected subsidiary.
+When reconstructing an order, place all outstanding operations in sequence, including those at centers outside the scope.
+Load calendars for those extra centers without bringing in unrelated orders that use them.
+
+1. Use stored hours for a firm planned order. After conversion, require exactly one firm order linked to the open work order.
+   Match the item, site, BOM revision, quantity and planned start and end dates.
+   Compare the work order and BOM operations in line number order, including closed operations.
+   Renumbering lines preserves eligibility if the relative sequence stays the same.
+   Match each BOM operation, work center, target quantity and planned dates.
+   Check the stored days in that sequence. Each operation's last booked day must fall on or before the next operation's first booked day.
+   For each outstanding operation, compare its full duration before progress with its stored total in seconds.
+   If any check fails, reconstruct the whole order. Otherwise reuse the stored hours and adjust for progress.
+2. For each open operation, convert progress to base units. Use the order quantity if the operation has no target.
+   Subtract the larger of built output and total completed quantity from the target. Treat a negative remainder as zero.
+   Count a running operation once. Include setup only when the operation has no progress and does not run.
+   For a started order, fill each operation's stored days from last to first with its remaining seconds.
+   Drop unused hours. If any operation lacks enough stored time, reconstruct the whole order.
+3. Move stored seconds before Day 0 to Day 0. Reserve all usable stored hours before reconstructing other orders.
+4. For orders without usable bookings, skip orders without operations, a receipt date or rates and include them in the warning.
+   Treat closed operations as complete. For a firm order without bookings, use the active operations of its own BOM revision.
+   Take the latest receipt first. For equal dates, process firm planned orders before work orders.
+   Within each type, use ascending order UUID.
+   For a future receipt, work backward from that date using section 4.1 with Day 0 as the lower bound.
+   If the work does not fit, repeat backward without bucket limits. Carry all time before Day 0 onto Day 0.
+   For receipt on or before Day 0, place remaining work forward from Day 0.
+
 ### 4.3 Per-Node Netting, Iterative Late-Supply Reconciliation & Explosion (`mrp-core`)
 Build one sourcing graph from all active sources that touch the calculation interval at nodes
 that need a route. Each make source links to its BOM components. Each transfer links to its
@@ -719,6 +873,12 @@ origin for the same item. Only transfers across the selected `subsidiary_id` bou
 external leaves. A consolidated simulation uses the same graph as an authoritative run.
 Reject a cycle even if the sources in it never share a day.
 Process parents before children in Kahn's topological order. Keep pools separate at each node.
+A node represents one item at one site. It becomes ready when all possible parents finish.
+With capacity off, take the smallest ready item and site key.
+With capacity on, take the earliest open need across the ready nodes.
+Check reservations before assigning free stock. Put nodes with only a refill or reorder last.
+Break ties by item and site key. Finish the entire node before choosing another.
+One early need therefore gives that item's later needs first claim on hours too.
 
 **Day for source selection.** Start with the date that triggered the order.
 
@@ -741,14 +901,18 @@ lateness against the original need date.
 Only the POQ rule in step 4 can require a second choice.
 For each source valid on the chosen day, size the lots with its own minimum, maximum and multiple.
 For POQ, use the period and the source lists to size each candidate before checking
-receipt cutoffs. Use `Replenishment::schedule` for each lot with its own quantity,
-lead time and calendars. The source's available date is the latest `available_date`
-of its lots.
+receipt cutoffs. Schedule each lot for its quantity under section 4.1.
+The latest `available_date` among the lots sets the source's available date.
 
-For a shortage, a source is on time if every lot's `required_release_date` falls on or
-after `snapshot_date + planning_time_fence_days`. Use the required dates before the fence moves any release.
-A safety stock refill must also have its latest available date on or before the refill day.
-Use the original refill day even when a gap changes the schedule date.
+With capacity on, each trial holds its own changes and shares the underlying calendar.
+Split lots in the same trial see each other's bookings. Commit only the lots that become orders.
+Discard bookings from failed backward attempts, other sources and abandoned POQ windows.
+A make source qualifies as on time only if all lots finish goods processing by the original need or refill day.
+A full center can therefore send the order to the next preferred source that delivers on time.
+
+For purchases, transfers and make sources with capacity off, check every lot's `required_release_date` before applying the fence.
+Each must fall on or after `snapshot_date + planning_time_fence_days`.
+For a refill, the latest available date must also fall on or before the original refill day.
 Use `choose` to compare sources.
 
 | Candidates to compare | First | Then | Last |
@@ -761,7 +925,8 @@ Use the chosen source and its schedules for all lots, including every split at
 `max_order_qty`. Store its ID in `item_source_id`. The source sets the order type,
 vendor or origin, intercompany flag and BOM. Keep it even if the fence moves release past expiry.
 
-For a reorder or refill, first schedule forward from Day 0 without the fence. If the
+For make lots with capacity bookings, follow section 4.1 for reorders and refills.
+For other reorders and refills, first schedule forward from Day 0 without the fence. If the
 target day is on or before that availability date, use the resulting release date.
 Otherwise schedule backward from the target day. A closed release
 calendar or a gap at the start can move the unfenced release to a later day.
@@ -799,7 +964,8 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
    the origin site become retained needs. Apply the same rule to those needs at each level.
    For groups, also verify distant jobs and transfers whose inputs are already complete in the snapshot.
    After the ordinary queue, groups and their floor checks can use the remaining eligible receipts
-   beyond the horizon through the running cutoff. Separate needs and ROP cannot use them.
+   beyond the horizon through the running cutoff. Separate needs cannot use this group rule.
+   With capacity on, the reorder position counts distant receipts separately.
 
    Sort open requirements by need date, priority, rank and `durable_key`, all in ascending order.
    At equal dates and priorities, regular demand precedes pure safety stock refills.
@@ -867,11 +1033,14 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
      Use the open quantity or the remaining gap below the floor. Exclude later needs.
      Apply `sources_for` and the gap rule for the need date or refill day.
      Size legal lots separately for each valid source under section 4.1.
-     * For `l4l` and `poq`, take the smaller of the open quantity and the source's effective maximum.
+     * With capacity on, split the entire open quantity for `l4l` and `poq`. Schedule all splits together for each source.
+       Exclude later POQ demand. Keep the group and running cutoff rules above.
+     * With capacity off, `l4l` and `poq` use the smaller of the open quantity and the source's effective maximum.
        With no maximum, take the open quantity. Size one lot with the source's minimum and multiple.
        One lot of 10 can take longer than two lots of 6.
      * For `foq`, split the fixed quantity and repeat the complete split until the lots cover the open quantity.
-     * Schedule each lot with its own lead time, calendars, fence and goods processing days.
+     * With capacity on, place fully rated make lots by daily capacity.
+       Schedule other lots with their own lead times and calendars. Apply the fence and goods processing in both cases.
        Take the latest available date for each source. The earliest of these dates sets the cutoff, regardless of priority.
        Keep it fixed as late receipts reduce the need or refill gap. Hard reservations keep their assignments.
    * While `remaining > 0`:
@@ -977,7 +1146,13 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
        `snapshot_date - forecast_consume_back_days` through `calc_horizon_date` enter planning. Keep
        their original need dates and ordinary late reporting. Matching-only history, zero residuals
        and fulfilled sales create no requirements.
-     * *ROP:* Evaluate **once** from balances after hard matches and *before* any soft assignment: $IP = \text{FreeOnHand} + \text{FreeOpenSupply} - \text{RemainingDueDemand} \le ROP$, sizing via `foq` or `min_max` (`max_stock_qty - IP`) through the lot splitter. Use free opening stock plus dependable eligible unreserved receipts through `calc_horizon_date` less remaining demand due through Day 0. Exclude uncertain, undated and out-of-window receipts. Do not create a separate safety-stock order.
+     * **Reorder position.** Check once after hard matches and before soft assignment.
+       Add dependable unreserved receipts to free stock. Subtract open demand due through Day 0.
+       Exclude uncertain and undated receipts. With capacity off, count receipts only through `calc_horizon_date`.
+       With capacity on, include later dependable receipts even if the snapshot omits their inputs for ordinary netting.
+       This prevents a second reorder when capacity pushes the first receipt past the horizon.
+       At or below the reorder point, split one fixed quantity (`foq`) or the gap to `max_stock_qty` (`min_max`).
+       Skip a separate safety stock refill.
        Count every lot line in free opening stock. Each lot is usable on `snapshot_date`.
      * **Safety stock.** Check the free `'common'` balance. Skip separate refills for ROP.
        Check on `snapshot_date` and on each later need date after serving demand for the day.
@@ -1007,8 +1182,11 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
    `projected_available_date` by traversing its actual enabling `mrp_requirement` rows and their
    `mrp_pegging`s—completely independent of the current sourcing DAG.
    For an existing work order, input lateness is `max(0, projected coverage date - scheduled operation need date)` on the producing site's working calendar. An input available on or before its need date adds no delay. Treat opening stock as available on Day 0 for operation delay and leave its peg undated. Take the later of attainable completion and original scheduled completion shifted by the largest working-day input delay. Apply receiving time once. For all dependent supply, retain the original and any later revised availability floors. Respect the attainable start, remaining duration and fixed receipt floor. Unknown input coverage gives unknown completion. With unknown remaining duration, a demonstrated input delay also makes completion unknown. If the remaining duration is unknown but all inputs are on time or no inputs are required, preserve the dependable scheduled floor.
-   For planned orders, firm planned orders and transfers awaiting dispatch, use the latest input
-   date in the following formula.
+   For new planned orders, keep the planned dates if all inputs arrive by release.
+   If inputs arrive late, calculate availability from the latest input date with the ordinary lead time and goods processing.
+   Project the later of that date and the planned available date. Unknown coverage stays unknown.
+   Do not book hours again or repeat the planning pass.
+   For firm planned orders and transfers awaiting dispatch, use the latest input date in the following formula.
    $$\text{projected\_available} = \max\!\Big(\text{fixed\_receipt\_floor},\; \text{add\_gr\_days}\!\big(\text{add\_run\_days}(\max(\text{attainable\_start},\; \max_{i} \text{input}_i.\text{projected\_coverage}),\; \text{remaining\_run\_days}),\; \text{gr\_days}\big)\Big)$$
    For each planned order, look up its source by `item_source_id` even if the delay crosses a
    changeover. When a component delays a make order, use the lead time for that order's quantity.
@@ -1028,6 +1206,12 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
    * `sum(all pegs for requirement) <= required_qty`, and `sum(all pegs for supply) <= supply.available_qty`.
    * Treat a lot line as immediately available and leave its peg undated.
      Check its pegs against the sum of its free units for that item, site, pool and lot ID.
+   * Emit `capacity_delay` when a make lot misses its target and arrives later than it would without other load.
+     Use the need or refill day as the target. Exclude reorder point lots.
+     Compare the same lot, source, calendar, fence and limit without competing bookings.
+     Link the lot's supply. Put its availability in `scheduled_date` and its availability alone in `suggested_date`.
+     Set `scheduled_qty` to the lot quantity and leave `suggested_qty` null.
+     In `reason`, name each work center with too few hours once, in route order.
    * Emit `late_component` for dependent supply projected late or unknown. A `dependency_cycle` message can replace the duplicate component warning for the same supply.
    * If the pool generates planned orders or has unassigned demand, flag unused uncertain supply for
      `review_displaced_receipt`. Otherwise apply the ordinary excess rules for both safety stock
@@ -1125,7 +1309,12 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
   Insert the supplies before the requirements, pegs and messages. Use the run ID in each link between output tables.
   `PersistSummary.supplies` counts the supply rows. `load_run` uses their keys to restore the references in `PlanningResult`.
   If a source row disappears after extraction, the foreign key rejects the write. Roll back the output and fail the run.
-  The insert guard and the update and delete guard protect all five output tables.
+  The output guards also protect `mrp_planned_order_load` and `mrp_capacity_load`.
+  Write both tables in batches and reload them by run ID. Store whole seconds as `bigint`.
+  Keep one row per planned lot, operation and day, including operations at unlimited centers.
+  For daily totals, include only finite centers on days with load.
+  `capacity_s` holds the bucket after the limit. `existing_s` counts prior commitments. `load_s` adds new bookings to those commitments.
+  With capacity off, write no load rows and emit no `capacity_delay` messages.
   Before the write, reject a hard stock peg without an inventory row and planned demand that disagrees with the order type.
   For both aggregate and lot stock, reject a peg if its item, site or pool differs from the requirement.
   Store a lot line as `supply_type = 'inventory'` with `lot_id` and no `inventory_id`.
@@ -1141,7 +1330,8 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
   `status = 'superseded'` in one transaction; otherwise mark `run.status = 'stale'`.
 * **Table statistics.** Commit the final run status and release the planning lock before updating statistics.
   Run `ANALYZE` after each `published` or `stale` run and each `completed` simulation.
-  Include only `mrp_planned_order`, `mrp_supply`, `mrp_requirement`, `mrp_pegging` and `mrp_action_message`.
+  Include `mrp_planned_order`, `mrp_supply`, `mrp_requirement`, `mrp_pegging` and `mrp_action_message`.
+  With capacity on, add `mrp_planned_order_load` and `mrp_capacity_load`.
   Each run adds a new run ID that the old statistics do not cover.
   If `ANALYZE` fails, keep the run status and add one warning to `RunOutcome.warnings`.
   Skip this step if the run fails.
@@ -1153,6 +1343,8 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
   3. Verify `planned_order.mrp_run_id = control.authoritative_run_id`, insert
      `mrp_firm_planned_order` + frozen `mrp_firm_planned_order_line` rows copied from the run's
      derived `mrp_requirement` rows (phantom leaves only), and increment `last_firming_seq`.
+     In the same transaction, copy the order's daily operation rows to `mrp_firm_planned_order_load`.
+     These rows survive conversion and do not depend on the original run.
      Copy the planned order's `item_source_id` and route fields. Conversion uses the frozen
      route even after a change of source.
 * **Guarded Conversion of Firm Planned Orders (`mrp_firm_planned_order` $\to$ Operational PO/WO/TO):**
@@ -1178,10 +1370,17 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
    source priority, use of free stock in order of earliest expiry,
    `mrp_firm_planned_order` + frozen lines, actual-dependency delay propagation, uncertain-peg
    reconciliation) + `wamn_mrp` extraction/persistence/firming.
-2. **Phase 2 — Repetitive Manufacturing:** Forecast consumption, `soft`/`hard` safety stock on free
-   `'common'` stock, `rop` (`foq`/`min_max` pre-soft-assignment), `foq`/`poq` (peak-deficit into lot
-   splitter), and advice on receipt dates and quantities.
-3. **Phase 3 (Separate Future Initiatives)** includes DDMRP, allocation by source quota, revision-sensitive inventory and finite capacity scheduling.
+2. **Phase 2 (Repetitive Manufacturing)** adds forecast consumption and `soft` or `hard` safety stock on free `'common'` stock.
+   Check `rop` before soft assignment with `foq` or `min_max`. Split fixed quantities for `foq` and peak deficits for `poq`.
+   Phase 2 also adds advice on receipt dates and quantities and optional daily capacity planning.
+3. **Phase 3 (Separate Future Initiatives)** includes DDMRP, allocation by source quota and revision-sensitive inventory.
+   The separate scheduler handles finite scheduling of individual resources.
+
+Rows 190 through 213 cover capacity. Unless a row says otherwise, use one station with a 100% limit.
+Open from 06:00 to 22:00 Monday through Friday. Take the snapshot before the shift.
+Rows 212 and 213 measure direct production lateness. Compare each sales release's last production finish with local midnight at the start of its need date.
+Count a line once and use its largest delay. Evaluate only lines where the schedule covers all directly pegged production.
+For orders, compare the last finish with the due time. Round each positive delay up to whole days before averaging late cases.
 
 | Regression Scenario | Required Result |
 | :--- | :--- |
@@ -1374,6 +1573,30 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
 | 187. A D0 refill of 2 arrives on D6. Demand of 3 on D1 takes 3 of 5 units on a D3 PO beyond the D2 horizon. | The last 2 units protect the floor. Keep only the D6 refill. |
 | 188. A D4 PO has 2 free units and 1 reserved for D6. A job for 2 projects to D4 or D5. The floor is 2. | If the job arrives on D4, move the PO to D6 and keep the job. If it arrives on D5, leave the PO on D4. |
 | 189. POQ 7 and floor 3. A D4 PO beyond the horizon has 1 unit left after D0 demand. Another unit is due on D3. | Keep the D3 refill cutoff and order 3 once for D3. |
+| 190. Run all fixtures and random cases with capacity off. Read older snapshots without capacity. | Match the entire original result. Produce no load rows or capacity messages. |
+| 191. Use many free stations with equal hours every site working day. | Keep every date from the plan with capacity off. |
+| 192. Two stations at 90%. Existing work uses 20 hours on Friday. A lot takes 20 hours and must arrive on Monday. | The bucket holds 28.8 hours. Book 8.8 hours on Friday and 11.2 on Thursday. Require components on Thursday. |
+| 193. Weld for 20 hours then paint for 6. Receive on Monday. Repeat with paint full on Friday. | Weld 10 hours each on Thursday and Friday. Paint 6 on Friday. With paint full, move both operations one working day earlier. |
+| 194. Two free stations and a lot of 32 hours. Repeat with two different shifts of 8 hours each. | Use two days for 32 hours. With the shorter shifts, one lot gets at most 8 hours per day. |
+| 195. One lot takes 16 hours at a 90% limit. | Use two days. Book at most 14.4 hours each day. |
+| 196. Allow 8 hours of Saturday overtime at a closed site. Receive a lot of 20 hours on Monday. | Book 12 hours on Friday and 8 on Saturday. Release on Friday. Without overtime, release on Thursday. |
+| 197. Repeat row 196 from Thursday with a fence ending on Saturday. | Skip Saturday because release on Friday violates the fence. Start on Monday. |
+| 198. Take the snapshot at 08:00 on a weekday. | Count 14 station hours today. At 90%, allow 12.6 hours. |
+| 199. Start Monday. Five lots of 16 hours each must arrive by Wednesday. Convert all five and plan again. | Supply on Tuesday, Wednesday, Thursday, Friday and Monday. Emit three `capacity_delay` messages and no past due release. Order nothing on the next run. |
+| 200. Start Monday at 90%. Demand needs three units on Thursday (D3). Each lot makes one unit in 20 hours. | Receive on Wednesday, Thursday and the next Monday (working days 2, 3 and 5, calendar days 2, 3 and 7). Convert all and plan again without new orders. |
+| 201. Generate random items and operations that share work centers. | New load stays within free seconds and uses zero on overbooked days. Keep operation order and use at most one station day per lot per day. |
+| 202. Repeat row 201 with capacity off and on. Convert all lots and plan again. Repeat with half the lots. | Report repeat cases and quantities. After full conversion, allow at most one extra case per 1,000 with capacity on. Explain each extra case. |
+| 203. A full make source ranks first. A vendor can deliver on time. Also try a failed backward search and an abandoned POQ window. | Buy from the vendor. Leave no bookings from any discarded attempt. |
+| 204. A needs only a refill. B has a sale tomorrow. One day remains free. | Give B the day. Swap keys and shuffle inputs with the same result. |
+| 205. Include an unlimited work center. | Ignore competing load there. Keep processing time, station hours and operation order. |
+| 206. Capacity pushes a reorder past the calculation horizon. | Convert and plan again. Count the distant receipt and place no new order. |
+| 207. Downtime extends beyond the forward search limit. | Fail the run and name the work center. |
+| 208. Combine overnight shifts, a holiday, downtime during overtime, inactive resources and different calendars. Test absent, empty and overlapping groups. | Split at midnight. Apply exceptions by precedence and count only active stations. Use the fallback only for missing links. Reject an empty group on a finite route. Count shared time in each center and warn once. |
+| 209. Set a system limit and a work center override. Override the capacity switch for one run. | Use the center limit where present and the system limit elsewhere. Record the effective switch in `mrp_run`. |
+| 210. Firm and convert a lot. Test line renumbering, operation order, stored days, quantity and planned dates. Separately complete 8 of 10 units at one unit per hour. | Keep bookings after renumbering alone. Reconstruct if the sequence changes, stored days contradict it, or quantity or dates change. For partial progress, keep two hours on the last stored days. |
+| 211. Persist and reload a plan with existing and new load. | Match the pure result to the second for each operation and each center by day. |
+| 212. On Thursday, plan three items with one job of 16 hours each for sales next Tuesday. Schedule both plans with finite capacity. | With MRP capacity off, release all on Monday and count two late lines. With it on, release on Thursday, Friday and Monday. Evaluate the same lines and count none late. |
+| 213. Summarize five orders with late work and one unscheduled order. Include two releases on one line, a split line and a purchase. | Two orders each finish one day late after rounding. Of four lines, three use production and one lacks a complete schedule. Both evaluated lines run late by an average of 1.5 days and a maximum of two. |
 
 Two earlier tests also cover dated sources. `adjacent_dated_routes_are_accepted` accepts a
 change from D90 to D91. `fenced_release_after_expiry_keeps_the_need_date_source` keeps the
@@ -1414,6 +1637,7 @@ crates/mrp-core/
     ├── result.rs         # PlanningResult, PlannedOrder, Requirement, Pegging, ActionMessage
     ├── error.rs          # Structured PlanError (Cycle, InfeasibleLot, DisjointCalendar, MissingRoute, ...)
     ├── calendar.rs       # Workday bitmask + exceptions, inclusive next_working_day, backward/forward offsets
+    ├── capacity.rs       # Daily station time, existing load and make lot placement
     ├── lot_sizing.rs     # Positive-feasibility validation + 4-branch (min, max, multiple) splitter
     ├── sourcing.rs       # sources_for lists valid sources and choose ranks them
     ├── graph.rs          # Snapshot sourcing DAG builder + Kahn topological sort with cycle path reporting
@@ -1612,10 +1836,13 @@ pub enum ActionType {
     DecreaseQty,
     ReviewDisplacedReceipt,
     ExpiringStock,
+    CapacityDelay,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanningSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<CapacityInput>,
     pub snapshot_date: NaiveDate,
     pub display_horizon_date: NaiveDate,
     pub calc_horizon_date: NaiveDate,
@@ -1641,6 +1868,10 @@ pub struct PlanningResult {
     pub requirements: Vec<Requirement>,
     pub peggings: Vec<Pegging>,
     pub actions: Vec<ActionMessage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned_order_loads: Vec<PlannedOrderLoad>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capacity_loads: Vec<CapacityLoad>,
 }
 
 /// Pure, deterministic planning entrypoint.
@@ -1649,7 +1880,7 @@ pub fn plan(snapshot: &PlanningSnapshot) -> Result<PlanningResult, PlanError> {
     // 2. Build snapshot sourcing DAG and compute Kahn topological order (fail with cycle path).
     // 3. Normalize and group supplies, demands and hard allocations by PoolNodeKey.
     //    Use the tie keys in section 4.3.
-    // 4. For each NodeKey in topological order, run net::plan_node across its pools:
+    // 4. Reserve existing hours and visit ready nodes in section 4.3 order across their pools.
     //      phantom expansion -> hard pre-match -> engineering hold -> iterative netting -> explosion.
     // 5. Run propagate::propagate_and_reconcile over actual enables_supply/pegging edges.
     // 6. Return a PlanError if the pegs violate supply or demand totals.

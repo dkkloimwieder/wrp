@@ -116,7 +116,7 @@ pub(crate) fn document() -> Result<Value, csv::Error> {
             "sched_resource_group",
             json!({"site_location":SITE,"code":group,"name":name,"work_center":center}),
         );
-        for j in 1..=20 {
+        for j in 1..=3 {
             let code = format!("D10-R{i}-{j:02}");
             add(
                 "sched_resource",

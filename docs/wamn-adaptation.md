@@ -62,8 +62,63 @@ Use `(group_id, site_location_id)` to reference the group and `(resource_id, sit
 Keep `(group_id, resource_id)` as the primary key.
 
 For a make source, supply `bom_operation.setup_time` in seconds and `run_rate` in base units per hour.
-An empty setup time means zero. If all active operations have rates, each work center needs positive weekly working time.
+An empty setup time means zero. With capacity off, each work center on a fully rated route needs positive weekly working time.
 MRP estimates lead time for each lot from its quantity. With no active operations or any missing rate, it uses `lead_time_days`.
+
+## Adapt work center capacity
+
+Keep [migration 0006](../migrations/0006_plan_capacity.sql) when replacing the stand-ins.
+The base catalog at version 0.101 defines work centers and operation rates.
+The stand-in adds the shift calendars, their work center links and the single settings row.
+The catalog lacks both capacity columns on `work_center`. Add them to the WAMN mapping and preserve the import defaults.
+
+| Table | `plan_capacity` (boolean) | `capacity_limit_pct` (numeric) |
+| --- | --- | --- |
+| `system_setting` | Defaults to false. A run can override it. | Defaults to 90. |
+| `work_center` | Defaults to true. False removes the shared limit when the run plans capacity. | Null uses the system limit. |
+| `mrp_run` | Records the effective switch. Older runs default to false. | No column. |
+
+Require a nonnull switch on each table and a nonnull system limit. Accept limits from 1 through 100 inclusive.
+With capacity off, keep the weekly lead time estimate and skip the following capacity reads and checks.
+
+With capacity on, MRP reads three scheduling tables from migration 0004 in its extraction transaction.
+Use `sched_resource_group.work_center_id` to find the group and `sched_resource_group_member` to find its members.
+Count active `sched_resource` rows only. An empty group provides no time.
+Without a group, look for a direct `sched_resource.work_center_id` link.
+Only if both links are absent, use the center's own calendars as one station.
+Read `shift_calendar`, `shift_calendar_window` and `shift_calendar_exception` for actual daily hours.
+If a resource supplies time but the work center lacks regular shifts, use the resource hours for placement.
+Use `lead_time_days` for the whole revision when estimating its lead time.
+Use the planning time zone and include only time from the snapshot onward.
+Apply dated exceptions through the last forward search day, 1,830 calendar days after `calc_horizon_date`.
+For later dates, use only the weekly pattern, even for existing orders.
+MRP reads no scheduler bookings. It counts shared resources at each center and warns once.
+
+In a subsidiary simulation, select work centers through `location.subsidiary_id`.
+Include orders from other subsidiaries when any outstanding operation uses a selected center.
+Keep stored hours only for selected centers. If MRP must reconstruct an order, include all its outstanding operations and their calendars.
+The extra calendars do not expand the order selection.
+
+For all open work orders, include `work_order_operation` targets, units, setup and rates.
+Read `production_execution_operation` for progress even when the work order already has planned dates.
+Join `production_execution_operation.production_execution_id` to `production_execution.id`.
+Count an operation as running when its execution step starts by the snapshot and neither row has an `ended_at` value.
+Convert quantities to base units before comparing completed units with built output.
+Reject incompatible units even when no quantity remains.
+Keep `bom_operation_id` and the work center link through conversion so MRP can match the original bookings.
+Sort the BOM and work order operations by their respective `line_number` values. Preserve their relative sequence when renumbering lines.
+Check stored dates for every operation, including closed ones. Consecutive operations can share a day.
+If one operation's last booked day follows the next operation's first booked day, reconstruct the whole order.
+The catalog permits manual operations without BOM links. Reconstruct hours when operations no longer match.
+
+Keep three load tables. Each `load_date` uses the planning time zone. Store durations as whole seconds in `bigint` columns.
+
+* `mrp_planned_order_load` records `load_s` by planned order, BOM operation and date. Keep `work_center_id` and the foreign key to the order within its run.
+* `mrp_firm_planned_order_load` copies those bookings under the firm planned order ID in the firming transaction. Keep them through conversion independently of run retention.
+* `mrp_capacity_load` records only days with load by run and finite work center. `capacity_s` applies the percentage. `existing_s` counts earlier commitments and `load_s` includes new lots.
+  Keep `0 <= existing_s <= load_s <= greatest(existing_s, capacity_s)`.
+
+Keep the output guards on both run tables. Allow `capacity_delay` in `mrp_action_message` and link it to the lot's `mrp_supply` row.
 
 ## Replace the posting commands
 
@@ -125,6 +180,10 @@ If the commit outcome remains uncertain, keep the file because the run can alrea
 If you build a `PlanningSnapshot` directly, supply complete group and period order quantity (POQ) windows and full forecast history.
 The planner cannot recover rows that the caller omits.
 
+- Capacity. Omit `PlanningSnapshot.capacity` for the original plan.
+  Otherwise supply each center's weekly hours and dated exceptions, routes with rates, stored hours and remaining operations for orders without usable bookings.
+  Include dated exceptions from the snapshot through the [last forward search day](plan/wamn_mrp_v2_3.md#daily-placement-of-make-lots).
+  Follow the [existing order rules](plan/wamn_mrp_v2_3.md#hours-of-existing-orders) for subsidiary scope and reuse of bookings.
 - Dated sources. Include all active sources, even outside the calculation interval.
   Each in-scope node that needs a route must have an active source valid for at least a day
   from `snapshot_date` through `calc_horizon_date`. Otherwise the run fails with
@@ -141,14 +200,15 @@ The planner cannot recover rows that the caller omits.
   the latest earlier day in the interval with a valid source, or the first later day
   if none came earlier. Schedule for that day with the usual calendars and fence.
 - New orders. For the quantity still to cover, size each candidate's lots with its own
-  minimum, maximum and multiple. Schedule each lot with its own quantity and lead time.
+  minimum, maximum and multiple. With capacity on, place fully rated make lots by daily capacity.
+  Schedule other lots with their own lead times and calendars.
   Use the latest available date of each source's lots. Keep the chosen source
   for every split, even if a fence moves release past expiry.
 - Reorder point. An ROP lot has no need date. Apply the gap rule to Day 0 and skip
   the on-time check. Choose the lowest priority number, then the earliest available
   date, then the lowest source ID.
-- Shortages and safety stock refills. For a shortage, a source is on time if every required release
-  falls on or after `snapshot_date + planning_time_fence_days`.
+- Shortages and safety stock refills. With capacity on, a make source must supply every lot after processing by the original need or refill day.
+  For other sources and runs, check that every required release falls on or after `snapshot_date + planning_time_fence_days`.
   For a refill, all lots must also be available by the original refill day, including Day 0.
   Among sources on time, prefer the lowest priority number, then the earliest available date. If all are late, compare
   dates first, then priority. The lower source ID breaks a tie. Use this rule for
@@ -164,10 +224,12 @@ The planner cannot recover rows that the caller omits.
   Add the open quantities of all members after supply through
   the first day only. Later receipts cannot reduce this quantity, even if on time for another member.
   For each valid source, size legal lots with its own minimum, multiple and maximum.
-  For L4L and POQ, size one lot for the smaller of the open quantity and the effective maximum.
+  With capacity on, size all lots for the open quantity together. Exclude later POQ needs.
+  With capacity off, L4L and POQ use one lot for the smaller of the open quantity and the effective maximum.
   Without a maximum, use the open quantity.
   For FOQ, repeat the full legal split of the fixed quantity until the lots cover the open quantity.
-  Schedule each lot with its own lead time, calendars, fence and goods processing days.
+  With capacity on, place fully rated make lots by daily capacity.
+  Schedule other lots with their own lead times and calendars. Apply the fence and goods processing in both cases.
   Take the latest available date per source. The earliest of these dates sets the cutoff once per group, separate need or refill.
   Keep it fixed as late receipts reduce the gap.
 - Group receipts. Keep the latest group cutoff so far for each item, site and pool.
@@ -261,7 +323,7 @@ The planner cannot recover rows that the caller omits.
   The planner requires this entry even for an order with no open inputs.
   Include verified distant receipts even at nodes without retained needs. After the ordinary queue,
   groups and floor checks can use their remaining free units through the running cutoff.
-  Separate needs and reorder calculations exclude them.
+  Separate needs exclude them. With capacity on, the reorder position includes all dependable unreserved receipts beyond the horizon.
 
 ## Preserve output and quantities
 
@@ -313,9 +375,10 @@ Lock `mrp_planning_control` first for authoritative admission, publication, firm
 For conversion, lock the firm planned order next.
 Operational postings read the timezone without locking planning control. Use a fixed order for locks on orders, releases, allocations and inventory.
 
-MRP runs `ANALYZE` on five result tables after each run unless the run fails.
+MRP runs `ANALYZE` on five result tables after each successful run and two more with capacity on.
 The database role that runs MRP must own each table or have the `MAINTAIN` privilege on it.
-The tables are `mrp_planned_order`, `mrp_supply`, `mrp_requirement`, `mrp_pegging` and `mrp_action_message`.
+Always include `mrp_planned_order`, `mrp_supply`, `mrp_requirement`, `mrp_pegging` and `mrp_action_message`.
+With capacity on, include `mrp_planned_order_load` and `mrp_capacity_load`.
 If the role lacks both ownership and the privilege, PostgreSQL skips that table and issues a warning.
 
 MRP and scheduling read `system_setting.timezone`, initially `UTC`. Each `sched_run` records the zone it used in `planning_timezone`.
@@ -335,7 +398,9 @@ With both planned dates, manual and converted jobs keep their full interval unti
 After recorded progress, count working days from the later of planned start and Day 0 to planned end.
 If either planned date is missing, MRP estimates the remaining duration from open operations.
 Convert the remaining output to each operation's unit. If the unit is empty, use the work order unit.
-With no open operations or any missing rate, the duration stays unknown. Keep the original start and receipt dates.
+With no open operations or any missing rate, the duration stays unknown.
+With capacity on, leave the duration estimate unknown if any open operation's work center lacks regular shifts.
+Still validate operation rates, setup times and units. Keep the original start and receipt dates.
 Firm planned work orders and operational work orders retain known
 production time even without material inputs.
 Firm planned orders keep their frozen receiving time. Operational orders store the physical receipt
@@ -373,7 +438,7 @@ The next authoritative admission or successful timezone change marks abandoned a
 Simulations do not hold the authoritative lock. WAMN must identify and clean up abandoned simulations as part of the execution lifecycle.
 
 A terminal run has finished execution. The proof of concept cannot prune a terminal run with output rows.
-The insert guards in migration 0002 lock each run once per output insert statement in ascending ID order.
+The insert guards in migrations 0002 and 0006 lock each run once per output insert statement in ascending ID order.
 Row guards protect updates and deletes.
 All output foreign keys that include the run ID use `NOT DEFERRABLE` and `RESTRICT`.
 If an insert names a missing run, PostgreSQL reports `23503`.
@@ -384,7 +449,7 @@ A future retention feature must meet four conditions.
 
 1. Purge one whole run and its output in a single controlled, atomic transaction.
 2. Exclude any run in the `running` state and the current authoritative run.
-3. Preserve firm planned orders, their frozen lines and their original planned order identifiers.
+3. Preserve firm planned orders, their frozen lines, their daily bookings and their original planned order identifiers.
 4. After actual deletion, test that firming retries return the original firm planned order without
    creating a duplicate.
 

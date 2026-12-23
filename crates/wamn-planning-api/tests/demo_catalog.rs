@@ -247,6 +247,40 @@ fn catalog_structure_and_lead_times() -> Result<()> {
     Ok(())
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn each_work_center_has_three_resources(pool: PgPool) -> Result<()> {
+    let catalog = common::request(&pool, "GET", "/api/demo/catalog", "", b"").await?;
+    assert_eq!(catalog.status, 200);
+    let data: Value = serde_json::from_str(&catalog.body)?;
+    let groups = data["sched_resource_group"]
+        .as_array()
+        .context("Missing groups")?;
+    let members = data["sched_resource_group_member"]
+        .as_array()
+        .context("Missing members")?;
+    assert_eq!(groups.len(), 10);
+    for group in groups {
+        let resources: BTreeSet<_> = members
+            .iter()
+            .filter(|row| row["group"]["code"] == group["code"])
+            .map(|row| {
+                row["resource"]["code"]
+                    .as_str()
+                    .context("Missing resource code")
+            })
+            .collect::<Result<_>>()?;
+        assert_eq!(resources.len(), 3, "{}", group["work_center"]);
+    }
+    assert_eq!(
+        data["sched_resource"]
+            .as_array()
+            .context("Missing resources")?
+            .len(),
+        30
+    );
+    Ok(())
+}
+
 async fn import(pool: &PgPool, body: &[u8]) -> Result<Value> {
     let response = common::request(pool, "POST", "/api/import", "application/json", body).await?;
     assert_eq!(response.status, 200, "{}", response.body);
