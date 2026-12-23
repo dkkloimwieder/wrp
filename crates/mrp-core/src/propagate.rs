@@ -196,7 +196,7 @@ struct Dependencies<'a> {
 fn index<'a>(
     snapshot: &'a PlanningSnapshot,
     result: &'a PlanningResult,
-    requirement_keys: Vec<String>,
+    requirement_keys: crate::pages::Pages<net::Lineage<'_>>,
 ) -> Result<Dependencies<'a>, PlanError> {
     let sites: BTreeSet<_> = snapshot
         .sites
@@ -275,7 +275,7 @@ fn index<'a>(
     for supply in &mut supplies {
         supply
             .inputs
-            .sort_by_key(|row| &requirement_keys[row.id.slot()]);
+            .sort_by(|a, b| requirement_keys[a.id.slot()].compare(&requirement_keys[b.id.slot()]));
     }
 
     drop(requirement_keys);

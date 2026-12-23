@@ -29,24 +29,60 @@ pub(super) enum DemandRank {
 /// Numeric priority and tie rank travel together through planned lots.
 pub(super) type Priority = (i32, DemandRank);
 
-/// A phantom child retains its parent's demand key, so its lineage needs a run-local ID.
+/// The pool supplies the node. Ordinary planned inputs need no owned keys.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct PendingDemand {
-    pub(super) occurrence: DemandOccurrence,
-    pub(super) rank: DemandRank,
-    pub(super) phantom_parent: Option<ReqId>,
-    /// Preserve the full BOM path even when the occurrence is rounded for display.
-    pub(super) basis: qty::RequirementBasis,
+pub(super) struct PendingDemand<'a> {
+    pub(super) need_date: NaiveDate,
+    pub(super) priority: Priority,
+    pub(super) quantity: Decimal,
+    pub(super) key: super::Lineage<'a>,
+    pub(super) details: Option<Box<Details>>,
 }
 
-impl From<DemandOccurrence> for PendingDemand {
-    fn from(occurrence: DemandOccurrence) -> Self {
+/// Snapshot references and phantom paths cannot be inferred from an order.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Details {
+    pub(super) demand: DemandRef,
+    pub(super) fulfilled_qty: Decimal,
+    pub(super) enables_supply: Option<EnabledSupply>,
+    pub(super) line: Option<ExtKey>,
+    pub(super) phantom_parent: Option<ReqId>,
+    // Keep the unrounded quantity through every phantom level.
+    pub(super) basis: Option<qty::RequirementBasis>,
+}
+
+impl From<DemandOccurrence> for PendingDemand<'_> {
+    fn from(row: DemandOccurrence) -> Self {
         Self {
-            basis: occurrence.quantity.into(),
-            occurrence,
-            rank: DemandRank::Regular,
-            phantom_parent: None,
+            need_date: row.need_date,
+            priority: (row.priority, DemandRank::Regular),
+            quantity: row.quantity,
+            key: super::Lineage::text(row.durable_key),
+            details: Some(Box::new(Details {
+                demand: row.demand,
+                fulfilled_qty: row.fulfilled_qty,
+                enables_supply: row.enables_supply,
+                line: row.bom_operation_line_id,
+                phantom_parent: None,
+                basis: None,
+            })),
         }
+    }
+}
+
+impl PendingDemand<'_> {
+    pub(super) fn snapshot(&self) -> Option<&Details> {
+        self.details
+            .as_deref()
+            .filter(|d| super::is_snapshot_requirement(&d.demand, d.phantom_parent))
+    }
+
+    fn ties(&self) -> (Cow<'_, DemandRef>, Option<&ExtKey>, Option<ReqId>) {
+        if let Some(d) = &self.details {
+            return (Cow::Borrowed(&d.demand), d.line.as_ref(), d.phantom_parent);
+        }
+        let (_, demand, line) = self.key.planned_demand();
+        (Cow::Owned(demand), line, None)
     }
 }
 
@@ -55,7 +91,7 @@ impl From<DemandOccurrence> for PendingDemand {
 pub(super) struct PoolState<'a> {
     pub(super) demands_ready: bool,
     pub(super) delays: Vec<crate::ActionMessage>,
-    pub(super) demands: Vec<PendingDemand>,
+    pub(super) demands: Vec<PendingDemand<'a>>,
     /// Unassigned quantities in requirement order, independent of dated coverage.
     pub(super) open_qty: BTreeMap<ReqId, Decimal>,
     /// Only phantom rows continue expansion without a new lot quantity.
@@ -84,8 +120,8 @@ pub(super) struct PoolState<'a> {
 /// Nominal timing and unassigned quantity before dependency propagation.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct SupplyBalance<'a> {
-    /// Existing receipts borrow their key. Planned lots use their run-local sequence.
-    pub(super) durable_key: Cow<'a, str>,
+    /// Empty for planned lots, which sort by their ID after existing receipts.
+    pub(super) durable_key: &'a str,
     /// Original receipt for action targeting and the fixed date of uncertain supply.
     pub(super) receipt: Option<&'a SupplyOccurrence>,
     pub(super) remaining_qty: Decimal,
@@ -95,27 +131,6 @@ pub(super) struct SupplyBalance<'a> {
     pub(super) last_usable_date: Option<NaiveDate>,
     /// True for blocked inventory and receipts whose date cannot be used.
     pub(super) uncertain: bool,
-}
-
-fn demand_key(
-    pending: &PendingDemand,
-) -> (
-    NaiveDate,
-    Priority,
-    &str,
-    &DemandRef,
-    &Option<ExtKey>,
-    Option<ReqId>,
-) {
-    let demand = &pending.occurrence;
-    (
-        demand.need_date,
-        (demand.priority, pending.rank),
-        &demand.durable_key,
-        &demand.demand,
-        &demand.bom_operation_line_id,
-        pending.phantom_parent,
-    )
 }
 
 // Within a netting date, expiring stock precedes the aggregate and existing
@@ -137,7 +152,7 @@ impl SupplyBalance<'_> {
             None if matches!(key, SupplyRef::Planned(_)) => QueueOrder::Planned,
             None => QueueOrder::Existing,
         };
-        (self.netting_date, order, &self.durable_key, key)
+        (self.netting_date, order, self.durable_key, key)
     }
 }
 
@@ -188,8 +203,12 @@ impl<'a> PoolState<'a> {
     }
 
     pub(super) fn sort_demands(&mut self) {
-        self.demands
-            .sort_unstable_by(|a, b| demand_key(a).cmp(&demand_key(b)));
+        self.demands.sort_unstable_by(|a, b| {
+            (a.need_date, a.priority)
+                .cmp(&(b.need_date, b.priority))
+                .then_with(|| a.key.compare(&b.key))
+                .then_with(|| a.ties().cmp(&b.ties()))
+        });
     }
 
     fn index_supplies(&mut self, snapshot: &PlanningSnapshot) {
@@ -266,7 +285,7 @@ fn receipt_balance<'a>(
 ) -> Result<SupplyBalance<'a>, PlanError> {
     let (netting_date, uncertain) = receipt_timing(receipt, snapshot_date, calendars)?;
     Ok(SupplyBalance {
-        durable_key: Cow::Borrowed(&receipt.durable_key),
+        durable_key: &receipt.durable_key,
         receipt: Some(receipt),
         remaining_qty: receipt.remaining_qty,
         netting_date,
@@ -342,7 +361,7 @@ pub(super) fn group<'a>(
                     inventory_id: blocked.inventory_id.clone(),
                 },
                 SupplyBalance {
-                    durable_key: Cow::default(),
+                    durable_key: "",
                     receipt: None,
                     remaining_qty: blocked.quantity,
                     netting_date: None,
@@ -409,7 +428,7 @@ pub(super) fn group<'a>(
         pool.allocations.sort_unstable_by_key(|a| {
             (
                 &demands[&a.demand].durable_key,
-                &pool.supplies[&a.supply].durable_key,
+                pool.supplies[&a.supply].durable_key,
                 &a.allocation_line_id,
                 &a.supply,
                 &a.demand,

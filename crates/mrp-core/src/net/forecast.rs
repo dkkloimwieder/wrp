@@ -16,7 +16,7 @@ use crate::{DemandRef, ItemPlanningPolicy, PlanError, qty};
 /// Only open sales and residual forecasts become requirements on their original dates.
 /// Pool grouping excludes project forecasts and keeps project sales separate.
 pub(super) fn consume(
-    demands: &mut [PendingDemand],
+    demands: &mut [PendingDemand<'_>],
     policy: &ItemPlanningPolicy,
 ) -> Result<(), PlanError> {
     // Phantom children inherit their parent's reference, but are component needs.
@@ -24,11 +24,9 @@ pub(super) fn consume(
         .iter()
         .enumerate()
         .filter_map(|(index, pending)| {
-            let row = &pending.occurrence;
-            (pending.phantom_parent.is_none()
-                && matches!(row.demand, DemandRef::Forecast(_))
-                && !row.quantity.is_zero())
-            .then_some((row.need_date, index))
+            (matches!(pending.snapshot()?.demand, DemandRef::Forecast(_))
+                && !pending.quantity.is_zero())
+            .then_some((pending.need_date, index))
         })
         .collect();
 
@@ -37,23 +35,23 @@ pub(super) fn consume(
             break;
         }
         let pending = &demands[index];
-        let sale = &pending.occurrence;
-        if pending.phantom_parent.is_some()
-            || !matches!(
-                sale.demand,
-                DemandRef::SalesOrderLine(_) | DemandRef::SalesOrderLineRelease(_)
-            )
-        {
+        let Some(sale) = pending.snapshot() else {
+            continue;
+        };
+        if !matches!(
+            sale.demand,
+            DemandRef::SalesOrderLine(_) | DemandRef::SalesOrderLineRelease(_)
+        ) {
             continue;
         }
-        let date = sale.need_date;
+        let date = pending.need_date;
         let start = date
             .checked_sub_days(Days::new(policy.forecast_consume_back_days.into()))
             .unwrap_or(NaiveDate::MIN);
         let end = date
             .checked_add_days(Days::new(policy.forecast_consume_fwd_days.into()))
             .unwrap_or(NaiveDate::MAX);
-        let mut remaining = qty::checked_add(sale.quantity, sale.fulfilled_qty)?;
+        let mut remaining = qty::checked_add(pending.quantity, sale.fulfilled_qty)?;
         while !remaining.is_zero() {
             let Some((&day, &bucket)) = buckets
                 .range(start..=date)
@@ -63,12 +61,11 @@ pub(super) fn consume(
                 break;
             };
             let forecast = &mut demands[bucket];
-            let available = forecast.occurrence.quantity;
+            let available = forecast.quantity;
             let used = remaining.min(available);
             remaining = qty::checked_sub(remaining, used)?;
-            forecast.occurrence.quantity = qty::checked_sub(available, used)?;
-            forecast.basis = forecast.occurrence.quantity.into();
-            if forecast.occurrence.quantity.is_zero() {
+            forecast.quantity = qty::checked_sub(available, used)?;
+            if forecast.quantity.is_zero() {
                 buckets.remove(&day);
             }
         }

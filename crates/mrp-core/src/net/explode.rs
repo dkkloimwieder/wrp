@@ -6,26 +6,25 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use super::{
-    Catalog, PlanRows, PlanState,
+    Catalog, Lineage, PlanRows, PlanState, lineage,
     soft::Routes,
-    state::{DemandRank, PendingDemand, PendingNodes, PoolState, Priority},
+    state::{DemandRank, Details, PendingDemand, PendingNodes, PoolState, Priority},
 };
 use crate::{
-    DemandOccurrence, DemandRef, EnabledSupply, ItemSource, NodeKey, OrderType, PlanError,
-    PlannedOrder, PoolNodeKey, ReqId, SupplyRef, TriggerType, error, graph::Dependencies, qty,
+    DemandRef, EnabledSupply, ItemSource, NodeKey, OrderType, PlanError, PlannedOrder,
+    PlannedOrderId, PoolNodeKey, Requirement, TriggerType, error, graph::Dependencies, qty,
 };
 
 /// Expand only orders created by this pool, once per lot regardless of peg count.
-pub(super) fn run(
-    plan: &mut PlanState<'_>,
+pub(super) fn run<'a>(
+    plan: &mut PlanState<'a>,
     pool: &PoolState<'_>,
     new_orders: Range<usize>,
-    catalog: &Catalog<'_>,
+    catalog: &Catalog<'a>,
     dependencies: &Dependencies,
     routes: &Routes<'_>,
 ) -> Result<(), PlanError> {
     for order in &plan.result.planned_orders[new_orders] {
-        let key = &pool.supplies[&SupplyRef::Planned(order.id)].durable_key;
         // A POQ split can leave an entire lot for the floor without a peg.
         let priority = match pool.planned_order_priority.get(&order.id) {
             Some(&priority) => priority,
@@ -41,14 +40,11 @@ pub(super) fn run(
                     catalog,
                     routes.source(&order.item_source_id),
                     ComponentParent {
-                        durable_key: key,
+                        origin: Parent::Order(order.id),
                         node: &order.node,
                         basis: order.quantity.into(),
                         need_date: order.release_date,
                         priority,
-                        demand: DemandRef::PlannedWorkOrder(order.id),
-                        enables_supply: Some(EnabledSupply::PlannedOrder(order.id)),
-                        phantom_parent: None,
                     },
                 )?;
             }
@@ -58,7 +54,7 @@ pub(super) fn run(
                     .contains(&order.item_source_id)
                 {
                     plan.rows.reserve(1)?;
-                    dispatch(&mut plan.pending, order, key, priority)?;
+                    dispatch(&mut plan.pending, order, priority)?;
                 }
             }
         }
@@ -69,25 +65,27 @@ pub(super) fn run(
 /// Quantity basis and lineage for one make lot or one phantom requirement.
 #[derive(Debug)]
 pub(super) struct ComponentParent<'a> {
-    pub(super) durable_key: &'a str,
+    pub(super) origin: Parent<'a>,
     pub(super) node: &'a PoolNodeKey,
     pub(super) basis: qty::RequirementBasis,
     pub(super) need_date: NaiveDate,
     pub(super) priority: Priority,
-    pub(super) demand: DemandRef,
-    pub(super) enables_supply: Option<EnabledSupply>,
-    pub(super) phantom_parent: Option<ReqId>,
+}
+
+#[derive(Debug)]
+pub(super) enum Parent<'a> {
+    Order(PlannedOrderId),
+    Phantom(&'a Requirement, &'a str),
 }
 
 /// Expand one BOM level using the selected revision, conversion rates and child pool policies.
-pub(super) fn components(
-    pending: &mut PendingNodes<'_>,
+pub(super) fn components<'a>(
+    pending: &mut PendingNodes<'a>,
     rows: &mut PlanRows,
-    catalog: &Catalog<'_>,
+    catalog: &Catalog<'a>,
     source: &ItemSource,
     parent: ComponentParent<'_>,
 ) -> Result<(), PlanError> {
-    let (priority, rank) = parent.priority;
     let site = &parent.node.site_location_id;
     let (Some(revision), Some(stock_rate)) = (&source.bom_revision_id, source.parent_stock_rate)
     else {
@@ -112,32 +110,44 @@ pub(super) fn components(
             stock_rate,
             line.scrap_allowance_rate,
         )?;
+        let (key, details) = match parent.origin {
+            Parent::Order(id) => {
+                let details = child.phantom.then(|| {
+                    Box::new(Details {
+                        demand: DemandRef::PlannedWorkOrder(id),
+                        fulfilled_qty: Decimal::ZERO,
+                        enables_supply: Some(EnabledSupply::PlannedOrder(id)),
+                        line: Some(line.bom_operation_line_id.clone()),
+                        phantom_parent: None,
+                        basis: Some(basis),
+                    })
+                });
+                (Lineage::planned(id, Some(line)), details)
+            }
+            Parent::Phantom(row, path) => (
+                Lineage::text(lineage::component_key(path, line)),
+                Some(Box::new(Details {
+                    demand: row.demand.clone(),
+                    fulfilled_qty: Decimal::ZERO,
+                    enables_supply: row.enables_supply.clone(),
+                    line: Some(line.bom_operation_line_id.clone()),
+                    phantom_parent: Some(row.id),
+                    basis: Some(basis),
+                })),
+            ),
+        };
         enqueue(
             pending,
-            DemandOccurrence {
-                // Include every phantom level so separate paths to a shared leaf stay distinct.
-                durable_key: if line.durable_key.is_empty() {
-                    parent.durable_key.to_owned()
-                } else {
-                    format!("{}\0component:{}", parent.durable_key, line.durable_key)
-                },
-                demand: parent.demand.clone(),
-                node: PoolNodeKey {
-                    item_id: line.component_item_id.clone(),
-                    site_location_id: site.clone(),
-                    demand_pool_id: pool.clone(),
-                },
+            &line.component_item_id,
+            site,
+            pool,
+            PendingDemand {
+                key,
+                details,
                 need_date: parent.need_date,
+                priority: parent.priority,
                 quantity: basis.rounded()?,
-                fulfilled_qty: Decimal::ZERO,
-                priority,
-                enables_supply: parent.enables_supply.clone(),
-                parent: None,
-                bom_operation_line_id: Some(line.bom_operation_line_id.clone()),
             },
-            rank,
-            parent.phantom_parent,
-            basis,
         )?;
     }
     Ok(())
@@ -146,8 +156,7 @@ pub(super) fn components(
 fn dispatch(
     pending: &mut PendingNodes<'_>,
     order: &PlannedOrder,
-    key: &str,
-    (priority, rank): Priority,
+    priority: Priority,
 ) -> Result<(), PlanError> {
     let Some(origin) = &order.src_site_location_id else {
         return Err(error::internal_invariant(format!(
@@ -157,52 +166,35 @@ fn dispatch(
     };
     enqueue(
         pending,
-        DemandOccurrence {
-            durable_key: key.to_owned(),
-            demand: DemandRef::PlannedTransferOrder(order.id),
-            node: PoolNodeKey {
-                site_location_id: origin.clone(),
-                ..order.node.clone()
-            },
+        &order.node.item_id,
+        origin,
+        &order.node.demand_pool_id,
+        PendingDemand {
+            key: Lineage::planned(order.id, None),
+            details: None,
             need_date: order.release_date,
             quantity: order.quantity,
-            fulfilled_qty: Decimal::ZERO,
             priority,
-            enables_supply: Some(EnabledSupply::PlannedOrder(order.id)),
-            parent: None,
-            bom_operation_line_id: None,
         },
-        rank,
-        None,
-        order.quantity.into(),
     )
 }
 
-fn enqueue(
-    pending: &mut PendingNodes<'_>,
-    demand: DemandOccurrence,
-    rank: DemandRank,
-    phantom_parent: Option<ReqId>,
-    basis: qty::RequirementBasis,
+fn enqueue<'a>(
+    pending: &mut PendingNodes<'a>,
+    item_id: &crate::ExtKey,
+    site: &crate::ExtKey,
+    pool: &crate::ExtKey,
+    demand: PendingDemand<'a>,
 ) -> Result<(), PlanError> {
     let Some(node) = pending.get_mut(&NodeKey {
-        item_id: demand.node.item_id.clone(),
-        site_location_id: demand.node.site_location_id.clone(),
+        item_id: item_id.clone(),
+        site_location_id: site.clone(),
     }) else {
         return Err(error::internal_invariant(format!(
-            "explosion must target a pending child node, got {:?}",
-            demand.node
+            "explosion must target a pending child node, got {item_id:?} at {site:?}"
         )));
     };
-    node.entry(demand.node.demand_pool_id.clone())
-        .or_default()
-        .demands
-        .push(PendingDemand {
-            occurrence: demand,
-            rank,
-            phantom_parent,
-            basis,
-        });
+    node.entry(pool.clone()).or_default().demands.push(demand);
     Ok(())
 }
 

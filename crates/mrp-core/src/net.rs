@@ -12,6 +12,7 @@ use crate::{
     PoolNodeKey, ReqId, Requirement, SafetyStockPolicy, SourceType, SupplyOccurrence, SupplyRef,
     error,
     graph::{self, SourcingGraph},
+    pages::Pages,
     qty,
     schedule::CalendarIndex,
     sourcing::{choose, sources_for},
@@ -22,12 +23,14 @@ mod explode;
 mod forecast;
 mod hard;
 mod hold;
+mod lineage;
 mod phantom;
 mod ready;
 mod soft;
 mod state;
 
 pub(crate) use actions::receipt_target;
+pub(crate) use lineage::Lineage;
 pub(crate) use state::receipt_timing;
 
 /// Run-local output and the pools still waiting for their parents to finish.
@@ -41,7 +44,7 @@ struct PlanState<'a> {
     cutoffs: Option<&'a mut BTreeMap<ReqId, NaiveDate>>,
     retained_orders: BTreeSet<EnabledSupply>,
     result: PlanningResult,
-    requirement_keys: Vec<String>,
+    requirement_keys: Pages<Lineage<'a>>,
     rows: PlanRows,
 }
 
@@ -125,7 +128,7 @@ impl<'a> Catalog<'a> {
 #[derive(Debug)]
 pub(crate) struct ProjectionInputs<'a> {
     pub(crate) receipts: Vec<UnassignedReceipt<'a>>,
-    pub(crate) requirement_keys: Vec<String>,
+    pub(crate) requirement_keys: Pages<Lineage<'a>>,
     pub(crate) safety_floors: Vec<SafetyFloor>,
 }
 
@@ -253,7 +256,7 @@ fn net_pools<'a>(
         let routes =
             soft::replenishment(snapshot, node, policy, sources, calendars, &subsidiaries)?;
         for (pool_id, mut pool) in pools {
-            let requirements = plan.prepare_pool(&mut pool, policy)?;
+            let requirements = plan.prepare_pool(&mut pool, policy, &pool_id)?;
             let first_order = plan.result.planned_orders.len();
             let common =
                 (protect_floor && pool_id == snapshot.common_pool_id).then(|| PoolNodeKey {
@@ -397,7 +400,7 @@ impl<'a> PlanState<'a> {
             #[cfg(feature = "test-util")]
             cutoffs: None,
             retained_orders,
-            requirement_keys: Vec::new(),
+            requirement_keys: Pages::new(),
             result: PlanningResult {
                 planned_order_loads: Vec::new(),
                 capacity_loads: Vec::new(),
@@ -434,54 +437,64 @@ impl<'a> PlanState<'a> {
         pool.demands.retain(|pending| {
             // Buckets outside the window participate only in matching. Later
             // sales still need a requirement if the caller supplied a lock.
-            let date = pending.occurrence.need_date;
-            let excluded = pending.phantom_parent.is_none()
-                && match &pending.occurrence.demand {
-                    DemandRef::Forecast(_) => !forecast_window.contains(&date),
-                    sale @ (DemandRef::SalesOrderLine(_) | DemandRef::SalesOrderLineRelease(_)) => {
-                        date > horizon && !pool.allocations.iter().any(|a| &a.demand == sale)
-                    }
-                    _ => false,
-                };
-            !excluded && !pending.occurrence.quantity.is_zero()
+            let date = pending.need_date;
+            let excluded = pending.snapshot().is_some_and(|d| match &d.demand {
+                DemandRef::Forecast(_) => !forecast_window.contains(&date),
+                sale @ (DemandRef::SalesOrderLine(_) | DemandRef::SalesOrderLineRelease(_)) => {
+                    date > horizon && !pool.allocations.iter().any(|a| &a.demand == sale)
+                }
+                _ => false,
+            });
+            !excluded && !pending.quantity.is_zero()
         });
+        if pool.demands.is_empty() {
+            pool.demands = Vec::new();
+        }
         pool.demands_ready = true;
         Ok(())
     }
     fn prepare_pool(
         &mut self,
-        pool: &mut state::PoolState<'_>,
+        pool: &mut state::PoolState<'a>,
         policy: &ItemPlanningPolicy,
+        pool_id: &ExtKey,
     ) -> Result<Range<usize>, PlanError> {
         Self::prepare_demands(self.snapshot_date, self.calc_horizon_date, pool, policy)?;
         let first = self.result.requirements.len();
-        for pending in pool.demands.drain(..) {
-            // Count inputs after forecast consumption and horizon filtering.
+        for pending in std::mem::take(&mut pool.demands) {
             // Components and dispatches already reserved their rows at explosion.
-            if self.rows.limit.is_some()
-                && is_snapshot_requirement(&pending.occurrence.demand, pending.phantom_parent)
-            {
+            if self.rows.limit.is_some() && pending.snapshot().is_some() {
                 self.rows.reserve(1)?;
             }
-            let date = pending.occurrence.need_date;
-            let quantity = pending.occurrence.quantity;
-            let priority = (pending.occurrence.priority, pending.rank);
-            let basis = pending.basis;
-            let retained = date > self.calc_horizon_date
-                && pending
-                    .occurrence
-                    .enables_supply
-                    .as_ref()
-                    .is_some_and(|order| self.retained_orders.contains(order));
-            let id = self.add_requirement(pending);
-            if retained {
-                pool.future_inputs.insert(id);
-            }
+            let id = self.rows.next_requirement;
             if policy.phantom {
+                // Snapshot forecasts may have been consumed during preparation.
+                let basis = pending
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.basis)
+                    .unwrap_or_else(|| pending.quantity.into());
                 pool.phantom_basis.insert(id, basis);
             }
-            pool.open_qty.insert(id, quantity);
-            pool.requirement_priority.insert(id, priority);
+            pool.open_qty.insert(id, pending.quantity);
+            pool.requirement_priority.insert(id, pending.priority);
+            self.add_requirement(
+                pending,
+                PoolNodeKey {
+                    item_id: policy.item_id.clone(),
+                    site_location_id: policy.site_location_id.clone(),
+                    demand_pool_id: pool_id.clone(),
+                },
+            );
+            let row = &self.result.requirements[id.slot()];
+            if row.need_date > self.calc_horizon_date
+                && row
+                    .enables_supply
+                    .as_ref()
+                    .is_some_and(|order| self.retained_orders.contains(order))
+            {
+                pool.future_inputs.insert(id);
+            }
         }
         let requirements = first..self.result.requirements.len();
         if !policy.phantom {
@@ -495,32 +508,42 @@ impl<'a> PlanState<'a> {
         Ok(requirements)
     }
 
-    fn add_requirement(&mut self, pending: state::PendingDemand) -> ReqId {
-        let demand = pending.occurrence;
+    fn add_requirement(&mut self, pending: state::PendingDemand<'a>, node: PoolNodeKey) {
+        let (demand, bom_operation_line_id, enables_supply, parent_requirement_id) =
+            if let Some(d) = pending.details {
+                (d.demand, d.line, d.enables_supply, d.phantom_parent)
+            } else {
+                let (id, demand, line) = pending.key.planned_demand();
+                (
+                    demand,
+                    line.cloned(),
+                    Some(EnabledSupply::PlannedOrder(id)),
+                    None,
+                )
+            };
         let id = self.rows.next_requirement;
         self.rows.next_requirement.0 += 1;
         assert!(
             id.slot() == self.result.requirements.len() && id.slot() == self.requirement_keys.len(),
             "requirement {id:?} and its business key must be appended together in sequence"
         );
-        self.requirement_keys.push(demand.durable_key);
+        self.requirement_keys.push(pending.key);
         self.result.requirements.push(Requirement {
             id,
-            node: demand.node,
-            demand: demand.demand,
-            bom_operation_line_id: demand.bom_operation_line_id,
-            enables_supply: demand.enables_supply,
-            parent_requirement_id: pending.phantom_parent,
-            need_date: demand.need_date,
-            required_qty: demand.quantity,
+            node,
+            demand,
+            bom_operation_line_id,
+            enables_supply,
+            parent_requirement_id,
+            need_date: pending.need_date,
+            required_qty: pending.quantity,
             // Only reconciliation sets coverage, even after netting assigns pegs.
             covered_on_time_qty: Decimal::ZERO,
             covered_late_qty: Decimal::ZERO,
-            uncovered_qty: demand.quantity,
+            uncovered_qty: pending.quantity,
             projected_coverage_date: None,
             at_risk: false,
         });
-        id
     }
 
     // A snapshot parent can sort after its child or be outside the run's scope.
@@ -973,7 +996,7 @@ mod tests {
             pool.demands.push(demand.into());
         }
         pool.sort_demands();
-        assert_eq!(pool.demands[0].occurrence.quantity, Decimal::from(2));
+        assert_eq!(pool.demands[0].quantity, Decimal::from(2));
     }
 
     #[test]
@@ -985,12 +1008,14 @@ mod tests {
         leaf.bom_operation_line_id = Some(ExtKey("line".into()));
         let mut pool = state::PoolState::default();
         for id in [ReqId(2), ReqId(1)] {
-            pool.demands.push(state::PendingDemand {
-                phantom_parent: Some(id),
-                ..leaf.clone().into()
-            });
+            let mut pending = state::PendingDemand::from(leaf.clone());
+            pending.details.as_mut().unwrap().phantom_parent = Some(id);
+            pool.demands.push(pending);
         }
         pool.sort_demands();
-        assert_eq!(pool.demands[0].phantom_parent, Some(ReqId(1)));
+        assert_eq!(
+            pool.demands[0].details.as_ref().unwrap().phantom_parent,
+            Some(ReqId(1))
+        );
     }
 }

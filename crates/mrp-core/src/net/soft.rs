@@ -1244,7 +1244,7 @@ impl Routes<'_> {
             orders.push(order);
             let key = SupplyRef::Planned(id);
             let balance = SupplyBalance {
-                durable_key: format!("order:planned:{:020}", id.0).into(),
+                durable_key: "",
                 receipt: None,
                 remaining_qty: quantity,
                 netting_date: Some(schedule.available_date),
@@ -1297,7 +1297,8 @@ mod tests {
         let calendars = CalendarIndex::new(snapshot)?;
         let graph = graph::build(snapshot)?;
         let mut plan = PlanState::new(snapshot, &graph, &calendars)?;
-        let Some((_, mut pool)) = plan.pending.values_mut().find_map(BTreeMap::pop_first) else {
+        let Some((pool_id, mut pool)) = plan.pending.values_mut().find_map(BTreeMap::pop_first)
+        else {
             unreachable!("fixture needs one pool");
         };
         let sources: Vec<_> = snapshot.sources.iter().collect();
@@ -1309,7 +1310,7 @@ mod tests {
             &calendars,
             &BTreeMap::new(),
         )?;
-        let requirements = plan.prepare_pool(&mut pool, &snapshot.policies[0])?;
+        let requirements = plan.prepare_pool(&mut pool, &snapshot.policies[0], &pool_id)?;
         run(&mut plan, &mut pool, requirements, routes.as_ref(), None)?;
         Ok((pool, plan.result))
     }

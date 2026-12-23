@@ -75,12 +75,14 @@ fn earliest(
             }
         }
         for pending in &pool.demands {
-            let d = &pending.occurrence;
-            if pending.phantom_parent.is_some()
-                || reserved.get(&d.demand).is_none_or(|q| *q < d.quantity)
+            if pending
+                .snapshot()
+                .and_then(|d| reserved.get(&d.demand))
+                .is_none_or(|q| *q < pending.quantity)
             {
-                earliest =
-                    Some(earliest.map_or(d.need_date, |date: NaiveDate| date.min(d.need_date)));
+                earliest = Some(earliest.map_or(pending.need_date, |date: NaiveDate| {
+                    date.min(pending.need_date)
+                }));
                 break;
             }
         }

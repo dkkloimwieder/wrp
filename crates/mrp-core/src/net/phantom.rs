@@ -10,11 +10,11 @@ use super::{
 use crate::{ItemSource, PlanError};
 
 /// Expand one level now. Nested phantoms expand in their own graph turn.
-pub(super) fn expand<'a>(
-    plan: &mut PlanState<'_>,
+pub(super) fn expand<'a, 's>(
+    plan: &mut PlanState<'s>,
     pool: &PoolState<'_>,
     requirements: Range<usize>,
-    catalog: &Catalog<'_>,
+    catalog: &Catalog<'s>,
     source: impl Fn(chrono::NaiveDate) -> Result<&'a ItemSource, PlanError>,
 ) -> Result<(), PlanError> {
     for row in &plan.result.requirements[requirements] {
@@ -24,14 +24,11 @@ pub(super) fn expand<'a>(
             catalog,
             source(row.need_date)?,
             ComponentParent {
-                durable_key: &plan.requirement_keys[row.id.slot()],
+                origin: explode::Parent::Phantom(row, &plan.requirement_keys[row.id.slot()].path()),
                 node: &row.node,
                 basis: pool.phantom_basis[&row.id],
                 need_date: row.need_date,
                 priority: pool.requirement_priority[&row.id],
-                demand: row.demand.clone(),
-                enables_supply: row.enables_supply.clone(),
-                phantom_parent: Some(row.id),
             },
         )?;
     }
@@ -186,6 +183,37 @@ mod tests {
             assert_eq!(leaf.parent_requirement_id, Some(result.requirements[0].id));
             assert_eq!(leaf.need_date, day(3));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn future_retained_job_plans_its_phantom_leaves_beyond_the_horizon() -> Result<(), PlanError> {
+        let mut f = kit();
+        let parent = f.b.item("machine");
+        f.b.buy(&parent, 1);
+        let sale = f.b.sale(&parent, 1, 1);
+        let job = f.b.work_order(&parent, 1, 3, 4, Some(1));
+        f.b.hard_allocation(&job, &sale, 1);
+        let input = f.b.work_order_input(&job, &f.kit, 2, 3);
+        let purchase = f.b.po(&f.bolt, 4, 2);
+        let mut snapshot = with_phantoms(f.b, &[&f.kit]);
+        snapshot.policies[1].combine_days = 0; // Bolt needs are netted separately.
+        snapshot.display_horizon_date = day(1);
+        snapshot.calc_horizon_date = day(1);
+        let result = crate::plan(&snapshot)?;
+        let bolt = result
+            .requirements_for_demand(&input)
+            .find(|row| row.node == f.bolt)
+            .expect("bolt leaf");
+        let peg = result.pegs(bolt.id).next().expect("bolt peg");
+        assert_eq!(peg.supply, purchase);
+        assert_eq!(peg.pegged_qty, Decimal::from(4));
+        let lot = result
+            .planned_orders_for_node(&f.plate)
+            .next()
+            .expect("plate lot");
+        assert_eq!(lot.quantity, Decimal::TWO);
+        assert_eq!(lot.available_date, day(3));
         Ok(())
     }
 

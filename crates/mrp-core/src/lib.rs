@@ -21,6 +21,7 @@ pub mod graph;
 mod ids;
 pub mod lot_sizing;
 mod net;
+mod pages;
 mod propagate;
 pub mod qty;
 mod result;

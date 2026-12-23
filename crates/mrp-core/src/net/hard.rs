@@ -114,10 +114,11 @@ mod tests {
             &graph::build(snapshot)?,
             &CalendarIndex::new(snapshot)?,
         )?;
-        let Some((_, mut pool)) = plan.pending.values_mut().find_map(BTreeMap::pop_first) else {
+        let Some((pool_id, mut pool)) = plan.pending.values_mut().find_map(BTreeMap::pop_first)
+        else {
             unreachable!("hard matching fixture must supply a pool");
         };
-        plan.prepare_pool(&mut pool, &snapshot.policies[0])?;
+        plan.prepare_pool(&mut pool, &snapshot.policies[0], &pool_id)?;
         Ok((pool, plan.result))
     }
 
