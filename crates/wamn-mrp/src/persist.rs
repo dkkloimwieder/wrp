@@ -400,6 +400,22 @@ fn validate_result(
                 .get(id)
                 .ok_or_else(|| error::invalid_result("unknown load work center"))
         };
+        let mut remaining = BTreeMap::new();
+        for order in &result.planned_orders {
+            if order.order_type == OrderType::Work
+                && let Some(route) = order
+                    .bom_revision_id
+                    .as_ref()
+                    .and_then(|id| input.routes.get(id))
+            {
+                for op in route {
+                    remaining.insert(
+                        (order.id, &op.bom_operation_id, &op.work_center_id),
+                        op.required_s(order.quantity)?,
+                    );
+                }
+            }
+        }
         let mut seconds = BTreeMap::new();
         for row in &result.planned_order_loads {
             let order = lookup(&orders, row.planned_order_id)?;
@@ -410,20 +426,16 @@ fn validate_result(
             {
                 return Err(error::invalid_result("invalid work order load or date"));
             }
-            let route = order
-                .bom_revision_id
-                .as_ref()
-                .and_then(|id| input.routes.get(id));
-            if !route.is_some_and(|ops| {
-                ops.iter().any(|op| {
-                    op.bom_operation_id == row.bom_operation_id
-                        && op.work_center_id == row.work_center_id
-                })
-            }) {
+            let Some(left) =
+                remaining.get_mut(&(order.id, &row.bom_operation_id, &row.work_center_id))
+            else {
                 return Err(error::invalid_result(
                     "load operation or work center differs from the planned route",
                 ));
-            }
+            };
+            *left = left
+                .checked_sub(row.load_s)
+                .ok_or_else(|| error::invalid_result("operation load overflow"))?;
             if !center(&row.work_center_id)?.unlimited {
                 let total = seconds
                     .entry((&row.work_center_id, row.load_date))
@@ -432,6 +444,11 @@ fn validate_result(
                     .checked_add(row.load_s)
                     .ok_or_else(|| error::invalid_result("daily load overflow"))?;
             }
+        }
+        if remaining.values().any(|&s| s != 0) {
+            return Err(error::invalid_result(
+                "operation load differs from required seconds",
+            ));
         }
         for row in &result.capacity_loads {
             let wc = center(&row.work_center_id)?;

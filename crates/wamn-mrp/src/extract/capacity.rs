@@ -48,10 +48,12 @@ pub(super) async fn load(
     options: &ExtractOptions,
     timezone: &str,
     horizon: NaiveDate,
+    route_centers: BTreeSet<Uuid>,
     warnings: &mut Vec<String>,
 ) -> Result<(CapacityInput, usize), Error> {
     let mut input = CapacityInput::default();
-    let (missing, centers) = work_orders::load_capacity(db, options, timezone, &mut input).await?;
+    let (missing, centers) =
+        work_orders::load_capacity(db, options, timezone, route_centers, &mut input).await?;
     let centers = centers.as_deref();
     // Any seven days in UTC give the regular wall-clock week without DST.
     let start = DateTime::UNIX_EPOCH;
@@ -136,10 +138,10 @@ fn check_center(input: &CapacityInput, id: &ExtKey) -> Result<(), Error> {
     Ok(())
 }
 
-fn check_routes(snapshot: &PlanningSnapshot, input: &CapacityInput) -> Result<usize, Error> {
+pub(super) fn replenishing_revisions(snapshot: &PlanningSnapshot) -> BTreeSet<ExtKey> {
     let policies = horizon::route_policies(snapshot);
     // A selected revision can serve several items, including phantoms.
-    let revisions: BTreeSet<_> = snapshot
+    snapshot
         .sources
         .iter()
         .filter(|source| {
@@ -148,8 +150,16 @@ fn check_routes(snapshot: &PlanningSnapshot, input: &CapacityInput) -> Result<us
                     .get(&(&source.item_id, &source.site_location_id))
                     .is_some_and(|p| p.replenishes_stock())
         })
-        .filter_map(|source| source.bom_revision_id.as_ref())
-        .collect();
+        .filter_map(|source| source.bom_revision_id.clone())
+        .collect()
+}
+
+pub(super) fn check(
+    revisions: &BTreeSet<ExtKey>,
+    input: &CapacityInput,
+    orders: usize,
+    warnings: &mut Vec<String>,
+) -> Result<(), Error> {
     let mut missing = 0;
     for revision in revisions {
         if let Some(operations) = input.routes.get(revision) {
@@ -160,16 +170,6 @@ fn check_routes(snapshot: &PlanningSnapshot, input: &CapacityInput) -> Result<us
             missing += 1;
         }
     }
-    Ok(missing)
-}
-
-pub(super) fn check(
-    snapshot: &PlanningSnapshot,
-    input: &CapacityInput,
-    orders: usize,
-    warnings: &mut Vec<String>,
-) -> Result<(), Error> {
-    let missing = check_routes(snapshot, input)?;
     if missing > 0 || orders > 0 {
         let routes_label = if missing == 1 { "route" } else { "routes" };
         let orders_label = if orders == 1 { "order" } else { "orders" };

@@ -764,6 +764,29 @@ async fn published_loads_are_guarded_and_firmed_once(pool: PgPool) -> Result<()>
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn capacity_off_extracts_while_work_center_is_locked(pool: PgPool) -> Result<()> {
+    let (f, _, _, _) = cross_subsidiary_route(&pool).await?;
+    let mut blocker = pool.begin().await?;
+    sqlx::query("LOCK TABLE work_center IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await?;
+    let runner = PgPool::connect_with(
+        pool.connect_options()
+            .as_ref()
+            .clone()
+            .options([("lock_timeout", "100ms")]),
+    )
+    .await?;
+    let mut opts = options();
+    opts.scope_subsidiary_id = Some(f.site.subsidiary);
+    opts.plan_capacity = Some(false);
+    let data = extract(&runner, &opts).await?;
+    assert!(data.snapshot.capacity.is_none());
+    assert!(data.snapshot.sources[0].lead_time_per_unit_days.is_some());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn capacity_off_persists_while_load_tables_are_locked(pool: PgPool) -> Result<()> {
     capacity_sale(&pool).await?;
     let mut blocker = pool.begin().await?;
@@ -805,6 +828,53 @@ async fn plan_for_validation(
     let handle = wamn_mrp::test_util::admit(pool, &simulation(options())).await?;
     let data = wamn_mrp::test_util::extract_for_run(pool, &handle).await?;
     Ok((handle, plan(&data.snapshot)?))
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn rejects_missing_operation_even_with_matching_daily_totals(pool: PgPool) -> Result<()> {
+    let (f, other, _, first) = cross_subsidiary_route(&pool).await?;
+    plan_sale(&f, 16, 16, 7).await?;
+    let (handle, mut result) = plan_for_validation(&pool).await?;
+    result
+        .planned_order_loads
+        .retain(|r| r.bom_operation_id.0 != first.to_string());
+    result
+        .capacity_loads
+        .retain(|r| r.work_center_id.0 != other.site.work_center.to_string());
+    assert_eq!(result.planned_order_loads.len(), 1);
+    assert_eq!(result.capacity_loads.len(), 1);
+    assert!(
+        wamn_mrp::test_util::persist(&pool, &handle, &result)
+            .await
+            .is_err_and(|e| e.is_invalid_result())
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn rejects_wrong_operation_seconds_even_with_matching_daily_totals(
+    pool: PgPool,
+) -> Result<()> {
+    capacity_sale(&pool).await?;
+    let (handle, mut result) = plan_for_validation(&pool).await?;
+    let row = result
+        .planned_order_loads
+        .iter_mut()
+        .find(|r| r.load_s > 1)
+        .context("missing multi-second operation day")?;
+    row.load_s -= 1;
+    result
+        .capacity_loads
+        .iter_mut()
+        .find(|r| r.work_center_id == row.work_center_id && r.load_date == row.load_date)
+        .context("missing daily total")?
+        .load_s -= 1;
+    assert!(
+        wamn_mrp::test_util::persist(&pool, &handle, &result)
+            .await
+            .is_err_and(|e| e.is_invalid_result())
+    );
+    Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -1129,6 +1199,176 @@ async fn running_step_uses_base_units_once_and_only_idle_work_needs_setup(
     Ok(())
 }
 
+async fn cross_subsidiary_route(pool: &PgPool) -> Result<(Fixture, Fixture, Bom, Uuid)> {
+    let (f, bom) = route(pool).await?;
+    let other = Fixture::named(pool.clone(), "other").await?;
+    let remote = other.site.work_center;
+    sqlx::query("INSERT INTO work_center_shift_calendar SELECT $1,id FROM shift_calendar")
+        .bind(remote)
+        .execute(pool)
+        .await?;
+    let first: Uuid = sqlx::query_scalar(
+        "INSERT INTO bom_operation (bom_revision_id,line_number,number,work_center_id,type_id,status_id)
+         SELECT bom_revision_id,5,'first',$1,type_id,status_id FROM bom_operation RETURNING id"
+    ).bind(remote).fetch_one(pool).await?;
+    sqlx::query("UPDATE bom_operation SET run_rate=1,setup_time=0")
+        .execute(pool)
+        .await?;
+    Ok((f, other, bom, first))
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn scoped_non_replenishing_route_excludes_remote_work(pool: PgPool) -> Result<()> {
+    let (f, other, _, _) = cross_subsidiary_route(&pool).await?;
+    other
+        .work_order("private", other.item("part").await?, 16, 0, 3, 4)
+        .await?;
+    sqlx::query("DELETE FROM work_center_shift_calendar WHERE work_center_id=$1")
+        .bind(other.site.work_center)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE work_order_operation SET run_rate=1")
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE item_planning_policy SET planning_method='none' WHERE site_location_id=$1")
+        .bind(f.site.id)
+        .execute(&pool)
+        .await?;
+    let mut opts = options();
+    opts.scope_subsidiary_id = Some(f.site.subsidiary);
+    let data = extract(&pool, &opts).await?;
+    assert!(data.warnings.is_empty(), "{:?}", data.warnings);
+    let input = data.snapshot.capacity.context("missing capacity")?;
+    assert!(input.routes.is_empty());
+    assert!(input.existing_orders.is_empty());
+    assert_eq!(input.work_centers.len(), 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn scoped_unrated_route_excludes_remote_work(pool: PgPool) -> Result<()> {
+    let (f, other, bom, _) = cross_subsidiary_route(&pool).await?;
+    other
+        .work_order("private", other.item("part").await?, 16, 0, 3, 4)
+        .await?;
+    // The remote step has a rate, but the local step does not.
+    sqlx::query("UPDATE bom_operation SET run_rate=NULL WHERE id=$1")
+        .bind(bom.operation)
+        .execute(&pool)
+        .await?;
+    let mut opts = options();
+    opts.scope_subsidiary_id = Some(f.site.subsidiary);
+    let data = extract(&pool, &opts).await?;
+    assert_eq!(data.warnings.len(), 1);
+    assert!(
+        data.warnings[0].contains("1 route and 0 orders"),
+        "{:?}",
+        data.warnings
+    );
+    let input = data.snapshot.capacity.context("missing capacity")?;
+    assert!(input.routes.is_empty());
+    assert_eq!(input.work_centers.len(), 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_15_scoped_run_keeps_remote_operation_and_existing_hours(pool: PgPool) -> Result<()> {
+    let (f, mut other, bom, first) = cross_subsidiary_route(&pool).await?;
+    let remote = other.site.work_center;
+    sqlx::query("UPDATE item_source SET lead_time_days=1")
+        .execute(&pool)
+        .await?;
+    let full = wamn_mrp::persist::load_run(&pool, plan_sale(&f, 16, 16, 7).await?).await?;
+    assert_eq!(full.planned_orders[0].release_date, day(3));
+    let mut scoped = options();
+    scoped.scope_subsidiary_id = Some(f.site.subsidiary);
+    scoped.plan_capacity = Some(false);
+    let snapshot = extract(&pool, &scoped).await?.snapshot;
+    assert_ne!(
+        snapshot.sources[0].lead_time_days, 2,
+        "fixed lead masks a missing duration estimate"
+    );
+    assert_eq!(
+        snapshot.sources[0].lead_time_per_unit_days,
+        Some(Decimal::new(125, 3))
+    );
+    let off = plan(&snapshot)?;
+    assert_eq!(off.planned_orders[0].release_date, day(3));
+    assert!(off.planned_order_loads.is_empty());
+
+    scoped.plan_capacity = Some(true);
+    for (busy, release) in [(false, day(3)), (true, day(2))] {
+        if busy {
+            // The other site's receipt of the same item cannot cover our sale.
+            let item = sqlx::query_scalar("SELECT item_id FROM item_source")
+                .fetch_one(&pool)
+                .await?;
+            other.uom = f.uom;
+            other.policy(item, Default::default()).await?;
+            other.work_order("busy", item, 16, 0, 3, 4).await?;
+            sqlx::query("UPDATE work_order_operation SET run_rate=1")
+                .execute(&pool)
+                .await?;
+        }
+        let id = run(&pool, &simulation(scoped.clone())).await?.run_id;
+        let result = wamn_mrp::persist::load_run(&pool, id).await?;
+        assert_eq!(result.planned_orders.len(), 1);
+        let order = &result.planned_orders[0];
+        assert_eq!((order.release_date, order.receipt_date), (release, day(7)));
+        assert_eq!(result.planned_order_loads.len(), 2);
+        for (op, center, date) in [
+            (first, remote, release),
+            (bom.operation, f.site.work_center, day(4)),
+        ] {
+            assert!(
+                result
+                    .planned_order_loads
+                    .iter()
+                    .any(|row| row.bom_operation_id.0 == op.to_string()
+                        && row.work_center_id.0 == center.to_string()
+                        && row.load_date == date
+                        && row.load_s == 57600)
+            );
+        }
+        if busy {
+            assert!(result.capacity_loads.iter().any(|row| row.work_center_id.0
+                == remote.to_string()
+                && row.load_date == day(3)
+                && row.existing_s == 57600
+                && row.capacity_s == 57600));
+            assert!(!sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM mrp_supply WHERE mrp_run_id=$1 AND work_order_id IS NOT NULL)"
+            ).bind(id).fetch_one(&pool).await?);
+        } else {
+            assert_eq!(result.planned_order_loads, full.planned_order_loads);
+        }
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn missing_route_center_names_operation_and_center(pool: PgPool) -> Result<()> {
+    let (_, bom) = route(&pool).await?;
+    // Simulate a dangling reference in this test's isolated catalog.
+    sqlx::query("ALTER TABLE bom_operation DROP CONSTRAINT bom_operation_work_center_id_fkey")
+        .execute(&pool)
+        .await?;
+    let missing: Uuid = sqlx::query_scalar(
+        "UPDATE bom_operation SET number='cut', work_center_id=uuidv7() RETURNING work_center_id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let message = extract(&pool, &options())
+        .await
+        .err()
+        .context("missing work center accepted")?
+        .to_string();
+    assert!(message.contains("cut"), "{message}");
+    assert!(message.contains(&bom.operation.to_string()), "{message}");
+    assert!(message.contains(&missing.to_string()), "{message}");
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn scoped_run_counts_other_sites_open_work_on_its_center(pool: PgPool) -> Result<()> {
     let (f, _) = route(&pool).await?;
@@ -1264,20 +1504,8 @@ async fn renumbering_preserves_relative_operation_sequence(pool: PgPool) -> Resu
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn scoped_reconstruction_respects_stored_hours_at_other_center(pool: PgPool) -> Result<()> {
-    let (f, _) = route(&pool).await?;
-    let other = Fixture::named(pool.clone(), "other").await?;
-    sqlx::query("INSERT INTO work_center_shift_calendar SELECT $1,id FROM shift_calendar")
-        .bind(other.site.work_center)
-        .execute(&pool)
-        .await?;
+    let (f, other, _, _) = cross_subsidiary_route(&pool).await?;
     // Reserve Thursday at the other center and Friday at the selected center.
-    sqlx::query(
-        "INSERT INTO bom_operation (bom_revision_id,line_number,number,work_center_id,type_id,status_id)
-         SELECT bom_revision_id,5,'first',$1,type_id,status_id FROM bom_operation"
-    ).bind(other.site.work_center).execute(&pool).await?;
-    sqlx::query("UPDATE bom_operation SET run_rate=1,setup_time=0")
-        .execute(&pool)
-        .await?;
     let firm = firm_run(&pool, plan_sale(&f, 16, 16, 7).await?).await?[0];
 
     // The job due Friday needs the same centers in reverse order.

@@ -346,21 +346,31 @@ pub(super) async fn load_routes(
 }
 
 #[derive(sqlx::FromRow)]
-struct Operation {
+pub(super) struct Operation {
     id: Uuid,
     bom_revision_id: Uuid,
     #[sqlx(flatten)]
     duration: duration::Operation,
 }
 
-pub(super) async fn load_durations(
+impl Operation {
+    pub(super) fn route_center(&self, revisions: &BTreeSet<ExtKey>) -> Option<Uuid> {
+        revisions
+            .contains(&key(self.bom_revision_id))
+            .then_some(self.duration.work_center_id)
+    }
+}
+
+pub(super) async fn operations(
     db: &mut PgConnection,
     revisions: Vec<Uuid>,
-    snapshot: &mut PlanningSnapshot,
-) -> Result<(), Error> {
+) -> Result<Vec<Operation>, Error> {
+    if revisions.is_empty() {
+        return Ok(Vec::new());
+    }
     // Keep invalid rows even when a missing rate rules out an estimate.
     // Return NULL for invalid numbers so sqlx never decodes nonfinite decimals.
-    let mut rows = sqlx::query_as::<_, Operation>(
+    Ok(sqlx::query_as::<_, Operation>(
         "WITH operations AS (
              SELECT o.id, o.bom_revision_id, o.line_number, o.number, o.work_center_id,
                     o.run_rate IS NOT NULL AS has_rate,
@@ -380,8 +390,16 @@ pub(super) async fn load_durations(
          ORDER BY o.bom_revision_id, o.line_number",
     )
     .bind(revisions)
-    .fetch_all(&mut *db)
-    .await?;
+    .fetch_all(db)
+    .await?)
+}
+
+pub(super) async fn load_durations(
+    db: &mut PgConnection,
+    mut rows: Vec<Operation>,
+    replenishing: &BTreeSet<ExtKey>,
+    snapshot: &mut PlanningSnapshot,
+) -> Result<(), Error> {
     let seconds = duration::weekly_seconds(db, rows.iter().map(|o| &o.duration)).await?;
     if let Some(input) = &mut snapshot.capacity {
         // A resource can have working time even when the center has no
@@ -393,19 +411,35 @@ pub(super) async fn load_durations(
             if !op.duration.has_shifts(&seconds) {
                 fixed_lead.insert(op.bom_revision_id);
             }
-            let work_center_id = key(op.duration.work_center_id);
-            if input.work_centers.contains_key(&work_center_id) {
-                input
-                    .routes
-                    .entry(key(op.bom_revision_id))
-                    .or_default()
-                    .push(CapacityOperation {
-                        bom_operation_id: key(op.id),
-                        work_center_id,
-                        setup_s,
-                        run_rate,
-                    });
+            let Some(center) = op.route_center(replenishing) else {
+                continue;
+            };
+            let work_center_id = key(center);
+            if !input.work_centers.contains_key(&work_center_id) {
+                let number =
+                    sqlx::query_scalar::<_, String>("SELECT number FROM work_center WHERE id=$1")
+                        .bind(center)
+                        .fetch_optional(&mut *db)
+                        .await?;
+                let center = match number {
+                    Some(number) => format!("{number} ({center})"),
+                    None => center.to_string(),
+                };
+                return Err(error::unknown(
+                    "work center",
+                    format!("{center} for operation {} ({})", op.duration.number, op.id),
+                ));
             }
+            input
+                .routes
+                .entry(key(op.bom_revision_id))
+                .or_default()
+                .push(CapacityOperation {
+                    bom_operation_id: key(op.id),
+                    work_center_id,
+                    setup_s,
+                    run_rate,
+                });
         }
         rows.retain(|op| !fixed_lead.contains(&op.bom_revision_id));
     }

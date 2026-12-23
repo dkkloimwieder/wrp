@@ -426,9 +426,12 @@ pub(super) async fn load_capacity(
     db: &mut PgConnection,
     options: &ExtractOptions,
     timezone: &str,
+    mut route_centers: BTreeSet<Uuid>,
     input: &mut CapacityInput,
 ) -> Result<(usize, Option<Vec<Uuid>>), Error> {
     let scope = if let Some(owner) = options.scope_subsidiary_id {
+        // A route belongs to its revision's site. Existing work competes
+        // at every center on that route, regardless of who owns the center.
         let ids = sqlx::query_scalar::<_, Uuid>(
             "SELECT w.id FROM work_center w JOIN location l ON l.id=w.site_location_id
              WHERE l.subsidiary_id=$1",
@@ -436,7 +439,8 @@ pub(super) async fn load_capacity(
         .bind(owner)
         .fetch_all(&mut *db)
         .await?;
-        Some(ids.into_iter().collect::<BTreeSet<_>>())
+        route_centers.extend(ids);
+        Some(route_centers)
     } else {
         None
     };

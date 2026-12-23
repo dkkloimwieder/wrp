@@ -249,25 +249,31 @@ pub(crate) async fn extract_snapshot(
         retained_orders: Default::default(),
     };
     let revisions = master::load_routes(&mut tx, &timezone, &mut snapshot).await?;
+    let operations = master::operations(&mut tx, revisions).await?;
     let mut warnings = Vec::new();
+    let mut replenishing = BTreeSet::new();
     let mut missing_orders = 0;
     if plan_capacity {
+        replenishing = capacity::replenishing_revisions(&snapshot);
+        let centers = operations
+            .iter()
+            .filter_map(|op| op.route_center(&replenishing))
+            .collect();
         let (input, missing) = capacity::load(
             &mut tx,
             options,
             &timezone,
             snapshot.calc_horizon_date,
+            centers,
             &mut warnings,
         )
         .await?;
         snapshot.capacity = Some(input);
         missing_orders = missing;
     }
-    if !revisions.is_empty() {
-        master::load_durations(&mut tx, revisions, &mut snapshot).await?;
-    }
+    master::load_durations(&mut tx, operations, &replenishing, &mut snapshot).await?;
     if let Some(input) = &snapshot.capacity {
-        capacity::check(&snapshot, input, missing_orders, &mut warnings)?;
+        capacity::check(&replenishing, input, missing_orders, &mut warnings)?;
     }
     let mut data = Extracted {
         snapshot,

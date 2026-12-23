@@ -47,7 +47,7 @@ pub(super) async fn weekly_seconds<'a>(
 
 #[derive(sqlx::FromRow)]
 pub(super) struct Operation {
-    number: String,
+    pub(super) number: String,
     pub(super) work_center_id: Uuid,
     workday_mask: i16,
     rate: Option<Decimal>,
