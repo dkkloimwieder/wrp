@@ -83,7 +83,8 @@ Capacity planning limits the time that new lots can use at each work center each
 It defaults to off. With capacity off, MRP skips capacity data and checks and produces the same plan as before.
 With capacity on, existing orders take their hours first.
 MRP moves a lot and its component needs earlier if the work center lacks time near the due date.
-If the lot cannot fit, MRP uses the first free hours from the earliest allowed release.
+Each operation runs on consecutive open days and uses its full share of time on every day between its first and last.
+If the lot cannot fit, MRP searches forward from the earliest allowed release for the first such opening.
 
 Both `run` and `simulate` accept `--capacity on` or `--capacity off` for one run.
 Omit the option to use `system_setting.plan_capacity`.

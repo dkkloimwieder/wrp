@@ -205,6 +205,31 @@ fn loaded(seed: u64) -> PlanningSnapshot {
     }
     s
 }
+
+// Read the calendar between the two endpoints independently of the walk.
+fn check_consecutive(seed: u64, wc: &WorkCenterCapacity, rows: &[&mrp_core::PlannedOrderLoad]) {
+    let first = rows[0].load_date;
+    let last = rows[rows.len() - 1].load_date;
+    let expected = first
+        .iter_days()
+        .skip(1)
+        .take_while(|&d| d < last)
+        .filter_map(|date| {
+            let hours = wc.on(date);
+            let share = hours.station_s.min(hours.bucket_s);
+            (share > 0).then_some((date, share))
+        });
+    let actual = rows
+        .iter()
+        .filter(|l| first < l.load_date && l.load_date < last)
+        .map(|l| (l.load_date, l.load_s));
+    assert_eq!(
+        actual.collect::<Vec<_>>(),
+        expected.collect::<Vec<_>>(),
+        "seed {seed}, {rows:?}"
+    );
+}
+
 #[test]
 fn capacity_12_random_load_and_sequence() {
     let mut full = 0;
@@ -268,6 +293,7 @@ fn capacity_12_random_load_and_sequence() {
                 let mut prev = o.release_date;
                 for step in &c.routes[rev] {
                     let rows = operations.remove(&(o.id, &step.bom_operation_id)).unwrap();
+                    check_consecutive(seed, &c.work_centers[&step.work_center_id], &rows);
                     let mut total = 0;
                     for l in rows {
                         assert_eq!(l.work_center_id, step.work_center_id);

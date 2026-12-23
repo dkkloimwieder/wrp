@@ -701,8 +701,19 @@ Use checked arithmetic without floating point.
 3. Take the least of the remaining operation seconds, free bucket seconds and the time left in the lot's station day.
    Each booking uses a fraction of a day. Divide its seconds by the center's station day in seconds (`station_s`). Sum these fractions across operations and centers.
    Keep the sum at most one, rounding remaining time down if necessary.
-   Skip full or closed days. An unlimited center ignores the bucket but still uses station time and follows operation order.
-4. If the lot cannot fit, discard the attempt. Start again at the first allowed site working day and take the first free hours in route order.
+   An unlimited center ignores the bucket but still uses station time and follows operation order.
+
+   Run each operation on consecutive open days of its center. A finite center is open when both station and bucket seconds are positive.
+   Skip closed days without breaking the operation. The lot's full share on an open day is one station day capped by the bucket, before other load.
+   Only the first and last days of the operation may use less.
+
+   Working backward, take the free hours on the last day, including any time left on a day shared with the next operation.
+   Each earlier open day must provide the full share or all remaining seconds, whichever is less.
+   If other load prevents this, discard only this operation's bookings and restart with the free hours on that day.
+   If none remain, move to the next day with free time in the search direction. Keep the hours of operations already placed.
+   Count other split lots in the trial as other load. Apply the same rule to source trials, cutoff calculations and orders without usable stored hours.
+4. If the lot cannot fit, discard the attempt. Start again at the first allowed site working day in route order.
+   Apply the same rule forward, taking the first day's free hours and restarting on any later open day that cannot provide the required time.
    A reorder point lot always starts with this forward search.
    Stop 1,830 calendar days after `calc_horizon_date`. If work remains, fail the run and name the work center.
 5. Release on the first booked date or the preceding site working day if the site closes that day.
@@ -712,7 +723,7 @@ Use checked arithmetic without floating point.
    Otherwise use the required date from the lead time rule without capacity.
    Only a required release before Day 0 sets `past_due`. Set each component's need date to `release_date`.
 
-**Limits of daily placement.** MRP can use hours on both sides of a full day. Setup can span closed hours.
+**Limits of daily placement.** Two operations of a lot can be days apart if a work center is full. Setup can span closed hours.
 The scheduler pauses a job during closed hours but never interrupts it for another job.
 MRP checks neither station assignment nor sequence within a day.
 It ignores efficiency factors, capabilities and resource requirements of individual operations.
@@ -1375,7 +1386,7 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
 3. **Phase 3 (Separate Future Initiatives)** includes DDMRP, allocation by source quota and revision-sensitive inventory.
    The separate scheduler handles finite scheduling of individual resources.
 
-Rows 190 through 213 cover capacity. Unless a row says otherwise, use one station with a 100% limit.
+Rows 190 through 219 cover capacity. Unless a row says otherwise, use one station with a 100% limit.
 Open from 06:00 to 22:00 Monday through Friday. Take the snapshot before the shift.
 Rows 212 and 213 measure direct production lateness. Compare each sales release's last production finish with local midnight at the start of its need date.
 Count production only when pegged to the sales requirement itself. Component requirements under a phantom inherit the sales reference but do not count.
@@ -1583,8 +1594,8 @@ For orders, compare the last finish with the due time. Round each positive delay
 | 197. Repeat row 196 from Thursday with a fence ending on Saturday. | Skip Saturday because release on Friday violates the fence. Start on Monday. |
 | 198. Take the snapshot at 08:00 on a weekday. | Count 14 station hours today. At 90%, allow 12.6 hours. |
 | 199. Start Monday. Five lots of 16 hours each must arrive by Wednesday. Convert all five and plan again. | Supply on Tuesday, Wednesday, Thursday, Friday and Monday. Emit three `capacity_delay` messages and no past due release. Order nothing on the next run. |
-| 200. Start Monday at 90%. Demand needs three units on Thursday (D3). Each lot makes one unit in 20 hours. | Receive on Wednesday, Thursday and the next Monday (working days 2, 3 and 5, calendar days 2, 3 and 7). Convert all and plan again without new orders. |
-| 201. Generate random items and operations that share work centers. | New load stays within free seconds and uses zero on overbooked days. Keep operation order and use at most one station day per lot per day. |
+| 200. Start Monday at 90%. Demand needs three units on Thursday (D3). Each lot makes one unit in 20 hours. | Receive on Wednesday, Thursday and the next Monday (working days 2, 3 and 5, calendar days 2, 3 and 7). The third lot uses 14.4 hours on Thursday and 5.6 on Friday. Convert all and plan again without new orders. |
+| 201. Generate random items and operations that share work centers. | New load stays within free seconds and uses zero on overbooked days. Keep operation order and use at most one station day per lot per day. For each operation, check every open day between its first and last against the full share for that day. |
 | 202. Repeat row 201 with capacity off and on. Convert all lots and plan again. Repeat with half the lots. | Report repeat cases and quantities. After full conversion, allow at most one extra case per 1,000 with capacity on. Explain each extra case. |
 | 203. A full make source ranks first. A vendor can deliver on time. Also try a failed backward search and an abandoned POQ window. | Buy from the vendor. Leave no bookings from any discarded attempt. |
 | 204. A needs only a refill. B has a sale tomorrow. One day remains free. | Give B the day. Swap keys and shuffle inputs with the same result. |
@@ -1597,6 +1608,12 @@ For orders, compare the last finish with the due time. Round each positive delay
 | 211. Persist and reload a plan with existing and new load. | Match the pure result to the second for each operation and each center by day. |
 | 212. On Thursday, plan three items with one job of 16 hours each for sales next Tuesday. Schedule both plans with finite capacity. | With MRP capacity off, release all on Monday and count two late lines. With it on, release on Thursday, Friday and Monday. Evaluate the same lines and count none late. |
 | 213. Summarize five orders with late work and one unscheduled order. Include two releases on one line, a split line and a purchase. | Two orders each finish one day late after rounding. Of four lines, three use production and one lacks a complete schedule. Both evaluated lines run late by an average of 1.5 days and a maximum of two. |
+| 214. Thursday is full. A 20-hour operation is due for receipt on Monday. | Book 4 hours on Tuesday and 16 on Wednesday. Leave Friday free. |
+| 215. Two stations have 12 hours free in total on Thursday. A 40-hour operation is due for receipt on Monday. | Book 12 hours on Tuesday, 16 on Wednesday and 12 on Thursday. |
+| 216. A 20-hour operation is due for receipt on Tuesday. | Book 4 hours on Friday and 16 on Monday across the closed weekend. |
+| 217. Weld for 20 hours then paint for 6. Welding is full on Thursday. Receipt is due Monday. | Weld 4 hours on Tuesday and 16 on Wednesday. Keep 6 hours of painting on Friday. |
+| 218. Start Monday with 4 hours free. Tuesday is full. A 20-hour operation is due for receipt on Wednesday. | Search forward. Book 16 hours on Wednesday and 4 on Thursday. Leave Monday's 4 hours free and report a capacity delay. |
+| 219. Repeat row 214 for an existing order without stored hours. | Reserve 4 hours on Tuesday and 16 on Wednesday. Keep the existing receipt date. |
 
 Two earlier tests also cover dated sources. `adjacent_dated_routes_are_accepted` accepts a
 change from D90 to D91. `fenced_release_after_expiry_keeps_the_need_date_source` keeps the

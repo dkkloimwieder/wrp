@@ -214,6 +214,142 @@ fn dates(r: &PlanningResult) -> Vec<NaiveDate> {
     v.sort();
     v
 }
+
+#[test]
+fn row_214_full_thursday_discards_friday() {
+    let mut s = shop(20, 1, 7);
+    cap(&mut s)
+        .stored_operations
+        .push(stored("W", day(3), 16 * H));
+    let r = plan(&s).unwrap();
+    assert_eq!(
+        loads(&r),
+        [(1, "weld", day(1), 4 * H), (1, "weld", day(2), 16 * H)]
+    );
+    assert_dates(&r, &[(1, 1, 3)]);
+    assert!(r.capacity_loads.iter().all(|l| l.load_date != day(4)));
+}
+
+#[test]
+fn row_215_restart_with_thursdays_free_hours() {
+    let mut s = shop(40, 1, 7);
+    let c = cap(&mut s);
+    c.work_centers.insert(key("W"), center(16, 32 * H));
+    c.stored_operations.push(stored("W", day(3), 20 * H));
+    assert_eq!(
+        loads(&plan(&s).unwrap()),
+        [
+            (1, "weld", day(1), 12 * H),
+            (1, "weld", day(2), 16 * H),
+            (1, "weld", day(3), 12 * H),
+        ]
+    );
+}
+
+#[test]
+fn row_216_closed_weekend_keeps_friday_and_monday_together() {
+    let s = shop(20, 1, 8);
+    assert_eq!(
+        loads(&plan(&s).unwrap()),
+        [(1, "weld", day(4), 4 * H), (1, "weld", day(7), 16 * H)]
+    );
+}
+
+#[test]
+fn row_217_restart_weld_keeps_friday_paint() {
+    let mut s = shop(20, 1, 7);
+    let c = cap(&mut s);
+    c.work_centers.insert(key("P"), center(16, 16 * H));
+    c.routes
+        .values_mut()
+        .next()
+        .unwrap()
+        .push(op("paint", "P", 6));
+    c.stored_operations.push(stored("W", day(3), 16 * H));
+    let r = plan(&s).unwrap();
+    assert_eq!(
+        loads(&r),
+        [
+            (1, "paint", day(4), 6 * H),
+            (1, "weld", day(1), 4 * H),
+            (1, "weld", day(2), 16 * H),
+        ]
+    );
+    assert_dates(&r, &[(1, 1, 7)]);
+}
+
+#[test]
+fn row_218_forward_restart_after_full_tuesday() {
+    let mut s = shop(20, 1, 2);
+    cap(&mut s)
+        .stored_operations
+        .extend([stored("W", day(0), 12 * H), stored("W", day(1), 16 * H)]);
+    let r = plan(&s).unwrap();
+    assert_eq!(
+        loads(&r),
+        [(1, "weld", day(2), 16 * H), (1, "weld", day(3), 4 * H)]
+    );
+    let delay = r
+        .actions
+        .iter()
+        .find(|a| a.action_type == ActionType::CapacityDelay)
+        .unwrap();
+    assert_eq!(
+        (delay.suggested_date, delay.scheduled_date),
+        (Some(day(2)), Some(day(4)))
+    );
+    assert!(delay.reason.contains("Mill"));
+}
+
+#[test]
+fn restart_on_partial_day_reports_capacity_delay() {
+    let mut s = shop(40, 1, 3);
+    // Tuesday forces a restart in both directions and is the only constraint.
+    cap(&mut s)
+        .stored_operations
+        .push(stored("W", day(1), 4 * H));
+    let r = plan(&s).unwrap();
+    assert_eq!(
+        loads(&r),
+        [
+            (1, "weld", day(1), 12 * H),
+            (1, "weld", day(2), 16 * H),
+            (1, "weld", day(3), 12 * H),
+        ]
+    );
+    let delay = r
+        .actions
+        .iter()
+        .find(|a| a.action_type == ActionType::CapacityDelay)
+        .expect("the restart at Mill must report a capacity delay");
+    assert_eq!(delay.suggested_date, Some(day(3)));
+    assert_eq!(delay.scheduled_date, Some(day(4)));
+    assert_eq!(delay.reason, "Insufficient capacity at Mill.");
+}
+
+#[test]
+fn row_219_existing_order_without_stored_hours_restarts() {
+    let mut s = shop(20, 0, 7);
+    let c = cap(&mut s);
+    c.stored_operations.push(stored("W", day(3), 16 * H));
+    c.existing_orders.push(ExistingOrder {
+        id: key("job"),
+        receipt_date: day(7),
+        operations: vec![RemainingOperation {
+            work_center_id: key("W"),
+            remaining_s: 20 * H,
+        }],
+    });
+    let r = plan(&s).unwrap();
+    assert_eq!(
+        r.capacity_loads
+            .iter()
+            .map(|l| (l.load_date, l.existing_s))
+            .collect::<Vec<_>>(),
+        [(day(1), 4 * H), (day(2), 16 * H), (day(3), 16 * H)]
+    );
+}
+
 #[test]
 fn capacity_03_existing_work_advances_component() {
     let mut s = shop(20, 1, 7);
@@ -370,7 +506,7 @@ fn capacity_11_cutoff_uses_all_splits() {
     let mut s = shop(20, 3, 3);
     cap(&mut s).work_centers.insert(key("W"), center(16, 51840));
     let r = plan(&s).unwrap();
-    assert_dates(&r, &[(1, 1, 3), (0, 0, 2), (1, 0, 7)]);
+    assert_dates(&r, &[(1, 1, 3), (0, 0, 2), (1, 3, 7)]);
 
     assert_eq!(dates(&r), [day(2), day(3), day(7)]);
     assert_eq!(r.actions.len(), 1);
@@ -391,9 +527,8 @@ fn capacity_11_cutoff_uses_all_splits() {
             (1, "weld", day(2), 51840),
             (2, "weld", day(0), 40320),
             (2, "weld", day(1), 31680),
-            (3, "weld", day(0), 11520),
             (3, "weld", day(3), 51840),
-            (3, "weld", day(4), 8640)
+            (3, "weld", day(4), 20160)
         ]
     );
     assert!(

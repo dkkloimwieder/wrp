@@ -91,6 +91,7 @@ impl Shop<'_> {
                 continue;
             }
             let wc = self.input.center(id)?;
+            let operation_start = slices.len();
             while left > 0 {
                 let Some(date) = cursor.filter(|d| *d >= self.first && (!forward || *d <= end))
                 else {
@@ -130,15 +131,15 @@ impl Shop<'_> {
                 let mut take = wanted;
                 let mut skip = date;
                 if wanted > 0 && !station_only {
-                    if !self.unloaded
+                    let short = if !self.unloaded
                         && let Some((start, last)) = self
                             .trial
                             .span(id, date)
                             .or_else(|| self.booked.span(id, date))
                     {
                         skip = if forward { last } else { start };
-                        constrained[index] = true;
                         take = 0;
+                        true
                     } else {
                         let other = if self.unloaded {
                             0
@@ -155,7 +156,16 @@ impl Shop<'_> {
                             .sum();
                         let room = hours.bucket_s.saturating_sub(own).max(0);
                         take = wanted.min((room - other).max(0));
-                        constrained[index] |= take < wanted.min(room);
+                        take < wanted.min(room)
+                    };
+                    if short {
+                        constrained[index] = true;
+                        if slices.len() > operation_start {
+                            // Restart on this day. Its free seconds are already
+                            // less than the old remainder, so keep `take`.
+                            slices.truncate(operation_start);
+                            left = step.remaining_s;
+                        }
                     }
                 }
                 if take > 0 {
