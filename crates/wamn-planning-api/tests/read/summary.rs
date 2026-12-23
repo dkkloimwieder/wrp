@@ -19,6 +19,62 @@ async fn schedule(pool: &PgPool, mrp: Option<Uuid>, zone: &str) -> Result<Uuid> 
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn new_schedule_does_not_compare_every_order_with_every_finish(pool: PgPool) -> Result {
+    let f = Fixture::new(pool.clone()).await?;
+    let item = f.item("made").await?;
+    let bom = f.bom("route", item).await?;
+    f.work_order("first", item, 1, 0, 2, 3).await?;
+    let old = schedule(&pool, None, "UTC").await?;
+    let new = schedule(&pool, None, "UTC").await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO work_order
+         (number,subsidiary_id,site_location_id,item_id,uom_id,quantity,type_id,status_id)
+         SELECT n::text,subsidiary_id,site_location_id,item_id,uom_id,1,type_id,status_id
+         FROM work_order CROSS JOIN generate_series(1,499) n",
+    )
+    .execute(&mut *tx)
+    .await?;
+    for run in [old, new] {
+        sqlx::query(
+            "WITH orders AS (
+                 INSERT INTO sched_order
+                 (id,sched_run_id,work_order_id,durable_key,item_id,site_location_id,qty,priority,due_at)
+                 SELECT uuidv7(),$1,id,number,item_id,site_location_id,1,1,now() FROM work_order
+                 RETURNING id
+             )
+             INSERT INTO sched_operation_schedule
+             (id,sched_run_id,sched_order_id,bom_operation_id,line_number,scheduled_end_at,status)
+             SELECT uuidv7(),$1,id,$2,10,now(),'scheduled' FROM orders",
+        )
+        .bind(run)
+        .bind(bom.operation)
+        .execute(&mut *tx)
+        .await?;
+        if run == old {
+            sqlx::query("ANALYZE sched_order, sched_operation_schedule")
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    // Before autoanalyze sees the new run, a quadratic join discards 249,500
+    // pairs. Check the work done without depending on machine speed or join type.
+    let plan = sqlx::query_scalar::<_, String>(concat!(
+        "EXPLAIN (ANALYZE, TIMING OFF) ",
+        include_str!("../../src/read/summary.sql")
+    ))
+    .bind(new)
+    .fetch_all(&mut *tx)
+    .await?;
+    for line in plan {
+        if let Some(count) = line.trim().strip_prefix("Rows Removed by Join Filter: ") {
+            assert!(count.parse::<u64>()? < 100_000, "{line}");
+        }
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn direct_production_lateness(pool: PgPool) -> Result {
     let f = Fixture::new(pool.clone()).await?;
     wamn_mrp::set_planning_timezone(&pool, "Asia/Tokyo").await?;

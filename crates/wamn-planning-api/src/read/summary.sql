@@ -1,11 +1,14 @@
 WITH run AS (
     SELECT id, mrp_run_id, planning_timezone FROM sched_run WHERE id = $1
 ), operations AS (
+    -- Filter both tables through run so PostgreSQL estimates an average run size.
+    -- Before ANALYZE, seeing the new ID at planning time can make it estimate
+    -- one order and recompute all operation finishes for every order.
     SELECT sched_run_id, sched_order_id,
            CASE WHEN bool_and(status = 'scheduled' AND scheduled_end_at IS NOT NULL)
                 THEN max(scheduled_end_at) END AS finish
     FROM sched_operation_schedule
-    WHERE sched_run_id = $1
+    WHERE sched_run_id = (SELECT id FROM run)
     GROUP BY sched_run_id, sched_order_id
 ), orders AS (
     -- An ejected order may have no operations. Its finish is also unknown.
@@ -14,7 +17,7 @@ WITH run AS (
                 THEN ceil(extract(epoch FROM a.finish - o.due_at) / 86400) END AS days_late
     FROM sched_order o
     LEFT JOIN operations a ON a.sched_run_id = o.sched_run_id AND a.sched_order_id = o.id
-    WHERE o.sched_run_id = $1
+    WHERE o.sched_run_id = (SELECT id FROM run)
 ), order_summary AS (
     SELECT count(*) AS total, count(*) FILTER (WHERE finish IS NULL) AS unscheduled,
            count(days_late) AS late, trim_scale(avg(days_late)) AS average_days_late,
@@ -39,6 +42,10 @@ WITH run AS (
                                                      claim.converted_work_order_id)
     WHERE s.mrp_run_id = (SELECT mrp_run_id FROM run)
       AND (s.work_order_id IS NOT NULL OR firm.order_type = 'work' OR plan.order_type = 'work')
+    -- Keep PostgreSQL from pushing each sales peg into these joins and
+    -- scanning all orders per peg before the first ANALYZE. OFFSET 0 keeps
+    -- this subquery separate without materializing every supply.
+    OFFSET 0
 ), midnights AS MATERIALIZED (
     -- Compute once per need date. As in capacity_days.sql, take the earlier
     -- midnight when the clock moves back and midnight occurs twice.
@@ -73,6 +80,8 @@ WITH run AS (
         SELECT made, evaluated, CASE WHEN evaluated AND delay > interval '0'
                THEN ceil(extract(epoch FROM delay) / 86400) END AS days_late
         FROM lines
+        -- Evaluate days_late once per line for count, average and maximum.
+        OFFSET 0
     ) measured
 )
 SELECT row_to_json(summary)::text FROM (
