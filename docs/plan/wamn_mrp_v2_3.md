@@ -113,8 +113,9 @@ An earlier release moves component needs earlier. The scheduler assigns specific
      If the earliest release falls on or before `display_horizon_date`, issue one warning for that demand.
      Name the demand type and ID, item, site and estimated release date.
 
-   Retain distant open receipts for inspection, reservations, retained inputs and shortage groups.
-   A group can use free receipts beyond the calculation horizon through its running cutoff.
+   Retain distant open receipts for inspection, reservations, retained inputs, shortage groups and stock replenishment.
+   With capacity on, keep committed orders beyond the calculation horizon with their open inputs under section 4.2.
+   Section 4.3 sets the receipt cutoffs for groups and safety stock.
    Suppress excess advice for unused balances beyond `calc_horizon_date`. For eligible receipts through
    `display_horizon_date`, the planner can recommend `cancel` or `decrease_qty` in place of
    `excess_within_horizon` (section 4.4). It changes no purchase, work or transfer order.
@@ -704,13 +705,13 @@ Use checked arithmetic without floating point.
    An unlimited center ignores the bucket but still uses station time and follows operation order.
 
    Run each operation on consecutive open days of its center. A finite center is open when both station and bucket seconds are positive.
-   Skip closed days without breaking the operation. The lot's full share on an open day is one station day capped by the bucket, before other load.
-   Only the first and last days of the operation may use less.
+   Skip closed days without breaking the operation. At a finite center, the lot's full share equals the smaller of one station day and the bucket before other load.
+   Only the first and last days of the operation can use less.
 
    Working backward, take the free hours on the last day, including any time left on a day shared with the next operation.
    Each earlier open day must provide the full share or all remaining seconds, whichever is less.
    If other load prevents this, discard only this operation's bookings and restart with the free hours on that day.
-   If none remain, move to the next day with free time in the search direction. Keep the hours of operations already placed.
+   If none remain, move to the next day with free time in the search direction. Keep the hours of all other operations.
    Count other split lots in the trial as other load. Apply the same rule to source trials, cutoff calculations and orders without usable stored hours.
 4. If the lot cannot fit, discard the attempt. Start again at the first allowed site working day in route order.
    Apply the same rule forward, taking the first day's free hours and restarting on any later open day that cannot provide the required time.
@@ -727,9 +728,9 @@ Use checked arithmetic without floating point.
 The scheduler pauses a job during closed hours but never interrupts it for another job.
 MRP checks neither station assignment nor sequence within a day.
 It ignores efficiency factors, capabilities and resource requirements of individual operations.
-Demand that extraction excludes after the calculation horizon reserves no hours.
-Retained inputs can still generate bookings beyond the horizon. Use a longer horizon for a full shop.
-A lot for demand inside the horizon can still finish beyond it.
+Sales and forecasts beyond the calculation horizon reserve no hours of their own.
+Existing orders still take hours, and their open inputs can require new lots.
+A lot for demand inside the horizon can finish beyond it.
 
 ### 4.2 Normative Snapshot Extraction (`wamn_mrp` $\to$ `PlanningSnapshot`)
 Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** quantities (inventory, releases, WO lines, allocations, forecasts) to each item's UOM family base unit before aggregation:
@@ -804,6 +805,12 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
      duration. A make source that expired before Day 0 needs no current BOM or shift calendar
      to supply the frozen order.
    * Load active, unexpired `allocation_line`s (active header + active line, `quantity > consumed_quantity`, `expires_at IS NULL OR expires_at > snapshot_at`). Apply explicit `*_release_id` allocations to their named releases first, then distribute parent-line (`*_release_id IS NULL`) allocations deterministically FIFO across remaining unreserved release quantities `(scheduled_at, release_number, id)`. For `transfer_order_line` allocations, apply **transit-first** splitting (`transfer_in_transit` before `transfer_awaiting_dispatch`).
+   * **Committed orders beyond the calculation horizon.** With capacity on, keep open work orders, transfers awaiting dispatch and firm planned production and transfer orders.
+     Apply this rule when the order has open output, a fixed receipt date on or after Day 0 and availability after `calc_horizon_date`.
+     For transfers, both sites must fall within the run and the snapshot must include the origin dispatch requirement.
+     Follow the same chain as for a hard allocation, even when a later sale reserves the entire output.
+     Keep every open input, its reservations and the orders that supply it at each level, even after the horizon.
+     Never count the output without its open inputs. Retaining an order does not extend the receipt cutoffs in section 4.3.
    * For each receipt, sum the base units allocated to demand beyond the calculation horizon
      that extraction leaves out of the snapshot. Subtract this sum from `remaining_qty` and
      record it in `withheld_qty`. Use zero when no units are withheld. Reservations for retained
@@ -849,7 +856,11 @@ Before placing new lots, reserve hours for firm planned production orders and op
 Keep their dates and coverage unchanged. Existing work can exceed a bucket. A full or overbooked day offers no time to new lots.
 
 In a simulation for one subsidiary, start with the work centers at its sites.
-Include an order from any subsidiary if an outstanding operation uses one of those centers.
+The site of the BOM revision determines which routes belong to the run.
+For each fully rated replenishment route, include every active operation, even when another subsidiary owns its work center.
+Load each such center with its calendars and capacity limits. If a center is missing, fail extraction and name the operation and center.
+Reserve hours for orders from any subsidiary with an outstanding operation at any of these centers.
+This rule does not add receipts from other subsidiaries to local supply.
 For an order without operations, use the order's subsidiary to decide whether to warn.
 When reconstructing an order, place all outstanding operations in sequence, including those at centers outside the scope.
 Keep the calendars and stored hours of included orders at every selected center and every extra center needed for reconstruction.
@@ -961,20 +972,21 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
    Keep free stock, eligible receipts and surplus from earlier planned orders in one ordered queue.
    Keep the source and stable key of each entry. Receipts and planned orders never expire.
    Planned order surplus remains reusable on its attainable date beyond the ordinary calculation cutoff.
-   Hard allocations from demand inside the horizon retain work order inputs and
-   transfer dispatches. Include their planned descendants. For each retained need, first assign
-   dependable unreserved receipts after the cutoff and available by its need date. Then draw from
+   Hard allocations from demand inside the horizon retain work order inputs and transfer dispatches.
+   With capacity on, also retain the inputs and dispatches of committed orders under section 4.2.
+   Include their planned descendants. For each retained need, first assign
+   dependable unreserved receipts beyond the calculation horizon that become available by its need date. Then draw from
    the ordinary queue, including free stock. Eligible receipts include purchase receipts, firm
    planned purchase orders and goods in transit.
    For work orders and transfers awaiting dispatch, verify that the snapshot includes all outstanding inputs.
    Apply the same check to firm planned orders for production or transfer.
    Insert each verified supplying order into `snapshot.retained_orders`, even if it has no outstanding inputs.
-   The planner excludes these receipts after the cutoff if the set lacks the supplying order.
+   The planner excludes these receipts beyond the calculation horizon if the set lacks the supplying order.
    Work order input lines, firm planned order lines and dispatch requirements at
    the origin site become retained needs. Apply the same rule to those needs at each level.
-   For groups, also verify distant jobs and transfers whose inputs are already complete in the snapshot.
-   After the ordinary queue, groups and their floor checks can use the remaining eligible receipts
-   beyond the horizon through the running cutoff. Separate needs cannot use this group rule.
+   With capacity off, also verify distant jobs and transfers for groups when the snapshot already includes all open inputs.
+   After the ordinary queue, groups can use remaining eligible receipts beyond the horizon through the running cutoff.
+   Separate needs cannot use this group rule. Safety stock uses the refill rule below.
    With capacity on, the reorder position counts distant receipts separately.
 
    Sort open requirements by need date, priority, rank and `durable_key`, all in ascending order.
@@ -1057,6 +1069,7 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
      * Peek at the earliest remaining dated future supply `s` (`s.day > need_date` and `!supply_uncertain`).
      * Use the running cutoff for group members and `attainable_day` for separate needs.
        A refill accepts ordinary receipts through the later of these two dates.
+       With capacity on, apply the same limit to eligible receipts beyond the calculation horizon.
        If the receipt falls on or before that cutoff, match `take = min(remaining, s.qty)` as late coverage,
        decrement both and repeat.
      * If no receipt qualifies, stop taking existing receipts.
@@ -1169,10 +1182,13 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
        Also check the day after a lot's last usable day if the lot still has free units
        and the check falls on or before `calc_horizon_date`. In `refill`, skip any lot
        whose last usable day falls before the day under review.
-       Count dependable free receipts and pending refills once through the later of the attainable
-       refill date and the running cutoff. Check existing receipts beyond the horizon separately
-       through the running cutoff, even if a pending refill arrives later.
-       Apply the receipt cutoff rule above to the gap after supply through the refill day.
+       With capacity on, count all eligible supply through the check day, including receipts beyond the calculation horizon.
+       Find the attainable date for a new refill of the remaining gap before counting any late receipts.
+       Count dependable free receipts and pending refills once through the later of that date and the running cutoff.
+       With capacity on, use this same limit for receipts beyond the horizon, even without a shortage group.
+       With capacity off, count existing receipts beyond the horizon only through the running cutoff.
+       Check these receipts separately even if a pending refill arrives later.
+       Include the receipts that count toward the floor in the recovery projection. Keep the group cutoff unchanged.
        Choose a source for any gap that remains after receipts through the cutoff.
        Method `none` is exempt from floor reports.
 5. **Explosion:**
@@ -1222,6 +1238,7 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
      Link the lot's supply. Put its availability in `scheduled_date` and its availability alone in `suggested_date`.
      Set `scheduled_qty` to the lot quantity and leave `suggested_qty` null.
      In `reason`, name each work center with too few hours once, in route order.
+     Include a center when competing bookings force an operation to restart, even if the center still has some free hours.
    * Emit `late_component` for dependent supply projected late or unknown. A `dependency_cycle` message can replace the duplicate component warning for the same supply.
    * If the pool generates planned orders or has unassigned demand, flag unused uncertain supply for
      `review_displaced_receipt`. Otherwise apply the ordinary excess rules for both safety stock
@@ -1322,6 +1339,9 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
   The output guards also protect `mrp_planned_order_load` and `mrp_capacity_load`.
   Write both tables in batches and reload them by run ID. Store whole seconds as `bigint`.
   Keep one row per planned lot, operation and day, including operations at unlimited centers.
+  Before writing, require positive seconds and `release_date <= load_date < receipt_date` for every booking.
+  Check each operation and work center against the route. The seconds for each operation must total its required seconds after rounding.
+  Reject missing operations or incorrect seconds even when the daily totals agree.
   For daily totals, include only finite centers on days with load.
   `capacity_s` holds the bucket after the limit. `existing_s` counts prior commitments. `load_s` adds new bookings to those commitments.
   With capacity off, write no load rows and emit no `capacity_delay` messages.
@@ -1386,12 +1406,18 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
 3. **Phase 3 (Separate Future Initiatives)** includes DDMRP, allocation by source quota and revision-sensitive inventory.
    The separate scheduler handles finite scheduling of individual resources.
 
-Rows 190 through 219 cover capacity. Unless a row says otherwise, use one station with a 100% limit.
+Rows 190 through 227 cover capacity and schedule summaries. Unless a row says otherwise, use one station with a 100% limit.
 Open from 06:00 to 22:00 Monday through Friday. Take the snapshot before the shift.
 Rows 212 and 213 measure direct production lateness. Compare each sales release's last production finish with local midnight at the start of its need date.
 Count production only when pegged to the sales requirement itself. Component requirements under a phantom inherit the sales reference but do not count.
 Count a line once and use its largest delay. Evaluate only lines where the schedule covers all directly pegged production.
 For orders, compare the last finish with the due time. Round each positive delay up to whole days before averaging late cases.
+`GET /api/scheduling/summary?run=ID` returns HTTP 409 with code `conflict` for a running or failed run.
+The message names the status. Without a run ID, the API uses the published schedule or returns HTTP 409 if none exists.
+
+For rows 220 through 224, start on Monday. The display horizon ends on Tuesday and the calculation horizon ends on Wednesday.
+The station stays closed through Wednesday. Each unit takes one hour.
+In rows 220 through 222 and 224, firm all orders and plan again. Then convert them and plan once more.
 
 | Regression Scenario | Required Result |
 | :--- | :--- |
@@ -1585,7 +1611,7 @@ For orders, compare the last finish with the due time. Round each positive delay
 | 188. A D4 PO has 2 free units and 1 reserved for D6. A job for 2 projects to D4 or D5. The floor is 2. | If the job arrives on D4, move the PO to D6 and keep the job. If it arrives on D5, leave the PO on D4. |
 | 189. POQ 7 and floor 3. A D4 PO beyond the horizon has 1 unit left after D0 demand. Another unit is due on D3. | Keep the D3 refill cutoff and order 3 once for D3. |
 | 190. Run all fixtures and random cases with capacity off. Read older snapshots without capacity. | Match the entire original result. Produce no load rows or capacity messages. |
-| 191. Use many free stations with equal hours every site working day. | Keep every date from the plan with capacity off. |
+| 191. Use many free stations with equal hours every site working day. For Tuesday receipt, try two eight-hour operations. Move half a second from one to the other. | Keep the same dates as with capacity off unless rounding each operation up to a whole second requires another working day. The extra second moves release from Monday to Friday. |
 | 192. Two stations at 90%. Existing work uses 20 hours on Friday. A lot takes 20 hours and must arrive on Monday. | The bucket holds 28.8 hours. Book 8.8 hours on Friday and 11.2 on Thursday. Require components on Thursday. |
 | 193. Weld for 20 hours then paint for 6. Receive on Monday. Repeat with paint full on Friday. | Weld 10 hours each on Thursday and Friday. Paint 6 on Friday. With paint full, move both operations one working day earlier. |
 | 194. Two free stations and a lot of 32 hours. Repeat with two different shifts of 8 hours each. | Use two days for 32 hours. With the shorter shifts, one lot gets at most 8 hours per day. |
@@ -1614,6 +1640,14 @@ For orders, compare the last finish with the due time. Round each positive delay
 | 217. Weld for 20 hours then paint for 6. Welding is full on Thursday. Receipt is due Monday. | Weld 4 hours on Tuesday and 16 on Wednesday. Keep 6 hours of painting on Friday. |
 | 218. Start Monday with 4 hours free. Tuesday is full. A 20-hour operation is due for receipt on Wednesday. | Search forward. Book 16 hours on Wednesday and 4 on Thursday. Leave Monday's 4 hours free and report a capacity delay. |
 | 219. Repeat row 214 for an existing order without stored hours. | Reserve 4 hours on Tuesday and 16 on Wednesday. Keep the existing receipt date. |
+| 220. A Tuesday sale needs 16 units. Each unit uses one purchased component. Stock holds 16 components. | Make 16 on Thursday for Friday availability. Both later runs keep Thursday's 16 hours and all component needs. Plan no new orders. |
+| 221. Repeat row 220 without component stock. The vendor can deliver on the order date. | Buy 16 components once for Thursday. Keep Friday availability. Neither later run orders components or assemblies again. |
+| 222. Replace the sale and components in row 220 with safety stock of 16. | Make 16 on Thursday for Friday availability. Keep Thursday's hours and plan no further refill after firming or conversion. |
+| 223. Repeat row 220 with an existing work order for 16 units of the same item due a year later. | Retain the work order. Its receipt misses the cutoff. Make 16 on Thursday for Friday availability. |
+| 224. Repeat rows 220 through 222 with capacity off. | Release on Monday for Tuesday availability. Buy components on Monday only in row 221. Record no hours and plan no repeat orders. |
+| 225. For Monday receipt, work 16 hours at another subsidiary and then 16 locally. Compare a full run with a subsidiary simulation. | Both runs book Thursday at the other center and Friday locally. If the other subsidiary fills Thursday, the simulation moves only the first operation to Wednesday. Release on the first booking day. |
+| 226. Request a schedule summary by ID for each status, `running` and `failed`. | Return HTTP 409 and code `conflict` for each request. Include the run status in the message. |
+| 227. Put planned hours on the receipt date. Also try omitting an operation or reducing its seconds. Keep daily totals consistent. | Reject each result before writing it. |
 
 Two earlier tests also cover dated sources. `adjacent_dated_routes_are_accepted` accepts a
 change from D90 to D91. `fenced_release_after_expiry_keeps_the_need_date_source` keeps the

@@ -94,8 +94,11 @@ Apply dated exceptions through the last forward search day, 1,830 calendar days 
 For later dates, use only the weekly pattern, even for existing orders.
 MRP reads no scheduler bookings. It counts shared resources at each center and warns once.
 
-In a subsidiary simulation, select work centers through `location.subsidiary_id`.
+In a subsidiary simulation, start with work centers at sites that match `location.subsidiary_id`.
+Select routes by the site of the BOM revision. For fully rated replenishment routes, add every work center, including those of another subsidiary.
+Read each center's calendars and limits. If a center is missing, fail extraction and name both the operation and the center.
 Include orders from other subsidiaries when any outstanding operation uses a selected center.
+Reserve their hours without adding their receipts to local supply.
 If MRP must reconstruct an order, include all its outstanding operations and their calendars.
 Keep stored hours of included orders at both selected centers and extra centers used for reconstruction.
 The extra calendars do not expand the order selection.
@@ -116,6 +119,8 @@ The catalog permits manual operations without BOM links. Reconstruct hours when 
 Keep three load tables. Each `load_date` uses the planning time zone. Store durations as whole seconds in `bigint` columns.
 
 * `mrp_planned_order_load` records `load_s` by planned order, BOM operation and date. Keep `work_center_id` and the foreign key to the order within its run.
+  Before writing, check `release_date <= load_date < receipt_date` and require positive seconds.
+  Check each operation's work center and total seconds against the route, even when the daily totals agree.
 * `mrp_firm_planned_order_load` copies those bookings under the firm planned order ID in the firming transaction. Keep them through conversion independently of run retention.
 * `mrp_capacity_load` records only days with load by run and finite work center. `capacity_s` applies the percentage. `existing_s` counts earlier commitments and `load_s` includes new lots.
   Keep `0 <= existing_s <= load_s <= greatest(existing_s, capacity_s)`.
@@ -238,8 +243,9 @@ The planner cannot recover rows that the caller omits.
   Raise this running cutoff to the availability date of any later lot ordered for the group.
   Each member can take supply through its own day and late receipts through the running cutoff.
   Size new lots for the remaining gap. Use the group's own cutoff for POQ and source selection.
-  A refill counts ordinary supply through the later of its own cutoff and the running cutoff.
-  Check eligible free receipts beyond the calculation horizon separately through the running cutoff.
+  For safety stock, count on-time supply before testing the remaining gap. Count each free receipt once through the later of the attainable refill date and the running cutoff.
+  With capacity on, apply this rule to eligible receipts beyond the calculation horizon too.
+  With capacity off, limit those receipts to the running cutoff.
   The future supply rules below specify which receipts qualify.
 - Firm planned orders. Copy `mrp_firm_planned_order.item_source_id` to `SupplyOccurrence.item_source_id`.
   Include the source for the same item and site even after expiry or deactivation.
@@ -314,7 +320,10 @@ The planner cannot recover rows that the caller omits.
 - Reservations. Database extraction withholds stock for sales beyond the cutoff. If a direct caller supplies an explicit hard allocation for a later sale, the planner retains that requirement and its assignment.
 - Future orders. From current demand, follow matched hard allocations through work orders and transfers awaiting dispatch. Include outstanding inputs and reservations at every level. Goods in transit need no further origin stock.
 - Future supply. Follow hard allocations from demand inside the horizon through work order inputs
-  and transfer dispatches. Include the inputs of planned orders pegged to these needs. For each
+  and transfer dispatches. With capacity on, also follow open work orders and transfers awaiting dispatch beyond the calculation horizon.
+  Include firm planned production and transfer orders. For transfers, require both sites in scope and keep the origin dispatch requirement.
+  Keep all open inputs, reservations and supplying orders at each level even when a later sale reserves the whole output.
+  Include the inputs of planned orders that supply these needs. For each
   retained need, use eligible receipts after the cutoff before free stock or other ordinary supply.
   Use only dependable free receipts available by the need date.
   Purchase receipts, firm planned purchase orders and goods in transit qualify.
@@ -324,7 +333,7 @@ The planner cannot recover rows that the caller omits.
   If it returns `Some(order)`, insert `order` into `snapshot.retained_orders`.
   The planner requires this entry even for an order with no open inputs.
   Include verified distant receipts even at nodes without retained needs. After the ordinary queue,
-  groups and floor checks can use their remaining free units through the running cutoff.
+  groups can use their remaining free units through the running cutoff. Apply the safety stock rule above to refills.
   Separate needs exclude them. With capacity on, the reorder position includes all dependable unreserved receipts beyond the horizon.
 
 ## Preserve output and quantities
