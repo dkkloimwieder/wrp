@@ -1141,7 +1141,8 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 
 ## Known limits
 
-- We measured large MRP runs with capacity planning off. We did not measure the scheduler with millions of orders.
+- We measured MRP runs with up to 10 million planned orders with capacity planning off.
+  With capacity on, we measured MRP and the scheduler with up to 1 million planned orders (471,607 production orders).
 - MRP assumes unlimited capacity by default. With capacity on, it books daily hours in one pass.
   Two operations of a lot can be days apart if a work center is full.
   It leaves station assignments to the scheduler. Late inputs can delay projected availability without changing bookings.
