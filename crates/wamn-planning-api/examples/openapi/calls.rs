@@ -118,8 +118,7 @@ fn runs(paths: &mut Value) {
     options["max_days_early"] = json!({"type":["integer","null"],"minimum":-1,"maximum":2147483647,"default":0,"description":"Allow planned and firm planned orders to start this many calendar days before the MRP release date. Use -1 to remove the limit. Any value other than zero requires material_mode on.","examples":[0,2,-1]});
     options["priority_policy"] = json!({"type":["string","null"],"enum":["due_date","priority_due_date","critical_ratio","setup_aware_due_date",null],"default":"due_date","description":"Finite capacity does not support setup_aware_due_date."});
     options["lookahead_s"] = json!({"type":["integer","null"],"minimum":0,"maximum":2147483647,"description":"Supply seconds only for setup_aware_due_date. That policy requires this value."});
-    options["fail_fast"] =
-        json!({"type":"boolean","default":false,"description":"Stop at the first order error."});
+    options["fail_fast"] = json!({"type":"boolean","default":false,"description":"Stop at the first error in an order or a transfer."});
     let mut schedule = write(
         "Run the schedule.",
         object(options, &[]),
@@ -131,6 +130,8 @@ fn runs(paths: &mut Value) {
                 "load_rows",
                 "exceptions",
                 "orders",
+                "transfers",
+                "late_transfers",
             ],
         )),
     );

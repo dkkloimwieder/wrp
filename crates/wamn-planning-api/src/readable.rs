@@ -719,10 +719,14 @@ fn fields_for(table: &str, has: impl Fn(&str) -> bool) -> Vec<Field> {
             | "mrp_firm_planned_order"
             | "mrp_firm_planned_order_line"
             | "sched_order"
+            | "sched_transfer"
     ) {
         add(&["item_id"], &[ITEM_NUMBER, ITEM_UNIT]);
-        add(&["site_location_id"], &[SITE]);
-        if table != "sched_order" {
+        // A transfer names its two sites below.
+        if table != "sched_transfer" {
+            add(&["site_location_id"], &[SITE]);
+        }
+        if !matches!(table, "sched_order" | "sched_transfer") {
             add_number!("demand_pool");
         }
     }
@@ -876,6 +880,22 @@ fn fields_for(table: &str, has: impl Fn(&str) -> bool) -> Vec<Field> {
             }
         }
         "sched_order" => add_number!("work_order"),
+        "sched_transfer" => {
+            add_number!("src_site_location", "location");
+            add_number!("dst_site_location", "location");
+            add_number!("transfer_order_line");
+            add(
+                &["transfer_order_line_id"],
+                &[(
+                    "transfer_order.number",
+                    "transfer_order.number",
+                    &[
+                        direct_join!("transfer_order_line", "transfer_order_line"),
+                        "LEFT JOIN transfer_order ON transfer_order.id=transfer_order_line.transfer_order_id",
+                    ],
+                )],
+            );
+        }
         "sched_operation_schedule" => {
             const OWNER: &str = "LEFT JOIN sched_order o ON (o.sched_run_id,o.id)=(t.sched_run_id,t.sched_order_id)";
             const CENTER: &str =

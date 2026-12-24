@@ -237,6 +237,7 @@ wamn-sched run --snapshot-at 2026-01-05T11:00:00Z --mrp-run "$mrp_run" --fail-fa
 ```
 
 The scheduler books both operations, one for the rotor and one for the pump. It reports no exceptions.
+The transfer of ten pumps leaves on January 17 and arrives at the distribution center on January 19.
 
 ### Run options and ejected orders
 
@@ -294,7 +295,37 @@ With material checks on, a peg to an ejected supply order blocks the waiting ope
 If a direct predecessor is unscheduled, the engine reports `predecessor_unscheduled`.
 Otherwise, the `material_unavailable` message names each ejected supply order.
 
-Use `--fail-fast` to stop at the first order error. Configuration, database and engine errors always fail the run.
+Use `--fail-fast` to stop at the first error in an order or a transfer. Configuration, database and engine errors always fail the run.
+
+### Transfers between sites
+
+With an MRP run, the schedule contains each transfer that awaits dispatch.
+This covers planned transfers of the run, firm planned transfers and the open balance of each transfer order line.
+Goods in transit keep their receipt date and are not part of the schedule.
+If units of a line left after the MRP run, they cover the earliest needs with their delivery date. Only the other needs wait for the rest.
+
+A transfer waits for the production, the transfers and the purchases that supply it.
+It leaves on the planned dispatch date at the earliest. The option `--max-days-early` has no effect on it.
+It arrives at the same local time after its transit days.
+If a site is closed on that day, the dispatch or the arrival moves to the start of the next working day.
+Without transit days, the goods leave and arrive on the first day that is open at both sites.
+The receiving operation waits for the arrival plus goods processing at the destination.
+
+For example, a transfer has a planned dispatch on Wednesday and takes two days.
+Production ends on Wednesday at 14:00. The transfer leaves at that time and arrives on Friday at 14:00.
+If a transfer arrives after its due time, it is late.
+For a planned transfer, the due time is midnight at the start of the receipt date. This is Friday at 00:00 in the example.
+
+The command prints the number of transfers and of late transfers.
+The table `sched_transfer` holds the planned dispatch, dispatch, arrival, availability and delay of each one.
+A message about a transfer sets only `sched_transfer_id`.
+The columns `supplying_operation_schedule_id` and `receiving_operation_schedule_id` are only links for display.
+
+The scheduler ejects a transfer with invalid data in the same way as an order.
+If a transfer order lacks a date, the scheduler uses the transit days of the transfer source.
+Without exactly one active source for the route, it ejects the transfer. It never assumes zero days.
+It also ejects transfers that wait for their own goods, such as two transfer orders that supply each other. The message names the cycle.
+See [§2, point 11](docs/plan/wamn_sched_v0_8.md#2-locked-policy-decisions) and [§4.6](docs/plan/wamn_sched_v0_8.md#46-transfers) of the scheduling document for all rules.
 
 ## Planning API
 
@@ -696,6 +727,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0007](migrations/0007_capacity_buffer.sql) adds `capacity_buffer_days` and `max_plan_rows` to `system_setting`.
 - [0008](migrations/0008_max_days_early.sql) adds `max_days_early` to `sched_run`.
 - [0009](migrations/0009_material_scope.sql) adds `material_scope` to `sched_run`.
+- [0010](migrations/0010_sched_transfer.sql) creates `sched_transfer` and adds `sched_transfer_id` to `sched_exception_message`.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.
@@ -1256,6 +1288,9 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 ## Known limits
 
 - With `material_scope = 'operation'`, a job can start and then wait for the parts of a later operation.
+- The scheduler plans transfers without trucks and without loading capacity. Any number of transfers can leave at the same time.
+- Even if the goods are ready, a transfer never leaves before its planned dispatch date.
+- The schedule summary does not yet count sales lines that a transfer supplies.
 - We measured MRP runs with up to 10 million planned orders with capacity planning off.
   With capacity on, we measured MRP and the scheduler with up to 1 million planned orders (471,607 production orders).
 - MRP assumes unlimited capacity by default. With capacity on, it books daily hours in one pass.

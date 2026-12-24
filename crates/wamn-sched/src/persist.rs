@@ -1,11 +1,12 @@
 //! Scheduling results written at completion.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use sched_core::{
-    ExceptionType, LoadTarget, OpKey, OperationScheduleStatus, OrderRef, SchedulingResult,
+    ExceptionType, LoadTarget, NodeKey, OpKey, OperationScheduleStatus, OrderRef, SchedTransfer,
+    ScheduledOperation, ScheduledTransfer, SchedulingResult, TransferRef, apply_lag,
 };
 use sqlx::{PgConnection, Postgres, QueryBuilder};
 use uuid::Uuid;
@@ -31,6 +32,10 @@ pub struct PersistSummary {
     pub exceptions: u64,
     /// Scheduled and ejected orders from all three sources.
     pub orders: u64,
+    /// Scheduled and ejected transfers from all three sources.
+    pub transfers: u64,
+    /// Transfers that arrive after their due time.
+    pub late_transfers: u64,
 }
 
 // Bound the column arrays and SQLx protocol message for each statement.
@@ -110,6 +115,29 @@ ledger!(Operation, "sched_operation_schedule", {
     status_reason: Option<&'static str>,
 });
 
+ledger!(Transfer, "sched_transfer", {
+    id: Uuid,
+    sched_run_id: Uuid,
+    planned_order_id: Option<Uuid>,
+    firm_planned_order_id: Option<Uuid>,
+    transfer_order_line_id: Option<Uuid>,
+    durable_key: String,
+    item_id: Uuid,
+    src_site_location_id: Uuid,
+    dst_site_location_id: Uuid,
+    qty: Decimal,
+    planned_dispatch_at: Option<DateTime<Utc>>,
+    due_at: DateTime<Utc>,
+    dispatch_at: Option<DateTime<Utc>>,
+    arrival_at: Option<DateTime<Utc>>,
+    available_at: Option<DateTime<Utc>>,
+    late_s: i64,
+    status: &'static str,
+    status_reason: Option<&'static str>,
+    supplying_operation_schedule_id: Option<Uuid>,
+    receiving_operation_schedule_id: Option<Uuid>,
+});
+
 ledger!(Booking, "sched_resource_booking", {
     id: Uuid,
     sched_run_id: Uuid,
@@ -144,6 +172,7 @@ ledger!(Exception, "sched_exception_message", {
     sched_run_id: Uuid,
     sched_order_id: Option<Uuid>,
     operation_schedule_id: Option<Uuid>,
+    sched_transfer_id: Option<Uuid>,
     resource_id: Option<Uuid>,
     group_id: Option<Uuid>,
     exception_type: &'static str,
@@ -162,7 +191,7 @@ fn quantity(value: Decimal) -> Result<Decimal, Error> {
     // PostgreSQL silently rounds excess fractional digits on assignment.
     if value.normalize().scale() > 6 || value.abs() >= Decimal::from(1_000_000_000_000_i64) {
         return Err(error::invalid_result(format!(
-            "order qty value {value} does not fit numeric(18, 6) exactly"
+            "qty value {value} does not fit numeric(18, 6) exactly"
         )));
     }
     Ok(value)
@@ -230,6 +259,191 @@ fn prepare_orders(
         }
     }
     Ok((orders, steps, order_ids))
+}
+
+// An unscheduled row keeps its plan. The caller adds the trip.
+fn transfer_row(
+    sched_run_id: Uuid,
+    clock: Clock,
+    transfer: &SchedTransfer,
+    status_reason: Option<&'static str>,
+) -> Result<Transfer, Error> {
+    let (planned_order_id, firm_planned_order_id, transfer_order_line_id) =
+        match &transfer.transfer_ref {
+            TransferRef::PlannedOrder(key) => (Some(uuid(key)?), None, None),
+            TransferRef::FirmPlannedOrder(key) => (None, Some(uuid(key)?), None),
+            TransferRef::TransferOrderLine(key) => (None, None, Some(uuid(key)?)),
+        };
+    Ok(Transfer {
+        id: Uuid::now_v7(),
+        sched_run_id,
+        planned_order_id,
+        firm_planned_order_id,
+        transfer_order_line_id,
+        durable_key: transfer.durable_key.clone(),
+        item_id: uuid(&transfer.item_id)?,
+        src_site_location_id: uuid(&transfer.src_site_location_id)?,
+        dst_site_location_id: uuid(&transfer.dst_site_location_id)?,
+        qty: quantity(transfer.quantity)?,
+        planned_dispatch_at: transfer
+            .planned_dispatch_at
+            .map(|t| clock.to_utc(t))
+            .transpose()?,
+        due_at: clock.to_utc(transfer.due_at)?,
+        dispatch_at: None,
+        arrival_at: None,
+        available_at: None,
+        late_s: 0,
+        status: OperationScheduleStatus::Unscheduled.code(),
+        status_reason,
+        supplying_operation_schedule_id: None,
+        receiving_operation_schedule_id: None,
+    })
+}
+
+/// Operations with an edge to each transfer.
+fn suppliers(extracted: &Extracted) -> BTreeMap<&TransferRef, BTreeSet<&OpKey>> {
+    let mut result = BTreeMap::new();
+    for edge in &extracted.snapshot.precedence_edges {
+        if let (NodeKey::Operation(op), NodeKey::Transfer(transfer)) =
+            (&edge.predecessor, &edge.successor)
+        {
+            let supplies: &mut BTreeSet<_> = result.entry(transfer).or_default();
+            supplies.insert(op);
+        }
+    }
+    result
+}
+
+fn prepare_transfers(
+    sched_run_id: Uuid,
+    clock: Clock,
+    extracted: &Extracted,
+    result: &SchedulingResult,
+    schedule_id: impl Fn(&OpKey) -> Result<Uuid, Error>,
+) -> Result<Vec<Transfer>, Error> {
+    let mut trips: BTreeMap<&TransferRef, &ScheduledTransfer> = BTreeMap::new();
+    for trip in &result.transfers {
+        if trips.insert(&trip.transfer_ref, trip).is_some() {
+            return Err(error::invalid_result(format!(
+                "duplicate transfer {:?}",
+                trip.transfer_ref
+            )));
+        }
+    }
+    // Most runs have no transfer and need none of the indexes below.
+    if trips.is_empty()
+        && extracted.snapshot.transfers.is_empty()
+        && extracted.ejected_transfers.is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    let suppliers = suppliers(extracted);
+    // Equal times need an order that does not depend on identifiers.
+    let orders = extracted.snapshot.orders.iter();
+    let names: BTreeMap<_, _> = orders.map(|o| (&o.order_ref, &o.durable_key)).collect();
+    let operations: BTreeMap<&OpKey, &ScheduledOperation> = result
+        .operations
+        .iter()
+        .map(|op| (&op.op_key, op))
+        .collect();
+    let mut transfers =
+        Vec::with_capacity(extracted.snapshot.transfers.len() + extracted.ejected_transfers.len());
+    for transfer in &extracted.snapshot.transfers {
+        let id = &transfer.transfer_ref;
+        let trip = trips
+            .remove(id)
+            .ok_or_else(|| error::invalid_result(format!("missing result for transfer {id:?}")))?;
+        let reason = trip.status_reason.as_ref().map(Code::code);
+        let mut row = transfer_row(sched_run_id, clock, transfer, reason)?;
+        if trip.status == OperationScheduleStatus::Scheduled {
+            let (Some(dispatch), Some(arrival)) = (trip.dispatch_at, trip.arrival_at) else {
+                return Err(error::invalid_result(format!(
+                    "no trip for transfer {id:?}"
+                )));
+            };
+            let receipt = extracted
+                .receipts
+                .get(id)
+                .ok_or_else(|| error::invalid_result(format!("no receipt for {id:?}")))?;
+            let days = extracted
+                .receiving_days
+                .get(&transfer.dst_site_location_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            // The lag counts working days, so the horizon has no effect.
+            let available = apply_lag(
+                arrival,
+                &receipt.lag,
+                days,
+                extracted.snapshot.config.horizon_end_at,
+            );
+            let supplying = suppliers
+                .get(id)
+                .into_iter()
+                .flatten()
+                .filter_map(|op| operations.get(op))
+                .filter(|op| op.scheduled_end_at.is_some())
+                .max_by_key(|op| {
+                    (
+                        op.scheduled_end_at,
+                        std::cmp::Reverse(names.get(&op.op_key.order_ref)),
+                    )
+                });
+            let receiving = receipt
+                .users
+                .iter()
+                .filter_map(|op| operations.get(op))
+                .filter(|op| op.scheduled_start_at.is_some())
+                .min_by_key(|op| (op.scheduled_start_at, names.get(&op.op_key.order_ref)));
+            row.status = trip.status.code();
+            row.dispatch_at = Some(clock.to_utc(dispatch)?);
+            row.arrival_at = Some(clock.to_utc(arrival)?);
+            row.available_at = available.map(|t| clock.to_utc(t)).transpose()?;
+            row.late_s = integer("transfer late_s", trip.late_s)?;
+            row.supplying_operation_schedule_id =
+                supplying.map(|op| schedule_id(&op.op_key)).transpose()?;
+            row.receiving_operation_schedule_id =
+                receiving.map(|op| schedule_id(&op.op_key)).transpose()?;
+        }
+        transfers.push(row);
+    }
+    if let Some(id) = trips.keys().next() {
+        return Err(error::invalid_result(format!(
+            "transfer absent from snapshot {id:?}"
+        )));
+    }
+    for ejected in &extracted.ejected_transfers {
+        let transfer = &ejected.transfer;
+        transfers.push(transfer_row(
+            sched_run_id,
+            clock,
+            transfer,
+            Some(INVALID_DATA),
+        )?);
+    }
+    Ok(transfers)
+}
+
+/// Names the ejected supplies and unavailable parts that block a node.
+fn blocked_by(extracted: &Extracted, node: &NodeKey) -> String {
+    let mut text = String::new();
+    if let Some(parts) = extracted.unavailable_parts.get(node) {
+        let names: Vec<_> = parts.iter().map(String::as_str).collect();
+        text.push_str(&format!(" It needs {}.", names.join(", ")));
+    }
+    if let Some(supplies) = extracted.ejected_supplies.get(node) {
+        let keys: Vec<_> = supplies.iter().map(String::as_str).collect();
+        match keys.as_slice() {
+            [] => {}
+            [key] => text.push_str(&format!(" It waits for {key}, which has invalid data.")),
+            [others @ .., last] => text.push_str(&format!(
+                " It waits for {} and {last}, which have invalid data.",
+                others.join(", ")
+            )),
+        }
+    }
+    text
 }
 
 pub(crate) async fn persist(
@@ -319,6 +533,17 @@ pub(crate) async fn persist(
             .and_then(|step| step.schedule_id)
             .ok_or_else(|| error::invalid_result(format!("unknown operation schedule {key:?}")))
     };
+    let transfers = prepare_transfers(sched_run_id, clock, extracted, result, schedule_id)?;
+    let late_transfers = transfers.iter().map(|t| u64::from(t.late_s > 0)).sum();
+    let transfer_ids: BTreeMap<_, _> = extracted
+        .snapshot
+        .transfers
+        .iter()
+        .chain(extracted.ejected_transfers.iter().map(|e| &e.transfer))
+        .zip(&transfers)
+        .map(|(transfer, row)| (&transfer.transfer_ref, row.id))
+        .collect();
+    let transfers = Transfer::insert(db, transfers).await?;
     let mut bookings = Vec::with_capacity(result.bookings.len());
     for r in &result.bookings {
         let (resource_id, group_id) = target_ids(&r.target)?;
@@ -386,26 +611,21 @@ pub(crate) async fn persist(
             Some(target) => target_ids(target)?,
             None => (None, None),
         };
+        let sched_transfer_id = r
+            .transfer_ref
+            .as_ref()
+            .map(|key| {
+                transfer_ids
+                    .get(key)
+                    .copied()
+                    .ok_or_else(|| error::invalid_result(format!("unknown transfer {key:?}")))
+            })
+            .transpose()?;
         let mut reason = r.reason.clone();
-        if r.exception_type == ExceptionType::MaterialUnavailable
-            && let Some(op) = &r.op_key
-        {
-            if let Some(parts) = extracted.unavailable_parts.get(op) {
-                let names: Vec<_> = parts.iter().map(String::as_str).collect();
-                reason.push_str(&format!(" It needs {}.", names.join(", ")));
-            }
-            if let Some(supplies) = extracted.ejected_supplies.get(op) {
-                let keys: Vec<_> = supplies.iter().map(String::as_str).collect();
-                match keys.as_slice() {
-                    [] => {}
-                    [key] => {
-                        reason.push_str(&format!(" It waits for {key}, which has invalid data."))
-                    }
-                    [others @ .., last] => reason.push_str(&format!(
-                        " It waits for {} and {last}, which have invalid data.",
-                        others.join(", ")
-                    )),
-                }
+        if r.exception_type == ExceptionType::MaterialUnavailable {
+            let transfer = r.transfer_ref.clone().map(NodeKey::from);
+            if let Some(node) = r.op_key.clone().map(NodeKey::from).or(transfer) {
+                reason.push_str(&blocked_by(extracted, &node));
             }
         }
         exceptions.push(Exception {
@@ -413,6 +633,7 @@ pub(crate) async fn persist(
             sched_run_id,
             sched_order_id,
             operation_schedule_id: r.op_key.as_ref().map(schedule_id).transpose()?,
+            sched_transfer_id,
             resource_id,
             group_id,
             exception_type: r.exception_type.code(),
@@ -426,12 +647,29 @@ pub(crate) async fn persist(
             sched_run_id,
             sched_order_id: Some(sched_order_id),
             operation_schedule_id,
+            sched_transfer_id: None,
             resource_id: None,
             group_id: None,
             exception_type: INVALID_DATA,
             reason: message.clone(),
             occur_at: None,
         });
+    }
+    for ejected in &extracted.ejected_transfers {
+        for message in &ejected.messages {
+            exceptions.push(Exception {
+                id: Uuid::now_v7(),
+                sched_run_id,
+                sched_order_id: None,
+                operation_schedule_id: None,
+                sched_transfer_id: Some(transfer_ids[&ejected.transfer.transfer_ref]),
+                resource_id: None,
+                group_id: None,
+                exception_type: INVALID_DATA,
+                reason: message.clone(),
+                occur_at: None,
+            });
+        }
     }
     let mut exceptions = Exception::insert(db, exceptions).await?;
     if !extracted.lots.is_empty() {
@@ -481,5 +719,7 @@ pub(crate) async fn persist(
         load_rows,
         exceptions,
         orders,
+        transfers,
+        late_transfers,
     })
 }

@@ -12,6 +12,7 @@ Keep the MRP tables from [migration 0002](../migrations/0002_wamn_mrp.sql) and t
 Keep the `sched_run.max_days_early` column and both constraints from [migration 0008](../migrations/0008_max_days_early.sql).
 Keep `sched_run.material_scope` and both checks from [migration 0009](../migrations/0009_material_scope.sql).
 The default is `operation`. The value `order` requires `material_mode = 'on'`.
+Keep `sched_transfer`, its triggers and `sched_exception_message.sched_transfer_id` from [migration 0010](../migrations/0010_sched_transfer.sql).
 
 The Planning API in `wamn-planning-api` is a stand-in.
 In WAMN, generated operations replace the read calls and the import.
@@ -447,6 +448,14 @@ Read `sched_resource_booking` for individual shift segments.
 In `sched_exception_message`, use `sched_order_id` to find all messages for an order in a run.
 Operation messages also set `operation_schedule_id`. Order messages, including header faults, leave it null.
 A capacity overload leaves both IDs null and names a resource or group.
+A message about a transfer sets only `sched_transfer_id`.
+
+Read `sched_transfer` for the dispatch and arrival of planned transfers, firm planned transfers and transfer order lines.
+The scheduler reads `transfer_order.dispatch_at` and `delivery_at` and the open balance `quantity - fulfilled_quantity` of each line.
+It does not write them. WAMN decides how a planner applies the scheduled dispatch to a transfer order.
+If `fulfilled_quantity` grows after the MRP run, the scheduler treats these units as goods in transit that arrive at `delivery_at`.
+If one of the two dates is missing, the scheduler uses `item_source.lead_time_days` of the only active transfer source for the route, as MRP does.
+A converted transfer uses line 1 of its transfer order, because conversion creates one line.
 
 By default, the extractor ejects an advisory order if its BOM revision has no active operation.
 It keeps the order and one `invalid_data` message per fault, with no operation row.

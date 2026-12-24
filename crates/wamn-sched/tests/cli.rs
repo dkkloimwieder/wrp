@@ -121,6 +121,7 @@ async fn infinite_simulation_overloads_the_machine_and_finite_publication_serial
     let sim = id(&simulation)?;
     assert!(simulation.contains(&format!("Run {sim}  status completed  admission 0")));
     assert!(simulation.contains("Operations 2  Bookings 2  Load rows 1  Exceptions 1  Orders 2"));
+    assert!(simulation.contains("Transfers 0  Late transfers 0"));
     assert_eq!(authority(&pool).await?, None);
 
     let published = success(&pool, RUN)?;

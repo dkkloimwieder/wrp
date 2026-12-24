@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, NaiveDate, Utc};
-use sched_core::{ExtKey, LoadBucketDef, SiteDayTable, SiteWorkingDay};
+use sched_core::{ExtKey, LoadBucketDef, LocalDay, SiteDayTable, SiteWorkingDay};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
@@ -59,6 +59,52 @@ pub(super) async fn day_tables(
         }
     }
     Ok(tables.into_values().collect())
+}
+
+/// Expand every date of the planning time zone with its clock change, if any.
+pub(super) async fn local_days(
+    db: &mut PgConnection,
+    clock: Clock,
+    timezone: &str,
+    end: DateTime<Utc>,
+) -> Result<Vec<LocalDay>, Error> {
+    type Day = (DateTime<Utc>, DateTime<Utc>, Option<DateTime<Utc>>);
+    // On a day without 24 hours, find the first instant with the new clock.
+    // Search in steps of 15 minutes first, because each second costs time.
+    let rows = sqlx::query_as::<_, Day>(
+        "SELECT s, e, CASE WHEN e - s <> interval '24 hours' THEN (
+                    SELECT min(t) FROM (
+                        SELECT coalesce(min(q), e) AS q FROM generate_series(s, e, interval '15 minutes') q
+                        WHERE (q AT TIME ZONE $3) - (q AT TIME ZONE 'UTC') <> old.shift
+                    ) step, generate_series(q - interval '15 minutes', q, interval '1 second') t
+                    WHERE (t AT TIME ZONE $3) - (t AT TIME ZONE 'UTC') <> old.shift
+                ) END
+         FROM generate_series(
+             date_trunc('day', $1::timestamptz AT TIME ZONE $3::text),
+             date_trunc('day', $2::timestamptz AT TIME ZONE $3::text),
+             interval '1 day') d
+         CROSS JOIN LATERAL (SELECT d AT TIME ZONE $3, (d + interval '1 day') AT TIME ZONE $3) day(s, e)
+         CROSS JOIN LATERAL (
+             SELECT ((s - interval '1 second') AT TIME ZONE $3) - ((s - interval '1 second') AT TIME ZONE 'UTC')
+         ) old(shift)
+         ORDER BY d",
+    )
+    .bind(clock.snapshot_at)
+    .bind(end)
+    .bind(timezone)
+    .fetch_all(db)
+    .await?;
+    let mut days = Vec::with_capacity(rows.len());
+    for (start, end, change) in rows {
+        if let Some(day) = clock.interval(start, end)? {
+            days.push(LocalDay {
+                start_at: day.start_at,
+                end_at: day.end_at,
+                clock_change_at: change.map(|at| clock.to_sched(at)).transpose()?,
+            });
+        }
+    }
+    Ok(days)
 }
 
 /// Clip local calendar days to the horizon and label them by date (S1–S4).

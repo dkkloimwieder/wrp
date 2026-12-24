@@ -6,6 +6,7 @@ mod summary;
 
 use std::collections::BTreeSet;
 
+use fixture::mrp::planning::Policy;
 use fixture::{Fixture, SchedFixture, at, snapshot_at};
 use sched_core::LoadTarget;
 use serde_json::{Value, json};
@@ -37,7 +38,7 @@ const SCHEDULING: &str = "
 const MRP_RESULTS: &str = "
     mrp_planned_order mrp_supply mrp_requirement mrp_pegging mrp_action_message mrp_planned_order_load mrp_capacity_load";
 const SCHEDULING_RESULTS: &str = "
-    sched_order sched_operation_schedule sched_resource_booking sched_capacity_load
+    sched_order sched_operation_schedule sched_transfer sched_resource_booking sched_capacity_load
     sched_capacity_load_capability sched_exception_message";
 
 async fn get(pool: &PgPool, path: &str) -> Result<Value> {
@@ -230,6 +231,14 @@ async fn selected_runs(pool: PgPool) -> Result {
     let part = f.item("urgent").await?;
     f.buy(part, 5).await?;
     f.sales_line(f.sales_order("urgent").await?, 1, part, 1, 0, 1)
+        .await?;
+    let mut east = f.clone();
+    east.site = f.site("east", f.site.subsidiary, 127).await?;
+    let moved = f.item("moved").await?;
+    f.buy(moved, 1).await?;
+    east.policy(moved, Policy::default()).await?;
+    east.transfer(moved, f.site.id, 1).await?;
+    east.sales_line(east.sales_order("moved").await?, 1, moved, 1, 0, 4)
         .await?;
     let first = s.advisory_run().await?;
     let group = s.group("crew", Some(f.site.work_center)).await?;
@@ -1309,6 +1318,21 @@ async fn grouped_sorts_require_each_join_id(pool: PgPool) -> Result {
             "sched_work_order_operation_policy",
             "setup_family_id",
             "setup_family.code",
+        ),
+        (
+            "sched_transfer",
+            "src_site_location_id",
+            "src_site_location.number,src_site_location.name",
+        ),
+        (
+            "sched_transfer",
+            "dst_site_location_id",
+            "dst_site_location.number,dst_site_location.name",
+        ),
+        (
+            "sched_transfer",
+            "transfer_order_line_id",
+            "transfer_order.number,transfer_order_line.number",
         ),
         (
             "sched_operation_schedule",

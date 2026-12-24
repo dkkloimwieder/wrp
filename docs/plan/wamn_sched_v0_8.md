@@ -42,6 +42,7 @@ into UTC [start_at, end_at) intervals      SchedError>
 * **Planning time zone.** MRP and scheduling share `system_setting.timezone`. The scheduler records the zone each run used in `sched_run.planning_timezone`.
 
 * **Order sources.** A run can schedule work orders without an MRP run. With an MRP run, the extractor also reads two types of advisory orders for work. It takes firm planned orders from all runs and unclaimed planned orders from the selected run.
+  With an MRP run, it also reads the transfers that await dispatch (§2, point 11).
 
 * **MRP run status.** An authoritative scheduling run checks that the selected MRP run has status `published` at admission. It repeats the check at the start of the `REPEATABLE READ READ ONLY` extraction transaction, before reading any advisory orders. The check takes no extra lock. If the MRP run is no longer published, the scheduling run fails. The error names the selected MRP run. The previous schedule stays authoritative.
 
@@ -55,7 +56,7 @@ into UTC [start_at, end_at) intervals      SchedError>
 
 2. **Load Visibility (Tier 1 / Infinite CRP):** Projects required setup and run hours onto resource and group shift calendars without shifting for contention, reporting load and capacity for each target and bucket with positive load, from which utilization can be calculated, and non-capacity lateness/root causes.
 
-3. **Explainability:** `sched-core` explains every late, conflicted or unscheduled operation in the snapshot. It uses these exception codes (`past_due_start`, `insufficient_lead_time`, `material_delayed`, `material_unavailable`, `predecessor_delayed`, `predecessor_unscheduled`, `capacity_constrained`, `no_qualified_resource`, `no_fit_in_horizon`, `capacity_overload`, `late_finish`). Only `wamn-sched` reports `invalid_data` for ejected orders (section 2, point 10) and `expired_lot` for scheduled operations (section 2, point 4).
+3. **Explainability:** `sched-core` explains every late, conflicted or unscheduled operation in the snapshot. It uses these exception codes (`past_due_start`, `insufficient_lead_time`, `material_delayed`, `material_unavailable`, `predecessor_delayed`, `predecessor_unscheduled`, `capacity_constrained`, `no_qualified_resource`, `no_fit_in_horizon`, `capacity_overload`, `late_finish`). The same codes explain late, delayed and unscheduled transfers. Only `wamn-sched` reports `invalid_data` for ejected orders and transfers (section 2, point 10) and `expired_lot` for scheduled operations (section 2, point 4).
 
 ## 2. Locked Policy Decisions
 
@@ -126,11 +127,11 @@ into UTC [start_at, end_at) intervals      SchedError>
 
      Compute `unassigned = required_qty - sum(pegged_qty)` for each such leaf. Include uncertain pegs. With no pegs, the sum is zero. A positive unassigned quantity sets `UnknownBlocked`. MRP includes uncertain pegs in `uncovered_qty`, so that total alone cannot tell whether any units are unassigned.
 
-   * **Supply in the snapshot.** Resolve firming and conversion before checking each peg. If the supply order is in the snapshot, add a precedence edge from its last operation to the consuming operation. The edge alone determines readiness for those units, even for an uncertain peg. Several pegs between the same two operations give one edge.
+   * **Supply in the snapshot.** Resolve firming and conversion before checking each peg. If the supply order is in the snapshot, add a precedence edge from its last operation to the consuming operation. If the supply is a transfer in the snapshot, the edge starts at the transfer. The edge alone determines readiness for those units, even for an uncertain peg. Several pegs between the same two nodes give one edge. The same rules apply when a transfer consumes the goods.
 
-   * **Ejected supply.** The extractor checks for an ejected supply order before it checks the peg for uncertainty. For an ejected supply, it sets `MaterialStatus::UnknownBlocked` on the waiting operation. It adds no precedence edge or `ReadyAt` date for that peg. With material constraints on, this blocks the operation. When the engine reports `material_unavailable`, `wamn-sched` appends one sentence to the stored reason. It names each ejected supply order once, in durable key order.
+   * **Ejected supply.** The extractor checks for an ejected supply order before it checks the peg for uncertainty. For an ejected supply, it sets `MaterialStatus::UnknownBlocked` on the waiting operation. It adds no precedence edge or `ReadyAt` date for that peg. With material constraints on, this blocks the operation. When the engine reports `material_unavailable`, `wamn-sched` appends one sentence to the stored reason. It names each ejected supply order or transfer once, in durable key order.
 
-   * **External supply.** An uncertain peg to a purchase receipt, a transfer receipt or any other supply outside the snapshot sets `UnknownBlocked`. A cancelled firm planned order also sets `UnknownBlocked`. For each certain external peg with an `effective_avail_date`, use `sched_site_policy.receiving_cutoff_time` on that date in the planning time zone. The cutoff defaults to midnight. The latest of these times gives `external_material_ready_at`. Only certain, usable stock on hand can supply an operation without an `effective_avail_date`.
+   * **External supply.** An uncertain peg to a purchase receipt, goods in transit or any other supply outside the snapshot sets `UnknownBlocked`. A cancelled firm planned order also sets `UnknownBlocked`. For each certain external peg with an `effective_avail_date`, use `sched_site_policy.receiving_cutoff_time` on that date in the planning time zone. The cutoff defaults to midnight. The latest of these times gives `external_material_ready_at`. Only certain, usable stock on hand can supply an operation without an `effective_avail_date`.
      Dated stock must wait for the receiving cutoff on that date.
      For any other external supply without a date, the extractor sets `UnknownBlocked` even if `supply_uncertain` is false.
      With material checks on, the operation stays unscheduled. This rule also applies when `max_days_early` is zero.
@@ -171,12 +172,17 @@ into UTC [start_at, end_at) intervals      SchedError>
     | `sched_bom_operation_policy`, `sched_work_order_operation_policy` | `fixed_run_s`, `queue_s`, `move_s` or `wait_s` is negative. |
     | `sched_bom_operation_resource_req`, `sched_work_order_operation_resource_req` | The selected set of requirements has no primary line or more than one. A quantity falls outside the `u32` range, or a line specifies an unknown phase or assignment policy. |
     | `sched_bom_operation_req_capability`, `sched_work_order_operation_req_capability` | A requirement filters by capability but selects a specific resource. |
+    | `transfer_order`, `transfer_order_line` | A date cannot be decoded, or `delivery_at` precedes `dispatch_at`. A date is missing and there is no single active transfer source. The unit falls outside the quantity family of the item. The base quantity is 10^12 or more. |
+    | `mrp_firm_planned_order`, `mrp_planned_order` of type transfer | `release_date`, `receipt_date` or `quantity` is not finite. |
+    | `mrp_pegging` | A transfer waits for its own goods (point 11, cycles). |
+
+    The extractor ejects a transfer with a fault in the same way as an order. The run stores one `sched_transfer` row with `status = 'unscheduled'` and `status_reason = 'invalid_data'`. Each fault gives one `invalid_data` message that names the transfer and sets only `sched_transfer_id`. A missing planned dispatch stays null, a missing due time becomes the horizon end and an invalid quantity becomes 0. With `fail_fast = true`, the first fault stops the run. A site of a transfer without an active calendar is a configuration failure.
 
     The columns `sched_operation_schedule.setup_s` and `run_s` each have a cap of 2,147,483,647 seconds. For a `Specific` primary, the extractor checks the selected resource. For a `Group` primary, it checks every active member. It calls `sched_core::run_s` with each candidate's efficiency. If the group has no active members, it uses efficiency 1.
 
     The database checks `unit_of_measure.conversion_rate` and `production_execution_operation.completed_quantity`. Errors in these values count as configuration failures. If the extractor cannot decode the remaining quantity, the run fails. A work center without a resource or group fails the run when the extractor needs the fallback in point 2.
 
-    `Extracted.ejected_orders` holds ejected orders outside the snapshot. None of their operations, precedence edges or material inputs reach `sched-core`. `Extracted.ejected_supplies` maps each waiting operation to the durable keys of its ejected supplies.
+    `Extracted.ejected_orders` holds ejected orders outside the snapshot. None of their operations, precedence edges or material inputs reach `sched-core`. `Extracted.ejected_transfers` holds ejected transfers. `Extracted.ejected_supplies` maps each waiting operation or transfer to the durable keys of its ejected supplies.
 
     `persist()` writes the ejected orders and engine results in one transaction. In each table, the ejected rows follow the engine results in order of `durable_key` then `line_number`. `PersistSummary` includes these rows in its counts.
 
@@ -184,7 +190,33 @@ into UTC [start_at, end_at) intervals      SchedError>
     * Each operation that otherwise qualifies for the snapshot gets a `sched_operation_schedule` row with `status = 'unscheduled'` and `status_reason = 'invalid_data'`. Both `scheduled_start_at` and `scheduled_end_at` are null. `setup_s`, `run_s` and `late_s` are zero. The order contributes no booking or load rows.
     * Each independent fault gets a `sched_exception_message` row with `exception_type = 'invalid_data'` and null `occur_at`. For a bad input value, the reason names the table, column, original value and rule. For a fault on a requirement line, it includes the line number. If the number of primary lines differs from one, the reason names the requirement table and gives the count.
 
-    An operation message sets both `sched_order_id` and `operation_schedule_id`. An order message sets only `sched_order_id`. Each header fault gets one message on the order, even when the order has operations. A capacity overload sets neither ID. It names a resource or group.
+    An operation message sets both `sched_order_id` and `operation_schedule_id`. An order message sets only `sched_order_id`. Each header fault gets one message on the order, even when the order has operations. A capacity overload sets neither ID. It names a resource or group. A transfer message sets only `sched_transfer_id`.
+
+11. **Transfers.** With an MRP run, the extractor adds each transfer that awaits dispatch to the snapshot. Without an MRP run, it adds none.
+
+    * **Sources.** The extractor reads the unclaimed planned transfers of the selected run, all firm planned transfers and all open transfer order lines with a balance to dispatch. It resolves firming and conversion as for production orders. A converted transfer uses line 1 of its transfer order. The quantity is `round((quantity - fulfilled_quantity) × conversion_rate, 6)` in base units for a transfer order line. A zero balance gives no transfer.
+
+    * **Goods in transit** stay external supply with their receipt date. A line with a partial dispatch gives both. The units on their way keep their date, and the rest is a transfer.
+
+      The MRP run can be older than a dispatch. The units that left since then cover the earliest needs of the line, in order of `need_date`. Such a need gets the `delivery_at` date with goods processing at the destination, as in a new MRP run. A need that is only partly on its way waits for the rest. The number of these units is the dispatch quantity of the MRP run minus the open balance, and at most the fulfilled quantity. If `delivery_at` is missing or lies before the MRP run, all needs wait for the rest.
+
+    * **Dates of a planned or firm planned transfer.** The planned dispatch is local midnight on `release_date`. The due time is local midnight on `receipt_date`, the same rule as for production orders. The days between both dates are the transit days. Production that finishes during the planned dispatch day can therefore make the transfer late.
+
+    * **Dates of a transfer order line.** The planned dispatch is `dispatch_at` and the due time is `delivery_at`. The transit days are the days between both local dates. If one of the two dates is missing, use `lead_time_days` of the active transfer source for the item and both sites, as MRP does. Exactly one source must be valid on the snapshot date of the MRP run. Without `dispatch_at`, the transfer can leave at the run start. Without `delivery_at`, the due time is the end of the horizon, as for a work order. The extractor never assumes zero transit days.
+
+    * **Supplies.** The extractor follows every peg of the dispatch requirement. Production and transfers in the snapshot give an edge. Stock gives no limit. Dated stock, purchases, goods in transit and other external supply give their date with goods processing at the origin. An unassigned quantity, a supply without a date and a balance above the MRP quantity block the transfer. If the dispatch requirement is missing from the MRP run, the extractor blocks the transfer and adds a warning that names it.
+
+    * **Cycles.** MRP accepts supplies that depend on each other and reports a `dependency_cycle`. For example, two open transfer orders can supply each other. The engine rejects a cycle. So the extractor ejects each transfer that waits for its own goods. The cycle can include other transfers and production. The `invalid_data` message names the shortest cycle. Work that waits for such a transfer follows the rules for an ejected supply. This also applies with `material_mode = 'off'`. With `fail_fast = true`, the run fails. A cycle of production orders alone is still an engine error.
+
+    * **Scoped MRP runs.** In an MRP run for one subsidiary, a transfer from a site of another subsidiary is external supply with its date. The snapshot does not contain it.
+
+    * **Settings.** `max_days_early` has no effect on transfers. With `material_mode = 'off'`, edges, transit days and calendars still apply and external dates do not. With `material_scope = 'order'`, an edge from a transfer also applies to the first operation.
+
+    * **Edges.** The lag of an edge is the goods processing at the site where the goods arrive, with the receiving calendar of that site. A firm planned transfer keeps the working days between its `receipt_date` and `available_date`. Transit days are never part of a lag.
+
+    * **Lot expiry.** The check in point 4 covers operations only. The scheduler does not check the lots of a dispatch.
+
+    * **No other effect.** The scheduler does not change transfer orders. It does not plan trucks or loading capacity.
 
 ## 3. Core Domain Model, Time Representation & Locked Rust Types
 
@@ -303,6 +335,20 @@ pub struct OpKey {
     pub op_id: ExtKey,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum TransferRef {
+    PlannedOrder(ExtKey),
+    FirmPlannedOrder(ExtKey),
+    TransferOrderLine(ExtKey),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum NodeKey { // one end of a precedence edge
+    Operation(OpKey),
+    Transfer(TransferRef),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum CapacityMode { Infinite, Finite }
 
@@ -380,6 +426,13 @@ pub struct SiteWorkingDay {
 pub struct SiteDayTable {
     pub id: ExtKey,
     pub working_days: Vec<SiteWorkingDay>, // sorted by day_start_at, non-overlapping
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalDay { // one date of the planning time zone, open or closed
+    pub start_at: SchedTime,
+    pub end_at: SchedTime,
+    pub clock_change_at: Option<SchedTime>, // first instant with the new clock
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -502,9 +555,23 @@ pub enum EdgeLag {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrecedenceEdge {
-    pub predecessor: OpKey,
-    pub successor: OpKey,
+    pub predecessor: NodeKey,
+    pub successor: NodeKey,
     pub lag: EdgeLag,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchedTransfer {
+    pub transfer_ref: TransferRef,
+    pub durable_key: String,
+    pub item_id: ExtKey,
+    pub quantity: Decimal, // > 0
+    pub src_site_location_id: ExtKey, // also the id of a SiteDayTable
+    pub dst_site_location_id: ExtKey, // also the id of a SiteDayTable
+    pub planned_dispatch_at: Option<SchedTime>,
+    pub transit_days: u32,
+    pub due_at: SchedTime,
+    pub material_status: MaterialStatus, // external supply only
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -521,6 +588,8 @@ pub struct SchedulingSnapshot {
     pub initial_setup_families: BTreeMap<ExtKey, ExtKey>,
     pub orders: Vec<SchedOrder>,
     pub precedence_edges: Vec<PrecedenceEdge>,
+    pub transfers: Vec<SchedTransfer>,
+    pub local_days: Vec<LocalDay>, // empty without transfers
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -554,6 +623,16 @@ pub struct ScheduledOperation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledTransfer {
+    pub transfer_ref: TransferRef,
+    pub dispatch_at: Option<SchedTime>,
+    pub arrival_at: Option<SchedTime>, // before goods processing
+    pub late_s: u64, // max(0, arrival_at - due_at)
+    pub status: OperationScheduleStatus,
+    pub status_reason: Option<ExceptionType>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceBooking {
     pub op_key: OpKey,
     pub req_line_number: i32,
@@ -579,6 +658,7 @@ pub struct SchedExceptionMessage {
     pub exception_type: ExceptionType,
     pub order_ref: Option<OrderRef>,
     pub op_key: Option<OpKey>,
+    pub transfer_ref: Option<TransferRef>, // set only without order, operation and target
     pub target: Option<LoadTarget>,
     pub occur_at: Option<SchedTime>,
     pub reason: String,
@@ -587,6 +667,7 @@ pub struct SchedExceptionMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchedulingResult {
     pub operations: Vec<ScheduledOperation>,
+    pub transfers: Vec<ScheduledTransfer>,
     pub bookings: Vec<ResourceBooking>,
     pub load_buckets: Vec<ResourceLoadBucket>,
     pub exceptions: Vec<SchedExceptionMessage>,
@@ -605,12 +686,17 @@ Fields that each `ExceptionType` fills in `SchedExceptionMessage` (`reason` is a
 | `CapacityOverload` | `None` | `None` | target of the load row | `bucket_start_at` |
 | `CapacityConstrained` | order | operation | `None` | `scheduled_end_at` |
 
+A message about a transfer sets `transfer_ref` and leaves `order_ref`, `op_key` and `target` empty. §4.6 lists its types and times.
+
 ### 3.4 UUID-Independent Canonical Result Sort Orders
 
 The extractor builds durable keys for resources, resource groups and advisory orders one part at a time. In each part, replace `\` with `\\` first, then `/` with `\/`. Join the parts with `/`.
 
 * A resource or group uses the site number and code. Site `A/B` with code `C` gives `A\/B/C`. Site `A` with code `B/C` gives `A/B\/C`.
 * An advisory order uses the item number, site number, demand pool number, release date, receipt date and quantity. Write the quantity without trailing fractional zeros. Prefix the result with `firm_planned_order:` or `planned:`. The first occurrence has no suffix. Append `#2`, `#3` and so on to later occurrences.
+
+* A planned or firm planned transfer uses the item number, origin site number, destination site number, demand pool number, release date, receipt date and quantity. The prefix is `planned_transfer:` or `firm_planned_transfer:`. Occurrences get the same suffix as for orders.
+* A transfer order line gives `transfer:` and the line number text `transfer_order_line.number`.
 
 To number occurrences in SQL, partition by the order type and the six separate columns before joining the text. Within each partition, sort by `split_index`, the origin run's `mrp_run.admission_seq`, `origin_run_id` and `origin_planned_order_id`, in that order. Missing values sort last.
 
@@ -632,11 +718,13 @@ Canonical output ordering:
 
 * **`operations`:** `op_sort_key(op.op_key)`
 
+* **`transfers`:** `transfer.durable_key`
+
 * **`bookings`:** `(op_sort_key(b.op_key), b.start_at, b.end_at, b.req_line_number, target_sort_key(b.target), b.phase)`
 
 * **`load_buckets`:** `(target_sort_key(l.target), l.bucket_start_at, l.bucket_end_at)`
 
-* **`exceptions`:** `(e.exception_type, e.op_key.map(op_sort_key), e.order_ref.map(order_sort_key), e.target.as_ref().map(target_sort_key), e.occur_at, e.reason)`
+* **`exceptions`:** `(e.exception_type, e.op_key.map(op_sort_key), e.order_ref.map(order_sort_key), e.target.as_ref().map(target_sort_key), e.occur_at, e.reason)`. Within one type, messages about transfers come first, in order of `durable_key`.
 
 ## 4. Scheduling Algorithms & Independent Verifier (`sched-core`)
 
@@ -802,6 +890,41 @@ Rules for these checks:
 * **Overloads:** Each row with `load_s > capacity_s` has exactly one `CapacityOverload`. Other rows have none.
 
 * **Exceptions:** An exception matches by its type and by the fields of the table in §3.3. The verifier does not test `reason`.
+
+### 4.6 Transfers
+
+A transfer is a node of the precedence graph, like an operation. It uses no resource and makes no booking. The infinite mode, the baselines and the finite mode use the same rules.
+
+* **Dispatch.** Take the latest of the run start, the planned dispatch, each supply with the lag of its edge and the date of external parts. If that instant falls on a closed day of the origin, dispatch at the start of the next working day of the origin.
+
+* **Arrival.** Add the transit days to the dispatch. The arrival has the same local time, also across a clock change. If the arrival falls on a closed day of the destination, use the start of the next working day of the destination.
+
+* **Zero transit days.** Dispatch and arrival are one instant, on the first day that is open at both sites. MRP uses the same rule.
+
+* **Open days.** A site is open for the whole local day. Shifts and the receiving cutoff have no effect on dispatch and arrival. The cutoff still acts in the lag of an edge.
+
+* **Receiving work** waits for the arrival plus goods processing at the destination.
+
+* **Placement.** In finite mode, place a transfer as soon as all its supplies have a place. It takes no part in the priority of jobs.
+
+* **Unscheduled transfers.** If a direct predecessor is unscheduled, the reason is `PredecessorUnscheduled`. If external parts have no known date, it is `MaterialUnavailable`. If the arrival is after the horizon, it is `NoFitInHorizon`. Work that waits for the transfer is then unscheduled too.
+
+* **Late transfers.** If a transfer arrives after its due time, it is late.
+
+| `ExceptionType` | When | `occur_at` |
+| ----- | ----- | ----- |
+| `LateFinish` | The transfer arrives after `due_at`. | arrival |
+| `InsufficientLeadTime` | It is late even without material limits. | arrival |
+| `MaterialDelayed` | The date of external parts gives a later dispatch. It is late or leaves after its plan. | arrival |
+| `PredecessorDelayed` | A supply in the schedule holds the dispatch. It is late or leaves after its plan. | arrival |
+| `PastDueStart` | The planned dispatch is before the local day of the run start. | planned dispatch |
+| `PredecessorUnscheduled`, `MaterialUnavailable`, `NoFitInHorizon` | It is not scheduled. | none |
+
+A wait for an open day alone is part of the plan. It gives no delay message.
+
+`verify_schedule` calculates the only correct trip of each transfer from the snapshot and the finish of its supplies. It rejects every other dispatch or arrival. It accepts `NoFitInHorizon` only for a trip that does not fit. It does not check which delay reason is the right one, as for operations.
+
+A snapshot without transfers gives the same result as before transfers existed.
 
 ## 5. `wamn_sched` PostgreSQL Schema (Milestone 3 — Headless Persistence)
 
@@ -1147,6 +1270,58 @@ CREATE TABLE sched_operation_schedule (
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE
 );
 
+CREATE TABLE sched_transfer ( -- migration 0010
+    id                              uuid PRIMARY KEY,
+    sched_run_id                    uuid NOT NULL REFERENCES sched_run(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    planned_order_id                uuid REFERENCES mrp_planned_order(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    firm_planned_order_id           uuid REFERENCES mrp_firm_planned_order(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    transfer_order_line_id          uuid REFERENCES transfer_order_line(id),
+    durable_key                     text NOT NULL,
+    item_id                         uuid NOT NULL REFERENCES item(id),
+    src_site_location_id            uuid NOT NULL,
+    dst_site_location_id            uuid NOT NULL,
+    qty                             numeric(18, 6) NOT NULL CHECK (qty >= 0),
+    planned_dispatch_at             timestamptz,
+    due_at                          timestamptz NOT NULL,
+    dispatch_at                     timestamptz,
+    arrival_at                      timestamptz, -- before goods processing
+    available_at                    timestamptz, -- after goods processing at the destination
+    late_s                          bigint NOT NULL DEFAULT 0 CHECK (late_s >= 0),
+    status                          text NOT NULL CHECK (status IN ('scheduled', 'unscheduled')),
+    status_reason                   text,
+    supplying_operation_schedule_id uuid, -- link for display only
+    receiving_operation_schedule_id uuid, -- link for display only
+    FOREIGN KEY (src_site_location_id, src_site_location_id) REFERENCES location(id, site_location_id),
+    FOREIGN KEY (dst_site_location_id, dst_site_location_id) REFERENCES location(id, site_location_id),
+    FOREIGN KEY (sched_run_id, supplying_operation_schedule_id)
+        REFERENCES sched_operation_schedule(sched_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    FOREIGN KEY (sched_run_id, receiving_operation_schedule_id)
+        REFERENCES sched_operation_schedule(sched_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    CONSTRAINT sched_transfer_source CHECK (
+        num_nonnulls(planned_order_id, firm_planned_order_id, transfer_order_line_id) = 1
+    ),
+    CONSTRAINT sched_transfer_distinct_sites CHECK (src_site_location_id <> dst_site_location_id),
+    CONSTRAINT sched_transfer_times CHECK (
+        CASE status
+            WHEN 'scheduled' THEN num_nonnulls(dispatch_at, arrival_at) = 2 AND arrival_at >= dispatch_at
+                AND (available_at IS NULL OR available_at >= arrival_at)
+            ELSE num_nonnulls(dispatch_at, arrival_at, available_at, supplying_operation_schedule_id,
+                              receiving_operation_schedule_id) = 0
+                AND late_s = 0 AND status_reason IS NOT NULL
+        END
+    ),
+    UNIQUE (sched_run_id, id),
+    UNIQUE (sched_run_id, durable_key),
+    UNIQUE (sched_run_id, planned_order_id),
+    UNIQUE (sched_run_id, firm_planned_order_id),
+    UNIQUE (sched_run_id, transfer_order_line_id)
+);
+
 CREATE TABLE sched_resource_booking (
     id                    uuid PRIMARY KEY,
     sched_run_id          uuid NOT NULL REFERENCES sched_run(id)
@@ -1196,6 +1371,7 @@ CREATE TABLE sched_exception_message (
     operation_schedule_id uuid,
     resource_id           uuid REFERENCES sched_resource(id),
     group_id              uuid REFERENCES sched_resource_group(id),
+    sched_transfer_id     uuid, -- migration 0010
     exception_type        text NOT NULL CHECK (exception_type IN (
                               'past_due_start', 'insufficient_lead_time', 'material_delayed',
                               'material_unavailable', 'predecessor_delayed', 'predecessor_unscheduled',
@@ -1210,10 +1386,24 @@ CREATE TABLE sched_exception_message (
         ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
     FOREIGN KEY (sched_run_id, sched_order_id, operation_schedule_id)
         REFERENCES sched_operation_schedule(sched_run_id, sched_order_id, id)
-        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    FOREIGN KEY (sched_run_id, sched_transfer_id) REFERENCES sched_transfer(sched_run_id, id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE,
+    CONSTRAINT sched_exception_message_transfer CHECK (
+        sched_transfer_id IS NULL
+        OR num_nonnulls(sched_order_id, operation_schedule_id, resource_id, group_id) = 0
+    )
 );
 CREATE INDEX sched_exception_message_run_idx ON sched_exception_message (sched_run_id, operation_schedule_id);
+CREATE INDEX sched_exception_message_transfer_idx
+    ON sched_exception_message (sched_run_id, sched_transfer_id) WHERE sched_transfer_id IS NOT NULL;
 ```
+
+`sched_transfer` has one row for each scheduled and each ejected transfer of the run. The triggers of the other result tables also protect this table.
+
+* `available_at` is the arrival plus goods processing at the destination. The sales summary needs it. The extractor reads the working days after the horizon for this column, so a trip near the horizon has a value too. For a scheduled transfer it is null only if the destination has no later working day.
+* `supplying_operation_schedule_id` names the scheduled operation that supplies the transfer and finishes last. `receiving_operation_schedule_id` names the scheduled operation that uses the goods and starts first. If two operations have the same time, the smaller `durable_key` of the order wins. Both columns are links for display. They are null if there is no such operation, for example between two transfers. With `material_scope = 'order'`, the second link still names the operation that uses the goods.
+* `PersistSummary` counts all rows in `transfers` and the rows with `late_s > 0` in `late_transfers`.
 
 ## 6. Six-Milestone Delivery Sequence, Support Matrix & Regression Suite
 
@@ -1304,6 +1494,28 @@ Stock the first part and set `max_days_early` to `-1` unless the test says other
 9. Turn material checks off. Reject `order` in the command, direct extraction, API and table. Check HTTP 422.
 10. Check the run and summary for both scopes. Omit the option and check for `operation`.
 11. Generate random receipts, stock and production links. With `operation`, compare the snapshot with one that applies each constraint only to its consumer.
+
+### Transfers
+
+Both sites are open every day. The dispatch is planned on D2 and transit takes 2 days, unless the test says otherwise.
+
+1. Production finishes on D2 at 14:00. The transfer leaves at that time and arrives on D4 at 14:00. The receiving operation starts then.
+2. Production finishes on D1. The transfer leaves on D2 at 00:00 and arrives on D4 at 00:00, also with `max_days_early = -1`.
+3. Two orders supply one transfer. It waits for the later one.
+4. Two transfers follow each other after late production. Both arrivals move.
+5. The origin is closed on D2 and D3. The transfer leaves on D4. The destination is closed on the arrival day. The arrival moves to the next open day.
+6. With zero transit days, dispatch and arrival are on the first day that is open at both sites.
+7. Goods processing takes one day at both sites. Check the dispatch, the receiving operation and `available_at`, also after the horizon. A firm planned transfer keeps its processing interval.
+8. Stock keeps the planned dates. A purchase for D3 moves the dispatch to D3. With material checks off, it does not.
+9. The supplying order cannot fit or is ejected. The transfer and the receiving operation are unscheduled with the correct messages.
+10. Repeat test 1 for a firm planned transfer, a converted transfer and a line with a partial dispatch. Only the rest waits. Use the MRP run from before and from after each change. If two jobs need one unit each and one unit has left, the first job starts on its planned date and the second waits for the rest. Repeat this for a planned transfer that becomes firm and converted before the dispatch.
+11. With `material_scope = 'order'`, the first operation waits for the arrival of a part for the second one.
+12. Eject a transfer for each fault in §2, point 10. Check the message on the transfer and on the waiting operation. With `fail_fast = true`, the run fails. Let two transfer orders supply each other, also with material checks off. Both are ejected and all other work keeps its times.
+13. The verifier rejects a dispatch before the supply is finished, a transit time that is too short and an arrival on a closed day.
+14. This number belongs to the sales lines in the schedule summary.
+15. Build random plants with three sites, closed days, a clock change, goods processing and firm and converted transfers. Recalculate every trip in SQL from the stored rows. Without transfers, the snapshot and result have none. Orders at another site keep their times when transfers are added.
+
+Also resolve rows from memory without a database. Check the edges, material status, ejected supplies and warnings.
 
 ## 7. `sched-core` Crate Layout & Error Contract
 

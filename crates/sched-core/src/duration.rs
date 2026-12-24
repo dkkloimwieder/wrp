@@ -134,7 +134,7 @@ fn ceil_ratio(numerator: Decimal, denominator: Decimal) -> Option<u64> {
 /// after the finish. For N positive days take the Nth day starting strictly
 /// after it. Return the later of finish and selected cutoff, or `None` if
 /// the table runs out. Absence blocks placement without failing the run.
-pub(crate) fn apply_lag(
+pub fn apply_lag(
     pred_end_at: SchedTime,
     lag: &EdgeLag,
     days: &[SiteWorkingDay],

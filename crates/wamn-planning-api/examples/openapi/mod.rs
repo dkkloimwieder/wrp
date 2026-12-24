@@ -74,6 +74,51 @@ fn column(ty: &str) -> Result<Value> {
     })
 }
 
+/// Explains columns whose meaning the name does not give.
+fn notes(table: &str) -> &'static [(&'static str, &'static str)] {
+    match table {
+        "sched_transfer" => &[
+            (
+                "qty",
+                "Quantity that still awaits dispatch, in the base unit of the item.",
+            ),
+            (
+                "planned_dispatch_at",
+                "Dispatch in the MRP plan or on the transfer order. Null if the goods can leave at once.",
+            ),
+            (
+                "due_at",
+                "Start of the receipt date, or the delivery time of the transfer order. Without a delivery time, the end of the horizon.",
+            ),
+            (
+                "arrival_at",
+                "Arrival at the destination before goods processing.",
+            ),
+            (
+                "available_at",
+                "Arrival plus goods processing at the destination. Null for a scheduled transfer only if the destination has no later working day.",
+            ),
+            (
+                "late_s",
+                "Seconds from the due time to a later arrival, otherwise zero.",
+            ),
+            (
+                "supplying_operation_schedule_id",
+                "Link for display only. The scheduled operation that supplies the transfer and finishes last, or null.",
+            ),
+            (
+                "receiving_operation_schedule_id",
+                "Link for display only. The scheduled operation that uses the goods and starts first, or null.",
+            ),
+        ],
+        "sched_exception_message" => &[(
+            "sched_transfer_id",
+            "The transfer that the message is about. The order, operation, resource and group are then null.",
+        )],
+        _ => &[],
+    }
+}
+
 async fn read_row(db: &mut PgConnection, name: &str) -> Result<(Value, ColumnTypes)> {
     let columns = sqlx::query(
         "SELECT a.attname, a.atttypid::regtype::text AS ty, a.attnotnull,
@@ -112,6 +157,9 @@ async fn read_row(db: &mut PgConnection, name: &str) -> Result<(Value, ColumnTyp
         for label in ["work_center.number", "work_center.name"] {
             fields.insert(label.into(), column("text")?);
         }
+    }
+    for &(field, text) in notes(name) {
+        fields[field]["description"] = json!(text);
     }
     Ok((complete(Value::Object(fields)), types))
 }

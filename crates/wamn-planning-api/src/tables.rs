@@ -148,6 +148,7 @@ pub(crate) const SCHEDULING_INPUTS: &[&str] = &[
 pub(crate) const SCHEDULING_RESULTS: &[&str] = &[
     "sched_order",
     "sched_operation_schedule",
+    "sched_transfer",
     "sched_resource_booking",
     "sched_capacity_load",
     "sched_capacity_load_capability",

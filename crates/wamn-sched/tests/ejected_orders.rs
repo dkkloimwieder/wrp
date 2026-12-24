@@ -77,6 +77,8 @@ async fn publishes_valid_work_without_booking_or_loading_ejected_work(pool: PgPo
             bookings: 1,
             load_rows: 1,
             exceptions: 1,
+            transfers: 0,
+            late_transfers: 0,
         }
     );
     let load: i64 = sqlx::query_scalar("SELECT load_s FROM sched_capacity_load")

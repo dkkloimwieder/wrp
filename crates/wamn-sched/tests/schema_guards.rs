@@ -153,7 +153,7 @@ async fn completion_preserves_inputs_and_publication_freezes_metadata(pool: PgPo
 }
 
 // Parents come before children. A second order and capability keep repeat inserts distinct.
-const OUTPUTS: [(&str, &str, &str); 6] = [
+const OUTPUTS: [(&str, &str, &str); 7] = [
     ("sched_order", "sched_run_id",
      "INSERT INTO sched_order
         (id, sched_run_id, work_order_id, durable_key, item_id, site_location_id, qty, priority,
@@ -165,6 +165,14 @@ const OUTPUTS: [(&str, &str, &str); 6] = [
      "INSERT INTO sched_operation_schedule (id, sched_run_id, sched_order_id, line_number, work_order_operation_id, status)
       SELECT uuidv7(), r.id, s.id, o.line_number + (SELECT count(*) FROM sched_operation_schedule), o.id, 'scheduled'
       FROM sched_run r CROSS JOIN sched_order s JOIN work_order_operation o USING (work_order_id)"),
+    ("sched_transfer", "sched_run_id",
+     "INSERT INTO sched_transfer
+        (id, sched_run_id, transfer_order_line_id, durable_key, item_id, src_site_location_id,
+         dst_site_location_id, qty, due_at, dispatch_at, arrival_at, status)
+      SELECT uuidv7(), r.id, l.id, l.number, l.item_id, h.src_site_location_id, h.dst_site_location_id,
+             l.quantity, r.horizon_end_at, r.snapshot_at, r.snapshot_at, 'scheduled'
+      FROM sched_run r CROSS JOIN transfer_order_line l JOIN transfer_order h ON h.id = l.transfer_order_id
+      WHERE h.number = 'test-A'"),
     ("sched_resource_booking", "sched_run_id",
      "INSERT INTO sched_resource_booking (id, sched_run_id, operation_schedule_id, req_line_number, group_id,
                                            phase, segment_start_at, segment_end_at)
@@ -187,11 +195,14 @@ async fn running_outputs(pool: &PgPool) -> Result<()> {
     let item = f.item("part").await?;
     for number in ["A", "B"] {
         f.work_order(number, item, 1, 0, 0, 1).await?;
+        let origin = f.site(number, f.site.subsidiary, 127).await?.id;
+        let order = f.transfer_order(number, origin, 0, 1).await?;
+        f.transfer_line(order, 1, item, 1, 0, 0).await?;
     }
     sqlx::raw_sql(
         "INSERT INTO sched_capability VALUES (uuidv7(), 'test-A', 'Cut'), (uuidv7(), 'test-B', 'Fold');
          INSERT INTO sched_resource_group (id, site_location_id, code, name)
-         SELECT uuidv7(), id, 'G', 'Benches' FROM location WHERE site;"
+         SELECT uuidv7(), id, 'G', 'Benches' FROM location WHERE number = 'test-site';"
     ).execute(pool).await?;
     run(pool, false, "running").await?;
     for (table, _, insert) in OUTPUTS {
@@ -216,6 +227,82 @@ async fn message_operation_must_belong_to_the_named_order(pool: PgPool) -> Resul
              AND contype = 'u' AND pg_get_constraintdef(oid) = 'UNIQUE (sched_run_id, sched_order_id, id)')",
     ).fetch_one(&pool).await?;
     assert!(order_key);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_transfer_has_one_source_two_sites_and_the_times_of_its_status(
+    pool: PgPool,
+) -> Result<()> {
+    running_outputs(&pool).await?;
+    for change in [
+        "transfer_order_line_id = NULL",
+        "planned_order_id = uuidv7()",
+        "src_site_location_id = dst_site_location_id",
+        "qty = -1",
+        "late_s = -1",
+        "status = 'late'",
+        "dispatch_at = NULL",
+        "arrival_at = NULL",
+        "arrival_at = dispatch_at - interval '1 second'",
+        "available_at = arrival_at - interval '1 second'",
+        "status = 'unscheduled', status_reason = 'invalid_data'",
+        "status = 'unscheduled', dispatch_at = NULL, arrival_at = NULL",
+        "status = 'unscheduled', dispatch_at = NULL, arrival_at = NULL, status_reason = 'invalid_data', late_s = 1",
+    ] {
+        let sql = format!("UPDATE sched_transfer SET {change}");
+        rejects(&pool, "23514", &sql).await;
+    }
+    for column in [
+        "item_id",
+        "src_site_location_id",
+        "transfer_order_line_id",
+        "supplying_operation_schedule_id",
+        "receiving_operation_schedule_id",
+    ] {
+        let sql = format!("UPDATE sched_transfer SET {column} = uuidv7()");
+        rejects(&pool, "23503", &sql).await;
+    }
+    rejects(&pool, "23505", OUTPUTS[2].2).await;
+    sqlx::raw_sql(
+        "UPDATE sched_transfer SET available_at = arrival_at,
+             supplying_operation_schedule_id = (SELECT id FROM sched_operation_schedule),
+             receiving_operation_schedule_id = (SELECT id FROM sched_operation_schedule);
+         UPDATE sched_exception_message SET sched_transfer_id = (SELECT id FROM sched_transfer);",
+    )
+    .execute(&pool)
+    .await?;
+
+    // A message names a transfer or something else, never both.
+    for change in [
+        "sched_order_id = (SELECT id FROM sched_order)",
+        "group_id = (SELECT id FROM sched_resource_group)",
+    ] {
+        let sql = format!("UPDATE sched_exception_message SET {change}");
+        rejects(&pool, "23514", &sql).await;
+    }
+    rejects(
+        &pool,
+        "23503",
+        "UPDATE sched_exception_message SET sched_transfer_id = uuidv7()",
+    )
+    .await;
+    // Another run cannot refer to this transfer.
+    run(&pool, true, "running").await?;
+    rejects(
+        &pool,
+        "23503",
+        "UPDATE sched_exception_message SET sched_run_id = (SELECT id FROM sched_run WHERE simulation)",
+    )
+    .await;
+    sqlx::raw_sql(
+        "DELETE FROM sched_exception_message;
+         UPDATE sched_transfer SET status = 'unscheduled', status_reason = 'invalid_data', dispatch_at = NULL,
+             arrival_at = NULL, available_at = NULL, supplying_operation_schedule_id = NULL,
+             receiving_operation_schedule_id = NULL",
+    )
+    .execute(&pool)
+    .await?;
     Ok(())
 }
 
@@ -284,7 +371,7 @@ async fn finished_outputs_are_write_once(pool: PgPool) -> Result<()> {
         .await;
     }
     // A mixed insert must roll back the running run's row too.
-    rejects(&pool, OUTPUT, &format!("{} ORDER BY r.id", OUTPUTS[5].2)).await;
+    rejects(&pool, OUTPUT, &format!("{} ORDER BY r.id", OUTPUTS[6].2)).await;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sched_exception_message")
         .fetch_one(&pool)
         .await?;
@@ -329,10 +416,11 @@ async fn result_references_are_immediate_and_restrict_parent_changes(pool: PgPoo
     let violations: Vec<String> = sqlx::query_scalar(
         "SELECT conname::text FROM pg_constraint
          WHERE contype = 'f' AND conrelid IN (
-             'sched_order'::regclass, 'sched_operation_schedule'::regclass,
+             'sched_order'::regclass, 'sched_operation_schedule'::regclass, 'sched_transfer'::regclass,
              'sched_resource_booking'::regclass, 'sched_capacity_load'::regclass,
              'sched_capacity_load_capability'::regclass, 'sched_exception_message'::regclass)
          AND (condeferrable OR (confrelid IN ('sched_run'::regclass, 'sched_order'::regclass, 'sched_operation_schedule'::regclass,
+                                               'sched_transfer'::regclass,
                                                'sched_capacity_load'::regclass, 'mrp_planned_order'::regclass,
                                                'mrp_firm_planned_order'::regclass)
                                 AND (confdeltype <> 'r' OR confupdtype <> 'r')))

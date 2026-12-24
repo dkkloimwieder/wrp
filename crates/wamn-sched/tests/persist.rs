@@ -218,6 +218,8 @@ async fn all_ledger_fields_and_links_survive_completion(pool: PgPool) -> TestRes
             load_rows: 2,
             exceptions: 4,
             orders: 2,
+            transfers: 0,
+            late_transfers: 0,
         }
     );
 

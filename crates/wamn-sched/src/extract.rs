@@ -3,21 +3,24 @@
 mod advisory;
 mod calendars;
 mod catalog;
+mod cycles;
 pub use catalog::{CatalogFault, catalog_faults};
 mod material;
 mod operations;
 mod resources;
 mod sites;
+mod transfers;
 mod work_orders;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use sched_core::{
-    CapacityMode, Direction, MaterialConstraintMode, OpKey, PriorityPolicy, SchedOrder, SchedTime,
-    ScheduleConfig, SchedulingSnapshot,
+    CapacityMode, Direction, EdgeLag, ExtKey, MaterialConstraintMode, NodeKey, OpKey,
+    PriorityPolicy, SchedOrder, SchedTime, SchedTransfer, ScheduleConfig, SchedulingSnapshot,
+    SiteWorkingDay, TransferRef,
 };
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::{
@@ -69,7 +72,7 @@ pub struct ExtractOptions {
     pub max_days_early: i32,
     /// Selection rule for ready operations.
     pub priority_policy: PriorityPolicy,
-    /// Fail the run on the first order error.
+    /// Fail the run on the first error in an order or a transfer.
     pub fail_fast: bool,
     /// Source of advisory orders and material pegs, if any.
     pub mrp_run_id: Option<Uuid>,
@@ -104,10 +107,15 @@ pub struct Extracted {
     pub planning_timezone: String,
     /// Orders excluded from scheduling because their inputs were invalid.
     pub ejected_orders: Vec<EjectedOrder>,
-    /// Durable keys of ejected supplies for each waiting operation.
-    pub ejected_supplies: BTreeMap<OpKey, BTreeSet<String>>,
-    pub(crate) unavailable_parts: BTreeMap<OpKey, BTreeSet<String>>,
+    /// Transfers excluded from scheduling because their inputs were invalid.
+    pub ejected_transfers: Vec<EjectedTransfer>,
+    /// Durable keys of ejected supplies for each waiting operation or transfer.
+    pub ejected_supplies: BTreeMap<NodeKey, BTreeSet<String>>,
+    pub(crate) unavailable_parts: BTreeMap<NodeKey, BTreeSet<String>>,
     pub(crate) lots: BTreeMap<OpKey, BTreeSet<Lot>>,
+    pub(crate) receipts: BTreeMap<TransferRef, Receipt>,
+    /// Working days of each destination, also after the horizon.
+    pub(crate) receiving_days: BTreeMap<ExtKey, Vec<SiteWorkingDay>>,
     /// Recoverable discrepancies encountered during extraction.
     pub warnings: Vec<String>,
 }
@@ -118,6 +126,37 @@ pub(crate) struct Lot {
     pub item: String,
     // PostgreSQL text preserves negative infinity, which chrono cannot represent.
     pub expiration_at: String,
+}
+
+/// Use of a transfer at its destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Receipt {
+    /// Goods processing after the arrival.
+    pub lag: EdgeLag,
+    /// Operations that use the goods.
+    pub users: BTreeSet<OpKey>,
+}
+
+/// A transfer to record without scheduling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EjectedTransfer {
+    /// The transfer with zero or the horizon in place of an invalid value.
+    pub transfer: SchedTransfer,
+    /// Faults that name the transfer by its durable key.
+    pub messages: Vec<String>,
+}
+
+impl EjectedTransfer {
+    fn new(transfer: SchedTransfer, faults: &[String]) -> Self {
+        let name = &transfer.durable_key;
+        Self {
+            messages: faults
+                .iter()
+                .map(|fault| format!("Transfer {name}: {fault}"))
+                .collect(),
+            transfer,
+        }
+    }
 }
 
 /// Order header and open steps to record without scheduling.
@@ -272,9 +311,12 @@ pub(crate) async fn extract_for_run(
         snapshot,
         planning_timezone,
         ejected_orders: Vec::new(),
+        ejected_transfers: Vec::new(),
         ejected_supplies: BTreeMap::new(),
         unavailable_parts: BTreeMap::new(),
         lots: BTreeMap::new(),
+        receipts: BTreeMap::new(),
+        receiving_days: BTreeMap::new(),
         warnings: Vec::new(),
     };
     let centers = resources::load(&mut tx, clock, &mut data.snapshot, None).await?;
@@ -282,13 +324,66 @@ pub(crate) async fn extract_for_run(
     work_orders::load(&mut tx, clock, &routes, options.fail_fast, &mut data).await?;
     if let Some(run) = options.mrp_run_id {
         advisory::load(&mut tx, clock, run, &routes, options, &mut data).await?;
-        material::load(&mut tx, clock, run, options.material_scope, &mut data).await?;
+        transfers::load(&mut tx, clock, run, options.fail_fast, &mut data).await?;
+        if !data.snapshot.transfers.is_empty() {
+            data.snapshot.local_days =
+                sites::local_days(&mut tx, clock, &data.planning_timezone, utc_horizon_end_at)
+                    .await?;
+        }
+        material::load(
+            &mut tx,
+            clock,
+            run,
+            options.material_scope,
+            options.fail_fast,
+            &mut data,
+        )
+        .await?;
+        receiving_days(&mut tx, clock, utc_horizon_end_at, &mut data).await?;
     } else if options.material_mode == MaterialConstraintMode::On {
         data.warnings
             .push("Material was not checked, because the run has no MRP run.".into());
     }
     data.ejected_orders
         .sort_by(|a, b| a.order.durable_key.cmp(&b.order.durable_key));
+    data.ejected_transfers
+        .sort_by(|a, b| a.transfer.durable_key.cmp(&b.transfer.durable_key));
     tx.commit().await?;
     Ok(data)
+}
+
+/// Reads the days that goods processing needs after an arrival near the horizon.
+///
+/// These days stay outside the snapshot, because they cannot move any work.
+async fn receiving_days(
+    db: &mut PgConnection,
+    clock: Clock,
+    horizon_end_at: DateTime<Utc>,
+    data: &mut Extracted,
+) -> Result<(), Error> {
+    let longest = data.receipts.values().map(|receipt| match receipt.lag {
+        EdgeLag::WorkingDays { days, .. } => days,
+        EdgeLag::WallSeconds(_) => 0,
+    });
+    let Some(longest) = longest.max() else {
+        return Ok(());
+    };
+    // One working day in each week, plus a year of closed days, at most ten years.
+    let days = longest.saturating_mul(7).saturating_add(366).min(3660);
+    let end = horizon_end_at
+        .checked_add_signed(TimeDelta::days(i64::from(days)))
+        .unwrap_or(horizon_end_at);
+    let destinations: BTreeSet<_> = data
+        .snapshot
+        .transfers
+        .iter()
+        .map(|t| &t.dst_site_location_id)
+        .collect();
+    data.receiving_days = sites::day_tables(db, clock, &data.planning_timezone, end)
+        .await?
+        .into_iter()
+        .filter(|table| destinations.contains(&table.id))
+        .map(|table| (table.id, table.working_days))
+        .collect();
+    Ok(())
 }

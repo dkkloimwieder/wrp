@@ -29,7 +29,7 @@ mod validate;
 mod verify;
 
 #[doc(inline)]
-pub use duration::run_s;
+pub use duration::{apply_lag, run_s};
 #[doc(inline)]
 pub use error::SchedError;
 #[doc(inline)]

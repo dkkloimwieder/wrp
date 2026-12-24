@@ -93,6 +93,7 @@ impl From<wamn_sched::Error> for Error {
             || error.is_invalid_duration()
             || error.is_missing_bom_operation()
             || error.is_missing_resource()
+            || error.is_invalid_transfer()
             || error.is_invalid_requirements()
             || error.is_invalid_scheduling_input()
         {
@@ -436,7 +437,8 @@ pub(crate) async fn scheduling(
         "admission_seq": run.admission_seq, "warnings": run.warnings,
         "counts": {
             "operations": counts.operations, "bookings": counts.bookings, "load_rows": counts.load_rows,
-            "exceptions": counts.exceptions, "orders": counts.orders
+            "exceptions": counts.exceptions, "orders": counts.orders,
+            "transfers": counts.transfers, "late_transfers": counts.late_transfers
         }
     })))
 }

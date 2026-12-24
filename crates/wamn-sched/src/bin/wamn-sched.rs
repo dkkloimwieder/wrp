@@ -64,7 +64,7 @@ struct RunArgs {
     /// Required only for setup_aware_due_date.
     #[arg(long)]
     lookahead_s: Option<u64>,
-    /// Fail the run on the first order error.
+    /// Fail the run on the first error in an order or a transfer.
     #[arg(long)]
     fail_fast: bool,
     /// MRP run supplying advisory orders and material pegs.
@@ -151,6 +151,10 @@ async fn main() -> Result<()> {
         counts.exceptions,
         counts.orders,
         result.warnings.len()
+    );
+    println!(
+        "Transfers {}  Late transfers {}",
+        counts.transfers, counts.late_transfers
     );
     for warning in result.warnings {
         println!("Warning  {warning}");

@@ -45,6 +45,8 @@ enum ErrorType {
     MissingCalendar(&'static str, String),
     #[error("resource {0} has no working time in the scheduling horizon")]
     NoWorkingTime(String),
+    #[error("invalid data for transfer {0}: {1}")]
+    InvalidTransfer(String, String),
     #[error("operation {0} has no resource or group for work center {1}")]
     MissingResource(String, String),
     #[error("invalid duration for order {0}, operation {1}: {2}")]
@@ -124,6 +126,10 @@ pub(crate) fn missing_calendar(entity: &'static str, code: &str) -> Error {
 
 pub(crate) fn no_working_time(resource: &str) -> Error {
     capture(ErrorType::NoWorkingTime(resource.into()))
+}
+
+pub(crate) fn invalid_transfer(transfer: &str, reason: &str) -> Error {
+    capture(ErrorType::InvalidTransfer(transfer.into(), reason.into()))
 }
 
 pub(crate) fn missing_resource(operation: &str, work_center: &str) -> Error {
@@ -250,6 +256,11 @@ impl Error {
     /// Returns whether an active resource has no working time to schedule.
     pub fn is_no_working_time(&self) -> bool {
         matches!(self.error_type, ErrorType::NoWorkingTime(_))
+    }
+
+    /// Returns whether a transfer has an invalid date, quantity or unit, or waits for its own goods.
+    pub fn is_invalid_transfer(&self) -> bool {
+        matches!(self.error_type, ErrorType::InvalidTransfer(..))
     }
 
     /// Returns whether an operation lacks a work center resource or group.
@@ -381,6 +392,9 @@ mod tests {
             assert!(error.to_string().contains("WO1"));
             assert!(error.to_string().contains("OP10"));
         }
+        let transfer = super::invalid_transfer("transfer:TO1-1", "no delivery date");
+        assert!(transfer.is_invalid_transfer());
+        assert!(transfer.to_string().contains("transfer:TO1-1: no delivery"));
         let calendar = super::missing_calendar("site", "PLANT");
         assert!(calendar.is_missing_calendar());
         assert!(calendar.to_string().contains("site PLANT"));

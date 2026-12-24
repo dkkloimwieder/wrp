@@ -7,6 +7,8 @@ mod catalog;
 mod common;
 #[path = "actions/firm_state.rs"]
 mod firm_state;
+#[path = "actions/transfers.rs"]
+mod transfers;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};

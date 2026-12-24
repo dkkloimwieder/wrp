@@ -2023,6 +2023,13 @@
             },
             "type": "array"
           },
+          "sched_transfer": {
+            "description": "Rows for the selected run only.",
+            "items": {
+              "$ref": "#/components/schemas/sched_transfer"
+            },
+            "type": "array"
+          },
           "sched_work_order_operation_policy": {
             "items": {
               "$ref": "#/components/schemas/sched_work_order_operation_policy"
@@ -2063,6 +2070,7 @@
           "sched_setup_family",
           "sched_setup_matrix",
           "sched_site_policy",
+          "sched_transfer",
           "sched_work_order_operation_policy",
           "sched_work_order_operation_req_capability",
           "sched_work_order_operation_resource_req"
@@ -9762,6 +9770,14 @@
           "sched_run_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "sched_transfer_id": {
+            "description": "The transfer that the message is about. The order, operation, resource and group are then null.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -9773,7 +9789,8 @@
           "reason",
           "resource_id",
           "sched_order_id",
-          "sched_run_id"
+          "sched_run_id",
+          "sched_transfer_id"
         ],
         "type": "object"
       },
@@ -10425,6 +10442,151 @@
         "required": [
           "receiving_cutoff_time",
           "site_location_id"
+        ],
+        "type": "object"
+      },
+      "sched_transfer": {
+        "additionalProperties": false,
+        "properties": {
+          "arrival_at": {
+            "description": "Arrival at the destination before goods processing.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "available_at": {
+            "description": "Arrival plus goods processing at the destination. Null for a scheduled transfer only if the destination has no later working day.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dispatch_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dst_site_location_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "due_at": {
+            "description": "Start of the receipt date, or the delivery time of the transfer order. Without a delivery time, the end of the horizon.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "durable_key": {
+            "type": "string"
+          },
+          "firm_planned_order_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "item_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "late_s": {
+            "description": "Seconds from the due time to a later arrival, otherwise zero.",
+            "type": "integer"
+          },
+          "planned_dispatch_at": {
+            "description": "Dispatch in the MRP plan or on the transfer order. Null if the goods can leave at once.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "planned_order_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "qty": {
+            "description": "Quantity that still awaits dispatch, in the base unit of the item.",
+            "type": "string"
+          },
+          "receiving_operation_schedule_id": {
+            "description": "Link for display only. The scheduled operation that uses the goods and starts first, or null.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sched_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "src_site_location_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "scheduled",
+              "unscheduled"
+            ],
+            "type": "string"
+          },
+          "status_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "supplying_operation_schedule_id": {
+            "description": "Link for display only. The scheduled operation that supplies the transfer and finishes last, or null.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transfer_order_line_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "arrival_at",
+          "available_at",
+          "dispatch_at",
+          "dst_site_location_id",
+          "due_at",
+          "durable_key",
+          "firm_planned_order_id",
+          "id",
+          "item_id",
+          "late_s",
+          "planned_dispatch_at",
+          "planned_order_id",
+          "qty",
+          "receiving_operation_schedule_id",
+          "sched_run_id",
+          "src_site_location_id",
+          "status",
+          "status_reason",
+          "supplying_operation_schedule_id",
+          "transfer_order_line_id"
         ],
         "type": "object"
       },
@@ -21094,7 +21256,7 @@
       "get": {
         "parameters": [
           {
-            "description": "Only for sched_order, sched_operation_schedule, sched_resource_booking, sched_capacity_load, sched_capacity_load_capability, sched_exception_message. Defaults to the authoritative run. Without one, no rows match.",
+            "description": "Only for sched_order, sched_operation_schedule, sched_transfer, sched_resource_booking, sched_capacity_load, sched_capacity_load_capability, sched_exception_message. Defaults to the authoritative run. Without one, no rows match.",
             "in": "query",
             "name": "run",
             "schema": {
@@ -21247,6 +21409,7 @@
               "sched_planning_control",
               "sched_order",
               "sched_operation_schedule",
+              "sched_transfer",
               "sched_resource_booking",
               "sched_capacity_load",
               "sched_capacity_load_capability",
@@ -21304,7 +21467,7 @@
                   "limit": false,
                   "offset": false,
                   "run": {
-                    "description": "Only for sched_order, sched_operation_schedule, sched_resource_booking, sched_capacity_load, sched_capacity_load_capability, sched_exception_message. Defaults to the authoritative run. Without one, no rows match.",
+                    "description": "Only for sched_order, sched_operation_schedule, sched_transfer, sched_resource_booking, sched_capacity_load, sched_capacity_load_capability, sched_exception_message. Defaults to the authoritative run. Without one, no rows match.",
                     "format": "uuid",
                     "type": "string"
                   },
@@ -21524,6 +21687,14 @@
         "sched_site_policy": [
           "site_location.number"
         ],
+        "sched_transfer": [
+          "item.number",
+          "item.base_uom.code",
+          "src_site_location.number",
+          "dst_site_location.number",
+          "transfer_order_line.number",
+          "transfer_order.number"
+        ],
         "sched_work_order_operation_policy": [
           "work_order_operation.number",
           "setup_family.code"
@@ -21665,6 +21836,20 @@
           "site_location.number",
           "site_location.name"
         ],
+        "sched_transfer": [
+          "durable_key",
+          "status",
+          "status_reason",
+          "dst_site_location.number",
+          "dst_site_location.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "src_site_location.number",
+          "src_site_location.name",
+          "transfer_order_line.number",
+          "transfer_order.number"
+        ],
         "sched_work_order_operation_policy": [
           "work_order.number",
           "work_center.number",
@@ -21786,6 +21971,17 @@
           "site_location.number",
           "site_location.name"
         ],
+        "sched_transfer": [
+          "dst_site_location.number",
+          "dst_site_location.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "src_site_location.number",
+          "src_site_location.name",
+          "transfer_order_line.number",
+          "transfer_order.number"
+        ],
         "sched_work_order_operation_policy": [
           "work_order_operation.line_number",
           "work_order_operation.planned_start_at",
@@ -21864,7 +22060,7 @@
                   },
                   "fail_fast": {
                     "default": false,
-                    "description": "Stop at the first order error.",
+                    "description": "Stop at the first error in an order or a transfer.",
                     "type": "boolean"
                   },
                   "horizon_days": {
@@ -21988,6 +22184,9 @@
                         "exceptions": {
                           "type": "integer"
                         },
+                        "late_transfers": {
+                          "type": "integer"
+                        },
                         "load_rows": {
                           "type": "integer"
                         },
@@ -21996,14 +22195,19 @@
                         },
                         "orders": {
                           "type": "integer"
+                        },
+                        "transfers": {
+                          "type": "integer"
                         }
                       },
                       "required": [
                         "bookings",
                         "exceptions",
+                        "late_transfers",
                         "load_rows",
                         "operations",
-                        "orders"
+                        "orders",
+                        "transfers"
                       ],
                       "type": "object"
                     },
@@ -22346,6 +22550,7 @@
                 "sched_planning_control",
                 "sched_order",
                 "sched_operation_schedule",
+                "sched_transfer",
                 "sched_resource_booking",
                 "sched_capacity_load",
                 "sched_capacity_load_capability",
@@ -22355,7 +22560,7 @@
             }
           },
           {
-            "description": "Only for sched_order, sched_operation_schedule, sched_resource_booking, sched_capacity_load, sched_capacity_load_capability, sched_exception_message. Defaults to the authoritative run. Without one, no rows match.",
+            "description": "Only for sched_order, sched_operation_schedule, sched_transfer, sched_resource_booking, sched_capacity_load, sched_capacity_load_capability, sched_exception_message. Defaults to the authoritative run. Without one, no rows match.",
             "in": "query",
             "name": "run",
             "schema": {
@@ -22496,6 +22701,9 @@
                           },
                           {
                             "$ref": "#/components/schemas/sched_operation_schedule"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sched_transfer"
                           },
                           {
                             "$ref": "#/components/schemas/sched_resource_booking"
@@ -22688,6 +22896,17 @@
           "site_location.number",
           "site_location.name"
         ],
+        "sched_transfer": [
+          "dst_site_location.number",
+          "dst_site_location.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "src_site_location.number",
+          "src_site_location.name",
+          "transfer_order_line.number",
+          "transfer_order.number"
+        ],
         "sched_work_order_operation_policy": [
           "work_order_operation.line_number",
           "work_order_operation.planned_start_at",
@@ -22856,6 +23075,20 @@
         "sched_site_policy": [
           "site_location.number",
           "site_location.name"
+        ],
+        "sched_transfer": [
+          "durable_key",
+          "status",
+          "status_reason",
+          "dst_site_location.number",
+          "dst_site_location.name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "src_site_location.number",
+          "src_site_location.name",
+          "transfer_order_line.number",
+          "transfer_order.number"
         ],
         "sched_work_order_operation_policy": [
           "work_order.number",
