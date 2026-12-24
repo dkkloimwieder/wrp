@@ -729,3 +729,29 @@ async fn max_plan_rows_can_be_set_and_cleared(pool: PgPool) -> Result<()> {
     success(&pool, RUN)?;
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn combine_days_can_be_set_and_overridden(pool: PgPool) -> Result<()> {
+    success(&pool, SEED)?;
+    let used = async |args: &[&str]| -> Result<Option<i32>> {
+        let run = id(&success(&pool, &[&["simulate"], args].concat())?)?;
+        let days = sqlx::query_scalar("SELECT combine_days FROM mrp_run WHERE id = $1")
+            .bind(run)
+            .fetch_one(&pool)
+            .await?;
+        Ok(days)
+    };
+    assert_eq!(used(&[]).await?, None);
+    success(&pool, &["set-combine-days", "7"])?;
+    assert_eq!(used(&[]).await?, Some(7));
+    assert_eq!(used(&["--combine-days", "0"]).await?, Some(0));
+    assert_eq!(used(&["--combine-days", "item"]).await?, None);
+    success(&pool, &["set-combine-days", "item"])?;
+    assert_eq!(used(&[]).await?, None);
+    for bad in ["-1", "1.5", "x", "2147483648"] {
+        let value = format!("--combine-days={bad}");
+        failure(&pool, &["simulate", &value])?;
+        failure(&pool, &["set-combine-days", "--", bad])?;
+    }
+    Ok(())
+}

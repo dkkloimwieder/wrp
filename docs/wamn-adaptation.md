@@ -113,6 +113,12 @@ Keep both columns from [migration 0007](../migrations/0007_capacity_buffer.sql) 
 | `capacity_buffer_days` | `integer NOT NULL DEFAULT 0` | Accept zero or more site working days. With capacity on, copy the value to `CapacityInput.capacity_buffer_days` for new make lots that cover sales or forecasts. |
 | `max_plan_rows` | `bigint`, default `NULL` | Accept a positive limit on planned orders plus requirements. Null means no limit. Copy the value to `PlanningSnapshot.max_plan_rows` on every run. |
 
+Keep `combine_days` from [migration 0012](../migrations/0012_combine_days_setting.sql) on `system_setting` and `mrp_run`.
+Both columns are nullable integers with a minimum of zero. The base catalog has neither column.
+Null means that each item uses its own planning policy. A number replaces the lot sizing of items with only make sources during extraction.
+Read `item_source.active` for this check and ignore the dates of the sources.
+`mrp_run` records the number that the run used. Older runs keep null.
+
 With capacity off, keep the weekly lead time estimate and skip the following capacity reads and checks.
 
 With capacity on, MRP reads three scheduling tables from migration 0004 in its extraction transaction.
@@ -332,6 +338,7 @@ The planner cannot recover rows that the caller omits.
 - Calculation bounds. Use `lead_time_days` even for a make source with an estimate. Start at the display horizon and the following day. Carry both dates through each route.
   At each MRP level with L4L or POQ, extend both bounds by `W - 1` calendar days.
   Use the longest of one day, `combine_days` and the applicable POQ period for `W`.
+  Apply `system_setting.combine_days` or the run option to the policies first.
   Use only the dependencies of each source. Purchases and transfers from outside the scope
   start at the display dates. Other transfers use their origin's bounds.
   Production starts at the latest bounds of its own components.

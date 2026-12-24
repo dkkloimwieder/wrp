@@ -7,6 +7,7 @@ use sqlx::{Connection, PgConnection, PgPool};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use crate::extract::{CombineDays, UsedSettings};
 use crate::{Error, ExtractOptions, Extracted, error};
 
 // Database-wide, single-bigint advisory lock key, ASCII "WAMN-MRP".
@@ -51,8 +52,8 @@ pub struct RunHandle {
     run_id: Uuid,
     admission_seq: i64,
     options: RunOptions,
-    // Preserve the effective setting even when extraction fails before recording metadata.
-    pub(crate) plan_capacity: Option<bool>,
+    // Preserve the effective settings even when extraction fails before recording metadata.
+    pub(crate) used: Option<UsedSettings>,
     pub(crate) stage: Mutex<RunStage>,
     session: Option<PgConnection>,
 }
@@ -145,6 +146,12 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
         .ok()
         .filter(|days| *days > 0)
         .ok_or_else(error::horizon)?;
+    // The ledger stores a 32-bit integer.
+    if let Some(CombineDays::Days(days)) = extract.combine_days
+        && i32::try_from(days).is_err()
+    {
+        return Err(error::horizon());
+    }
 
     let mut conn = pool.acquire().await?;
     if !simulation {
@@ -206,7 +213,7 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
         run_id,
         admission_seq,
         options: options.clone(),
-        plan_capacity: None,
+        used: None,
         stage: Mutex::new(RunStage::Admitted),
         // Allow even a single-connection pool to service subsequent stages.
         session: (!simulation).then(|| conn.detach()),
@@ -297,7 +304,7 @@ pub(crate) async fn record_snapshot(
     write()?;
     sqlx::query(
         "UPDATE mrp_run SET base_firming_seq = $2, calc_horizon_date = $3, snapshot_uri = $4,
-             plan_capacity = $5
+             plan_capacity = $5, combine_days = $6
          WHERE id = $1",
     )
     .bind(run.run_id)
@@ -305,6 +312,7 @@ pub(crate) async fn record_snapshot(
     .bind(extracted.snapshot.calc_horizon_date)
     .bind(&run.options.snapshot_uri)
     .bind(extracted.snapshot.capacity.is_some())
+    .bind(extracted.combine_days.map(i64::from))
     .execute(&mut *tx)
     .await?;
     // An uncertain commit must allow neither a different snapshot nor persistence.
@@ -335,12 +343,14 @@ pub async fn fail(pool: &PgPool, run: &mut RunHandle, message: &str) -> Result<(
     lock_running(&mut tx, run.run_id).await?;
     sqlx::query(
         "UPDATE mrp_run SET status = 'failed', error_message = $2, completed_at = now(),
-             plan_capacity = coalesce($3, plan_capacity)
+             plan_capacity = coalesce($3, plan_capacity),
+             combine_days = coalesce($4, combine_days)
          WHERE id = $1",
     )
     .bind(run.run_id)
     .bind(message.replace('\0', "\u{fffd}"))
-    .bind(run.plan_capacity)
+    .bind(run.used.map(|used| used.plan_capacity))
+    .bind(run.used.and_then(|used| used.combine_days).map(i64::from))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

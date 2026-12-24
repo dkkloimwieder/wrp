@@ -18,6 +18,8 @@ pub struct RunOutcome {
     pub run_id: Uuid,
     /// Effective capacity setting in the recorded snapshot.
     pub plan_capacity: bool,
+    /// Days of needs combined for made items, or None for the policy of each item.
+    pub combine_days: Option<u32>,
     /// System percentage at extraction before work center overrides, absent when disabled.
     pub capacity_limit_pct: Option<String>,
     /// Preferred buffer in site working days at extraction, absent when capacity is disabled.
@@ -96,10 +98,9 @@ pub async fn run(pool: &PgPool, options: &RunOptions) -> Result<RunOutcome, Erro
 }
 
 async fn run_admitted(pool: &PgPool, handle: &mut RunHandle) -> Result<RunOutcome, Error> {
-    let mut used_capacity = None;
-    let snapshot =
-        extract::extract_snapshot(pool, &handle.options().extract, &mut used_capacity).await;
-    handle.plan_capacity = used_capacity;
+    let mut used = None;
+    let snapshot = extract::extract_snapshot(pool, &handle.options().extract, &mut used).await;
+    handle.used = used;
     let (snapshot, capacity_limit_pct) = snapshot?;
     let extracted = record_snapshot(pool, handle, snapshot).await?;
     let capacity_buffer_days = extracted
@@ -124,6 +125,7 @@ async fn run_admitted(pool: &PgPool, handle: &mut RunHandle) -> Result<RunOutcom
     Ok(RunOutcome {
         run_id: handle.run_id(),
         plan_capacity,
+        combine_days: extracted.combine_days,
         capacity_buffer_days,
         capacity_limit_pct,
         status,

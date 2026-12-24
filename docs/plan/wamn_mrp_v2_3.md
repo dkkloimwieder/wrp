@@ -133,6 +133,8 @@ Migration 0007 adds a buffer in site working days and an optional limit on plann
 `ExtractOptions.plan_capacity` overrides the system switch for one run. With `None`, read the system switch.
 When the run uses capacity, a work center with `plan_capacity = false` has unlimited hours for competing lots.
 A null work center limit uses the system percentage.
+Migration 0012 adds `combine_days` to `system_setting` and `mrp_run`. The number replaces the grouping of made items for a whole run (section 4.2).
+`ExtractOptions.combine_days` overrides this setting for one run with `Days(n)` or `Item`. With `None`, read the system setting.
 
 ```sql
 ALTER TABLE system_setting
@@ -148,6 +150,9 @@ ALTER TABLE system_setting
     ADD COLUMN capacity_buffer_days integer NOT NULL DEFAULT 0
         CHECK (capacity_buffer_days >= 0),
     ADD COLUMN max_plan_rows bigint CHECK (max_plan_rows >= 1);
+
+ALTER TABLE system_setting
+    ADD COLUMN combine_days integer CHECK (combine_days >= 0);  -- NULL = policy of each item
 
 CREATE TABLE calendar (
     id                uuid PRIMARY KEY,
@@ -397,6 +402,7 @@ CREATE TABLE mrp_run (
     forecast_scenario     text NOT NULL DEFAULT 'baseline',
     simulation            boolean NOT NULL DEFAULT false,
     plan_capacity         boolean NOT NULL DEFAULT false,  -- effective run setting
+    combine_days          integer CHECK (combine_days >= 0), -- effective run setting, NULL = policy of each item
     started_at            timestamptz NOT NULL DEFAULT now(),
     completed_at          timestamptz,
     error_message         text,
@@ -795,6 +801,15 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
 1. **Control Counter:** Read `mrp_planning_control.last_firming_seq` into `base_firming_seq`.
    Read `system_setting.max_plan_rows` for every run. With capacity on, also copy `capacity_buffer_days` into `CapacityInput`.
    If an older snapshot omits these fields, use no row limit and zero buffer days.
+   **Combined days.** Read `system_setting.combine_days`, unless the run overrides it. With a number `n`, change the policies
+   in the snapshot before you calculate the horizon. Never change the stored policies.
+   * A policy qualifies with `planning_method = 'mrp'` and the rule `l4l` or `poq`. Exclude phantoms and items that wait for engineering.
+   * The item and site need at least one source with `active = true`, and all of these must be make sources.
+     Ignore the dates of the sources. An expired purchase source that is still active prevents the change on every planning day.
+     Ignore inactive sources that extraction loads for firm planned orders.
+   * Plan a qualifying policy as `l4l` with `combine_days = n` and no `period_order_days`. Leave all other fields unchanged.
+   * Store `n` in `mrp_run.combine_days`, also for a failed run that read the setting. Store null for the item settings.
+   * Checks of catalog edits use the system setting, because the grouping changes the horizon.
 2. **Opening stock and blocked inventory.** Select individual `inventory` rows with `composite = false`
    and `quantity > 0`. Use `LEFT JOIN lot ON lot.id = inventory.lot_id` and
    `LEFT JOIN lot_status ON lot_status.id = lot.status_id`.
@@ -1788,6 +1803,11 @@ For each buffer setting, allow at most one more such case than with capacity off
 | 241. Publish with a limit of 15 rows. Then set the maximum transfer quantity to 0.5 for a need of 10 units. | Stop before creating the 20 orders in this split. Return HTTP 422 and keep the published plan. |
 | 242. Write the same result in batches of one row and in normal batches of up to 10,000 rows. Reload both runs. | Both runs reproduce the original result and all links between rows. |
 | 243. Get the demo catalog without `max_order_factor` and with factors 1, 10, 0 and 1,001. Import again with 10. | Factor 1 matches the default response byte for byte. Factor 10 multiplies every maximum order quantity by ten and changes nothing else. Return HTTP 422 for 0 and 1,001. |
+| 253. An L4L item with only a make source needs 2 on D1 and 3 on D5. Set the days for the run to 1 and to 7. | With 1, make 2 for D1 and 3 for D5. With 7, make 5 for D1. A maximum of 2 splits the combined lot into 2, 2 and 1. Store the days on the run and keep the stored policy. |
+| 254. Repeat row 253 with POQ and a period of 7 days. | Without the setting, make 5 for D1. With 1, make 2 for D1 and 3 for D5. |
+| 255. Repeat row 254 for a purchased item, a transferred item and an item with a make and a purchase source. | Keep the snapshot and all orders. |
+| 256. Set the system to 7 days. Then override one run with `item`. | The first run combines 7 days. The second run matches the snapshot and the plan of the item settings. |
+| 257. Leave the setting empty. | Keep all stored policies in the snapshot. Match the snapshot file and the plan from before the setting. |
 
 Two earlier tests also cover dated sources. `adjacent_dated_routes_are_accepted` accepts a
 change from D90 to D91. `fenced_release_after_expiry_keeps_the_need_date_source` keeps the

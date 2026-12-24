@@ -4,6 +4,8 @@ mod bulk;
 mod capacity;
 #[path = "actions/catalog.rs"]
 mod catalog;
+#[path = "actions/combine_days.rs"]
+mod combine_days;
 mod common;
 #[path = "actions/firm_state.rs"]
 mod firm_state;

@@ -8167,6 +8167,12 @@
             "format": "date",
             "type": "string"
           },
+          "combine_days": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "completed_at": {
             "format": "date-time",
             "type": [
@@ -8228,6 +8234,7 @@
           "admission_seq",
           "base_firming_seq",
           "calc_horizon_date",
+          "combine_days",
           "completed_at",
           "display_horizon_days",
           "engine_version",
@@ -10952,6 +10959,12 @@
             "description": "Decimal without trailing fractional zeros.",
             "type": "string"
           },
+          "combine_days": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "max_plan_rows": {
             "type": [
               "integer",
@@ -10971,6 +10984,7 @@
         "required": [
           "capacity_buffer_days",
           "capacity_limit_pct",
+          "combine_days",
           "max_plan_rows",
           "plan_capacity",
           "singleton_key",
@@ -19547,6 +19561,21 @@
               "schema": {
                 "additionalProperties": false,
                 "properties": {
+                  "combine_days": {
+                    "description": "Calendar days of needs to combine into one lot for this run, or \"item\" for the policy of each item. Applies to MRP items with the rule l4l or poq and only make sources. Omit or send null to use the system setting.",
+                    "examples": [
+                      7,
+                      "item"
+                    ],
+                    "maximum": 2147483647,
+                    "minimum": 0,
+                    "pattern": "^item$",
+                    "type": [
+                      "integer",
+                      "string",
+                      "null"
+                    ]
+                  },
                   "forecast_scenario": {
                     "default": "baseline",
                     "type": [
@@ -19616,6 +19645,20 @@
                         "null"
                       ]
                     },
+                    "combine_days": {
+                      "description": "Calendar days of needs that this run combined for made items, or \"item\" when each item used its own policy. Never null, so you can send the value back in a request. The column mrp_run.combine_days is null for \"item\".",
+                      "examples": [
+                        7,
+                        "item"
+                      ],
+                      "maximum": 2147483647,
+                      "minimum": 0,
+                      "pattern": "^item$",
+                      "type": [
+                        "integer",
+                        "string"
+                      ]
+                    },
                     "counts": {
                       "additionalProperties": false,
                       "properties": {
@@ -19679,6 +19722,7 @@
                     "admission_seq",
                     "capacity_buffer_days",
                     "capacity_limit_pct",
+                    "combine_days",
                     "counts",
                     "plan_capacity",
                     "run_id",
@@ -23275,6 +23319,15 @@
                       "string"
                     ]
                   },
+                  "combine_days": {
+                    "description": "Calendar days of needs that MRP combines into one lot for items with only make sources and the rule l4l or poq. Zero keeps every need separate. Null uses the policy of each item. Omit to keep the current setting.",
+                    "maximum": 2147483647,
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
                   "max_plan_rows": {
                     "description": "Limit on planned orders plus requirements, with or without capacity planning. Null clears the limit. Omit to keep the current setting.",
                     "format": "int64",
@@ -23314,6 +23367,14 @@
                       "description": "Decimal percentage without trailing fractional zeros.",
                       "type": "string"
                     },
+                    "combine_days": {
+                      "maximum": 2147483647,
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
                     "max_plan_rows": {
                       "format": "int64",
                       "minimum": 1,
@@ -23329,6 +23390,7 @@
                   "required": [
                     "capacity_buffer_days",
                     "capacity_limit_pct",
+                    "combine_days",
                     "max_plan_rows",
                     "plan_capacity"
                   ],
@@ -23399,7 +23461,7 @@
             "description": "Request failed."
           }
         },
-        "summary": "Set MRP capacity defaults and the plan row limit."
+        "summary": "Set the MRP defaults for capacity, the plan row limit and combined days."
       }
     },
     "/api/setting/timezone": {

@@ -135,6 +135,7 @@ fn replay_preserves_the_missing_route_error() -> TestResult {
     let input = Extracted {
         snapshot: builder.build(),
         base_firming_seq: 0,
+        combine_days: None,
         warnings: Vec::new(),
     };
     let mut bytes = Vec::new();
@@ -167,6 +168,7 @@ fn replay_preserves_fulfilled_sales_and_residual_forecast() -> TestResult {
     let input = Extracted {
         snapshot,
         base_firming_seq: 0,
+        combine_days: None,
         warnings: Vec::new(),
     };
     let mut bytes = Vec::new();
@@ -194,6 +196,7 @@ fn version_two_preserves_exact_quantities_and_dates_and_omits_warnings() -> Test
     let input = Extracted {
         snapshot,
         base_firming_seq: 17,
+        combine_days: None,
         warnings: vec!["extraction diagnostic".into()],
     };
     let mut bytes = Vec::new();
@@ -225,6 +228,7 @@ fn rejects_json_numbers_for_decimal_quantities() -> TestResult {
     let input = Extracted {
         snapshot: builder.build(),
         base_firming_seq: 0,
+        combine_days: None,
         warnings: Vec::new(),
     };
     let mut bytes = Vec::new();
@@ -284,6 +288,7 @@ fn reader_and_writer_failures_are_reported_as_io_errors() {
     let input = Extracted {
         snapshot: SnapshotBuilder::default().build(),
         base_firming_seq: 0,
+        combine_days: None,
         warnings: Vec::new(),
     };
     let mut full = [0_u8; 0];

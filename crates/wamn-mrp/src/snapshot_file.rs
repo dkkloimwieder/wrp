@@ -18,6 +18,9 @@ struct Header {
 struct Document<T> {
     format_version: u64,
     base_firming_seq: i64,
+    // The policies in the snapshot already include this setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    combine_days: Option<u32>,
     snapshot: T,
 }
 
@@ -32,6 +35,7 @@ pub fn write(mut writer: impl Write, extracted: &Extracted) -> Result<(), Error>
     let document = Document {
         format_version: FORMAT_VERSION,
         base_firming_seq: extracted.base_firming_seq,
+        combine_days: extracted.combine_days,
         snapshot: &extracted.snapshot,
     };
     serde_json::to_writer(&mut writer, &document).map_err(error::snapshot_json)?;
@@ -58,6 +62,7 @@ pub fn read(mut reader: impl Read) -> Result<Extracted, Error> {
         serde_json::from_slice(&bytes).map_err(error::snapshot_json)?;
     Ok(Extracted {
         base_firming_seq: document.base_firming_seq,
+        combine_days: document.combine_days,
         snapshot: document.snapshot,
         warnings: Vec::new(),
     })

@@ -86,6 +86,7 @@ The command reads `DATABASE_URL` or accepts `--database-url`. A snapshot capture
 - `migrate` applies pending database migrations (schema changes).
 - `set-timezone NAME` checks the name against `pg_timezone_names` and writes `system_setting.timezone` for MRP and scheduling. The command fails during an authoritative MRP run.
 - `set-max-plan-rows LIMIT` sets the [row limit for MRP runs](#limit-the-size-of-an-mrp-run). Use `none` to remove it.
+- `set-combine-days DAYS` sets how many days of needs MRP [combines for made items](#combine-the-needs-of-made-items). Use `item` to return to the policy of each item.
 - `seed-demo` loads two sites and their orders. Use `--snapshot-date` to choose the first planning
   day.
 - `run` plans all sites and attempts to publish the result.
@@ -130,6 +131,36 @@ Existing orders can exceed this limit. MRP adds no work to a full day.
 `system_setting.capacity_limit_pct` defaults to 90. Each work center uses that limit unless you import its own `capacity_limit_pct`.
 Set `work_center.plan_capacity` to `false` for unlimited capacity there. Each lot still uses at most one station at a time.
 Follow [Compare two schedules](#compare-two-schedules) to set capacity through the API and generate both summaries from the same demand.
+
+### Combine the needs of made items
+
+`system_setting.combine_days` sets one window for all items that you can only make.
+The default is empty, so each item uses its own planning policy.
+If all these conditions are true, a number of days applies to an item at a site.
+
+- The planning method is `mrp` and the lot sizing rule is `l4l` or `poq`.
+- The item has at least one active source, and every active source is a make source. The dates of the sources do not matter.
+- The item is not a phantom and does not wait for engineering.
+
+For the run, MRP plans such an item as `l4l` with this number as `combine_days`. This also replaces the period of a `poq` item.
+Other items keep their own settings, including items that you can make or buy. The stored policies do not change.
+A purchased item can still get other orders, because other lots of its parent need components on other dates.
+
+A value of 1 combines the needs of one calendar day. A value of 7 combines the needs of seven days. Zero gives each need its own lot.
+
+```bash
+wamn-mrp set-combine-days 7
+wamn-mrp run --combine-days 1
+wamn-mrp run --combine-days item
+```
+
+The first command changes the setting. The second and third commands override it for one run. `item` uses the policy of each item.
+`mrp_run.combine_days` stores the value that the run used. It is empty for the item settings.
+
+- `item_source.max_order_qty` still splits a combined lot. Each lot has its own setup. A longer window then saves less setup time.
+- A `poq` item adds its safety stock to its lots. With this setting, the item uses `l4l` and gets separate lots to refill the safety stock.
+- The setting does not change `reschedule_out_dampener_days`. For values above 1 with a maximum order quantity, set it to the number of days minus one. Otherwise split lots can get `reschedule_out` advice after conversion.
+- A longer window extends the calculation horizon at each level of made items. A run with many levels then reads more demand and takes longer.
 
 ### Limit the size of an MRP run
 
@@ -489,11 +520,15 @@ curl -fsS -X PUT --json '{"plan_capacity":true,"capacity_limit_pct":90,"capacity
 The same call accepts `"max_plan_rows":10000000` to set the row limit or `"max_plan_rows":null` to remove it.
 If you omit either optional field, MRP keeps its value. If you send `null` for the buffer, MRP keeps the current buffer.
 To turn the buffer off, set it to zero.
-The settings response includes both values.
+The call also accepts `"combine_days":7` to [combine the needs of made items](#combine-the-needs-of-made-items) or `"combine_days":null` to use the policy of each item.
+If you omit the field, MRP keeps its value. The settings response includes all three values.
 
 For one run, send `"plan_capacity":true` or `"plan_capacity":false` to `POST /api/mrp/run`.
 Omit the field to use the system setting. The response includes the effective switch and `capacity_buffer_days`.
 With capacity off, the run reports `null` for the buffer.
+Send `"combine_days":1` or `"combine_days":"item"` to override the setting for combined needs. Omit the field or send `null` to use the setting.
+The response returns the number that the run used, or `"item"` for the item settings. You can send this value back in the next call.
+The column `mrp_run.combine_days` is `null` for the item settings. Other values in a request return HTTP 422.
 
 Use `api` and `run` from the [catalog demo](#plan-and-schedule-10000-items) after the two imports.
 For the comparison, keep the default 90% limit at all ten work centers. Skip the optional settings call.
@@ -743,6 +778,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0010](migrations/0010_sched_transfer.sql) creates `sched_transfer` and adds `sched_transfer_id` to `sched_exception_message`.
 - [0011](migrations/0011_planned_yield.sql) adds `yield_pct` to `item_source` and `start_qty` to work orders and to planned and firm planned orders.
   It rewrites all stored planned orders once, so it can take minutes on a database with millions of them.
+- [0012](migrations/0012_combine_days_setting.sql) adds `combine_days` to `system_setting` and `mrp_run`.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.
@@ -862,6 +898,7 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Lot sizes. For order sizing, a lot is one order quantity. Lot-for-lot (`l4l`) covers the remaining shortage subject to minimum, maximum and multiple constraints.
 - Combined needs. For L4L and POQ, `combine_days` groups shortages for the same item, site, pool and source.
   The default of 1 combines same-day needs and counts overdue needs on Day 0. Zero switches it off.
+  `system_setting.combine_days` or a run option can [replace this value for made items](#combine-the-needs-of-made-items).
   Groups use the ordinary queue first, then eligible receipts beyond the calculation horizon through the latest group cutoff or lot availability so far.
   A combined work order takes longer because production time grows with quantity. Set `max_order_qty` on the source to limit each order.
 - Splitting. The engine rejects impossible positive lot sizes before netting. It schedules each lot separately. It covers the shortage through the last new lot and reuses surplus from each lot on its availability date.
@@ -974,6 +1011,7 @@ Rows 119 to 140 cover source priority and 141 to 155 cover lot sizing and replen
 Rows 156 to 167 cover horizon extraction and 168 to 170 cover forecast consumption.
 Rows 171 to 189 cover grouped needs and receipts. Rows 190 to 227 cover capacity and schedule summaries.
 Rows 228 to 243 cover the buffer, separate needs, large runs and the demo catalog.
+Rows 253 to 257 cover the setting that combines the needs of made items.
 Tests for the first 29 scenarios use `row_NN_` names.
 Each cell names one representative test in [mrp-core](crates/mrp-core/tests/) or [wamn-mrp](crates/wamn-mrp/tests/). A dash means that crate has no named test for the row.
 

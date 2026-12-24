@@ -227,7 +227,7 @@ async fn planning_responses_match_the_document(pool: PgPool) -> Result<()> {
     api.call(
         "PUT",
         "/api/setting/capacity",
-        r#"{"plan_capacity":false,"capacity_limit_pct":90}"#,
+        r#"{"plan_capacity":false,"capacity_limit_pct":90,"combine_days":7}"#,
         200,
     )
     .await?;
@@ -265,6 +265,11 @@ async fn planning_responses_match_the_document(pool: PgPool) -> Result<()> {
     let file = api.get(CSV).await?;
     api.post(CSV, file.as_str().context("Missing CSV")?).await?;
     let run = r#"{"snapshot_at":"2026-01-05T08:00:00Z"}"#;
+    api.post(
+        "/api/mrp/run",
+        r#"{"snapshot_at":"2026-01-05T08:00:00Z","combine_days":"item"}"#,
+    )
+    .await?;
     api.post("/api/mrp/run", run).await?;
     let mrp = api.get("/api/mrp").await?;
     let id = mrp["mrp_planned_order"][0]["id"]

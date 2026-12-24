@@ -15,7 +15,7 @@ pub use convert::{
     AvailabilityChange, ConvertedOrder, FallbackAssignment, convert_firm_planned_order,
 };
 pub use error::Error;
-pub use extract::{ExtractOptions, Extracted, extract};
+pub use extract::{CombineDays, ExtractOptions, Extracted, extract};
 pub use firm::{FirmPlannedOrder, firm_planned_order};
 pub use mrp_core::RunStatus;
 pub use persist::PersistSummary;

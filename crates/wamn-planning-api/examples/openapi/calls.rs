@@ -86,6 +86,7 @@ fn runs(paths: &mut Value) {
     });
     let mut mrp = options.clone();
     mrp["plan_capacity"] = json!({"type":["boolean","null"], "description":"Override the system setting for this run."});
+    mrp["combine_days"] = json!({"type":["integer","string","null"],"minimum":0,"maximum":i32::MAX,"pattern":"^item$","description":"Calendar days of needs to combine into one lot for this run, or \"item\" for the policy of each item. Applies to MRP items with the rule l4l or poq and only make sources. Omit or send null to use the system setting.","examples":[7,"item"]});
     mrp["forecast_scenario"] = json!({"type":["string","null"],"default":"baseline"});
     let mut result = run_fields(
         &["published", "completed", "stale"],
@@ -103,6 +104,7 @@ fn runs(paths: &mut Value) {
         json!({"type":"boolean","description":"The effective setting for this run."});
     result["capacity_limit_pct"] = json!({"type":["string","null"],"description":"System percentage at extraction before work center overrides. Null when capacity is off. Historical run rows retain only plan_capacity."});
     result["capacity_buffer_days"] = json!({"type":["integer","null"],"minimum":0,"description":"Preferred buffer in site working days at extraction. Null when capacity is off."});
+    result["combine_days"] = json!({"type":["integer","string"],"minimum":0,"maximum":i32::MAX,"pattern":"^item$","description":"Calendar days of needs that this run combined for made items, or \"item\" when each item used its own policy. Never null, so you can send the value back in a request. The column mrp_run.combine_days is null for \"item\".","examples":[7,"item"]});
     paths["/api/mrp/run"]["post"] = write(
         "Run MRP. A stale plan still returns success.",
         object(mrp, &[]),
@@ -971,8 +973,10 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
     capacity["properties"]["capacity_buffer_days"] = json!({"type":["integer","null"],"minimum":0,"maximum":i32::MAX,"description":"Preferred site working days of buffer for make lots covering sales or forecasts. Omit or send null to keep the current value."});
     capacity["properties"]["max_plan_rows"] = json!({"type":["integer","null"],"format":"int64","minimum":1,"description":"Limit on planned orders plus requirements, with or without capacity planning. Null clears the limit. Omit to keep the current setting."});
     saved["max_plan_rows"] = json!({"type":["integer","null"],"format":"int64","minimum":1});
+    capacity["properties"]["combine_days"] = json!({"type":["integer","null"],"minimum":0,"maximum":i32::MAX,"description":"Calendar days of needs that MRP combines into one lot for items with only make sources and the rule l4l or poq. Zero keeps every need separate. Null uses the policy of each item. Omit to keep the current setting."});
+    saved["combine_days"] = json!({"type":["integer","null"],"minimum":0,"maximum":i32::MAX});
     paths["/api/setting/capacity"]["put"] = write(
-        "Set MRP capacity defaults and the plan row limit.",
+        "Set the MRP defaults for capacity, the plan row limit and combined days.",
         capacity,
         complete(saved),
     );

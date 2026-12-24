@@ -27,11 +27,24 @@ use uuid::Uuid;
 
 use crate::{Error, error};
 
+/// Grouping of needs for items that can only be made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CombineDays {
+    /// Use the planning policy of each item.
+    Item,
+    /// Combine needs within this many calendar days. Zero keeps them separate.
+    ///
+    /// Applies to MRP items with the rule L4L or POQ and only make sources.
+    Days(u32),
+}
+
 /// Parameters shared by every loader in one extraction.
 #[derive(Debug, Clone)]
 pub struct ExtractOptions {
     /// Override the system capacity setting for this extraction.
     pub plan_capacity: Option<bool>,
+    /// Override the system setting that combines the needs of made items.
+    pub combine_days: Option<CombineDays>,
     /// Caller-supplied instant defining Day 0 and allocation expiry.
     pub snapshot_at: DateTime<Utc>,
     /// Calendar days from Day 0 to the display horizon.
@@ -47,6 +60,7 @@ impl ExtractOptions {
     pub fn new(snapshot_at: DateTime<Utc>) -> Self {
         Self {
             plan_capacity: None,
+            combine_days: None,
             snapshot_at,
             display_horizon_days: 180,
             scope_subsidiary_id: None,
@@ -62,8 +76,17 @@ pub struct Extracted {
     pub snapshot: PlanningSnapshot,
     /// Firming counter observed by this transaction.
     pub base_firming_seq: i64,
+    /// Days of needs combined for made items, or None for the policy of each item.
+    pub combine_days: Option<u32>,
     /// Recoverable discrepancies encountered while loading the snapshot.
     pub warnings: Vec<String>,
+}
+
+/// Settings used by one extraction, known even if a later read fails.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UsedSettings {
+    pub(crate) plan_capacity: bool,
+    pub(crate) combine_days: Option<u32>,
 }
 
 pub(crate) fn key(id: Uuid) -> ExtKey {
@@ -196,12 +219,12 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
 pub(crate) async fn extract_snapshot(
     pool: &PgPool,
     options: &ExtractOptions,
-    used_capacity: &mut Option<bool>,
+    used: &mut Option<UsedSettings>,
 ) -> Result<(Extracted, Option<String>), Error> {
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
-    let result = read_inputs(&mut tx, options, used_capacity, None).await?;
+    let result = read_inputs(&mut tx, options, used, None).await?;
     tx.commit().await?;
     Ok(result)
 }
@@ -209,25 +232,42 @@ pub(crate) async fn extract_snapshot(
 async fn read_inputs(
     db: &mut sqlx::PgConnection,
     options: &ExtractOptions,
-    used_capacity: &mut Option<bool>,
+    used: &mut Option<UsedSettings>,
     mut editing: Option<&mut catalog::Faults>,
 ) -> Result<(Extracted, Option<String>), Error> {
     // The capacity percentage is non-null. A null result here means this run opted out.
-    let (base_firming_seq, common_pool, timezone, capacity_limit_pct, buffer_days, max_plan_rows) =
-        sqlx::query_as::<_, (i64, Uuid, String, Option<String>, i32, Option<i64>)>(
-            "SELECT c.last_firming_seq, p.id, s.timezone,
+    let (
+        base_firming_seq,
+        common_pool,
+        timezone,
+        capacity_limit_pct,
+        buffer_days,
+        max_plan_rows,
+        combine_days,
+    ) = sqlx::query_as::<_, (i64, Uuid, String, Option<String>, i32, Option<i64>, Option<i32>)>(
+        "SELECT c.last_firming_seq, p.id, s.timezone,
                 CASE WHEN coalesce($1, s.plan_capacity) THEN trim_scale(s.capacity_limit_pct)::text END,
-                s.capacity_buffer_days, s.max_plan_rows
+                s.capacity_buffer_days, s.max_plan_rows, s.combine_days
          FROM mrp_planning_control c JOIN system_setting s USING (singleton_key)
          CROSS JOIN demand_pool p
          WHERE c.singleton_key AND p.is_default
          ORDER BY c.singleton_key, p.id",
-        )
-        .bind(options.plan_capacity)
-        .fetch_one(&mut *db)
-        .await?;
+    )
+    .bind(options.plan_capacity)
+    .fetch_one(&mut *db)
+    .await?;
     let plan_capacity = capacity_limit_pct.is_some();
-    *used_capacity = Some(plan_capacity);
+    let combine_days = match options.combine_days {
+        Some(CombineDays::Item) => None,
+        Some(CombineDays::Days(days)) => Some(days),
+        None => combine_days
+            .map(|days| master::days("combine_days", days))
+            .transpose()?,
+    };
+    *used = Some(UsedSettings {
+        plan_capacity,
+        combine_days,
+    });
     let snapshot_date: NaiveDate =
         sqlx::query_scalar("SELECT ($1::timestamptz AT TIME ZONE $2::text)::date")
             .bind(options.snapshot_at)
@@ -265,13 +305,15 @@ async fn read_inputs(
         retained_orders: Default::default(),
     };
     let catalog_only = editing.is_some();
-    let revisions = master::load_routes(db, &timezone, &mut snapshot, editing).await?;
+    let revisions =
+        master::load_routes(db, &timezone, &mut snapshot, combine_days, editing).await?;
     let mut warnings = Vec::new();
     if catalog_only {
         return Ok((
             Extracted {
                 snapshot,
                 base_firming_seq,
+                combine_days,
                 warnings,
             },
             capacity_limit_pct,
@@ -307,6 +349,7 @@ async fn read_inputs(
     let mut data = Extracted {
         snapshot,
         base_firming_seq,
+        combine_days,
         warnings,
     };
     let inventory = stock::load(db, options.snapshot_at, &timezone, snapshot_date).await?;

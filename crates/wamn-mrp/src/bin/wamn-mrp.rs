@@ -10,7 +10,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use clap::{Args, Parser, Subcommand};
 use sqlx::PgPool;
 use uuid::Uuid;
-use wamn_mrp::{ExtractOptions, RunOptions, RunType};
+use wamn_mrp::{CombineDays, ExtractOptions, RunOptions, RunType};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -30,6 +30,13 @@ enum Command {
     SetTimezone { name: String },
     /// Limit planned orders plus requirements. Pass "none" to clear the limit.
     SetMaxPlanRows { limit: String },
+    /// Combine needs within this many calendar days for items that can only be made.
+    ///
+    /// Pass "item" to use the planning policy of each item.
+    SetCombineDays {
+        #[arg(value_name = "DAYS|item", value_parser = combine_days)]
+        days: CombineDays,
+    },
     /// Load a two-site example into a migrated database with no items.
     SeedDemo {
         /// First planning day (YYYY-MM-DD, defaults to today in UTC).
@@ -75,9 +82,26 @@ struct PlanArgs {
     /// Override the system capacity setting for this run.
     #[arg(long, value_parser = ["on", "off"])]
     capacity: Option<String>,
+    /// Override the system setting that combines the needs of made items.
+    ///
+    /// Pass a number of calendar days, or "item" to use the policy of each item.
+    #[arg(long, value_name = "DAYS|item", value_parser = combine_days)]
+    combine_days: Option<CombineDays>,
     /// Write a new snapshot document at this path.
     #[arg(long)]
     snapshot_file: Option<String>,
+}
+
+fn combine_days(text: &str) -> Result<CombineDays, String> {
+    if text == "item" {
+        return Ok(CombineDays::Item);
+    }
+    // The database stores a 32-bit integer.
+    text.parse::<u32>()
+        .ok()
+        .filter(|&days| i32::try_from(days).is_ok())
+        .map(CombineDays::Days)
+        .ok_or_else(|| format!("use an integer between 0 and {} or item", i32::MAX))
 }
 
 async fn plan(
@@ -91,6 +115,7 @@ async fn plan(
         run_type,
         extract: ExtractOptions {
             plan_capacity: args.capacity.map(|value| value == "on"),
+            combine_days: args.combine_days,
             display_horizon_days: args.horizon_days,
             scope_subsidiary_id: subsidiary,
             ..ExtractOptions::new(instant)
@@ -158,6 +183,20 @@ async fn main() -> Result<()> {
                 .execute(&pool)
                 .await?;
             println!("Maximum plan rows  {limit}");
+        }
+        Command::SetCombineDays { days } => {
+            let days = match days {
+                CombineDays::Item => None,
+                CombineDays::Days(days) => Some(days),
+            };
+            sqlx::query("UPDATE system_setting SET combine_days=$1 WHERE singleton_key")
+                .bind(days.map(i64::from))
+                .execute(&pool)
+                .await?;
+            match days {
+                Some(days) => println!("Combined days  {days}"),
+                None => println!("Combined days  item"),
+            }
         }
         Command::Run(args) => plan(&pool, args, RunType::Authoritative, None).await?,
         Command::Simulate {

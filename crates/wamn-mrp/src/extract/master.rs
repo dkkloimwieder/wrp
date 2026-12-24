@@ -109,7 +109,7 @@ pub(super) async fn calendars(
     Ok(calendars)
 }
 
-fn days(field: &'static str, value: i32) -> Result<u32, Error> {
+pub(super) fn days(field: &'static str, value: i32) -> Result<u32, Error> {
     u32::try_from(value).map_err(|_| error::unknown(field, value))
 }
 
@@ -307,14 +307,44 @@ fn select(rows: &[Candidate], start: NaiveDate, end: NaiveDate) -> Option<&Candi
     Some(revision)
 }
 
+// Plan each item that can only be made as L4L with one grouping window.
+// Source dates do not matter, so the result is the same on every planning day.
+fn pool_made_items(policies: &mut [ItemPlanningPolicy], sources: &[ItemSource], days: u32) {
+    let mut only_made = BTreeMap::new();
+    // Inactive sources are present for their firm planned orders.
+    for source in sources.iter().filter(|s| s.active) {
+        *only_made
+            .entry((&source.item_id, &source.site_location_id))
+            .or_insert(true) &= source.source_type == SourceType::Make;
+    }
+    for policy in policies {
+        if policy.mrp_enabled()
+            && !policy.phantom
+            && matches!(
+                policy.lot_sizing_rule,
+                LotSizingRule::L4l | LotSizingRule::Poq
+            )
+            && only_made.get(&(&policy.item_id, &policy.site_location_id)) == Some(&true)
+        {
+            policy.lot_sizing_rule = LotSizingRule::L4l;
+            policy.period_order_days = None;
+            policy.combine_days = days;
+        }
+    }
+}
+
 pub(super) async fn load_routes(
     db: &mut PgConnection,
     timezone: &str,
     snapshot: &mut PlanningSnapshot,
+    combine_days: Option<u32>,
     mut editing: Option<&mut super::catalog::Faults>,
 ) -> Result<Vec<Uuid>, Error> {
     let start = snapshot.snapshot_date;
     let mut pending = sources(db, timezone).await?;
+    if let Some(days) = combine_days {
+        pool_made_items(&mut snapshot.policies, &pending, days);
+    }
     let gaps = horizon::gaps(snapshot, &pending);
     let mut unresolved = Vec::new();
     let mut by_source = BTreeMap::new();

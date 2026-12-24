@@ -113,10 +113,26 @@ pub(crate) struct Capacity {
     // Preserve explicit null so callers can clear a previously configured limit.
     #[serde(default, deserialize_with = "present")]
     max_plan_rows: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    combine_days: Option<Value>,
 }
 
 fn present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(de).map(Some)
+}
+
+// The database stores a 32-bit integer.
+fn combine_days(value: &Value, other: &str) -> Result<i32, Error> {
+    value
+        .as_i64()
+        .and_then(|days| i32::try_from(days).ok())
+        .filter(|&days| days >= 0)
+        .ok_or_else(|| {
+            invalid(format!(
+                "combine_days must be an integer between 0 and {} or {other}.",
+                i32::MAX
+            ))
+        })
 }
 
 pub(crate) fn decimal_string(text: &str) -> Option<Decimal> {
@@ -160,24 +176,34 @@ pub(crate) async fn capacity(
                 .ok_or_else(|| invalid("max_plan_rows must be a positive integer or null."))?,
         ),
     };
-    let (saved, days, max_plan_rows): (Decimal, i32, Option<i64>) = sqlx::query_as(
-        "UPDATE system_setting SET plan_capacity=$1, capacity_limit_pct=$2,
+    let combined = match &input.combine_days {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(combine_days(value, "null")?),
+    };
+    let (saved, days, max_plan_rows, combined): (Decimal, i32, Option<i64>, Option<i32>) =
+        sqlx::query_as(
+            "UPDATE system_setting SET plan_capacity=$1, capacity_limit_pct=$2,
              capacity_buffer_days=coalesce($3,capacity_buffer_days),
-             max_plan_rows=CASE WHEN $4 THEN $5 ELSE max_plan_rows END
-         WHERE singleton_key RETURNING capacity_limit_pct, capacity_buffer_days, max_plan_rows",
-    )
-    .bind(input.plan_capacity)
-    .bind(limit)
-    .bind(input.capacity_buffer_days)
-    .bind(input.max_plan_rows.is_some())
-    .bind(rows)
-    .fetch_one(&pool)
-    .await?;
+             max_plan_rows=CASE WHEN $4 THEN $5 ELSE max_plan_rows END,
+             combine_days=CASE WHEN $6 THEN $7 ELSE combine_days END
+         WHERE singleton_key
+         RETURNING capacity_limit_pct, capacity_buffer_days, max_plan_rows, combine_days",
+        )
+        .bind(input.plan_capacity)
+        .bind(limit)
+        .bind(input.capacity_buffer_days)
+        .bind(input.max_plan_rows.is_some())
+        .bind(rows)
+        .bind(input.combine_days.is_some())
+        .bind(combined)
+        .fetch_one(&pool)
+        .await?;
     Ok(Json(json!({
         "plan_capacity": input.plan_capacity,
         "capacity_limit_pct": saved.normalize().to_string(),
         "capacity_buffer_days": days,
         "max_plan_rows": max_plan_rows,
+        "combine_days": combined,
     })))
 }
 
@@ -188,6 +214,7 @@ pub(crate) struct Mrp {
     horizon_days: Option<i64>,
     forecast_scenario: Option<String>,
     plan_capacity: Option<bool>,
+    combine_days: Option<Value>,
     #[serde(default)]
     simulation: bool,
 }
@@ -195,6 +222,13 @@ pub(crate) struct Mrp {
 pub(crate) async fn mrp(State(pool): State<PgPool>, JsonBody(input): JsonBody<Mrp>) -> Response {
     let mut extract = wamn_mrp::ExtractOptions::new(input.snapshot_at.unwrap_or_else(Utc::now));
     extract.plan_capacity = input.plan_capacity;
+    if let Some(value) = &input.combine_days {
+        extract.combine_days = Some(if value == "item" {
+            wamn_mrp::CombineDays::Item
+        } else {
+            wamn_mrp::CombineDays::Days(combine_days(value, "\"item\"")?.unsigned_abs())
+        });
+    }
     if let Some(days) = input.horizon_days {
         extract.display_horizon_days =
             u32::try_from(days).map_err(|_| invalid("Planning horizon is out of range."))?;
@@ -213,10 +247,14 @@ pub(crate) async fn mrp(State(pool): State<PgPool>, JsonBody(input): JsonBody<Mr
     };
     let run = action(async move { wamn_mrp::run(&pool, &options).await }).await?;
     let counts = run.counts;
+    // Null in a request means the system setting, so a client could not send it back safely.
+    let combined = run
+        .combine_days
+        .map_or_else(|| json!("item"), |days| json!(days));
     Ok(Json(json!({
         "run_id": run.run_id.to_string(), "status": run.status,
         "plan_capacity": run.plan_capacity, "capacity_limit_pct":run.capacity_limit_pct,
-        "capacity_buffer_days":run.capacity_buffer_days,
+        "capacity_buffer_days":run.capacity_buffer_days, "combine_days": combined,
         "admission_seq": run.admission_seq, "warnings": run.warnings,
         "counts": {
             "planned_order_loads": counts.planned_order_loads, "capacity_loads": counts.capacity_loads,
