@@ -133,6 +133,23 @@ pub struct PlannedOrderView<'a> {
     pub trigger_type: TriggerType,
 }
 
+impl PlannedOrderView<'_> {
+    /// Returns the receipt date without the days by which MRP moved a past due order.
+    ///
+    /// MRP moves such an order to a later date in each run. The scheduler sorts
+    /// by this date, so an order that waits keeps its place before newer work.
+    /// The extraction of `wamn-sched` and the conversion use the same formula.
+    pub fn due_date(&self) -> NaiveDate {
+        if !self.past_due {
+            return self.receipt_date;
+        }
+        let moved = self.release_date - self.required_release_date;
+        self.receipt_date
+            .checked_sub_signed(moved)
+            .unwrap_or(NaiveDate::MIN)
+    }
+}
+
 impl<'a> From<&'a PlannedOrder> for PlannedOrderView<'a> {
     fn from(r: &'a PlannedOrder) -> Self {
         Self {

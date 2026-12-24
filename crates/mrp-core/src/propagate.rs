@@ -416,8 +416,11 @@ fn walk<'a>(
                         )
                     });
                     let projected = supply.timing.project(inputs, snapshot_date, calendars)?;
-                    // Only dependent supplies can have a late component.
-                    if !supply.inputs.is_empty() && supply.timing.late_or_unknown(projected) {
+                    // Only dependent supplies can have a late component. An overdue
+                    // job covers its needs, so this message must report it in any case.
+                    if supply.timing.is_overdue_job(snapshot_date)
+                        || !supply.inputs.is_empty() && supply.timing.late_or_unknown(projected)
+                    {
                         delayed.insert(key);
                     }
                     dates.values[key] = Some(projected);
@@ -441,15 +444,17 @@ fn walk<'a>(
         let item = &timing.node().item_id.0;
         let date = dates.values[key].and_then(Projected::date);
         let reason = match (date, timing) {
+            (Some(day), Timing::Existing(receipt)) if timing.is_overdue_job(snapshot_date) => {
+                let key = receipt_name(receipt);
+                format!(
+                    "Receipt {key} for item {item} is overdue. It is projected to be available on {day}."
+                )
+            }
             (Some(day), _) => format!("Item {item} is projected to be available late on {day}."),
             (None, Timing::Existing(receipt))
                 if net::receipt_timing(receipt, snapshot_date, calendars)?.1 =>
             {
-                let key = if receipt.durable_key.is_empty() {
-                    &receipt.id.0
-                } else {
-                    &receipt.durable_key
-                };
+                let key = receipt_name(receipt);
                 format!("Receipt {key} for item {item} is uncertain.")
             }
             (None, _) => format!("An input prevents a reliable availability date for item {item}."),
@@ -459,7 +464,19 @@ fn walk<'a>(
     Ok((dates, actions))
 }
 
+fn receipt_name(receipt: &SupplyOccurrence) -> &str {
+    if receipt.durable_key.is_empty() {
+        &receipt.id.0
+    } else {
+        &receipt.durable_key
+    }
+}
+
 impl Timing<'_> {
+    fn is_overdue_job(&self, snapshot_date: NaiveDate) -> bool {
+        matches!(self, Self::Existing(receipt) if net::is_overdue_job(receipt, snapshot_date))
+    }
+
     fn node(&self) -> &PoolNodeKey {
         match self {
             Self::Existing(receipt) => &receipt.node,

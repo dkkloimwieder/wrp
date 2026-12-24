@@ -75,14 +75,17 @@ pub(super) async fn load(
     // origin IDs even when the original run is later removed.
     let rows = sqlx::query_as::<_, Advisory>(
         "WITH advisory AS (
-             SELECT 'firm_planned_order' AS order_type, id, item_id, site_location_id, demand_pool_id,
-                    release_date, receipt_date, quantity, start_qty, bom_revision_id, origin_run_id, origin_planned_order_id,
-                    (SELECT p.split_index FROM mrp_planned_order p
-                     WHERE p.mrp_run_id = f.origin_run_id AND p.id = f.origin_planned_order_id) AS split_index
-             FROM mrp_firm_planned_order f WHERE status = 'firmed' AND order_type = 'work'
+             SELECT 'firm_planned_order' AS order_type, f.id, f.item_id, f.site_location_id, f.demand_pool_id,
+                    f.release_date, f.receipt_date, f.quantity, f.start_qty, f.bom_revision_id,
+                    f.origin_run_id, f.origin_planned_order_id, p.split_index,
+                    p.past_due, p.release_date AS moved_to, p.required_release_date
+             FROM mrp_firm_planned_order f
+             LEFT JOIN mrp_planned_order p ON p.mrp_run_id = f.origin_run_id AND p.id = f.origin_planned_order_id
+             WHERE f.status = 'firmed' AND f.order_type = 'work'
              UNION ALL
              SELECT 'planned', id, item_id, site_location_id, demand_pool_id,
-                    release_date, receipt_date, quantity, start_qty, bom_revision_id, mrp_run_id, id, split_index
+                    release_date, receipt_date, quantity, start_qty, bom_revision_id, mrp_run_id, id, split_index,
+                    past_due, release_date, required_release_date
              FROM mrp_planned_order p
              WHERE mrp_run_id = $1 AND order_type = 'work'
                AND NOT EXISTS (SELECT 1 FROM mrp_firm_planned_order c
@@ -90,6 +93,10 @@ pub(super) async fn load(
          ), headers AS (
              SELECT order_type, id, item_id, site_location_id, demand_pool_id, bom_revision_id, split_index,
                     origin_run_id, origin_planned_order_id,
+                    -- MRP moves a past due order to a later date in each run. Its due
+                    -- time stays, or an order that waits would lose its place each day.
+                    CASE WHEN past_due AND isfinite(moved_to) AND isfinite(required_release_date)
+                         THEN moved_to - required_release_date ELSE 0 END AS moved_days,
                     CASE WHEN $3 OR isfinite(release_date) THEN release_date END AS release_date,
                     CASE WHEN $3 OR isfinite(receipt_date) THEN receipt_date END AS receipt_date,
                     CASE WHEN $3 OR abs(quantity) < 'Infinity' THEN quantity END AS quantity,
@@ -104,7 +111,7 @@ pub(super) async fn load(
                     ORDER BY a.split_index, origin.admission_seq, a.origin_run_id, a.origin_planned_order_id
                 ) AS rank,
                 (a.release_date - nullif($4::integer, -1))::timestamp AT TIME ZONE $2::text AS earliest_start_at,
-                a.receipt_date::timestamp AT TIME ZONE $2::text AS due_at
+                (a.receipt_date - a.moved_days)::timestamp AT TIME ZONE $2::text AS due_at
          FROM headers a JOIN item i ON i.id = a.item_id
          LEFT JOIN mrp_run origin ON origin.id = a.origin_run_id
          JOIN bom_revision r ON r.id = a.bom_revision_id

@@ -1205,6 +1205,15 @@ An ejected advisory order without an active BOM operation gets an order row and 
 For a work order, the extractor takes `due_at` from `required_completion_at` and leaves `earliest_start_at` null. A null `required_completion_at` gives `due_at = horizon_end_at`. If the extractor cannot decode `required_completion_at`, it reports an order failure and uses the same fallback for the ejected order. It ignores `planned_end_at`, which is a result of planning and not a requirement.
 
 For firm planned orders and planned orders, the extractor sets `due_at` to local midnight on `receipt_date`.
+If the MRP order has `past_due = true`, subtract the days by which MRP moved it: `release_date - required_release_date`.
+Read both dates from the planned order. For a firm planned order, use the planned order of its origin run. If that run no longer exists, subtract nothing.
+MRP gives a past due order a new release date and a new receipt date in each run. The corrected due time stays, so an order that waits keeps its place before newer work.
+Conversion writes the corrected date to `required_completion_at` of the work order.
+The rule needs no stored column. Reports of late orders compare with this due time.
+
+For example, a pump takes one day and has a required release on Monday. MRP plans it again on Thursday with a receipt on Friday.
+MRP moved the pump by three days, so its due time is still Tuesday at 00:00.
+
 For a nonnegative `max_days_early`, subtract that many calendar days from `release_date`.
 Set `earliest_start_at` to local midnight on the resulting date. Both times use the planning time zone.
 If the calculation puts the date outside the supported range, extraction fails.
@@ -1471,7 +1480,7 @@ CREATE INDEX sched_exception_message_transfer_idx
 
   16. Run a valid work order alongside one with a missing run rate and a second fault. With `fail_fast = false`, check that the run publishes the valid schedule. For the ejected order, check the unscheduled rows, both `invalid_data` faults and the absence of bookings and load. Peg a third order to the ejected order with material constraints on. Check that the waiting operation reports `material_unavailable` and the stored reason names the ejected supply order. Repeat with `fail_fast = true` and check that the run fails without result rows.
 
-  17. Run MRP for an assembly that needs two units. Put one in stock and make a hard reservation for the other against an overdue work order with no input constraints. Check that MRP reports one uncovered unit and that both units have pegs. With material checks on, the assembly starts when the supplying operation ends. Check separately that missing supply, an uncertain purchase receipt and an ejected supplier each block the assembly.
+  17. Run MRP for an assembly that needs two units. Put one in stock and make a hard reservation for the other against an overdue work order with no input constraints. Check that MRP reports no uncovered unit and that both units have pegs. With material checks on, the assembly starts when the supplying operation ends. Check separately that missing supply, an uncertain purchase receipt and an ejected supplier each block the assembly.
 
   18. Expand a phantom kit with all components in stock. Check that the assembly starts immediately. For an empty kit, check that the assembly requires no material. Neither case gives a missing input warning.
 

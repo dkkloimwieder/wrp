@@ -11,6 +11,7 @@
 //!   UUID with a type prefix and child line numbers. Issue dates use release.
 //! - Dates become local midnight in the planning timezone. Purchase lines
 //!   request and promise the receipt date. Work orders are due at planned end.
+//!   If MRP moved a past due order, the due date leaves out these days.
 //! - Each item uses its family's active base unit. Frozen component
 //!   quantities already include scrap.
 //! - Copy the selected revision's active operations, including optional ones.
@@ -290,10 +291,12 @@ async fn work(
               required_completion_at, issued_at, type_id, status_id)
          SELECT 'WO-' || c.id, s.subsidiary_id, s.id, c.item_id, c.demand_pool_id, $2,
                 c.bom_id, c.bom_revision_id, c.quantity, c.start_qty, c.release_date, c.receipt_date,
-                c.receipt_date, c.release_date,
+                c.receipt_date - CASE WHEN p.past_due THEN p.release_date - p.required_release_date ELSE 0 END,
+                c.release_date,
                 (SELECT id FROM work_order_type WHERE code = 'standard'),
                 (SELECT id FROM work_order_status WHERE code = 'open')
          FROM mrp_firm_planned_order c JOIN location s ON s.id = c.site_location_id
+         LEFT JOIN mrp_planned_order p ON p.mrp_run_id = c.origin_run_id AND p.id = c.origin_planned_order_id
          WHERE c.id = $1 RETURNING id",
     )
     .bind(id)

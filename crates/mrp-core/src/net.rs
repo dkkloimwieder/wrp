@@ -33,12 +33,12 @@ mod state;
 
 pub(crate) use actions::receipt_target;
 pub(crate) use lineage::Lineage;
-pub(crate) use state::receipt_timing;
+pub(crate) use state::{is_overdue_job, receipt_timing};
 
 /// Run-local output and the pools still waiting for their parents to finish.
 #[derive(Debug)]
 struct PlanState<'a> {
-    bookings: crate::capacity::Bookings,
+    bookings: crate::capacity::Loads,
     snapshot_date: NaiveDate,
     calc_horizon_date: NaiveDate,
     pending: state::PendingNodes<'a>,
@@ -439,7 +439,7 @@ impl<'a> PlanState<'a> {
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(usize::MAX);
         Ok(Self {
-            bookings: crate::capacity::Bookings::preload(snapshot)?,
+            bookings: crate::capacity::Loads::preload(snapshot)?,
             snapshot_date: snapshot.snapshot_date,
             calc_horizon_date: snapshot.calc_horizon_date,
             pending,

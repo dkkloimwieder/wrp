@@ -1,9 +1,7 @@
 //! The factory as MRP sees it on one planning day.
 //!
-//! The rows are those that an MRP run reads from the database, with two
-//! corrections. An open job past its planned date moves to today, because
-//! MRP ignores a receipt date in the past and would order the goods again.
-//! Goods in processing stay a supply until they are usable.
+//! The rows are those that an MRP run reads from the database, with one
+//! correction. Goods in processing stay a supply until they are usable.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -131,7 +129,7 @@ impl<'a> PlanInput<'a> {
                 if let Some(route) = capacity.routes.get(&job.bom_revision_id) {
                     capacity
                         .existing_orders
-                        .push(existing_order(*id, job, route, today, now)?);
+                        .push(existing_order(*id, job, route, now)?);
                 }
             }
         }
@@ -295,14 +293,13 @@ impl<'a> PlanInput<'a> {
         id: JobId,
         job: &Job,
     ) -> Result<SupplyOccurrence, SimError> {
-        // MRP ignores a receipt in the past and would plan a second lot.
-        let receipt_date = job.receipt_date.max(today);
+        // MRP expects a job past its date today, so this date can be in the past.
         let mut row = self.receipt(
             SupplyKey::Job(id),
             id.durable_key(),
             &job.node,
             job.quantity,
-            receipt_date,
+            job.receipt_date,
             self.processing_days(&job.node),
         )?;
         row.start_qty = Some(job.start_qty).filter(|start| *start != job.quantity);
@@ -368,7 +365,6 @@ fn existing_order(
     id: JobId,
     job: &Job,
     route: &[mrp_core::CapacityOperation],
-    today: NaiveDate,
     now: SchedTime,
 ) -> Result<ExistingOrder, SimError> {
     if route.len() != job.operations.len() {
@@ -399,7 +395,7 @@ fn existing_order(
     }
     Ok(ExistingOrder {
         id: ExtKey(format!("work:{id}")),
-        receipt_date: job.receipt_date.max(today),
+        receipt_date: job.receipt_date,
         operations,
     })
 }

@@ -552,7 +552,7 @@ fn firm_planned_orders_use_frozen_floors_and_original_durations() -> Result<(), 
 }
 
 #[test]
-fn overdue_work_order_with_stocked_input_keeps_its_reservation_undated() -> Result<(), PlanError> {
+fn overdue_work_order_with_stocked_input_keeps_a_date() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let product = b.item("product");
     let part = b.item("part");
@@ -574,12 +574,21 @@ fn overdue_work_order_with_stocked_input_keeps_its_reservation_undated() -> Resu
     assert_eq!(peg.supply, job);
     assert_eq!(peg.allocation_line_id, Some(lock));
     assert_eq!(peg.pegged_qty, 1.into());
-    assert_unknown(&result, &sale);
-    assert_eq!(result.actions.len(), 1);
-    assert_late_component(&result.actions[0], work_target(&job), &product, -1, None, 1);
+    // The operation of one day waited two days for its part. The message stays.
+    assert_dated(&result, &sale, 1, true);
+    assert_eq!(result.actions.len(), 2);
+    assert_eq!(result.actions[1].action_type, ActionType::RescheduleIn);
+    assert_late_component(
+        &result.actions[0],
+        work_target(&job),
+        &product,
+        -1,
+        Some(1),
+        1,
+    );
     assert_eq!(
         result.actions[0].reason,
-        "Receipt work:WO1 for item product is uncertain."
+        "Receipt work:WO1 for item product is overdue. It is projected to be available on 2026-01-06."
     );
     Ok(())
 }

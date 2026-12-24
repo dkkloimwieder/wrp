@@ -260,20 +260,37 @@ impl<'a> PoolState<'a> {
     }
 }
 
+/// Whether an open work order is past its receipt date and has no revised one.
+///
+/// Its work still happens. MRP therefore expects the units on Day 0, so the
+/// need of the order does not get a second lot.
+pub(crate) fn is_overdue_job(receipt: &SupplyOccurrence, snapshot_date: NaiveDate) -> bool {
+    receipt.supply_type == SupplyType::WorkOrder
+        && receipt.revised_eta_date.is_none()
+        && receipt
+            .fixed_receipt_date
+            .is_some_and(|date| date < snapshot_date)
+}
+
 /// Returns the netting date and whether it is unreliable, even if a stale date remains.
 pub(crate) fn receipt_timing(
     receipt: &SupplyOccurrence,
     snapshot_date: NaiveDate,
     calendars: &CalendarIndex<'_>,
 ) -> Result<(Option<NaiveDate>, bool), PlanError> {
-    let netting_date = match receipt.revised_eta_date {
+    let revised = if is_overdue_job(receipt, snapshot_date) {
+        Some(snapshot_date)
+    } else {
+        receipt.revised_eta_date
+    };
+    let netting_date = match revised {
         Some(eta) => {
             let site = calendars.site(&receipt.node.site_location_id)?;
             Some(add_gr_days(&site, eta, receipt.gr_processing_days)?)
         }
         None => receipt.available_date,
     };
-    let physical = receipt.revised_eta_date.or(receipt.fixed_receipt_date);
+    let physical = revised.or(receipt.fixed_receipt_date);
     let uncertain = netting_date.is_none() || physical.is_some_and(|date| date < snapshot_date);
     Ok((netting_date, uncertain))
 }

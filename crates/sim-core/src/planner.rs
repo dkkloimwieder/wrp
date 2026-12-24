@@ -117,7 +117,7 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
             times,
         };
         let plan = read_plan(&result, world, &self.factory.routes, |order| {
-            input.due_at(order.receipt_date)
+            input.due_at(order.due_date())
         })?;
         let snapshot = input.build(&result, &plan)?;
         // The scheduler needs much memory, and nothing reads this plan again.

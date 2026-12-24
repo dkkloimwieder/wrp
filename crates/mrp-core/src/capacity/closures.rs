@@ -4,7 +4,7 @@ use super::{CapacityDay, WorkCenterCapacity};
 use chrono::NaiveDate;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct Closures(BTreeMap<NaiveDate, NaiveDate>);
 
 impl Closures {

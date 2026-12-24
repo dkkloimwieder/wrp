@@ -441,8 +441,11 @@ fn f9_future_production_is_only_for_retained_inputs() -> Result<(), PlanError> {
     policy.period_order_days = None;
     assert_eq!(plan(&s)?.planned_orders_for_node(&motor).count(), 1);
 
-    // A stale physical receipt remains uncertain even with a future availability date.
+    // An open job past its receipt date still covers the need. An estimate in the
+    // past makes it uncertain, even with a future availability date.
     s.supplies[1].fixed_receipt_date = Some(day(-1));
+    assert!(plan(&s)?.peggings.iter().any(|p| p.supply == production));
+    s.supplies[1].revised_eta_date = Some(day(-1));
     assert!(!plan(&s)?.peggings.iter().any(|p| p.supply == production));
     Ok(())
 }

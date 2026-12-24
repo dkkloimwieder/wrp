@@ -108,6 +108,7 @@ The repository separates planning, database access, and migrations.
 - `crates/mrp-core/src/capacity.rs` and its submodules reserve existing hours and place make lots by work center and day when capacity planning is on.
 - `crates/wamn-mrp/` is the Postgres layer and the `wamn-mrp` command.
 - `crates/sched-core/` schedules operations and verifies results in memory.
+  The due time of a past due planned order leaves out the days by which MRP moved it. `PlannedOrderView::due_date`, `advisory.rs` and `convert.rs` use the same formula.
 - `crates/wamn-sched/` reads scheduling inputs, stores results and provides the `wamn-sched` command.
 - `crates/wamn-planning-api/` serves the planning data and actions as JSON over HTTP. It has no planning or scheduling logic.
   If a migration changes a table, rebuild `docs/openapi.json` with the `make_openapi` example.

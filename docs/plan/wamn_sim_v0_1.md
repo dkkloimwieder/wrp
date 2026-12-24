@@ -211,7 +211,8 @@ A line with releases has one sale for each release. If the item is a phantom, th
 | Running operation | Known end. MRP counts the remaining hours. The scheduler gets the station closed until then. |
 | Later operation of a started job | Starts no earlier than the end of the previous one plus move, wait and queue time |
 | Parts of a job | Parts already taken are no longer a need. The other parts need their real quantity. |
-| Open job after its planned date | MRP gets today as its receipt date. The quantity stays. The due time of the scheduler does not change. |
+| Open job after its planned date | It keeps its date. MRP itself expects it on the day of the plan, so the need gets no second lot. The due time of the scheduler does not change. |
+| Past due planned lot | Its due time leaves out the days by which MRP moved the release. A job keeps this due time, as in a conversion on the database. |
 | Goods in processing | A supply with its usable date |
 | Late purchase or transfer | The promised date until this date. From then on the new date. |
 | Repair | Known end, from the moment of the stop |
@@ -219,7 +220,7 @@ A line with releases has one sale for each release. If the item is a phantom, th
 | Scrap | Known when the last operation ends |
 | Part use | Known when the operation is ready with its planned parts |
 
-In the operational system, a planner moves the end date of a late job. The rule for an open job after its planned date does the same.
+MRP uses the same rule for an overdue work order of the database. See "Overdue work orders" in section 4.1 of the MRP document.
 Without it, MRP orders the same goods again at each replan.
 
 ## 8. Random events
@@ -402,7 +403,7 @@ The order of the owner did not settle these points.
 ### Time and planning
 
 1. Transfers arrive at the dispatch time plus the transit days, as in the scheduler. The text of the order named the receiving cutoff.
-2. A receipt date in the past becomes today for an open job. See section 7.
+2. An open job keeps a receipt date in the past. MRP counts it as a receipt on the day of the plan. See section 7.
 3. Goods in processing stay a supply. Otherwise MRP orders them again.
 4. The planner runs at the later of two midnights. Sales ship from the first one.
 5. Jobs, purchases and transfers share one sequence of numbers, so ties follow the order of creation.

@@ -1042,6 +1042,103 @@ fn review_1_insufficient_hours_reconstruct_the_whole_order() {
     }
 }
 
+// A pump of one station day needs a motor of one station day on the same station.
+fn chain(need: i32) -> (PlanningSnapshot, mrp_core::PoolNodeKey) {
+    let mut b = SnapshotBuilder::default();
+    let pump = b.item("pump");
+    let motor = b.item("motor");
+    let other = b.item("other");
+    let revisions = [&pump, &motor, &other].map(|item| {
+        let revision = b.bom(item);
+        b.make(item, &revision, 1);
+        revision
+    });
+    b.component(&revisions[0], &motor, 1);
+    b.sale(&pump, 1, need);
+    let mut s = b.build();
+    s.calendars[0].workday_mask = 127;
+    let mut c = CapacityInput::default();
+    let mut station = center(16, 16 * H);
+    station.weekly = [station.weekly[0]; 7];
+    c.work_centers.insert(key("W"), station);
+    for (revision, name) in revisions.iter().zip(["pump", "motor", "other"]) {
+        c.routes.insert(revision.clone(), vec![op(name, "W", 16)]);
+    }
+    s.capacity = Some(c);
+    (s, other)
+}
+
+#[test]
+fn row_264_past_due_lots_leave_their_hours_to_other_lots() {
+    let (s, other) = chain(-1);
+    let r = plan(&s).unwrap();
+    assert_eq!(r.planned_orders.len(), 2);
+    for lot in &r.planned_orders {
+        assert!(lot.past_due);
+        assert_eq!((lot.release_date, lot.receipt_date), (day(0), day(1)));
+    }
+    // Both lots have their days, but the station still has all its hours.
+    assert_eq!(r.planned_order_loads.len(), 2);
+    assert!(r.capacity_loads.is_empty());
+
+    let mut b = SnapshotBuilder::default();
+    b.sale(&other, 1, 1);
+    let mut s = s;
+    let mut sale = b.build().demands.remove(0);
+    sale.demand = mrp_core::DemandRef::SalesOrderLine(key("other sale"));
+    s.demands.push(sale);
+    let r = plan(&s).unwrap();
+    let lot = r.planned_orders_for_node(&other).next().unwrap();
+    assert!(!lot.past_due);
+    assert_eq!((lot.release_date, lot.receipt_date), (day(0), day(1)));
+    let loads = &r.capacity_loads;
+    assert_eq!(loads.len(), 1);
+    assert_eq!((loads[0].load_date, loads[0].load_s), (day(0), 16 * H));
+}
+
+#[test]
+fn row_266_past_due_lots_are_released_today_beside_existing_orders() {
+    let (mut s, _) = chain(-1);
+    cap(&mut s)
+        .stored_operations
+        .push(stored("W", day(0), 16 * H));
+    let r = plan(&s).unwrap();
+    // The hours come after the existing work. The motor is still due today.
+    for lot in &r.planned_orders {
+        assert!(lot.past_due);
+        assert_eq!((lot.release_date, lot.receipt_date), (day(0), day(2)));
+    }
+}
+
+#[test]
+fn row_265_a_lot_that_waits_for_hours_still_reserves_them() {
+    let (mut s, _) = chain(2);
+    // Existing work takes the hours that the chain needs.
+    cap(&mut s)
+        .stored_operations
+        .push(stored("W", day(1), 16 * H));
+    let r = plan(&s).unwrap();
+    let dates: Vec<_> = r
+        .planned_orders
+        .iter()
+        .map(|lot| (lot.past_due, lot.release_date, lot.receipt_date))
+        .collect();
+    // The pump takes the free day before its need. The motor is then past due.
+    assert_eq!(dates, [(false, day(0), day(1)), (true, day(0), day(1)),]);
+    cap(&mut s)
+        .stored_operations
+        .push(stored("W", day(0), 16 * H));
+    let r = plan(&s).unwrap();
+    let pump = &r.planned_orders[0];
+    assert!(!pump.past_due);
+    assert_eq!(pump.required_release_date, day(1));
+    assert_eq!((pump.release_date, pump.receipt_date), (day(2), day(3)));
+    let motor = &r.planned_orders[1];
+    assert_eq!((motor.past_due, motor.release_date), (false, day(3)));
+    let hours: Vec<_> = r.capacity_loads.iter().map(|l| l.load_date).collect();
+    assert_eq!(hours, [day(0), day(1), day(2), day(3)]);
+}
+
 #[test]
 fn review_2_unused_legacy_forward_dates() {
     let mut s = shop(1, 1, 1);
@@ -1059,9 +1156,11 @@ fn review_2_unused_legacy_forward_dates() {
             o.receipt_date,
             o.available_date
         ),
-        (day(-4), day(1), day(2), day(2))
+        // A past due lot is released at once, even if existing work fills today.
+        (day(-4), day(0), day(2), day(2))
     );
     assert!(o.past_due);
+    assert_eq!(r.planned_order_loads[0].load_date, day(1));
 }
 
 #[test]

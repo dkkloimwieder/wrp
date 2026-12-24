@@ -115,6 +115,7 @@ With capacity on, existing orders take their hours first.
 MRP moves a lot and its component needs earlier if the work center lacks time near the due date.
 Each operation runs on consecutive open days and uses its full share of time on every day between its first and last.
 If the lot cannot fit, MRP searches forward from the earliest allowed release for the first such opening.
+A lot with a required release before today is past due. It counts only existing orders and reserves no hours, so its late parts can use today's hours.
 MRP books each new lot on or after its release date and strictly before its receipt date.
 In a subsidiary simulation, MRP keeps every operation of a fully rated replenishment route, even when another subsidiary owns a work center.
 Existing orders from all subsidiaries take hours there first. Their receipts stay at their own sites.
@@ -613,6 +614,7 @@ Check `run_id` and `mrp_run_id` first.
 The summary reports `plan_capacity` from the linked MRP run.
 It reports `max_days_early` and `material_scope` from the selected schedule even when it has no linked MRP run.
 Compare `orders.total`, `unscheduled` and `late`. An order runs late when its last operation ends after its due time.
+The due time of a planned order is the start of its receipt date. If the order is past due, the due time leaves out the days by which MRP moved the release.
 Compare the same fields of `transfers`. A transfer is late when it arrives after its due time.
 The number of unscheduled transfers includes those with invalid data.
 
@@ -645,6 +647,7 @@ Without a linked MRP run, `mrp_run_id`, `plan_capacity` and `sales_lines` return
 
 Use the [table reads](#read-one-table) or [CSV exports](#export-a-table-as-csv) for `mrp_planned_order_load` and `mrp_capacity_load` with the MRP run ID.
 Both show seconds and the work center number and name. `mrp_firm_planned_order_load` keeps firm bookings independently of the run.
+`mrp_capacity_load` leaves out the hours of past due lots, because they reserve nothing. `mrp_planned_order_load` still shows their days.
 Look for `capacity_delay` in `mrp_action_message` when other work delays a lot past its need or refill day.
 
 ### Firm or convert several orders
@@ -1051,7 +1054,9 @@ The timezone command requests the same advisory lock in shared mode. Simulations
   The components of that BOM inherit the original need date and supply link without an intermediate order.
 - Engineering holds. Items awaiting an engineering definition can use existing supply. The engine holds unassigned demand without generating orders from a generic BOM.
 - Manual planning. Method `none` uses existing supply and reports shortages without automatic orders.
-- Uncertain supply. A missing date or an overdue receipt without a credible revision prevents
+- Overdue work orders. MRP expects an open work order past its planned end on Day 0. The order covers its need, and MRP plans no second lot for that need.
+  `late_component` reports the overdue receipt with its projected date.
+- Uncertain supply. A missing date or another overdue receipt without a credible revision prevents
   dependable coverage. A hard reservation still blocks replacement, and reserved inspection stock
   triggers `blocked_allocation`.
 - Delay propagation. For a planned make order with late inputs, calculate availability from the late start using the lot's lead time.
@@ -1410,7 +1415,7 @@ The MRP document or an explicit user decision sets these rules.
 | ---: | --- | --- | --- |
 | 1 | Demand priority | Extraction assigns external demand priority zero. After hard reservations, the planner sorts by need date, ascending priority and stable identity. | allocation |
 | 2 | Date sources | Releases use `scheduled_at`, lines prefer `promised_at` over `requested_at`, and jobs prefer `planned_end_at` over `required_completion_at`. Transfers use `dispatch_at` and `delivery_at`. Work inputs use the operation start, then the job start. For undated demand, extraction uses Day 0 and reservation rollover uses the local posting date. | dates, coverage, allocation |
-| 3 | Overdue supply | An open physical receipt before Day 0 without a credible revised arrival date counts as uncertain. Reservations remain, but free uncertain units neither prevent replacement nor increase inventory position. | dates, coverage, allocation, quantities |
+| 3 | Overdue supply | An open work order past its date counts as a receipt on Day 0. Any other open physical receipt before Day 0 without a credible revised arrival date counts as uncertain. Reservations remain, but free uncertain units neither prevent replacement nor increase inventory position. | dates, coverage, allocation, quantities |
 | 4 | Base units | Extraction converts quantities to the family base unit before aggregation. Allocations require compatible units and exact conversion, including both the transferred quantity and the remainder of a split reservation. | quantities, allocation |
 | 5 | Posting scope | `ops.rs` updates balances and reservations directly in one transaction per purchase receipt or build. At adoption, WAMN supplies the posting commands and inventory history. | quantities, allocation |
 | 6a | Lot order | When a source sets a maximum, each lot starts at its legal minimum. The planner fills earlier lots first, with or without an order multiple. | quantities |

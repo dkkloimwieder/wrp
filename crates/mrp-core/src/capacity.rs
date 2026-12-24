@@ -12,7 +12,7 @@ mod bookings;
 mod closures;
 mod place;
 mod production;
-pub(crate) use bookings::Bookings;
+pub(crate) use bookings::{Bookings, Loads};
 pub(crate) use production::{Placement, Production};
 
 fn no_buffer(days: &u32) -> bool {
@@ -167,7 +167,7 @@ pub struct CapacityLoad {
     pub capacity_s: i64,
     /// Seconds already committed before planning.
     pub existing_s: i64,
-    /// Total seconds including new planned orders.
+    /// Total seconds including new planned orders. A past due order reserves no hours.
     pub load_s: i64,
 }
 

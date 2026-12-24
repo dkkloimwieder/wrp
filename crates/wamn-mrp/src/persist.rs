@@ -605,7 +605,8 @@ fn validate_result(
             *left = left
                 .checked_sub(row.load_s)
                 .ok_or_else(|| error::invalid_result("operation load overflow"))?;
-            if !center(&row.work_center_id)?.unlimited {
+            // A past due lot reserves no hours, so the total of the day leaves it out.
+            if !order.past_due && !center(&row.work_center_id)?.unlimited {
                 let total = seconds
                     .entry((&row.work_center_id, row.load_date))
                     .or_insert(0_i64);
