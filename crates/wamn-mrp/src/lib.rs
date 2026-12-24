@@ -18,7 +18,7 @@ pub use convert::{
 #[doc(inline)]
 pub use cost_core::{CostFault, CostFaultCode};
 pub use error::Error;
-pub use extract::{CombineDays, ExtractOptions, Extracted, extract};
+pub use extract::{CombineDays, ExtractOptions, Extracted, extract, extract_on};
 pub use firm::{FirmPlannedOrder, firm_planned_order};
 pub use mrp_core::RunStatus;
 pub use persist::PersistSummary;

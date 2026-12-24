@@ -68,6 +68,8 @@ enum ErrorType {
     InvalidQuantity { field: &'static str, value: Decimal },
     #[error("positive component requirement rounds to zero at six decimal places")]
     RequirementRoundsToZero,
+    #[error("planning horizon is out of range")]
+    HorizonOutOfRange,
 }
 
 fn capture(error_type: ErrorType) -> PlanError {
@@ -176,6 +178,11 @@ pub(crate) fn requirement_rounds_to_zero() -> PlanError {
     capture(ErrorType::RequirementRoundsToZero)
 }
 
+/// Report a display or grouping date after the last supported date.
+pub(crate) fn horizon_out_of_range() -> PlanError {
+    capture(ErrorType::HorizonOutOfRange)
+}
+
 impl PlanError {
     pub(crate) fn at_lot_limit(
         mut self,
@@ -219,6 +226,11 @@ impl PlanError {
     /// Whether a positive requirement vanished at six decimal places.
     pub fn is_requirement_rounded_to_zero(&self) -> bool {
         matches!(self.error_type, ErrorType::RequirementRoundsToZero)
+    }
+
+    /// Whether the calculation horizon exceeded the supported date range.
+    pub fn is_horizon_out_of_range(&self) -> bool {
+        matches!(self.error_type, ErrorType::HorizonOutOfRange)
     }
 
     /// Whether the sourcing graph contains a cycle.

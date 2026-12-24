@@ -256,7 +256,7 @@ async fn collect(
         return work_orders::undated_faults(db, &timezone, &snapshot, faults).await;
     }
     let mut input = CapacityInput {
-        work_centers: capacity::regular_week(db, None, &mut Vec::new()).await?,
+        work_centers: capacity::regular_week(db, None, None, &mut Vec::new()).await?,
         ..CapacityInput::default()
     };
     let hours = Some((&input, &replenishing));

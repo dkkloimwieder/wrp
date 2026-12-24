@@ -23,7 +23,7 @@ use mrp_core::{
     SupplyType, schedule,
 };
 use rust_decimal::Decimal;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::{Error, error};
@@ -54,6 +54,23 @@ pub struct ExtractOptions {
     pub scope_subsidiary_id: Option<Uuid>,
     /// Forecast scenario selected for the run.
     pub forecast_scenario: String,
+    /// Replaces the system load limit, from 1 to 100 percent.
+    ///
+    /// A limit stored on a work center still wins. A run reports this value as
+    /// its system percentage.
+    pub capacity_limit_pct: Option<Decimal>,
+    /// Replaces the preferred buffer of the system in site working days.
+    pub capacity_buffer_days: Option<u32>,
+    /// Last day to read for later planning days. Leave it empty for a normal run.
+    ///
+    /// The calculation horizon of the snapshot is then at least this day. The
+    /// snapshot holds the sources, BOM revisions, capacity exceptions and demand
+    /// for each planning day whose own horizon is not later.
+    /// [mrp_core::horizon::calculation_horizon] and [mrp_core::window::demands]
+    /// give the horizon and the demand of such a day.
+    /// A make source needs one BOM revision for the whole range. Otherwise its
+    /// revision is empty.
+    pub read_through: Option<NaiveDate>,
 }
 
 impl ExtractOptions {
@@ -66,6 +83,9 @@ impl ExtractOptions {
             display_horizon_days: 180,
             scope_subsidiary_id: None,
             forecast_scenario: "baseline".into(),
+            capacity_limit_pct: None,
+            capacity_buffer_days: None,
+            read_through: None,
         }
     }
 }
@@ -217,6 +237,22 @@ pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracte
     Ok(extract_snapshot(pool, options, &mut None).await?.0)
 }
 
+/// Reads the planning inputs on an open connection.
+///
+/// Several calls in one transaction see the same data if it is a repeatable
+/// read transaction. The caller begins and ends the transaction. This function
+/// does not write.
+///
+/// # Errors
+///
+/// Returns the same errors as [extract].
+pub async fn extract_on(
+    db: &mut PgConnection,
+    options: &ExtractOptions,
+) -> Result<Extracted, Error> {
+    Ok(read_inputs(db, options, &mut None, None).await?.0)
+}
+
 pub(crate) async fn extract_snapshot(
     pool: &PgPool,
     options: &ExtractOptions,
@@ -236,6 +272,11 @@ async fn read_inputs(
     used: &mut Option<UsedSettings>,
     mut editing: Option<&mut catalog::Faults>,
 ) -> Result<(Extracted, Option<String>), Error> {
+    if let Some(limit) = options.capacity_limit_pct
+        && !(Decimal::ONE..=Decimal::ONE_HUNDRED).contains(&limit)
+    {
+        return Err(error::invalid_option("capacity_limit_pct", limit));
+    }
     // The capacity percentage is non-null. A null result here means this run opted out.
     let (
         base_firming_seq,
@@ -257,6 +298,10 @@ async fn read_inputs(
     .bind(options.plan_capacity)
     .fetch_one(&mut *db)
     .await?;
+    let capacity_limit_pct = capacity_limit_pct.map(|system| match options.capacity_limit_pct {
+        Some(limit) => limit.normalize().to_string(),
+        None => system,
+    });
     let plan_capacity = capacity_limit_pct.is_some();
     let combine_days = match options.combine_days {
         Some(CombineDays::Item) => None,
@@ -290,7 +335,10 @@ async fn read_inputs(
         capacity: None,
         snapshot_date,
         display_horizon_date,
-        calc_horizon_date: display_horizon_date,
+        // The routes extend this date, but never shorten it.
+        calc_horizon_date: options
+            .read_through
+            .map_or(display_horizon_date, |date| date.max(display_horizon_date)),
         common_pool_id: key(common_pool),
         scope_subsidiary_id: options.scope_subsidiary_id.map(key),
         sites: master::sites(db, editing.as_deref_mut()).await?,
@@ -338,8 +386,11 @@ async fn read_inputs(
             &mut warnings,
         )
         .await?;
-        input.capacity_buffer_days = u32::try_from(buffer_days)
-            .map_err(|_| error::unknown("capacity_buffer_days", buffer_days))?;
+        input.capacity_buffer_days = match options.capacity_buffer_days {
+            Some(days) => days,
+            None => u32::try_from(buffer_days)
+                .map_err(|_| error::unknown("capacity_buffer_days", buffer_days))?,
+        };
         snapshot.capacity = Some(input);
         missing_orders = missing;
     }

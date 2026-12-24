@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Datelike, Days, NaiveDate, TimeDelta, Utc};
 use mrp_core::{CapacityDay, CapacityInput, ExtKey, PlanningSnapshot, WorkCenterCapacity};
+use rust_decimal::Decimal;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -28,6 +29,7 @@ async fn days(
     timezone: &str,
     exceptions: bool,
     centers: Option<&[Uuid]>,
+    limit_pct: Option<Decimal>,
 ) -> Result<Vec<Day>, Error> {
     Ok(sqlx::query_as(concat!(
         include_str!("capacity_stations.sql"),
@@ -39,14 +41,17 @@ async fn days(
     .bind(timezone)
     .bind(exceptions)
     .bind(centers)
+    .bind(limit_pct)
     .fetch_all(db)
     .await?)
 }
 
 /// Reads the regular hours of the selected centers, or of every center.
+/// The limit replaces the system limit, but not the limit of a work center.
 pub(super) async fn regular_week(
     db: &mut PgConnection,
     centers: Option<&[Uuid]>,
+    limit_pct: Option<Decimal>,
     warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<ExtKey, WorkCenterCapacity>, Error> {
     // Any seven days in UTC give the regular wall-clock week without DST.
@@ -58,6 +63,7 @@ pub(super) async fn regular_week(
         "UTC",
         false,
         centers,
+        limit_pct,
     )
     .await?;
     if let Some(first) = week.first()
@@ -104,7 +110,8 @@ pub(super) async fn load(
     let (missing, centers) =
         work_orders::load_capacity(db, options, timezone, route_centers, &mut input, None).await?;
     let centers = centers.as_deref();
-    input.work_centers = regular_week(db, centers, warnings).await?;
+    let limit_pct = options.capacity_limit_pct;
+    input.work_centers = regular_week(db, centers, limit_pct, warnings).await?;
     // A conversion can fall back to reconstruction even when it has stored days.
     for op in input.existing_orders.iter().flat_map(|job| &job.operations) {
         check_center(&input, &op.work_center_id)?;
@@ -122,7 +129,8 @@ pub(super) async fn load(
         .bind(timezone)
         .fetch_one(&mut *db)
         .await?;
-    for row in days(db, options.snapshot_at, end, timezone, true, centers).await? {
+    let start = options.snapshot_at;
+    for row in days(db, start, end, timezone, true, centers, limit_pct).await? {
         let center = input
             .work_centers
             .get_mut(&key(row.work_center_id))

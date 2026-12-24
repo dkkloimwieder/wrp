@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use mrp_core::{DemandOccurrence, DemandRef, ExtKey, PlanningSnapshot};
+use mrp_core::{DemandOccurrence, DemandRef, ExtKey, PlanningSnapshot, window};
 use rust_decimal::Decimal;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -25,7 +25,6 @@ struct Bucket {
     bucket_date: NaiveDate,
     quantity: Decimal,
     conversion_rate: Option<Decimal>,
-    back_days: i32,
 }
 
 pub(super) async fn load(
@@ -43,8 +42,7 @@ pub(super) async fn load(
     // so even a very large lookback cannot overflow a calendar date.
     let rows = sqlx::query_as::<_, Bucket>(
         "SELECT f.id, f.item_id, f.site_location_id, i.number AS item_number,
-                l.number AS site_number, f.bucket_date, f.quantity, u.conversion_rate,
-                coalesce(p.forecast_consume_back_days, 0) AS back_days
+                l.number AS site_number, f.bucket_date, f.quantity, u.conversion_rate
          FROM demand_forecast f
          JOIN item i ON i.id = f.item_id
          JOIN location l ON l.id = f.site_location_id
@@ -66,14 +64,9 @@ pub(super) async fn load(
     .bind(&source_ids)
     .fetch_all(db)
     .await?;
-    let mut lookback = BTreeMap::new();
+    let mut buckets = Vec::with_capacity(rows.len());
     for row in rows {
         let node = node(row.item_id, row.site_location_id, common_pool);
-        if row.bucket_date <= snapshot.calc_horizon_date {
-            lookback.insert(node.clone(), row.back_days);
-        }
-        let outside =
-            (row.bucket_date - snapshot.calc_horizon_date).num_days() > i64::from(row.back_days);
         let demand = DemandOccurrence {
             durable_key: format!(
                 "forecast:{}\0{}\0{}\0{}",
@@ -95,20 +88,17 @@ pub(super) async fn load(
         if row.bucket_date > snapshot.calc_horizon_date && !source_ids.is_empty() {
             candidates.push(demand.clone());
         }
-        if !outside {
-            snapshot.demands.push(demand);
-        }
+        buckets.push(demand);
     }
     // Reservations have already been withheld for these later sales.
-    snapshot
-        .demands
-        .extend(future_demands.into_iter().filter(|d| {
-            matches!(
-                d.demand,
-                DemandRef::SalesOrderLine(_) | DemandRef::SalesOrderLineRelease(_)
-            ) && lookback.get(&d.node).is_some_and(|&back| {
-                (d.need_date - snapshot.calc_horizon_date).num_days() <= i64::from(back)
-            })
-        }));
+    let sales = future_demands.into_iter().filter(|d| {
+        matches!(
+            d.demand,
+            DemandRef::SalesOrderLine(_) | DemandRef::SalesOrderLineRelease(_)
+        )
+    });
+    let horizon = snapshot.calc_horizon_date;
+    let rows = window::within(sales, buckets, &snapshot.policies, horizon);
+    snapshot.demands.extend(rows);
     Ok(())
 }

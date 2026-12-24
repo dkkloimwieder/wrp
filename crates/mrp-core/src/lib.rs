@@ -19,6 +19,7 @@ mod error;
 )]
 pub mod fixture;
 pub mod graph;
+pub mod horizon;
 mod ids;
 pub mod lot_sizing;
 mod net;
@@ -30,6 +31,7 @@ pub mod schedule;
 mod snapshot;
 mod sourcing;
 mod validate;
+pub mod window;
 
 #[doc(inline)]
 pub use calendar::Calendar;

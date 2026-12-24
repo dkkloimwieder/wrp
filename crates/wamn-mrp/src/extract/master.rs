@@ -343,11 +343,13 @@ pub(super) async fn load_routes(
     mut editing: Option<&mut super::catalog::Faults>,
 ) -> Result<Vec<Uuid>, Error> {
     let start = snapshot.snapshot_date;
+    // The caller can ask for a longer range than the routes need.
+    let read_through = snapshot.calc_horizon_date;
     let mut pending = sources(db, timezone).await?;
     if let Some(days) = combine_days {
         pool_made_items(&mut snapshot.policies, &pending, days);
     }
-    let gaps = horizon::gaps(snapshot, &pending);
+    let gaps = mrp_core::horizon::gaps(snapshot, &pending);
     let mut unresolved = Vec::new();
     let mut by_source = BTreeMap::new();
     let mut loaded = BTreeSet::new();
@@ -355,11 +357,7 @@ pub(super) async fn load_routes(
     loop {
         let end = snapshot.calc_horizon_date;
         let entering: Vec<_> = pending
-            .extract_if(.., |s| {
-                s.active
-                    && s.effective_date.is_none_or(|d| d <= end)
-                    && s.expiration_date.is_none_or(|d| d >= start)
-            })
+            .extract_if(.., |s| mrp_core::horizon::enters(s, start, end))
             .collect();
         if entering.is_empty() {
             break;
@@ -397,7 +395,8 @@ pub(super) async fn load_routes(
             load_components(db, &mut revisions, editing.is_some()).await?;
             snapshot.boms.extend(revisions.into_values());
         }
-        snapshot.calc_horizon_date = horizon::calculate(snapshot, &gaps, editing.as_deref_mut())?;
+        let end = horizon::calculate(snapshot, &gaps, editing.as_deref_mut())?;
+        snapshot.calc_horizon_date = end.max(read_through);
     }
     snapshot.sources.extend(unresolved);
     snapshot.sources.extend(pending);

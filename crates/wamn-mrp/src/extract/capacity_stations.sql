@@ -2,7 +2,7 @@
 -- direct resource allow one station with the work center's own calendars.
 WITH stations AS (
     SELECT w.id AS work_center_id, w.number, NOT w.plan_capacity AS unlimited,
-           coalesce(w.capacity_limit_pct, s.capacity_limit_pct) AS limit_pct,
+           coalesce(w.capacity_limit_pct, $6::numeric, s.capacity_limit_pct) AS limit_pct,
            CASE WHEN r.active THEN r.id END AS resource_id,
            CASE WHEN r.active THEN ARRAY[r.shift_calendar_id]
                 WHEN g.id IS NULL AND r.id IS NULL THEN ARRAY(
