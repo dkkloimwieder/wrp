@@ -1,0 +1,212 @@
+//! Statistics over the trials and the comparison with the first policy.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use rust_decimal::Decimal;
+use serde::Serialize;
+
+use crate::result::{
+    PolicyTrials, TRIAL_VALUES, TrialValues, ValueInfo, WORK_CENTER_VALUES, WorkCenterHours,
+    round_stored,
+};
+use mrp_core::ExtKey;
+
+/// The report of one policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PolicyReport {
+    /// The policy name.
+    pub name: String,
+    /// One statistic for each name in [TRIAL_VALUES].
+    pub values: BTreeMap<&'static str, Statistic>,
+    /// One entry for each work center, in the order of the IDs.
+    pub work_centers: Vec<WorkCenterReport>,
+    /// Absent for the first policy and for a run with one trial.
+    pub compared_with_first: Option<Comparison>,
+}
+
+/// The statistics of one work center under one policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkCenterReport {
+    /// The work center.
+    pub work_center_id: ExtKey,
+    /// One statistic for each name in [WORK_CENTER_VALUES].
+    #[serde(flatten)]
+    pub values: BTreeMap<&'static str, Statistic>,
+}
+
+/// One value over all trials of a policy.
+///
+/// A value can be absent in a trial. An example is the average of the days
+/// late if no line was shipped late.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum Statistic {
+    /// The run has one trial.
+    Single {
+        /// The value of the trial, absent if the trial has none.
+        value: Option<Decimal>,
+    },
+    /// The run has several trials.
+    ///
+    /// Only trials with the value count. All four numbers are absent if no
+    /// trial has it.
+    Several {
+        /// The mean, rounded to six places.
+        mean: Option<Decimal>,
+        /// The value at 10 percent by nearest rank.
+        p10: Option<Decimal>,
+        /// The value at 50 percent by nearest rank.
+        p50: Option<Decimal>,
+        /// The value at 90 percent by nearest rank.
+        p90: Option<Decimal>,
+        /// The number of trials with the value.
+        trials_with_value: usize,
+    },
+}
+
+/// In how many trials a policy was better than the first policy.
+///
+/// Each trial is compared with the same trial of the first policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Comparison {
+    /// Fewer missed lines are better.
+    pub missed_lines: Outcomes,
+    /// A lower average stock value is better.
+    pub stock_value: Outcomes,
+    /// Fewer setup hours are better.
+    pub setup_hours: Outcomes,
+}
+
+/// Number of trials for each outcome of a comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct Outcomes {
+    /// Trials with a better value than the first policy.
+    pub better: u32,
+    /// Trials with the same value.
+    pub equal: u32,
+    /// Trials with a worse value.
+    pub worse: u32,
+}
+
+/// Calculates the report of all policies in their order.
+///
+/// All values are first rounded to six places. The report of a result is
+/// therefore equal to the report of the stored rows of that result.
+///
+/// # Panics
+///
+/// Panics if the policies do not have the same number of trials, at least
+/// one. [crate::result::validate_trials] refuses such a result.
+#[must_use]
+pub fn report(policies: &[PolicyTrials]) -> Vec<PolicyReport> {
+    let Some(first) = policies.first() else {
+        return Vec::new();
+    };
+    let count = first.trials.len();
+    assert!(count > 0, "a policy without trials has no report");
+    policies
+        .iter()
+        .enumerate()
+        .map(|(index, policy)| {
+            assert_eq!(
+                policy.trials.len(),
+                count,
+                "policy {:?} has another number of trials",
+                policy.name
+            );
+            PolicyReport {
+                name: policy.name.clone(),
+                values: statistics(TRIAL_VALUES, &policy.trials.iter().collect::<Vec<_>>()),
+                work_centers: work_centers(&policy.trials),
+                compared_with_first: (index > 0 && count > 1)
+                    .then(|| compare(&first.trials, &policy.trials)),
+            }
+        })
+        .collect()
+}
+
+fn work_centers(trials: &[TrialValues]) -> Vec<WorkCenterReport> {
+    let mut entries: BTreeMap<&ExtKey, Vec<&WorkCenterHours>> = BTreeMap::new();
+    for hours in trials.iter().flat_map(|trial| &trial.work_centers) {
+        entries
+            .entry(&hours.work_center_id)
+            .or_default()
+            .push(hours);
+    }
+    entries
+        .into_iter()
+        .map(|(id, hours)| WorkCenterReport {
+            work_center_id: id.clone(),
+            values: statistics(WORK_CENTER_VALUES, &hours),
+        })
+        .collect()
+}
+
+// Takes one entry for each trial.
+fn statistics<T>(infos: &[ValueInfo<T>], entries: &[&T]) -> BTreeMap<&'static str, Statistic> {
+    infos
+        .iter()
+        .map(|info| {
+            let mut values: Vec<_> = entries
+                .iter()
+                .filter_map(|entry| info.read(entry))
+                .collect();
+            values.sort_unstable();
+            let statistic = if entries.len() == 1 {
+                Statistic::Single {
+                    value: values.first().copied(),
+                }
+            } else {
+                let rank = |percent| (!values.is_empty()).then(|| nearest_rank(&values, percent));
+                Statistic::Several {
+                    mean: mean(&values),
+                    p10: rank(10),
+                    p50: rank(50),
+                    p90: rank(90),
+                    trials_with_value: values.len(),
+                }
+            };
+            (info.name, statistic)
+        })
+        .collect()
+}
+
+fn mean(values: &[Decimal]) -> Option<Decimal> {
+    let sum: Decimal = values.iter().sum();
+    sum.checked_div(values.len().into()).map(round_stored)
+}
+
+/// Takes the value with the number ceil(percent * n / 100) of n sorted values.
+///
+/// # Panics
+///
+/// Panics if there is no value or if the percent value is not from 1 to 100.
+#[must_use]
+pub fn nearest_rank(sorted: &[Decimal], percent: usize) -> Decimal {
+    assert!(
+        !sorted.is_empty() && (1..=100).contains(&percent),
+        "a nearest rank needs a value and a percent value from 1 to 100"
+    );
+    sorted[(percent * sorted.len()).div_ceil(100) - 1]
+}
+
+fn compare(first: &[TrialValues], policy: &[TrialValues]) -> Comparison {
+    let count = |value: fn(&TrialValues) -> Decimal| {
+        let mut outcomes = Outcomes::default();
+        for (base, trial) in first.iter().zip(policy) {
+            let counter = match value(trial).cmp(&value(base)) {
+                Ordering::Less => &mut outcomes.better,
+                Ordering::Equal => &mut outcomes.equal,
+                Ordering::Greater => &mut outcomes.worse,
+            };
+            *counter += 1;
+        }
+        outcomes
+    };
+    Comparison {
+        missed_lines: count(|trial| trial.missed_lines().into()),
+        stock_value: count(|trial| round_stored(trial.stock_value_avg)),
+        setup_hours: count(|trial| round_stored(trial.setup_hours)),
+    }
+}

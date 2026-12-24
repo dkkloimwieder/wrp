@@ -24,6 +24,8 @@ pub mod world;
 
 pub mod events;
 pub mod random;
+pub mod report;
+pub mod result;
 
 #[doc(inline)]
 pub use error::SimError;

@@ -19,7 +19,7 @@ serde_json.workspace = true
 sim-core.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
 uuid.workspace = true
 wamn-mrp.workspace = true
 wamn-sched.workspace = true

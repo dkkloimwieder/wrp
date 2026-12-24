@@ -1,0 +1,371 @@
+//! Report values that were calculated by hand.
+
+use std::collections::BTreeMap;
+
+use mrp_core::ExtKey;
+use rust_decimal::Decimal;
+use serde_json::json;
+use sim_core::report::{Outcomes, Statistic, nearest_rank, report};
+use sim_core::result::{
+    ItemCost, PolicyTrials, SimulationResult, TRIAL_VALUES, TrialValues, Unit, ValueType, run_cost,
+    validate, work_center_hours,
+};
+
+#[expect(clippy::unwrap_used, reason = "The texts are constants of the tests.")]
+fn d(text: &str) -> Decimal {
+    text.parse().unwrap()
+}
+
+fn policy(name: &str, trials: Vec<TrialValues>) -> PolicyTrials {
+    PolicyTrials {
+        name: name.into(),
+        trials,
+    }
+}
+
+/// Lines on time, late and not shipped. Each late line is 2 days late and each open line 4 days old.
+fn lines(on_time: u32, late: u32, not_shipped: u32) -> TrialValues {
+    TrialValues {
+        lines_due: on_time + late + not_shipped,
+        lines_on_time: on_time,
+        lines_late: late,
+        lines_not_shipped: not_shipped,
+        average_days_late: (late > 0).then(|| d("2")),
+        max_days_late: (late > 0).then_some(2),
+        average_age_not_shipped: (not_shipped > 0).then(|| d("4")),
+        ..TrialValues::default()
+    }
+}
+
+fn several(values: [&str; 4], trials_with_value: usize) -> Statistic {
+    let [mean, p10, p50, p90] = values.map(|value| Some(d(value)));
+    Statistic::Several {
+        mean,
+        p10,
+        p50,
+        p90,
+        trials_with_value,
+    }
+}
+
+fn result(policies: Vec<PolicyTrials>, item_costs: Vec<ItemCost>) -> SimulationResult {
+    SimulationResult {
+        policies,
+        item_costs,
+    }
+}
+
+fn item(policy_number: u32) -> ItemCost {
+    ItemCost {
+        policy_number,
+        item_id: ExtKey("item".into()),
+        site_location_id: ExtKey("site".into()),
+        units: d("4"),
+        standard_cost: d("10"),
+        run_cost: Some(d("11")),
+        cause_lot_size: d("4"),
+        cause_run_time: d("0"),
+        cause_material: d("0"),
+        cause_scrap: d("0"),
+        cause_source: d("0"),
+        cause_parts_cost: d("0"),
+    }
+}
+
+#[test]
+fn nearest_rank_takes_an_existing_value() {
+    let values: Vec<Decimal> = (1..=20).map(Decimal::from).collect();
+    // ceil(0.1 n), ceil(0.5 n) and ceil(0.9 n) by hand.
+    for (n, expected) in [
+        (1, [1, 1, 1]),
+        (2, [1, 1, 2]),
+        (3, [1, 2, 3]),
+        (10, [1, 5, 9]),
+        (11, [2, 6, 10]),
+        (20, [2, 10, 18]),
+    ] {
+        let taken = [10, 50, 90].map(|percent| nearest_rank(&values[..n], percent));
+        assert_eq!(taken, expected.map(Decimal::from), "{n} values");
+    }
+}
+
+#[test]
+fn several_trials_give_mean_and_ranks() {
+    // Sorted: 1, 2, 4. Mean 7 / 3.
+    let trials = ["4", "1", "2"].map(|hours| TrialValues {
+        setup_hours: d(hours),
+        ..lines(5, 0, 0)
+    });
+    let reports = report(&[policy("base", trials.to_vec())]);
+    assert_eq!(
+        reports[0].values["setup_hours"],
+        several(["2.333333", "1", "2", "4"], 3)
+    );
+    assert_eq!(reports[0].values["lines_due"], several(["5"; 4], 3));
+    assert_eq!(reports[0].compared_with_first, None);
+}
+
+// Test 44 of the order.
+#[test]
+fn missed_lines_decide_and_not_late_lines() {
+    // The base ships 90 lines on time and leaves 10 open. The other ships 95 on time and 5 late.
+    let base = lines(90, 0, 10);
+    let other = lines(95, 5, 0);
+    for trial in [&base, &other] {
+        assert_eq!(
+            trial.lines_on_time + trial.lines_late + trial.lines_not_shipped,
+            trial.lines_due
+        );
+    }
+    let reports = report(&[
+        policy("base", vec![base.clone(), base]),
+        policy("other", vec![other.clone(), other]),
+    ]);
+    assert_eq!(reports[0].values["missed_lines"], several(["10"; 4], 2));
+    assert_eq!(reports[1].values["missed_lines"], several(["5"; 4], 2));
+    let compared = reports[1].compared_with_first.unwrap();
+    assert_eq!(
+        compared.missed_lines,
+        Outcomes {
+            better: 2,
+            equal: 0,
+            worse: 0
+        }
+    );
+}
+
+#[test]
+fn comparison_uses_the_same_trial_of_both_policies() {
+    let trial = |stock: &str, setup: &str| TrialValues {
+        stock_value_avg: d(stock),
+        setup_hours: d(setup),
+        ..lines(1, 0, 0)
+    };
+    // The two sets of stock values are equal, but each trial differs.
+    let reports = report(&[
+        policy(
+            "base",
+            vec![trial("1", "5"), trial("2", "5"), trial("3", "5")],
+        ),
+        policy(
+            "other",
+            vec![trial("2", "6"), trial("3", "6"), trial("1", "4.0000001")],
+        ),
+        policy(
+            "same",
+            vec![trial("1", "5.0000004"), trial("2", "5"), trial("3", "5")],
+        ),
+    ]);
+    assert_eq!(reports[0].compared_with_first, None);
+    let other = reports[1].compared_with_first.unwrap();
+    let outcomes = |better, equal, worse| Outcomes {
+        better,
+        equal,
+        worse,
+    };
+    assert_eq!(other.missed_lines, outcomes(0, 3, 0));
+    assert_eq!(other.stock_value, outcomes(1, 0, 2));
+    assert_eq!(other.setup_hours, outcomes(1, 0, 2));
+    // A difference that the stored values do not have is no difference.
+    let same = reports[2].compared_with_first.unwrap();
+    assert_eq!(same.setup_hours, outcomes(0, 3, 0));
+}
+
+#[test]
+fn one_trial_gives_only_values() {
+    let reports = report(&[
+        policy("base", vec![lines(3, 0, 1)]),
+        policy("other", vec![lines(4, 0, 0)]),
+    ]);
+    assert_eq!(
+        reports[1].values["lines_on_time"],
+        Statistic::Single {
+            value: Some(d("4"))
+        }
+    );
+    assert_eq!(reports[1].compared_with_first, None);
+    let shown = serde_json::to_value(&reports[0]).unwrap();
+    assert_eq!(shown["values"]["missed_lines"], json!({"value": "1"}));
+    assert_eq!(shown["values"]["average_days_late"], json!({"value": null}));
+}
+
+#[test]
+fn trials_without_a_value_do_not_count() {
+    // Only trial 2 has a late line. No trial has an open line.
+    let reports = report(&[policy(
+        "base",
+        vec![lines(4, 0, 0), lines(3, 1, 0), lines(4, 0, 0)],
+    )]);
+    assert_eq!(reports[0].values["average_days_late"], several(["2"; 4], 1));
+    let shown = serde_json::to_value(reports[0].values["average_age_not_shipped"]).unwrap();
+    assert_eq!(
+        shown,
+        json!({"mean": null, "p10": null, "p50": null, "p90": null, "trials_with_value": 0})
+    );
+}
+
+#[test]
+fn each_work_center_has_its_own_statistics() {
+    let trial = |press: &str, saw: &str| TrialValues {
+        work_centers: [("saw", saw, "0"), ("press", press, "50")]
+            .map(|(id, setup, open)| {
+                work_center_hours(ExtKey(id.into()), d(setup), d("1"), d("0"), d(open))
+            })
+            .to_vec(),
+        ..lines(1, 0, 0)
+    };
+    let reports = report(&[policy("base", vec![trial("4", "0"), trial("9", "0")])]);
+    assert_eq!(reports[0].work_centers.len(), 2);
+    let (press, saw) = (&reports[0].work_centers[0], &reports[0].work_centers[1]);
+    assert_eq!(press.work_center_id.0, "press");
+    // Loads 5 / 50 and 10 / 50.
+    assert_eq!(
+        press.values["load_pct"],
+        several(["15", "10", "10", "20"], 2)
+    );
+    assert_eq!(
+        press.values["setup_hours"],
+        several(["6.5", "4", "4", "9"], 2)
+    );
+    let shown = serde_json::to_value(saw).unwrap();
+    assert_eq!(shown["work_center_id"], "saw");
+    assert_eq!(shown["load_pct"]["mean"], json!(null));
+    assert_eq!(shown["run_hours"]["mean"], "1");
+}
+
+#[test]
+fn each_value_has_a_type_and_a_unit() {
+    let shown = serde_json::to_value(TRIAL_VALUES).unwrap();
+    assert_eq!(
+        shown[0],
+        json!({"name": "lines_due", "value_type": "integer", "unit": "lines"})
+    );
+    let info = |name: &str| {
+        let info = TRIAL_VALUES.iter().find(|info| info.name == name).unwrap();
+        (info.value_type, info.unit)
+    };
+    assert_eq!(info("max_days_late"), (ValueType::Integer, Unit::Days));
+    assert_eq!(info("average_days_late"), (ValueType::Decimal, Unit::Days));
+    assert_eq!(info("loss_value"), (ValueType::Decimal, Unit::Money));
+    assert_eq!(info("stop_hours"), (ValueType::Decimal, Unit::Hours));
+}
+
+#[test]
+fn each_name_reads_its_own_field() {
+    // Each field has another number, in falling order of the names.
+    let mut fields = serde_json::to_value(lines(1, 1, 1)).unwrap();
+    let fields = fields.as_object_mut().unwrap();
+    assert!(fields.remove("work_centers").is_some());
+    let mut expected = BTreeMap::new();
+    for (index, (name, value)) in fields.iter_mut().enumerate() {
+        let number = 100 - index;
+        *value = if value.is_number() {
+            json!(number)
+        } else {
+            json!(number.to_string())
+        };
+        expected.insert(name.clone(), Decimal::from(number));
+    }
+    // lines_due, lines_late, lines_not_shipped and lines_on_time follow each other.
+    expected.insert("missed_lines".into(), d("3"));
+    let mut complete = json!(fields);
+    complete["work_centers"] = json!([]);
+    let trial: TrialValues = serde_json::from_value(complete).unwrap();
+    let read: BTreeMap<_, _> = TRIAL_VALUES
+        .iter()
+        .map(|info| (info.name.to_owned(), info.read(&trial).unwrap()))
+        .collect();
+    assert_eq!(read, expected);
+    assert_eq!(TRIAL_VALUES.len(), expected.len());
+}
+
+#[test]
+fn load_is_setup_and_run_against_open_hours() {
+    let id = ExtKey("press".into());
+    // (10 + 65) / 120 = 62.5 percent. The 7 stop hours do not count.
+    let hours = work_center_hours(id.clone(), d("10"), d("65"), d("7"), d("120"));
+    assert_eq!(hours.load_pct, Some(d("62.5")));
+    let closed = work_center_hours(id, d("0"), d("0"), d("0"), d("0"));
+    assert_eq!(closed.load_pct, None);
+}
+
+#[test]
+fn run_cost_includes_losses_and_needs_units() {
+    // A good job costs 90 and a job without good units 10. 100 / 8 units = 12.5.
+    assert_eq!(run_cost(d("90") + d("10"), d("8")), Some(d("12.5")));
+    assert_eq!(run_cost(d("10"), d("0")), None);
+    assert_eq!(run_cost(d("10"), d("0.0000004")), None);
+}
+
+#[test]
+fn faults_name_the_policy_and_the_trial() {
+    let good = lines(4, 1, 1);
+    let valid = result(vec![policy("base", vec![good.clone()])], vec![item(1)]);
+    validate(&valid).unwrap();
+
+    let fault = |policies, items, expected: &str| {
+        let error = validate(&result(policies, items)).unwrap_err();
+        assert!(error.is_invalid_result());
+        assert!(error.to_string().contains(expected), "{error}");
+    };
+    let one = |trial: TrialValues| vec![policy("base", vec![good.clone(), trial])];
+    fault(vec![], vec![], "no policy");
+    fault(vec![policy(" ", vec![good.clone()])], vec![], "no name");
+    fault(vec![policy("base", vec![])], vec![], "no trial");
+    let twin = policy("base", vec![good.clone()]);
+    fault(vec![twin.clone(), twin.clone()], vec![], "twice");
+    fault(
+        vec![twin.clone(), policy("other", vec![good.clone(); 2])],
+        vec![],
+        "\"other\" has 2 trials",
+    );
+    fault(
+        one(TrialValues {
+            lines_due: 7,
+            ..good.clone()
+        }),
+        vec![],
+        "policy \"base\", trial 2: 4 on time, 1 late and 1 not shipped",
+    );
+    fault(
+        one(TrialValues {
+            max_days_late: None,
+            ..good.clone()
+        }),
+        vec![],
+        "max_days_late",
+    );
+    fault(
+        one(TrialValues {
+            loss_value: d("999999999999999999.9999995"),
+            ..good.clone()
+        }),
+        vec![],
+        "loss_value",
+    );
+    let press = work_center_hours(ExtKey("press".into()), d("1"), d("1"), d("0"), d("8"));
+    fault(
+        one(TrialValues {
+            work_centers: vec![press.clone()],
+            ..good.clone()
+        }),
+        vec![],
+        "trial 2: the work centers differ",
+    );
+    fault(
+        one(TrialValues {
+            work_centers: vec![press.clone(), press],
+            ..good.clone()
+        }),
+        vec![],
+        "a work center occurs twice",
+    );
+    fault(vec![twin.clone()], vec![item(2)], "unknown policy number");
+    fault(vec![twin.clone()], vec![item(0)], "unknown policy number");
+    fault(vec![twin.clone()], vec![item(1), item(1)], "twice");
+    let no_units = ItemCost {
+        units: d("0"),
+        ..item(1)
+    };
+    fault(vec![twin], vec![no_units], "run cost");
+}

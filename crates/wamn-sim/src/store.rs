@@ -1,0 +1,440 @@
+//! Result rows of a simulation and the reads of stored runs.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+use serde::Serialize;
+use serde_json::{Map, Value};
+use sim_core::result::{
+    ItemCost, PolicyTrials, SimulationResult, TrialValues, WorkCenterHours, validate,
+    validate_trials,
+};
+use sqlx::postgres::PgRow;
+use sqlx::{PgConnection, PgPool, Row};
+use uuid::Uuid;
+
+use crate::{Error, error};
+
+// These limit the size of one JSON parameter. A trial has an entry for each
+// work center. A run can have more than 100,000 item costs.
+const TRIALS_PER_INSERT: usize = 100;
+const ITEMS_PER_INSERT: usize = 5_000;
+
+const READ_ONLY: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
+
+const RUN_COLUMNS: &str = "id, engine_version, settings::text AS settings, status, trials_total,
+    trials_done, replans_total, replans_done, started_at, heartbeat_at, completed_at, error_message";
+
+/// The state of a stored run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+pub enum RunStatus {
+    /// The calculation runs, or its service stopped and no other run started since.
+    Running,
+    /// All results are stored.
+    Completed,
+    /// The run ended without results.
+    Failed,
+}
+
+/// One row of `sim_run`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunRecord {
+    /// The ID of the run.
+    pub id: Uuid,
+    /// The version of the program that ran the simulation.
+    pub engine_version: String,
+    /// The complete settings from the start of the run.
+    pub settings: Value,
+    /// The state of the run.
+    pub status: RunStatus,
+    /// Number of pairs of policy and trial.
+    pub trials_total: u32,
+    /// Number of finished pairs.
+    pub trials_done: u32,
+    /// Number of replans of all pairs.
+    pub replans_total: u32,
+    /// Number of finished replans.
+    pub replans_done: u32,
+    /// The start of the run.
+    pub started_at: DateTime<Utc>,
+    /// The last sign of life, about every two seconds while the run is alive.
+    pub heartbeat_at: DateTime<Utc>,
+    /// The end of the run, absent while it runs.
+    pub completed_at: Option<DateTime<Utc>>,
+    /// The reason of a failed run.
+    pub error_message: Option<String>,
+}
+
+/// A stored run with the values of each policy and trial.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredRun {
+    /// The row of the run.
+    pub record: RunRecord,
+    /// The values in the order of the policies, absent until the run is completed.
+    pub policies: Option<Vec<PolicyTrials>>,
+}
+
+impl RunRecord {
+    /// Returns the note of the settings.
+    #[must_use]
+    pub fn note(&self) -> Option<&str> {
+        self.settings.get("note")?.as_str()
+    }
+
+    /// Returns the seed of the settings.
+    #[must_use]
+    pub fn seed(&self) -> Option<u64> {
+        self.settings.get("seed")?.as_u64()
+    }
+
+    /// Returns the policy names of the settings in their order.
+    #[must_use]
+    pub fn policy_names(&self) -> Vec<&str> {
+        policy_names(&self.settings)
+    }
+
+    /// Returns for each policy the settings that differ from the first policy.
+    ///
+    /// The name is not a difference, and "90.0" and "90" are the same decimal. The entry of the first policy is empty.
+    /// The stored settings must have all values, because a default that is not
+    /// stored has the value null here.
+    #[must_use]
+    pub fn policy_changes(&self) -> Vec<BTreeMap<&str, &Value>> {
+        let Some(first) = policies(&self.settings).next() else {
+            return Vec::new();
+        };
+        policies(&self.settings)
+            .map(|policy| {
+                let names = first.keys().chain(policy.keys()).map(String::as_str);
+                names
+                    .filter(|name| {
+                        *name != "name" && !same_value(policy.get(*name), first.get(*name))
+                    })
+                    .map(|name| (name, policy.get(name).unwrap_or(&Value::Null)))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Returns the names of the settings that are not the same in all policies.
+    #[must_use]
+    pub fn varied(&self) -> BTreeSet<&str> {
+        let changes = self.policy_changes();
+        changes
+            .iter()
+            .flat_map(|policy| policy.keys().copied())
+            .collect()
+    }
+}
+
+pub(crate) fn policy_names(settings: &Value) -> Vec<&str> {
+    policies(settings)
+        .filter_map(|policy| policy.get("name")?.as_str())
+        .collect()
+}
+
+fn policies(settings: &Value) -> impl Iterator<Item = &Map<String, Value>> {
+    let policies = settings.get("policies").and_then(Value::as_array);
+    policies.into_iter().flatten().filter_map(Value::as_object)
+}
+
+// A decimal is stored as a text that keeps its decimal places.
+fn same_value(one: Option<&Value>, other: Option<&Value>) -> bool {
+    let decimal = |value: Option<&Value>| value?.as_str()?.parse::<Decimal>().ok();
+    match (decimal(one), decimal(other)) {
+        (Some(one), Some(other)) => one == other,
+        _ => one == other,
+    }
+}
+
+/// Which runs [list_runs] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListOptions {
+    /// Only runs in this state, or all runs.
+    pub status: Option<RunStatus>,
+    /// Sorts by the start of the run, the newest or the oldest first.
+    pub newest_first: bool,
+    /// Highest number of runs in the answer.
+    pub limit: u32,
+    /// Number of runs to skip.
+    pub offset: u32,
+}
+
+/// One page of runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunList {
+    /// Number of runs that match the state, on all pages.
+    pub total: u64,
+    /// The runs of this page.
+    pub runs: Vec<RunRecord>,
+}
+
+/// Reads one page of runs, sorted by their start.
+///
+/// # Errors
+///
+/// Returns an error for a database failure.
+pub async fn list_runs(pool: &PgPool, options: &ListOptions) -> Result<RunList, Error> {
+    // The total and the page must come from the same state of the database.
+    let mut tx = pool.begin_with(READ_ONLY).await?;
+    let total: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM sim_run WHERE $1::text IS NULL OR status = $1")
+            .bind(options.status)
+            .fetch_one(&mut *tx)
+            .await?;
+    let direction = if options.newest_first { "DESC" } else { "ASC" };
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {RUN_COLUMNS} FROM sim_run WHERE $1::text IS NULL OR status = $1
+         ORDER BY started_at {direction}, id {direction} LIMIT $2 OFFSET $3"
+    )))
+    .bind(options.status)
+    .bind(i64::from(options.limit))
+    .bind(i64::from(options.offset))
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(RunList {
+        total: u64::try_from(total).map_err(decode)?,
+        runs: rows.iter().map(run_record).collect::<sqlx::Result<_>>()?,
+    })
+}
+
+/// Reads one run with the values of its trials.
+///
+/// The item costs are not part of the answer, because a run can have many.
+/// Read them from `sim_item_cost`.
+///
+/// # Errors
+///
+/// Returns [an unknown run](Error::is_unknown_run) if there is no such run,
+/// or an error for a database failure.
+pub async fn read_run(pool: &PgPool, id: Uuid) -> Result<StoredRun, Error> {
+    // The status and the rows must come from the same state of the database.
+    let mut tx = pool.begin_with(READ_ONLY).await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {RUN_COLUMNS} FROM sim_run WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| error::unknown_run(id))?;
+    let record = run_record(&row)?;
+    let policies = if record.status == RunStatus::Completed {
+        let rows = sqlx::query(
+            "SELECT *, work_centers::text AS work_center_text FROM sim_result
+             WHERE sim_run_id = $1 ORDER BY policy_number, trial",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        Some(policy_trials(&rows)?)
+    } else {
+        None
+    };
+    tx.commit().await?;
+    Ok(StoredRun { record, policies })
+}
+
+fn run_record(row: &PgRow) -> sqlx::Result<RunRecord> {
+    let settings: String = row.try_get("settings")?;
+    Ok(RunRecord {
+        id: row.try_get("id")?,
+        engine_version: row.try_get("engine_version")?,
+        settings: serde_json::from_str(&settings).map_err(decode)?,
+        status: row.try_get("status")?,
+        trials_total: count(row, "trials_total")?,
+        trials_done: count(row, "trials_done")?,
+        replans_total: count(row, "replans_total")?,
+        replans_done: count(row, "replans_done")?,
+        started_at: row.try_get("started_at")?,
+        heartbeat_at: row.try_get("heartbeat_at")?,
+        completed_at: row.try_get("completed_at")?,
+        error_message: row.try_get("error_message")?,
+    })
+}
+
+fn policy_trials(rows: &[PgRow]) -> Result<Vec<PolicyTrials>, Error> {
+    let mut policies: Vec<PolicyTrials> = Vec::new();
+    let mut last = None;
+    for row in rows {
+        let number: i32 = row.try_get("policy_number")?;
+        if last != Some(number) {
+            last = Some(number);
+            policies.push(PolicyTrials {
+                name: row.try_get("policy_name")?,
+                trials: Vec::new(),
+            });
+        }
+        let trial = trial_values(row)?;
+        if let Some(policy) = policies.last_mut() {
+            policy.trials.push(trial);
+        }
+    }
+    // The report depends on the rules that the stored result had.
+    validate_trials(&policies)?;
+    Ok(policies)
+}
+
+fn trial_values(row: &PgRow) -> sqlx::Result<TrialValues> {
+    let value = |name: &str| row.try_get::<Decimal, _>(name);
+    let work_centers: String = row.try_get("work_center_text")?;
+    let work_centers: Vec<WorkCenterHours> = serde_json::from_str(&work_centers).map_err(decode)?;
+    Ok(TrialValues {
+        lines_due: count(row, "lines_due")?,
+        lines_on_time: count(row, "lines_on_time")?,
+        lines_late: count(row, "lines_late")?,
+        lines_not_shipped: count(row, "lines_not_shipped")?,
+        average_days_late: row.try_get("average_days_late")?,
+        max_days_late: row
+            .try_get::<Option<i32>, _>("max_days_late")?
+            .map(u32::try_from)
+            .transpose()
+            .map_err(decode)?,
+        average_age_not_shipped: row.try_get("average_age_not_shipped")?,
+        purchased_value_avg: value("purchased_value_avg")?,
+        purchased_value_max: value("purchased_value_max")?,
+        assembly_value_avg: value("assembly_value_avg")?,
+        assembly_value_max: value("assembly_value_max")?,
+        finished_value_avg: value("finished_value_avg")?,
+        finished_value_max: value("finished_value_max")?,
+        stock_value_avg: value("stock_value_avg")?,
+        stock_value_max: value("stock_value_max")?,
+        wip_value_avg: value("wip_value_avg")?,
+        wip_value_max: value("wip_value_max")?,
+        transit_value_avg: value("transit_value_avg")?,
+        transit_value_max: value("transit_value_max")?,
+        processing_value_avg: value("processing_value_avg")?,
+        processing_value_max: value("processing_value_max")?,
+        setup_hours: value("setup_hours")?,
+        run_hours: value("run_hours")?,
+        stop_hours: value("stop_hours")?,
+        work_centers,
+        output_standard_cost: value("output_standard_cost")?,
+        job_cost_at_standard: value("job_cost_at_standard")?,
+        cause_lot_size: value("cause_lot_size")?,
+        cause_run_time: value("cause_run_time")?,
+        cause_material: value("cause_material")?,
+        cause_scrap: value("cause_scrap")?,
+        cause_source: value("cause_source")?,
+        cause_source_received: value("cause_source_received")?,
+        loss_value: value("loss_value")?,
+    })
+}
+
+fn count(row: &PgRow, name: &str) -> sqlx::Result<u32> {
+    u32::try_from(row.try_get::<i32, _>(name)?).map_err(decode)
+}
+
+fn decode(source: impl std::error::Error + Send + Sync + 'static) -> sqlx::Error {
+    sqlx::Error::Decode(Box::new(source))
+}
+
+/// Rows of a valid result as JSON documents, ready before the transaction starts.
+pub(crate) struct Rows {
+    trials: Vec<String>,
+    item_costs: Vec<String>,
+}
+
+// The keys of both rows are the column names of their tables.
+#[derive(Serialize)]
+struct TrialRow<'a> {
+    sim_run_id: &'a str,
+    policy_number: usize,
+    policy_name: &'a str,
+    trial: usize,
+    #[serde(flatten)]
+    values: &'a TrialValues,
+}
+
+#[derive(Serialize)]
+struct ItemRow<'a> {
+    sim_run_id: &'a str,
+    policy_name: &'a str,
+    #[serde(flatten)]
+    cost: &'a ItemCost,
+}
+
+pub(crate) fn rows(run_id: Uuid, result: &SimulationResult) -> Result<Rows, Error> {
+    validate(result)?;
+    let sim_run_id = &run_id.to_string();
+    let mut trials = Vec::new();
+    for (index, policy) in result.policies.iter().enumerate() {
+        for (trial, values) in policy.trials.iter().enumerate() {
+            for hours in &values.work_centers {
+                check_id("work_center_id", &hours.work_center_id.0)?;
+            }
+            trials.push(TrialRow {
+                sim_run_id,
+                policy_number: index + 1,
+                policy_name: &policy.name,
+                trial: trial + 1,
+                values,
+            });
+        }
+    }
+    let names: BTreeMap<u32, &str> = (1..)
+        .zip(result.policies.iter().map(|policy| policy.name.as_str()))
+        .collect();
+    let mut item_costs = Vec::new();
+    for cost in &result.item_costs {
+        check_id("item_id", &cost.item_id.0)?;
+        check_id("site_location_id", &cost.site_location_id.0)?;
+        item_costs.push(ItemRow {
+            sim_run_id,
+            // validate refused a number without a policy.
+            policy_name: names[&cost.policy_number],
+            cost,
+        });
+    }
+    Ok(Rows {
+        trials: documents(&trials, TRIALS_PER_INSERT)?,
+        item_costs: documents(&item_costs, ITEMS_PER_INSERT)?,
+    })
+}
+
+fn check_id(name: &'static str, id: &str) -> Result<(), Error> {
+    match Uuid::try_parse(id) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(error::invalid_id(name, id)),
+    }
+}
+
+fn documents(rows: &[impl Serialize], limit: usize) -> Result<Vec<String>, Error> {
+    rows.chunks(limit)
+        .map(serde_json::to_string)
+        .collect::<Result<_, _>>()
+        .map_err(|source| sqlx::Error::Encode(Box::new(source)).into())
+}
+
+impl Rows {
+    /// Inserts all rows. A numeric column rounds half-up to six places.
+    pub(crate) async fn insert(&self, db: &mut PgConnection) -> sqlx::Result<()> {
+        for (sql, documents) in [
+            (
+                "INSERT INTO sim_result
+                 SELECT * FROM jsonb_populate_recordset(NULL::sim_result, $1::text::jsonb)",
+                &self.trials,
+            ),
+            (
+                // cost_difference is a generated column and takes no value.
+                "INSERT INTO sim_item_cost
+                     (sim_run_id, policy_number, policy_name, item_id, site_location_id, units,
+                      standard_cost, run_cost, cause_lot_size, cause_run_time, cause_material,
+                      cause_scrap, cause_source, cause_parts_cost)
+                 SELECT sim_run_id, policy_number, policy_name, item_id, site_location_id, units,
+                        standard_cost, run_cost, cause_lot_size, cause_run_time, cause_material,
+                        cause_scrap, cause_source, cause_parts_cost
+                 FROM jsonb_populate_recordset(NULL::sim_item_cost, $1::text::jsonb)",
+                &self.item_costs,
+            ),
+        ] {
+            for document in documents {
+                sqlx::query(sql).bind(document).execute(&mut *db).await?;
+            }
+        }
+        Ok(())
+    }
+}
