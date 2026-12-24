@@ -3,6 +3,8 @@ mod common;
 mod fixture;
 #[path = "read/summary.rs"]
 mod summary;
+#[path = "read/summary_transfers.rs"]
+mod summary_transfers;
 
 use std::collections::BTreeSet;
 

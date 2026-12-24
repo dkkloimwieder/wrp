@@ -122,8 +122,8 @@ The repository separates planning, database access, and migrations.
 - `migrations/0007_capacity_buffer.sql` adds `capacity_buffer_days` and `max_plan_rows` to `system_setting`.
 - `migrations/0008_max_days_early.sql` adds `max_days_early` to `sched_run`.
 - `migrations/0009_material_scope.sql` adds `material_scope` to `sched_run`.
-- `migrations/0014_simulation.sql` creates `sim_run`, `sim_result` and `sim_item_cost` for the runs and results of the factory simulation.
 - `migrations/0010_sched_transfer.sql` creates `sched_transfer` and adds `sched_transfer_id` to `sched_exception_message`.
+- `migrations/0014_simulation.sql` creates `sim_run`, `sim_result` and `sim_item_cost` for the runs and results of the factory simulation.
 
 ### Scheduling milestone 3
 

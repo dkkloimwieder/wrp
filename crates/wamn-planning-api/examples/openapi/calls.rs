@@ -147,12 +147,20 @@ fn scheduling_summary() -> Value {
         "average_days_late":{"type":["number","null"],"description":"Mean of the rounded delays of late orders only. Null if none are late."},
         "max_days_late":{"type":["integer","null"],"description":"Largest rounded delay of a late order. Null if none are late."}
     }));
+    let transfers = complete(json!({
+        "total":{"type":"integer","description":"All transfers in the scheduling run. Zero without a linked MRP run."},
+        "unscheduled":{"type":"integer","description":"Transfers without a dispatch and an arrival, including those with invalid data."},
+        "late":{"type":"integer","description":"Transfers that arrive after their due time. Goods processing does not count."},
+        "average_days_late":{"type":["number","null"],"description":"Mean of the rounded delays of late transfers only. Null if none are late."},
+        "max_days_late":{"type":["integer","null"],"description":"Largest rounded delay of a late transfer. Null if none are late."}
+    }));
     let lines = nullable(complete(json!({
         "total":{"type":"integer","description":"Distinct sales lines with requirements in the linked MRP run, including purchases and uncovered lines."},
         "made":{"type":"integer","description":"Lines pegged directly to at least one work order or firm or planned make order."},
-        "evaluated":{"type":"integer","description":"Made lines for which every directly pegged production order is fully scheduled."},
-        "unscheduled":{"type":"integer","description":"Made lines with at least one directly pegged production order missing from the schedule or not fully scheduled."},
-        "late":{"type":"integer","description":"Count an evaluated line if direct production ends after local midnight on the day after the line or release need date."},
+        "transferred":{"type":"integer","description":"Lines pegged directly to at least one transfer in the schedule. This covers transfer order lines and firm and planned transfers. A transfer that was fully dispatched or closed before the scheduling run is not in the schedule and does not count. A line with production and transfers counts in both made and transferred."},
+        "evaluated":{"type":"integer","description":"Made or transferred lines for which every directly pegged production order and every directly pegged transfer in the schedule is fully scheduled."},
+        "unscheduled":{"type":"integer","description":"Made or transferred lines with at least one directly pegged production order that is missing from the schedule or not fully scheduled, or at least one directly pegged transfer that the schedule contains but cannot place. This includes a transfer without a known end of goods processing."},
+        "late":{"type":"integer","description":"Count an evaluated line if direct production ends or transferred goods become usable after local midnight on the day after the line or release need date."},
         "average_days_late":{"type":["number","null"],"description":"Mean of the rounded delays of late evaluated lines only. Null if none are late."},
         "max_days_late":{"type":["integer","null"],"description":"Largest rounded delay of a late evaluated line. Null if none are late."}
     })));
@@ -162,10 +170,10 @@ fn scheduling_summary() -> Value {
         "plan_capacity":{"type":["boolean","null"],"description":"Whether the linked MRP run planned by capacity, or null if there is no linked run."},
         "material_scope":{"type":"string","enum":["operation","order"],"description":"The material scope of the selected schedule."},
         "max_days_early":{"type":"integer","minimum":-1,"maximum":2147483647,"description":"The number of calendar days the selected schedule allows before the MRP release date. A value of -1 removes the release date limit."},
-        "orders":orders, "sales_lines":lines
+        "orders":orders, "transfers":transfers, "sales_lines":lines
     }));
     let mut get = operation(
-        "Summarize schedule orders and direct production lateness.",
+        "Summarize schedule orders, transfers and the lateness of sales lines.",
         result,
         &[400, 404, 409, 500],
     );
@@ -173,14 +181,19 @@ fn scheduling_summary() -> Value {
         "description":"Scheduling run ID. Defaults to the published schedule. Without a published schedule, omitting run returns 409. A running or failed run returns 409 with the status in the message."}]);
     get["description"] = json!(
         "Without a linked MRP run, sales_lines is null. \
-         For sales lines, count only production that MRP assigns directly to the line or release. \
-         Exclude goods processing, purchases and indirect component demand. \
+         For sales lines, count only production and transfers that MRP assigns directly to the line or release. \
+         Exclude purchases, goods in transit and indirect component demand. \
+         Also exclude a transfer that the schedule does not contain, \
+         for example after a full dispatch between the MRP run and the scheduling run. \
+         If the MRP run covers one subsidiary, also exclude goods from a site of another subsidiary. \
+         Production is ready at its last finish, without goods processing. \
+         A transfer is ready after its arrival and the goods processing at the destination. \
          Each line or release has a need date. It ends at midnight on the next calendar day \
          in the schedule's planning time zone. If midnight occurs twice, use the first one. \
-         A finish exactly at that midnight counts as on time. \
-         If production ends later, count the seconds from that midnight to the last finish. \
+         Goods that are ready exactly at that midnight count as on time. \
+         If the last goods are ready later, count the seconds from that midnight. \
          Count each line once and use its largest delay. \
-         For both orders and lines, round each positive delay up to whole 24-hour days before averaging."
+         For orders, transfers and lines, round each positive delay up to whole 24-hour days before averaging."
     );
     get
 }

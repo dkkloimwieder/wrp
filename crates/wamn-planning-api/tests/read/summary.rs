@@ -1,8 +1,8 @@
 use super::{Fixture, PgPool, Result, Uuid, Value, at, check_error, get, json, snapshot_at};
 
-const PATH: &str = "/api/scheduling/summary";
+pub(super) const PATH: &str = "/api/scheduling/summary";
 
-async fn schedule(pool: &PgPool, mrp: Option<Uuid>, zone: &str) -> Result<Uuid> {
+pub(super) async fn schedule(pool: &PgPool, mrp: Option<Uuid>, zone: &str) -> Result<Uuid> {
     Ok(sqlx::query_scalar(
         "INSERT INTO sched_run
          (id,mrp_run_id,status,engine_version,planning_timezone,capacity_mode,direction,
@@ -18,7 +18,7 @@ async fn schedule(pool: &PgPool, mrp: Option<Uuid>, zone: &str) -> Result<Uuid> 
     .await?)
 }
 
-async fn finish_and_summarize(pool: &PgPool, run: Uuid) -> Result<Value> {
+pub(super) async fn finish_and_summarize(pool: &PgPool, run: Uuid) -> Result<Value> {
     sqlx::query("UPDATE sched_run SET status='published' WHERE id=$1")
         .bind(run)
         .execute(pool)
@@ -172,7 +172,8 @@ async fn row_213_direct_production_lateness(pool: PgPool) -> Result {
     let expected = json!({
         "run_id":run.to_string(), "mrp_run_id":mrp.to_string(), "plan_capacity":false, "max_days_early":0,"material_scope":"operation",
         "orders":{"total":5,"unscheduled":1,"late":2,"average_days_late":1,"max_days_late":1},
-        "sales_lines":{"total":4,"made":3,"evaluated":2,"unscheduled":1,"late":2,
+        "transfers":{"total":0,"unscheduled":0,"late":0,"average_days_late":null,"max_days_late":null},
+        "sales_lines":{"total":4,"made":3,"transferred":0,"evaluated":2,"unscheduled":1,"late":2,
                        "average_days_late":1.5,"max_days_late":2}
     });
     assert_eq!(get(&pool, PATH).await?, expected);
@@ -187,7 +188,7 @@ async fn row_213_direct_production_lateness(pool: PgPool) -> Result {
     assert_eq!(data["max_days_early"], -1);
     assert_eq!(
         data["sales_lines"],
-        json!({"total":4,"made":3,"evaluated":0,
+        json!({"total":4,"made":3,"transferred":0,"evaluated":0,
         "unscheduled":3,"late":0,"average_days_late":null,"max_days_late":null})
     );
     assert_eq!(get(&pool, PATH).await?, expected);
@@ -225,7 +226,7 @@ async fn phantom_component_production_is_indirect(pool: PgPool) -> Result {
     let data = finish_and_summarize(&pool, run).await?;
     assert_eq!(
         data["sales_lines"],
-        json!({"total":1,"made":0,"evaluated":0,
+        json!({"total":1,"made":0,"transferred":0,"evaluated":0,
         "unscheduled":0,"late":0,"average_days_late":null,"max_days_late":null})
     );
     Ok(())
@@ -305,7 +306,7 @@ async fn azores_sales_delays(pool: &PgPool, need: i32, cases: &[(&str, Option<i3
         assert_eq!(data["plan_capacity"], true);
         actual.push((finish, data["sales_lines"].clone()));
         let line = json!({
-            "total":1,"made":1,"evaluated":1,"unscheduled":0,
+            "total":1,"made":1,"transferred":0,"evaluated":1,"unscheduled":0,
             "late":i32::from(days.is_some()),"average_days_late":days,"max_days_late":days
         });
         expected.push((finish, line));
@@ -321,7 +322,8 @@ async fn no_linked_plan_or_late_orders(pool: PgPool) -> Result {
         finish_and_summarize(&pool, run).await?,
         json!({
             "run_id":run.to_string(),"mrp_run_id":null,"plan_capacity":null,"max_days_early":0,"material_scope":"operation","sales_lines":null,
-            "orders":{"total":0,"unscheduled":0,"late":0,"average_days_late":null,"max_days_late":null}
+            "orders":{"total":0,"unscheduled":0,"late":0,"average_days_late":null,"max_days_late":null},
+            "transfers":{"total":0,"unscheduled":0,"late":0,"average_days_late":null,"max_days_late":null}
         })
     );
     Ok(())

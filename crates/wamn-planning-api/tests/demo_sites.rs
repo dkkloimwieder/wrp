@@ -4,6 +4,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -334,6 +335,69 @@ async fn plan_chain(pool: &PgPool, run: Uuid, line: &str) -> Result<Vec<Step>> {
     .await?)
 }
 
+/// One assigned supply with its place in the schedule.
+#[derive(Debug, sqlx::FromRow)]
+struct Trip {
+    /// Planned order that waits for the goods. None for the sales line.
+    parent: Option<Uuid>,
+    child: Uuid,
+    #[sqlx(flatten)]
+    step: Step,
+    /// Dispatch or first start. A purchase has none.
+    starts_at: Option<DateTime<Utc>>,
+    /// End of the last step, or the end of goods processing.
+    usable_at: DateTime<Utc>,
+    /// Dispatch or start of the step that uses the goods, or the end of the need date.
+    needed_at: DateTime<Utc>,
+}
+
+/// Reads the supplies below one sales line with the dates of the schedule.
+///
+/// A purchase is outside the schedule and keeps its date from MRP.
+async fn scheduled_chain(pool: &PgPool, schedule: Uuid, line: &str) -> Result<Vec<Trip>> {
+    Ok(sqlx::query_as(
+        "WITH RECURSIVE run AS (
+             SELECT id, mrp_run_id, planning_timezone AS zone FROM sched_run WHERE id=$1
+         ), links AS (
+             SELECT r.demand_planned_order_id AS parent, r.demand_sales_order_line_id AS sale,
+                    r.need_date, b.bom_operation_id AS operation, s.planned_order_id AS child
+             FROM run JOIN mrp_requirement r ON r.mrp_run_id=run.mrp_run_id
+             JOIN mrp_pegging p ON (p.mrp_run_id,p.requirement_id)=(r.mrp_run_id,r.id)
+             JOIN mrp_supply s ON (s.mrp_run_id,s.id)=(p.mrp_run_id,p.supply_id)
+             LEFT JOIN bom_operation_line b ON b.id=r.bom_operation_line_id
+             WHERE s.planned_order_id IS NOT NULL
+         ), chain AS (
+             SELECT links.* FROM links JOIN sales_order_line l ON l.id=sale WHERE l.number=$2
+             UNION
+             SELECT links.* FROM links JOIN chain ON links.parent=chain.child
+         ), steps AS (
+             SELECT o.planned_order_id AS id, s.bom_operation_id AS operation,
+                    s.scheduled_start_at AS starts_at, s.scheduled_end_at AS ends_at
+             FROM run JOIN sched_order o ON o.sched_run_id=run.id
+             JOIN sched_operation_schedule s ON (s.sched_run_id,s.sched_order_id)=(o.sched_run_id,o.id)
+             UNION ALL
+             SELECT t.planned_order_id, NULL, t.dispatch_at, t.available_at
+             FROM run JOIN sched_transfer t ON t.sched_run_id=run.id
+         )
+         SELECT c.parent, c.child, i.number AS item, l.number AS site, o.order_type, f.number AS origin,
+                own.starts_at,
+                CASE WHEN o.order_type='purchase' THEN o.available_date::timestamp AT TIME ZONE run.zone
+                     ELSE own.ends_at END AS usable_at,
+                CASE WHEN c.parent IS NULL THEN (c.need_date+1)::timestamp AT TIME ZONE run.zone
+                     ELSE (SELECT s.starts_at FROM steps s
+                           WHERE s.id=c.parent AND s.operation IS NOT DISTINCT FROM c.operation) END AS needed_at
+         FROM chain c CROSS JOIN run JOIN mrp_planned_order o ON o.id=c.child
+         JOIN item i ON i.id=o.item_id JOIN location l ON l.id=o.site_location_id
+         LEFT JOIN location f ON f.id=o.src_site_location_id
+         LEFT JOIN LATERAL (SELECT min(s.starts_at) AS starts_at, max(s.ends_at) AS ends_at
+                            FROM steps s WHERE s.id=c.child) own ON true",
+    )
+    .bind(schedule)
+    .bind(line)
+    .fetch_all(pool)
+    .await?)
+}
+
 fn demand(site: &str, prefix: &str) -> Value {
     json!({"site":site,"start_date":"2026-07-04","orders":60,"items":30,"min_qty":1,"max_qty":10,
            "sales_days":60,"days_per_level":3,"forecast_weeks":2,"seed":1,"prefix":prefix})
@@ -389,15 +453,16 @@ async fn two_sites_import_sell_plan_and_schedule(pool: PgPool) -> Result<()> {
     let mut run = json!({"snapshot_at":"2026-01-05T08:00:00Z","horizon_days":400,
                          "plan_capacity":true});
     let mrp = published(&pool, "/api/mrp/run", &run).await?;
-    let chain = plan_chain(&pool, mrp, "CHAIN-1").await?;
-    for expected in [
+    let path = [
         step("D10-F02-04", SECOND, "transfer", Some(FIRST)),
         step("D10-F02-04", FIRST, "work", None),
         step("D10-S004", FIRST, "transfer", Some(SECOND)),
         step("D10-S004", SECOND, "work", None),
         step("D10-P0028", SECOND, "purchase", None),
-    ] {
-        assert!(chain.contains(&expected), "{expected:?} in {chain:?}");
+    ];
+    let chain = plan_chain(&pool, mrp, "CHAIN-1").await?;
+    for expected in &path {
+        assert!(chain.contains(expected), "{expected:?} in {chain:?}");
     }
     let uncovered: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM mrp_requirement WHERE mrp_run_id=$1 AND uncovered_qty>0",
@@ -434,15 +499,57 @@ async fn two_sites_import_sell_plan_and_schedule(pool: PgPool) -> Result<()> {
         sites.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(),
         [FIRST, SECOND]
     );
-    let path = format!("/api/scheduling/summary?run={schedule}");
-    let summary: Value = serde_json::from_str(&call(&pool, "GET", &path, b"", 200).await?)?;
+    let url = format!("/api/scheduling/summary?run={schedule}");
+    let summary: Value = serde_json::from_str(&call(&pool, "GET", &url, b"", 200).await?)?;
     assert_eq!(summary["mrp_run_id"], mrp.to_string());
     assert_eq!(summary["orders"]["unscheduled"], 0, "{summary}");
     // The generator gives each site 60 lines and the chain adds one.
     assert_eq!(summary["sales_lines"]["total"], 121, "{summary}");
-    // TODO(wrp-309): Check the scheduled chain for CHAIN-1 here once transfers have
-    // dispatch and arrival times. Follow the steps of plan_chain in sched_transfer and
-    // sched_operation_schedule. Each step must start after the previous step ends.
+    assert_eq!(summary["sales_lines"]["unscheduled"], 0, "{summary}");
+    assert_eq!(summary["transfers"]["unscheduled"], 0, "{summary}");
+    // No order is firm, so each direct supply is a planned order.
+    let moved: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM sched_transfer WHERE sched_run_id=$1),
+                count(DISTINCT r.demand_sales_order_line_id)
+         FROM sched_transfer t JOIN mrp_supply s ON s.planned_order_id=t.planned_order_id
+         JOIN mrp_pegging p ON (p.mrp_run_id,p.supply_id)=(s.mrp_run_id,s.id)
+         JOIN mrp_requirement r ON (r.mrp_run_id,r.id)=(p.mrp_run_id,p.requirement_id)
+         WHERE t.sched_run_id=$1",
+    )
+    .bind(schedule)
+    .fetch_one(&pool)
+    .await?;
+    assert!(moved.1 > 1, "{moved:?}");
+    assert_eq!(summary["transfers"]["total"], moved.0, "{summary}");
+    assert_eq!(summary["sales_lines"]["transferred"], moved.1, "{summary}");
+
+    // Follow the sale back to the purchase with the dates of the schedule.
+    let trips = scheduled_chain(&pool, schedule, "CHAIN-1").await?;
+    for trip in &trips {
+        // The sale also gets its goods before the end of its need date.
+        assert!(trip.usable_at <= trip.needed_at, "{trip:?}");
+    }
+    let mut parents = BTreeSet::from([None]);
+    for expected in path {
+        let found: Vec<&Trip> = trips
+            .iter()
+            .filter(|t| parents.contains(&t.parent) && t.step == expected)
+            .collect();
+        assert!(!found.is_empty(), "{expected:?} in {trips:?}");
+        for trip in &found {
+            let days = match (expected.order_type.as_str(), expected.site.as_str()) {
+                ("transfer", SECOND) => 5,
+                ("transfer", _) => 3,
+                _ => 0,
+            };
+            let starts_at = trip.starts_at.unwrap_or(trip.usable_at);
+            assert!(
+                trip.usable_at >= starts_at + Duration::days(days),
+                "{trip:?}"
+            );
+        }
+        parents = found.iter().map(|t| Some(t.child)).collect();
+    }
     Ok(())
 }
 

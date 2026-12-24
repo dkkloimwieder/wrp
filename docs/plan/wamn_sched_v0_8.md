@@ -1401,9 +1401,21 @@ CREATE INDEX sched_exception_message_transfer_idx
 
 `sched_transfer` has one row for each scheduled and each ejected transfer of the run. The triggers of the other result tables also protect this table.
 
-* `available_at` is the arrival plus goods processing at the destination. The sales summary needs it. The extractor reads the working days after the horizon for this column, so a trip near the horizon has a value too. For a scheduled transfer it is null only if the destination has no later working day.
+* `available_at` is the arrival plus goods processing at the destination. The sales summary needs it (see the schedule summary below). The extractor reads the working days after the horizon for this column, so a trip near the horizon has a value too. For a scheduled transfer it is null only if the destination has no later working day.
 * `supplying_operation_schedule_id` names the scheduled operation that supplies the transfer and finishes last. `receiving_operation_schedule_id` names the scheduled operation that uses the goods and starts first. If two operations have the same time, the smaller `durable_key` of the order wins. Both columns are links for display. They are null if there is no such operation, for example between two transfers. With `material_scope = 'order'`, the second link still names the operation that uses the goods.
 * `PersistSummary` counts all rows in `transfers` and the rows with `late_s > 0` in `late_transfers`.
+
+**Schedule summary.** `GET /api/scheduling/summary` reads the stored rows of one run.
+
+* `transfers` has the fields `total`, `unscheduled`, `late`, `average_days_late` and `max_days_late`. If `late_s > 0`, a transfer is late. An ejected transfer counts as unscheduled. Without an MRP run, the total is zero.
+* `sales_lines.made` counts the lines with direct production. `sales_lines.transferred` counts the lines with a direct transfer that has a row in `sched_transfer`. A line with both counts in both numbers and once in `total`.
+* If every direct production order and every direct transfer with a row has a complete schedule, the line is evaluated. Otherwise, it is unscheduled. A production order without a row also makes its line unscheduled. A scheduled transfer without `available_at` also makes its line unscheduled.
+* Production is ready at its last finish, without goods processing. A transfer is ready at `available_at`. The latest of them decides.
+* If the goods are ready after the first local midnight that follows the need date, the line is late. Compare each release with its own need date and use the largest delay of the line. Equality is on time.
+* Round each positive delay up to whole 24-hour days before you average the late cases.
+* Purchases, goods in transit and the supply of components do not count. In an MRP run for one subsidiary, a transfer from a site of another subsidiary counts like a purchase.
+* A transfer without a row in `sched_transfer` counts like a purchase, as in §2, point 11. It was fully dispatched, received, closed or cancelled between the MRP run and the scheduling run. Do not read its present balance, because a finished schedule must keep its summary.
+* Match each supply to the identity that the schedule stored. A planned transfer can be firm or converted since the MRP run. A converted transfer uses line 1 of its transfer order with the same item and demand pool.
 
 ## 6. Six-Milestone Delivery Sequence, Support Matrix & Regression Suite
 
@@ -1512,7 +1524,7 @@ Both sites are open every day. The dispatch is planned on D2 and transit takes 2
 11. With `material_scope = 'order'`, the first operation waits for the arrival of a part for the second one.
 12. Eject a transfer for each fault in §2, point 10. Check the message on the transfer and on the waiting operation. With `fail_fast = true`, the run fails. Let two transfer orders supply each other, also with material checks off. Both are ejected and all other work keeps its times.
 13. The verifier rejects a dispatch before the supply is finished, a transit time that is too short and an arrival on a closed day.
-14. This number belongs to the sales lines in the schedule summary.
+14. A transfer supplies a sales line on time, late and not at all. Check the line and the transfer in the summary. Goods processing at the destination makes one line late. Repeat it after firming and after conversion, with the MRP run from before and from after each change. Add direct production, two releases, the exact midnight and goods in transit. Dispatch a transfer in part, dispatch it fully and receive it after the MRP run, and schedule the same MRP run after each step.
 15. Build random plants with three sites, closed days, a clock change, goods processing and firm and converted transfers. Recalculate every trip in SQL from the stored rows. Without transfers, the snapshot and result have none. Orders at another site keep their times when transfers are added.
 
 Also resolve rows from memory without a database. Check the edges, material status, ejected supplies and warnings.

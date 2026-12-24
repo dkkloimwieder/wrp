@@ -523,21 +523,33 @@ Check `run_id` and `mrp_run_id` first.
 The summary reports `plan_capacity` from the linked MRP run.
 It reports `max_days_early` and `material_scope` from the selected schedule even when it has no linked MRP run.
 Compare `orders.total`, `unscheduled` and `late`. An order runs late when its last operation ends after its due time.
+Compare the same fields of `transfers`. A transfer is late when it arrives after its due time.
+The number of unscheduled transfers includes those with invalid data.
 
-For sales lines, **direct production lateness** measures only production that MRP assigns directly to sales.
-It excludes purchases and goods processing. Compare `sales_lines.total`, `made`, `evaluated` and `unscheduled` before comparing `late`.
+For sales lines, the summary measures only production and transfers that MRP assigns directly to sales.
+It excludes purchases, goods in transit and the supply of components.
+Compare `sales_lines.total`, `made`, `transferred`, `evaluated` and `unscheduled` before comparing `late`.
 A made line has at least one work order, firm production order or planned production order.
-Only lines with a complete schedule for every such order count as evaluated. Other made lines count as unscheduled.
+A transferred line has at least one transfer in the schedule. This is a transfer order line, a firm planned transfer or a planned transfer that awaits dispatch.
+If a transfer is fully dispatched or closed after the MRP run, later schedules do not contain it. Its goods then count like a purchase.
+This also applies to a cancelled transfer, so run MRP again after you cancel one.
+A line with both counts in `made` and in `transferred`, but only once in all other numbers.
+Only lines with a complete schedule for every such order and transfer count as evaluated. A production order that is missing from the schedule makes its line unscheduled. Other made or transferred lines count as unscheduled.
+If the MRP run covers one subsidiary, goods from a site of another subsidiary count like a purchase.
+
+Production is ready when its last operation ends. Its goods processing does not count.
+A transfer is ready at `sched_transfer.available_at`. This is the arrival plus goods processing at the destination.
+If a scheduled transfer has no `available_at`, its line counts as unscheduled.
 
 A sales release sets a delivery date for part or all of a line.
 MRP records the day when the customer needs the goods as the need date for the line or release.
 If an open line has no date, MRP uses the snapshot date as its need date.
 The need date ends at midnight on the next calendar day in the schedule's planning time zone.
-If midnight occurs twice, use the first one. A finish exactly at that midnight counts as on time.
-If direct production ends later, the line is late. Count the seconds from that midnight to the last finish.
+If midnight occurs twice, use the first one. Goods that are ready exactly at that midnight count as on time.
+If the last goods are ready later, the line is late. Count the seconds from that midnight.
 Count each evaluated line once and use its largest delay across releases.
 
-Both summaries round each positive delay up to whole 24-hour days, even when the clocks change.
+All three summaries round each positive delay up to whole 24-hour days, even when the clocks change.
 `average_days_late` and `max_days_late` cover late cases only and return `null` when none run late.
 Without a linked MRP run, `mrp_run_id`, `plan_capacity` and `sales_lines` return `null`.
 
@@ -1290,7 +1302,6 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 - With `material_scope = 'operation'`, a job can start and then wait for the parts of a later operation.
 - The scheduler plans transfers without trucks and without loading capacity. Any number of transfers can leave at the same time.
 - Even if the goods are ready, a transfer never leaves before its planned dispatch date.
-- The schedule summary does not yet count sales lines that a transfer supplies.
 - We measured MRP runs with up to 10 million planned orders with capacity planning off.
   With capacity on, we measured MRP and the scheduler with up to 1 million planned orders (471,607 production orders).
 - MRP assumes unlimited capacity by default. With capacity on, it books daily hours in one pass.
