@@ -9,7 +9,7 @@ use std::fmt;
 
 use chrono::{Days, NaiveDate};
 use rust_decimal::Decimal;
-use sched_core::PriorityPolicy;
+use sched_core::{PriorityPolicy, material::MaterialScope};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::{SimError, error};
@@ -110,17 +110,6 @@ fn default_display_horizon() -> u32 {
 
 fn default_scenario() -> String {
     "baseline".to_owned()
-}
-
-/// Parts that must be ready when a job starts.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MaterialScope {
-    /// Each operation waits for its own parts.
-    #[default]
-    Operation,
-    /// The first operation waits for all parts and takes them.
-    Order,
 }
 
 /// Priority rules that the finite scheduler supports.
@@ -269,14 +258,14 @@ pub struct EventRange {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SettingFault {
     /// Place of the value in the settings, for example `policies[1].capacity_limit_pct`.
-    pub path: String,
-    /// What the value must be. The text continues a sentence that starts with the path.
+    pub field: String,
+    /// What the value must be. The text continues a sentence that starts with the field.
     pub message: String,
 }
 
 impl fmt::Display for SettingFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}", self.path, self.message)
+        write!(f, "{} {}", self.field, self.message)
     }
 }
 
@@ -284,10 +273,10 @@ impl fmt::Display for SettingFault {
 struct Faults(Vec<SettingFault>);
 
 impl Faults {
-    fn check(&mut self, valid: bool, path: impl Into<String>, message: impl Into<String>) {
+    fn check(&mut self, valid: bool, field: impl Into<String>, message: impl Into<String>) {
         if !valid {
             self.0.push(SettingFault {
-                path: path.into(),
+                field: field.into(),
                 message: message.into(),
             });
         }

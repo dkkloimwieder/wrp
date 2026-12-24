@@ -12,16 +12,16 @@ use std::collections::BTreeMap;
 
 use mrp_core::{PlannedOrderId, PoolNodeKey};
 use rust_decimal::Decimal;
-use sched_core::{SchedTime, Trip};
+use sched_core::{SchedTime, Trip, material::MaterialScope};
 
 use crate::SimError;
 use crate::basis::{CostBasis, MakeBasis, per, plus, round_value, times};
 use crate::calendar::SimClock;
 use crate::causes::{self, Causes, JobCost};
+use crate::engine::Observer;
 use crate::error;
 use crate::ids::{JobId, PurchaseId, SaleId, SupplyKey, TransferId};
 use crate::result::{ItemCost, TrialValues, run_cost};
-use crate::settings::MaterialScope;
 use crate::stats::{self, Holding, Holdings, Stats};
 use crate::stock::{add, subtract};
 use crate::world::{Job, OperationRun, OperationStatus, ProcessingLot, Purchase, Transfer, World};
@@ -768,5 +768,93 @@ impl<'a> Ledger<'a> {
             values,
             items: self.items,
         })
+    }
+}
+
+/// Books each event of [crate::engine::simulate] with the method of the same name.
+///
+/// The other events move no value, so they keep the defaults.
+impl Observer for Ledger<'_> {
+    fn advance(&mut self, now: SchedTime) -> Result<(), SimError> {
+        Ledger::advance(self, now)
+    }
+
+    fn check(&self, world: &World) -> Result<(), SimError> {
+        Ledger::check(self, world)
+    }
+
+    fn receive_purchase(
+        &mut self,
+        world: &mut World,
+        id: PurchaseId,
+        usable_at: SchedTime,
+    ) -> Result<Purchase, SimError> {
+        Ledger::receive_purchase(self, world, id, usable_at)
+    }
+
+    fn dispatch(
+        &mut self,
+        world: &mut World,
+        lot: PlannedOrderId,
+        trip: Trip,
+    ) -> Result<TransferId, SimError> {
+        Ledger::dispatch(self, world, lot, trip)
+    }
+
+    fn receive_transfer(
+        &mut self,
+        world: &mut World,
+        id: TransferId,
+        usable_at: SchedTime,
+    ) -> Result<Transfer, SimError> {
+        Ledger::receive_transfer(self, world, id, usable_at)
+    }
+
+    fn release(&mut self, world: &mut World, supply: SupplyKey) -> Result<ProcessingLot, SimError> {
+        Ledger::release(self, world, supply)
+    }
+
+    fn take_parts(
+        &mut self,
+        world: &mut World,
+        job: JobId,
+        operation: usize,
+        scope: MaterialScope,
+    ) -> Result<Vec<usize>, SimError> {
+        Ledger::take_parts(self, world, job, operation, scope)
+    }
+
+    fn end_operation(
+        &mut self,
+        world: &mut World,
+        job: JobId,
+        operation: usize,
+    ) -> Result<(), SimError> {
+        Ledger::end_operation(self, world, job, operation)
+    }
+
+    fn finish_job(
+        &mut self,
+        world: &mut World,
+        job: JobId,
+        good: Decimal,
+        usable_at: SchedTime,
+    ) -> Result<Job, SimError> {
+        Ledger::finish_job(self, world, job, good, usable_at)
+    }
+
+    // The ledger has the time from the last `advance`.
+    fn ship(&mut self, world: &mut World, sale: SaleId, _: SchedTime) -> Result<Decimal, SimError> {
+        Ledger::ship(self, world, sale)
+    }
+
+    fn stop_station(
+        &mut self,
+        world: &mut World,
+        station: &sched_core::ExtKey,
+        until: SchedTime,
+    ) -> Result<(), SimError> {
+        Ledger::stop_station(self, world, station, until);
+        Ok(())
     }
 }

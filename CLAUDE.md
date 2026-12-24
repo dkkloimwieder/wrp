@@ -144,7 +144,7 @@ Use `--fail-fast` to fail on the first order error. Configuration errors always 
 
 ### Specification
 
-- Do not edit the documents in `docs/plan/`.
+- Do not edit the documents in `docs/plan/`, except when the owner orders it.
 - If the code and the specification disagree, the code is wrong.
 - If the specification is ambiguous, use the conservative reading and record it in the beads issue.
 

@@ -93,6 +93,16 @@ impl SimClock {
         &self.days
     }
 
+    /// Returns the first instant after the last date.
+    ///
+    /// The simulation uses it for every later time that no calendar covers.
+    pub fn end_at(&self) -> SchedTime {
+        // The clock has at least the start date.
+        self.days
+            .last()
+            .map_or(SchedTime(0), |day| day.local.end_at)
+    }
+
     /// Returns the number of a date, with zero for the start date.
     ///
     /// # Errors

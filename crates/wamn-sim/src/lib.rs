@@ -9,8 +9,10 @@ mod store;
 mod table;
 
 pub use control::{Counters, NewRun, RunHandle, admit, fail_lost_runs};
-pub use error::{Error, FieldError};
+pub use error::Error;
 pub use run::{Progress, execute};
+#[doc(inline)]
+pub use sim_core::settings::SettingFault;
 pub use store::{ListOptions, RunList, RunRecord, RunStatus, StoredRun, list_runs, read_run};
 pub use table::format_run;
 

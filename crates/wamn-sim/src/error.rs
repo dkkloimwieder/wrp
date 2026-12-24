@@ -3,25 +3,10 @@
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
 
-use serde::Serialize;
 use sim_core::result::ResultError;
+use sim_core::settings::SettingFault;
 use sqlx::postgres::{PgDatabaseError, PgSeverity};
 use uuid::Uuid;
-
-/// One fault in the settings of a new run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct FieldError {
-    /// The path of the value, for example `policies[1].capacity_limit_pct`.
-    pub field: String,
-    /// What is wrong with the value.
-    pub message: String,
-}
-
-impl fmt::Display for FieldError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.field, self.message)
-    }
-}
 
 /// An operation failure with a capture-site backtrace.
 #[derive(Debug)]
@@ -37,7 +22,7 @@ enum ErrorType {
     #[error("another simulation runs in this database{}", .0.map(|id| format!(": {id}")).unwrap_or_default())]
     RunInProgress(Option<Uuid>),
     #[error("invalid simulation settings: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
-    InvalidSettings(Vec<FieldError>),
+    InvalidSettings(Vec<SettingFault>),
     #[error("unknown simulation run {0}")]
     UnknownRun(Uuid),
     #[error("simulation run {0} lost its database session: {1}")]
@@ -66,7 +51,7 @@ pub(crate) fn run_in_progress(running: Option<Uuid>) -> Error {
 }
 
 /// Reports all faults of the settings together.
-pub(crate) fn invalid_settings(faults: Vec<FieldError>) -> Error {
+pub(crate) fn invalid_settings(faults: Vec<SettingFault>) -> Error {
     capture(ErrorType::InvalidSettings(faults))
 }
 
@@ -142,7 +127,7 @@ impl Error {
     }
 
     /// Returns each fault of invalid settings, otherwise nothing.
-    pub fn setting_faults(&self) -> &[FieldError] {
+    pub fn setting_faults(&self) -> &[SettingFault] {
         match &self.error_type {
             ErrorType::InvalidSettings(faults) => faults,
             _ => &[],

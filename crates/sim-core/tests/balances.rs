@@ -8,12 +8,12 @@ use mrp_core::{OrderType, PlannedOrderId, PoolNodeKey};
 use proptest::test_runner::{Config, TestCaseError};
 use proptest::{collection::vec, prelude::any, prop_assert, prop_assert_eq, proptest};
 use rust_decimal::Decimal;
+use sched_core::material::MaterialScope;
 use sched_core::{ExtKey, SchedTime, Trip};
 use sim_core::SimError;
 use sim_core::assign::{NewPlan, PlannedLot};
 use sim_core::fixture::{lot, midnight, need, node, part, peg, purchase, run, sale};
 use sim_core::ids::{NeedKey, PegSupply, SaleId, SupplyKey, WorkRef};
-use sim_core::settings::MaterialScope;
 use sim_core::stock::Flows;
 use sim_core::world::{Opening, OperationStatus, QueuedOperation, World};
 

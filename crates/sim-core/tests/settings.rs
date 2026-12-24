@@ -8,10 +8,10 @@
 
 use rust_decimal::Decimal;
 use sched_core::PriorityPolicy;
+use sched_core::material::MaterialScope;
 use sim_core::fixture::{date, settings};
 use sim_core::settings::{
-    CombineDays, EventRange, Events, LateEvents, MaterialScope, Policy, RunSettings,
-    StationStopEvents,
+    CombineDays, EventRange, Events, LateEvents, Policy, RunSettings, StationStopEvents,
 };
 
 const MAX_THREADS: u32 = 8;
@@ -38,7 +38,7 @@ fn faults(change: impl FnOnce(&mut RunSettings)) -> Vec<String> {
             assert!(error.is_invalid_settings());
             assert!(!error.setting_faults().is_empty());
             let rows = error.setting_faults().iter();
-            rows.map(|fault| format!("{}: {}", fault.path, fault.message))
+            rows.map(|fault| format!("{}: {}", fault.field, fault.message))
                 .collect()
         }
     }
@@ -167,7 +167,7 @@ fn a_fault_is_readable_as_text_and_as_json() {
     );
     assert_eq!(
         serde_json::to_value(&error.setting_faults()[0]).unwrap(),
-        serde_json::json!({"path": "days", "message": "must be at least 1"})
+        serde_json::json!({"field": "days", "message": "must be at least 1"})
     );
 }
 

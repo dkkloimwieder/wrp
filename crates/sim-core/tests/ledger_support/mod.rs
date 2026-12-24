@@ -8,6 +8,7 @@ use cost_core::{CostInput, Rate, RawOperation, StandardCosts, standard_costs};
 use mrp_core::fixture::{SnapshotBuilder, day};
 use mrp_core::{ExtKey, ItemSource, OrderType, PlanningSnapshot, PoolNodeKey};
 use rust_decimal::Decimal;
+use sched_core::material::MaterialScope;
 use sched_core::{BookingPhase, SchedTime, TimeInterval, Trip};
 use sim_core::SimError;
 use sim_core::assign::NewPlan;
@@ -16,7 +17,6 @@ use sim_core::calendar::SimClock;
 use sim_core::fixture::{clock, lot, need, part, settings};
 use sim_core::ids::{JobId, NeedKey, SaleId, SupplyKey, TransferId, WorkRef};
 use sim_core::ledger::{Ledger, TrialResult};
-use sim_core::settings::MaterialScope;
 use sim_core::world::{
     OpenPurchase, OpenSale, Opening, OperationRun, QueuedOperation, WorkSegment, World,
 };

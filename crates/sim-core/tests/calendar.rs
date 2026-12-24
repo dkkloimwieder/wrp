@@ -37,6 +37,7 @@ fn dates_and_seconds_agree_at_each_boundary() {
     let cutoff = clock.cutoff(&site("site"), date(1)).unwrap();
     assert_eq!(cutoff, SchedTime(DAY_S + 16 * HOUR_S));
 
+    assert_eq!(clock.end_at(), midnight(3));
     assert!(clock.date_at(SchedTime(-1)).unwrap_err().is_outside_clock());
     assert!(clock.date_at(midnight(3)).unwrap_err().is_outside_clock());
     assert!(clock.day(date(3)).unwrap_err().is_outside_clock());

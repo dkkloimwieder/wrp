@@ -15,11 +15,10 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use mrp_core::{DemandRef, ExtKey, NodeKey, OrderType, PlannedOrderId, PoolNodeKey};
 use rust_decimal::Decimal;
-use sched_core::{BookingPhase, SchedTime, TimeInterval};
+use sched_core::{BookingPhase, SchedTime, TimeInterval, material::MaterialScope};
 
 use crate::assign::{Assignments, Claim, NewPlan, PlannedLot};
 use crate::ids::{JobId, NeedKey, PurchaseId, SaleId, SupplyKey, TransferId, WorkRef};
-use crate::settings::MaterialScope;
 use crate::stock::{Issue, Receipt, Stock, add};
 use crate::{SimError, error};
 
@@ -125,7 +124,8 @@ pub struct Transfer {
     pub dispatched_at: SchedTime,
     /// Arrival that the planner knows, before goods processing.
     pub promised_arrival_at: SchedTime,
-    /// Real arrival. The planner must not see it before the promised date.
+    /// Real arrival, or the end of the clock if it is later. The planner must
+    /// not see it before the promised date.
     pub arrival_at: SchedTime,
     /// Value of the goods.
     pub value: Decimal,

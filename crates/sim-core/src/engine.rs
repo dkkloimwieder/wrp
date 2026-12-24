@@ -1,1 +1,1478 @@
-//! Events, phases and the main loop of one trial.
+//! The main loop: events of the factory from the first plan to the end of the run.
+//!
+//! [simulate] keeps the time and decides what happens at each second. The
+//! [World] moves the units, a [Planner] makes the plans and an [Observer]
+//! counts values and hours.
+//!
+//! Events at one second have a fixed order:
+//!
+//! 1. Operations and repairs end, then stations stop.
+//! 2. Goods arrive, then goods leave processing.
+//! 3. Late orders get a new promise.
+//! 4. The planner makes a new plan.
+//! 5. Purchases are placed.
+//! 6. Transfers leave.
+//! 7. Sales ship.
+//! 8. Operations start.
+//!
+//! Steps 3 to 5 happen once. The others repeat until nothing changes,
+//! because work of zero length and transfers without transit days end in the
+//! second in which they start.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use chrono::{Days, NaiveDate};
+use mrp_core::{ExtKey, NodeKey, OrderType, PlannedOrderId, PoolNodeKey};
+use rust_decimal::Decimal;
+use sched_core::{
+    EdgeLag, SchedOperation, SchedTime, SiteWorkingDay, StaticSchedule, TimeInterval,
+    TransferRoute, Trip, add_local_days, first_open, material::MaterialScope, ready_after, run_s,
+};
+
+use crate::assign::NewPlan;
+use crate::calendar::SimClock;
+use crate::events::{
+    self, EventError, LateOrders, MeanHours, OrderKey, Percent, PercentRange, Range, StationStops,
+    TransferKey,
+};
+use crate::ids::{JobId, NeedKey, PurchaseId, SaleId, SupplyKey, TransferId, WorkRef};
+use crate::random::Trial;
+use crate::settings::{EventRange, Events, LateEvents, SettingFault};
+use crate::stations::{Schedule, ScheduledDispatch, StationStopList, begin, resume};
+use crate::world::{
+    Job, JobLine, OperationRun, OperationStatus, ProcessingLot, Purchase, QueuedOperation,
+    Transfer, World,
+};
+use crate::{SimError, error};
+
+/// Makes the plans of one policy.
+pub trait Planner {
+    /// Plans from the state of the factory at a local midnight.
+    ///
+    /// The answer has the plan of MRP and the finite schedule for it. Both
+    /// must know only what a planner knows: the promised dates, not the real
+    /// arrivals.
+    ///
+    /// After a random delay, the known arrival of an order or the end of
+    /// running work can be at [SimClock::end_at] or later. The planner must
+    /// then use a date after its horizon. An error would end the trial.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    fn plan(
+        &mut self,
+        date: NaiveDate,
+        now: SchedTime,
+        world: &World,
+    ) -> Result<(NewPlan, Schedule), SimError>;
+
+    /// Returns the units of a part for one started unit, without the scrap allowance.
+    ///
+    /// The result is a numerator and a denominator, both not rounded. Multiply
+    /// the BOM quantities and unit rates along the path of the line. The
+    /// engine asks only if the use of parts is random.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    fn part_use(&self, job: &Job, line: &JobLine) -> Result<(Decimal, Decimal), SimError>;
+}
+
+/// Sees every event of the factory and gives the goods their values.
+///
+/// Each method is one event. It must call the method of [World] with the
+/// same name. The defaults do this with a value of zero.
+#[expect(
+    unused_variables,
+    reason = "the names of the arguments explain the empty defaults"
+)]
+pub trait Observer {
+    /// Opens a new second. This is the first call at each time and at the end of the run.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    fn advance(&mut self, now: SchedTime) -> Result<(), SimError> {
+        Ok(())
+    }
+
+    /// Looks at the factory directly after it got a new plan.
+    fn planned(&mut self, world: &World) {}
+
+    /// Checks the state after each pass. Only debug builds call it.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    fn check(&self, world: &World) -> Result<(), SimError> {
+        Ok(())
+    }
+
+    /// Places a planned purchase.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    fn place_purchase(
+        &mut self,
+        world: &mut World,
+        lot: PlannedOrderId,
+    ) -> Result<PurchaseId, SimError> {
+        Ok(world.place_purchase(lot))
+    }
+
+    /// Receives a purchase.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    fn receive_purchase(
+        &mut self,
+        world: &mut World,
+        id: PurchaseId,
+        usable_at: SchedTime,
+    ) -> Result<Purchase, SimError> {
+        world.receive_purchase(id, usable_at, Decimal::ZERO)
+    }
+
+    /// Sends a planned transfer.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    fn dispatch(
+        &mut self,
+        world: &mut World,
+        lot: PlannedOrderId,
+        trip: Trip,
+    ) -> Result<TransferId, SimError> {
+        world.dispatch(lot, trip, no_value)
+    }
+
+    /// Receives a transfer.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    fn receive_transfer(
+        &mut self,
+        world: &mut World,
+        id: TransferId,
+        usable_at: SchedTime,
+    ) -> Result<Transfer, SimError> {
+        world.receive_transfer(id, usable_at)
+    }
+
+    /// Makes goods in processing usable.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    fn release(&mut self, world: &mut World, supply: SupplyKey) -> Result<ProcessingLot, SimError> {
+        world.release(supply)
+    }
+
+    /// Turns a planned lot into a job.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    fn create_job(&mut self, world: &mut World, lot: PlannedOrderId) -> Result<JobId, SimError> {
+        Ok(world.create_job(lot))
+    }
+
+    /// Takes the parts of an operation out of the stock.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    fn take_parts(
+        &mut self,
+        world: &mut World,
+        job: JobId,
+        operation: usize,
+        scope: MaterialScope,
+    ) -> Result<Vec<usize>, SimError> {
+        world.take_parts(job, operation, scope, no_value)
+    }
+
+    /// Starts an operation. A stop can still move its end.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    fn start_operation(
+        &mut self,
+        world: &mut World,
+        job: JobId,
+        operation: usize,
+        run: OperationRun,
+    ) -> Result<(), SimError> {
+        world.start_operation(job, operation, run);
+        Ok(())
+    }
+
+    /// Ends an operation.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    fn end_operation(
+        &mut self,
+        world: &mut World,
+        job: JobId,
+        operation: usize,
+    ) -> Result<(), SimError> {
+        world.end_operation(job, operation);
+        Ok(())
+    }
+
+    /// Closes a job. Without good units its cost is a loss.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    fn finish_job(
+        &mut self,
+        world: &mut World,
+        job: JobId,
+        good: Decimal,
+        usable_at: SchedTime,
+    ) -> Result<Job, SimError> {
+        world.finish_job(job, good, usable_at, Decimal::ZERO)
+    }
+
+    /// Ships a sale and returns its value. The time is the one of the last [Self::advance].
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    fn ship(
+        &mut self,
+        world: &mut World,
+        sale: SaleId,
+        at: SchedTime,
+    ) -> Result<Decimal, SimError> {
+        world.ship(sale, at, no_value)
+    }
+
+    /// Stops a station until the end of its repair. An operation on it can wait there.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    fn stop_station(
+        &mut self,
+        world: &mut World,
+        station: &sched_core::ExtKey,
+        until: SchedTime,
+    ) -> Result<(), SimError> {
+        world.set_down(station, Some(until));
+        Ok(())
+    }
+}
+
+fn no_value(_: &PoolNodeKey, _: Decimal) -> Result<Decimal, SimError> {
+    Ok(Decimal::ZERO)
+}
+
+/// An observer that keeps every default, so all goods have a value of zero.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoObserver;
+
+impl Observer for NoObserver {}
+
+/// Data of the factory that no plan and no event changes. All trials can share it.
+#[derive(Debug, Clone, Copy)]
+pub struct Factory<'a> {
+    /// Dates of the run. They end after the horizon of the last plan, and after
+    /// the end of the run with the longest transit and goods processing.
+    /// Random delays can go past them.
+    pub clock: &'a SimClock,
+    /// Calendars, stations and routes in seconds of the run.
+    pub schedule: &'a StaticSchedule,
+    /// Working days of goods processing by item and site. Absent means none.
+    pub processing_days: &'a BTreeMap<NodeKey, u32>,
+    /// Business keys for the random events.
+    pub names: &'a Names,
+}
+
+/// Business keys of items and sites, which give every policy the same random events.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Names {
+    /// Durable key of each item, for example its number.
+    pub items: BTreeMap<ExtKey, String>,
+    /// Durable key of each site.
+    pub sites: BTreeMap<ExtKey, String>,
+}
+
+/// What one trial of one policy does.
+#[derive(Debug, Clone, Copy)]
+pub struct TrialPlan<'a> {
+    /// Parts that a job needs before it starts.
+    pub scope: MaterialScope,
+    /// Dates of the plans in ascending order.
+    pub replan_dates: &'a [NaiveDate],
+    /// First date after the run.
+    pub end_date: NaiveDate,
+    /// Random events. Absent means none.
+    pub events: Option<&'a RandomEvents>,
+}
+
+/// The random events of one trial with checked settings.
+///
+/// An absent event never happens. It is not the same as a factor of one,
+/// because the planned number of parts contains the scrap allowance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RandomEvents {
+    trial: Trial,
+    stops: Option<StationStops>,
+    setup: Option<Range>,
+    run: Option<Range>,
+    purchases: Option<LateOrders>,
+    transfers: Option<LateOrders>,
+    parts: Option<Range>,
+    scrap: Option<PercentRange>,
+}
+
+impl RandomEvents {
+    /// Checks the settings of the events for one trial.
+    ///
+    /// # Errors
+    ///
+    /// Returns invalid settings for a value that [crate::settings::RunSettings::validate] refuses.
+    pub fn new(trial: Trial, events: &Events) -> Result<Self, SimError> {
+        let range = |path: &str, row: &EventRange| {
+            Range::new(row.low, row.likely, row.high).map_err(|e| fault(path, &e))
+        };
+        let late = |path: &str, row: &LateEvents| -> Result<_, SimError> {
+            Ok(LateOrders {
+                percent: Percent::new(row.percent).map_err(|e| fault(path, &e))?,
+                days: range(path, &row.days)?,
+            })
+        };
+        let of = |path, row: &Option<EventRange>| row.as_ref().map(|r| range(path, r)).transpose();
+        let orders =
+            |path, row: &Option<LateEvents>| row.as_ref().map(|r| late(path, r)).transpose();
+        let stops = |row: &crate::settings::StationStopEvents| -> Result<_, SimError> {
+            let path = "events.station_stops";
+            Ok(StationStops {
+                mean_open: MeanHours::new(row.mean_open_hours).map_err(|e| fault(path, &e))?,
+                repair: range(path, &row.repair_hours)?,
+            })
+        };
+        let scrap = |row: &EventRange| {
+            PercentRange::new(row.low, row.likely, row.high)
+                .map_err(|e| fault("events.assembly_scrap_pct", &e))
+        };
+        Ok(Self {
+            trial,
+            stops: events.station_stops.as_ref().map(stops).transpose()?,
+            setup: of("events.setup_time_factor", &events.setup_time_factor)?,
+            run: of("events.run_time_factor", &events.run_time_factor)?,
+            purchases: orders("events.late_purchases", &events.late_purchases)?,
+            transfers: orders("events.late_transfers", &events.late_transfers)?,
+            parts: of("events.part_use_factor", &events.part_use_factor)?,
+            scrap: events.assembly_scrap_pct.as_ref().map(scrap).transpose()?,
+        })
+    }
+}
+
+fn fault(path: &str, error: &EventError) -> SimError {
+    error::invalid_settings(vec![SettingFault {
+        field: path.to_owned(),
+        message: format!("is wrong: {error}"),
+    }])
+}
+
+/// Runs the factory from the first plan to the end and returns its last state.
+///
+/// The last second is the midnight after the run. Work ends, goods arrive and
+/// sales ship at that second, but nothing starts.
+///
+/// # Errors
+///
+/// Returns every error of the planner and the observer. Returns an invalid
+/// plan, invalid start data or a date outside the clock if the inputs do not
+/// fit together.
+pub fn simulate(
+    factory: &Factory<'_>,
+    trial: &TrialPlan<'_>,
+    world: World,
+    planner: &mut impl Planner,
+    observer: &mut impl Observer,
+) -> Result<World, SimError> {
+    let mut engine = Engine::new(factory, trial, world, planner, observer)?;
+    while let Some(now) = engine.next_time().filter(|now| *now < engine.end_at) {
+        engine.second(now)?;
+    }
+    engine.last_second()?;
+    Ok(engine.world)
+}
+
+/// Physical events. They can happen several times in one second, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Event {
+    OperationEnds(JobId, usize),
+    RepairEnds(usize),
+    StationStops(usize),
+    PurchaseArrives(PurchaseId),
+    TransferArrives(TransferId),
+    GoodsUsable(SupplyKey),
+}
+
+/// Events of the planner. They happen once in one second, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PlanEvent {
+    NewPromise(SupplyKey),
+    Replan(NaiveDate),
+    PlacePurchase(PlannedOrderId),
+}
+
+/// Something that can perhaps happen now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Check {
+    /// A transfer, by its scheduled departure.
+    Transfer(SchedTime, PlannedOrderId),
+    /// A sale, by its place in the line.
+    Sale(usize),
+    /// The start of an operation.
+    Start(Place),
+}
+
+/// Where operations wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Place {
+    /// Operations without work need no station.
+    NoStation,
+    /// Station by its position in the order of the durable keys.
+    Station(usize),
+}
+
+#[derive(Debug, Default)]
+struct Checks {
+    transfers: BTreeSet<(SchedTime, PlannedOrderId)>,
+    sales: BTreeSet<usize>,
+    starts: BTreeSet<Place>,
+}
+
+impl Checks {
+    fn add(&mut self, check: Check) {
+        match check {
+            Check::Transfer(at, lot) => self.transfers.insert((at, lot)),
+            Check::Sale(rank) => self.sales.insert(rank),
+            Check::Start(place) => self.starts.insert(place),
+        };
+    }
+
+    fn is_empty(&self) -> bool {
+        self.transfers.is_empty() && self.sales.is_empty() && self.starts.is_empty()
+    }
+}
+
+struct StationData<'a> {
+    id: &'a sched_core::ExtKey,
+    key: &'a str,
+    calendar: &'a [TimeInterval],
+    efficiency: Decimal,
+    stops: Option<StationStopList<'a>>,
+    // The stop that comes next or whose repair runs.
+    stop: Option<TimeInterval>,
+}
+
+struct Engine<'a, P, O> {
+    clock: &'a SimClock,
+    schedule: &'a StaticSchedule,
+    processing_days: &'a BTreeMap<NodeKey, u32>,
+    names: &'a Names,
+    scope: MaterialScope,
+    random: Option<&'a RandomEvents>,
+    routes: BTreeMap<&'a str, &'a [SchedOperation]>,
+    site_days: BTreeMap<&'a str, &'a [SiteWorkingDay]>,
+    stations: Vec<StationData<'a>>,
+    station_numbers: BTreeMap<&'a sched_core::ExtKey, usize>,
+    // Sales in the order of need date, priority and key.
+    sales: Vec<SaleId>,
+    end_date: NaiveDate,
+    end_at: SchedTime,
+    replans: Vec<(SchedTime, NaiveDate)>,
+
+    world: World,
+    planner: &'a mut P,
+    observer: &'a mut O,
+    events: BTreeSet<(SchedTime, Event)>,
+    plan_events: BTreeSet<(SchedTime, PlanEvent)>,
+    // Times at which a check can have another answer.
+    wakes: BTreeSet<(SchedTime, Check)>,
+    checks: Checks,
+    // Checks that wait for units of a node.
+    waiting: BTreeMap<Arc<PoolNodeKey>, BTreeSet<Check>>,
+    // Stations whose next operation is due but cannot start.
+    overdue: BTreeSet<usize>,
+    // The present plan ends here. The next plan replaces every wake-up.
+    until: (SchedTime, NaiveDate),
+    places: BTreeMap<(WorkRef, usize), Place>,
+    earliest_starts: BTreeMap<PlannedOrderId, SchedTime>,
+    dispatches: BTreeMap<PlannedOrderId, ScheduledDispatch>,
+}
+
+impl<'a, P: Planner, O: Observer> Engine<'a, P, O> {
+    fn new(
+        factory: &Factory<'a>,
+        trial: &TrialPlan<'a>,
+        world: World,
+        planner: &'a mut P,
+        observer: &'a mut O,
+    ) -> Result<Self, SimError> {
+        let Factory {
+            clock,
+            schedule,
+            processing_days,
+            names,
+        } = *factory;
+        // PostgreSQL uses the later of two midnights, so the plans do too.
+        let midnight = |date| Ok::<_, SimError>(clock.day(date)?.local.start_at);
+        let end_at = midnight(trial.end_date)?;
+        let mut replans = Vec::with_capacity(trial.replan_dates.len());
+        for &date in trial.replan_dates {
+            replans.push((midnight(date)?, date));
+        }
+        if !replans.is_sorted_by(|a, b| a < b)
+            || replans.last().is_some_and(|(at, _)| *at >= end_at)
+        {
+            return Err(error::invalid_start(
+                "the dates of the plans must ascend and end before the run",
+            ));
+        }
+
+        let mut sales: Vec<_> = (0..world.sales().len()).map(SaleId).collect();
+        sales.sort_by_key(|id| {
+            let order = &world.sales()[id.0].order;
+            (order.need_date, order.priority, *id)
+        });
+        let stations = stations(schedule, &world, trial.events)?;
+        let mut engine = Self {
+            clock,
+            schedule,
+            processing_days,
+            names,
+            scope: trial.scope,
+            random: trial.events,
+            routes: schedule
+                .operations
+                .iter()
+                .map(|(id, route)| (id.0.as_str(), route.as_slice()))
+                .collect(),
+            site_days: schedule
+                .site_day_tables
+                .iter()
+                .map(|table| (table.id.0.as_str(), table.working_days.as_slice()))
+                .collect(),
+            station_numbers: stations.iter().map(|s| s.id).zip(0..).collect(),
+            stations,
+            sales,
+            end_date: trial.end_date,
+            end_at,
+            plan_events: replans
+                .iter()
+                .map(|&(at, date)| (at, PlanEvent::Replan(date)))
+                .collect(),
+            replans,
+            world,
+            planner,
+            observer,
+            events: BTreeSet::new(),
+            wakes: BTreeSet::new(),
+            checks: Checks::default(),
+            waiting: BTreeMap::new(),
+            overdue: BTreeSet::new(),
+            until: (end_at, trial.end_date),
+            places: BTreeMap::new(),
+            earliest_starts: BTreeMap::new(),
+            dispatches: BTreeMap::new(),
+        };
+        for index in 0..engine.stations.len() {
+            engine.plan_stop(index);
+        }
+        let open: Vec<_> = engine.world.purchases().keys().copied().collect();
+        for id in open {
+            // The promises of the first day are still ahead.
+            engine.expect_purchase(SchedTime(-1), id)?;
+        }
+        Ok(engine)
+    }
+
+    fn next_time(&self) -> Option<SchedTime> {
+        let events = self.events.first().map(|(at, _)| *at);
+        let plans = self.plan_events.first().map(|(at, _)| *at);
+        let wakes = self.wakes.first().map(|(at, _)| *at);
+        [events, plans, wakes].into_iter().flatten().min()
+    }
+
+    fn second(&mut self, now: SchedTime) -> Result<(), SimError> {
+        self.observer.advance(now)?;
+        let mut first_pass = true;
+        loop {
+            self.physical_events(now)?;
+            if first_pass {
+                while let Some((_, event)) = pop_at(&mut self.plan_events, now) {
+                    match event {
+                        PlanEvent::NewPromise(supply) => self.new_promise(supply),
+                        PlanEvent::Replan(date) => self.replan(now, date)?,
+                        PlanEvent::PlacePurchase(lot) => {
+                            let id = self.observer.place_purchase(&mut self.world, lot)?;
+                            self.expect_purchase(now, id)?;
+                        }
+                    }
+                }
+                first_pass = false;
+            }
+            while let Some((_, check)) = pop_at(&mut self.wakes, now) {
+                self.checks.add(check);
+            }
+            while let Some((_, lot)) = self.checks.transfers.pop_first() {
+                self.try_dispatch(now, lot)?;
+            }
+            self.ship_sales(now)?;
+            while let Some(place) = self.checks.starts.pop_first() {
+                match place {
+                    Place::NoStation => self.start_without_station(now)?,
+                    Place::Station(index) => self.start_next(now, index)?,
+                }
+            }
+            if cfg!(debug_assertions) {
+                self.world.check();
+                self.observer.check(&self.world)?;
+            }
+            // Other events of this second can still make the due operation
+            // ready. Only after them, a station takes a later one.
+            let quiet = self.checks.is_empty() && !has_at(&self.events, now);
+            if quiet && !self.start_another(now)? && self.checks.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+
+    // Work ends, goods arrive and sales ship at the end of the run. Nothing starts.
+    fn last_second(&mut self) -> Result<(), SimError> {
+        let now = self.end_at;
+        self.observer.advance(now)?;
+        self.physical_events(now)?;
+        while let Some((_, check)) = pop_at(&mut self.wakes, now) {
+            self.checks.add(check);
+        }
+        self.ship_sales(now)?;
+        if cfg!(debug_assertions) {
+            self.world.check();
+            self.observer.check(&self.world)?;
+        }
+        Ok(())
+    }
+
+    fn physical_events(&mut self, now: SchedTime) -> Result<(), SimError> {
+        while let Some((_, event)) = pop_at(&mut self.events, now) {
+            match event {
+                Event::OperationEnds(job, operation) => self.end_operation(now, job, operation)?,
+                Event::RepairEnds(index) => {
+                    self.world.set_down(self.stations[index].id, None);
+                    self.checks.add(Check::Start(Place::Station(index)));
+                    self.plan_stop(index);
+                }
+                Event::StationStops(index) => self.stop_station(index)?,
+                Event::PurchaseArrives(id) => {
+                    let node = self.purchase(id).node.clone();
+                    let usable_at = self.purchase_usable_at(&node, id)?.max(now);
+                    self.observer
+                        .receive_purchase(&mut self.world, id, usable_at)?;
+                    self.goods_usable(usable_at, SupplyKey::Purchase(id));
+                }
+                Event::TransferArrives(id) => {
+                    let node = self.transfer(id).node.clone();
+                    let usable_at = self.ready_after(now, &node)?;
+                    self.observer
+                        .receive_transfer(&mut self.world, id, usable_at)?;
+                    self.goods_usable(usable_at, SupplyKey::Transfer(id));
+                }
+                Event::GoodsUsable(supply) => {
+                    let lot = self.observer.release(&mut self.world, supply)?;
+                    self.more_units(&lot.node);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn goods_usable(&mut self, at: SchedTime, supply: SupplyKey) {
+        self.events.insert((at, Event::GoodsUsable(supply)));
+    }
+
+    // Units of a node became usable or free, so everybody who waits looks again.
+    fn more_units(&mut self, node: &PoolNodeKey) {
+        for check in self.waiting.remove(node).into_iter().flatten() {
+            self.checks.add(check);
+        }
+    }
+
+    fn wait_for_units(&mut self, needs: &[(NeedKey, Decimal)], check: Check) {
+        for (key, _) in needs {
+            if let Some(need) = self.world.assignments().need(*key) {
+                self.waiting
+                    .entry(need.shared_node())
+                    .or_default()
+                    .insert(check);
+            }
+        }
+    }
+
+    // The next plan drops every wake-up, so later ones have no effect.
+    fn wake(&mut self, at: SchedTime, check: Check) {
+        if at <= self.until.0 {
+            self.wakes.insert((at, check));
+        }
+    }
+
+    // ---- Plans ----
+
+    fn replan(&mut self, now: SchedTime, date: NaiveDate) -> Result<(), SimError> {
+        let next = self.replans.partition_point(|(at, _)| *at <= now);
+        let end = (self.end_at, self.end_date);
+        self.until = self.replans.get(next).copied().unwrap_or(end);
+        let (plan, schedule) = self.planner.plan(date, now, &self.world)?;
+        self.world.apply_plan(plan)?;
+
+        self.plan_events
+            .retain(|(_, event)| !matches!(event, PlanEvent::PlacePurchase(_)));
+        self.wakes.clear();
+        self.waiting.clear();
+        self.overdue.clear();
+        self.checks = Checks::default();
+        self.set_schedule(now, schedule)?;
+
+        for lot in self.world.lots().values() {
+            // A purchase of the date of the next plan can still change.
+            if lot.order_type == OrderType::Purchase && lot.release_date < self.until.1 {
+                let at = if lot.release_date > date {
+                    self.clock.day(lot.release_date)?.local.start_at
+                } else {
+                    now
+                };
+                self.plan_events
+                    .insert((at, PlanEvent::PlacePurchase(lot.id)));
+            }
+        }
+        for (rank, id) in self.sales.iter().enumerate() {
+            let sale = &self.world.sales()[id.0];
+            if sale.order.need_date > self.until.1 {
+                break;
+            }
+            if sale.shipped_at.is_none() {
+                let at = if sale.order.need_date > date {
+                    self.clock.day(sale.order.need_date)?.first_midnight_at
+                } else {
+                    now
+                };
+                self.wakes.insert((at, Check::Sale(rank)));
+            }
+        }
+        self.observer.planned(&self.world);
+        Ok(())
+    }
+
+    fn set_schedule(&mut self, now: SchedTime, schedule: Schedule) -> Result<(), SimError> {
+        let Schedule {
+            mut operations,
+            transfers,
+            earliest_starts,
+        } = schedule;
+        // The sort is stable, so the sort key of the operation decides equal starts.
+        operations.sort_by_key(|row| row.start_at);
+        let mut places = BTreeMap::new();
+        let mut queues = BTreeMap::<_, Vec<_>>::new();
+        let mut without_station = Vec::new();
+        for row in operations {
+            let known = match row.work {
+                WorkRef::Job(id) => self.world.jobs().get(&id).map(|job| {
+                    let status = job.operations.get(row.operation).map(|o| &o.status);
+                    status == Some(&OperationStatus::Waiting)
+                }),
+                WorkRef::Planned(id) => {
+                    let lot = self.world.lots().get(&id);
+                    lot.map(|lot| row.operation < lot.operations)
+                }
+            };
+            let place = match &row.station {
+                Some(id) => {
+                    let index = self.station_numbers.get(id);
+                    index.map(|index| Place::Station(*index))
+                }
+                None => Some(Place::NoStation),
+            };
+            let (Some(true), Some(place)) = (known, place) else {
+                return Err(error::invalid_plan(format!("the factory has no {row:?}")));
+            };
+            let entry = QueuedOperation {
+                work: row.work,
+                operation: row.operation,
+                start_at: row.start_at,
+                end_at: row.end_at,
+            };
+            if places.insert((row.work, row.operation), place).is_some() {
+                return Err(error::invalid_plan(format!("{entry:?} appears twice")));
+            }
+            match row.station {
+                Some(id) => queues.entry(id).or_default().push(entry),
+                None => without_station.push(entry),
+            }
+        }
+        self.world.set_queues(queues, without_station);
+        self.places = places;
+        self.earliest_starts = earliest_starts;
+        self.dispatches = transfers.into_iter().map(|row| (row.lot, row)).collect();
+        let planned: Vec<_> = self
+            .dispatches
+            .values()
+            .map(|t| (t.dispatch_at, t.lot))
+            .collect();
+        for (at, lot) in planned {
+            let lot_type = self.world.lots().get(&lot).map(|lot| lot.order_type);
+            if lot_type != Some(OrderType::Transfer) {
+                return Err(error::invalid_plan(format!("{lot:?} is not a transfer")));
+            }
+            self.wake(at.max(now), Check::Transfer(at, lot));
+        }
+        self.checks.add(Check::Start(Place::NoStation));
+        for index in 0..self.stations.len() {
+            self.checks.add(Check::Start(Place::Station(index)));
+        }
+        Ok(())
+    }
+
+    // ---- Purchases and transfers ----
+
+    fn purchase(&self, id: PurchaseId) -> &Purchase {
+        let Some(purchase) = self.world.purchases().get(&id) else {
+            unreachable!("only a purchase on its way has an event, not {id:?}")
+        };
+        purchase
+    }
+
+    fn transfer(&self, id: TransferId) -> &Transfer {
+        let Some(transfer) = self.world.transfers().get(&id) else {
+            unreachable!("only a transfer on its way has an event, not {id:?}")
+        };
+        transfer
+    }
+
+    // Draws the real date of a purchase and waits for its arrival. New
+    // promises up to `passed` have been made.
+    fn expect_purchase(&mut self, passed: SchedTime, id: PurchaseId) -> Result<(), SimError> {
+        let purchase = self.purchase(id);
+        let promised = purchase.promised_date;
+        let mut arrival = promised;
+        if let Some(random) = self.random
+            && let Some(late) = random.purchases
+        {
+            let key = self.order_key(&purchase.node, purchase.count)?;
+            let days = events::purchase_days_late(random.trial, key, late);
+            arrival = promised
+                .checked_add_days(Days::new(days.into()))
+                .ok_or_else(|| error::outside_clock(format!("the arrival of {id:?}")))?;
+        }
+        if arrival > promised {
+            let known = !self.promise(passed, promised, SupplyKey::Purchase(id))?;
+            let promised = if known { arrival } else { promised };
+            self.world.set_purchase_dates(id, promised, arrival);
+        }
+        // A later arrival is after the run and can be after the clock.
+        if arrival <= self.end_date {
+            let site = &self.purchase(id).node.site_location_id;
+            let at = self.clock.cutoff(site, arrival)?.max(passed);
+            self.events.insert((at, Event::PurchaseArrives(id)));
+        }
+        Ok(())
+    }
+
+    // Plans the new promise at the midnight of the old one. Returns false if
+    // that midnight is over, so the planner must know the real date at once.
+    fn promise(
+        &mut self,
+        passed: SchedTime,
+        promised: NaiveDate,
+        supply: SupplyKey,
+    ) -> Result<bool, SimError> {
+        if promised >= self.end_date {
+            return Ok(true);
+        }
+        let at = self.clock.day(promised)?.local.start_at;
+        if at > passed {
+            self.plan_events.insert((at, PlanEvent::NewPromise(supply)));
+        }
+        Ok(at > passed)
+    }
+
+    fn new_promise(&mut self, supply: SupplyKey) {
+        match supply {
+            SupplyKey::Purchase(id) => {
+                let arrival = self.purchase(id).arrival_date;
+                self.world.set_purchase_dates(id, arrival, arrival);
+            }
+            SupplyKey::Transfer(id) => {
+                let arrival = self.transfer(id).arrival_at;
+                self.world.set_transfer_times(id, arrival, arrival);
+            }
+            SupplyKey::Planned(_) | SupplyKey::Job(_) => {
+                unreachable!("{supply:?} has no promise")
+            }
+        }
+    }
+
+    // MRP counts working days from the receipt date, and the scheduler adds the cutoff.
+    fn purchase_usable_at(
+        &self,
+        node: &PoolNodeKey,
+        id: PurchaseId,
+    ) -> Result<SchedTime, SimError> {
+        let received = self.clock.day(self.purchase(id).arrival_date)?;
+        self.ready_after(received.local.start_at, node)
+    }
+
+    // The same rule as in the scheduler.
+    fn ready_after(&self, finish: SchedTime, node: &PoolNodeKey) -> Result<SchedTime, SimError> {
+        let site = &node.site_location_id;
+        let lag = EdgeLag::WorkingDays {
+            site_day_table_id: sched_core::ExtKey(site.0.clone()),
+            days: self.processing_days_of(node),
+        };
+        ready_after(finish, &lag, self.working_days(site)?, SchedTime(i64::MAX))
+            .ok_or_else(|| no_working_day(site))
+    }
+
+    fn processing_days_of(&self, node: &PoolNodeKey) -> u32 {
+        let key = NodeKey {
+            item_id: node.item_id.clone(),
+            site_location_id: node.site_location_id.clone(),
+        };
+        self.processing_days.get(&key).copied().unwrap_or(0)
+    }
+
+    fn working_days(&self, site: &ExtKey) -> Result<&'a [SiteWorkingDay], SimError> {
+        self.site_days
+            .get(site.0.as_str())
+            .copied()
+            .ok_or_else(|| no_working_day(site))
+    }
+
+    fn try_dispatch(&mut self, now: SchedTime, lot: PlannedOrderId) -> Result<(), SimError> {
+        let (Some(row), Some(plan)) = (self.dispatches.get(&lot), self.world.lots().get(&lot))
+        else {
+            return Ok(());
+        };
+        let check = Check::Transfer(row.dispatch_at, lot);
+        let destination = plan.node.site_location_id.clone();
+        if !self.world.can_dispatch(lot)? {
+            let needs = self.world.assignments().of_transfer(lot);
+            self.wait_for_units(&needs, check);
+            return Ok(());
+        }
+        let dst_days = self.working_days(&destination)?;
+        let route = TransferRoute {
+            src_days: self.working_days(&ExtKey(row.origin.0.clone()))?,
+            dst_days,
+            local_days: &self.schedule.local_days,
+            transit_days: row.transit_days,
+        };
+        let trip = route
+            .first_trip(now)
+            .ok_or_else(|| no_working_day(&destination))?;
+        if trip.dispatch_at > now {
+            self.wake(trip.dispatch_at, check);
+            return Ok(());
+        }
+        let id = self.observer.dispatch(&mut self.world, lot, trip)?;
+        let mut arrival = trip.arrival_at;
+        if let Some(random) = self.random
+            && let Some(late) = random.transfers
+        {
+            let row = self.transfer(id);
+            let key = self.order_key(&row.node, row.count)?;
+            let key = TransferKey {
+                item: key.item,
+                source_site: name_of(&self.names.sites, &row.origin_site_location_id)?,
+                destination_site: key.site,
+                number: key.number,
+            };
+            let days = events::transfer_days_late(random.trial, key, late);
+            if days > 0 {
+                // A delay past the clock is also past the run, so the goods never arrive.
+                arrival = add_local_days(&self.schedule.local_days, arrival, days)
+                    .and_then(|at| first_open(dst_days, at))
+                    .unwrap_or(self.clock.end_at());
+                let date = self.clock.date_at(trip.arrival_at)?;
+                let known = !self.promise(now, date, SupplyKey::Transfer(id))?;
+                let promised = if known { arrival } else { trip.arrival_at };
+                self.world.set_transfer_times(id, promised, arrival);
+            }
+        }
+        self.events.insert((arrival, Event::TransferArrives(id)));
+        Ok(())
+    }
+
+    fn ship_sales(&mut self, now: SchedTime) -> Result<(), SimError> {
+        while let Some(rank) = self.checks.sales.pop_first() {
+            let id = self.sales[rank];
+            if self.world.can_ship(id)? {
+                self.observer.ship(&mut self.world, id, now)?;
+            } else {
+                let needs = self.world.assignments().of_sale(id);
+                self.wait_for_units(&needs, Check::Sale(rank));
+            }
+        }
+        Ok(())
+    }
+
+    // ---- Stations ----
+
+    fn plan_stop(&mut self, index: usize) {
+        let station = &mut self.stations[index];
+        station.stop = station.stops.as_mut().and_then(Iterator::next);
+        if let Some(stop) = station.stop {
+            self.events
+                .insert((stop.start_at, Event::StationStops(index)));
+        }
+    }
+
+    fn stop_station(&mut self, index: usize) -> Result<(), SimError> {
+        let station = &self.stations[index];
+        let Some(stop) = station.stop else {
+            unreachable!("station {} stops without a stop", station.key)
+        };
+        let (id, calendar) = (station.id, station.calendar);
+        if let Some((job, operation)) = self.world.stations()[id].running {
+            let row = &self.world.jobs()[&job];
+            let OperationStatus::Running(run) = &row.operations[operation].status else {
+                unreachable!("the operation on station {} runs", station.key)
+            };
+            let old_end = run.end_at;
+            let step = self.step(&row.bom_revision_id, operation)?;
+            let run = resume(calendar, self.clock.end_at(), step, run, stop).ok_or_else(|| {
+                error::outside_clock(format!("the end of the work on station {}", station.key))
+            })?;
+            self.events
+                .remove(&(old_end, Event::OperationEnds(job, operation)));
+            self.events
+                .insert((run.end_at, Event::OperationEnds(job, operation)));
+            self.world.change_run(job, operation, run);
+        }
+        self.observer
+            .stop_station(&mut self.world, id, stop.end_at)?;
+        self.events.insert((stop.end_at, Event::RepairEnds(index)));
+        Ok(())
+    }
+
+    fn step(&self, revision: &ExtKey, operation: usize) -> Result<&'a SchedOperation, SimError> {
+        self.routes
+            .get(revision.0.as_str())
+            .and_then(|route| route.get(operation))
+            .ok_or_else(|| {
+                error::invalid_plan(format!(
+                    "BOM revision {} has no operation at position {operation}",
+                    revision.0
+                ))
+            })
+    }
+
+    fn end_operation(
+        &mut self,
+        now: SchedTime,
+        id: JobId,
+        operation: usize,
+    ) -> Result<(), SimError> {
+        self.observer
+            .end_operation(&mut self.world, id, operation)?;
+        let job = &self.world.jobs()[&id];
+        // The present schedule does not contain this operation if it started before the plan.
+        if let OperationStatus::Done(run) = &job.operations[operation].status
+            && let Some(index) = run
+                .station
+                .as_ref()
+                .and_then(|s| self.station_numbers.get(s))
+        {
+            self.checks.add(Check::Start(Place::Station(*index)));
+        }
+        if let Some(place) = self.places.get(&(WorkRef::Job(id), operation + 1)) {
+            self.checks.add(Check::Start(*place));
+        }
+        if operation + 1 < job.operations.len() {
+            return Ok(());
+        }
+        let good = match self.random.and_then(|r| Some((r.trial, r.scrap?))) {
+            Some((trial, range)) => {
+                let key = self.order_key(&job.node, job.count)?;
+                events::scrapped_units(trial, key, job.start_qty, range)
+                    .and_then(|scrapped| job.start_qty.checked_sub(scrapped))
+                    .ok_or_else(|| error::arithmetic_overflow("number of scrapped units"))?
+            }
+            None => job.quantity,
+        };
+        let usable_at = self.ready_after(now, &job.node)?;
+        self.observer
+            .finish_job(&mut self.world, id, good, usable_at)?;
+        if good > Decimal::ZERO {
+            self.goods_usable(usable_at, SupplyKey::Job(id));
+        }
+        Ok(())
+    }
+
+    // Operations without work start at their scheduled start or later, in any number.
+    fn start_without_station(&mut self, now: SchedTime) -> Result<(), SimError> {
+        let queue = self.world.without_station();
+        let due = queue.partition_point(|entry| entry.start_at <= now);
+        let next = queue.get(due).map(|entry| entry.start_at);
+        let entries: Vec<_> = queue.iter().take(due).copied().collect();
+        if let Some(at) = next {
+            self.wake(at, Check::Start(Place::NoStation));
+        }
+        for entry in entries {
+            self.try_start(now, entry, Place::NoStation)?;
+        }
+        Ok(())
+    }
+
+    /// Starts the first operation in the line of an idle station, if it can start.
+    fn start_next(&mut self, now: SchedTime, index: usize) -> Result<(), SimError> {
+        let place = Place::Station(index);
+        let station = &self.world.stations()[self.stations[index].id];
+        if station.running.is_some() || station.down_until.is_some() {
+            return Ok(());
+        }
+        let Some(first) = station.queue.front().copied() else {
+            return Ok(());
+        };
+        let early = station.ended_early;
+        if now >= first.start_at {
+            if !self.try_start(now, first, place)? {
+                self.overdue.insert(index);
+            }
+            return Ok(());
+        }
+        self.wake(first.start_at, Check::Start(place));
+        // The operation before it ended early, so this one can use the time.
+        if early && self.may_start_early(now, first, place) {
+            self.try_start(now, first, place)?;
+        }
+        Ok(())
+    }
+
+    /// Lets one station take a later operation, because the first one is due and cannot start.
+    fn start_another(&mut self, now: SchedTime) -> Result<bool, SimError> {
+        while let Some(index) = self.overdue.pop_first() {
+            let place = Place::Station(index);
+            let station = &self.world.stations()[self.stations[index].id];
+            // Work of zero length can have made room for another first operation.
+            let due = |first: &QueuedOperation| first.start_at <= now;
+            if station.running.is_some() || !station.queue.front().is_some_and(due) {
+                continue;
+            }
+            let later: Vec<_> = station.queue.iter().skip(1).copied().collect();
+            for entry in later {
+                if (now >= entry.start_at || self.may_start_early(now, entry, place))
+                    && self.try_start(now, entry, place)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn may_start_early(&mut self, now: SchedTime, entry: QueuedOperation, place: Place) -> bool {
+        let bound = match entry.work {
+            WorkRef::Planned(id) => self.earliest_starts.get(&id).copied(),
+            WorkRef::Job(_) => None,
+        };
+        match bound.filter(|at| *at > now) {
+            Some(at) => {
+                self.wake(at, Check::Start(place));
+                false
+            }
+            None => true,
+        }
+    }
+
+    /// Starts an operation if its predecessor, its parts and its shift allow it.
+    ///
+    /// The caller has checked the scheduled start. If the answer is false,
+    /// the event that can change it wakes this place up.
+    fn try_start(
+        &mut self,
+        now: SchedTime,
+        entry: QueuedOperation,
+        place: Place,
+    ) -> Result<bool, SimError> {
+        let (work, operation) = (entry.work, entry.operation);
+        let check = Check::Start(place);
+        match self.after_predecessor(work, operation)? {
+            Some(at) if at > now => {
+                self.wake(at, check);
+                return Ok(false);
+            }
+            Some(_) => {}
+            None => return Ok(false),
+        }
+        if !self.has_parts(work, operation, check)? {
+            return Ok(false);
+        }
+        let (revision, start_qty) = match work {
+            WorkRef::Job(id) => {
+                let job = &self.world.jobs()[&id];
+                (job.bom_revision_id.clone(), job.start_qty)
+            }
+            WorkRef::Planned(id) => {
+                let lot = &self.world.lots()[&id];
+                let revision = lot.bom_revision_id.clone();
+                let revision = revision.ok_or_else(|| {
+                    error::invalid_plan(format!("{id:?} has work but no BOM revision"))
+                })?;
+                (revision, lot.start_qty)
+            }
+        };
+        let mut step = self.step(&revision, operation)?.clone();
+        step.remaining_qty = start_qty;
+        let mut run = match place {
+            Place::NoStation => None,
+            Place::Station(index) => {
+                let station = &self.stations[index];
+                let name = format!("{work:?}");
+                let run_s = run_s(&name, &step, station.efficiency)?;
+                let Some(run) = self.fit(now, index, &step, run_s) else {
+                    return Ok(false);
+                };
+                Some(run)
+            }
+        };
+
+        // The operation tries to start, so its order is real from now on.
+        let id = match work {
+            WorkRef::Job(id) => id,
+            WorkRef::Planned(lot) => self.create_job(lot)?,
+        };
+        if self.draw_part_use(id, operation)?
+            && !self.has_parts(WorkRef::Job(id), operation, check)?
+        {
+            return Ok(false);
+        }
+        if let (Some(planned), Place::Station(index)) = (&run, place) {
+            let mut run_s = planned.run_s;
+            if let Some(random) = self.random {
+                let job = &self.world.jobs()[&id];
+                let line = step.line_number;
+                let too_long = || error::arithmetic_overflow("number of seconds");
+                if let Some(range) = random.setup {
+                    let key = self.order_key(&job.node, job.count)?;
+                    let factor = events::setup_factor(random.trial, key, line, range);
+                    step.base_setup_s = factor.seconds(step.base_setup_s).ok_or_else(too_long)?;
+                }
+                if let Some(range) = random.run {
+                    let key = self.order_key(&job.node, job.count)?;
+                    let factor = events::run_factor(random.trial, key, line, range);
+                    run_s = factor.seconds(run_s).ok_or_else(too_long)?;
+                }
+            }
+            run = self.fit(now, index, &step, run_s);
+            if run.is_none() {
+                return Ok(false);
+            }
+        }
+
+        let run = run.unwrap_or(OperationRun {
+            station: None,
+            start_at: now,
+            end_at: now,
+            setup_s: 0,
+            run_s: 0,
+            segments: Vec::new(),
+        });
+        self.observer
+            .take_parts(&mut self.world, id, operation, self.scope)?;
+        self.events
+            .insert((run.end_at, Event::OperationEnds(id, operation)));
+        self.observer
+            .start_operation(&mut self.world, id, operation, run)?;
+        Ok(true)
+    }
+
+    // First instant after the operation before this one, with its passive times.
+    fn after_predecessor(
+        &self,
+        work: WorkRef,
+        operation: usize,
+    ) -> Result<Option<SchedTime>, SimError> {
+        let Some(before) = operation.checked_sub(1) else {
+            return Ok(Some(SchedTime(i64::MIN)));
+        };
+        let WorkRef::Job(id) = work else {
+            return Ok(None);
+        };
+        let job = &self.world.jobs()[&id];
+        let OperationStatus::Done(run) = &job.operations[before].status else {
+            return Ok(None);
+        };
+        let from = self.step(&job.bom_revision_id, before)?;
+        let to = self.step(&job.bom_revision_id, operation)?;
+        [from.move_s, from.wait_s, to.queue_s]
+            .into_iter()
+            .try_fold(run.end_at.0, i64::checked_add_unsigned)
+            .map(|at| Some(SchedTime(at)))
+            .ok_or_else(|| error::outside_clock(format!("operation {operation} of {id:?}")))
+    }
+
+    fn has_parts(
+        &mut self,
+        work: WorkRef,
+        operation: usize,
+        check: Check,
+    ) -> Result<bool, SimError> {
+        let ready = self.world.has_parts(work, operation, self.scope)?;
+        if !ready {
+            let needs = self.world.parts(work, operation, self.scope);
+            self.wait_for_units(&needs, check);
+        }
+        Ok(ready)
+    }
+
+    // The work must begin now. Otherwise the station tries again when its shift allows it.
+    fn fit(
+        &mut self,
+        now: SchedTime,
+        index: usize,
+        step: &SchedOperation,
+        run_s: u64,
+    ) -> Option<OperationRun> {
+        let station = &self.stations[index];
+        let run = begin(station.id, station.calendar, step, run_s, now)?;
+        if run.start_at > now {
+            self.wake(run.start_at, Check::Start(Place::Station(index)));
+            return None;
+        }
+        Some(run)
+    }
+
+    fn create_job(&mut self, lot: PlannedOrderId) -> Result<JobId, SimError> {
+        let id = self.observer.create_job(&mut self.world, lot)?;
+        for operation in 0..self.world.jobs()[&id].operations.len() {
+            if let Some(place) = self.places.remove(&(WorkRef::Planned(lot), operation)) {
+                self.places.insert((WorkRef::Job(id), operation), place);
+            }
+        }
+        Ok(id)
+    }
+
+    // Sets the real need of each part that the operation takes. A second call
+    // draws the same numbers. Returns whether the use of parts is random.
+    fn draw_part_use(&mut self, id: JobId, operation: usize) -> Result<bool, SimError> {
+        let Some((trial, range)) = self.random.and_then(|r| Some((r.trial, r.parts?))) else {
+            return Ok(false);
+        };
+        for (key, planned) in self.world.parts(WorkRef::Job(id), operation, self.scope) {
+            let NeedKey::JobLine(_, index) = key else {
+                continue;
+            };
+            let job = &self.world.jobs()[&id];
+            let line = &job.lines[index];
+            let path: Vec<_> = line.path.iter().map(|key| &**key).collect();
+            let order = self.order_key(&job.node, job.count)?;
+            let factor = events::part_use_factor(trial, order, &path, range);
+            let (numerator, denominator) = self.planner.part_use(job, line)?;
+            let needed = job
+                .start_qty
+                .checked_mul(numerator)
+                .and_then(|units| factor.quantity(units, denominator))
+                .ok_or_else(|| error::arithmetic_overflow("number of used parts"))?;
+            if needed != planned {
+                let node = line.node.clone();
+                self.world.set_needed(id, index, needed)?;
+                if needed < planned {
+                    self.more_units(&node);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn order_key(&self, node: &PoolNodeKey, number: u32) -> Result<OrderKey<'a>, SimError> {
+        Ok(OrderKey {
+            item: name_of(&self.names.items, &node.item_id)?,
+            site: name_of(&self.names.sites, &node.site_location_id)?,
+            number,
+        })
+    }
+}
+
+fn name_of<'a>(names: &'a BTreeMap<ExtKey, String>, id: &ExtKey) -> Result<&'a str, SimError> {
+    names
+        .get(id)
+        .map(String::as_str)
+        .ok_or_else(|| error::invalid_start(format!("{} has no business key", id.0)))
+}
+
+fn no_working_day(site: &ExtKey) -> SimError {
+    error::outside_clock(format!("the next working day of site {}", site.0))
+}
+
+// Stations of the factory by durable key, with their calendars and stops.
+fn stations<'a>(
+    schedule: &'a StaticSchedule,
+    world: &World,
+    events: Option<&RandomEvents>,
+) -> Result<Vec<StationData<'a>>, SimError> {
+    let calendars: BTreeMap<_, _> = schedule
+        .calendars
+        .iter()
+        .map(|calendar| (&calendar.calendar_id, calendar.intervals.as_slice()))
+        .collect();
+    let mut stations = Vec::with_capacity(world.stations().len());
+    for resource in &schedule.resources {
+        if !world.stations().contains_key(&resource.id) {
+            continue;
+        }
+        let calendar = calendars.get(&resource.calendar_id).copied();
+        let calendar = calendar.ok_or_else(|| {
+            error::invalid_start(format!("station {} has no calendar", resource.durable_key))
+        })?;
+        let key = resource.durable_key.as_str();
+        stations.push(StationData {
+            id: &resource.id,
+            key,
+            calendar,
+            efficiency: resource.efficiency_factor,
+            stops: events
+                .and_then(|e| Some((e.trial, e.stops?)))
+                .map(|(trial, stops)| StationStopList::new(trial, key, stops, calendar)),
+            stop: None,
+        });
+    }
+    if stations.len() != world.stations().len() {
+        return Err(error::invalid_start("a station has no resource data"));
+    }
+    stations.sort_unstable_by_key(|station| station.key);
+    Ok(stations)
+}
+
+fn pop_at<T: Copy + Ord>(
+    events: &mut BTreeSet<(SchedTime, T)>,
+    now: SchedTime,
+) -> Option<(SchedTime, T)> {
+    has_at(events, now).then(|| events.pop_first()).flatten()
+}
+
+// Nothing may lie before the present second, because then it would never happen.
+fn has_at<T: Copy + Ord>(events: &BTreeSet<(SchedTime, T)>, now: SchedTime) -> bool {
+    let first = events.first().map(|(at, _)| *at);
+    assert!(
+        first.is_none_or(|at| at >= now),
+        "an event at {first:?} was missed at {now:?}"
+    );
+    first == Some(now)
+}

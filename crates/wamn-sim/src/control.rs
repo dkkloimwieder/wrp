@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use serde_json::Value;
 use sim_core::result::SimulationResult;
+use sim_core::settings::SettingFault;
 use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
 use tokio::time::sleep;
 use uuid::Uuid;
 
-use crate::{Error, FieldError, error, store};
+use crate::{Error, error, store};
 
 // Database-wide advisory lock key, ASCII "WAMN-SIM".
 const SIMULATION_LOCK: i64 = i64::from_be_bytes(*b"WAMN-SIM");
@@ -163,7 +164,7 @@ impl RunHandle {
 /// be stored.
 /// Database errors insert no run.
 pub async fn admit(pool: &PgPool, new: &NewRun) -> Result<RunHandle, Error> {
-    let fault = |field: &str, message: &str| FieldError {
+    let fault = |field: &str, message: &str| SettingFault {
         field: field.into(),
         message: message.into(),
     };

@@ -14,6 +14,7 @@ use mrp_core::{
     SupplyOccurrence, SupplyType, plan_compact,
 };
 use rust_decimal::Decimal;
+use sched_core::material::MaterialScope::{Operation, Order};
 use sched_core::{SchedTime, Trip};
 use sim_core::SimError;
 use sim_core::assign::{NewPlan, RouteLine, Routes, read_plan};
@@ -21,7 +22,6 @@ use sim_core::fixture::{date, lot, midnight, need, node, part, peg, purchase, ru
 use sim_core::ids::{
     JobId, NeedKey, PegSupply, PurchaseId, SaleId, SupplyKey, TransferId, WorkRef,
 };
-use sim_core::settings::MaterialScope::{Operation, Order};
 use sim_core::world::{OpenSale, Opening, QueuedOperation, World};
 
 fn units(number: i64) -> Decimal {

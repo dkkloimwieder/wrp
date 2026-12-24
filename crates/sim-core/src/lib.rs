@@ -6,7 +6,7 @@ pub mod assign;
 pub mod basis;
 pub mod calendar;
 pub mod causes;
-mod engine;
+pub mod engine;
 mod error;
 #[cfg(feature = "test-util")]
 pub mod fixture;
@@ -18,7 +18,7 @@ mod plan_input;
 mod runner;
 mod sched_input;
 pub mod settings;
-mod stations;
+pub mod stations;
 mod stats;
 pub mod stock;
 pub mod world;
