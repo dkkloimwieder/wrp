@@ -231,6 +231,14 @@ async fn invalid_options_and_unknown_mrp_run_are_refused_before_admission(
         assert!(failure(&pool, args)?.contains("--lookahead-s"));
     }
     assert!(failure(&pool, &["run", "--horizon-days", "0"])?.contains("--horizon-days"));
+    assert!(failure(&pool, &["run", "--max-days-early", "-2"])?.contains("max_days_early"));
+    assert!(
+        failure(
+            &pool,
+            &["run", "--max-days-early", "2", "--material", "off"]
+        )?
+        .contains("material_mode")
+    );
     let missing = Uuid::now_v7().to_string();
     let error = failure(&pool, &["run", "--mrp-run", &missing])?;
     assert!(error.contains("unknown") && error.contains(&missing));
@@ -292,13 +300,20 @@ async fn setup_aware_policy_reaches_the_engine_and_failures_go_to_stderr(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn fail_fast_is_opt_in_and_saved_at_admission(pool: PgPool) -> Result<()> {
-    for (args, expected) in [(&["run", "--fail-fast"][..], true), (&["run"], false)] {
+async fn run_options_and_defaults_are_saved_at_admission(pool: PgPool) -> Result<()> {
+    for (args, expected) in [
+        (
+            &["run", "--fail-fast", "--max-days-early", "-1"][..],
+            (true, -1),
+        ),
+        (&["run"], (false, 0)),
+    ] {
         let run = id(&success(&pool, args)?)?;
-        let stored: bool = sqlx::query_scalar("SELECT fail_fast FROM sched_run WHERE id = $1")
-            .bind(run)
-            .fetch_one(&pool)
-            .await?;
+        let stored: (bool, i32) =
+            sqlx::query_as("SELECT fail_fast, max_days_early FROM sched_run WHERE id = $1")
+                .bind(run)
+                .fetch_one(&pool)
+                .await?;
         assert_eq!(stored, expected);
     }
     Ok(())

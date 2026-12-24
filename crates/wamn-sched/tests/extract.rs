@@ -15,6 +15,7 @@ fn options() -> ExtractOptions {
         capacity_mode: CapacityMode::Infinite,
         direction: Direction::Backward,
         material_mode: MaterialConstraintMode::On,
+        max_days_early: 0,
         priority_policy: PriorityPolicy::PriorityDueDate,
         fail_fast: false,
         mrp_run_id: None,
@@ -81,5 +82,24 @@ async fn invalid_timezone_names_the_stored_zone(pool: PgPool) -> TestResult {
         .ok_or("accepted invalid timezone")?;
     assert!(error.is_invalid_timezone());
     assert!(error.to_string().contains("No/Such_Zone"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn extraction_refuses_invalid_early_starts(pool: PgPool) -> TestResult {
+    let mut opts = options();
+    opts.max_days_early = -2;
+    assert!(
+        extract(&pool, &opts)
+            .await
+            .is_err_and(|err| err.is_invalid_max_days_early())
+    );
+    opts.max_days_early = -1;
+    opts.material_mode = MaterialConstraintMode::Off;
+    assert!(
+        extract(&pool, &opts)
+            .await
+            .is_err_and(|err| err.is_invalid_max_days_early())
+    );
     Ok(())
 }

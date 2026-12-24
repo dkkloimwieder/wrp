@@ -170,7 +170,7 @@ async fn row_213_direct_production_lateness(pool: PgPool) -> Result {
     .await?;
     wamn_mrp::set_planning_timezone(&pool, "UTC").await?;
     let expected = json!({
-        "run_id":run.to_string(), "mrp_run_id":mrp.to_string(), "plan_capacity":false,
+        "run_id":run.to_string(), "mrp_run_id":mrp.to_string(), "plan_capacity":false, "max_days_early":0,
         "orders":{"total":5,"unscheduled":1,"late":2,"average_days_late":1,"max_days_late":1},
         "sales_lines":{"total":4,"made":3,"evaluated":2,"unscheduled":1,"late":2,
                        "average_days_late":1.5,"max_days_late":2}
@@ -179,7 +179,12 @@ async fn row_213_direct_production_lateness(pool: PgPool) -> Result {
     // Later conversion cannot change which order was scheduled in this run.
     wamn_mrp::convert_firm_planned_order(&pool, later.id).await?;
     let other = schedule(&pool, Some(mrp), "Asia/Tokyo").await?;
+    sqlx::query("UPDATE sched_run SET material_mode='on', max_days_early=-1 WHERE id=$1")
+        .bind(other)
+        .execute(&pool)
+        .await?;
     let data = finish_and_summarize(&pool, other).await?;
+    assert_eq!(data["max_days_early"], -1);
     assert_eq!(
         data["sales_lines"],
         json!({"total":4,"made":3,"evaluated":0,
@@ -315,7 +320,7 @@ async fn no_linked_plan_or_late_orders(pool: PgPool) -> Result {
     assert_eq!(
         finish_and_summarize(&pool, run).await?,
         json!({
-            "run_id":run.to_string(),"mrp_run_id":null,"plan_capacity":null,"sales_lines":null,
+            "run_id":run.to_string(),"mrp_run_id":null,"plan_capacity":null,"max_days_early":0,"sales_lines":null,
             "orders":{"total":0,"unscheduled":0,"late":0,"average_days_late":null,"max_days_late":null}
         })
     );

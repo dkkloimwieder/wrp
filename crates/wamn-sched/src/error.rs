@@ -27,6 +27,8 @@ enum ErrorType {
     RunInProgress,
     #[error("infinite capacity is for simulation only")]
     InvalidRunMode,
+    #[error("max_days_early {0}")]
+    InvalidMaxDaysEarly(&'static str),
     #[error("unknown scheduling run {0}")]
     UnknownRun(Uuid),
     #[error("scheduling run {0} is {1}, expected running")]
@@ -78,6 +80,10 @@ pub(crate) fn run_in_progress() -> Error {
 
 pub(crate) fn invalid_run_mode() -> Error {
     capture(ErrorType::InvalidRunMode)
+}
+
+pub(crate) fn invalid_max_days_early(reason: &'static str) -> Error {
+    capture(ErrorType::InvalidMaxDaysEarly(reason))
 }
 
 pub(crate) fn unknown_run(id: Uuid) -> Error {
@@ -171,6 +177,11 @@ impl Error {
     /// Returns whether infinite capacity prevents publication.
     pub fn is_invalid_run_mode(&self) -> bool {
         matches!(self.error_type, ErrorType::InvalidRunMode)
+    }
+
+    /// Returns whether the scheduler rejected the early start limit.
+    pub fn is_invalid_max_days_early(&self) -> bool {
+        matches!(self.error_type, ErrorType::InvalidMaxDaysEarly(_))
     }
 
     /// Returns whether the scheduling run does not exist.

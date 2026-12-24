@@ -107,6 +107,7 @@ async fn completion_preserves_inputs_and_publication_freezes_metadata(pool: PgPo
             "capacity_mode = 'infinite'",
             "direction = 'backward'",
             "material_mode = 'on'",
+            "max_days_early = 2",
             "priority_policy = 'other'",
             "lookahead_s = 1",
             "snapshot_at = snapshot_at - interval '1 hour'",
@@ -134,6 +135,7 @@ async fn completion_preserves_inputs_and_publication_freezes_metadata(pool: PgPo
     run(&pool, false, "published").await?;
     for change in [
         "planning_timezone = 'EST'",
+        "max_days_early = -1",
         "completed_at = now()",
         "error_message = 'new'",
         "admission_seq = 1",

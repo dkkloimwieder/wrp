@@ -609,3 +609,32 @@ async fn fail_fast_decodes_advisory_headers_before_routes(pool: PgPool) -> TestR
     assert_header_error(&pool, &options, "quantity").await?;
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn early_start_uses_local_dates_across_the_spring_clock_change(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let mut options = SchedFixture { base: &f }.options();
+    options.mrp_run_id = Some(splits(&f).await?);
+    sqlx::raw_sql(
+        "UPDATE system_setting SET timezone = 'America/New_York';
+         UPDATE mrp_planned_order SET release_date = '2026-03-09', receipt_date = '2026-03-10',
+                available_date = '2026-03-10'",
+    )
+    .execute(&pool)
+    .await?;
+    options.snapshot_at = "2026-03-07T00:00:00Z".parse()?;
+    options.horizon_end_at = "2026-03-11T00:00:00Z".parse()?;
+    options.material_mode = MaterialConstraintMode::On;
+    options.max_days_early = 2;
+    let data = extract(&pool, &options).await?;
+    let order = &data.snapshot.orders[0];
+    assert_eq!(order.earliest_start_at, Some(SchedTime(5 * 3600)));
+    assert_eq!(order.due_at, SchedTime(76 * 3600));
+    options.max_days_early = i32::MAX;
+    assert!(
+        extract(&pool, &options)
+            .await
+            .is_err_and(|err| err.is_invalid_max_days_early())
+    );
+    Ok(())
+}

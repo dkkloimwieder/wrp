@@ -37,12 +37,34 @@ pub struct ExtractOptions {
     pub direction: Direction,
     /// Whether external material availability constrains placement.
     pub material_mode: MaterialConstraintMode,
+    /// Calendar days before the MRP release date. Use -1 to remove the limit.
+    pub max_days_early: i32,
     /// Selection rule for ready operations.
     pub priority_policy: PriorityPolicy,
     /// Fail the run on the first order error.
     pub fail_fast: bool,
     /// Source of advisory orders and material pegs, if any.
     pub mrp_run_id: Option<Uuid>,
+}
+
+/// Checks the release date limit before the caller selects an MRP run.
+///
+/// # Errors
+///
+/// Rejects values below -1 and early starts without material checks.
+pub fn validate_max_days_early(
+    days: i32,
+    material_mode: MaterialConstraintMode,
+) -> Result<(), Error> {
+    if days < -1 {
+        return Err(error::invalid_max_days_early("must be at least -1."));
+    }
+    if days != 0 && material_mode == MaterialConstraintMode::Off {
+        return Err(error::invalid_max_days_early(
+            "must be 0 when material_mode is off.",
+        ));
+    }
+    Ok(())
 }
 
 /// Scheduling inputs and publication metadata captured together.
@@ -147,9 +169,9 @@ impl Extracted {
 ///
 /// # Errors
 ///
-/// Returns an error for database failures, an invalid timezone or an empty
-/// or unrepresentable scheduling horizon.
+/// Returns an error for database failures, invalid options or dates outside the supported range.
 pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracted, Error> {
+    validate_max_days_early(options.max_days_early, options.material_mode)?;
     extract_for_run(pool, options, RunType::Simulation).await
 }
 
@@ -226,7 +248,7 @@ pub(crate) async fn extract_for_run(
     let routes = operations::load(&mut tx, centers, &data.snapshot).await?;
     work_orders::load(&mut tx, clock, &routes, options.fail_fast, &mut data).await?;
     if let Some(run) = options.mrp_run_id {
-        advisory::load(&mut tx, clock, run, &routes, options.fail_fast, &mut data).await?;
+        advisory::load(&mut tx, clock, run, &routes, options, &mut data).await?;
         material::load(&mut tx, clock, run, &mut data).await?;
     } else if options.material_mode == MaterialConstraintMode::On {
         data.warnings

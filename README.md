@@ -240,6 +240,27 @@ The scheduler books both operations, one for the rotor and one for the pump. It 
 
 ### Run options and ejected orders
 
+Use `--max-days-early N` to let planned and firm planned orders start before the MRP release date.
+The default of `0` keeps local midnight on the release date as the earliest start.
+For example, `--max-days-early 2` lets a job with a Monday release start at midnight on Saturday.
+The scheduler counts calendar days in the planning time zone.
+Use `-1` to remove the release date limit.
+This option leaves work orders and due dates unchanged.
+
+Each operation waits for the run to start and for its predecessors to finish.
+A finite schedule also requires a free station. An infinite simulation ignores competing bookings.
+With material checks on, each operation waits for its own parts.
+An external receipt without an availability date blocks the operation.
+This rule also applies at the default of `0`, even if the peg marks the receipt as certain.
+Only certain, usable stock on hand counts as external supply without a date.
+If stock has an availability date, the operation waits for the receiving cutoff on that date.
+
+For `POST /api/scheduling/run`, send `"max_days_early":2` for the same two days.
+The scheduler rejects values below `-1`.
+For any value other than zero, keep `--material on` or `"material_mode":"on"`.
+The API returns HTTP 422 with code `invalid_data` if the value breaks either rule.
+The `sched_run` table records the setting for each run.
+
 By default, `run` ejects an order with invalid order or route data and continues with the other orders.
 It records each operation that still needs scheduling as `unscheduled` and reports each fault as `invalid_data`.
 An ejected order adds no bookings or load.
@@ -411,7 +432,9 @@ It prints your two schedule summaries as JSON under `off` and `on`.
 `GET /api/scheduling/summary?run=ID` takes the schedule ID. Omit `run` for the published schedule.
 If the run has status `running` or `failed`, the API returns HTTP 409 with code `conflict` and names the status in the message.
 If you omit `run` and no published schedule exists, the API also returns HTTP 409.
-Check `run_id`, `mrp_run_id` and `plan_capacity` first.
+Check `run_id` and `mrp_run_id` first.
+The summary reports `plan_capacity` from the linked MRP run and `max_days_early` from the selected schedule.
+It reports `max_days_early` even when the schedule has no linked MRP run.
 Compare `orders.total`, `unscheduled` and `late`. An order runs late when its last operation ends after its due time.
 
 For sales lines, **direct production lateness** measures only production that MRP assigns directly to sales.
@@ -582,6 +605,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0005](migrations/0005_combine_days.sql) adds `combine_days` to `item_planning_policy`. The default is one day.
 - [0006](migrations/0006_plan_capacity.sql) adds capacity settings, the run switch, daily load tables and the `capacity_delay` message.
 - [0007](migrations/0007_capacity_buffer.sql) adds `capacity_buffer_days` and `max_plan_rows` to `system_setting`.
+- [0008](migrations/0008_max_days_early.sql) adds `max_days_early` to `sched_run`.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.

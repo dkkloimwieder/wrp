@@ -10238,6 +10238,9 @@
             ],
             "type": "string"
           },
+          "max_days_early": {
+            "type": "integer"
+          },
           "mrp_run_id": {
             "format": "uuid",
             "type": [
@@ -10284,6 +10287,7 @@
           "id",
           "lookahead_s",
           "material_mode",
+          "max_days_early",
           "mrp_run_id",
           "planning_timezone",
           "priority_policy",
@@ -19050,6 +19054,21 @@
                       "null"
                     ]
                   },
+                  "max_days_early": {
+                    "default": 0,
+                    "description": "Allow planned and firm planned orders to start this many calendar days before the MRP release date. Use -1 to remove the limit. Any value other than zero requires material_mode on.",
+                    "examples": [
+                      0,
+                      2,
+                      -1
+                    ],
+                    "maximum": 2147483647,
+                    "minimum": -1,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
                   "mrp_run_id": {
                     "description": "Defaults to the published MRP run. Without one the service returns 409.",
                     "format": "uuid",
@@ -19259,6 +19278,12 @@
                 "schema": {
                   "additionalProperties": false,
                   "properties": {
+                    "max_days_early": {
+                      "description": "The number of calendar days the selected schedule allows before the MRP release date. A value of -1 removes the release date limit.",
+                      "maximum": 2147483647,
+                      "minimum": -1,
+                      "type": "integer"
+                    },
                     "mrp_run_id": {
                       "description": "MRP run linked to the schedule, or null if there is none.",
                       "format": "uuid",
@@ -19372,6 +19397,7 @@
                     }
                   },
                   "required": [
+                    "max_days_early",
                     "mrp_run_id",
                     "orders",
                     "plan_capacity",

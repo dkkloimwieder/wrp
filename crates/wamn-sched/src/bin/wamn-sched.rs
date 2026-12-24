@@ -50,6 +50,10 @@ struct RunArgs {
     /// Respect material availability.
     #[arg(long, default_value = "on", value_parser = ["on", "off"])]
     material: String,
+    /// Allow planned and firm planned orders to start this many calendar days early.
+    /// Use -1 for no release date limit. Early starts require --material on.
+    #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+    max_days_early: i32,
     /// Priority policy for ready operations.
     #[arg(long, value_enum, default_value = "due_date")]
     priority_policy: Policy,
@@ -108,6 +112,7 @@ fn options(args: RunArgs) -> Result<RunOptions> {
             } else {
                 MaterialConstraintMode::On
             },
+            max_days_early: args.max_days_early,
             priority_policy,
             fail_fast: args.fail_fast,
             mrp_run_id: args.mrp_run,

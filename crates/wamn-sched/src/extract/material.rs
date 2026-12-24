@@ -269,7 +269,10 @@ pub(super) async fn load(
                 continue;
             }
         }
-        if input.uncertain {
+        // Only on-hand stock can be ready without a date or a supplying operation.
+        if input.uncertain
+            || (input.ready_at.is_none() && input.supply_type.as_deref() != Some("inventory"))
+        {
             *status = MaterialStatus::UnknownBlocked;
         } else if let Some(at) = input.ready_at {
             let ready = clock.to_sched(at)?;

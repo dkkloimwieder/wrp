@@ -1,5 +1,5 @@
 WITH run AS (
-    SELECT id, mrp_run_id, planning_timezone FROM sched_run WHERE id = $1
+    SELECT id, mrp_run_id, planning_timezone, max_days_early FROM sched_run WHERE id = $1
 ), operations AS (
     -- Filter both tables through run so PostgreSQL estimates an average run size.
     -- Before ANALYZE, seeing the new ID at planning time can make it estimate
@@ -88,7 +88,7 @@ WITH run AS (
     ) measured
 )
 SELECT row_to_json(summary)::text FROM (
-    SELECT run.id AS run_id, m.id AS mrp_run_id, m.plan_capacity,
+    SELECT run.id AS run_id, m.id AS mrp_run_id, m.plan_capacity, run.max_days_early,
            order_summary AS orders,
            CASE WHEN m.id IS NOT NULL THEN sales_summary END AS sales_lines
     FROM run

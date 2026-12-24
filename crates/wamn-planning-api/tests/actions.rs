@@ -244,6 +244,7 @@ async fn a_second_authoritative_schedule_is_rejected(pool: PgPool) -> Result<()>
             capacity_mode: sched_core::CapacityMode::Finite,
             direction: sched_core::Direction::Forward,
             material_mode: sched_core::MaterialConstraintMode::On,
+            max_days_early: 0,
             priority_policy: sched_core::PriorityPolicy::DueDate,
             fail_fast: false,
             mrp_run_id: Some(run["run_id"].as_str().context("No run id")?.parse()?),
@@ -395,6 +396,7 @@ async fn scheduling_uses_the_requested_plan_and_checks_options(pool: PgPool) -> 
     assert_eq!(run["capacity_mode"], "infinite");
     assert_eq!(run["direction"], "backward");
     assert_eq!(run["material_mode"], "off");
+    assert_eq!(run["max_days_early"], 0);
     assert_eq!(run["priority_policy"], "setup_aware_due_date");
     assert_eq!(run["lookahead_s"], 3600);
     assert_eq!(run["fail_fast"], true);
@@ -508,5 +510,35 @@ async fn mrp_finishes_after_the_client_disconnects(pool: PgPool) -> Result<()> {
     lock.rollback().await?;
     wait_for(&pool, "published").await?;
     server.abort();
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn scheduling_validates_early_starts_before_selecting_a_plan(pool: PgPool) -> Result<()> {
+    for (body, reason) in [
+        (json!({"max_days_early":-2}), "-1"),
+        (json!({"max_days_early":1.5}), "integer"),
+        (json!({"max_days_early":2147483648_i64}), "2147483647"),
+        (
+            json!({"max_days_early":-1, "material_mode":"off"}),
+            "material_mode",
+        ),
+    ] {
+        let response = post(&pool, SCHEDULE, body, 422).await?;
+        assert_eq!(response["code"], "invalid_data");
+        let message = response["message"].as_str().context("No message")?;
+        assert!(
+            message.contains("max_days_early") && message.contains(reason),
+            "{message}"
+        );
+    }
+    plan(&pool).await?;
+    post(&pool, SCHEDULE, json!({"max_days_early":2}), 200).await?;
+    let doc = get(&pool, "/api/scheduling").await?;
+    assert_eq!(doc["sched_run"][0]["max_days_early"], 2);
+    let table = get(&pool, "/api/scheduling/table/sched_run").await?;
+    assert_eq!(table["rows"][0]["max_days_early"], 2);
+    let summary = get(&pool, "/api/scheduling/summary").await?;
+    assert_eq!(summary["max_days_early"], 2);
     Ok(())
 }

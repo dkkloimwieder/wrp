@@ -8,7 +8,7 @@ use sched_core::{OrderRef, SchedOrder};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::{Clock, Extracted, Faults, operations::Routes};
+use super::{Clock, ExtractOptions, Extracted, Faults, operations::Routes};
 use crate::{
     Error,
     convert::{joined_key, key},
@@ -42,7 +42,7 @@ pub(super) async fn load(
     clock: Clock,
     mrp_run_id: Uuid,
     routes: &Routes,
-    fail_fast: bool,
+    options: &ExtractOptions,
     data: &mut Extracted,
 ) -> Result<(), Error> {
     // Rank splits separately so fail_fast still decodes headers in the original order.
@@ -79,7 +79,7 @@ pub(super) async fn load(
                                  a.raw_release_date, a.raw_receipt_date, a.raw_quantity
                     ORDER BY a.split_index, origin.admission_seq, a.origin_run_id, a.origin_planned_order_id
                 ) AS occurrence,
-                a.release_date::timestamp AT TIME ZONE $2::text AS earliest_start_at,
+                (a.release_date - nullif($4::integer, -1))::timestamp AT TIME ZONE $2::text AS earliest_start_at,
                 a.receipt_date::timestamp AT TIME ZONE $2::text AS due_at
          FROM headers a JOIN item i ON i.id = a.item_id
          LEFT JOIN mrp_run origin ON origin.id = a.origin_run_id
@@ -90,9 +90,19 @@ pub(super) async fn load(
     )
     .bind(mrp_run_id)
     .bind(&data.planning_timezone)
-    .bind(fail_fast)
+    .bind(options.fail_fast)
+    .bind(options.max_days_early)
     .fetch_all(&mut *db)
-    .await?;
+    .await
+    .map_err(|e| {
+        if options.max_days_early > 0
+            && e.as_database_error().and_then(|db| db.code()).as_deref() == Some("22008")
+        {
+            error::invalid_max_days_early("puts the start date outside the supported range.")
+        } else {
+            Error::from(e)
+        }
+    })?;
 
     let revisions: Vec<_> = rows.iter().map(|r| r.bom_revision_id).collect();
     let steps = sqlx::query(
@@ -158,7 +168,7 @@ pub(super) async fn load(
             durable_key = format!("{durable_key}#{}", row.occurrence);
         }
         let mut faults = Faults {
-            fail_fast,
+            fail_fast: options.fail_fast,
             header: messages,
             ..Faults::default()
         };

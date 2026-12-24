@@ -83,6 +83,7 @@ impl From<wamn_sched::Error> for Error {
             Error::new(StatusCode::CONFLICT, message(&error))
         } else if error.is_invalid_horizon()
             || error.is_invalid_run_mode()
+            || error.is_invalid_max_days_early()
             || error.is_invalid_timezone()
             || error.is_unknown_value()
             || error.is_invalid_quantity()
@@ -310,6 +311,7 @@ pub(crate) struct Scheduling {
     capacity_mode: Option<String>,
     direction: Option<String>,
     material_mode: Option<String>,
+    max_days_early: Option<Value>,
     priority_policy: Option<String>,
     lookahead_s: Option<i64>,
     #[serde(default)]
@@ -362,6 +364,16 @@ impl Scheduling {
             "off" => MaterialConstraintMode::Off,
             _ => return Err(invalid("Unknown material_mode.")),
         };
+        let max_days_early = match &self.max_days_early {
+            None => 0,
+            Some(value) => value
+                .as_i64()
+                .and_then(|days| i32::try_from(days).ok())
+                .ok_or_else(|| {
+                    invalid("max_days_early must be an integer between -1 and 2147483647.")
+                })?,
+        };
+        wamn_sched::extract::validate_max_days_early(max_days_early, material_mode)?;
         let priority_policy = self.priority()?;
         let id = match &self.mrp_run_id {
             Some(id) => Uuid::parse_str(id).map_err(|_| Error::bad_request())?,
@@ -384,6 +396,7 @@ impl Scheduling {
                 capacity_mode,
                 direction,
                 material_mode,
+                max_days_early,
                 priority_policy,
                 fail_fast: self.fail_fast,
                 mrp_run_id: Some(id),

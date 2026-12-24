@@ -113,6 +113,7 @@ fn runs(paths: &mut Value) {
     options["direction"] = json!({"type":["string","null"],"enum":["forward","backward",null],"default":"forward","description":"Backward scheduling requires infinite capacity."});
     options["material_mode"] =
         json!({"type":["string","null"],"enum":["on","off",null],"default":"on"});
+    options["max_days_early"] = json!({"type":["integer","null"],"minimum":-1,"maximum":2147483647,"default":0,"description":"Allow planned and firm planned orders to start this many calendar days before the MRP release date. Use -1 to remove the limit. Any value other than zero requires material_mode on.","examples":[0,2,-1]});
     options["priority_policy"] = json!({"type":["string","null"],"enum":["due_date","priority_due_date","critical_ratio","setup_aware_due_date",null],"default":"due_date","description":"Finite capacity does not support setup_aware_due_date."});
     options["lookahead_s"] = json!({"type":["integer","null"],"minimum":0,"maximum":2147483647,"description":"Supply seconds only for setup_aware_due_date. That policy requires this value."});
     options["fail_fast"] =
@@ -156,6 +157,7 @@ fn scheduling_summary() -> Value {
         "run_id":{"type":"string","format":"uuid","description":"Selected scheduling run."},
         "mrp_run_id":{"type":["string","null"],"format":"uuid","description":"MRP run linked to the schedule, or null if there is none."},
         "plan_capacity":{"type":["boolean","null"],"description":"Whether the linked MRP run planned by capacity, or null if there is no linked run."},
+        "max_days_early":{"type":"integer","minimum":-1,"maximum":2147483647,"description":"The number of calendar days the selected schedule allows before the MRP release date. A value of -1 removes the release date limit."},
         "orders":orders, "sales_lines":lines
     }));
     let mut get = operation(

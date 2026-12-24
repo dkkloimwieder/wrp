@@ -9,6 +9,7 @@ The first external review keeps PostgreSQL 19 because WAMN main targets PostgreS
 
 WAMN replaces the stand-ins in [migration 0001](../migrations/0001_wamn_base_standin.sql) and [migration 0003](../migrations/0003_sched_base_standin.sql), including their local lookups, seed rows, sequences and triggers.
 Keep the MRP tables from [migration 0002](../migrations/0002_wamn_mrp.sql) and the scheduling tables from [migration 0004](../migrations/0004_wamn_sched.sql).
+Keep the `sched_run.max_days_early` column and both constraints from [migration 0008](../migrations/0008_max_days_early.sql).
 
 The Planning API in `wamn-planning-api` is a stand-in.
 In WAMN, generated operations replace the read calls and the import.

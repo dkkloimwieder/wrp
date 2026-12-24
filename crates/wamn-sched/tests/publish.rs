@@ -23,6 +23,7 @@ fn options(run_type: RunType) -> RunOptions {
             capacity_mode: CapacityMode::Finite,
             direction: Direction::Forward,
             material_mode: MaterialConstraintMode::Off,
+            max_days_early: 0,
             priority_policy: PriorityPolicy::PriorityDueDate,
             fail_fast: false,
             mrp_run_id: None,
