@@ -191,13 +191,14 @@ The calculation reads costs, rates, setup times and run rates with 15 decimals. 
 
 ## Adapt the simulation
 
-Keep the three tables of [migration 0014](../migrations/0014_simulation.sql) and `sim_run.warnings` from [migration 0015](../migrations/0015_simulation_warnings.sql). Only `wamn-sim` writes them. Exclude them from the generated write operations.
+Keep the three tables of [migration 0014](../migrations/0014_simulation.sql) and the columns of `sim_run` from [migration 0015](../migrations/0015_simulation_warnings.sql) and [migration 0016](../migrations/0016_simulation_cancel.sql). Only `wamn-sim` writes them. Exclude them from the generated write operations.
 The [simulation document](plan/wamn_sim_v0_1.md) defines the loop and the results.
 
 - One database session owns a run from its start to its end. It holds the advisory lock `WAMN-SIM`, the 64-bit number of these eight ASCII bytes. Reserve this key.
 - This lock does not stop MRP, scheduling or postings. The simulation reads its data once, in one read-only transaction.
 - The calculation needs one process for the whole run, with several threads and minutes or hours of time. It cannot continue after a stop.
-- Call `wamn_sim::fail_lost_runs` when a service starts. It marks runs without a lock as failed.
+- Call `wamn_sim::fail_lost_runs` when a service starts. It marks runs without a lock as failed, or as canceled after a request to cancel them.
+- Stop and delete runs only with `wamn_sim::cancel_run` and `wamn_sim::delete_runs`. They lock the row of the run, so a cancel and the end of a run never contradict each other.
 - `sim_item_cost` refers to `item` and `location`. An item with simulation results cannot be deleted. Delete the run first, which also deletes its results.
 - `sim_run.settings` contains the complete settings. `sim_result.work_centers` has the ID of each work center in JSON without a foreign key.
 - All values use one currency.

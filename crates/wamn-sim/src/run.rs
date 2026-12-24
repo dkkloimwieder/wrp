@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::fmt::Display;
 use std::future::{Future, poll_fn};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -11,6 +11,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use sim_core::result::SimulationResult;
+use tokio::sync::RwLock;
 use tokio::task::spawn_blocking;
 use tokio::time::sleep;
 
@@ -24,6 +25,8 @@ pub struct Progress {
     trials: AtomicU32,
     replans: AtomicU32,
     stopped: AtomicBool,
+    // Each step of the start data holds it for reading.
+    steps: Arc<RwLock<()>>,
 }
 
 impl Progress {
@@ -37,12 +40,49 @@ impl Progress {
         self.trials.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+    }
+
     /// Returns whether the calculation must stop, because nobody can store its result.
     ///
     /// Each thread asks before each replan.
     #[must_use]
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
+    }
+
+    /// Runs a long step of the start data outside the threads of the database sessions.
+    ///
+    /// If the future is dropped, the step still goes on. So a long step asks
+    /// [Self::is_stopped] and then returns anything, because nobody gets its result.
+    /// A canceled run waits for the end of the step.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the runtime ends before the step.
+    pub async fn blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        step: impl FnOnce(&Self) -> T + Send + 'static,
+    ) -> Result<T, Error> {
+        let shared = Arc::clone(self);
+        let working = Arc::clone(&self.steps).read_owned().await;
+        let step = spawn_blocking(move || {
+            let _working = working;
+            step(&shared)
+        });
+        match step.await {
+            Ok(result) => Ok(result),
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => resume_unwind(panic),
+                Err(error) => Err(error::task(&error)),
+            },
+        }
+    }
+
+    /// Waits for the steps of the start data that still work.
+    async fn steps_done(&self) {
+        drop(self.steps.write().await);
     }
 
     /// Returns the present numbers.
@@ -60,7 +100,7 @@ struct StopOnDrop(Arc<Progress>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        self.0.stopped.store(true, Ordering::Relaxed);
+        self.0.stop();
     }
 }
 
@@ -72,6 +112,13 @@ impl Drop for StopOnDrop {
 /// [Progress::is_stopped] is true. The session of the run writes the counters
 /// every two seconds. If this fails, the run is lost and the calculation stops.
 ///
+/// `start` must use [Progress::blocking] for each step on a thread.
+///
+/// The same session sees a request to [cancel](crate::cancel_run) the run. It then drops the
+/// future of `start` and waits for its last step, or waits until `calculate` has returned.
+/// Its signs of life go on during this time. After that the run is stored as canceled with
+/// its counters, and the next run can start.
+///
 /// An error or a panic of `start` or `calculate` is stored as the message of the
 /// failed run. Its first line is the complete text, with business numbers in
 /// place of the keys of the database. A stack can follow.
@@ -79,15 +126,17 @@ impl Drop for StopOnDrop {
 /// # Errors
 ///
 /// Returns [a failed run](Error::is_run_failed) if `start` or `calculate`
-/// fails, [a lost run](Error::is_run_lost), or an error of [RunHandle::finish].
-pub async fn execute<T, E>(
+/// fails, [a canceled run](Error::is_run_canceled), [a lost run](Error::is_run_lost),
+/// or an error of [RunHandle::finish].
+pub async fn execute<T, E, S>(
     run: RunHandle,
-    start: impl Future<Output = Result<(T, Vec<String>), E>>,
+    start: impl FnOnce(Arc<Progress>) -> S,
     calculate: impl FnOnce(T, &Progress) -> Result<SimulationResult, E> + Send + 'static,
 ) -> Result<(), Error>
 where
     T: Send + 'static,
     E: Display + Send + 'static,
+    S: Future<Output = Result<(T, Vec<String>), E>>,
 {
     execute_every(PROGRESS_INTERVAL, run, start, calculate).await
 }
@@ -97,30 +146,52 @@ where
 /// # Errors
 ///
 /// Returns the errors of [execute].
-pub async fn execute_every<T, E>(
+pub async fn execute_every<T, E, S>(
     interval: Duration,
     mut run: RunHandle,
-    start: impl Future<Output = Result<(T, Vec<String>), E>>,
+    start: impl FnOnce(Arc<Progress>) -> S,
     calculate: impl FnOnce(T, &Progress) -> Result<SimulationResult, E> + Send + 'static,
 ) -> Result<(), Error>
 where
     T: Send + 'static,
     E: Display + Send + 'static,
+    S: Future<Output = Result<(T, Vec<String>), E>>,
 {
     let progress = Arc::new(Progress::default());
     let _stop = StopOnDrop(Arc::clone(&progress));
+    let start = start(Arc::clone(&progress));
     let start = async { caught(start).await?.map_err(|error| error.to_string()) };
-    let result = match alive(interval, &mut run, &progress, start).await? {
+    let Some(start) = alive(interval, &mut run, &progress, start).await? else {
+        // The next run needs the memory and the processors of this one, so the lock
+        // stays until the last thread has stopped.
+        progress.stop();
+        while alive(interval, &mut run, &progress, progress.steps_done())
+            .await?
+            .is_none()
+        {}
+        return Err(run.cancel(progress.counters()).await);
+    };
+    let result = match start {
         Ok((data, warnings)) => {
-            run.save_warnings(&warnings).await?;
+            if run.save_warnings(&warnings).await? {
+                return Err(run.cancel(progress.counters()).await);
+            }
             let shared = Arc::clone(&progress);
-            let work = spawn_blocking(move || calculate(data, &shared));
-            match alive(interval, &mut run, &progress, work).await? {
-                Ok(result) => result.map_err(|error| error.to_string()),
-                Err(error) => Err(match error.try_into_panic() {
+            let mut work = spawn_blocking(move || calculate(data, &shared));
+            match alive(interval, &mut run, &progress, &mut work).await? {
+                Some(Ok(result)) => result.map_err(|error| error.to_string()),
+                Some(Err(error)) => Err(match error.try_into_panic() {
                     Ok(panic) => panic_message(&*panic),
                     Err(error) => error.to_string(),
                 }),
+                None => {
+                    progress.stop();
+                    while alive(interval, &mut run, &progress, &mut work)
+                        .await?
+                        .is_none()
+                    {}
+                    return Err(run.cancel(progress.counters()).await);
+                }
             }
         }
         Err(message) => Err(message),
@@ -129,6 +200,7 @@ where
     let (message, error) = match result {
         Ok(result) => match run.finish(&result, progress.counters()).await {
             Ok(()) => return Ok(()),
+            Err(error) if error.is_run_canceled() => return Err(error),
             Err(error) => (run.readable(&error.to_string()).await, error),
         },
         Err(message) => {
@@ -138,23 +210,34 @@ where
     };
     if !error.is_run_lost() {
         // A database failure can also prevent storing the first error.
-        let _ = run.fail(&message, progress.counters()).await;
+        if let Err(end) = run.fail(&message, progress.counters()).await
+            && end.is_run_canceled()
+        {
+            return Err(end);
+        }
     }
     Err(error)
 }
 
 /// Waits for the work while the session of the run writes the progress.
+///
+/// Returns nothing after a request to cancel the run. The work can then still go on. If it
+/// does, each further call returns nothing after one interval.
 async fn alive<T>(
     interval: Duration,
     run: &mut RunHandle,
     progress: &Progress,
     work: impl Future<Output = T>,
-) -> Result<T, Error> {
+) -> Result<Option<T>, Error> {
     let mut work = pin!(work);
     loop {
         tokio::select! {
-            result = &mut work => return Ok(result),
-            () = sleep(interval) => run.save_progress(progress.counters()).await?,
+            result = &mut work => return Ok(Some(result)),
+            () = sleep(interval) => {
+                if run.save_progress(progress.counters()).await? {
+                    return Ok(None);
+                }
+            }
         }
     }
 }

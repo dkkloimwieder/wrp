@@ -730,9 +730,11 @@ async fn a_missing_route_names_the_item_the_site_and_the_source(pool: PgPool) ->
     let run = admit(&pool, &new).await?;
     let id = run.run_id();
     let start = async { Ok::<_, String>((data, Vec::new())) };
-    let end = execute(run, start, |data, progress| {
-        sim_core::runner::run(&data, progress).map_err(|error| error.to_string())
-    });
+    let end = execute(
+        run,
+        |_| start,
+        |data, progress| sim_core::runner::run(&data, progress).map_err(|error| error.to_string()),
+    );
     assert!(end.await.is_err_and(|error| error.is_run_failed()));
     let message = read_run(&pool, id).await?.record.error_message;
     let message = message.ok_or("no message")?;

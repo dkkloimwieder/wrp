@@ -25,7 +25,7 @@ const READ_ONLY: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
 
 const RUN_COLUMNS: &str = "id, engine_version, settings::text AS settings, status, trials_total,
     trials_done, replans_total, replans_done, started_at, heartbeat_at, completed_at, error_message,
-    warnings::text AS warnings";
+    cancel_requested_at, warnings::text AS warnings";
 
 /// The state of a stored run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, sqlx::Type)]
@@ -38,6 +38,21 @@ pub enum RunStatus {
     Completed,
     /// The run ended without results.
     Failed,
+    /// Somebody canceled the run. It has no results.
+    Canceled,
+}
+
+impl RunStatus {
+    /// Returns the word of the database and the API for the state.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Canceled => "canceled",
+        }
+    }
 }
 
 /// One row of `sim_run`.
@@ -63,6 +78,10 @@ pub struct RunRecord {
     pub started_at: DateTime<Utc>,
     /// The last sign of life, about every two seconds while the run is alive.
     pub heartbeat_at: DateTime<Utc>,
+    /// The first request to cancel the run.
+    ///
+    /// A running run with this time still stops. It can only end as canceled.
+    pub cancel_requested_at: Option<DateTime<Utc>>,
     /// The end of the run, absent while it runs.
     pub completed_at: Option<DateTime<Utc>>,
     /// The reason of a failed run.
@@ -297,6 +316,7 @@ fn run_record(row: &PgRow) -> sqlx::Result<RunRecord> {
         replans_done: count(row, "replans_done")?,
         started_at: row.try_get("started_at")?,
         heartbeat_at: row.try_get("heartbeat_at")?,
+        cancel_requested_at: row.try_get("cancel_requested_at")?,
         completed_at: row.try_get("completed_at")?,
         error_message: row.try_get("error_message")?,
         warnings: warnings.map_err(decode)?,

@@ -1,11 +1,14 @@
 //! The connection of an admitted run to the planners and the factory.
 
+use std::sync::Arc;
+
 use chrono::NaiveDate;
 use sim_core::planner::Stage;
 use sim_core::runner::{self, RunWatch, TrialId};
 use sqlx::PgPool;
 
-use crate::{CompleteSettings, Error, Progress, RunHandle, execute, start_data};
+use crate::start::start_data_of_run;
+use crate::{CompleteSettings, Error, Progress, RunHandle, execute};
 
 /// Reads the start data, calculates all trials and stores the end of the run.
 ///
@@ -16,8 +19,8 @@ pub(crate) async fn simulate(
     settings: &CompleteSettings,
     warned: impl FnOnce(&[String]),
 ) -> Result<(), Error> {
-    let start = async {
-        let data = start_data(pool, settings)
+    let start = async |progress: Arc<Progress>| {
+        let data = start_data_of_run(pool, settings, &progress)
             .await
             .map_err(|error| error.to_string())?;
         warned(&data.warnings);

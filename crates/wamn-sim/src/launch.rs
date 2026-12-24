@@ -5,10 +5,11 @@ use sim_core::settings::{RunSettings, SettingFault};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+use crate::control::end_lost_runs;
 use crate::settings::{complete, document};
 use crate::{
-    CompleteSettings, Error, NewRun, RunHandle, SimulationSettings, admit, engine, error,
-    fail_lost_runs, problems,
+    CompleteSettings, Error, NewRun, RunHandle, RunStatus, SimulationSettings, admit, engine,
+    error, problems, read_record,
 };
 
 /// An admitted simulation that waits for its calculation.
@@ -37,19 +38,34 @@ impl StartedRun {
     /// If the run could not store its end, another session marks it as failed.
     /// The returned error is then the only place with the reason.
     ///
+    /// Any process can [cancel](crate::cancel_run) the run. This call then returns after a
+    /// few seconds.
+    ///
     /// # Errors
     ///
-    /// Returns [a failed run](Error::is_run_failed), [a lost run](Error::is_run_lost)
-    /// or an error of [RunHandle::finish].
+    /// Returns [a failed run](Error::is_run_failed), [a canceled run](Error::is_run_canceled),
+    /// [a lost run](Error::is_run_lost) or an error of [RunHandle::finish].
     pub async fn complete(self, warned: impl FnOnce(&[String])) -> Result<(), Error> {
+        let id = self.run_id();
         let pool = self.pool;
-        let end = engine::simulate(self.run, &pool, &self.settings, warned).await;
-        // A failed calculation can lose its session too, so the error does not tell.
-        if end.is_err() {
-            // The next start of a run or a service tries again.
-            let _ = fail_lost_runs(&pool).await;
+        let Err(error) = engine::simulate(self.run, &pool, &self.settings, warned).await else {
+            return Ok(());
+        };
+        if error.is_run_canceled() {
+            return Err(error);
         }
-        end
+        // A failed calculation can lose its session too, so the error does not tell.
+        // The next start of a run or a service tries again.
+        let lost = end_lost_runs(&pool).await.unwrap_or_default();
+        let status = match lost.iter().find(|(lost, _)| *lost == id) {
+            Some((_, status)) => Some(*status),
+            // A cancel ends a run without its session at once.
+            None => read_record(&pool, id).await.ok().map(|run| run.status),
+        };
+        if status == Some(RunStatus::Canceled) {
+            return Err(error::run_canceled(id));
+        }
+        Err(error)
     }
 }
 

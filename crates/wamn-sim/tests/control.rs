@@ -1,21 +1,21 @@
 //! The lock, lost runs, failures and the calculation around a fake engine.
 
 mod common;
+#[path = "common/session.rs"]
+mod session;
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use common::{TestResult, keys, new_run, result, result_rows};
 use serde_json::json;
+use session::{TICK, admit_when_free, end_lock_session, wait_for_blocked_sessions};
 use sim_core::result::SimulationResult;
 use sqlx::PgPool;
 use tokio::time::{sleep, timeout};
 use wamn_sim::test_util::execute_every;
-use wamn_sim::{
-    Counters, NewRun, Progress, RunHandle, RunStatus, admit, execute, fail_lost_runs, read_run,
-};
+use wamn_sim::{Counters, NewRun, Progress, RunStatus, admit, execute, fail_lost_runs, read_run};
 
-const TICK: Duration = Duration::from_millis(20);
 const NONE: Counters = Counters {
     trials: 0,
     replans: 0,
@@ -23,35 +23,6 @@ const NONE: Counters = Counters {
 
 async fn started() -> Result<((), Vec<String>), String> {
     Ok(((), Vec::new()))
-}
-
-/// Starts a run after PostgreSQL has processed the end of the last session.
-async fn admit_when_free(pool: &PgPool) -> anyhow::Result<RunHandle> {
-    let run = timeout(Duration::from_secs(10), async {
-        loop {
-            match admit(pool, &new_run()).await {
-                Err(error) if error.is_run_in_progress() => sleep(Duration::from_millis(20)).await,
-                run => break run,
-            }
-        }
-    })
-    .await?;
-    Ok(run?)
-}
-
-/// Ends the database session that holds the simulation lock of this database.
-async fn end_lock_session(pool: &PgPool) -> sqlx::Result<()> {
-    let ended: Vec<bool> = sqlx::query_scalar(
-        "SELECT pg_terminate_backend(pid) FROM pg_locks
-         WHERE locktype = 'advisory' AND objsubid = 1 AND granted
-           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
-           AND (classid::bigint << 32 | objid::bigint) = $1",
-    )
-    .bind(i64::from_be_bytes(*b"WAMN-SIM"))
-    .fetch_all(pool)
-    .await?;
-    assert_eq!(ended, [true]);
-    Ok(())
 }
 
 // Test 45 of the order, database part.
@@ -240,24 +211,6 @@ async fn a_delete_during_the_write_removes_all_rows(pool: PgPool) -> TestResult 
     Ok(())
 }
 
-async fn wait_for_blocked_sessions(pool: &PgPool, expected: i64) -> anyhow::Result<()> {
-    timeout(Duration::from_secs(10), async {
-        loop {
-            let blocked: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity
-                 WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0",
-            )
-            .fetch_one(pool)
-            .await?;
-            if blocked >= expected {
-                return Ok(());
-            }
-            sleep(TICK).await;
-        }
-    })
-    .await?
-}
-
 #[sqlx::test(migrations = "../../migrations")]
 async fn settings_and_totals_are_checked_before_the_start(pool: PgPool) -> TestResult {
     for (settings, trials_total, replans_total, fields) in [
@@ -301,7 +254,7 @@ async fn execute_stores_the_progress_and_the_results(pool: PgPool) -> TestResult
     let work = tokio::spawn(execute_every(
         TICK,
         run,
-        async { Ok::<_, String>((answer, vec!["The source ends".to_owned()])) },
+        |_| async { Ok::<_, String>((answer, vec!["The source ends".to_owned()])) },
         move |answer: SimulationResult, progress: &Progress| {
             for _ in 0..7 {
                 progress.add_replan();
@@ -427,10 +380,14 @@ async fn a_failure_of_each_stage_is_stored_without_results(pool: PgPool) -> Test
         let run = admit(&pool, &new_run()).await?;
         let id = run.run_id();
         let start = async { Ok((start?, Vec::new())) };
-        let error = execute(run, start, |calculated, progress| {
-            progress.add_replan();
-            calculated
-        })
+        let error = execute(
+            run,
+            |_| start,
+            |calculated, progress| {
+                progress.add_replan();
+                calculated
+            },
+        )
         .await
         .expect_err(expected);
         assert!(check(&error), "{error}");
@@ -450,10 +407,14 @@ async fn a_failure_of_each_stage_is_stored_without_results(pool: PgPool) -> Test
 async fn a_program_error_in_the_calculation_ends_the_run(pool: PgPool) -> TestResult {
     let run = admit(&pool, &new_run()).await?;
     let id = run.run_id();
-    let error = execute(run, started(), move |(), _: &Progress| {
-        assert!(id.is_nil(), "stock below zero");
-        Err("not reached".into())
-    })
+    let error = execute(
+        run,
+        |_| started(),
+        move |(), _: &Progress| {
+            assert!(id.is_nil(), "stock below zero");
+            Err("not reached".into())
+        },
+    )
     .await
     .expect_err("program error");
     assert!(error.is_run_failed(), "{error}");
@@ -472,9 +433,11 @@ async fn a_program_error_in_the_start_data_ends_the_run(pool: PgPool) -> TestRes
         started().await
     };
     // As in the API, a task runs it.
-    let work = tokio::spawn(execute(run, start, |(), _: &Progress| {
-        Err("not reached".into())
-    }));
+    let work = tokio::spawn(execute(
+        run,
+        |_| start,
+        |(), _: &Progress| Err("not reached".into()),
+    ));
     let error = work.await?.expect_err("program error");
     assert!(error.is_run_failed(), "{error}");
     let record = read_run(&pool, id).await?.record;
@@ -499,7 +462,7 @@ async fn a_lost_lock_stops_the_calculation(pool: PgPool) -> TestResult {
     let work = tokio::spawn(execute_every(
         TICK,
         run,
-        started(),
+        |_| started(),
         move |(), progress: &Progress| {
             let _ = begin.send(());
             wait_for_stop(progress);
@@ -524,12 +487,16 @@ async fn a_lost_lock_stops_the_calculation(pool: PgPool) -> TestResult {
 async fn a_stopped_task_stops_its_calculation(pool: PgPool) -> TestResult {
     let run = admit(&pool, &new_run()).await?;
     let (sender, receiver) = mpsc::channel();
-    let work = tokio::spawn(execute(run, started(), move |(), progress: &Progress| {
-        let _ = sender.send("started");
-        wait_for_stop(progress);
-        let _ = sender.send("stopped");
-        Err(String::from("stopped"))
-    }));
+    let work = tokio::spawn(execute(
+        run,
+        |_| started(),
+        move |(), progress: &Progress| {
+            let _ = sender.send("started");
+            wait_for_stop(progress);
+            let _ = sender.send("stopped");
+            Err(String::from("stopped"))
+        },
+    ));
     let wait = |receiver: mpsc::Receiver<&'static str>| {
         tokio::task::spawn_blocking(move || {
             let message = receiver.recv_timeout(Duration::from_secs(10));

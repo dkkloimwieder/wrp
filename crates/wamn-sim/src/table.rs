@@ -6,7 +6,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use sim_core::report::{Outcomes, PolicyReport, Statistic, report};
 use sim_core::result::{TRIAL_VALUES, ValueType};
 
-use crate::{RunStatus, StoredRun};
+use crate::StoredRun;
 
 /// A group of values that fits next to the policy names.
 type Group = (&'static str, &'static [(&'static str, &'static str)]);
@@ -92,11 +92,7 @@ const GROUPS: &[Group] = &[
 #[must_use]
 pub fn format_run(run: &StoredRun) -> String {
     let record = &run.record;
-    let status = match record.status {
-        RunStatus::Running => "running",
-        RunStatus::Completed => "completed",
-        RunStatus::Failed => "failed",
-    };
+    let status = record.status.name();
     let mut text = format!(
         "Simulation run {}  status {status}  trials {} of {}  replans {} of {}\n",
         record.id,

@@ -1,4 +1,4 @@
-//! Start, list and detail of factory simulations.
+//! Start, list, detail, cancel and delete of factory simulations.
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, PoisonError},
@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 use sim_core::report::{PolicyReport, Statistic, report};
 use sqlx::PgPool;
 use uuid::Uuid;
-use wamn_sim::{ListOptions, RunRecord, RunSort, RunStatus};
+use wamn_sim::{ListOptions, MAX_DELETED_RUNS, RunRecord, RunSort, RunStatus};
 
 use crate::{
     actions::action,
@@ -57,6 +57,41 @@ impl From<wamn_sim::Error> for Error {
                 "Another simulation runs in this database.",
                 json!({"run_id":error.running_run().map(|id| id.to_string())}),
             )
+        } else if let Some((id, status)) = error.ended_run() {
+            Self::with_details(
+                StatusCode::CONFLICT,
+                format!(
+                    "The simulation has already ended. Its status is {}.",
+                    status.name()
+                ),
+                json!({"run_id":id.to_string(),"status":status}),
+            )
+        } else if error.is_too_many_runs() {
+            Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("Send at most {MAX_DELETED_RUNS} different run IDs."),
+            )
+        } else if !error.refused_runs().is_empty() {
+            let ids: Vec<_> = error.refused_runs().iter().map(Uuid::to_string).collect();
+            let (status, one, several, advice) = if error.is_run_still_running() {
+                (
+                    StatusCode::CONFLICT,
+                    "is",
+                    "are",
+                    " running. Cancel it first.",
+                )
+            } else {
+                (StatusCode::NOT_FOUND, "does", "do", " not exist.")
+            };
+            let verb = if ids.len() == 1 { one } else { several };
+            Self::with_details(
+                status,
+                format!(
+                    "{} of the simulations {verb}{advice} Nothing was deleted.",
+                    ids.len()
+                ),
+                json!({"run_ids":ids}),
+            )
         } else if error.is_unknown_run() {
             Self::new(StatusCode::NOT_FOUND, "Unknown run.")
         } else {
@@ -72,6 +107,8 @@ pub enum RunEvent<'a> {
     Warning(&'a str),
     /// The run ended without results.
     Failure(&'a wamn_sim::Error),
+    /// The run ended because somebody canceled it.
+    Canceled,
 }
 
 /// Receives the news of each simulation with its run ID.
@@ -101,8 +138,10 @@ pub(crate) async fn run(
                     report(RunEvent::Warning(warning));
                 }
             };
-            if let Err(error) = run.complete(warned).await {
-                report(RunEvent::Failure(&error));
+            match run.complete(warned).await {
+                Ok(()) => {}
+                Err(error) if error.is_run_canceled() => report(RunEvent::Canceled),
+                Err(error) => report(RunEvent::Failure(&error)),
             }
         });
         Ok::<_, wamn_sim::Error>(id)
@@ -112,6 +151,48 @@ pub(crate) async fn run(
         StatusCode::ACCEPTED,
         Json(json!({"run_id":id.to_string(),"status":"running"})),
     ))
+}
+
+fn run_id(path: Result<Path<String>, PathRejection>) -> Result<Uuid, Error> {
+    path.ok()
+        .and_then(|Path(id)| Uuid::parse_str(&id).ok())
+        .ok_or_else(|| Error::new(StatusCode::BAD_REQUEST, "Invalid run id."))
+}
+
+/// Stores the request to stop a run. Any process can own the run.
+pub(crate) async fn cancel(
+    State(pool): State<PgPool>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<(StatusCode, Json<Value>), Error> {
+    let id = run_id(path)?;
+    let status = action(async move { wamn_sim::cancel_run(&pool, id).await }).await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"run_id":id.to_string(),"status":status})),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Selection {
+    ids: Vec<String>,
+}
+
+pub(crate) async fn delete(
+    State(pool): State<PgPool>,
+    JsonBody(Selection { ids }): JsonBody<Selection>,
+) -> Result<Json<Value>, Error> {
+    let ids: Vec<Uuid> = ids
+        .iter()
+        .map(|id| Uuid::parse_str(id))
+        .collect::<Result<_, _>>()
+        .map_err(|_| Error::bad_request())?;
+    if ids.is_empty() {
+        return Err(Error::bad_request());
+    }
+    // The delete of a large run can take longer than the client waits.
+    let deleted = action(async move { wamn_sim::delete_runs(&pool, &ids).await }).await?;
+    Ok(Json(json!({"deleted":deleted})))
 }
 
 #[derive(Deserialize)]
@@ -138,6 +219,7 @@ fn options(uri: &Uri) -> Result<ListOptions, Error> {
         Some("running") => Some(RunStatus::Running),
         Some("completed") => Some(RunStatus::Completed),
         Some("failed") => Some(RunStatus::Failed),
+        Some("canceled") => Some(RunStatus::Canceled),
         Some(_) => return Err(invalid("status")),
     };
     let (sort, descending) = match params.sort.as_deref() {
@@ -197,6 +279,10 @@ fn summary(record: &RunRecord) -> Map<String, Value> {
         ("note", json!(record.note())),
         ("started_at", json!(time(record.started_at))),
         ("heartbeat_at", json!(time(record.heartbeat_at))),
+        (
+            "cancel_requested_at",
+            json!(record.cancel_requested_at.map(time)),
+        ),
         ("completed_at", json!(record.completed_at.map(time))),
         ("error_message", json!(message)),
         ("engine_version", json!(record.engine_version)),
@@ -245,10 +331,7 @@ pub(crate) async fn detail(
     Extension(completed): Extension<CompletedRuns>,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<Value>, Error> {
-    let id = path
-        .ok()
-        .and_then(|Path(id)| Uuid::parse_str(&id).ok())
-        .ok_or_else(|| Error::new(StatusCode::BAD_REQUEST, "Invalid run id."))?;
+    let id = run_id(path)?;
     // Someone can delete a run, so its row decides first.
     let record = wamn_sim::read_record(&pool, id).await?;
     if record.status != RunStatus::Completed {

@@ -370,6 +370,8 @@ The command reads `DATABASE_URL` or accepts `--database-url`.
 
 - `run --input FILE` simulates all policies of a settings file, stores the results and prints them. The command waits for the end.
 - `show RUN_ID` prints the state and the results of a stored run.
+- `cancel RUN_ID` stops a running simulation, also one of another command or of the API service. It does not wait for the end, which takes a few seconds.
+- `delete RUN_ID...` deletes up to 100 completed, failed or canceled runs with all their results. If one of them is running or unknown, it deletes nothing.
 
 Two example files compare a window of 7 days with one of 30 days for combined needs.
 [no-events.json](crates/wamn-sim/examples/no-events.json) has one trial without random events.
@@ -388,8 +390,11 @@ Warnings do not stop the run. For example, the last source of an item can end af
 Use a fresh database with the [demo catalog](#plan-and-schedule-10000-items) and sales for the counted days.
 Give the sales enough time after the warm-up, and choose a warm-up that is longer than the longest chain of lead times.
 
-Only one simulation runs in a database at a time. If the command stops early, the run has no results.
-The next start then marks it as failed.
+Only one simulation runs in a database at a time.
+Press Ctrl-C to cancel the run of the command. A canceled run keeps its progress numbers and has no results.
+`run` returns the exit code 0 for a completed run and 3 for a canceled run. An error or a failed run gives 1, and wrong arguments give 2.
+A second Ctrl-C, or one after the end of the calculation, ends the command at once with the code 130.
+If the command dies in another way, the run has no results. The next start marks it as failed, or `cancel` ends it at once.
 
 ## Planning API
 
@@ -817,7 +822,7 @@ curl -fsS "$api/simulation?status=completed&limit=10" | jq '.simulations'
 - Data that a simulation cannot start with also gives HTTP 422, with a code and the number of rows. The service finds other problems of the data later, because they need the complete data. The run then ends as `failed`, and `error_message` is one line of text. It names at most ten records for each type of problem and gives the number of the others. Some problems appear only after you correct the first ones, for example a station that never opens or an error of MRP or the scheduler.
 - `warnings` in the detail lists facts about the data that do not stop the run. For example, the last source of an item can end after the last plan, but within its horizon. The list is null until the run has read its data. The service also writes the warnings to its log.
 - If another simulation runs in the database, the answer is HTTP 409 with its `run_id`.
-- `heartbeat_at` changes about every two seconds. If it is much older, the service of the run stopped. The next start of the service or of a simulation marks such a run as `failed`.
+- `heartbeat_at` changes about every two seconds. If it is much older, the service of the run stopped. The next start of the service or of a simulation marks such a run as `failed`. A cancel ends it at once.
 
 When the status is `completed`, the detail has the report of each policy and the comparison with the first one.
 Read single trials and the cost of each item with the [table read](#read-one-table). The parameter `run` is required here.
@@ -828,6 +833,19 @@ curl -fsS "$api/simulation/$run_id" |
 curl -fsS "$api/simulation/table/sim_result?run=$run_id&sort=policy_number,trial" | jq '.total'
 curl -fsS "$api/simulation/table/sim_item_cost?run=$run_id&sort=-cost_difference&limit=5" | jq '.rows'
 ```
+
+#### Cancel and delete simulations
+
+```bash
+curl -fsS -X POST "$api/simulation/$run_id/cancel" | jq
+curl -fsS --json "{\"ids\":[\"$run_id\"]}" "$api/simulation/delete" | jq
+```
+
+- The cancel answers with HTTP 202. The run always ends as `canceled` after that. This takes a few seconds, because each thread completes its present plan first.
+- The run can belong to another process, for example the command `wamn-sim`. If this process is dead, the answer already has the status `canceled`.
+- A completed, failed or canceled run gives HTTP 409 with its status.
+- The delete accepts up to 100 different IDs of completed, failed and canceled runs. It deletes all of them with their results, or none.
+- Unknown IDs give HTTP 404 and running simulations give HTTP 409. `run_ids` names them.
 
 ### Change the forecast
 
@@ -918,6 +936,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0013](migrations/0013_cost.sql) adds `item.unit_cost`, the hourly rates of work centers, `item_source.standard_lot_qty` and the table `item_standard_cost`.
 - [0014](migrations/0014_simulation.sql) creates `sim_run`, `sim_result` and `sim_item_cost` for the factory simulation.
 - [0015](migrations/0015_simulation_warnings.sql) adds `warnings` to `sim_run`.
+- [0016](migrations/0016_simulation_cancel.sql) adds the state `canceled` and `cancel_requested_at` to `sim_run`.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.

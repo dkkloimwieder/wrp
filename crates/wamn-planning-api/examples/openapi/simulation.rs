@@ -2,10 +2,12 @@
 
 use serde_json::{Value, json};
 use sim_core::result::{TRIAL_VALUES, Unit, ValueInfo, ValueType, WORK_CENTER_VALUES};
-use wamn_sim::DataProblemCode;
+use wamn_sim::{DataProblemCode, MAX_DELETED_RUNS};
 
 use super::calls::{JSON, error_schema, operation, response, table_read, write};
 use super::{TableColumns, array, complete, nullable, object, reference, tables};
+
+const STATUSES: [&str; 4] = ["running", "completed", "failed", "canceled"];
 
 fn or_null(schema: Value) -> Value {
     json!({"oneOf":[schema,{"type":"null"}]})
@@ -245,10 +247,11 @@ fn summary() -> Value {
     let setting = json!({"type":["integer","null"]});
     json!({
         "id":{"type":"string","format":"uuid"},
-        "status":{"type":"string","enum":["running","completed","failed"]},
+        "status":{"type":"string","enum":STATUSES,"description":"A canceled or failed run has no results."},
         "note":{"type":["string","null"]},
         "started_at":time("Start of the run."),
         "heartbeat_at":time("Last sign of life, about every two seconds. It stands still while the results are written. If it is much older, the service of the run stopped."),
+        "cancel_requested_at":nullable(time("First request to cancel the run, or null. A running run with this time still stops and can only end as canceled.")),
         "completed_at":nullable(time("End of the run. Null while it runs.")),
         "error_message":{"type":["string","null"],"description":"Present for a failed run. One line of text. For problems of the start data it names at most ten records for each type of problem and gives the number of the others. Some problems appear only after the first ones are corrected. An error of MRP or of the scheduler while the run reads its start data appears alone. A failure of a trial names the policy, the trial and the date of the plan."},
         "engine_version":{"type":"string"},
@@ -362,13 +365,78 @@ fn list() -> Value {
         &[400, 500],
     );
     get["parameters"] = json!([
-        {"in":"query","name":"status","schema":{"type":"string","enum":["running","completed","failed"]}},
+        {"in":"query","name":"status","schema":{"type":"string","enum":STATUSES}},
         {"in":"query","name":"sort","schema":{"type":"string","enum":["-started_at","started_at","status","-status"],"default":"-started_at"},
          "description":"Runs with the same status have the newest first."},
         {"in":"query","name":"limit","schema":{"type":"integer","minimum":1,"maximum":1000,"default":100}},
         {"in":"query","name":"offset","schema":{"type":"integer","minimum":0,"default":0}}
     ]);
     get
+}
+
+fn cancel() -> Value {
+    let id = json!({"type":"string","format":"uuid"});
+    let mut post = operation("Cancel a simulation.", json!({}), &[400, 404, 500]);
+    post["parameters"] = json!([{"in":"path","name":"id","required":true,"schema":id}]);
+    post["description"] = json!(
+        "The request needs no body. The run can belong to another process, for example the command wamn-sim. After the answer 202 the run always ends as canceled. This takes a few seconds, because each thread completes its present plan first. Read the detail until the status is canceled. A second request during this time gives 202 again. While the run stores its results, the answer waits for the end of this write."
+    );
+    let responses = &mut post["responses"];
+    if let Some(responses) = responses.as_object_mut() {
+        responses.remove("200");
+    }
+    responses["202"] = response(
+        "The request is stored.",
+        JSON,
+        complete(json!({
+            "run_id":id,
+            "status":{"type":"string","enum":["running","canceled"],"description":"running while the run still stops. canceled if its process was dead, because the run then ends at once."}
+        })),
+    );
+    let mut ended = error_schema(409, "");
+    ended["properties"]["run_id"] = id;
+    ended["properties"]["status"] =
+        json!({"type":"string","enum":["completed","failed","canceled"]});
+    responses["409"] = response(
+        "The run has already ended. The answer has its status. Without a status, two transactions conflicted, so send the request again.",
+        JSON,
+        ended,
+    );
+    post
+}
+
+fn delete() -> Value {
+    let ids = json!({"type":"array","items":{"type":"string","format":"uuid"}});
+    let mut request = ids.clone();
+    request["minItems"] = json!(1);
+    request["description"] = json!(format!(
+        "At most {MAX_DELETED_RUNS} different IDs. A repeated ID counts once."
+    ));
+    let mut post = write(
+        "Delete simulations with all their results.",
+        complete(json!({"ids":request})),
+        complete(
+            json!({"deleted":{"type":"integer","minimum":1,"description":"Number of deleted runs."}}),
+        ),
+    );
+    post["description"] = json!(
+        "Deletes completed, failed and canceled runs. One transaction deletes all of them or none. Nobody can undo it. If IDs are unknown and others are running, the answer is 404."
+    );
+    for (status, text) in [
+        (
+            404,
+            "At least one run does not exist. run_ids has all unknown IDs.",
+        ),
+        (
+            409,
+            "At least one run has the status running, even with a dead process or a stored cancel. Cancel it first. run_ids has all of them. Without run_ids, two transactions conflicted, so send the request again.",
+        ),
+    ] {
+        let mut refused = error_schema(status, "");
+        refused["properties"]["run_ids"] = ids.clone();
+        post["responses"][status.to_string()] = response(text, JSON, refused);
+    }
+    post
 }
 
 fn tables_page() -> Value {
@@ -387,12 +455,14 @@ fn tables_page() -> Value {
     get
 }
 
-/// Adds the four paths of the simulation and their schemas.
+/// Adds the paths of the simulation and their schemas.
 pub(super) fn add(paths: &mut Value, all: &mut Value, types: &TableColumns) {
     schemas(all);
     paths["/api/simulation/run"]["post"] = start();
     paths["/api/simulation"]["get"] = list();
     paths["/api/simulation/{id}"]["get"] = detail();
+    paths["/api/simulation/{id}/cancel"]["post"] = cancel();
+    paths["/api/simulation/delete"]["post"] = delete();
     let page = &mut paths["/api/simulation/table/{table}"];
     page["get"] = tables_page();
     super::calls::list_columns(page, tables::SIMULATION_RESULTS, all, types);

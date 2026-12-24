@@ -33,7 +33,7 @@ async fn main() -> Result<()> {
     match wamn_sim::fail_lost_runs(&pool).await {
         Ok(runs) => {
             for run in runs {
-                eprintln!("Simulation run {run} lost its service and is now failed.");
+                eprintln!("Simulation run {run} lost its service and has ended.");
             }
         }
         // All other requests work without the simulation tables.
@@ -48,6 +48,7 @@ async fn main() -> Result<()> {
         RunEvent::Failure(error) => {
             eprintln!("Simulation run {id} ended with an error: {error}");
         }
+        RunEvent::Canceled => eprintln!("Simulation run {id} was canceled."),
     };
     let app = wamn_planning_api::router(pool).layer(axum::Extension(observe));
     let app = app.layer(axum::middleware::map_response(

@@ -119,6 +119,8 @@ fn routes(pool: PgPool, limit: i64, timeout: Duration) -> Router {
             "/api/simulation/{id}",
             get(simulation::detail).layer(axum::Extension(simulation::CompletedRuns::default())),
         )
+        .route("/api/simulation/{id}/cancel", post(simulation::cancel))
+        .route("/api/simulation/delete", post(simulation::delete))
         .route("/api/simulation/table/{table}", get(read::simulation_table))
         .route("/api/demo/catalog", get(demo_catalog::get))
         .route("/api/demo/demand", post(demo_demand::post))

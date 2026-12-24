@@ -1,12 +1,24 @@
 //! Run the WAMN factory simulation.
 
 use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use sqlx::PgPool;
+use tokio::runtime::Builder;
+use tokio::sync::oneshot;
 use uuid::Uuid;
-use wamn_sim::{Error, SimulationSettings, format_run, parse_settings, read_run, start_run};
+use wamn_sim::{
+    Error, RunStatus, SimulationSettings, StartedRun, cancel_run, delete_runs, format_run,
+    parse_settings, read_run, start_run,
+};
+
+/// Exit code of the command run if somebody canceled the run.
+const CANCELED: u8 = 3;
+/// Exit code after a Ctrl-C that cannot cancel the run, as for a program that the signal ends.
+const INTERRUPTED: i32 = 130;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -22,8 +34,9 @@ struct Cli {
 enum Command {
     /// Simulate the factory under each policy, store the results and print them.
     ///
-    /// The command waits for the end of the calculation. If it stops before,
-    /// the run has no results.
+    /// The command waits for the end of the calculation. Ctrl-C cancels the run.
+    /// A second Ctrl-C, or one after the end of the run, ends the command at once
+    /// with the exit code 130. A canceled run has no results, and the exit code is 3.
     Run {
         /// JSON file with the settings. See crates/wamn-sim/examples.
         #[arg(long)]
@@ -33,6 +46,21 @@ enum Command {
     Show {
         /// ID of the run.
         run_id: Uuid,
+    },
+    /// Stop a running simulation, also one of another process.
+    ///
+    /// The command does not wait for the end, which takes a few seconds.
+    Cancel {
+        /// ID of the run.
+        run_id: Uuid,
+    },
+    /// Delete runs that have ended, with all their results.
+    ///
+    /// Either all runs disappear or none. Nobody can undo it.
+    Delete {
+        /// IDs of the runs, at most 100.
+        #[arg(required = true)]
+        run_ids: Vec<Uuid>,
     },
 }
 
@@ -68,6 +96,59 @@ async fn show(pool: &PgPool, id: Uuid) -> Result<()> {
     Ok(())
 }
 
+/// Listens for Ctrl-C from now until the end of the command.
+///
+/// The first one gives a message to the receiver. The next one ends the command, and so
+/// does each one after the end of the receiver. An own thread listens, because
+/// the main thread can wait for the output or for the threads of a lost run.
+fn listen() -> std::io::Result<oneshot::Receiver<()>> {
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    let (ask, asked) = oneshot::channel();
+    std::thread::spawn(move || {
+        runtime.block_on(async {
+            let mut ask = Some(ask);
+            while tokio::signal::ctrl_c().await.is_ok() {
+                if ask.take().is_none_or(|ask| ask.send(()).is_err()) {
+                    std::process::exit(INTERRUPTED);
+                }
+            }
+        });
+    });
+    Ok(asked)
+}
+
+/// Waits for the end of the run. A message of `asked` cancels the run.
+async fn complete(
+    pool: &PgPool,
+    run: StartedRun,
+    mut asked: oneshot::Receiver<()>,
+) -> Result<(), Error> {
+    let id = run.run_id();
+    let mut end = pin!(run.complete(|warnings| {
+        for warning in warnings {
+            eprintln!("Warning: {warning}");
+        }
+    }));
+    tokio::select! {
+        end = &mut end => return end,
+        Ok(()) = &mut asked => {
+            eprintln!("Simulation run {id} stops. Press Ctrl-C again to leave at once.");
+            // The run can hold the lock that the request needs, so both must go on.
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                match cancel_run(&pool, id).await {
+                    // The run ended first, and its end says more.
+                    Err(error) if !error.is_run_already_ended() => {
+                        eprintln!("Could not cancel the run: {error}");
+                    }
+                    _ => {}
+                }
+            });
+        }
+    }
+    end.await
+}
+
 async fn connect(url: Option<String>) -> Result<PgPool> {
     let url = url.context("Set DATABASE_URL or pass --database-url")?;
     PgPool::connect(&url)
@@ -76,7 +157,7 @@ async fn connect(url: Option<String>) -> Result<PgPool> {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
         Command::Run { input } => {
@@ -87,14 +168,30 @@ async fn main() -> Result<()> {
             let id = run.run_id();
             // The run can take hours. Another shell can show its progress.
             eprintln!("Simulation run {id} started");
-            run.complete(|warnings| {
-                for warning in warnings {
-                    eprintln!("Warning: {warning}");
+            match complete(&pool, run, listen()?).await {
+                Err(error) if error.is_run_canceled() => {
+                    eprintln!("Simulation run {id} was canceled");
+                    return Ok(ExitCode::from(CANCELED));
                 }
-            })
-            .await?;
-            show(&pool, id).await
+                end => end?,
+            }
+            show(&pool, id).await?;
         }
-        Command::Show { run_id } => show(&connect(cli.database_url).await?, run_id).await,
+        Command::Show { run_id } => show(&connect(cli.database_url).await?, run_id).await?,
+        Command::Cancel { run_id } => {
+            let pool = connect(cli.database_url).await?;
+            let text = match cancel_run(&pool, run_id).await? {
+                RunStatus::Running => "stops and will be canceled",
+                _ => "is canceled",
+            };
+            println!("Simulation run {run_id} {text}");
+        }
+        Command::Delete { run_ids } => {
+            let pool = connect(cli.database_url).await?;
+            let deleted = delete_runs(&pool, &run_ids).await?;
+            let ending = if deleted == 1 { "" } else { "s" };
+            println!("Deleted {deleted} simulation run{ending}");
+        }
     }
+    Ok(ExitCode::SUCCESS)
 }

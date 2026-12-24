@@ -11,7 +11,7 @@ use sim_core::settings::SettingFault;
 use sqlx::postgres::{PgDatabaseError, PgSeverity};
 use uuid::Uuid;
 
-use crate::DataProblem;
+use crate::{DataProblem, MAX_DELETED_RUNS, RunStatus};
 
 /// An operation failure with a capture-site backtrace.
 #[derive(Debug)]
@@ -32,6 +32,16 @@ enum ErrorType {
     UnsupportedData(Vec<DataProblem>),
     #[error("unknown simulation run {0}")]
     UnknownRun(Uuid),
+    #[error("unknown simulation runs: {}", list(.0))]
+    UnknownRuns(Vec<Uuid>),
+    #[error("simulation run {0} has already ended. Its status is {status}", status = .1.name())]
+    AlreadyEnded(Uuid, RunStatus),
+    #[error("these simulation runs are running, cancel them first: {}", list(.0))]
+    StillRunning(Vec<Uuid>),
+    #[error("{0} simulation runs are too many for one delete, the limit is {MAX_DELETED_RUNS}")]
+    TooManyRuns(usize),
+    #[error("simulation run {0} was canceled")]
+    RunCanceled(Uuid),
     #[error("simulation run {0} lost its database session: {1}")]
     SessionLost(Uuid, sqlx::Error),
     #[error("simulation run {0} was deleted or is no longer running")]
@@ -60,6 +70,11 @@ enum ErrorType {
     Task(String),
 }
 
+fn list(ids: &[Uuid]) -> String {
+    let ids: Vec<_> = ids.iter().map(Uuid::to_string).collect();
+    ids.join(", ")
+}
+
 fn capture(error_type: ErrorType) -> Error {
     Error {
         error_type,
@@ -83,6 +98,30 @@ pub(crate) fn unsupported_data(problems: Vec<DataProblem>) -> Error {
 
 pub(crate) fn unknown_run(id: Uuid) -> Error {
     capture(ErrorType::UnknownRun(id))
+}
+
+/// Reports all runs of a delete together that do not exist.
+pub(crate) fn unknown_runs(ids: Vec<Uuid>) -> Error {
+    capture(ErrorType::UnknownRuns(ids))
+}
+
+/// Reports a cancel that came after the end of the run.
+pub(crate) fn already_ended(id: Uuid, status: RunStatus) -> Error {
+    capture(ErrorType::AlreadyEnded(id, status))
+}
+
+/// Reports all runs of a delete together that have not ended.
+pub(crate) fn still_running(ids: Vec<Uuid>) -> Error {
+    capture(ErrorType::StillRunning(ids))
+}
+
+pub(crate) fn too_many_runs(count: usize) -> Error {
+    capture(ErrorType::TooManyRuns(count))
+}
+
+/// Reports to the process of a run that its row now has the status canceled.
+pub(crate) fn run_canceled(id: Uuid) -> Error {
+    capture(ErrorType::RunCanceled(id))
 }
 
 pub(crate) fn session_lost(id: Uuid, source: sqlx::Error) -> Error {
@@ -210,9 +249,50 @@ impl Error {
         matches!(self.error_type, ErrorType::Scheduling(_))
     }
 
-    /// Returns whether the run does not exist.
+    /// Returns whether the run does not exist, or one of the runs of a delete.
     pub fn is_unknown_run(&self) -> bool {
-        matches!(self.error_type, ErrorType::UnknownRun(_))
+        matches!(
+            self.error_type,
+            ErrorType::UnknownRun(_) | ErrorType::UnknownRuns(_)
+        )
+    }
+
+    /// Returns whether a delete names runs that have not ended.
+    pub fn is_run_still_running(&self) -> bool {
+        matches!(self.error_type, ErrorType::StillRunning(_))
+    }
+
+    /// Returns the runs that prevent a delete, otherwise nothing.
+    ///
+    /// They are [unknown](Self::is_unknown_run) or [still running](Self::is_run_still_running).
+    pub fn refused_runs(&self) -> &[Uuid] {
+        match &self.error_type {
+            ErrorType::UnknownRuns(ids) | ErrorType::StillRunning(ids) => ids,
+            _ => &[],
+        }
+    }
+
+    /// Returns whether a delete names more runs than the [limit](crate::MAX_DELETED_RUNS).
+    pub fn is_too_many_runs(&self) -> bool {
+        matches!(self.error_type, ErrorType::TooManyRuns(_))
+    }
+
+    /// Returns whether a cancel came after the end of the run.
+    pub fn is_run_already_ended(&self) -> bool {
+        self.ended_run().is_some()
+    }
+
+    /// Returns the run and its status if a cancel came after its end, otherwise nothing.
+    pub fn ended_run(&self) -> Option<(Uuid, RunStatus)> {
+        match self.error_type {
+            ErrorType::AlreadyEnded(id, status) => Some((id, status)),
+            _ => None,
+        }
+    }
+
+    /// Returns whether somebody canceled the run. Its row has the status canceled.
+    pub fn is_run_canceled(&self) -> bool {
+        matches!(self.error_type, ErrorType::RunCanceled(_))
     }
 
     /// Returns whether the run lost its session, was deleted or was ended by another run.

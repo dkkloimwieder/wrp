@@ -29,7 +29,9 @@ use wamn_mrp::extract::{cost_input, cost_snapshot};
 use wamn_mrp::{ExtractOptions, extract_on};
 use wamn_sched::static_on;
 
-use crate::{CompleteSettings, DataProblem, DataProblemCode, Error, error, problems, processors};
+use crate::{
+    CompleteSettings, DataProblem, DataProblemCode, Error, Progress, error, problems, processors,
+};
 
 /// Days after the run in which every site must have a working day.
 const CLOSED_DAYS: u32 = 366;
@@ -59,10 +61,19 @@ const STATIONS: &str =
 /// Other invalid catalog data gives the error of MRP or of the scheduler.
 /// Also fails if the planning time zone is not the one of the settings.
 pub async fn start_data(pool: &PgPool, settings: &CompleteSettings) -> Result<StartData, Error> {
+    start_data_of_run(pool, settings, &Arc::default()).await
+}
+
+/// Does the work of [start_data] with the threads of a run that somebody can cancel.
+pub(crate) async fn start_data_of_run(
+    pool: &PgPool,
+    settings: &CompleteSettings,
+    progress: &Arc<Progress>,
+) -> Result<StartData, Error> {
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
-    let data = read(&mut tx, settings).await?;
+    let data = read(&mut tx, settings, progress).await?;
     tx.commit().await?;
     Ok(data)
 }
@@ -124,7 +135,11 @@ struct Long {
     refused: Option<(NaiveDate, PlanError)>,
 }
 
-async fn read(db: &mut PgConnection, complete: &CompleteSettings) -> Result<StartData, Error> {
+async fn read(
+    db: &mut PgConnection,
+    complete: &CompleteSettings,
+    progress: &Arc<Progress>,
+) -> Result<StartData, Error> {
     let settings = &complete.run;
     settings.validate(processors())?;
     let timezone: String =
@@ -154,7 +169,7 @@ async fn read(db: &mut PgConnection, complete: &CompleteSettings) -> Result<Star
     }
     let mut longs = Vec::with_capacity(groups.len());
     for group in &groups {
-        match read_long(db, group, start_at).await {
+        match read_long(db, group, start_at, progress).await {
             Ok(long) => longs.push(long),
             // An open order can be the reason of this error, so name all of them.
             Err(_) if !problems.is_empty() => return Err(error::unsupported_data(problems)),
@@ -169,11 +184,12 @@ async fn read(db: &mut PgConnection, complete: &CompleteSettings) -> Result<Star
     let last = last.max().unwrap_or(settings.start_date);
     let costed = cost_snapshot(db, &timezone, settings.start_date, last).await?;
     let costs = cost_input(db, &costed).await?;
-    let (costed, costs, standard) = blocking(move || {
-        let standard = standard_costs(&costed, &costs);
-        (costed, costs, standard)
-    })
-    .await?;
+    let (costed, costs, standard) = progress
+        .blocking(move |_| {
+            let standard = standard_costs(&costed, &costs);
+            (costed, costs, standard)
+        })
+        .await?;
     let revisions = made_revisions(&longs);
     problems.extend(missing_sources(&longs, &costs.names));
     if let Err(errors) = &standard {
@@ -209,7 +225,7 @@ async fn read(db: &mut PgConnection, complete: &CompleteSettings) -> Result<Star
     let lines = route_lines(db, &longs, &schedule).await?;
 
     let settings = settings.clone();
-    blocking(move || {
+    let complete = move |_: &Progress| -> Result<StartData, Error> {
         let ids: Vec<_> = schedule
             .resources
             .iter()
@@ -273,21 +289,8 @@ async fn read(db: &mut PgConnection, complete: &CompleteSettings) -> Result<Star
             basis,
             warnings: warnings.into_iter().collect(),
         })
-    })
-    .await?
-}
-
-/// Runs a long calculation outside the threads of the database sessions.
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, Error> {
-    match tokio::task::spawn_blocking(work).await {
-        Ok(result) => Ok(result),
-        Err(error) => match error.try_into_panic() {
-            Ok(panic) => std::panic::resume_unwind(panic),
-            Err(error) => Err(error::task(&error)),
-        },
-    }
+    };
+    progress.blocking(complete).await?
 }
 
 /// Returns the later of two midnights, as the MRP and scheduling runs do.
@@ -308,6 +311,7 @@ async fn read_long(
     db: &mut PgConnection,
     group: &Group,
     start_at: DateTime<Utc>,
+    progress: &Arc<Progress>,
 ) -> Result<Long, Error> {
     let display = u64::from(group.settings.display_horizon_days);
     let mut days = Vec::with_capacity(group.days.len());
@@ -325,19 +329,20 @@ async fn read_long(
         let read = extract_on(db, &options).await?;
         let covered = read.snapshot.calc_horizon_date;
         let shared = days.clone();
-        let (mut snapshot, horizons) = blocking(move || {
-            // The last days need the longest range in most catalogs.
-            let probe = &shared[shared.len().saturating_sub(7)..];
-            let mut horizons = calculate(&read.snapshot, probe);
-            if horizons
-                .as_ref()
-                .is_ok_and(|h| h.iter().all(|date| *date <= covered))
-            {
-                horizons = calculate(&read.snapshot, &shared);
-            }
-            (read, horizons)
-        })
-        .await?;
+        let (mut snapshot, horizons) = progress
+            .blocking(move |progress| {
+                // The last days need the longest range in most catalogs.
+                let probe = &shared[shared.len().saturating_sub(7)..];
+                let mut horizons = calculate(&read.snapshot, probe, progress);
+                if horizons
+                    .as_ref()
+                    .is_ok_and(|h| h.iter().all(|date| *date <= covered))
+                {
+                    horizons = calculate(&read.snapshot, &shared, progress);
+                }
+                (read, horizons)
+            })
+            .await?;
         let horizons = horizons?;
         let needed = horizons.iter().copied().max().unwrap_or(covered);
         if needed > covered {
@@ -353,11 +358,12 @@ async fn read_long(
             refused: None,
         };
         let days = days.clone();
-        return blocking(move || {
-            check_plans(&mut long, &days);
-            long
-        })
-        .await;
+        return progress
+            .blocking(move |progress| {
+                check_plans(&mut long, &days, progress);
+                long
+            })
+            .await;
     }
 }
 
@@ -367,7 +373,7 @@ async fn read_long(
 /// two others. Only the valid sources differ between two plans, so plans with
 /// the same sources need one check. The snapshot then has the dates of the
 /// first plan and still covers the complete range.
-fn check_plans(long: &mut Long, days: &[(NaiveDate, NaiveDate)]) {
+fn check_plans(long: &mut Long, days: &[(NaiveDate, NaiveDate)], progress: &Progress) {
     let data = &mut long.snapshot;
     let through = data.calc_horizon_date;
     let sources = data.sources.iter().enumerate();
@@ -378,6 +384,9 @@ fn check_plans(long: &mut Long, days: &[(NaiveDate, NaiveDate)]) {
     let mut checked = BTreeSet::new();
     let mut uncovered = BTreeMap::new();
     for (day, shown) in days {
+        if progress.is_stopped() {
+            return;
+        }
         (data.snapshot_date, data.display_horizon_date) = (*day, *shown);
         data.calc_horizon_date = long.horizons[day];
         let valid = dated.iter().copied();
@@ -450,9 +459,12 @@ fn nearest_sources(
 }
 
 /// Calculates the horizon of every day, on all processors.
+///
+/// Dates are missing if the run stops. Nobody uses the result then.
 fn calculate(
     snapshot: &PlanningSnapshot,
     days: &[(NaiveDate, NaiveDate)],
+    progress: &Progress,
 ) -> Result<Vec<NaiveDate>, SimError> {
     let processors = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
     let size = days.len().div_ceil(processors).max(1);
@@ -460,7 +472,9 @@ fn calculate(
         let threads: Vec<_> = days
             .chunks(size)
             .map(|part| {
-                scope.spawn(|| horizon::calculation_horizons(snapshot, part.iter().copied()))
+                let part = part.iter().copied();
+                let part = part.take_while(|_| !progress.is_stopped());
+                scope.spawn(|| horizon::calculation_horizons(snapshot, part))
             })
             .collect();
         threads

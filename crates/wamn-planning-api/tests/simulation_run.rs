@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
+use wamn_sim::{RunStatus, cancel_run, read_record};
 
 use client::{RUN, call, get, post, service, stop, wait_for_end};
 use factory::{DISPLAY, Factory, TestResult};
@@ -236,8 +237,113 @@ async fn the_service_writes_the_warnings_of_a_run_to_its_log(pool: PgPool) -> Te
     let end = work.await;
     let log = stop(program)?;
     let (id, status) = end.with_context(|| format!("log: {log}"))?;
-    assert_eq!(status, wamn_sim::RunStatus::Completed, "{log}");
+    assert_eq!(status, RunStatus::Completed, "{log}");
     let warning = format!("Simulation run {id}: Last source for item {}", factory.wire);
     assert!(log.contains(&warning), "{log}");
+    Ok(())
+}
+
+async fn wait_for_replans(pool: &PgPool, id: Uuid) -> Result<()> {
+    timeout(Duration::from_secs(120), async {
+        while read_record(pool, id).await?.replans_done == 0 {
+            sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+// 120,000 replans take longer than any test waits.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_cancel_ends_a_long_run_without_results(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "UTC").await?.demand().await?;
+    let started = call(&pool, "POST", RUN, &settings(57, 1000), 202).await?;
+    let id: Uuid = started["run_id"].as_str().context("run_id")?.parse()?;
+    wait_for_replans(&pool, id).await?;
+    let refused = call(
+        &pool,
+        "POST",
+        "/api/simulation/delete",
+        &json!({"ids": [id.to_string()]}),
+        409,
+    )
+    .await?;
+    assert_eq!(
+        refused,
+        json!({"code": "conflict", "run_ids": [id.to_string()],
+               "message": "1 of the simulations is running. Cancel it first. Nothing was deleted."})
+    );
+
+    let answer = call(
+        &pool,
+        "POST",
+        &format!("/api/simulation/{id}/cancel"),
+        &Value::Null,
+        202,
+    )
+    .await?;
+    assert_eq!(answer["run_id"], json!(id.to_string()));
+    assert_eq!(wait_for_end(&pool, id).await?, RunStatus::Canceled);
+    let run = get(&pool, &format!("/api/simulation/{id}")).await?;
+    assert_eq!(run["status"], "canceled");
+    assert_eq!(run["error_message"], Value::Null);
+    assert!(run["completed_at"].is_string() && run["cancel_requested_at"].is_string());
+    assert!(run["replans_done"].as_u64() > Some(0));
+    assert_eq!(run["policies"][0]["values"], Value::Null);
+    let list = get(&pool, "/api/simulation?status=canceled").await?;
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["simulations"][0]["status"], "canceled");
+    assert_eq!(
+        list["simulations"][0]["cancel_requested_at"],
+        run["cancel_requested_at"]
+    );
+    for table in ["sim_result", "sim_item_cost"] {
+        let rows = get(&pool, &format!("/api/simulation/table/{table}?run={id}")).await?;
+        assert_eq!(rows["total"], 0);
+    }
+
+    // The next run can start.
+    let next = call(&pool, "POST", RUN, &settings(57, 1000), 202).await?;
+    let next: Uuid = next["run_id"].as_str().context("run_id")?.parse()?;
+    call(
+        &pool,
+        "POST",
+        &format!("/api/simulation/{next}/cancel"),
+        &Value::Null,
+        202,
+    )
+    .await?;
+    assert_eq!(wait_for_end(&pool, next).await?, RunStatus::Canceled);
+    let deleted = call(
+        &pool,
+        "POST",
+        "/api/simulation/delete",
+        &json!({"ids": [id.to_string(), next.to_string()]}),
+        200,
+    )
+    .await?;
+    assert_eq!(deleted, json!({"deleted": 2}));
+    Ok(())
+}
+
+// The test is another process than the service, as the command wamn-sim is.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_service_stops_its_run_for_another_process(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "UTC").await?.demand().await?;
+    let (program, address) = service(&pool)?;
+    let work = async {
+        let id = post(&address, &settings(57, 1000)).await?;
+        wait_for_replans(&pool, id).await?;
+        cancel_run(&pool, id).await?;
+        let status = wait_for_end(&pool, id).await?;
+        // The service writes its log after the end of the run.
+        sleep(Duration::from_secs(1)).await;
+        anyhow::Ok((id, status))
+    };
+    let end = work.await;
+    let log = stop(program)?;
+    let (id, status) = end.with_context(|| format!("log: {log}"))?;
+    assert_eq!(status, RunStatus::Canceled);
+    assert_eq!(log, format!("Simulation run {id} was canceled.\n"));
     Ok(())
 }

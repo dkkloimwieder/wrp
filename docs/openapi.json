@@ -25325,7 +25325,8 @@
               "enum": [
                 "running",
                 "completed",
-                "failed"
+                "failed",
+                "canceled"
               ],
               "type": "string"
             }
@@ -25376,6 +25377,14 @@
                       "items": {
                         "additionalProperties": false,
                         "properties": {
+                          "cancel_requested_at": {
+                            "description": "First request to cancel the run, or null. A running run with this time still stops and can only end as canceled.",
+                            "format": "date-time",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
                           "completed_at": {
                             "description": "End of the run. Null while it runs.",
                             "format": "date-time",
@@ -25468,10 +25477,12 @@
                             "type": "string"
                           },
                           "status": {
+                            "description": "A canceled or failed run has no results.",
                             "enum": [
                               "running",
                               "completed",
-                              "failed"
+                              "failed",
+                              "canceled"
                             ],
                             "type": "string"
                           },
@@ -25506,6 +25517,7 @@
                           }
                         },
                         "required": [
+                          "cancel_requested_at",
                           "completed_at",
                           "counted_from",
                           "days",
@@ -25570,6 +25582,178 @@
           }
         },
         "summary": "List simulations."
+      }
+    },
+    "/api/simulation/delete": {
+      "post": {
+        "description": "Deletes completed, failed and canceled runs. One transaction deletes all of them or none. Nobody can undo it. If IDs are unknown and others are running, the answer is 404.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "ids": {
+                    "description": "At most 100 different IDs. A repeated ID counts once.",
+                    "items": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "ids"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "deleted": {
+                      "description": "Number of deleted runs.",
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "deleted"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "description": "Unknown identifier or site.",
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "not_found"
+                      ],
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "run_ids": {
+                      "items": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "At least one run does not exist. run_ids has all unknown IDs."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "description": "An active run, a stale order, a cancelled order, an unavailable plan, a required catalog row or a transaction conflict prevents this action.",
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "conflict"
+                      ],
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "run_ids": {
+                      "items": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "At least one run has the status running, even with a dead process or a stored cancel. Cancel it first. run_ids has all of them. Without run_ids, two transactions conflicted, so send the request again."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Delete simulations with all their results."
       }
     },
     "/api/simulation/run": {
@@ -25956,6 +26140,14 @@
                 "schema": {
                   "additionalProperties": false,
                   "properties": {
+                    "cancel_requested_at": {
+                      "description": "First request to cancel the run, or null. A running run with this time still stops and can only end as canceled.",
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
                     "completed_at": {
                       "description": "End of the run. Null while it runs.",
                       "format": "date-time",
@@ -26562,10 +26754,12 @@
                       "type": "string"
                     },
                     "status": {
+                      "description": "A canceled or failed run has no results.",
                       "enum": [
                         "running",
                         "completed",
-                        "failed"
+                        "failed",
+                        "canceled"
                       ],
                       "type": "string"
                     },
@@ -26617,6 +26811,7 @@
                     }
                   },
                   "required": [
+                    "cancel_requested_at",
                     "completed_at",
                     "counted_from",
                     "days",
@@ -26680,6 +26875,123 @@
           }
         },
         "summary": "Read one simulation with its report."
+      }
+    },
+    "/api/simulation/{id}/cancel": {
+      "post": {
+        "description": "The request needs no body. The run can belong to another process, for example the command wamn-sim. After the answer 202 the run always ends as canceled. This takes a few seconds, because each thread completes its present plan first. Read the detail until the status is canceled. A second request during this time gives 202 again. While the run stores its results, the answer waits for the end of this write.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "run_id": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "status": {
+                      "description": "running while the run still stops. canceled if its process was dead, because the run then ends at once.",
+                      "enum": [
+                        "running",
+                        "canceled"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "run_id",
+                    "status"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The request is stored."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "description": "An active run, a stale order, a cancelled order, an unavailable plan, a required catalog row or a transaction conflict prevents this action.",
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "conflict"
+                      ],
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "run_id": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "completed",
+                        "failed",
+                        "canceled"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The run has already ended. The answer has its status. Without a status, two transactions conflicted, so send the request again."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Cancel a simulation."
       }
     }
   }

@@ -6,6 +6,7 @@ mod control;
 mod engine;
 mod error;
 mod launch;
+mod manage;
 mod message;
 mod problems;
 mod run;
@@ -17,6 +18,7 @@ mod table;
 pub use control::{Counters, NewRun, RunHandle, admit, fail_lost_runs};
 pub use error::Error;
 pub use launch::{StartedRun, start_run};
+pub use manage::{MAX_DELETED_RUNS, cancel_run, delete_runs};
 pub use problems::{DataProblem, DataProblemCode};
 pub use run::{Progress, execute};
 pub use settings::{

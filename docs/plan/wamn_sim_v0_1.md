@@ -352,7 +352,7 @@ Example: 95 lines on time and 5 late is better than 90 on time and 10 not shippe
 
 | Table | Rows |
 | --- | --- |
-| `sim_run` | One for each run: settings, state, counters, last sign of life, error message, warnings about the start data |
+| `sim_run` | One for each run: settings, state, counters, last sign of life, request to cancel, error message, warnings about the start data |
 | `sim_result` | One for each policy and trial |
 | `sim_item_cost` | One for each policy, item and site over all trials: units, standard cost, run cost for one unit and the six differences |
 
@@ -368,7 +368,13 @@ Storage rounds each value half-up to six places. The sum of rounded values can d
 - The session stores all results and the state `completed` in one transaction. A failed run has no results.
 - If the program stops, the run stays `running` without its lock. The next start marks it as `failed`. Each start of the API service does the same.
 - If only the session ends, the program marks the run as `failed` itself. The API service writes the reason of each background run with an error to its log.
-- A run cannot continue after a stop, and nobody can cancel it.
+- A run cannot continue after a stop.
+- Anybody can cancel a running run, also from another process. The request is the time `sim_run.cancel_requested_at`.
+  The session of the run reads it with each sign of life. Then each thread stops before its next plan, and the run ends as `canceled` without results and without an error message. Its counters stay.
+  The lock stays until the last thread stops, so two runs never calculate at the same time. A run that still reads its start data gives up its queries at once and waits only for the calculation in work. The signs of life go on until the end.
+- A cancel and the end of a run lock the same row, so exactly one of them wins. A stored request always wins against later results or a later failure. If the results are already in the write, the cancel waits for them and then gets an error with the status.
+- If no session holds the lock, the cancel ends the run at once. The next start also marks a lost run with a request as `canceled` and not as `failed`.
+- A delete removes up to 100 completed, failed or canceled runs with all their results in one transaction, or none of them. It refuses a run with the state `running`, also one with a dead program. Cancel such a run first.
 - The run stores the warnings as soon as it has read its start data. Until then `sim_run.warnings` is null. The command prints them, the API service writes them to its log and the detail of the API shows them.
 - The first line of `sim_run.error_message` is complete. A line break in a name becomes a space. If the program records backtraces, they follow in the next lines. The API shows only the first line.
 - The message has business numbers in place of the IDs of items, sites, calendars and other catalog records. A record that somebody deleted during the run keeps its ID. Warnings can contain IDs.
@@ -376,6 +382,8 @@ Storage rounds each value half-up to six places. The sum of rounded values can d
 - The calculation runs on its own threads, so the API service answers other requests during a run.
 
 The command `wamn-sim run --input FILE` waits for the end and prints the report. `wamn-sim show RUN_ID` prints it again.
+Ctrl-C during `run` cancels the run. After a cancel, also from another process, `run` returns the exit code 3.
+`wamn-sim cancel RUN_ID` and `wamn-sim delete RUN_ID...` follow the rules above.
 `POST /api/simulation/run` answers at once with HTTP 202 and works in the background.
 
 ## 12. Limits
@@ -451,3 +459,10 @@ The order of the owner did not settle these points.
 33. The warnings have their own column. They are not settings, and a new start must accept the stored settings.
 34. An item without a valid source for one plan ends the run before the first trial, even without demand. MRP refuses such a plan, so the run cannot complete.
 35. A source has no business number. Messages name its item, its site and its vendor, BOM or origin site.
+
+### Cancel and delete
+
+36. The status `canceled` appears after the stop of the last thread, not at the request. This also applies to the calculations of the start data. Until then the run holds its lock and its memory, and `sim_run.heartbeat_at` changes.
+37. A failure after a request does not appear. The run is `canceled` without a message.
+38. The command returns one exit code for a cancel by Ctrl-C and by another process. A second Ctrl-C ends the command at once with the code 130, and the next start marks the run as `canceled`. After the end of the run, the first Ctrl-C does this, for example during the read of the results. The stored results stay.
+39. A delete names all unknown runs before it looks for running ones. An ID that appears several times counts once.

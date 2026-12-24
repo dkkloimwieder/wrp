@@ -9,12 +9,12 @@ use serde_json::{Value, json};
 use sim_core::result::SimulationResult;
 use sim_core::settings::SettingFault;
 use sqlx::postgres::PgArguments;
-use sqlx::query::Query;
+use sqlx::query::QueryScalar;
 use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
 use tokio::time::sleep;
 use uuid::Uuid;
 
-use crate::{Error, error, message, store};
+use crate::{Error, RunStatus, error, message, store};
 
 // Database-wide advisory lock key, ASCII "WAMN-SIM".
 const SIMULATION_LOCK: i64 = i64::from_be_bytes(*b"WAMN-SIM");
@@ -24,6 +24,9 @@ const SIMULATION_LOCK: i64 = i64::from_be_bytes(*b"WAMN-SIM");
 // still holds it after 250 ms.
 const LOCK_ATTEMPTS: usize = 6;
 const LOCK_PAUSE: Duration = Duration::from_millis(50);
+
+// A transaction that waits for the row of a run must then see its new state.
+pub(crate) const READ_COMMITTED: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 
 /// What a new run stores at its start.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +55,13 @@ pub struct RunHandle {
     trials_total: u32,
 }
 
+/// The end of a run that its own session stores.
+enum End<'a> {
+    Completed(&'a store::Rows),
+    Failed(&'a str),
+    Canceled,
+}
+
 /// Numbers of finished trials and replans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Counters {
@@ -69,16 +79,19 @@ impl RunHandle {
 
     /// Stores the counters and the time, and checks that the run still owns its row.
     ///
+    /// Returns whether somebody asked to [cancel](crate::cancel_run) the run. It must
+    /// then stop, because nobody can store its results any more.
     /// Counters above the totals are stored as the totals.
     ///
     /// # Errors
     ///
     /// Each failure is a [lost run](Error::is_run_lost). The run must stop.
-    pub async fn save_progress(&mut self, done: Counters) -> Result<(), Error> {
-        let update = sqlx::query(
+    pub async fn save_progress(&mut self, done: Counters) -> Result<bool, Error> {
+        let update = sqlx::query_scalar(
             "UPDATE sim_run SET trials_done = least($2, trials_total),
                     replans_done = least($3, replans_total), heartbeat_at = now()
-             WHERE id = $1 AND status = 'running'",
+             WHERE id = $1 AND status = 'running'
+             RETURNING cancel_requested_at IS NOT NULL",
         )
         .bind(self.run_id)
         .bind(i64::from(done.trials))
@@ -88,28 +101,31 @@ impl RunHandle {
 
     /// Stores the warnings about the start data, also if there are none.
     ///
+    /// Returns whether somebody asked to cancel the run, as [Self::save_progress].
+    ///
     /// # Errors
     ///
     /// Each failure is a [lost run](Error::is_run_lost). The run must stop.
-    pub async fn save_warnings(&mut self, warnings: &[String]) -> Result<(), Error> {
-        let update = sqlx::query(
+    pub async fn save_warnings(&mut self, warnings: &[String]) -> Result<bool, Error> {
+        let update = sqlx::query_scalar(
             "UPDATE sim_run SET warnings = $2::text::jsonb, heartbeat_at = now()
-             WHERE id = $1 AND status = 'running'",
+             WHERE id = $1 AND status = 'running'
+             RETURNING cancel_requested_at IS NOT NULL",
         )
         .bind(self.run_id)
         .bind(json!(warnings).to_string());
         self.update(update).await
     }
 
-    async fn update(&mut self, update: Query<'_, Postgres, PgArguments>) -> Result<(), Error> {
-        let updated = update
-            .execute(&mut self.session)
+    async fn update(
+        &mut self,
+        update: QueryScalar<'_, Postgres, bool, PgArguments>,
+    ) -> Result<bool, Error> {
+        update
+            .fetch_optional(&mut self.session)
             .await
-            .map_err(|source| error::session_lost(self.run_id, source))?;
-        if updated.rows_affected() == 0 {
-            return Err(error::run_ended(self.run_id));
-        }
-        Ok(())
+            .map_err(|source| error::session_lost(self.run_id, source))?
+            .ok_or_else(|| error::run_ended(self.run_id))
     }
 
     /// Stores all results and the status completed in one transaction.
@@ -119,6 +135,9 @@ impl RunHandle {
     ///
     /// # Errors
     ///
+    /// Returns [a canceled run](Error::is_run_canceled) if somebody asked to cancel
+    /// the run before this call. The run then has the status canceled and no
+    /// results, and the lock is free.
     /// Rejects an [invalid result](Error::is_invalid_result) and a
     /// [lost run](Error::is_run_lost). A result is also invalid if its policy
     /// names or its number of trials differ from the start of the run.
@@ -128,16 +147,7 @@ impl RunHandle {
     pub async fn finish(&mut self, result: &SimulationResult, done: Counters) -> Result<(), Error> {
         let rows = store::rows(self.run_id, result)?;
         self.check_extent(result)?;
-        let run_id = self.run_id;
-        let write_failed = |source| error::write_failed(run_id, source);
-        let mut tx = lock_running(&mut self.session, run_id).await?;
-        rows.insert(&mut tx).await.map_err(write_failed)?;
-        end(&mut tx, run_id, done, None)
-            .await
-            .map_err(write_failed)?;
-        tx.commit().await?;
-        release_lock(&mut self.session).await;
-        Ok(())
+        self.end(End::Completed(&rows), done).await
     }
 
     /// Replaces the keys in the text of a failure by business numbers.
@@ -149,15 +159,57 @@ impl RunHandle {
     ///
     /// # Errors
     ///
+    /// Returns [a canceled run](Error::is_run_canceled) if somebody asked to cancel
+    /// the run before this call. The run then has the status canceled without the message.
     /// Rejects a [lost run](Error::is_run_lost) and propagates database errors.
     pub async fn fail(&mut self, message: &str, done: Counters) -> Result<(), Error> {
         let message = message.replace('\0', "\u{fffd}");
-        let mut tx = lock_running(&mut self.session, self.run_id).await?;
-        end(&mut tx, self.run_id, done, Some(&message))
-            .await
-            .map_err(|source| error::write_failed(self.run_id, source))?;
+        self.end(End::Failed(&message), done).await
+    }
+
+    /// Stores the status canceled after a request and returns it as an error.
+    ///
+    /// The error is [a canceled run](Error::is_run_canceled) if the end is stored.
+    pub(crate) async fn cancel(&mut self, done: Counters) -> Error {
+        let end = self.end(End::Canceled, done).await;
+        end.err()
+            .unwrap_or_else(|| error::run_canceled(self.run_id))
+    }
+
+    async fn end(&mut self, end: End<'_>, done: Counters) -> Result<(), Error> {
+        let run_id = self.run_id;
+        let write_failed = |source| error::write_failed(run_id, source);
+        let (mut tx, cancel_requested) = lock_running(&mut self.session, run_id).await?;
+        // Somebody already has the answer that the run is canceled.
+        let end = if cancel_requested { End::Canceled } else { end };
+        let (status, message) = match end {
+            End::Completed(rows) => {
+                rows.insert(&mut tx).await.map_err(write_failed)?;
+                (RunStatus::Completed, None)
+            }
+            End::Failed(message) => (RunStatus::Failed, Some(message)),
+            End::Canceled => (RunStatus::Canceled, None),
+        };
+        sqlx::query(
+            "UPDATE sim_run SET status = $4, error_message = $5, completed_at = now(),
+                    heartbeat_at = now(),
+                    trials_done = least($2, trials_total),
+                    replans_done = least($3, replans_total)
+             WHERE id = $1 RETURNING id",
+        )
+        .bind(run_id)
+        .bind(i64::from(done.trials))
+        .bind(i64::from(done.replans))
+        .bind(status)
+        .bind(message)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(write_failed)?;
         tx.commit().await?;
         release_lock(&mut self.session).await;
+        if status == RunStatus::Canceled {
+            return Err(error::run_canceled(run_id));
+        }
         Ok(())
     }
 
@@ -268,6 +320,7 @@ pub async fn admit(pool: &PgPool, new: &NewRun) -> Result<RunHandle, Error> {
 
 /// Marks each running run as failed if no session holds the simulation lock.
 ///
+/// If somebody asked to cancel such a run, it becomes canceled in place of failed.
 /// Returns the IDs of the marked runs. A run whose lock is held stays as it
 /// is, also if another process owns it. Then the call takes a quarter of a
 /// second, because PostgreSQL frees the lock of a lost session with a delay.
@@ -277,6 +330,12 @@ pub async fn admit(pool: &PgPool, new: &NewRun) -> Result<RunHandle, Error> {
 ///
 /// Returns an error for a database failure.
 pub async fn fail_lost_runs(pool: &PgPool) -> Result<Vec<Uuid>, Error> {
+    let lost = end_lost_runs(pool).await?;
+    Ok(lost.into_iter().map(|(id, _)| id).collect())
+}
+
+/// Does the work of [fail_lost_runs] and returns the new status of each run too.
+pub(crate) async fn end_lost_runs(pool: &PgPool) -> Result<Vec<(Uuid, RunStatus)>, Error> {
     let mut tx = pool.begin().await?;
     let mut attempt = 1;
     while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock($1)")
@@ -304,11 +363,13 @@ async fn try_lock(session: &mut PgConnection) -> Result<bool, Error> {
 }
 
 // Only the session that owns the lock may call this. No other run is then alive.
-async fn mark_lost_runs(db: &mut PgConnection) -> Result<Vec<Uuid>, Error> {
-    let lost = sqlx::query_scalar(
-        "UPDATE sim_run SET status = 'failed', completed_at = now(),
-                error_message = 'The simulation lost its database session'
-         WHERE status = 'running' RETURNING id",
+async fn mark_lost_runs(db: &mut PgConnection) -> Result<Vec<(Uuid, RunStatus)>, Error> {
+    let lost = sqlx::query_as(
+        "UPDATE sim_run SET completed_at = now(),
+                status = CASE WHEN cancel_requested_at IS NULL THEN 'failed' ELSE 'canceled' END,
+                error_message = CASE WHEN cancel_requested_at IS NULL
+                                     THEN 'The simulation lost its database session' END
+         WHERE status = 'running' RETURNING id, status",
     )
     .fetch_all(db)
     .await?;
@@ -316,48 +377,25 @@ async fn mark_lost_runs(db: &mut PgConnection) -> Result<Vec<Uuid>, Error> {
 }
 
 // A run can lose its session or its row between two progress updates.
-// The row lock also delays a concurrent delete until the commit.
+// The row lock also delays a concurrent cancel or delete until the commit.
+// The second value tells whether somebody asked to cancel the run before the lock.
 async fn lock_running(
     session: &mut PgConnection,
     run_id: Uuid,
-) -> Result<Transaction<'_, Postgres>, Error> {
+) -> Result<(Transaction<'_, Postgres>, bool), Error> {
     let lost = |source| error::session_lost(run_id, source);
-    let mut tx = session
-        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-        .await
-        .map_err(lost)?;
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM sim_run WHERE id = $1 FOR UPDATE")
-            .bind(run_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(lost)?;
-    if status.as_deref() != Some("running") {
-        return Err(error::run_ended(run_id));
-    }
-    Ok(tx)
-}
-
-async fn end(
-    db: &mut PgConnection,
-    run_id: Uuid,
-    done: Counters,
-    failure: Option<&str>,
-) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE sim_run SET status = CASE WHEN $4::text IS NULL THEN 'completed' ELSE 'failed' END,
-                error_message = $4, completed_at = now(),
-                heartbeat_at = now(),
-                trials_done = least($2, trials_total), replans_done = least($3, replans_total)
-         WHERE id = $1 RETURNING id",
+    let mut tx = session.begin_with(READ_COMMITTED).await.map_err(lost)?;
+    let row: Option<(RunStatus, bool)> = sqlx::query_as(
+        "SELECT status, cancel_requested_at IS NOT NULL FROM sim_run WHERE id = $1 FOR UPDATE",
     )
     .bind(run_id)
-    .bind(i64::from(done.trials))
-    .bind(i64::from(done.replans))
-    .bind(failure)
-    .fetch_one(db)
-    .await?;
-    Ok(())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(lost)?;
+    match row {
+        Some((RunStatus::Running, cancel_requested)) => Ok((tx, cancel_requested)),
+        _ => Err(error::run_ended(run_id)),
+    }
 }
 
 async fn release_lock(session: &mut PgConnection) {

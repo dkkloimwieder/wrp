@@ -184,6 +184,8 @@ The repository separates planning, database access, and migrations.
   `extract::catalog_faults` in `wamn-mrp` and `wamn-sched` collects the errors that refuse such an edit. Reuse the rules of a run there.
 - `crates/cost-core/` calculates standard costs and `crates/sim-core/` runs the factory simulation. Both have no database.
 - `crates/wamn-sim/` reads the start data, controls a simulation run, stores its results and provides the `wamn-sim` command.
+  `crates/wamn-sim/src/manage.rs` cancels and deletes runs of any process. Each end of a run locks its `sim_run` row and obeys `cancel_requested_at`.
+  A new result table needs a foreign key to `sim_run` with ON DELETE CASCADE and an index that starts with `sim_run_id`.
   Add a new simulation setting to `sim-core/src/settings.rs`, to the field list in `wamn-sim/src/settings.rs` and to the OpenAPI example.
 - `crates/wamn-sim/src/start.rs` reads and checks the start data of a simulation. `crates/sim-core/src/planner.rs` gives both planners the state of the simulated factory.
   Do not repeat a rule of `wamn-mrp` or `wamn-sched` there. Move such a rule to `mrp-core` or `sched-core`. The `row_23` and `row_24` tests compare both paths.
@@ -204,6 +206,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0013_cost.sql` adds unit costs, hourly rates, normal lots and the calculated table `item_standard_cost`. Only `calculate_standard_costs` writes that table.
 - `migrations/0014_simulation.sql` creates `sim_run`, `sim_result` and `sim_item_cost` for the runs and results of the factory simulation.
 - `migrations/0015_simulation_warnings.sql` adds `warnings` to `sim_run`.
+- `migrations/0016_simulation_cancel.sql` adds the state `canceled` and `cancel_requested_at` to `sim_run`.
 
 ### Scheduling milestone 3
 

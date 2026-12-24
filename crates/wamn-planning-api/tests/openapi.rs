@@ -192,7 +192,10 @@ impl Api {
             _ if path.ends_with("/firm") => "/api/mrp/planned-order/{id}/firm",
             _ if path.ends_with("/convert") => "/api/mrp/firm-planned-order/{id}/convert",
             _ if path.starts_with("/api/simulation/table/") => "/api/simulation/table/{table}",
-            "/api/simulation/run" => path,
+            "/api/simulation/run" | "/api/simulation/delete" => path,
+            _ if path.starts_with("/api/simulation/") && path.ends_with("/cancel") => {
+                "/api/simulation/{id}/cancel"
+            }
             _ if path.starts_with("/api/simulation/") => "/api/simulation/{id}",
             _ => path,
         };
@@ -821,5 +824,44 @@ async fn simulation_answers_match_the_document(pool: PgPool) -> fake::TestResult
         let rows = api.get(&url).await?;
         assert_eq!(rows["total"], total, "{table}");
     }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn cancel_and_delete_answers_match_the_document(pool: PgPool) -> fake::TestResult {
+    let api = Api {
+        pool,
+        doc: serde_json::from_str(&std::fs::read_to_string(FILE)?)?,
+    };
+    let mut new = fake::new_run();
+    new.settings["start_date"] = json!("2026-01-05");
+    let mut run = wamn_sim::admit(&api.pool, &new).await?;
+    let path = format!("/api/simulation/{}", run.run_id());
+    let cancel = format!("{path}/cancel");
+    let delete = "/api/simulation/delete";
+    let ids = json!({"ids":[run.run_id().to_string()]}).to_string();
+    assert_eq!(api.get(&path).await?["cancel_requested_at"], Value::Null);
+    api.call("POST", delete, &ids, 409).await?;
+    // The request has no body, so the document has none to compare.
+    let schema = &api.doc["paths"]["/api/simulation/{id}/cancel"]["post"]["responses"]["202"]["content"]
+        [JSON]["schema"];
+    let reply = common::request(&api.pool, "POST", &cancel, "", b"").await?;
+    assert_eq!(reply.status, 202, "{}", reply.body);
+    check(&api.doc, schema, &serde_json::from_str(&reply.body)?)?;
+    api.get(&path).await?;
+    let end = run.fail("late", wamn_sim::Counters::default()).await;
+    assert!(end.is_err_and(|error| error.is_run_canceled()));
+    assert_eq!(api.get(&path).await?["status"], "canceled");
+    api.get("/api/simulation").await?;
+    api.call("POST", &cancel, "", 409).await?;
+    api.call("POST", "/api/simulation/first/cancel", "", 400)
+        .await?;
+    api.post(delete, &ids).await?;
+    api.call("POST", &cancel, "", 404).await?;
+    api.call("POST", delete, &ids, 404).await?;
+    api.call("POST", delete, r#"{"ids":[]}"#, 400).await?;
+    let many: Vec<_> = (0..101).map(|_| uuid::Uuid::now_v7().to_string()).collect();
+    api.call("POST", delete, &json!({"ids":many}).to_string(), 422)
+        .await?;
     Ok(())
 }
