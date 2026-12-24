@@ -46,7 +46,7 @@ pub(super) fn prepare(
     if let Some(input) = &snapshot.capacity {
         input.validate_hours()?;
     }
-    validate_master_data(snapshot, &calendars, |_| true)?;
+    validate_master_data(snapshot, &calendars, |_| true, &mut stop)?;
     validate_occurrences(snapshot, &calendars)?;
     let graph = graph::build(snapshot)?;
     Ok((calendars, graph))
@@ -79,6 +79,52 @@ fn node(item: &ExtKey, site: &ExtKey) -> NodeKey {
         item_id: item.clone(),
         site_location_id: site.clone(),
     }
+}
+
+/// One invalid catalog record found by [catalog_faults].
+#[derive(Debug)]
+pub struct CatalogFault {
+    /// Item and site that need the record.
+    pub node: NodeKey,
+    /// Invalid source or component line, or None for a fault of the item and site.
+    pub record: Option<ExtKey>,
+    /// The error that a run would report for this record.
+    pub error: PlanError,
+}
+
+/// Collects the policy, source and BOM errors of every planned item.
+///
+/// Applies the rules of [validate] to a snapshot without operational rows,
+/// but continues after each error. Reports a shared component line once, for
+/// the first item and site that use it.
+///
+/// # Errors
+///
+/// Returns an error for duplicate keys, because the records are then ambiguous.
+pub fn catalog_faults(snapshot: &PlanningSnapshot) -> Result<Vec<CatalogFault>, PlanError> {
+    let mut faults = Vec::new();
+    let calendars = CalendarIndex::new(snapshot)?;
+    validate_master_data(
+        snapshot,
+        &calendars,
+        |_| true,
+        &mut |node, record, error| {
+            faults.push(CatalogFault {
+                node: node.clone(),
+                record: record.cloned(),
+                error,
+            });
+            Ok(())
+        },
+    )?;
+    Ok(faults)
+}
+
+// Decides whether a check of the master data ends or continues after an error.
+type Report<'a> = dyn FnMut(&NodeKey, Option<&ExtKey>, PlanError) -> Result<(), PlanError> + 'a;
+
+fn stop(_: &NodeKey, _: Option<&ExtKey>, error: PlanError) -> Result<(), PlanError> {
+    Err(error)
 }
 
 /// Checks the edited item and other routes affected by a change in the calculation horizon.
@@ -120,9 +166,12 @@ pub fn validate_catalog_change<'a>(
             routes.push(source);
         }
     }
-    validate_master_data(after, &CalendarIndex::new(after)?, |key| {
-        affected.contains(key)
-    })?;
+    validate_master_data(
+        after,
+        &CalendarIndex::new(after)?,
+        |key| affected.contains(key),
+        &mut stop,
+    )?;
     Ok(routes)
 }
 
@@ -130,6 +179,7 @@ fn validate_master_data(
     snapshot: &PlanningSnapshot,
     calendars: &CalendarIndex<'_>,
     affected: impl Fn(&NodeKey) -> bool,
+    report: &mut Report<'_>,
 ) -> Result<(), PlanError> {
     let policies = unique(
         snapshot
@@ -165,9 +215,12 @@ fn validate_master_data(
         .collect();
 
     for (key, policy) in &policies {
-        if affected(key) {
-            calendars.site(&key.site_location_id)?;
-            validate_policy(key, policy)?;
+        if affected(key)
+            && let Err(error) = calendars
+                .site(&key.site_location_id)
+                .and_then(|_| validate_policy(key, policy))
+        {
+            report(key, None, error)?;
         }
     }
 
@@ -196,7 +249,9 @@ fn validate_master_data(
         if !affected(&key) {
             continue;
         }
-        validate_source(source, calendars)?;
+        if let Err(error) = validate_source(source, calendars) {
+            report(&key, Some(&source.id), error)?;
+        }
         // Retain neighboring sources outside the horizon for gap diagnostics.
         if source.active {
             routes.entry(key).or_default().push(source);
@@ -218,7 +273,9 @@ fn validate_master_data(
             continue;
         }
         let candidates = routes.get(key).map(Vec::as_slice).unwrap_or_default();
-        validate_coverage(snapshot, key, policy.phantom, candidates)?;
+        if let Err(error) = validate_coverage(snapshot, key, policy.phantom, candidates) {
+            report(key, None, error)?;
+        }
         for &source in candidates {
             if !graph::intersects_horizon(source, snapshot) {
                 continue;
@@ -230,14 +287,23 @@ fn validate_master_data(
                 // A shared revision can serve parents with different stock rates.
                 let first = snapshot.snapshot_date;
                 let day = first.max(source.effective_date.unwrap_or(first));
-                let revision = validate_make(key, source, day, &revisions)?;
+                let revision = match validate_make(key, source, day, &revisions) {
+                    Ok(revision) => revision,
+                    Err(error) => {
+                        report(key, Some(&source.id), error)?;
+                        continue;
+                    }
+                };
                 if policy.replenishes_stock()
                     && let Some(input) = &snapshot.capacity
+                    && let Err(error) = input.validate_route(&revision.id)
                 {
-                    input.validate_route(&revision.id)?;
+                    report(key, Some(&source.id), error)?;
                 }
                 if checked_revisions.insert(&revision.id) {
-                    validate_components(revision)?;
+                    validate_components(revision, &mut |line, error| {
+                        report(key, Some(line), error)
+                    })?;
                     required.extend(
                         revision
                             .components
@@ -249,9 +315,11 @@ fn validate_master_data(
         }
     }
     for key in required {
-        calendars.site(&key.site_location_id)?;
+        if let Err(error) = calendars.site(&key.site_location_id) {
+            report(&key, None, error)?;
+        }
         if !foreign.contains(&key.site_location_id) && !policies.contains_key(&key) {
-            return Err(error::missing_policy(key));
+            report(&key, None, error::missing_policy(key.clone()))?;
         }
     }
     Ok(())
@@ -405,7 +473,10 @@ fn validate_make<'a>(
     Ok(revision)
 }
 
-fn validate_components(revision: &BomRevisionDef) -> Result<(), PlanError> {
+fn validate_components(
+    revision: &BomRevisionDef,
+    report: &mut dyn FnMut(&ExtKey, PlanError) -> Result<(), PlanError>,
+) -> Result<(), PlanError> {
     let mut lines: Vec<_> = revision.components.iter().collect();
     lines.sort_unstable_by_key(|line| {
         (
@@ -417,9 +488,15 @@ fn validate_components(revision: &BomRevisionDef) -> Result<(), PlanError> {
         )
     });
     for line in lines {
-        positive("quantity_per_unit", line.quantity_per_unit)?;
-        positive("comp_rate", line.comp_rate)?;
-        nonnegative("scrap_allowance_rate", line.scrap_allowance_rate)?;
+        for check in [
+            positive("quantity_per_unit", line.quantity_per_unit),
+            positive("comp_rate", line.comp_rate),
+            nonnegative("scrap_allowance_rate", line.scrap_allowance_rate),
+        ] {
+            if let Err(error) = check {
+                report(&line.bom_operation_line_id, error)?;
+            }
+        }
     }
     Ok(())
 }

@@ -71,7 +71,11 @@ pub(super) async fn prepare(
             };
             if !valid {
                 let reason = if by_id && col.sql_type.starts_with("numeric") {
-                    "Expected a decimal string in the family base unit.".into()
+                    if matches!(name, "item_planning_policy" | "item_source") {
+                        "Expected a decimal string in the family base unit.".into()
+                    } else {
+                        "Expected a decimal string.".into()
+                    }
                 } else {
                     expected(&col.sql_type)
                 };

@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
 use mrp_core::{
-    BomComponentLine, BomRevisionDef, CalendarDef, CapacityOperation, ExtKey, ItemPlanningPolicy,
-    ItemSource, LotSizingRule, PlanningMethod, PlanningSnapshot, SafetyStockPolicy, SiteDef,
-    SourceType,
+    BomComponentLine, BomRevisionDef, CalendarDef, CapacityInput, CapacityOperation, ExtKey,
+    ItemPlanningPolicy, ItemSource, LotSizingRule, PlanningMethod, PlanningSnapshot,
+    SafetyStockPolicy, SiteDef, SourceType,
 };
 use rust_decimal::Decimal;
 use sqlx::{PgConnection, Row, postgres::PgRow};
@@ -15,33 +15,61 @@ use uuid::Uuid;
 use super::{duration, horizon, key};
 use crate::{Error, error};
 
-pub(super) async fn sites(db: &mut PgConnection, editing: bool) -> Result<Vec<SiteDef>, Error> {
-    // On edits, let CalendarIndex report a missing calendar when a route uses that site.
-    let rows = sqlx::query_as::<_, (Uuid, Uuid, Option<Uuid>)>(
-        "SELECT l.id, l.subsidiary_id, c.id
+pub(super) async fn sites(
+    db: &mut PgConnection,
+    mut editing: Option<&mut super::catalog::Faults>,
+) -> Result<Vec<SiteDef>, Error> {
+    let rows = sqlx::query_as::<_, (Uuid, Uuid, Option<Uuid>, bool)>(
+        "SELECT l.id, l.subsidiary_id, c.id, coalesce(c.active, false)
          FROM location l LEFT JOIN location_calendar lc ON lc.site_location_id = l.id
-         LEFT JOIN calendar c ON c.id = lc.calendar_id AND c.active
-         WHERE l.site AND (NOT $1 OR c.id IS NOT NULL) ORDER BY l.id",
+         LEFT JOIN calendar c ON c.id = lc.calendar_id
+         WHERE l.site ORDER BY l.id",
     )
-    .bind(editing)
     .fetch_all(db)
     .await?;
-    rows.into_iter()
-        .map(|(site, owner, calendar)| {
-            Ok(SiteDef {
-                site_location_id: key(site),
-                subsidiary_id: key(owner),
-                calendar_id: key(calendar.ok_or_else(|| error::missing_calendar(site))?),
-            })
-        })
-        .collect()
+    let mut sites = Vec::with_capacity(rows.len());
+    for (site, owner, calendar, active) in rows {
+        let calendar_id = match calendar {
+            Some(id) if active => key(id),
+            _ => {
+                let Some(faults) = &mut editing else {
+                    return Err(error::missing_calendar(site));
+                };
+                faults.sites.push(site);
+                // Without a stand-in, CalendarIndex reports each route of the site.
+                if !faults.stand_in {
+                    continue;
+                }
+                calendar.map_or_else(stand_in, key)
+            }
+        };
+        sites.push(SiteDef {
+            site_location_id: key(site),
+            subsidiary_id: key(owner),
+            calendar_id,
+        });
+    }
+    Ok(sites)
 }
 
-pub(super) async fn calendars(db: &mut PgConnection) -> Result<Vec<CalendarDef>, Error> {
+fn stand_in() -> ExtKey {
+    ExtKey("stand-in".into())
+}
+
+/// Reads the active calendars in use.
+///
+/// With `stand_ins`, a site also keeps its inactive calendar, and a calendar
+/// without closed days serves the sites that have none. An edit that repairs
+/// such a site then meets the same items and dates before and after.
+pub(super) async fn calendars(
+    db: &mut PgConnection,
+    stand_ins: bool,
+) -> Result<Vec<CalendarDef>, Error> {
     let rows = sqlx::query(
         "SELECT c.id, c.workday_mask, e.exception_date, e.working_day
          FROM calendar c LEFT JOIN calendar_exception e ON e.calendar_id = c.id
-         WHERE c.active AND (
+         WHERE (c.active OR ($1 AND EXISTS (
+             SELECT 1 FROM location_calendar lc WHERE lc.calendar_id = c.id))) AND (
              EXISTS (SELECT 1 FROM location_calendar lc WHERE lc.calendar_id = c.id)
              OR EXISTS (SELECT 1 FROM vendor_calendar vc JOIN item_source s ON s.vendor_id = vc.vendor_id
                         WHERE vc.calendar_id = c.id AND s.active)
@@ -53,6 +81,7 @@ pub(super) async fn calendars(db: &mut PgConnection) -> Result<Vec<CalendarDef>,
                         WHERE vc.calendar_id = c.id AND hs.open AND ls.open))
          ORDER BY c.id, e.exception_date",
     )
+    .bind(stand_ins)
     .fetch_all(db)
     .await?;
     let mut calendars = BTreeMap::new();
@@ -69,7 +98,15 @@ pub(super) async fn calendars(db: &mut PgConnection) -> Result<Vec<CalendarDef>,
             def.exceptions.insert(date, row.try_get("working_day")?);
         }
     }
-    Ok(calendars.into_values().collect())
+    let mut calendars: Vec<_> = calendars.into_values().collect();
+    if stand_ins {
+        calendars.push(CalendarDef {
+            id: stand_in(),
+            workday_mask: 127,
+            exceptions: BTreeMap::new(),
+        });
+    }
+    Ok(calendars)
 }
 
 fn days(field: &'static str, value: i32) -> Result<u32, Error> {
@@ -356,7 +393,103 @@ pub(super) struct Operation {
     duration: duration::Operation,
 }
 
+// Adds the durations of all operations of one fully rated revision.
+fn estimate(
+    operations: &[Operation],
+    seconds: &BTreeMap<Uuid, Decimal>,
+) -> Result<(Decimal, Decimal), Error> {
+    let (mut fixed, mut per_unit) = (Decimal::ZERO, Decimal::ZERO);
+    for op in operations {
+        let timing = op.duration.timing(seconds)?;
+        // Divide by seconds per site day without rounding the daily capacity.
+        let overflow = || op.duration.invalid("duration out of range");
+        fixed = timing
+            .setup
+            .checked_mul(timing.workdays)
+            .and_then(|n| n.checked_div(timing.weekly_seconds))
+            .and_then(|d| fixed.checked_add(d))
+            .ok_or_else(overflow)?;
+        per_unit = Decimal::from(3600)
+            .checked_mul(timing.workdays)
+            .and_then(|n| n.checked_div(timing.rate.checked_mul(timing.weekly_seconds)?))
+            .and_then(|d| per_unit.checked_add(d))
+            .ok_or_else(overflow)?;
+    }
+    Ok((fixed, per_unit))
+}
+
+/// Collects the errors that a run would report for the routes.
+///
+/// Supply the hours of the work centers and the replenishing revisions when
+/// capacity planning is on. Such a run needs no shifts for the estimate.
+pub(super) async fn operation_faults(
+    db: &mut PgConnection,
+    rows: &[Operation],
+    capacity: Option<(&CapacityInput, &BTreeSet<ExtKey>)>,
+    faults: &mut Vec<super::CatalogFault>,
+) -> Result<(), Error> {
+    let seconds = duration::weekly_seconds(db, rows.iter().map(|o| &o.duration)).await?;
+    for operations in rows.chunk_by(|a, b| a.bom_revision_id == b.bom_revision_id) {
+        let before = faults.len();
+        for op in operations {
+            for (rule, error) in op.duration.faults(&seconds, capacity.is_none()) {
+                faults.push(super::CatalogFault::new("operation", op.id, rule, error));
+            }
+        }
+        let estimated = operations.iter().all(|op| op.duration.has_shifts(&seconds));
+        if faults.len() == before
+            && estimated
+            && let Err(error) = estimate(operations, &seconds)
+        {
+            let revision = operations[0].bom_revision_id;
+            faults.push(super::CatalogFault::new("revision", revision, "", error));
+        }
+        if let Some((input, replenishing)) = capacity {
+            for op in operations {
+                if let Some(center) = op.route_center(replenishing)
+                    && let Err(error) = super::capacity::check_center(input, &key(center))
+                {
+                    faults.push(super::CatalogFault {
+                        subject: format!("operation {}", op.duration.number),
+                        ..super::CatalogFault::new("operation", op.id, "hours", error)
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Operation {
+    pub(super) fn number(&self) -> &str {
+        &self.duration.number
+    }
+
+    pub(super) fn revision(&self) -> Uuid {
+        self.bom_revision_id
+    }
+
+    pub(super) fn same_revision(&self, other: &Self) -> bool {
+        self.bom_revision_id == other.bom_revision_id
+    }
+
+    /// Timing for the placement of a lot, if the route and its center allow one.
+    pub(super) fn capacity(
+        &self,
+        input: &CapacityInput,
+        replenishing: &BTreeSet<ExtKey>,
+    ) -> Option<CapacityOperation> {
+        let work_center_id = key(self.route_center(replenishing)?);
+        super::capacity::check_center(input, &work_center_id).ok()?;
+        let (setup_s, run_rate) = self.duration.setup_and_rate().ok()?;
+        Some(CapacityOperation {
+            bom_operation_id: key(self.id),
+            work_center_id,
+            setup_s,
+            run_rate,
+        })
+    }
+
     pub(super) fn route_center(&self, revisions: &BTreeSet<ExtKey>) -> Option<Uuid> {
         revisions
             .contains(&key(self.bom_revision_id))
@@ -384,11 +517,12 @@ pub(super) async fn operations(
              FROM bom_operation o JOIN bom_operation_status s ON s.id = o.status_id
              WHERE o.bom_revision_id = ANY($1) AND s.code = 'active'
          )
-         SELECT o.id, o.bom_revision_id, o.number, o.work_center_id, c.workday_mask,
-                o.rate, o.setup
+         -- Only edit checks meet a site without a calendar. Runs have already stopped.
+         SELECT o.id, o.bom_revision_id, o.number, o.work_center_id,
+                coalesce(c.workday_mask, 127::smallint) AS workday_mask, o.rate, o.setup
          FROM operations o JOIN bom_revision r ON r.id = o.bom_revision_id
-         JOIN location_calendar lc ON lc.site_location_id = r.site_location_id
-         JOIN calendar c ON c.id = lc.calendar_id AND c.active
+         LEFT JOIN location_calendar lc ON lc.site_location_id = r.site_location_id
+         LEFT JOIN calendar c ON c.id = lc.calendar_id AND c.active
          WHERE o.rated OR (o.has_rate AND o.rate IS NULL) OR o.setup IS NULL
          ORDER BY o.bom_revision_id, o.line_number",
     )
@@ -446,24 +580,10 @@ pub(super) async fn load_durations(
         }
         rows.retain(|op| !fixed_lead.contains(&op.bom_revision_id));
     }
-    let mut estimates = BTreeMap::<_, (Decimal, Decimal)>::new();
-    for op in rows {
-        let timing = op.duration.timing(&seconds)?;
-        let revision = key(op.bom_revision_id);
-        let (fixed, per_unit) = estimates.entry(revision).or_default();
-        // Divide by seconds per site day without rounding the daily capacity.
-        let overflow = || op.duration.invalid("duration out of range");
-        *fixed = timing
-            .setup
-            .checked_mul(timing.workdays)
-            .and_then(|n| n.checked_div(timing.weekly_seconds))
-            .and_then(|d| fixed.checked_add(d))
-            .ok_or_else(overflow)?;
-        *per_unit = Decimal::from(3600)
-            .checked_mul(timing.workdays)
-            .and_then(|n| n.checked_div(timing.rate.checked_mul(timing.weekly_seconds)?))
-            .and_then(|d| per_unit.checked_add(d))
-            .ok_or_else(overflow)?;
+    let mut estimates = BTreeMap::new();
+    for operations in rows.chunk_by(|a, b| a.bom_revision_id == b.bom_revision_id) {
+        let revision = key(operations[0].bom_revision_id);
+        estimates.insert(revision, estimate(operations, &seconds)?);
     }
     for source in &mut snapshot.sources {
         if let Some(id) = &source.bom_revision_id

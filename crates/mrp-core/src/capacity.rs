@@ -222,6 +222,50 @@ impl CapacityInput {
         Ok(())
     }
 
+    /// Checks that the setups of a route fit the search window of an empty shop.
+    ///
+    /// Uses the regular week and the placement of a run. A lot of any size
+    /// needs at least this time.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a run that finds no day for the work.
+    pub fn check_setups(
+        &self,
+        route: &[CapacityOperation],
+        first: NaiveDate,
+        horizon: NaiveDate,
+    ) -> Result<(), PlanError> {
+        let steps = route
+            .iter()
+            .map(|op| {
+                Ok(RemainingOperation {
+                    work_center_id: op.work_center_id.clone(),
+                    // Even the smallest lot rounds up to one second.
+                    remaining_s: op.required_s(Decimal::ZERO)?.max(1),
+                })
+            })
+            .collect::<Result<Vec<_>, PlanError>>()?;
+        let empty = Bookings::default();
+        let shop = place::Shop {
+            unloaded: true,
+            input: self,
+            booked: &empty,
+            trial: &empty,
+            first,
+            horizon,
+        };
+        let mut blocked = vec![false; steps.len()];
+        shop.walk(
+            &steps,
+            place::Direction::Forward,
+            first,
+            &mut blocked,
+            false,
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn validate_route(&self, revision: &ExtKey) -> Result<(), PlanError> {
         let Some(route) = self.routes.get(revision) else {
             return Ok(());

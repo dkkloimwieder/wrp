@@ -9,7 +9,7 @@ use sched_core::{
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::Clock;
+use super::{Clock, catalog::CatalogFault};
 use crate::{
     Error,
     convert::{joined_key, key},
@@ -20,6 +20,7 @@ pub(super) async fn load(
     db: &mut PgConnection,
     clock: Clock,
     snapshot: &mut SchedulingSnapshot,
+    mut faults: Option<&mut Vec<CatalogFault>>,
 ) -> Result<BTreeMap<Uuid, ResourceSelector>, Error> {
     let mut centers = BTreeMap::new();
     let mut inactive = false;
@@ -41,7 +42,13 @@ pub(super) async fn load(
         } else if row.try_get("calendar_active")? {
             key(row.try_get("calendar_id")?)
         } else {
-            return Err(error::missing_calendar("resource", &durable_key));
+            let error = error::missing_calendar("resource", &durable_key);
+            let Some(faults) = &mut faults else {
+                return Err(error);
+            };
+            faults.push(CatalogFault::new(format!("resource {}", id.0), error));
+            inactive = true;
+            ExtKey("inactive".into())
         };
         if let Some(center) = row.try_get("work_center_id")? {
             centers.insert(center, ResourceSelector::Specific(id.clone()));

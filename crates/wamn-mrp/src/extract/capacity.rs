@@ -1,6 +1,6 @@
 //! Daily station time and work center limits in the planning timezone.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Datelike, Days, NaiveDate, TimeDelta, Utc};
 use mrp_core::{CapacityDay, CapacityInput, ExtKey, PlanningSnapshot, WorkCenterCapacity};
@@ -43,18 +43,12 @@ async fn days(
     .await?)
 }
 
-pub(super) async fn load(
+/// Reads the regular hours of the selected centers, or of every center.
+pub(super) async fn regular_week(
     db: &mut PgConnection,
-    options: &ExtractOptions,
-    timezone: &str,
-    horizon: NaiveDate,
-    route_centers: BTreeSet<Uuid>,
+    centers: Option<&[Uuid]>,
     warnings: &mut Vec<String>,
-) -> Result<(CapacityInput, usize), Error> {
-    let mut input = CapacityInput::default();
-    let (missing, centers) =
-        work_orders::load_capacity(db, options, timezone, route_centers, &mut input).await?;
-    let centers = centers.as_deref();
+) -> Result<BTreeMap<ExtKey, WorkCenterCapacity>, Error> {
     // Any seven days in UTC give the regular wall-clock week without DST.
     let start = DateTime::UNIX_EPOCH;
     let week = days(
@@ -79,9 +73,9 @@ pub(super) async fn load(
             "{count} {subject} to more than one work center. Each center counts the shared hours."
         ));
     }
+    let mut hours = BTreeMap::new();
     for row in week {
-        let center = input
-            .work_centers
+        let center = hours
             .entry(key(row.work_center_id))
             .or_insert_with(|| WorkCenterCapacity {
                 number: row.number,
@@ -95,6 +89,22 @@ pub(super) async fn load(
             bucket_s: row.bucket_s,
         };
     }
+    Ok(hours)
+}
+
+pub(super) async fn load(
+    db: &mut PgConnection,
+    options: &ExtractOptions,
+    timezone: &str,
+    horizon: NaiveDate,
+    route_centers: BTreeSet<Uuid>,
+    warnings: &mut Vec<String>,
+) -> Result<(CapacityInput, usize), Error> {
+    let mut input = CapacityInput::default();
+    let (missing, centers) =
+        work_orders::load_capacity(db, options, timezone, route_centers, &mut input, None).await?;
+    let centers = centers.as_deref();
+    input.work_centers = regular_week(db, centers, warnings).await?;
     // A conversion can fall back to reconstruction even when it has stored days.
     for op in input.existing_orders.iter().flat_map(|job| &job.operations) {
         check_center(&input, &op.work_center_id)?;
@@ -128,7 +138,7 @@ pub(super) async fn load(
     Ok((input, missing))
 }
 
-fn check_center(input: &CapacityInput, id: &ExtKey) -> Result<(), Error> {
+pub(super) fn check_center(input: &CapacityInput, id: &ExtKey) -> Result<(), Error> {
     if let Some(center) = input.work_centers.get(id)
         && !center.unlimited
         && center.weekly.iter().all(|d| d.bucket_s == 0)

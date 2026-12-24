@@ -1,6 +1,8 @@
 mod catalog;
 pub(crate) mod edit;
+mod records;
 mod resolve;
+pub(crate) mod single;
 mod write;
 
 use std::collections::{BTreeMap, HashMap};

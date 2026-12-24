@@ -1867,6 +1867,33 @@
         ],
         "type": "object"
       },
+      "RecordError": {
+        "additionalProperties": false,
+        "description": "The options or data failed validation.",
+        "properties": {
+          "code": {
+            "enum": [
+              "invalid_data"
+            ],
+            "type": "string"
+          },
+          "errors": {
+            "items": {
+              "$ref": "#/components/schemas/ImportError"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "errors",
+          "message"
+        ],
+        "type": "object"
+      },
       "Scheduling": {
         "additionalProperties": false,
         "properties": {
@@ -11753,6 +11780,902 @@
         "summary": "Read catalog tables in one snapshot."
       }
     },
+    "/api/catalog/bom-operation-line/{id}": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "description": "Send quantity_per_unit, scrap_allowance_rate, including null for empty optional values. Other rows of the same set stay unchanged. There is no version check. The last write wins. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "bom_operation_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "inventory_type_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "item_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "line_number": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "integer"
+                  },
+                  "number": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "string"
+                  },
+                  "quantity_per_unit": {
+                    "description": "Quantity in the unit of the line for one stock unit of the parent. Decimal string below 1000000000000 with up to six fractional places. An input that planning uses needs a positive value.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requirement_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requirement_role": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "scrap_allowance_rate": {
+                    "description": "Extra share as a decimal string from 0 to 9.999999. For example, 0.05 adds 5 percent.",
+                    "type": "string"
+                  },
+                  "status_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "integer"
+                  },
+                  "type_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "integer"
+                  },
+                  "uom_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "quantity_per_unit",
+                  "scrap_allowance_rate"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/bom_operation_line"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Change a bom_operation_line row."
+      }
+    },
+    "/api/catalog/bom-operation/{id}": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "description": "Send setup_time, run_rate, work_center_id, optional, including null for empty optional values. Other rows of the same set stay unchanged. There is no version check. The last write wins. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity. It also returns 422 if the next scheduling run would stop or would lose an active resource without a message. An active resource needs an active shift calendar with working time in the next 180 days.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "bom_revision_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "line_number": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "integer"
+                  },
+                  "location_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "number": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "string"
+                  },
+                  "optional": {
+                    "description": "Planning and scheduling do not read this field.",
+                    "type": "boolean"
+                  },
+                  "run_rate": {
+                    "description": "Base units per hour as a positive decimal string. With null, MRP uses the lead time of the source, and the scheduler needs a fixed run time.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "setup_time": {
+                    "description": "Seconds as a decimal string from 0 to 2147483647. Null means no setup. With capacity planning on, the setups of a route must also fit between today and 1830 days after the MRP calculation horizon at the regular hours of the work centers.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "status_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "integer"
+                  },
+                  "type_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "integer"
+                  },
+                  "work_center_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "setup_time",
+                  "run_rate",
+                  "work_center_id",
+                  "optional"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/bom_operation"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Change a bom_operation row."
+      }
+    },
+    "/api/catalog/calendar": {
+      "post": {
+        "description": "Send every field, including null for empty optional values. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity. The timezone column has no effect on planning and is not editable. All sites share system_setting.timezone. Change it with PUT /api/setting/timezone.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "active": {
+                    "type": "boolean"
+                  },
+                  "code": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "workday_mask": {
+                    "description": "Sum of the working days: Monday 1, Tuesday 2, Wednesday 4, Thursday 8, Friday 16, Saturday 32 and Sunday 64.",
+                    "maximum": 127,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "active",
+                  "code",
+                  "name",
+                  "workday_mask"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/calendar"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Create a calendar row and assign its UUID."
+      }
+    },
+    "/api/catalog/calendar-exception/{calendar_id}/{exception_date}": {
+      "delete": {
+        "description": "HTTP 409 names each table with rows that refer to this row. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity.",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/calendar_exception"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Delete a calendar_exception row and return its previous values."
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "calendar_id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        {
+          "in": "path",
+          "name": "exception_date",
+          "required": true,
+          "schema": {
+            "format": "date",
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "description": "Send working_day, reason, including null for empty optional values. Other rows of the same set stay unchanged. There is no version check. The last write wins. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "calendar_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "exception_date": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "date",
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "working_day": {
+                    "description": "True opens and false closes the day, whatever the weekday mask says.",
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "working_day",
+                  "reason"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/calendar_exception"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Create or replace a calendar_exception row."
+      }
+    },
+    "/api/catalog/calendar/{id}": {
+      "delete": {
+        "description": "HTTP 409 names each table with rows that refer to this row. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity. The timezone column has no effect on planning and is not editable. All sites share system_setting.timezone. Change it with PUT /api/setting/timezone.",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/calendar"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Delete a calendar row and return its previous values."
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "description": "Send name, workday_mask, active, including null for empty optional values. Other rows of the same set stay unchanged. There is no version check. The last write wins. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity. The timezone column has no effect on planning and is not editable. All sites share system_setting.timezone. Change it with PUT /api/setting/timezone.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "active": {
+                    "type": "boolean"
+                  },
+                  "code": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "string"
+                  },
+                  "id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "timezone": {
+                    "description": "Read only. It has no effect on planning. Omit it or send the stored value.",
+                    "type": "string"
+                  },
+                  "workday_mask": {
+                    "description": "Sum of the working days: Monday 1, Tuesday 2, Wednesday 4, Thursday 8, Friday 16, Saturday 32 and Sunday 64.",
+                    "maximum": 127,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "name",
+                  "workday_mask",
+                  "active"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/calendar"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Change a calendar row."
+      }
+    },
     "/api/catalog/item-planning-policy/{item_id}/{site_location_id}": {
       "delete": {
         "description": "Checks this item and site across all dates. HTTP 409 names a dependency or a new planning error caused by shortening the horizon.",
@@ -12526,6 +13449,1362 @@
           }
         },
         "summary": "Replace an existing source."
+      }
+    },
+    "/api/catalog/location-calendar/{site_location_id}": {
+      "delete": {
+        "description": "HTTP 409 names each table with rows that refer to this row. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity.",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/location_calendar"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Delete a location_calendar row and return its previous values."
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "site_location_id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "description": "Send calendar_id, including null for empty optional values. Other rows of the same set stay unchanged. There is no version check. The last write wins. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "calendar_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "site_location_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "calendar_id"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/location_calendar"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Create or replace a location_calendar row."
+      }
+    },
+    "/api/catalog/sched-resource/{id}": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "description": "Send efficiency_factor, active, shift_calendar_id, including null for empty optional values. Other rows of the same set stay unchanged. There is no version check. The last write wins. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity. It also returns 422 if the next scheduling run would stop or would lose an active resource without a message. An active resource needs an active shift calendar with working time in the next 180 days.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "active": {
+                    "description": "The scheduler assigns no new work to an inactive resource.",
+                    "type": "boolean"
+                  },
+                  "code": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "string"
+                  },
+                  "efficiency_factor": {
+                    "description": "Positive decimal string up to 999.9999 with up to four fractional places. At 0.5 a run takes twice as long.",
+                    "type": "string"
+                  },
+                  "employee_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "equipment_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "name": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "string"
+                  },
+                  "resource_type": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "enum": [
+                      "work_center",
+                      "equipment",
+                      "operator",
+                      "tooling",
+                      "other"
+                    ],
+                    "type": "string"
+                  },
+                  "shift_calendar_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "site_location_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "work_center_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "efficiency_factor",
+                  "active",
+                  "shift_calendar_id"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/sched_resource"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Change a sched_resource row."
+      }
+    },
+    "/api/catalog/shift-calendar": {
+      "post": {
+        "description": "Send every field, including null for empty optional values. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity. It also returns 422 if the next scheduling run would stop or would lose an active resource without a message. An active resource needs an active shift calendar with working time in the next 180 days.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "active": {
+                    "type": "boolean"
+                  },
+                  "code": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "active",
+                  "code",
+                  "name"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/shift_calendar"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Create a shift_calendar row and assign its UUID."
+      }
+    },
+    "/api/catalog/shift-calendar-exception": {
+      "post": {
+        "description": "Send every field, including null for empty optional values. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity. It also returns 422 if the next scheduling run would stop or would lose an active resource without a message. An active resource needs an active shift calendar with working time in the next 180 days.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "available": {
+                    "description": "True adds hours and false removes them. A removal overrides an addition.",
+                    "type": "boolean"
+                  },
+                  "end_at": {
+                    "description": "Must be after start_at.",
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "shift_calendar_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "start_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "available",
+                  "end_at",
+                  "reason",
+                  "shift_calendar_id",
+                  "start_at"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/shift_calendar_exception"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Create a shift_calendar_exception row and assign its UUID."
+      }
+    },
+    "/api/catalog/shift-calendar-exception/{id}": {
+      "delete": {
+        "description": "HTTP 409 names each table with rows that refer to this row. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity. It also returns 422 if the next scheduling run would stop or would lose an active resource without a message. An active resource needs an active shift calendar with working time in the next 180 days.",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/shift_calendar_exception"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Delete a shift_calendar_exception row and return its previous values."
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "description": "Send start_at, end_at, available, reason, including null for empty optional values. Other rows of the same set stay unchanged. There is no version check. The last write wins. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity. It also returns 422 if the next scheduling run would stop or would lose an active resource without a message. An active resource needs an active shift calendar with working time in the next 180 days.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "available": {
+                    "description": "True adds hours and false removes them. A removal overrides an addition.",
+                    "type": "boolean"
+                  },
+                  "end_at": {
+                    "description": "Must be after start_at.",
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "shift_calendar_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "start_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "start_at",
+                  "end_at",
+                  "available",
+                  "reason"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/shift_calendar_exception"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Change a shift_calendar_exception row."
+      }
+    },
+    "/api/catalog/shift-calendar-window": {
+      "post": {
+        "description": "Send every field, including null for empty optional values. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity. It also returns 422 if the next scheduling run would stop or would lose an active resource without a message. An active resource needs an active shift calendar with working time in the next 180 days.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "duration_s": {
+                    "description": "Seconds. Set exactly one of end_time and duration_s.",
+                    "maximum": 86400,
+                    "minimum": 1,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "end_time": {
+                    "description": "Local time without an offset. A time at or before start_time ends the next day. Set exactly one of end_time and duration_s.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "shift_calendar_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "start_time": {
+                    "description": "Local time without an offset.",
+                    "type": "string"
+                  },
+                  "weekday": {
+                    "description": "0 is Monday and 6 is Sunday.",
+                    "maximum": 6,
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "duration_s",
+                  "end_time",
+                  "shift_calendar_id",
+                  "start_time",
+                  "weekday"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/shift_calendar_window"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Create a shift_calendar_window row and assign its UUID."
+      }
+    },
+    "/api/catalog/shift-calendar-window/{id}": {
+      "delete": {
+        "description": "HTTP 409 names each table with rows that refer to this row. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity. It also returns 422 if the next scheduling run would stop or would lose an active resource without a message. An active resource needs an active shift calendar with working time in the next 180 days.",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/shift_calendar_window"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Delete a shift_calendar_window row and return its previous values."
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "description": "Send weekday, start_time, end_time, duration_s, including null for empty optional values. Other rows of the same set stay unchanged. There is no version check. The last write wins. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity. It also returns 422 if the next scheduling run would stop or would lose an active resource without a message. An active resource needs an active shift calendar with working time in the next 180 days.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "duration_s": {
+                    "description": "Seconds. Set exactly one of end_time and duration_s.",
+                    "maximum": 86400,
+                    "minimum": 1,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "end_time": {
+                    "description": "Local time without an offset. A time at or before start_time ends the next day. Set exactly one of end_time and duration_s.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "shift_calendar_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "start_time": {
+                    "description": "Local time without an offset.",
+                    "type": "string"
+                  },
+                  "weekday": {
+                    "description": "0 is Monday and 6 is Sunday.",
+                    "maximum": 6,
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "weekday",
+                  "start_time",
+                  "end_time",
+                  "duration_s"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/shift_calendar_window"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Change a shift_calendar_window row."
+      }
+    },
+    "/api/catalog/shift-calendar/{id}": {
+      "delete": {
+        "description": "HTTP 409 names each table with rows that refer to this row. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity. It also returns 422 if the next scheduling run would stop or would lose an active resource without a message. An active resource needs an active shift calendar with working time in the next 180 days.",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/shift_calendar"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Delete a shift_calendar row and return its previous values."
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "description": "Send name, active, including null for empty optional values. Other rows of the same set stay unchanged. There is no version check. The last write wins. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity. It also returns 422 if the next scheduling run would stop or would lose an active resource without a message. An active resource needs an active shift calendar with working time in the next 180 days.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "active": {
+                    "type": "boolean"
+                  },
+                  "code": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "string"
+                  },
+                  "id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "active"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/shift_calendar"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Change a shift_calendar row."
       }
     },
     "/api/catalog/table/{table}": {
@@ -13625,6 +15904,547 @@
           "code",
           "name"
         ]
+      }
+    },
+    "/api/catalog/vendor-calendar/{vendor_id}": {
+      "delete": {
+        "description": "HTTP 409 names each table with rows that refer to this row. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity.",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/vendor_calendar"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Delete a vendor_calendar row and return its previous values."
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "vendor_id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "description": "Send calendar_id, including null for empty optional values. Other rows of the same set stay unchanged. There is no version check. The last write wins. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "calendar_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "vendor_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "calendar_id"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/vendor_calendar"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Create or replace a vendor_calendar row."
+      }
+    },
+    "/api/catalog/work-center-shift-calendar/{work_center_id}/{shift_calendar_id}": {
+      "delete": {
+        "description": "HTTP 409 names each table with rows that refer to this row. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity.",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/work_center_shift_calendar"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Delete a work_center_shift_calendar row and return its previous values."
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "work_center_id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        {
+          "in": "path",
+          "name": "shift_calendar_id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "description": "Send an empty object. Other rows of the same set stay unchanged. There is no version check. The last write wins. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "shift_calendar_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "work_center_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/work_center_shift_calendar"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Add a work_center_shift_calendar row."
+      }
+    },
+    "/api/catalog/work-center/{id}": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "description": "Send plan_capacity, capacity_limit_pct, including null for empty optional values. Other rows of the same set stay unchanged. There is no version check. The last write wins. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "capacity_limit_pct": {
+                    "description": "Decimal string from 1 to 100. Null uses the system setting.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "name": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "string"
+                  },
+                  "number": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "string"
+                  },
+                  "plan_capacity": {
+                    "description": "With false, MRP places work here without a limit on the total load.",
+                    "type": "boolean"
+                  },
+                  "site_location_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "status_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "integer"
+                  },
+                  "type_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "plan_capacity",
+                  "capacity_limit_pct"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/work_center"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Change a work_center row."
       }
     },
     "/api/demand-forecast.csv": {

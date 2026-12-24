@@ -3,7 +3,7 @@
 mod allocations;
 mod capacity;
 mod catalog;
-pub use catalog::Catalog;
+pub use catalog::{Catalog, CatalogFault, CatalogFaults, catalog_faults};
 mod duration;
 mod firm_planned_orders;
 mod forecasts;
@@ -209,7 +209,7 @@ async fn read_inputs(
     db: &mut sqlx::PgConnection,
     options: &ExtractOptions,
     used_capacity: &mut Option<bool>,
-    editing: Option<&mut catalog::Faults>,
+    mut editing: Option<&mut catalog::Faults>,
 ) -> Result<(Extracted, Option<String>), Error> {
     // The capacity percentage is non-null. A null result here means this run opted out.
     let (base_firming_seq, common_pool, timezone, capacity_limit_pct, buffer_days, max_plan_rows) =
@@ -251,8 +251,8 @@ async fn read_inputs(
         calc_horizon_date: display_horizon_date,
         common_pool_id: key(common_pool),
         scope_subsidiary_id: options.scope_subsidiary_id.map(key),
-        sites: master::sites(db, editing.is_some()).await?,
-        calendars: master::calendars(db).await?,
+        sites: master::sites(db, editing.as_deref_mut()).await?,
+        calendars: master::calendars(db, editing.as_ref().is_some_and(|f| f.stand_in)).await?,
         policies: master::policies(db).await?,
         sources: Vec::new(),
         boms: Vec::new(),

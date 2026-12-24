@@ -2,6 +2,8 @@
 
 mod advisory;
 mod calendars;
+mod catalog;
+pub use catalog::{CatalogFault, catalog_faults};
 mod material;
 mod operations;
 mod resources;
@@ -275,7 +277,7 @@ pub(crate) async fn extract_for_run(
         lots: BTreeMap::new(),
         warnings: Vec::new(),
     };
-    let centers = resources::load(&mut tx, clock, &mut data.snapshot).await?;
+    let centers = resources::load(&mut tx, clock, &mut data.snapshot, None).await?;
     let routes = operations::load(&mut tx, centers, &data.snapshot).await?;
     work_orders::load(&mut tx, clock, &routes, options.fail_fast, &mut data).await?;
     if let Some(run) = options.mrp_run_id {

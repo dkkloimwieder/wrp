@@ -587,6 +587,39 @@ Day fields retain their database ranges. Very large values can make a subsequent
 Writes share the import lock. A run keeps its extracted snapshot. The next extraction sees committed changes.
 Deleting a source before a running plan saves its first reference can still make that save fail. Deactivate the source to preserve its ID.
 
+### Edit one catalog record
+
+Use these paths to change one record without an import. Other rows of the same set stay unchanged.
+
+| Methods | Path after `/api/catalog` | Editable fields |
+| --- | --- | --- |
+| PUT | `/work-center/{id}` | `plan_capacity`, `capacity_limit_pct` |
+| PUT, DELETE | `/work-center-shift-calendar/{work_center_id}/{shift_calendar_id}` | None. PUT with `{}` adds the link. |
+| PUT | `/bom-operation/{id}` | `setup_time`, `run_rate`, `work_center_id`, `optional` |
+| PUT | `/bom-operation-line/{id}` | `quantity_per_unit`, `scrap_allowance_rate` |
+| PUT | `/sched-resource/{id}` | `efficiency_factor`, `active`, `shift_calendar_id` |
+| POST, PUT, DELETE | `/shift-calendar`, `/shift-calendar/{id}` | `name`, `active`. POST also needs `code`. |
+| POST, PUT, DELETE | `/shift-calendar-window`, `/shift-calendar-window/{id}` | `weekday`, `start_time`, `end_time`, `duration_s`. POST also needs `shift_calendar_id`. |
+| POST, PUT, DELETE | `/shift-calendar-exception`, `/shift-calendar-exception/{id}` | `start_at`, `end_at`, `available`, `reason`. POST also needs `shift_calendar_id`. |
+| POST, PUT, DELETE | `/calendar`, `/calendar/{id}` | `name`, `workday_mask`, `active`. POST also needs `code`. |
+| PUT, DELETE | `/calendar-exception/{calendar_id}/{exception_date}` | `working_day`, `reason` |
+| PUT, DELETE | `/location-calendar/{site_location_id}` | `calendar_id` |
+| PUT, DELETE | `/vendor-calendar/{vendor_id}` | `calendar_id` |
+
+POST uses the path without `{id}`. Send every editable field, including `null` for empty optional values.
+You can also send a complete stored row. The other fields must then keep their stored values.
+Each call returns HTTP 200 and the stored or deleted row. The last write wins.
+`calendar.timezone` has no effect on planning and is not editable. Change the shared time zone with `PUT /api/setting/timezone`.
+
+HTTP 422 returns `errors` with the table, the field and the message.
+The service also refuses an edit that adds an error to the next MRP run, for any item, site or BOM revision.
+It compares all errors before and after the edit, so an earlier error does not block a repair.
+It uses today's planning date, the default 180-day horizon and the stored capacity setting. It does not simulate demand or expand daily capacity.
+`setup_time` can be at most 2,147,483,647 seconds. With capacity planning on, the setups of a route must also fit the regular hours between today and 1,830 days after the calculation horizon.
+Edits of shifts, resources and BOM operations also check the scheduler. A step needs a resource or group.
+An active resource needs an active shift calendar with working time in the next 180 days. To take a resource out of use, set `active` to `false`.
+HTTP 409 refuses a deletion and names the tables whose rows refer to the record.
+
 ### Change the forecast
 
 Export the baseline forecast for the demo site.

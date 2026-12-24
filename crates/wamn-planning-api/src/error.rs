@@ -126,6 +126,21 @@ impl Error {
         json!({"code":code(self.status),"message":self.message})
     }
 
+    /// Reports the invalid fields of one record. The message repeats the first one.
+    pub(crate) fn record(errors: Vec<RowError>) -> Self {
+        let message = errors.first().map_or_else(String::new, |e| {
+            if e.message.starts_with(char::is_lowercase) {
+                format!("{} {}", e.field, e.message)
+            } else {
+                format!("{}: {}", e.field, e.message)
+            }
+        });
+        Self {
+            reason: ErrorType::Rows(errors),
+            ..Self::new(StatusCode::UNPROCESSABLE_ENTITY, message)
+        }
+    }
+
     pub(crate) fn rows(errors: Vec<RowError>) -> Self {
         Self {
             reason: ErrorType::Rows(errors),

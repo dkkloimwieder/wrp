@@ -5,6 +5,8 @@ mod calls;
 mod catalog;
 #[path = "../../src/readable.rs"]
 mod readable;
+#[path = "../../src/import/records.rs"]
+mod records;
 #[path = "../../src/tables.rs"]
 mod tables;
 

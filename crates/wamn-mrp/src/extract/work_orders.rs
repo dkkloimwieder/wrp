@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::NaiveDate;
 use mrp_core::{
     CapacityInput, CapacityOperation, DemandOccurrence, DemandRef, EnabledSupply, ExistingOrder,
-    ExtKey, PoolNodeKey, RemainingOperation, StoredOperation, SupplyOccurrence, SupplyType,
+    ExtKey, PlanningSnapshot, PoolNodeKey, RemainingOperation, StoredOperation, SupplyOccurrence,
+    SupplyType,
 };
 use rust_decimal::{Decimal, RoundingStrategy};
 use sqlx::{FromRow, PgConnection, Row};
@@ -141,15 +142,13 @@ struct Operation {
     duration: duration::Operation,
 }
 
-async fn estimate_durations(
+async fn undated_operations(
     db: &mut PgConnection,
-    undated: &BTreeMap<Uuid, usize>,
-    supplies: &mut [SupplyOccurrence],
-    plan_capacity: bool,
-) -> Result<(), Error> {
+    jobs: Vec<Uuid>,
+) -> Result<Vec<Operation>, Error> {
     // Keep invalid rows even when a missing rate rules out an estimate.
     // Return NULL for invalid numbers so sqlx never decodes nonfinite decimals.
-    let rows = sqlx::query_as::<_, Operation>(
+    Ok(sqlx::query_as::<_, Operation>(
         "WITH operations AS (
              SELECT o.work_order_id, o.line_number, o.number, o.work_center_id, o.uom_id,
                     o.run_rate IS NOT NULL AS has_rate,
@@ -160,20 +159,68 @@ async fn estimate_durations(
              FROM work_order_operation o JOIN work_order_operation_status s ON s.id = o.status_id
              WHERE o.work_order_id = ANY($1) AND s.open
          )
-         SELECT o.work_order_id, o.number, o.work_center_id, c.workday_mask, u.conversion_rate,
+         -- Only edit checks meet a site without a calendar. Runs have already stopped.
+         SELECT o.work_order_id, o.number, o.work_center_id,
+                coalesce(c.workday_mask, 127::smallint) AS workday_mask, u.conversion_rate,
                 o.rate, o.setup
          FROM operations o JOIN work_order w ON w.id = o.work_order_id
          JOIN item i ON i.id = w.item_id
          LEFT JOIN unit_of_measure u ON u.id = coalesce(o.uom_id, w.uom_id)
                                     AND u.uom_type_id = i.uom_type_id
-         JOIN location_calendar lc ON lc.site_location_id = w.site_location_id
-         JOIN calendar c ON c.id = lc.calendar_id AND c.active
+         LEFT JOIN location_calendar lc ON lc.site_location_id = w.site_location_id
+         LEFT JOIN calendar c ON c.id = lc.calendar_id AND c.active
          WHERE o.rated OR (o.has_rate AND o.rate IS NULL) OR o.setup IS NULL
          ORDER BY o.work_order_id, o.line_number",
     )
-    .bind(undated.keys().copied().collect::<Vec<_>>())
+    .bind(jobs)
+    .fetch_all(db)
+    .await?)
+}
+
+/// Collects missing shifts of open jobs whose duration MRP must estimate.
+///
+/// Capacity planning needs no shifts for this estimate.
+pub(super) async fn undated_faults(
+    db: &mut PgConnection,
+    timezone: &str,
+    snapshot: &PlanningSnapshot,
+    faults: &mut Vec<super::CatalogFault>,
+) -> Result<(), Error> {
+    let jobs = sqlx::query_scalar(concat!(
+        include_str!("open_inputs.sql"),
+        "SELECT w.id FROM work_order w JOIN work_order_status s ON s.id = w.status_id
+         WHERE s.open AND (w.planned_start_at IS NULL OR w.planned_end_at IS NULL)
+           AND (w.quantity > w.built_quantity OR w.id IN (
+               SELECT work_order_id FROM open_inputs WHERE need_date <= $3
+           ))"
+    ))
+    .bind(timezone)
+    .bind(snapshot.snapshot_date)
+    .bind(snapshot.calc_horizon_date)
     .fetch_all(&mut *db)
     .await?;
+    let rows = undated_operations(db, jobs).await?;
+    let seconds = duration::weekly_seconds(db, rows.iter().map(|o| &o.duration)).await?;
+    for row in &rows {
+        for (rule, error) in row.duration.faults(&seconds, true) {
+            faults.push(super::CatalogFault::new(
+                "work order operation",
+                &row.duration.number,
+                rule,
+                error,
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn estimate_durations(
+    db: &mut PgConnection,
+    undated: &BTreeMap<Uuid, usize>,
+    supplies: &mut [SupplyOccurrence],
+    plan_capacity: bool,
+) -> Result<(), Error> {
+    let rows = undated_operations(db, undated.keys().copied().collect()).await?;
     let seconds = duration::weekly_seconds(db, rows.iter().map(|o| &o.duration)).await?;
     for operations in rows.chunk_by(|a, b| a.work_order_id == b.work_order_id) {
         if plan_capacity
@@ -228,41 +275,10 @@ async fn load_inputs(
 ) -> Result<BTreeSet<Uuid>, Error> {
     // Physical issues already include scrap. Subtract them from gross demand
     // in the line unit, then round only the final base-unit requirement.
-    let rows = sqlx::query(
-        "WITH inputs AS (
-             SELECT w.number AS order_number, o.line_number AS operation_number, l.line_number,
-                    l.id, o.work_order_id, l.item_id, w.site_location_id,
-                    l.demand_pool_id, l.bom_operation_line_id, l.uom_id,
-                    coalesce((coalesce(o.planned_start_at, w.planned_start_at)
-                              AT TIME ZONE $1::text)::date, $2::date) AS need_date,
-                    l.expected_quantity * (1 + l.scrap_allowance_rate) AS gross,
-                    CASE WHEN l.expected_quantity IS NULL AND l.quantity_per_unit > 0
-                         THEN l.number END AS ratio_line,
-                    l.consumed_quantity, u.conversion_rate, EXISTS (
-                        SELECT 1 FROM allocation_line a WHERE a.demand_work_order_operation_line_id = l.id
-                    ) AS referenced
-             FROM work_order w
-             JOIN work_order_status ws ON ws.id = w.status_id
-             JOIN work_order_operation o ON o.work_order_id = w.id
-             JOIN work_order_operation_status os ON os.id = o.status_id
-             JOIN work_order_operation_line l ON l.work_order_operation_id = o.id
-             JOIN work_order_operation_line_status ls ON ls.id = l.status_id
-             JOIN work_order_operation_line_type t ON t.id = l.type_id
-             LEFT JOIN item i ON i.id = l.item_id
-             LEFT JOIN unit_of_measure u ON u.id = l.uom_id AND u.uom_type_id = i.uom_type_id
-             WHERE ws.open AND os.open AND ls.open AND t.code = 'input'
-         ), balances AS (
-             SELECT i.*, round((i.gross - i.consumed_quantity) * i.conversion_rate, 6) AS quantity
-             FROM inputs i
-             WHERE i.ratio_line IS NOT NULL
-                OR (i.item_id IS NOT NULL AND i.gross > i.consumed_quantity)
-         )
-         -- Skip a rounded zero only when the original gross was representable.
-         -- Keep missing conversions and initially vanishing inputs for validation.
-         SELECT * FROM balances
-         WHERE quantity IS DISTINCT FROM 0 OR round(gross * conversion_rate, 6) = 0
-         ORDER BY id",
-    )
+    let rows = sqlx::query(concat!(
+        include_str!("open_inputs.sql"),
+        "SELECT * FROM open_inputs ORDER BY id"
+    ))
     .bind(timezone)
     .bind(out.snapshot.snapshot_date)
     .fetch_all(db)
@@ -428,6 +444,7 @@ pub(super) async fn load_capacity(
     timezone: &str,
     mut route_centers: BTreeSet<Uuid>,
     input: &mut CapacityInput,
+    mut faults: Option<&mut Vec<super::CatalogFault>>,
 ) -> Result<(usize, Option<Vec<Uuid>>), Error> {
     let scope = if let Some(owner) = options.scope_subsidiary_id {
         // A route belongs to its revision's site. Existing work competes
@@ -457,7 +474,7 @@ pub(super) async fn load_capacity(
     .await?;
 
     let mut missing = 0;
-    for rows in steps.chunk_by(|a, b| (a.firm, a.id) == (b.firm, b.id)) {
+    let mut add_order = |rows: &[Step]| -> Result<(), Error> {
         let first = &rows[0];
         // Extra centers needed for placement must not pull in unrelated jobs.
         if let Some(centers) = &scope
@@ -466,7 +483,7 @@ pub(super) async fn load_capacity(
                 None => Some(s.subsidiary_id) == options.scope_subsidiary_id,
             })
         {
-            continue;
+            return Ok(());
         }
         if let Some(step) = rows.iter().find(|s| s.bad_unit) {
             let Some(center) = step.work_center_id else {
@@ -480,7 +497,7 @@ pub(super) async fn load_capacity(
         }
         let Some(receipt_date) = first.receipt_date.filter(|_| rows.iter().all(|s| s.rated)) else {
             missing += 1;
-            continue;
+            return Ok(());
         };
         let mut stored = if first.firm {
             None
@@ -533,6 +550,16 @@ pub(super) async fn load_capacity(
             && input.existing_orders.len() > before
         {
             ids.extend(rows.iter().filter_map(|s| s.work_center_id));
+        }
+        Ok(())
+    };
+    for rows in steps.chunk_by(|a, b| (a.firm, a.id) == (b.firm, b.id)) {
+        if let Err(error) = add_order(rows) {
+            // A run stops here. An edit collects one error for each order.
+            let Some(faults) = &mut faults else {
+                return Err(error);
+            };
+            faults.push(super::CatalogFault::new("order", rows[0].id, "", error));
         }
     }
     if let Some(ids) = &calendars {

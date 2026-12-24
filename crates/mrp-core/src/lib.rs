@@ -59,7 +59,7 @@ pub use snapshot::{
     PlanningMethod, PlanningSnapshot, SafetyStockPolicy, SiteDef, SourceType, SupplyOccurrence,
 };
 #[doc(inline)]
-pub use validate::{validate, validate_catalog_change};
+pub use validate::{CatalogFault, catalog_faults, validate, validate_catalog_change};
 
 /// Plans what to buy, make and transfer to meet demand in a snapshot.
 ///

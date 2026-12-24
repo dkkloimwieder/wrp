@@ -43,6 +43,8 @@ enum ErrorType {
     MissingBomOperation(String, String),
     #[error("{0} {1} has no active calendar")]
     MissingCalendar(&'static str, String),
+    #[error("resource {0} has no working time in the scheduling horizon")]
+    NoWorkingTime(String),
     #[error("operation {0} has no resource or group for work center {1}")]
     MissingResource(String, String),
     #[error("invalid duration for order {0}, operation {1}: {2}")]
@@ -118,6 +120,10 @@ pub(crate) fn missing_bom_operation(order: &str, reason: &str) -> Error {
 
 pub(crate) fn missing_calendar(entity: &'static str, code: &str) -> Error {
     capture(ErrorType::MissingCalendar(entity, code.into()))
+}
+
+pub(crate) fn no_working_time(resource: &str) -> Error {
+    capture(ErrorType::NoWorkingTime(resource.into()))
 }
 
 pub(crate) fn missing_resource(operation: &str, work_center: &str) -> Error {
@@ -239,6 +245,11 @@ impl Error {
     /// Returns whether a site or resource lacks an active calendar.
     pub fn is_missing_calendar(&self) -> bool {
         matches!(self.error_type, ErrorType::MissingCalendar(..))
+    }
+
+    /// Returns whether an active resource has no working time to schedule.
+    pub fn is_no_working_time(&self) -> bool {
+        matches!(self.error_type, ErrorType::NoWorkingTime(_))
     }
 
     /// Returns whether an operation lacks a work center resource or group.

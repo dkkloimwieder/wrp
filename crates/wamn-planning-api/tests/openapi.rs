@@ -509,6 +509,75 @@ fn order_filters_document_scalar_and_list_types_by_column() -> Result<()> {
     Ok(())
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn record_edits_match_their_documented_rows_and_errors(pool: PgPool) -> Result<()> {
+    let api = Api {
+        pool,
+        doc: serde_json::from_str(&std::fs::read_to_string(FILE)?)?,
+    };
+    api.post("/api/import", DEMO).await?;
+    let send = async |method: &str, path: &str, route: &str, body: &Value, status: u16| {
+        let text = body.to_string();
+        let reply = common::request(&api.pool, method, path, JSON, text.as_bytes()).await?;
+        ensure!(reply.status == status, "{method} {path} {}", reply.body);
+        let operation = &api.doc["paths"][route][method.to_lowercase()];
+        if status == 200 && method != "DELETE" {
+            let input = &operation["requestBody"]["content"][JSON]["schema"];
+            check(&api.doc, input, body)?;
+        }
+        let output = &operation["responses"][status.to_string()]["content"][JSON]["schema"];
+        let value = serde_json::from_str(&reply.body)?;
+        check(&api.doc, output, &value)?;
+        anyhow::Ok::<Value>(value)
+    };
+    let catalog = api.get("/api/catalog").await?;
+    for (table, path) in [
+        ("work_center", "work-center"),
+        ("bom_operation", "bom-operation"),
+        ("bom_operation_line", "bom-operation-line"),
+        ("calendar", "calendar"),
+    ] {
+        // Clients can send a complete stored row.
+        let row = &catalog[table][0];
+        let id = row["id"].as_str().context("id")?;
+        let route = format!("/api/catalog/{path}/{{id}}");
+        let saved = send(
+            "PUT",
+            &format!("/api/catalog/{path}/{id}"),
+            &route,
+            row,
+            200,
+        )
+        .await?;
+        assert_eq!(saved, *row);
+    }
+    let base = "/api/catalog/shift-calendar";
+    let new = json!({"code":"DAY","name":"Day","active":true});
+    let day = send("POST", base, base, &new, 200).await?;
+    send("POST", base, base, &new, 422).await?;
+    let id = day["id"].as_str().context("id")?;
+    let window = "/api/catalog/shift-calendar-window";
+    let row = json!({"shift_calendar_id":id,"weekday":0,"start_time":"08:00","end_time":null,"duration_s":60});
+    send("POST", window, window, &row, 200).await?;
+    let (path, route) = (format!("{base}/{id}"), format!("{base}/{{id}}"));
+    send("DELETE", &path, &route, &Value::Null, 409).await?;
+    let calendar = catalog["calendar"][0]["id"].as_str().context("id")?;
+    let base = "/api/catalog/calendar-exception";
+    let path = format!("{base}/{calendar}/2027-01-01");
+    let route = format!("{base}/{{calendar_id}}/{{exception_date}}");
+    let row = json!({"working_day":false,"reason":null});
+    send("DELETE", &path, &route, &Value::Null, 404).await?;
+    send("PUT", &path, &route, &row, 200).await?;
+    send("DELETE", &path, &route, &Value::Null, 200).await?;
+
+    let input = &api.doc["paths"]["/api/catalog/calendar"]["post"];
+    let fields = &input["requestBody"]["content"][JSON]["schema"]["properties"];
+    assert!(fields.get("timezone").is_none());
+    let note = input["description"].as_str().context("description")?;
+    assert!(note.contains("PUT /api/setting/timezone"), "{note}");
+    Ok(())
+}
+
 #[test]
 fn catalog_writes_require_every_mutable_field_and_return_the_read_schema() -> Result<()> {
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(FILE)?)?;

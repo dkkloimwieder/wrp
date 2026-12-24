@@ -179,6 +179,8 @@ The repository separates planning, database access, and migrations.
 - `crates/wamn-sched/` reads scheduling inputs, stores results and provides the `wamn-sched` command.
 - `crates/wamn-planning-api/` serves the planning data and actions as JSON over HTTP. It has no planning or scheduling logic.
   If a migration changes a table, rebuild `docs/openapi.json` with the `make_openapi` example.
+  To make a catalog record editable, add it to `src/import/records.rs` and rebuild the document.
+  `extract::catalog_faults` in `wamn-mrp` and `wamn-sched` collects the errors that refuse such an edit. Reuse the rules of a run there.
 - `migrations/0001_wamn_base_standin.sql` creates the base catalog stand-ins and lookup rows for MRP, the shift calendars, `work_center_shift_calendar` and `system_setting`.
 - `migrations/0002_wamn_mrp.sql` creates the MRP tables and protects the output of finished runs.
 - `migrations/0003_sched_base_standin.sql` adds the base catalog stand-ins for employees, equipment and production executions.

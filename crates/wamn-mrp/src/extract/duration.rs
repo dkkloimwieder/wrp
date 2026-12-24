@@ -81,14 +81,36 @@ impl Operation {
             .is_some_and(|week| !week.is_zero())
     }
 
-    pub(super) fn timing(&self, seconds: &BTreeMap<Uuid, Decimal>) -> Result<Timing, Error> {
-        let (setup, rate) = self.setup_and_rate()?;
+    fn week(&self, seconds: &BTreeMap<Uuid, Decimal>) -> Result<Decimal, Error> {
         let &week = seconds
             .get(&self.work_center_id)
             .ok_or_else(|| self.invalid("no shift calendar"))?;
         if week.is_zero() {
             return Err(self.invalid("zero weekly seconds of work"));
         }
+        Ok(week)
+    }
+
+    /// Reports timing and shifts separately, so that one error cannot hide the other.
+    pub(super) fn faults(
+        &self,
+        seconds: &BTreeMap<Uuid, Decimal>,
+        needs_shifts: bool,
+    ) -> impl Iterator<Item = (&'static str, Error)> {
+        let hours = if needs_shifts {
+            self.week(seconds).err()
+        } else {
+            None
+        };
+        let timing = self.setup_and_rate().err();
+        [("timing", timing), ("hours", hours)]
+            .into_iter()
+            .filter_map(|(rule, error)| Some((rule, error?)))
+    }
+
+    pub(super) fn timing(&self, seconds: &BTreeMap<Uuid, Decimal>) -> Result<Timing, Error> {
+        let (setup, rate) = self.setup_and_rate()?;
+        let week = self.week(seconds)?;
         Ok(Timing {
             rate,
             setup,

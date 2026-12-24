@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use super::{
     TableColumns, array, complete, nullable, object,
     readable::{FIRM_FIELDS, FIRM_STATUSES},
+    records::{Insert, RECORDS},
     reference, tables,
 };
 
@@ -681,6 +682,169 @@ fn catalog_edits(paths: &mut Value, schemas: &Value, types: &TableColumns) {
     }
 }
 
+fn record_rule(table: &str, field: &str) -> Value {
+    match (table, field) {
+        ("work_center", "capacity_limit_pct") => {
+            json!({"description":"Decimal string from 1 to 100. Null uses the system setting."})
+        }
+        ("work_center", "plan_capacity") => {
+            json!({"description":"With false, MRP places work here without a limit on the total load."})
+        }
+        ("bom_operation", "setup_time") => {
+            json!({"description":"Seconds as a decimal string from 0 to 2147483647. Null means no setup. With capacity planning on, the setups of a route must also fit between today and 1830 days after the MRP calculation horizon at the regular hours of the work centers."})
+        }
+        ("bom_operation", "run_rate") => {
+            json!({"description":"Base units per hour as a positive decimal string. With null, MRP uses the lead time of the source, and the scheduler needs a fixed run time."})
+        }
+        ("bom_operation", "optional") => {
+            json!({"description":"Planning and scheduling do not read this field."})
+        }
+        ("bom_operation_line", "quantity_per_unit") => {
+            json!({"description":"Quantity in the unit of the line for one stock unit of the parent. Decimal string below 1000000000000 with up to six fractional places. An input that planning uses needs a positive value."})
+        }
+        ("bom_operation_line", "scrap_allowance_rate") => {
+            json!({"description":"Extra share as a decimal string from 0 to 9.999999. For example, 0.05 adds 5 percent."})
+        }
+        ("sched_resource", "efficiency_factor") => {
+            json!({"description":"Positive decimal string up to 999.9999 with up to four fractional places. At 0.5 a run takes twice as long."})
+        }
+        ("sched_resource", "active") => {
+            json!({"description":"The scheduler assigns no new work to an inactive resource."})
+        }
+        ("shift_calendar_window", "weekday") => {
+            json!({"minimum":0,"maximum":6,"description":"0 is Monday and 6 is Sunday."})
+        }
+        ("shift_calendar_window", "end_time") => {
+            json!({"description":"Local time without an offset. A time at or before start_time ends the next day. Set exactly one of end_time and duration_s."})
+        }
+        ("shift_calendar_window", "duration_s") => {
+            json!({"minimum":1,"maximum":86400,"description":"Seconds. Set exactly one of end_time and duration_s."})
+        }
+        ("shift_calendar_exception", "end_at") => json!({"description":"Must be after start_at."}),
+        ("shift_calendar_exception", "available") => {
+            json!({"description":"True adds hours and false removes them. A removal overrides an addition."})
+        }
+        ("calendar", "workday_mask") => {
+            json!({"minimum":1,"maximum":127,"description":"Sum of the working days: Monday 1, Tuesday 2, Wednesday 4, Thursday 8, Friday 16, Saturday 32 and Sunday 64."})
+        }
+        ("calendar_exception", "working_day") => {
+            json!({"description":"True opens and false closes the day, whatever the weekday mask says."})
+        }
+        _ => json!({}),
+    }
+}
+
+fn record_edits(paths: &mut Value, schemas: &mut Value) {
+    const CHECK: &str = "The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity.";
+    const SCHEDULER: &str = "It also returns 422 if the next scheduling run would stop or would lose an active resource without a message. An active resource needs an active shift calendar with working time in the next 180 days.";
+    schemas["RecordError"] = error_schema(422, "ImportError");
+    let invalid = response(
+        "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row.",
+        JSON,
+        reference("RecordError"),
+    );
+    for record in RECORDS {
+        let table = record.table;
+        let stored = &schemas[table]["properties"];
+        let property = |field: &str| {
+            let mut schema = stored[field].clone();
+            if let (Some(schema), Value::Object(rule)) =
+                (schema.as_object_mut(), record_rule(table, field))
+            {
+                schema.extend(rule);
+            }
+            schema
+        };
+        let mut checks = CHECK.to_owned();
+        if matches!(table, "bom_operation" | "sched_resource")
+            || table.starts_with("shift_calendar")
+        {
+            checks = format!("{checks} {SCHEDULER}");
+        }
+        if table == "calendar" {
+            checks = format!(
+                "{checks} The timezone column has no effect on planning and is not editable. All sites share system_setting.timezone. Change it with PUT /api/setting/timezone."
+            );
+        }
+        if record.insert == Insert::Post {
+            let mut fields = json!({});
+            for field in record.fixed.iter().chain(record.fields) {
+                fields[*field] = property(field);
+            }
+            let mut create = write(
+                &format!("Create a {table} row and assign its UUID."),
+                complete(fields),
+                reference(table),
+            );
+            create["description"] = json!(format!(
+                "Send every field, including null for empty optional values. {checks}"
+            ));
+            create["responses"]["422"] = invalid.clone();
+            paths[record.path()]["post"] = create;
+        }
+
+        // A complete stored row is valid input. Only these fields can differ.
+        let mut fields = json!({});
+        for field in stored
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(name, _)| name)
+        {
+            fields[field] = property(field);
+            if !record.fields.contains(&field.as_str()) {
+                let note = if table == "calendar" && field == "timezone" {
+                    "Read only. It has no effect on planning. Omit it or send the stored value."
+                } else {
+                    "Read only. Omit it or send the stored value."
+                };
+                fields[field]["description"] = json!(note);
+            }
+        }
+        let summary = match (record.insert, record.fields.is_empty()) {
+            (Insert::Put, true) => format!("Add a {table} row."),
+            (Insert::Put, false) => format!("Create or replace a {table} row."),
+            _ => format!("Change a {table} row."),
+        };
+        let mut put = write(&summary, object(fields, record.fields), reference(table));
+        let body = if record.fields.is_empty() {
+            "Send an empty object.".into()
+        } else {
+            format!(
+                "Send {}, including null for empty optional values.",
+                record.fields.join(", ")
+            )
+        };
+        put["description"] = json!(format!(
+            "{body} Other rows of the same set stay unchanged. There is no version check. The last write wins. {checks}"
+        ));
+        put["responses"]["404"] = error(404);
+        put["responses"]["422"] = invalid.clone();
+        let parameters: Vec<_> = record
+            .key
+            .iter()
+            .map(|key| {
+                let format = if *key == "exception_date" { "date" } else { "uuid" };
+                json!({"in":"path","name":key,"required":true,"schema":{"type":"string","format":format}})
+            })
+            .collect();
+        let mut path = json!({"parameters":parameters,"put":put});
+        if record.insert != Insert::Never {
+            let mut delete = operation(
+                &format!("Delete a {table} row and return its previous values."),
+                reference(table),
+                &[400, 404, 409, 500],
+            );
+            delete["description"] = json!(format!(
+                "HTTP 409 names each table with rows that refer to this row. {checks}"
+            ));
+            delete["responses"]["422"] = invalid.clone();
+            path["delete"] = delete;
+        }
+        paths[record.key_path()] = path;
+    }
+}
+
 pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
     schemas["FirmStatus"] = json!({"type":"string","enum":FIRM_STATUSES,
         "description":"The current status of the firm order, or not_firmed if there is no firm order."});
@@ -778,6 +942,7 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
     );
     paths["/api/import"]["post"] = import;
     catalog_edits(&mut paths, schemas, types);
+    record_edits(&mut paths, schemas);
     let capacity = json!({
         "plan_capacity":{"type":"boolean"},
         "capacity_limit_pct":{"type":["number","string"],"minimum":1,"maximum":100,"description":"Percentage from 1 to 100 inclusive, as a number or decimal string."}

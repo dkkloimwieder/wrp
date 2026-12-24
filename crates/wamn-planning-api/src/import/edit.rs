@@ -6,12 +6,13 @@ use axum::{
     extract::{Path, State, rejection::PathRejection},
     http::StatusCode,
 };
+use chrono::{Datelike, NaiveDate};
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use uuid::Uuid;
 use wamn_mrp::extract::Catalog;
 
-use super::{Batch, Row, catalog, lock, resolve, write};
+use super::{Batch, Row, catalog, catalog::Table, lock, resolve, write};
 use crate::{
     error::{Error, JsonBody},
     read,
@@ -20,23 +21,35 @@ use crate::{
 const POLICY: &str = "item_planning_policy";
 const SOURCE: &str = "item_source";
 type Response = Result<Json<Value>, Error>;
-type KeyPath = Result<Path<BTreeMap<String, String>>, PathRejection>;
+pub(super) type KeyPath = Result<Path<BTreeMap<String, String>>, PathRejection>;
 
 fn invalid(reason: impl Into<String>) -> Error {
     Error::new(StatusCode::UNPROCESSABLE_ENTITY, reason)
 }
 
-fn unknown(name: &str) -> Error {
+pub(super) fn unknown(name: &str) -> Error {
     Error::new(StatusCode::NOT_FOUND, format!("Unknown {name}."))
 }
 
-fn path_key(path: KeyPath) -> Result<Row, Error> {
-    let Path(fields) = path.map_err(|_| Error::new(StatusCode::BAD_REQUEST, "Invalid path."))?;
+/// Reads the key columns of one record from its path.
+pub(super) fn path_key(path: KeyPath) -> Result<Row, Error> {
+    let bad = |reason: String| Error::new(StatusCode::BAD_REQUEST, reason);
+    let Path(fields) = path.map_err(|_| bad("Invalid path.".into()))?;
     let mut key = Row::new();
-    for (field, value) in fields {
-        let id = Uuid::parse_str(&value)
-            .map_err(|_| Error::new(StatusCode::BAD_REQUEST, format!("{field} must be a UUID.")))?;
-        key.insert(field, id.to_string().into());
+    for (field, text) in fields {
+        let value = if field == "exception_date" {
+            // PostgreSQL has no year 0. Another form could name a different date.
+            text.parse::<NaiveDate>()
+                .ok()
+                .filter(|date| date.year() > 0 && date.to_string() == text)
+                .map(|_| text)
+                .ok_or_else(|| bad(format!("{field} must be a date (YYYY-MM-DD).")))?
+        } else {
+            Uuid::parse_str(&text)
+                .map_err(|_| bad(format!("{field} must be a UUID.")))?
+                .to_string()
+        };
+        key.insert(field, value.into());
     }
     Ok(key)
 }
@@ -184,20 +197,7 @@ async fn save(db: &mut PgConnection, name: &str, key: &Row, row: Row) -> Result<
     }
     if name == SOURCE {
         // Do not make the import business key ambiguous, even for inactive sources.
-        let matches = table.keys[0]
-            .columns
-            .iter()
-            .map(|field| format!("t.{field} IS NOT DISTINCT FROM s.{field}"))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        let sql = format!(
-            "SELECT EXISTS (SELECT FROM item_source t, jsonb_populate_record(NULL::item_source,$1::jsonb) s WHERE t.id<>s.id AND {matches})"
-        );
-        if sqlx::query_scalar::<_, bool>(AssertSqlSafe(sql))
-            .bind(serde_json::to_string(row).map_err(Error::from_source)?)
-            .fetch_one(&mut *db)
-            .await?
-        {
+        if import_key_taken(db, name, table, row).await? {
             return Err(invalid(format!(
                 "Another source has the same import key ({}).",
                 table.keys[0].columns.join(", ")
@@ -208,6 +208,28 @@ async fn save(db: &mut PgConnection, name: &str, key: &Row, row: Row) -> Result<
         return Err(write_error(db, name, row, error).await?);
     }
     Ok(())
+}
+
+/// Returns whether another row already has the first import key of this row.
+pub(super) async fn import_key_taken(
+    db: &mut PgConnection,
+    name: &str,
+    table: &Table,
+    row: &Row,
+) -> Result<bool, Error> {
+    let matches = table.keys[0]
+        .columns
+        .iter()
+        .map(|field| format!("t.{field} IS NOT DISTINCT FROM s.{field}"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let sql = format!(
+        "SELECT EXISTS (SELECT FROM {name} t, jsonb_populate_record(NULL::{name},$1::jsonb) s WHERE t.id<>s.id AND {matches})"
+    );
+    Ok(sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(serde_json::to_string(row).map_err(Error::from_source)?)
+        .fetch_one(db)
+        .await?)
 }
 
 fn source_conflict() -> Error {
