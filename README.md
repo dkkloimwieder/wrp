@@ -399,6 +399,49 @@ A larger factor can give fewer orders, but a larger build lot can take more work
 MRP uses the lead times stored in the catalog to extend the calculation horizon.
 The factor does not change those lead times, so the horizon can be too short for a large lot.
 
+### Add a second site
+
+`GET /api/demo/catalog` accepts `sites` once as 1 or 2. The default is 1. Any other value gives HTTP 422.
+To change the number of sites in either direction, use a fresh database.
+An import over the other catalog moves the BOM revisions of 100 assemblies to the other site but keeps the old build sources.
+Every MRP run then fails with HTTP 422 and the message `missing effective route`.
+
+With `sites=2`, the catalog adds `D10-SITE-2` with the same working days and shifts.
+The new site has its own ten work centers with three resources each. Their codes start with `D10-2-`.
+The item numbers stay the same at both sites.
+
+- `D10-SITE-2` makes every fifth of the 500 shared assemblies that have only purchased parts. The first is `D10-S004`. The BOM, operations and rates stay the same.
+- `D10-SITE-2` buys the parts for these 100 assemblies from the same vendors with the same lead times. It starts without stock.
+- `D10-SITE` receives these assemblies by transfer in three days.
+- `D10-SITE-2` receives all 400 finished products from `D10-SITE` by transfer in five days. It makes no finished products.
+
+Transfers have no maximum quantity. `max_order_factor` changes only build and purchase orders.
+
+Generate demand for each site with its own `prefix`. If both sites use one prefix, the second import replaces the sales orders of the first site.
+You can sell an item at a site that makes the item or receives it by transfer.
+If a site has a build source for an item, the generator ignores transfers of that item to the site.
+The generator picks items that no BOM at the same site uses before it picks components.
+No BOM at `D10-SITE-2` uses the 100 assemblies made there, so that site can also sell them.
+For an item that arrives only by transfer, `min_levels` and `days_per_level` use the BOM at the origin.
+
+To plan two sites, replace both imports in the demo with these commands. Then run MRP and the schedule in the same way.
+
+```bash
+curl -fsS "$api/demo/catalog?sites=2" | curl -fsS --json @- "$api/import" | jq '.item'
+for site in D10-SITE D10-SITE-2
+do
+  jq --arg site "$site" '. + {site:$site, prefix:$site, orders:250}' <<< "$demand" |
+    curl -fsS --json @- "$api/demo/demand" |
+    curl -fsS --json @- "$api/import" | jq
+done
+```
+
+List the planned transfers with their origin.
+
+```bash
+curl -fsS "$api/mrp/table/mrp_planned_order?order_type=transfer&limit=5" | jq '.rows'
+```
+
 ### Compare two schedules
 
 Use `PUT /api/setting/capacity` to change the system defaults. The API accepts percentages from 1 through 100 and returns HTTP 422 outside that range.

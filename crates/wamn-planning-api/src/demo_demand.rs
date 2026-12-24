@@ -124,13 +124,28 @@ fn forecast_dates(start: NaiveDate, weeks: u64) -> Result<BTreeSet<NaiveDate>, E
         .collect()
 }
 
+/// Names an item at a site.
+type Key = (Uuid, String);
+
 #[derive(Default)]
 struct Part {
-    parents: Vec<String>,
+    // Each parent with the levels that it adds: one for a BOM, none for a transfer.
+    parents: Vec<(Key, u64)>,
     is_input: bool,
     remaining: usize,
     levels: u64,
     unit: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct Route {
+    site: Uuid,
+    number: String,
+    unit: Option<String>,
+    // The site that sends the item, or None when this site makes it.
+    origin: Option<Uuid>,
+    child: Option<String>,
+    is_input: bool,
 }
 
 type Item = (String, String, u64);
@@ -143,28 +158,44 @@ async fn candidates(
     // As in MRP, a make source must resolve to exactly one revision.
     // Check the BOM on start_date before applying any sales delays.
     // A site BOM can use an item even when its parent has no active source.
-    let rows = sqlx::query_as::<_, (String, Option<String>, Option<String>, bool)>(
+    // Read every site because a transferred item takes its levels from its origin.
+    // Any make source in effect hides the transfers, even one without a usable
+    // revision. MRP rejects such a route, so the item cannot qualify.
+    let rows = sqlx::query_as::<_, Route>(
         "WITH revisions AS (
-            SELECT r.id, r.bom_id
+            SELECT r.id, r.bom_id, r.site_location_id
             FROM bom_revision r
             JOIN bom_revision_status rs ON rs.id=r.status_id AND rs.code='active'
             JOIN bom b ON b.id=r.bom_id
             JOIN bom_status bs ON bs.id=b.status_id AND bs.code='active'
             JOIN bom_site a ON a.bom_id=r.bom_id AND a.site_location_id=r.site_location_id
-            WHERE r.site_location_id=$1 AND a.active
-              AND (r.effective_at IS NULL OR (r.effective_at AT TIME ZONE $2)::date <= $3)
-              AND (r.expiration_at IS NULL OR (r.expiration_at AT TIME ZONE $2)::date >= $3)
-         ), routes AS (
-            SELECT s.item_id, r.id AS revision, count(*) OVER (PARTITION BY s.id) AS matches
-            FROM item_source s
+            WHERE a.active
+              AND (r.effective_at IS NULL OR (r.effective_at AT TIME ZONE $1)::date <= $2)
+              AND (r.expiration_at IS NULL OR (r.expiration_at AT TIME ZONE $1)::date >= $2)
+         ), sources AS (
+            SELECT * FROM item_source
+            WHERE active
+              AND (effective_at IS NULL OR (effective_at AT TIME ZONE $1)::date <= $2)
+              AND (expiration_at IS NULL OR (expiration_at AT TIME ZONE $1)::date >= $2)
+         ), made AS (
+            SELECT s.site_location_id, s.item_id, r.id AS revision,
+                   count(*) OVER (PARTITION BY s.id) AS matches
+            FROM sources s
             JOIN bom_item bi ON bi.bom_id=s.bom_id AND bi.item_id=s.item_id
-            JOIN revisions r ON r.bom_id=s.bom_id
-            WHERE s.site_location_id=$1 AND s.active AND s.source_type='make'
+            JOIN revisions r ON r.bom_id=s.bom_id AND r.site_location_id=s.site_location_id
+            WHERE s.source_type='make'
               AND (s.bom_revision_id IS NULL OR s.bom_revision_id=r.id)
-              AND (s.effective_at IS NULL OR (s.effective_at AT TIME ZONE $2)::date <= $3)
-              AND (s.expiration_at IS NULL OR (s.expiration_at AT TIME ZONE $2)::date >= $3)
+         ), routes AS (
+            SELECT site_location_id, item_id, revision, NULL::uuid AS origin
+            FROM made WHERE matches=1
+            UNION ALL
+            SELECT s.site_location_id, s.item_id, NULL, s.src_site_location_id
+            FROM sources s
+            WHERE s.source_type='transfer' AND NOT EXISTS (
+                SELECT FROM sources m WHERE m.source_type='make'
+                  AND (m.site_location_id,m.item_id)=(s.site_location_id,s.item_id))
          ), inputs AS (
-            SELECT o.bom_revision_id, child.number
+            SELECT o.bom_revision_id, r.site_location_id, child.number
             FROM bom_operation o
             JOIN revisions r ON r.id=o.bom_revision_id
             JOIN bom_operation_status os ON os.id=o.status_id AND os.code='active'
@@ -173,34 +204,39 @@ async fn candidates(
             JOIN bom_operation_line_type t ON t.id=l.type_id AND t.code='input'
             JOIN item child ON child.id=l.item_id
          )
-         SELECT i.number,
+         SELECT r.site_location_id AS site, i.number,
                 CASE WHEN st.code='active' AND NOT p.phantom AND p.planning_method <> 'none'
-                     THEN u.code END,
-                inputs.number, i.number IN (SELECT number FROM inputs)
+                     THEN u.code END AS unit,
+                r.origin, inputs.number AS child,
+                (r.site_location_id,i.number) IN (SELECT site_location_id,number FROM inputs) AS is_input
          FROM routes r
          JOIN item i ON i.id=r.item_id
          JOIN item_status st ON st.id=i.status_id
-         LEFT JOIN item_planning_policy p ON p.site_location_id=$1 AND p.item_id=i.id
+         LEFT JOIN item_planning_policy p ON p.site_location_id=r.site_location_id AND p.item_id=i.id
          LEFT JOIN unit_of_measure u ON u.id=coalesce(i.sales_uom_id,i.stock_uom_id)
-         LEFT JOIN inputs ON inputs.bom_revision_id=r.revision
-         WHERE r.matches=1",
+         LEFT JOIN inputs ON inputs.bom_revision_id=r.revision",
     )
-    .bind(site.id)
     .bind(&site.timezone)
     .bind(site.start)
     .fetch_all(db)
     .await?;
 
     // The map gives both groups a stable order by item number before the shuffle.
-    let mut parts = BTreeMap::<String, Part>::new();
-    for (number, unit, child, is_input) in rows {
-        let part = parts.entry(number.clone()).or_default();
-        part.unit = unit;
-        part.is_input = is_input;
-        part.levels = 1;
-        if let Some(child) = child {
+    let mut parts = BTreeMap::<Key, Part>::new();
+    for row in rows {
+        let key = (row.site, row.number);
+        let part = parts.entry(key.clone()).or_default();
+        part.unit = row.unit;
+        part.is_input = row.is_input;
+        // The item itself counts as a level where it is made.
+        let (step, input) = match row.origin {
+            Some(origin) => (0, Some((origin, key.1.clone()))),
+            None => (1, row.child.map(|child| (row.site, child))),
+        };
+        part.levels = step;
+        if let Some(input) = input {
             part.remaining += 1;
-            parts.entry(child).or_default().parents.push(number);
+            parts.entry(input).or_default().parents.push((key, step));
         }
     }
     // Resolve each item once, from leaves to parents. Cycles and their
@@ -208,15 +244,15 @@ async fn candidates(
     let mut ready: Vec<_> = parts
         .iter()
         .filter(|(_, p)| p.remaining == 0)
-        .map(|(n, _)| n.clone())
+        .map(|(key, _)| key.clone())
         .collect();
-    while let Some(number) = ready.pop() {
-        let levels = parts[&number].levels;
-        for parent in parts[&number].parents.clone() {
+    while let Some(key) = ready.pop() {
+        let levels = parts[&key].levels;
+        for (parent, step) in parts[&key].parents.clone() {
             let Some(part) = parts.get_mut(&parent) else {
-                unreachable!("Every parent has a BOM")
+                unreachable!("Every parent has a source")
             };
-            part.levels = part.levels.max(levels + 1);
+            part.levels = part.levels.max(levels + step);
             part.remaining -= 1;
             if part.remaining == 0 {
                 ready.push(parent);
@@ -225,8 +261,9 @@ async fn candidates(
     }
     let mut finished = Vec::new();
     let mut components = Vec::new();
-    for (number, part) in parts {
-        if part.remaining == 0
+    for ((at, number), part) in parts {
+        if at == site.id
+            && part.remaining == 0
             && part.levels >= min_levels
             && let Some(unit) = part.unit
         {

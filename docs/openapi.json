@@ -13833,6 +13833,19 @@
               "minimum": 1,
               "type": "integer"
             }
+          },
+          {
+            "description": "Number of sites. With 2, D10-SITE-2 makes 100 shared assemblies for D10-SITE and receives all finished products from it by transfer. Supply the parameter at most once.",
+            "in": "query",
+            "name": "sites",
+            "schema": {
+              "default": 1,
+              "enum": [
+                1,
+                2
+              ],
+              "type": "integer"
+            }
           }
         ],
         "responses": {
@@ -14054,7 +14067,7 @@
             "description": "Request failed."
           }
         },
-        "summary": "Generate an import document with 10,000 items and no demand. This writes nothing."
+        "summary": "Generate an import document with 10,000 items, one or two sites and no demand. This writes nothing."
       }
     },
     "/api/demo/demand": {
@@ -14132,7 +14145,7 @@
                   },
                   "min_levels": {
                     "default": 1,
-                    "description": "Minimum depth of the active BOM at the site.",
+                    "description": "Minimum depth of the active BOM at the site. An item that arrives only by transfer takes the depth of the BOM at its origin.",
                     "minimum": 1,
                     "type": [
                       "integer",

@@ -768,3 +768,122 @@ async fn a_single_item_without_working_days_rejects_the_request(pool: PgPool) ->
     )
     .await
 }
+
+fn copy_row(data: &mut Value, table: &str, from: usize, changes: &Value) -> Result<()> {
+    let rows = data[table].as_array_mut().context("table")?;
+    let mut row = rows.get(from).context("row")?.clone();
+    for (key, value) in changes.as_object().context("changes")? {
+        row[key] = value.clone();
+    }
+    rows.push(row);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn transferred_items_use_the_bom_levels_of_their_origin(pool: PgPool) -> Result<()> {
+    let mut data = demo()?;
+    // The origin buys SHAFT, so it has no BOM level at either site.
+    copy_row(&mut data, "item_source", 4, &json!({"item":"SHAFT"}))?;
+    copy_row(
+        &mut data,
+        "item_planning_policy",
+        4,
+        &json!({"item":"SHAFT"}),
+    )?;
+    import(&pool, &data).await?;
+    let mut body = json!({"site":"DC","start_date":"2026-01-05","min_levels":2,"items":1,
+        "orders":1,"sales_days":1,"min_days":1,"days_per_level":7,"forecast_weeks":1});
+    let doc = generate(&pool, &body).await?;
+    assert_eq!(doc["sales_order"][0]["site_location"], "DC");
+    let line = &doc["sales_order_line"][0];
+    assert_eq!(line["item"], "PUMP");
+    // One day plus two levels of seven days.
+    assert_eq!(line["promised_at"], "2026-01-20T15:00:00.000000Z");
+    assert_eq!(doc["demand_forecast"][0]["site_location"], "DC");
+    import(&pool, &doc).await?;
+    body["min_levels"] = json!(3);
+    reject(&pool, &body, "min_levels", "0").await?;
+    body["min_levels"] = json!(1);
+    body["items"] = json!(2);
+    body["orders"] = json!(2);
+    reject(&pool, &body, "items", "1").await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_transferred_component_keeps_its_level_in_the_parent(pool: PgPool) -> Result<()> {
+    // Move the ROTOR to DC and send it back to the plant.
+    let mut data = demo()?;
+    data["item_source"][1] = json!({"item":"ROTOR","site_location":"PLANT",
+        "source_type":"transfer","src_site_location":"DC","lead_time_days":2});
+    data["item_source"].as_array_mut().context("sources")?.push(
+        json!({"item":"ROTOR","site_location":"DC","source_type":"make","bom":"BOM-ROTOR",
+            "lead_time_days":2}),
+    );
+    copy_row(
+        &mut data,
+        "item_planning_policy",
+        1,
+        &json!({"site_location":"DC"}),
+    )?;
+    for table in ["bom_site", "bom_revision"] {
+        let row = data[table]
+            .as_array_mut()
+            .context("table")?
+            .iter_mut()
+            .find(|r| r["bom"] == "BOM-ROTOR")
+            .context("ROTOR")?;
+        row["site_location"] = json!("DC");
+    }
+    import(&pool, &data).await?;
+    let mut body = json!({"site":"PLANT","start_date":"2026-01-05","min_levels":2,"items":1,
+        "forecast_weeks":0});
+    let doc = generate(&pool, &body).await?;
+    assert_eq!(doc["sales_order_line"][0]["item"], "PUMP");
+    body["items"] = json!(2);
+    reject(&pool, &body, "min_levels", "1").await?;
+    // PUMP and ROTOR both reach DC, one by transfer and one from its own BOM.
+    for site in ["PLANT", "DC"] {
+        let body = json!({"site":site,"start_date":"2026-01-05","items":2,"forecast_weeks":0});
+        generate(&pool, &body).await?;
+    }
+    sqlx::query("UPDATE item_source SET active=false WHERE source_type='transfer'")
+        .execute(&pool)
+        .await?;
+    body["site"] = json!("DC");
+    body["min_levels"] = json!(1);
+    reject(&pool, &body, "items", "1").await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unusable_make_source_still_hides_the_transfer(pool: PgPool) -> Result<()> {
+    // DC receives PUMP by transfer and also has a make source without a revision.
+    let mut data = demo()?;
+    data["item_source"].as_array_mut().context("sources")?.push(
+        json!({"item":"PUMP","site_location":"DC","source_type":"make","bom":"BOM-PUMP",
+            "lead_time_days":2}),
+    );
+    import(&pool, &data).await?;
+    let body = json!({"site":"DC","start_date":"2026-01-05","items":1,"forecast_weeks":0});
+    reject(&pool, &body, "items", "Only 0").await?;
+
+    // Two matching revisions are as unusable as none.
+    let revisions = json!({
+        "bom_site":[{"bom":"BOM-PUMP","site_location":"DC"}],
+        "bom_revision":[
+            {"bom":"BOM-PUMP","site_location":"DC","revision":"A","number":"DC-A","status":"active"},
+            {"bom":"BOM-PUMP","site_location":"DC","revision":"B","number":"DC-B","status":"active"}]
+    });
+    import(&pool, &revisions).await?;
+    reject(&pool, &body, "items", "Only 0").await?;
+
+    // A make source that is not in effect leaves the transfer in use.
+    sqlx::query(
+        "UPDATE item_source SET effective_at='2027-01-01'
+         WHERE source_type='make' AND site_location_id=(SELECT id FROM location WHERE site AND number='DC')",
+    )
+    .execute(&pool)
+    .await?;
+    let doc = generate(&pool, &body).await?;
+    assert_eq!(doc["sales_order_line"][0]["item"], "PUMP");
+    Ok(())
+}

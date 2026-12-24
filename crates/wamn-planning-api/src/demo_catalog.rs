@@ -4,13 +4,17 @@ use axum::{
     extract::Query,
     http::{StatusCode, Uri},
 };
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::Error;
 
 const SITE: &str = "D10-SITE";
+const SECOND_SITE: &str = "D10-SITE-2";
+// Elapsed days in transit to each site.
+const DAYS_TO_SITE: u32 = 3;
+const DAYS_TO_SECOND_SITE: u32 = 5;
 const UNIT: &str = "D10-EA";
 const FAMILY: &str = "D10-COUNT";
 const CALENDAR: &str = "D10-WEEK";
@@ -19,12 +23,14 @@ const SHIFT: &str = "D10-SHIFTS";
 #[derive(Deserialize)]
 struct Parameters {
     max_order_factor: Option<u32>,
+    sites: Option<u32>,
 }
 
 #[derive(Deserialize)]
 struct Item {
     number: String,
     name: String,
+    levels: u32,
     lead_time_days: u32,
     vendor: Option<String>,
     period_order_days: Option<u32>,
@@ -43,23 +49,72 @@ struct Line {
     quantity: String,
 }
 
+fn read<T: DeserializeOwned>(text: &str) -> Result<Vec<T>, Error> {
+    csv::Reader::from_reader(text.as_bytes())
+        .deserialize()
+        .collect::<Result<_, _>>()
+        .map_err(Error::from_source)
+}
+
+/// Gives each site its own work center and station codes.
+fn local_code(site: &str, code: &str) -> String {
+    if site == SECOND_SITE {
+        code.replacen("D10-", "D10-2-", 1)
+    } else {
+        code.into()
+    }
+}
+
 /// Builds the import document from the embedded CSV files.
-fn document(max_order_factor: u32) -> Result<Value, Error> {
+///
+/// With two sites, the second site makes every fifth shared assembly that has
+/// only purchased parts. The first site makes everything else.
+fn document(max_order_factor: u32, two_sites: bool) -> Result<Value, Error> {
+    let items: Vec<Item> = read(include_str!("../demo/item.csv"))?;
+    let lines: Vec<Line> = read(include_str!("../demo/bom.csv"))?;
+    let sites: &[&str] = if two_sites {
+        &[SITE, SECOND_SITE]
+    } else {
+        &[SITE]
+    };
+    // The first site has no stock of these items, so its first need starts a transfer.
+    let moved: BTreeSet<String> = items
+        .iter()
+        .filter(|item| two_sites && item.number.starts_with("D10-S") && item.levels == 1)
+        .skip(4)
+        .step_by(5)
+        .map(|item| item.number.clone())
+        .collect();
+    let moved_parts: BTreeSet<String> = lines
+        .iter()
+        .filter(|line| moved.contains(&line.parent))
+        .map(|line| line.component.clone())
+        .collect();
+    let home = |number: &str| {
+        if moved.contains(number) {
+            SECOND_SITE
+        } else {
+            SITE
+        }
+    };
+
     let mut tables = BTreeMap::<&str, Vec<Value>>::new();
     let mut add = |table, row| tables.entry(table).or_default().push(row);
     add(
         "subsidiary",
         json!({"number":"D10-SUB","name":"Demo manufacturing","status":"active"}),
     );
-    add(
-        "location",
-        json!({"number":SITE,"subsidiary":"D10-SUB","site":true,"site_location":SITE,"type":"site","status":"active"}),
-    );
     let stock = json!({"site_location":SITE,"number":"D10-STOCK"});
-    add(
-        "location",
-        json!({"number":stock["number"],"subsidiary":"D10-SUB","site_location":SITE,"parent_location":{"site_location":SITE,"number":SITE},"type":"bin","status":"active"}),
-    );
+    for site in sites {
+        add(
+            "location",
+            json!({"number":site,"subsidiary":"D10-SUB","site":true,"site_location":site,"type":"site","status":"active"}),
+        );
+        add(
+            "location",
+            json!({"number":stock["number"],"subsidiary":"D10-SUB","site_location":site,"parent_location":{"site_location":site,"number":site},"type":"bin","status":"active"}),
+        );
+    }
     add(
         "unit_of_measure_type",
         json!({"code":FAMILY,"name":"Count"}),
@@ -72,10 +127,12 @@ fn document(max_order_factor: u32) -> Result<Value, Error> {
         "calendar",
         json!({"code":CALENDAR,"name":"Weekdays","workday_mask":31}),
     );
-    add(
-        "location_calendar",
-        json!({"site_location":SITE,"calendar":CALENDAR}),
-    );
+    for site in sites {
+        add(
+            "location_calendar",
+            json!({"site_location":site,"calendar":CALENDAR}),
+        );
+    }
     for i in 0..20 {
         let vendor = format!("D10-V{i:02}");
         add(
@@ -103,45 +160,50 @@ fn document(max_order_factor: u32) -> Result<Value, Error> {
             );
         }
     }
-    for (i, name) in [
-        "Cutting", "Turning", "Milling", "Drilling", "Welding", "Grinding", "Painting", "Assembly",
-        "Testing", "Packing",
-    ]
-    .iter()
-    .enumerate()
-    {
-        let number = format!("D10-W{i}");
-        let center = json!({"site_location":SITE,"number":number});
-        let group = format!("D10-G{i}");
-        add(
-            "work_center",
-            json!({"site_location":SITE,"number":number,"name":name,"type":"standard","status":"active"}),
-        );
-        add(
-            "work_center_shift_calendar",
-            json!({"work_center":center,"shift_calendar":SHIFT}),
-        );
-        add(
-            "sched_resource_group",
-            json!({"site_location":SITE,"code":group,"name":name,"work_center":center}),
-        );
-        for j in 1..=3 {
-            let code = format!("D10-R{i}-{j:02}");
+    for &site in sites {
+        for (i, name) in [
+            "Cutting", "Turning", "Milling", "Drilling", "Welding", "Grinding", "Painting",
+            "Assembly", "Testing", "Packing",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let number = local_code(site, &format!("D10-W{i}"));
+            let center = json!({"site_location":site,"number":number});
+            let group = local_code(site, &format!("D10-G{i}"));
             add(
-                "sched_resource",
-                json!({"site_location":SITE,"code":code,"name":format!("{name} {j}"),"resource_type":"other","shift_calendar":SHIFT}),
+                "work_center",
+                json!({"site_location":site,"number":number,"name":name,"type":"standard","status":"active"}),
             );
             add(
-                "sched_resource_group_member",
-                json!({"group":{"site_location":SITE,"code":group},"resource":{"site_location":SITE,"code":code}}),
+                "work_center_shift_calendar",
+                json!({"work_center":center,"shift_calendar":SHIFT}),
             );
+            add(
+                "sched_resource_group",
+                json!({"site_location":site,"code":group,"name":name,"work_center":center}),
+            );
+            for j in 1..=3 {
+                let code = local_code(site, &format!("D10-R{i}-{j:02}"));
+                add(
+                    "sched_resource",
+                    json!({"site_location":site,"code":code,"name":format!("{name} {j}"),"resource_type":"other","shift_calendar":SHIFT}),
+                );
+                add(
+                    "sched_resource_group_member",
+                    json!({"group":{"site_location":site,"code":group},"resource":{"site_location":site,"code":code}}),
+                );
+            }
         }
     }
-    for row in
-        csv::Reader::from_reader(include_str!("../demo/item.csv").as_bytes()).deserialize::<Item>()
-    {
-        let item = row.map_err(Error::from_source)?;
+    for item in items {
         let number = item.number;
+        let made_at = home(&number);
+        // Every product also sells at the second site.
+        let at_second_site = two_sites
+            && (made_at == SECOND_SITE
+                || moved_parts.contains(&number)
+                || number.starts_with("D10-F"));
         add(
             "item",
             json!({
@@ -159,6 +221,11 @@ fn document(max_order_factor: u32) -> Result<Value, Error> {
         {
             policy["reschedule_out_dampener_days"] = json!(days.saturating_sub(1));
         }
+        if at_second_site {
+            let mut second = policy.clone();
+            second["site_location"] = json!(SECOND_SITE);
+            add("item_planning_policy", second);
+        }
         add("item_planning_policy", policy);
         if item.stock_qty > 0 {
             add(
@@ -174,12 +241,17 @@ fn document(max_order_factor: u32) -> Result<Value, Error> {
             .checked_mul(max_order_factor)
             .ok_or_else(|| Error::from_source("Demo maximum order quantity overflow."))?;
         let mut source = json!({
-            "item":number,"site_location":SITE,"lead_time_days":item.lead_time_days,
+            "item":number,"site_location":made_at,"lead_time_days":item.lead_time_days,
             "max_order_qty":max_order_qty.to_string()
         });
         if let Some(vendor) = item.vendor {
             source["source_type"] = json!("buy");
             source["vendor"] = json!(vendor);
+            if at_second_site {
+                let mut second = source.clone();
+                second["site_location"] = json!(SECOND_SITE);
+                add("item_source", second);
+            }
         } else {
             let bom = format!("{number}-B");
             source["source_type"] = json!("make");
@@ -189,28 +261,37 @@ fn document(max_order_factor: u32) -> Result<Value, Error> {
                 json!({"number":bom,"type":"standard","status":"active"}),
             );
             add("bom_item", json!({"bom":bom,"item":number}));
-            add("bom_site", json!({"bom":bom,"site_location":SITE}));
+            add("bom_site", json!({"bom":bom,"site_location":made_at}));
             add(
                 "bom_revision",
-                json!({"bom":bom,"site_location":SITE,"revision":"1","number":format!("{number}-REV"),"status":"active"}),
+                json!({"bom":bom,"site_location":made_at,"revision":"1","number":format!("{number}-REV"),"status":"active"}),
             );
+            if at_second_site {
+                let (to, days) = if made_at == SITE {
+                    (SECOND_SITE, DAYS_TO_SECOND_SITE)
+                } else {
+                    (SITE, DAYS_TO_SITE)
+                };
+                add(
+                    "item_source",
+                    json!({"item":number,"site_location":to,"source_type":"transfer","src_site_location":made_at,"lead_time_days":days}),
+                );
+            }
         }
         add("item_source", source);
     }
     // The generator groups components by parent and operation.
     let mut previous = String::new();
     let mut line = 0;
-    for row in
-        csv::Reader::from_reader(include_str!("../demo/bom.csv").as_bytes()).deserialize::<Line>()
-    {
-        let r = row.map_err(Error::from_source)?;
+    for r in lines {
         let op = format!("{}-OP{}", r.parent, r.operation);
         if op != previous {
+            let site = home(&r.parent);
             add(
                 "bom_operation",
                 json!({
                     "number":op,"bom_revision":format!("{}-REV",r.parent),"line_number":r.operation,
-                    "work_center":{"site_location":SITE,"number":r.work_center},
+                    "work_center":{"site_location":site,"number":local_code(site, &r.work_center)},
                     "type":"standard","status":"active","setup_time":r.setup_time,"run_rate":r.run_rate
                 }),
             );
@@ -239,7 +320,7 @@ pub(crate) async fn get(uri: Uri) -> Result<Json<Value>, Error> {
     let invalid = || {
         Error::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Supply max_order_factor once as a whole number from 1 to 1000.",
+            "Supply max_order_factor once as a whole number from 1 to 1000 and sites once as 1 or 2.",
         )
     };
     let Query(params) = Query::<Parameters>::try_from_uri(&uri).map_err(|_| invalid())?;
@@ -247,5 +328,10 @@ pub(crate) async fn get(uri: Uri) -> Result<Json<Value>, Error> {
     if !(1..=1000).contains(&factor) {
         return Err(invalid());
     }
-    document(factor).map(Json)
+    let two_sites = match params.sites.unwrap_or(1) {
+        1 => false,
+        2 => true,
+        _ => return Err(invalid()),
+    };
+    document(factor, two_sites).map(Json)
 }

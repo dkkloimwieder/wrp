@@ -377,7 +377,7 @@ fn demand() -> Value {
             "min_levels",
             1,
             1,
-            "Minimum depth of the active BOM at the site.",
+            "Minimum depth of the active BOM at the site. An item that arrives only by transfer takes the depth of the BOM at its origin.",
         ),
         (
             "min_qty",
@@ -799,7 +799,7 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
     paths["/api/setting/timezone"]["put"] =
         write("Set the planning time zone.", timezone.clone(), timezone);
     let mut catalog = operation(
-        "Generate an import document with 10,000 items and no demand. This writes nothing.",
+        "Generate an import document with 10,000 items, one or two sites and no demand. This writes nothing.",
         complete(demo_tables(
             "subsidiary location unit_of_measure_type unit_of_measure calendar location_calendar
              vendor vendor_calendar customer shift_calendar shift_calendar_window work_center
@@ -813,6 +813,10 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
         "in":"query","name":"max_order_factor",
         "schema":{"type":"integer","minimum":1,"maximum":1000,"default":1},
         "description":"Multiply every make and purchase maximum order quantity by this factor. Lead times stay unchanged. Supply the parameter at most once."
+    }, {
+        "in":"query","name":"sites",
+        "schema":{"type":"integer","enum":[1,2],"default":1},
+        "description":"Number of sites. With 2, D10-SITE-2 makes 100 shared assemblies for D10-SITE and receives all finished products from it by transfer. Supply the parameter at most once."
     }]);
     paths["/api/demo/catalog"]["get"] = catalog;
     paths["/api/demo/demand"]["post"] = demand();
