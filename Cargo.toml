@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/mrp-core", "crates/sched-core", "crates/wamn-mrp", "crates/wamn-planning-api", "crates/wamn-sched"]
+members = ["crates/cost-core", "crates/mrp-core", "crates/sched-core", "crates/sim-core", "crates/wamn-mrp", "crates/wamn-planning-api", "crates/wamn-sched", "crates/wamn-sim"]
 resolver = "3"
 
 [workspace.package]
@@ -11,10 +11,13 @@ anyhow = "1"
 axum = "0.8.9"
 clap = { version = "4", features = ["derive", "env"] }
 csv = "1.4"
+cost-core = { path = "crates/cost-core" }
 mrp-core = { path = "crates/mrp-core" }
 sched-core = { path = "crates/sched-core" }
+sim-core = { path = "crates/sim-core" }
 wamn-mrp = { path = "crates/wamn-mrp" }
 wamn-sched = { path = "crates/wamn-sched" }
+wamn-sim = { path = "crates/wamn-sim" }
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 proptest = "1"
 rand = "0.10.5"

@@ -347,6 +347,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
+name = "cost-core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "cost-core",
+ "mrp-core",
+ "proptest",
+ "rust_decimal",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1502,6 +1515,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "sim-core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "cost-core",
+ "mrp-core",
+ "proptest",
+ "rust_decimal",
+ "sched-core",
+ "serde",
+ "serde_json",
+ "sim-core",
+ "thiserror",
+]
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2116,6 +2145,29 @@ dependencies = [
  "uuid",
  "wamn-mrp",
  "wamn-sched",
+]
+
+[[package]]
+name = "wamn-sim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "cost-core",
+ "mrp-core",
+ "rust_decimal",
+ "sched-core",
+ "serde",
+ "serde_json",
+ "sim-core",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "uuid",
+ "wamn-mrp",
+ "wamn-sched",
+ "wamn-sim",
 ]
 
 [[package]]

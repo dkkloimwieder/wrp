@@ -1,0 +1,22 @@
+[package]
+name = "cost-core"
+version.workspace = true
+edition.workspace = true
+
+[features]
+test-util = []
+
+[dependencies]
+chrono.workspace = true
+mrp-core.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+cost-core = { workspace = true, features = ["test-util"] }
+mrp-core = { workspace = true, features = ["test-util"] }
+proptest.workspace = true
+
+[lints]
+workspace = true
