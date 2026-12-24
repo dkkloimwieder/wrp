@@ -1,0 +1,453 @@
+# Factory simulation (`sim-core`): specification
+
+**Status:** v0.1. The document describes `sim-core`, `cost-core` and `wamn-sim`.
+
+**Scope:** The simulation runs the factory forward in time under several planning policies.
+It compares late sales, stock, work in progress, setup hours and cost.
+It runs once without random events, or many times with random events. It does not search for the best policy.
+
+Contents
+
+1. Terms and crates
+2. Settings
+3. Start data
+4. The loop
+5. Who can use which stock
+6. Running the factory
+7. What the planner knows
+8. Random events
+9. Values and costs
+10. Results
+11. One run in the database
+12. Limits
+13. Decisions
+
+## 1. Terms and crates
+
+| Term | Meaning |
+| --- | --- |
+| Policy | One set of planning rules, for example "plan each day and combine the needs of 7 days" |
+| Trial | One run of one policy with its own random events |
+| Replan | One new plan: MRP, then the schedule |
+| Job | A work order of the simulation. It exists from the start of its first operation. |
+| Lot | A planned order. The next replan can change it. |
+| Warm-up | The first days of the run. The factory runs, but the results do not count. |
+| Counted days | The days after the warm-up |
+| T | The end of the run, the midnight after the last counted day |
+
+- `mrp-core` plans and `sched-core` schedules. The simulation calls both without a change of their decisions.
+- `cost-core` calculates the standard cost. It has no database.
+- `sim-core` holds the factory, the loop, the events, the costs and the report. It has no database, no clock and no async code.
+- `wamn-sim` reads the start data, controls the run in the database and stores the results. It provides the command `wamn-sim`.
+- No rule of `wamn-mrp` or `wamn-sched` has a second version in `sim-core`. Both sides call the same functions.
+
+The same settings and the same data give the same result, with every number of threads and in every order of the policies.
+
+## 2. Settings
+
+The settings are one JSON document. An unknown field is an error. Null means the same as an omitted field.
+Decimal values are text, because JSON readers can round a number.
+All faults come in one answer. Each fault names its field, for example `policies[1].capacity_limit_pct`.
+If the list has more than 50 policies, the answer covers only the first 51 of them.
+
+| Setting | Values | If omitted |
+| --- | --- | --- |
+| `note` | text, at most 500 characters | none |
+| `start_date` | date as YYYY-MM-DD, year 0001 to 9999 | required |
+| `warm_up_days` | from 0. Together with `days` at most 3650. | 0 |
+| `days` | from 1 | required |
+| `trials` | 1 to 1000 | 1 |
+| `seed` | 0 to 9007199254740991 | 0 |
+| `threads` | from 1 to the number of processors | number of processors |
+| `policies` | 1 to 50 | required |
+| `events` | see section 8 | no events |
+
+| Policy setting | Values | If omitted |
+| --- | --- | --- |
+| `name` | text, at most 100 characters, different for each policy | required |
+| `replan_days` | from 1 | 1 |
+| `display_horizon_days` | from `replan_days` | 180 |
+| `combine_days` | from 0, or `"item"` for the policy of each item | system setting |
+| `plan_capacity` | true, false | system setting |
+| `capacity_limit_pct` | 1 to 100 | system setting |
+| `capacity_buffer_days` | from 0 | system setting |
+| `max_days_early` | from -1. -1 means no limit. | 0 |
+| `material_scope` | `operation`, `order` | `operation` |
+| `priority_policy` | `due_date`, `priority_due_date`, `critical_ratio` | `due_date` |
+| `forecast_scenario` | text | `baseline` |
+
+- A limit on a work center wins over `capacity_limit_pct` of the policy.
+- The first policy is the base of the comparison.
+- `forecast_scenario` must name a scenario with at least one forecast row. Only `baseline` can have none.
+- The run stores the settings with a value for every default. It also stores the planning time zone, the first counted date and the end date.
+  A later change of the system settings has no effect on the run.
+- If the planning time zone changes between the start and the read of the start data, the run fails.
+
+## 3. Start data
+
+The start is local midnight of `start_date` in the planning time zone.
+`wamn-sim` reads everything in one `REPEATABLE READ READ ONLY` transaction.
+It extracts one planning snapshot for each group of policies with the same planning settings. It also extracts calendars, stations and routes.
+The range covers the calculation horizon of the last replan.
+
+The simulation accepts stock, open purchases, open sales, forecasts and the catalog.
+If the database has one of these rows, the run does not start. The message gives the number of rows.
+
+| Code | Rows |
+| --- | --- |
+| `open_work_orders` | Open work orders |
+| `firm_planned_orders` | Firm planned orders that are not converted |
+| `open_transfer_orders` | Open lines of transfer orders |
+| `reservations` | Active reservations |
+| `expiring_stock` | Usable stock with an expiration date |
+| `running_executions` | Production executions without an end |
+| `setup_matrix` | Setup times that depend on the previous job. The finite scheduler refuses them. |
+
+`wamn-sim` counts these rows before it admits the run. The calculation counts them again in its own transaction, with the same function and the same text.
+Other problems need the complete data. They end the admitted run as failed before its first trial.
+
+| Code | Problem |
+| --- | --- |
+| `undated_purchases` | Open purchases without a receipt date, or with one before the start. They never arrive. |
+| `missing_source` | Items that MRP plans, but without a valid source for one of the plans. Demand is not necessary for this problem. The message gives the date of the first such plan and the dates of the nearest sources. |
+| `bom_revision` | Make sources without exactly one active BOM revision for the whole range |
+| `closed_work_centers` | Work centers without an active station that has open time |
+| `cost` | Every other fault of `cost-core`, such as a missing price, rate, standard lot or operation |
+| `stock_without_cost` | Items in stock or on order that have no source and so no standard cost |
+
+- One message contains these problems on one line. For each code it names at most ten records and gives the number of the others.
+- The check uses the dates of every plan, not only of the first one. A last source must be valid on the date of the last plan or later. Between two sources, each plan must reach the next source with its calculation horizon.
+- The scheduler reads the calendars last. So a work center whose stations never open appears only if nothing else is wrong.
+- If MRP or the scheduler cannot read other data, the run fails with the error of MRP or of the scheduler. This error appears alone. It names no policy, no trial and no date of a trial.
+
+Some facts look wrong but do not stop the run. For example, the last source of an item can end after the last plan, but within its horizon. The run stores them as warnings.
+
+`cost-core` calculates the standard cost once in memory, for every source on the start date.
+All policies and trials use it. The run does not read `item_standard_cost`.
+
+## 4. The loop
+
+For each policy and each trial, the simulation repeats these steps until T.
+
+1. On a replan day at local midnight, build the `PlanningSnapshot` and call `mrp-core`.
+2. Build the `SchedulingSnapshot` from the plan and call `sched-core`.
+3. Run the factory until the next replan day.
+
+Both horizons move forward with each replan. If a date has two midnights, the planner runs at the later one.
+
+### Events of the same second
+
+1. Operations and repairs end. Then new stops begin.
+2. Goods arrive or leave processing.
+3. Late orders get their new promised date.
+4. The planner runs.
+5. Purchases are placed.
+6. Transfers leave.
+7. Sales ship.
+8. Operations start.
+
+Steps 1, 2, 6, 7 and 8 repeat until nothing changes. An operation of zero length and a transfer of zero days need this.
+Steps 3, 4 and 5 run once. At T only steps 1, 2 and 7 run.
+
+### When an order becomes real
+
+| Order | Becomes real |
+| --- | --- |
+| Purchase | On its release date |
+| Work order | When its first operation is ready and tries to start |
+| Transfer | At its dispatch |
+
+Before that, the next replan can change or drop the order.
+After that, nobody cancels it, moves it or changes its quantity.
+
+## 5. Who can use which stock
+
+- The simulation keeps quantities by item, site and demand pool. It keeps cost by item and site.
+- The pegs of the current plan assign stock and coming supply to needs.
+- A job, a transfer or a sale takes only units that are assigned to it, or units that are assigned to nobody.
+- Units that the plan assigned to a forecast are not free. They become free at the next replan at the earliest.
+- If supply arrives with fewer units than planned, it serves its needs by need date, then priority, then ID. The other needs use free units or wait for the next replan.
+- If supply brings more units than its needs, the rest is free.
+- Each replan makes all assignments again. Parts that a job already took stay with the job.
+- For the same free units, sales go by need date, priority and key. Stations go by their key and transfers by their scheduled dispatch.
+
+Example: a job has the only unit of part P and waits for part Q until day 2. A sale of P on day 1 is assigned to a receipt on day 3.
+The job starts on day 2 and the sale ships on day 3. The sale does not take the unit of the job.
+
+## 6. Running the factory
+
+### Operations
+
+An operation starts when all these conditions are true.
+
+- Its scheduled start is reached.
+- Its station is free and open, and the setup fits into the shift. The shift and interruption rules of `sched-core` apply.
+- The previous operation ended, and its move, wait and queue times are over.
+- Its assigned parts are in stock. With `material_scope` `order`, the first operation waits for all parts of the job and takes them.
+
+If the previous job on the station ended before its scheduled end, the first job in the line can start early.
+It never starts before its earliest start.
+If the first job is due and cannot start, the station takes the next job in the line that can start.
+An operation without work needs no station.
+
+### Goods
+
+- A purchase arrives at the receiving cutoff of its date.
+- A transfer arrives at the dispatch time plus the transit days, at the same local time.
+- A transfer never leaves before its scheduled dispatch.
+- Received goods and finished jobs pass goods processing. The usable time is the time that the scheduler uses for the dependency.
+
+### Sales
+
+A sale ships from the first midnight of its need date on, as soon as the full open quantity is assigned and in stock.
+A line with releases has one sale for each release. If the item is a phantom, the sale waits for all its parts.
+
+## 7. What the planner knows
+
+| Subject | Planner |
+| --- | --- |
+| All sales and forecasts | Known from the start of the run |
+| Shipped sale | Stays in the input as a fulfilled quantity, so it still consumes its forecast |
+| Running operation | Known end. MRP counts the remaining hours. The scheduler gets the station closed until then. |
+| Later operation of a started job | Starts no earlier than the end of the previous one plus move, wait and queue time |
+| Parts of a job | Parts already taken are no longer a need. The other parts need their real quantity. |
+| Open job after its planned date | MRP gets today as its receipt date. The quantity stays. The due time of the scheduler does not change. |
+| Goods in processing | A supply with its usable date |
+| Late purchase or transfer | The promised date until this date. From then on the new date. |
+| Repair | Known end, from the moment of the stop |
+| Future stop | Unknown. The daily hours of MRP stay complete. |
+| Scrap | Known when the last operation ends |
+| Part use | Known when the operation is ready with its planned parts |
+
+In the operational system, a planner moves the end date of a late job. The rule for an open job after its planned date does the same.
+Without it, MRP orders the same goods again at each replan.
+
+## 8. Random events
+
+All events are off by default. An event that is off is not the same as a factor of 1.
+A range has the values `low`, `likely` and `high` of a triangular distribution, with low <= likely <= high.
+Values have at most six decimal places.
+
+| Setting | Unit and limits | Effect |
+| --- | --- | --- |
+| `station_stops.mean_open_hours` | hours, above 0 to 100000 | Mean open time from the end of a repair to the next stop, exponential distribution |
+| `station_stops.repair_hours` | elapsed hours, range, 0 to 100000 | Duration of the repair |
+| `run_time_factor`, `setup_time_factor` | factor, range, 0 to 100000 | Multiplies the seconds of an operation, rounded up to a whole second |
+| `late_purchases`, `late_transfers` | `percent` 0 to 100, `days` range 0 to 100000 | Share of late orders and their calendar days late, rounded half up, at least 1 |
+| `part_use_factor` | factor, range, 0 to 100000 | Parts used = started units * BOM quantity without allowance * factor |
+| `assembly_scrap_pct` | percent, range, 0 to 100 | Share of the started units that a lot loses. It replaces the planned yield. |
+
+- Open hours of a stop come from the calendar of the station. An idle station stops too.
+- A stopped operation continues after the repair, without a new setup.
+- If the assigned and free units do not cover the real part use, the operation takes nothing and waits. The job is then real. The next MRP orders the missing units.
+- If the started units are whole, the scrapped units are whole too. The fraction becomes the probability of one more unit.
+- A job without good units is possible. Its cost is a loss, and the next plan covers its needs again.
+- Purchases that are open at the start can be late too.
+
+### The same events for every policy
+
+Each value comes from a stable hash of the seed, the trial, the event, a business key and a count.
+The count is the number of the real order, for example the third real purchase of item X at site Y.
+Station stops depend only on the seed, the trial and the station.
+Therefore two policies see the same stops, and the third purchase of X is late in both or in neither.
+A second attempt uses the same value.
+The generator uses whole numbers only, so each machine gives the same values.
+
+## 9. Values and costs
+
+### Run cost
+
+"Run cost" is the cost in the simulation. The word "actual" is reserved for data from the shop floor.
+
+- Opening stock has the standard cost. Purchases have `item.unit_cost`.
+- Each item and site has a total value and a quantity. A withdrawal takes the average cost. The last units take the whole remaining value.
+- A transfer carries its value unchanged.
+- A job collects the average cost of its parts and (setup hours + run hours) * the rates of the work center.
+- Repair time is not charged to a job. The report shows it as stop hours.
+- The good units share the cost of the job. If there are none, the cost is a loss.
+
+Over the whole run, with every value at its carried cost:
+
+```text
+opening assets + purchases received + labor + overhead = shipped goods + closing assets + losses
+```
+
+Assets are stock, work in progress, goods in transit and goods in processing.
+For the units of each item and site, two equations hold.
+
+```text
+opening + released from processing - used - shipped - sent = usable stock
+received + good units made - released from processing     = goods in processing
+```
+
+### Difference between a job and its standard
+
+S = started units, G = good units, Y = planned yield of the used source.
+Cu = standard cost of the used source, Cp = standard cost of the preferred source.
+The standard values come from the used source.
+
+| Name | Column | Formula |
+| --- | --- | --- |
+| Lot size | `cause_lot_size` | (setup hours used - S * setup hours / standard lot) * rates |
+| Run time | `cause_run_time` | (run hours used - S / run rate) * rates |
+| Material | `cause_material` | (parts used - parts planned for S with allowance) * standard cost of the part |
+| Scrap | `cause_scrap` | (S * Y - G) * Cu |
+| Source | `cause_source` | G * (Cu - Cp) |
+| Parts cost | `cause_parts_cost` | sum of parts used * (average cost - standard cost of the part) |
+
+A positive value means more expensive than the standard.
+
+```text
+job cost with parts at standard - G * Cp = the first five
+run cost of the job             - G * Cp = all six
+```
+
+- The totals of a trial use only the first five. The parts cost repeats the differences of lower levels, so a total over items counts them twice.
+- Units can also come by purchase or transfer from a source that is not the preferred one.
+  Their source difference is units * (cost of the source used - Cp).
+  The trial shows it alone in `cause_source_received`. It is not part of the five.
+- The cost of jobs without good units is already in the job cost and in the five. `loss_value` shows it again for information.
+
+Example. Rates are 80 for one hour. Part P costs 4.00.
+A needs 2 P with 2 % allowance, setup 0.5 h, 20 units per hour, standard lot 10, yield 95. Its standard cost is 17.010526.
+A job starts 20 units and gives 18. It uses 41 P, 0.55 h of setup and 1.1 h of run time.
+
+| | Value |
+| --- | ---: |
+| Lot size | -36.000000 |
+| Run time | 8.000000 |
+| Material | 0.800000 |
+| Scrap | 17.010526 |
+| Source | 0.000000 |
+| Sum | -10.189474 |
+| Job cost with parts at standard | 296.000000 |
+| 18 units at standard cost | 306.189474 |
+
+## 10. Results
+
+### What counts
+
+- Sales lines with a need date in the counted days count. For a line with releases, only the releases with a need date in the counted days decide.
+- On time: the full quantity shipped by the end of the need date. A shipment exactly at midnight belongs to the day before.
+- The lines on time, shipped late and not shipped add up to the due lines. Missed lines are the due lines without the lines on time.
+- The days late of a line are those of its latest release. The age of an open line is counted from its need date to the last day of the run.
+- Jobs that end after the warm-up and at T at the latest count. The complete cost of such a job counts, but only its hours in the counted days.
+- Purchases and transfers that arrive from the end of the warm-up on and before T count.
+- An average of a value is weighted by time. The highest value is taken between two seconds with events.
+- Stock, transit and processing are at standard cost. Work in progress is parts at standard cost plus hours * rates.
+- An item that any make source uses is an assembly. This includes an item that is also sold. A purchased item stays a purchased item. All others are finished items. A transfer follows the item to its origin.
+- Load of a work center = (setup hours + run hours) / open hours. Stop hours are not load.
+
+### Report
+
+- With several trials, each value has the mean and the values at 10, 50 and 90 percent. The value at p percent is number ceil(p * n / 100) of n sorted values.
+- A trial without a value does not count. For example, a trial without late lines has no average of the days late.
+- Each policy is compared with the first one, trial by trial. The report counts the trials that are better, equal and worse.
+  Better means fewer missed lines, a lower average stock value or fewer setup hours.
+- With one trial the report has only the values.
+
+Example: 95 lines on time and 5 late is better than 90 on time and 10 not shipped. The missed lines are 5 and 10.
+
+### Tables
+
+| Table | Rows |
+| --- | --- |
+| `sim_run` | One for each run: settings, state, counters, last sign of life, error message, warnings about the start data |
+| `sim_result` | One for each policy and trial |
+| `sim_item_cost` | One for each policy, item and site over all trials: units, standard cost, run cost for one unit and the six differences |
+
+The run cost of an item is its total cost, including the jobs without good units, divided by its good, bought and transferred units.
+Storage rounds each value half-up to six places. The sum of rounded values can differ in the last place.
+`sim_result` and `sim_item_cost` are empty until the run is completed.
+
+## 11. One run in the database
+
+- One simulation runs in a database at a time. Its database session holds the advisory lock `WAMN-SIM` from the start to the end.
+  A second start gets an error with the ID of the running run. The API answers HTTP 409.
+- The same session writes the counters and the time about every two seconds. If this fails, the run stops and stores nothing.
+- The session stores all results and the state `completed` in one transaction. A failed run has no results.
+- If the program stops, the run stays `running` without its lock. The next start marks it as `failed`. Each start of the API service does the same.
+- If only the session ends, the program marks the run as `failed` itself. The API service writes the reason of each background run with an error to its log.
+- A run cannot continue after a stop, and nobody can cancel it.
+- The run stores the warnings as soon as it has read its start data. Until then `sim_run.warnings` is null. The command prints them, the API service writes them to its log and the detail of the API shows them.
+- The first line of `sim_run.error_message` is complete. A line break in a name becomes a space. If the program records backtraces, they follow in the next lines. The API shows only the first line.
+- The message has business numbers in place of the IDs of items, sites, calendars and other catalog records. A record that somebody deleted during the run keeps its ID. Warnings can contain IDs.
+- A program error while the run reads its start data or calculates also ends the run as failed with its text.
+- The calculation runs on its own threads, so the API service answers other requests during a run.
+
+The command `wamn-sim run --input FILE` waits for the end and prints the report. `wamn-sim show RUN_ID` prints it again.
+`POST /api/simulation/run` answers at once with HTTP 202 and works in the background.
+
+## 12. Limits
+
+- All sales are known from the start. No sale appears during the run.
+- One person works at each station. There are no other limits on people.
+- No freight cost and no limit on trucks.
+- No partial shipments.
+- A vendor has no price of its own. Every purchase of an item costs `item.unit_cost`.
+- One currency.
+- The start data of section 3 is not supported.
+- The scheduler must be finite, forward and with material checks.
+- An open purchase from before the start also costs `item.unit_cost`.
+- MRP does not know future stops. It plans with complete daily hours.
+- A late purchase can lead to a second purchase. On the promised date MRP learns the new date. If a new purchase can arrive earlier, MRP buys again. This increases stock with long delays and short lead times.
+- With `replan_days` above 1, a sale cannot take units that the plan assigned to a forecast before the next replan.
+- Unfinished work at T has no labor for its running operation yet.
+- A warm-up that is shorter than the longest chain of lead times gives results that depend on the start.
+
+## 13. Decisions
+
+The order of the owner did not settle these points.
+
+### Time and planning
+
+1. Transfers arrive at the dispatch time plus the transit days, as in the scheduler. The text of the order named the receiving cutoff.
+2. A receipt date in the past becomes today for an open job. See section 7.
+3. Goods in processing stay a supply. Otherwise MRP orders them again.
+4. The planner runs at the later of two midnights. Sales ship from the first one.
+5. Jobs, purchases and transfers share one sequence of numbers, so ties follow the order of creation.
+6. A sales line without a date gets the start date as its need date.
+7. An error of a planner fails the whole run. The message names the policy, the trial and the date.
+
+### Factory
+
+8. Only the first operation in the line of a station can use an early end. If the first one is due and cannot start, others can start.
+9. If random time makes work longer than every shift, the work pauses at the end of the shift. Without this rule, the work never starts.
+10. A late transfer keeps its local arrival time. If the destination is closed on that date, the goods arrive at the start of the next working day.
+11. A late purchase arrives at the cutoff of its new date, also on a closed day.
+12. An order of zero transit days or zero lead time shows its real date at once, because its promised date is already over.
+13. If a delay goes past the calendars of the run, the goods arrive after the run. This is not an error.
+
+### Events
+
+14. The generator uses whole numbers instead of floating point.
+15. Days late are rounded after the draw, so their mean can differ from (low + likely + high) / 3.
+16. A higher percent of late orders keeps all orders that were late with a lower percent.
+17. A setting with more than six decimal places is an error and is not rounded.
+
+### Costs and results
+
+18. The run cost of an item includes its jobs without good units. Otherwise the six differences do not explain it.
+19. Transferred units have a source difference and a parts cost.
+20. The material difference uses the planned quantity without rounding, so a run without events can show a very small value.
+21. The start date decides the preferred source and all standard costs. If no source is valid on this date, the first later one decides.
+22. A station of two work centers gives its open and stop hours to both, and counts once in the stop hours of the trial.
+23. The columns are named `cause_*`. Texts for users say "difference" or "reason".
+
+### Settings and storage
+
+24. A forecast scenario without a forecast is an error, except `baseline`.
+25. The rows that prevent a start are counted before the admission. The calculation repeats the check in its own transaction.
+26. The seed ends at 9007199254740991, because a web page reads a larger JSON number wrongly.
+27. A start tries to get the lock for a quarter of a second, because another session can hold it for a moment.
+28. An item that somebody deletes during a run makes the final write fail. The run is then failed.
+
+### Start data and calculation
+
+29. A part of an open job keeps the need date of the plan that made the job. A new schedule never moves it, as after a conversion.
+30. Work that fits no shift until the end of the calendars is an error of the run. The message names the order and the operation.
+31. The calendars cover the last horizon. After T they also cover the longest transit time, seven days for each day of goods processing and 366 days, but at most 3660 days.
+32. The start data has one text for each problem. A source without a single BOM revision is also a fault of `cost-core`, but only the text with the known revisions appears.
+33. The warnings have their own column. They are not settings, and a new start must accept the stored settings.
+34. An item without a valid source for one plan ends the run before the first trial, even without demand. MRP refuses such a plan, so the run cannot complete.
+35. A source has no business number. Messages name its item, its site and its vendor, BOM or origin site.

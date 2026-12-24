@@ -5,20 +5,23 @@
 
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use sim_core::result::SimulationResult;
 use sim_core::settings::SettingFault;
+use sqlx::postgres::PgArguments;
+use sqlx::query::Query;
 use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
 use tokio::time::sleep;
 use uuid::Uuid;
 
-use crate::{Error, error, store};
+use crate::{Error, error, message, store};
 
 // Database-wide advisory lock key, ASCII "WAMN-SIM".
 const SIMULATION_LOCK: i64 = i64::from_be_bytes(*b"WAMN-SIM");
 
-// Another session can hold the lock for a moment: fail_lost_runs, or a start
-// that has not inserted its row yet. A real run still holds it after 250 ms.
+// Another session can hold the lock for a moment: fail_lost_runs, a start that
+// has not inserted its row yet, or a session that ends at this time. A real run
+// still holds it after 250 ms.
 const LOCK_ATTEMPTS: usize = 6;
 const LOCK_PAUSE: Duration = Duration::from_millis(50);
 
@@ -72,17 +75,37 @@ impl RunHandle {
     ///
     /// Each failure is a [lost run](Error::is_run_lost). The run must stop.
     pub async fn save_progress(&mut self, done: Counters) -> Result<(), Error> {
-        let updated = sqlx::query(
+        let update = sqlx::query(
             "UPDATE sim_run SET trials_done = least($2, trials_total),
                     replans_done = least($3, replans_total), heartbeat_at = now()
              WHERE id = $1 AND status = 'running'",
         )
         .bind(self.run_id)
         .bind(i64::from(done.trials))
-        .bind(i64::from(done.replans))
-        .execute(&mut self.session)
-        .await
-        .map_err(|source| error::session_lost(self.run_id, source))?;
+        .bind(i64::from(done.replans));
+        self.update(update).await
+    }
+
+    /// Stores the warnings about the start data, also if there are none.
+    ///
+    /// # Errors
+    ///
+    /// Each failure is a [lost run](Error::is_run_lost). The run must stop.
+    pub async fn save_warnings(&mut self, warnings: &[String]) -> Result<(), Error> {
+        let update = sqlx::query(
+            "UPDATE sim_run SET warnings = $2::text::jsonb, heartbeat_at = now()
+             WHERE id = $1 AND status = 'running'",
+        )
+        .bind(self.run_id)
+        .bind(json!(warnings).to_string());
+        self.update(update).await
+    }
+
+    async fn update(&mut self, update: Query<'_, Postgres, PgArguments>) -> Result<(), Error> {
+        let updated = update
+            .execute(&mut self.session)
+            .await
+            .map_err(|source| error::session_lost(self.run_id, source))?;
         if updated.rows_affected() == 0 {
             return Err(error::run_ended(self.run_id));
         }
@@ -115,6 +138,11 @@ impl RunHandle {
         tx.commit().await?;
         release_lock(&mut self.session).await;
         Ok(())
+    }
+
+    /// Replaces the keys in the text of a failure by business numbers.
+    pub(crate) async fn readable(&mut self, text: &str) -> String {
+        message::readable(&mut self.session, text).await
     }
 
     /// Stores the failure without results and releases the lock.
@@ -241,20 +269,26 @@ pub async fn admit(pool: &PgPool, new: &NewRun) -> Result<RunHandle, Error> {
 /// Marks each running run as failed if no session holds the simulation lock.
 ///
 /// Returns the IDs of the marked runs. A run whose lock is held stays as it
-/// is, also if another process owns it. Call this at the start of a service.
-/// [admit] does the same work itself.
+/// is, also if another process owns it. Then the call takes a quarter of a
+/// second, because PostgreSQL frees the lock of a lost session with a delay.
+/// Call this at the start of a service. [admit] does the same work itself.
 ///
 /// # Errors
 ///
 /// Returns an error for a database failure.
 pub async fn fail_lost_runs(pool: &PgPool) -> Result<Vec<Uuid>, Error> {
     let mut tx = pool.begin().await?;
-    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+    let mut attempt = 1;
+    while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock($1)")
         .bind(SIMULATION_LOCK)
         .fetch_one(&mut *tx)
-        .await?;
-    if !acquired {
-        return Ok(Vec::new());
+        .await?
+    {
+        if attempt == LOCK_ATTEMPTS {
+            return Ok(Vec::new());
+        }
+        attempt += 1;
+        sleep(LOCK_PAUSE).await;
     }
     let lost = mark_lost_runs(&mut tx).await?;
     tx.commit().await?;

@@ -33,6 +33,8 @@ struct Tables {
     results: &'static [&'static str],
     prefix: &'static str,
     path: &'static str,
+    /// Whether a published run answers a read without a run ID.
+    published: bool,
 }
 
 const CATALOG: Tables = Tables {
@@ -40,24 +42,35 @@ const CATALOG: Tables = Tables {
     results: &[],
     prefix: "catalog",
     path: "/api/catalog",
+    published: false,
 };
 const OPERATIONS: Tables = Tables {
     whole: tables::OPERATIONS,
     results: &[],
     prefix: "operations",
     path: "/api/operations",
+    published: false,
 };
 const MRP: Tables = Tables {
     whole: tables::MRP,
     results: tables::MRP_RESULTS,
     prefix: "mrp",
     path: "/api/mrp",
+    published: true,
 };
 const SCHEDULING: Tables = Tables {
     whole: tables::SCHEDULING_INPUTS,
     results: tables::SCHEDULING_RESULTS,
     prefix: "sched",
     path: "/api/scheduling",
+    published: true,
+};
+const SIMULATION: Tables = Tables {
+    whole: &[],
+    results: tables::SIMULATION_RESULTS,
+    prefix: "sim",
+    path: "/api/simulation",
+    published: false,
 };
 
 #[derive(Deserialize)]
@@ -150,6 +163,14 @@ pub(crate) async fn scheduling_table(
     request: Request,
 ) -> Result<Response, Error> {
     page::read(pool, &SCHEDULING, path, request, None).await
+}
+
+pub(crate) async fn simulation_table(
+    State(pool): State<PgPool>,
+    path: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> Result<Response, Error> {
+    page::read(pool, &SIMULATION, path, request, None).await
 }
 
 pub(crate) async fn mrp_export(

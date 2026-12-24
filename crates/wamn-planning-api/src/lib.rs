@@ -12,6 +12,7 @@ mod forecast_csv;
 mod import;
 mod read;
 mod readable;
+mod simulation;
 mod tables;
 
 use std::time::Duration;
@@ -23,12 +24,16 @@ use axum::{
     routing::{get, post, put},
 };
 use error::Error;
+pub use simulation::{RunEvent, RunObserver};
 use sqlx::PgPool;
 
 const EXPORT_SEND_TIMEOUT: Duration = Duration::from_secs(60);
 const IMPORT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Builds the service for one database.
+///
+/// Add a [RunObserver] as an extension to see the warnings and errors of
+/// background runs.
 pub fn router(pool: PgPool) -> Router {
     routes(pool, read::RUN_ROW_LIMIT, EXPORT_SEND_TIMEOUT)
 }
@@ -108,6 +113,13 @@ fn routes(pool: PgPool, limit: i64, timeout: Duration) -> Router {
                 .post(read::scheduling_export)
                 .layer(send_timeout),
         )
+        .route("/api/simulation/run", post(simulation::run))
+        .route("/api/simulation", get(simulation::list))
+        .route(
+            "/api/simulation/{id}",
+            get(simulation::detail).layer(axum::Extension(simulation::CompletedRuns::default())),
+        )
+        .route("/api/simulation/table/{table}", get(read::simulation_table))
         .route("/api/demo/catalog", get(demo_catalog::get))
         .route("/api/demo/demand", post(demo_demand::post))
         .route("/api/cost/standard/run", post(costs::run))

@@ -2121,6 +2121,7 @@ dependencies = [
  "sched-core",
  "serde",
  "serde_json",
+ "sim-core",
  "sqlx",
  "thiserror",
  "tokio",
@@ -2128,6 +2129,7 @@ dependencies = [
  "wamn-mrp",
  "wamn-planning-api",
  "wamn-sched",
+ "wamn-sim",
 ]
 
 [[package]]

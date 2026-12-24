@@ -9,14 +9,14 @@ use super::{
 
 use wamn_mrp::CostFaultCode;
 
-const JSON: &str = "application/json";
+pub(super) const JSON: &str = "application/json";
 const CSV: &str = "text/csv";
 
-fn response(description: &str, media: &str, schema: Value) -> Value {
+pub(super) fn response(description: &str, media: &str, schema: Value) -> Value {
     json!({"description":description,"content":{(media):{"schema":schema}}})
 }
 
-fn error_schema(status: u16, detail: &str) -> Value {
+pub(super) fn error_schema(status: u16, detail: &str) -> Value {
     let (code, description) = match status {
         400 => ("bad_request", "Invalid body, query or identifier."),
         404 => ("not_found", "Unknown identifier or site."),
@@ -46,7 +46,7 @@ fn error_schema(status: u16, detail: &str) -> Value {
     schema
 }
 
-fn error(status: u16) -> Value {
+pub(super) fn error(status: u16) -> Value {
     response(
         "Request failed.",
         JSON,
@@ -54,7 +54,7 @@ fn error(status: u16) -> Value {
     )
 }
 
-fn operation(summary: &str, result: Value, errors: &[u16]) -> Value {
+pub(super) fn operation(summary: &str, result: Value, errors: &[u16]) -> Value {
     let mut op = json!({"summary":summary,"responses":{"200":response("Success",JSON,result)}});
     for &status in errors {
         op["responses"][status.to_string()] = error(status);
@@ -62,7 +62,7 @@ fn operation(summary: &str, result: Value, errors: &[u16]) -> Value {
     op
 }
 
-fn write(summary: &str, request: Value, result: Value) -> Value {
+pub(super) fn write(summary: &str, request: Value, result: Value) -> Value {
     let mut op = operation(summary, result, &[400, 409, 413, 415, 422, 500]);
     op["requestBody"] = json!({"required":true,"content":{(JSON):{"schema":request}}});
     op
@@ -474,7 +474,7 @@ fn firm_status_parameter() -> Value {
         "schema":{"type":"array","minItems":1,"items":reference("FirmStatus")}})
 }
 
-fn table_read(path: &str, whole: &[&str], results: &[&str]) -> Value {
+pub(super) fn table_read(path: &str, whole: &[&str], results: &[&str]) -> Value {
     let names: Vec<_> = whole.iter().chain(results).copied().collect();
     let mut rows: Vec<_> = names
         .iter()
@@ -982,6 +982,38 @@ fn costs(paths: &mut Value, schemas: &mut Value) {
     paths["/api/setting/work-center-rate"]["put"] = put;
 }
 
+/// Lists the search and join columns of the tables of one page.
+pub(super) fn list_columns(
+    page: &mut Value,
+    tables: &[&str],
+    schemas: &Value,
+    types: &TableColumns,
+) {
+    for &table in tables {
+        if let Some(columns) = schemas[table]["properties"].as_object() {
+            let keys: Vec<_> =
+                super::readable::sort_fields(table, columns.keys().map(String::as_str))
+                    .into_iter()
+                    .map(|field| field.0)
+                    .collect();
+            let mut search: Vec<_> = types[table]
+                .iter()
+                .filter(|(_, ty)| ty.as_str() == "text")
+                .map(|(name, _)| name.clone())
+                .collect();
+            search.extend(
+                keys.iter()
+                    .filter(|key| super::readable::is_text(key))
+                    .map(|key| key.to_string()),
+            );
+            page["x-search-columns"][table] = json!(search);
+            if !keys.is_empty() {
+                page["x-readable-columns"][table] = json!(keys);
+            }
+        }
+    }
+}
+
 pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
     schemas["FirmStatus"] = json!({"type":"string","enum":FIRM_STATUSES,
         "description":"The current status of the firm order, or not_firmed if there is no firm order."});
@@ -1014,29 +1046,8 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
         );
         let page = format!("{path}/table/{{table}}");
         let read = table_read(path, whole, results);
-        for &table in whole.iter().chain(results) {
-            if let Some(columns) = schemas[table]["properties"].as_object() {
-                let keys: Vec<_> =
-                    super::readable::sort_fields(table, columns.keys().map(String::as_str))
-                        .into_iter()
-                        .map(|field| field.0)
-                        .collect();
-                let mut search: Vec<_> = types[table]
-                    .iter()
-                    .filter(|(_, ty)| ty.as_str() == "text")
-                    .map(|(name, _)| name.clone())
-                    .collect();
-                search.extend(
-                    keys.iter()
-                        .filter(|key| super::readable::is_text(key))
-                        .map(|key| key.to_string()),
-                );
-                paths[&page]["x-search-columns"][table] = json!(search);
-                if !keys.is_empty() {
-                    paths[&page]["x-readable-columns"][table] = json!(keys);
-                }
-            }
-        }
+        let tables: Vec<_> = whole.iter().chain(results).copied().collect();
+        list_columns(&mut paths[&page], &tables, schemas, types);
         if !results.is_empty() {
             get["parameters"] = json!([{"in":"query","name":"run","schema":{"type":"string","format":"uuid"},
                 "description":"Select result rows by run ID. Defaults to the authoritative run. Without one, result lists are empty. Other tables include all rows."}]);
@@ -1121,8 +1132,17 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
         "in":"query","name":"sites",
         "schema":{"type":"integer","enum":[1,2],"default":1},
         "description":"Number of sites. With 2, D10-SITE-2 makes 100 shared assemblies for D10-SITE and receives all finished products from it by transfer. Supply the parameter at most once."
+    }, {
+        "in":"query","name":"yield_pct",
+        "schema":{"type":"string","default":"100"},
+        "description":"Planned yield of every make source, as a decimal number above 0 and at most 100 with up to six decimal places. If this parameter or scrap_allowance_pct has another value than its default, every source gets order_multiple 1. Lots then start whole units."
+    }, {
+        "in":"query","name":"scrap_allowance_pct",
+        "schema":{"type":"string","default":"0"},
+        "description":"Extra share of every BOM line in percent, as a decimal number from 0 to 100 with up to four decimal places."
     }]);
     costs(&mut paths, schemas);
+    super::simulation::add(&mut paths, schemas, types);
     paths["/api/demo/catalog"]["get"] = catalog;
     paths["/api/demo/demand"]["post"] = demand();
     paths["/api/demand-forecast.csv"] = forecast();

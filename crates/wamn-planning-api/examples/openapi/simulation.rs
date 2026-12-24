@@ -1,0 +1,399 @@
+//! Requests of the factory simulation.
+
+use serde_json::{Value, json};
+use sim_core::result::{TRIAL_VALUES, Unit, ValueInfo, ValueType, WORK_CENTER_VALUES};
+use wamn_sim::DataProblemCode;
+
+use super::calls::{JSON, error_schema, operation, response, table_read, write};
+use super::{TableColumns, array, complete, nullable, object, reference, tables};
+
+fn or_null(schema: Value) -> Value {
+    json!({"oneOf":[schema,{"type":"null"}]})
+}
+
+fn with_note(mut schema: Value, text: &str) -> Value {
+    schema["description"] = json!(text);
+    schema
+}
+
+fn whole(minimum: i64, maximum: i64, text: &str) -> Value {
+    nullable(json!({"type":"integer","minimum":minimum,"maximum":maximum,"description":text}))
+}
+
+fn decimal(text: &str) -> Value {
+    json!({"type":"string","description":format!("{text} Decimal string with at most six decimal places.")})
+}
+
+fn range(text: &str) -> Value {
+    let mut range = complete(json!({
+        "low":decimal("Lowest value."),
+        "likely":decimal("Most frequent value."),
+        "high":decimal("Highest value.")
+    }));
+    range["description"] = json!(format!(
+        "{text} The values follow a triangular distribution with low <= likely <= high."
+    ));
+    range
+}
+
+fn events() -> Value {
+    let factor = |text: &str| nullable(range(&format!("{text} Factor from 0 to 100000.")));
+    let late = |orders: &str| {
+        let percent = format!("Percent of the {orders} that arrive late, from 0 to 100.");
+        let days =
+            "Calendar days late from 0 to 100000, rounded half up to whole days and at least 1.";
+        let mut late = nullable(complete(
+            json!({"percent":decimal(&percent),"days":range(days)}),
+        ));
+        late["description"] = json!(format!(
+            "Late {orders}. The planner learns the new date on the promised date."
+        ));
+        late
+    };
+    let mut stops = nullable(complete(json!({
+        "mean_open_hours":decimal("Mean open hours of a station from the end of a repair to the next stop. The time follows an exponential distribution. Above 0 and at most 100000."),
+        "repair_hours":range("Elapsed hours of a repair, from 0 to 100000.")
+    })));
+    stops["description"] = json!("Stops of each station, also of an idle one.");
+    let mut events = nullable(object(
+        json!({
+            "station_stops":stops,
+            "setup_time_factor":factor("Multiplies the setup time of each operation."),
+            "run_time_factor":factor("Multiplies the run time of each operation."),
+            "late_purchases":late("purchases"),
+            "late_transfers":late("transfers"),
+            "part_use_factor":factor("Multiplies the BOM quantity without its scrap allowance."),
+            "assembly_scrap_pct":nullable(range("Percent of the started units that a lot loses, from 0 to 100. It replaces the planned yield."))
+        }),
+        &[],
+    ));
+    events["description"] = json!("Random events. An omitted or null event never happens.");
+    events
+}
+
+fn policy() -> Value {
+    let system = "Omit or send null for the system setting.";
+    json!({
+        "replan_days":whole(1, i32::MAX.into(), "Days from one plan to the next. Default 1."),
+        "display_horizon_days":whole(1, i32::MAX.into(), "Calendar days that each plan covers. At least replan_days. Default 180."),
+        "combine_days":{"type":["integer","string","null"],"minimum":0,"maximum":i32::MAX,"pattern":"^item$","description":format!("Calendar days of needs to combine into one lot, or \"item\" for the policy of each item. {system}")},
+        "plan_capacity":{"type":["boolean","null"],"description":format!("Whether MRP plans with capacity. {system}")},
+        "capacity_limit_pct":nullable(json!({"type":"string","description":format!("Decimal string from 1 to 100. A limit on the work center wins. {system}")})),
+        "capacity_buffer_days":whole(0, i32::MAX.into(), &format!("Preferred buffer in site working days. {system}")),
+        "max_days_early":whole(-1, i32::MAX.into(), "Calendar days that an order may start before the MRP release date. -1 removes the limit. Default 0."),
+        "material_scope":nullable(json!({"type":"string","enum":["operation","order"],"description":"Default operation."})),
+        "priority_policy":nullable(json!({"type":"string","enum":["due_date","priority_due_date","critical_ratio"],"description":"Default due_date."})),
+        "forecast_scenario":nullable(json!({"type":"string","description":"Default baseline. Every other scenario needs at least one forecast row."}))
+    })
+}
+
+fn settings() -> Value {
+    let mut named = policy();
+    named["name"] = json!({"type":"string","minLength":1,"maxLength":100,"description":"Different for each policy."});
+    let mut policies = array(object(named, &["name"]));
+    policies["minItems"] = json!(1);
+    policies["maxItems"] = json!(50);
+    policies["description"] =
+        json!("The policies to compare. The first one is the base of the comparison.");
+    let mut settings = object(
+        json!({
+            "note":nullable(json!({"type":"string","maxLength":500,"description":"Free text for the list."})),
+            "start_date":{"type":"string","format":"date","description":"First simulated date in the planning time zone."},
+            "warm_up_days":whole(0, 3649, "Simulated days before the results count. Together with days at most 3650. Default 0."),
+            "days":{"type":"integer","minimum":1,"maximum":3650,"description":"Counted days after the warm-up."},
+            "trials":whole(1, 1000, "Repetitions of each policy with other random events. Default 1."),
+            "seed":whole(0, (1 << 53) - 1, "Start value of the random events. Default 0."),
+            "threads":nullable(json!({"type":"integer","minimum":1,"description":"Threads of the calculation. At most and by default the number of processors of the service. The results do not depend on it."})),
+            "policies":policies,
+            "events":events()
+        }),
+        &["start_date", "days", "policies"],
+    );
+    settings["description"] = json!(
+        "Null has the same meaning as an omitted field. Unknown fields are errors. The detail of a run returns the settings with a value for every default."
+    );
+    settings
+}
+
+// What a value means. The name, the type and the unit come from the result itself.
+fn meaning(name: &str) -> &'static str {
+    match name {
+        "lines_due" => "Sales lines with a need date in the counted days.",
+        "lines_on_time" => "Lines with the full quantity shipped by the end of the need date.",
+        "lines_late" => "Lines shipped after the need date.",
+        "lines_not_shipped" => "Lines that are open at the end.",
+        "missed_lines" => "lines_due minus lines_on_time. The comparison uses this value.",
+        "average_days_late" => "Average of the lines shipped late. Null without such a line.",
+        "max_days_late" => "Highest value of the lines shipped late. Null without such a line.",
+        "average_age_not_shipped" => {
+            "Average days past the need date of the lines not shipped. Null without such a line."
+        }
+        "purchased_value_avg" => "Average stock of purchased items.",
+        "purchased_value_max" => "Highest stock of purchased items.",
+        "assembly_value_avg" => "Average stock of assemblies that other items use.",
+        "assembly_value_max" => "Highest stock of assemblies that other items use.",
+        "finished_value_avg" => "Average stock of finished items.",
+        "finished_value_max" => "Highest stock of finished items.",
+        "stock_value_avg" => "Average of the complete stock. The comparison uses this value.",
+        "stock_value_max" => {
+            "Highest value of the complete stock. This is not the sum of the three highest values."
+        }
+        "wip_value_avg" => "Average work in progress.",
+        "wip_value_max" => "Highest work in progress.",
+        "transit_value_avg" => "Average goods in transit.",
+        "transit_value_max" => "Highest goods in transit.",
+        "processing_value_avg" => "Average received goods that are not usable yet.",
+        "processing_value_max" => "Highest received goods that are not usable yet.",
+        "setup_hours" => "Hours of setup.",
+        "run_hours" => "Hours of production.",
+        "stop_hours" => "Hours of station stops. They are not part of the load.",
+        "open_hours" => "Open hours of the stations.",
+        "load_pct" => "Setup and run hours in percent of the open hours. Null without open hours.",
+        "output_standard_cost" => {
+            "Good units of the completed jobs at the standard cost of the preferred source."
+        }
+        "job_cost_at_standard" => {
+            "Cost of the completed jobs with parts at standard cost. Minus output_standard_cost this is the sum of the five differences cause_lot_size to cause_source."
+        }
+        "cause_lot_size" => "Difference from lots of another size than the standard lot.",
+        "cause_run_time" => "Difference from run hours above or below the rate.",
+        "cause_material" => "Difference from the quantity of parts used.",
+        "cause_scrap" => "Difference from good units above or below the planned yield.",
+        "cause_source" => "Difference from a make source that is not the preferred one.",
+        "cause_source_received" => {
+            "Difference from the source of bought and transferred units. It is not part of the five."
+        }
+        "loss_value" => {
+            "Run cost of the jobs without good units. It is already part of job_cost_at_standard."
+        }
+        _ => unreachable!("Missing description of {name}"),
+    }
+}
+
+fn unit(unit: Unit) -> &'static str {
+    match unit {
+        Unit::Lines => "sales lines",
+        Unit::Days => "days",
+        Unit::Money => "money in the one currency of the catalog",
+        Unit::Hours => "hours",
+        Unit::Percent => "percent",
+    }
+}
+
+fn statistics<T>(infos: &[ValueInfo<T>]) -> Value {
+    let mut fields = json!({});
+    for info in infos {
+        let number = match info.value_type {
+            ValueType::Integer => "A whole number in each trial",
+            ValueType::Decimal => "A decimal number",
+        };
+        fields[info.name] = with_note(
+            reference("SimulationStatistic"),
+            &format!("{} {number}, in {}.", meaning(info.name), unit(info.unit)),
+        );
+    }
+    fields
+}
+
+fn schemas(schemas: &mut Value) {
+    let number = |text: &str| nullable(json!({"type":"string","description":text}));
+    schemas["SimulationStatistic"] = json!({
+        "description":"One value over all trials. With one trial it has only value. Numbers are decimal strings. A trial without the value does not count. If no trial has it, the numbers are null.",
+        "oneOf":[
+            complete(json!({"value":number("The value of the only trial.")})),
+            complete(json!({
+                "mean":number("Mean, rounded to six decimal places."),
+                "p10":number("Value at 10 percent. Of n sorted values, the number ceil(0.1 * n)."),
+                "p50":number("Value at 50 percent."),
+                "p90":number("Value at 90 percent."),
+                "trials_with_value":{"type":"integer","minimum":0}
+            }))
+        ]
+    });
+    let count = json!({"type":"integer","minimum":0});
+    schemas["SimulationOutcomes"] = with_note(
+        complete(json!({"better":count,"equal":count,"worse":count})),
+        "Number of trials. Each trial is compared with the same trial of the first policy.",
+    );
+    schemas["SimulationSettings"] = settings();
+    let field = |text: &str| json!({"type":"string","description":text});
+    let codes: Vec<_> = std::iter::once(json!("invalid_setting"))
+        .chain(DataProblemCode::before_start().map(|code| json!(code)))
+        .collect();
+    schemas["SimulationError"] = object(
+        json!({
+            "code":{"type":"string","enum":codes,"description":"invalid_setting for a wrong setting. Every other code names data that a simulation cannot start with."},
+            "field":field("Only for invalid_setting. Place of the value, for example policies[1].capacity_limit_pct or events.late_purchases.days.high."),
+            "message":field("For invalid_setting, the text continues a sentence that starts with the field."),
+            "count":{"type":"integer","minimum":1,"description":"Number of rows with this data. Absent for invalid_setting."}
+        }),
+        &["code", "message"],
+    );
+    let mut hours = json!({"work_center_id":{"type":"string","format":"uuid"}});
+    for info in WORK_CENTER_VALUES {
+        hours[info.name] = json!({"type":"string","description":meaning(info.name)});
+    }
+    hours["load_pct"] = nullable(hours["load_pct"].take());
+    schemas["SimulationWorkCenterHours"] = complete(hours);
+}
+
+// The list and the detail share these fields.
+fn summary() -> Value {
+    let time = |text: &str| json!({"type":"string","format":"date-time","description":text});
+    let count = |text: &str| json!({"type":"integer","minimum":0,"description":text});
+    let date = |text: &str| json!({"type":["string","null"],"format":"date","description":text});
+    let setting = json!({"type":["integer","null"]});
+    json!({
+        "id":{"type":"string","format":"uuid"},
+        "status":{"type":"string","enum":["running","completed","failed"]},
+        "note":{"type":["string","null"]},
+        "started_at":time("Start of the run."),
+        "heartbeat_at":time("Last sign of life, about every two seconds. It stands still while the results are written. If it is much older, the service of the run stopped."),
+        "completed_at":nullable(time("End of the run. Null while it runs.")),
+        "error_message":{"type":["string","null"],"description":"Present for a failed run. One line of text. For problems of the start data it names at most ten records for each type of problem and gives the number of the others. Some problems appear only after the first ones are corrected. An error of MRP or of the scheduler while the run reads its start data appears alone. A failure of a trial names the policy, the trial and the date of the plan."},
+        "engine_version":{"type":"string"},
+        "trials_total":count("Policies multiplied by trials."),
+        "trials_done":count("Finished pairs of policy and trial."),
+        "replans_total":count("Replans of all pairs. Use replans_done / replans_total for a progress bar."),
+        "replans_done":count("Finished replans."),
+        "start_date":date("First simulated date."),
+        "counted_from":date("First date whose results count."),
+        "end_date":date("First date after the run."),
+        "timezone":{"type":["string","null"],"description":"Planning time zone of the run."},
+        "warm_up_days":setting,"days":setting,"trials":setting,"seed":setting
+    })
+}
+
+fn detail() -> Value {
+    let outcomes = reference("SimulationOutcomes");
+    let mut centers = json!({
+        "work_center_id":{"type":"string","format":"uuid"},
+        "number":{"type":["string","null"],"description":"Number in the present catalog. Null if the work center no longer exists. The same applies to the next three fields."},
+        "name":{"type":["string","null"]},
+        "site_location_id":{"type":["string","null"],"format":"uuid"},
+        "site":{"type":["string","null"],"description":"Number of the site."}
+    });
+    if let (Some(fields), Value::Object(values)) =
+        (centers.as_object_mut(), statistics(WORK_CENTER_VALUES))
+    {
+        fields.extend(values);
+    }
+    let policy = complete(json!({
+        "number":{"type":"integer","minimum":1},
+        "name":{"type":"string"},
+        "settings":with_note(object(policy(), &[]), "The values that the run used."),
+        "changes":with_note(object(policy(), &[]), "Only the settings that differ from the first policy."),
+        "values":or_null(complete(statistics(TRIAL_VALUES))),
+        "work_centers":or_null(array(complete(centers))),
+        "compared_with_first":or_null(complete(json!({
+            "missed_lines":outcomes,"stock_value":outcomes,"setup_hours":outcomes
+        })))
+    }));
+    let mut fields = summary();
+    fields["warnings"] = nullable(array(json!({"type":"string"})));
+    fields["warnings"]["description"] = json!(
+        "Facts about the start data that did not prevent the run, for example a last source that ends after the last plan, but within its horizon. Null until the run has read its start data, and for a run whose start data has a problem."
+    );
+    fields["varied"] = with_note(
+        array(json!({"type":"string"})),
+        "Names of the settings that are not the same in all policies.",
+    );
+    fields["settings"] = reference("SimulationSettings");
+    fields["policies"] = array(policy);
+    let mut get = operation(
+        "Read one simulation with its report.",
+        complete(fields),
+        &[400, 404, 500],
+    );
+    get["parameters"] = json!([{"in":"path","name":"id","required":true,"schema":{"type":"string","format":"uuid"}}]);
+    get["description"] = json!(
+        "values, work_centers and compared_with_first are null until the status is completed. compared_with_first is also null for the first policy and for a run with one trial. The answer has no single trials. Read them from the table sim_result. The results of a completed run never change, so stop reading it."
+    );
+    get
+}
+
+fn start() -> Value {
+    let mut post = write(
+        "Start a simulation in the background.",
+        reference("SimulationSettings"),
+        json!({}),
+    );
+    post["description"] = json!(
+        "One simulation can run in a database at a time. The service checks the settings and counts unsupported data before it answers. Other problems of the data appear later as a failed run."
+    );
+    let responses = &mut post["responses"];
+    if let Some(responses) = responses.as_object_mut() {
+        responses.remove("200");
+    }
+    responses["202"] = response(
+        "The run is stored and works.",
+        JSON,
+        complete(json!({
+            "run_id":{"type":"string","format":"uuid"},
+            "status":{"type":"string","enum":["running"]}
+        })),
+    );
+    let mut busy = error_schema(409, "");
+    busy["properties"]["run_id"] = json!({"type":["string","null"],"format":"uuid","description":"The run that prevents the start. Null while that run has no row yet."});
+    if let Some(required) = busy["required"].as_array_mut() {
+        required.push(json!("run_id"));
+    }
+    responses["409"] = response("Another simulation runs in this database.", JSON, busy);
+    responses["422"] = response(
+        "Wrong settings or unsupported data. The answer lists all of them. With more than 50 policies, it covers only the first 51.",
+        JSON,
+        error_schema(422, "SimulationError"),
+    );
+    post
+}
+
+fn list() -> Value {
+    let mut fields = summary();
+    fields["policies"] = with_note(
+        array(json!({"type":"string"})),
+        "Names of the policies in their order.",
+    );
+    let mut get = operation(
+        "List simulations.",
+        complete(json!({
+            "simulations":array(complete(fields)),
+            "total":{"type":"integer","minimum":0,"description":"Matching runs before paging."}
+        })),
+        &[400, 500],
+    );
+    get["parameters"] = json!([
+        {"in":"query","name":"status","schema":{"type":"string","enum":["running","completed","failed"]}},
+        {"in":"query","name":"sort","schema":{"type":"string","enum":["-started_at","started_at","status","-status"],"default":"-started_at"},
+         "description":"Runs with the same status have the newest first."},
+        {"in":"query","name":"limit","schema":{"type":"integer","minimum":1,"maximum":1000,"default":100}},
+        {"in":"query","name":"offset","schema":{"type":"integer","minimum":0,"default":0}}
+    ]);
+    get
+}
+
+fn tables_page() -> Value {
+    let mut get = table_read("/api/simulation", &[], tables::SIMULATION_RESULTS);
+    for param in get["parameters"].as_array_mut().into_iter().flatten() {
+        if param["name"] == "run" {
+            param["required"] = json!(true);
+            param["description"] = json!(
+                "ID of the simulation run. Without it the service returns 400. A run that is not completed has no rows."
+            );
+        }
+    }
+    if let Some(responses) = get["responses"].as_object_mut() {
+        responses.remove("409");
+    }
+    get
+}
+
+/// Adds the four paths of the simulation and their schemas.
+pub(super) fn add(paths: &mut Value, all: &mut Value, types: &TableColumns) {
+    schemas(all);
+    paths["/api/simulation/run"]["post"] = start();
+    paths["/api/simulation"]["get"] = list();
+    paths["/api/simulation/{id}"]["get"] = detail();
+    let page = &mut paths["/api/simulation/table/{table}"];
+    page["get"] = tables_page();
+    super::calls::list_columns(page, tables::SIMULATION_RESULTS, all, types);
+}

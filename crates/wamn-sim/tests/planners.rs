@@ -28,7 +28,7 @@ use sim_core::settings::{CombineDays, Policy, RunSettings};
 use sim_core::world::{QueuedOperation, World};
 use sqlx::PgPool;
 use uuid::Uuid;
-use wamn_sim::{Simulation, start_data};
+use wamn_sim::start_data;
 
 /// Rows of a plan and of its schedule as text, without identifiers of a run.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -384,8 +384,8 @@ async fn stored(pool: &PgPool, policy: &Policy, date: NaiveDate) -> TestResult<R
 
 /// Compares the first plan of every policy with the runs on the database.
 async fn compare(pool: &PgPool, settings: RunSettings) -> TestResult<Rows> {
-    let simulation = Simulation::prepare(pool, settings).await?;
-    let data = start_data(pool, &simulation).await?;
+    let settings = factory::prepare(pool, settings).await?;
+    let data = start_data(pool, &settings).await?;
     let start = data.settings.start_date;
     let mut seen = Rows::default();
     for (index, policy) in data.settings.policies.iter().enumerate() {
@@ -535,8 +535,8 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
     for policy in &mut settings.policies {
         policy.plan_capacity = Some(true);
     }
-    let simulation = Simulation::prepare(&pool, settings).await?;
-    let data = start_data(&pool, &simulation).await?;
+    let settings = factory::prepare(&pool, settings).await?;
+    let data = start_data(&pool, &settings).await?;
 
     // On day 1, a job of five pumps has finished its first operation, and four motors left.
     let inputs = &data.policies[0];

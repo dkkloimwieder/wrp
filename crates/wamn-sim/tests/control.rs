@@ -21,8 +21,8 @@ const NONE: Counters = Counters {
     replans: 0,
 };
 
-async fn started() -> Result<(), String> {
-    Ok(())
+async fn started() -> Result<((), Vec<String>), String> {
+    Ok(((), Vec::new()))
 }
 
 /// Starts a run after PostgreSQL has processed the end of the last session.
@@ -166,6 +166,8 @@ async fn a_run_that_another_session_ended_stores_no_results(pool: PgPool) -> Tes
         .await?;
     let error = run.save_progress(NONE).await.expect_err("ended run");
     assert!(error.is_run_lost(), "{error}");
+    let error = run.save_warnings(&[]).await.expect_err("ended run");
+    assert!(error.is_run_lost(), "{error}");
     let error = run.finish(&result, NONE).await.expect_err("ended run");
     assert!(error.is_run_lost(), "{error}");
     assert_eq!(result_rows(&pool).await?, (0, 0));
@@ -299,7 +301,7 @@ async fn execute_stores_the_progress_and_the_results(pool: PgPool) -> TestResult
     let work = tokio::spawn(execute_every(
         TICK,
         run,
-        async { Ok::<_, String>(answer) },
+        async { Ok::<_, String>((answer, vec!["The source ends".to_owned()])) },
         move |answer: SimulationResult, progress: &Progress| {
             for _ in 0..7 {
                 progress.add_replan();
@@ -325,11 +327,15 @@ async fn execute_stores_the_progress_and_the_results(pool: PgPool) -> TestResult
     })
     .await??;
     assert_eq!((seen.replans_done, seen.trials_done), (7, 1));
+    // The warnings of the start data are known before the end of the calculation.
+    let warnings = Some(vec!["The source ends".to_owned()]);
+    assert_eq!(seen.warnings, warnings);
     assert_eq!(seen.status, RunStatus::Running);
     go.send(())?;
     work.await??;
     let stored = read_run(&pool, id).await?;
     assert_eq!(stored.record.replans_done, 40);
+    assert_eq!(stored.record.warnings, warnings);
     assert_eq!(stored.policies, Some(expected.policies));
     Ok(())
 }
@@ -420,7 +426,8 @@ async fn a_failure_of_each_stage_is_stored_without_results(pool: PgPool) -> Test
     for (start, expected, check) in cases {
         let run = admit(&pool, &new_run()).await?;
         let id = run.run_id();
-        let error = execute(run, async { start }, |calculated, progress| {
+        let start = async { Ok((start?, Vec::new())) };
+        let error = execute(run, start, |calculated, progress| {
             progress.add_replan();
             calculated
         })
@@ -431,6 +438,9 @@ async fn a_failure_of_each_stage_is_stored_without_results(pool: PgPool) -> Test
         assert_eq!(stored.record.status, RunStatus::Failed);
         let message = stored.record.error_message.ok_or("no message")?;
         assert!(message.contains(expected), "{message}");
+        // Only a run that has read its start data knows that there are no warnings.
+        let read = !expected.contains("open work orders");
+        assert_eq!(stored.record.warnings, read.then(Vec::new));
         assert_eq!(result_rows(&pool).await?, (0, 0));
     }
     Ok(())
@@ -454,21 +464,50 @@ async fn a_program_error_in_the_calculation_ends_the_run(pool: PgPool) -> TestRe
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn a_program_error_in_the_start_data_ends_the_run(pool: PgPool) -> TestResult {
+    let run = admit(&pool, &new_run()).await?;
+    let id = run.run_id();
+    let start = async move {
+        assert!(id.is_nil(), "no route\nfor the pump");
+        started().await
+    };
+    // As in the API, a task runs it.
+    let work = tokio::spawn(execute(run, start, |(), _: &Progress| {
+        Err("not reached".into())
+    }));
+    let error = work.await?.expect_err("program error");
+    assert!(error.is_run_failed(), "{error}");
+    let record = read_run(&pool, id).await?.record;
+    assert_eq!(record.status, RunStatus::Failed);
+    assert_eq!(record.warnings, None);
+    assert_eq!(
+        record.error_message.as_deref(),
+        Some("the calculation stopped with a program error: no route for the pump")
+    );
+    // The lock is free at once.
+    let _next = admit(&pool, &new_run()).await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn a_lost_lock_stops_the_calculation(pool: PgPool) -> TestResult {
     let answer = result(keys(&pool).await?);
     let run = admit(&pool, &new_run()).await?;
     let id = run.run_id();
     let (stopped, saw_stop) = mpsc::channel();
+    let (begin, begun) = tokio::sync::oneshot::channel();
     let work = tokio::spawn(execute_every(
         TICK,
         run,
         started(),
         move |(), progress: &Progress| {
+            let _ = begin.send(());
             wait_for_stop(progress);
             stopped.send(()).map_err(|error| error.to_string())?;
             Ok(answer)
         },
     ));
+    begun.await?;
     end_lock_session(&pool).await?;
     let error = work.await?.expect_err("lost run");
     assert!(error.is_run_lost(), "{error}");

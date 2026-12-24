@@ -18,9 +18,8 @@ use mrp_core::{CompactPlanningResult, ExtKey, OrderType};
 use rust_decimal::Decimal;
 use sim_core::planner::Stage;
 use sim_core::runner::{self, RunWatch, TrialId};
-use sim_core::settings::RunSettings;
 use sqlx::PgPool;
-use wamn_sim::{Simulation, start_data};
+use wamn_sim::{complete_settings, parse_settings, start_data};
 
 #[derive(Parser)]
 struct Cli {
@@ -195,11 +194,11 @@ fn peak_memory() -> Option<String> {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let text = std::fs::read_to_string(&cli.input).context("Could not read the settings")?;
-    let settings: RunSettings = serde_json::from_str(&text)?;
+    let settings = parse_settings(&serde_json::from_str(&text)?)?;
     let pool = PgPool::connect(&cli.database_url).await?;
     let begin = Instant::now();
-    let simulation = Simulation::prepare(&pool, settings).await?;
-    let data = start_data(&pool, &simulation).await?;
+    let settings = complete_settings(&pool, settings).await?;
+    let data = start_data(&pool, &settings).await?;
     pool.close().await;
     println!("Start data   {:.1} s", begin.elapsed().as_secs_f64());
     println!("Peak memory  {}", peak_memory().unwrap_or_default());

@@ -59,6 +59,9 @@ pub(super) async fn read(
             .map(|v| uuid::Uuid::parse_str(v.as_str().unwrap_or_default()))
             .transpose()
             .map_err(|_| invalid("run"))?;
+        if requested.is_none() && !tables.published {
+            return Err(invalid("run"));
+        }
         let run = tables.run(&mut tx, requested).await?;
         args.add(run).map_err(Error::from_source)?;
         filters.push(tables.run_filter(table));

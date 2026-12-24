@@ -14,6 +14,7 @@ use rust_decimal::Decimal;
 use sim_core::settings::RunSettings;
 use sqlx::PgPool;
 use uuid::Uuid;
+use wamn_sim::{CompleteSettings, SimulationSettings, complete_settings};
 
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -275,6 +276,11 @@ pub fn settings(days: u32, policies: &[&str]) -> RunSettings {
         policy.display_horizon_days = DISPLAY;
     }
     settings
+}
+
+/// Replaces every omitted value of the settings, as the start of a run does.
+pub async fn prepare(pool: &PgPool, run: RunSettings) -> Result<CompleteSettings, wamn_sim::Error> {
+    complete_settings(pool, SimulationSettings { note: None, run }).await
 }
 
 /// Returns the later midnight of a date in the planning time zone.

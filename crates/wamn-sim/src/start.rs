@@ -9,10 +9,10 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use chrono::{DateTime, Days, NaiveDate, Utc};
-use cost_core::{CostInput, StandardCosts, standard_costs};
+use cost_core::{CostErrors, CostFaultCode, CostInput, StandardCosts, standard_costs};
 use mrp_core::{
     DemandRef, ExtKey, NodeKey, PlanError, PlanningSnapshot, PoolNodeKey, SourceType, SupplyType,
-    horizon,
+    catalog_faults, graph, horizon,
 };
 use rust_decimal::Decimal;
 use sched_core::{ResourceSelector, SchedTime, StaticSchedule};
@@ -29,11 +29,8 @@ use wamn_mrp::extract::{cost_input, cost_snapshot};
 use wamn_mrp::{ExtractOptions, extract_on};
 use wamn_sched::static_on;
 
-use crate::error::{self, StartFault};
-use crate::{Error, simulation::Simulation};
+use crate::{CompleteSettings, DataProblem, DataProblemCode, Error, error, problems, processors};
 
-/// Names in one message.
-const NAME_LIMIT: usize = 10;
 /// Days after the run in which every site must have a working day.
 const CLOSED_DAYS: u32 = 366;
 /// Longest time after the run that the calendars cover.
@@ -55,17 +52,17 @@ const STATIONS: &str =
 ///
 /// # Errors
 ///
-/// Returns [invalid start data](Error::is_invalid_start) with
-/// [every fault](Error::start_faults) for orders and stock that the
-/// simulation does not support, for missing costs, for unclear routes and for
+/// Returns [unsupported data](Error::is_unsupported_data) with
+/// [every problem](Error::data_problems) for orders and stock that the
+/// simulation does not support, for missing costs, for missing sources and for
 /// work centers without an open station.
 /// Other invalid catalog data gives the error of MRP or of the scheduler.
-/// Also fails if the planning time zone changed since the preparation.
-pub async fn start_data(pool: &PgPool, simulation: &Simulation) -> Result<StartData, Error> {
+/// Also fails if the planning time zone is not the one of the settings.
+pub async fn start_data(pool: &PgPool, settings: &CompleteSettings) -> Result<StartData, Error> {
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
-    let data = read(&mut tx, simulation).await?;
+    let data = read(&mut tx, settings).await?;
     tx.commit().await?;
     Ok(data)
 }
@@ -120,21 +117,25 @@ struct Long {
     snapshot: PlanningSnapshot,
     horizons: BTreeMap<NaiveDate, NaiveDate>,
     warnings: Vec<String>,
-    /// Reason why MRP refuses the first plan. Another fault can explain it better.
-    refused: Option<PlanError>,
+    /// Items without a valid source, with the date of the first such plan and
+    /// a text about the nearest sources.
+    uncovered: BTreeMap<NodeKey, (NaiveDate, String)>,
+    /// First plan that MRP refuses for another reason. A data problem can explain it better.
+    refused: Option<(NaiveDate, PlanError)>,
 }
 
-async fn read(db: &mut PgConnection, simulation: &Simulation) -> Result<StartData, Error> {
-    let settings = simulation.settings();
+async fn read(db: &mut PgConnection, complete: &CompleteSettings) -> Result<StartData, Error> {
+    let settings = &complete.run;
+    settings.validate(processors())?;
     let timezone: String =
         sqlx::query_scalar("SELECT timezone FROM system_setting WHERE singleton_key")
             .fetch_one(&mut *db)
             .await?;
-    if timezone != simulation.timezone() {
-        return Err(error::timezone_changed(simulation.timezone(), &timezone));
+    if timezone != complete.timezone {
+        return Err(error::timezone_changed(&complete.timezone, &timezone));
     }
     let start_at = midnight(db, &timezone, settings.start_date).await?;
-    let mut faults = operational_faults(db, start_at).await?;
+    let mut problems = problems::counted(db, settings.start_date, &timezone).await?;
 
     let mut groups: Vec<Group> = Vec::new();
     let mut group_of = Vec::with_capacity(settings.policies.len());
@@ -156,14 +157,13 @@ async fn read(db: &mut PgConnection, simulation: &Simulation) -> Result<StartDat
         match read_long(db, group, start_at).await {
             Ok(long) => longs.push(long),
             // An open order can be the reason of this error, so name all of them.
-            Err(_) if !faults.is_empty() => return Err(error::invalid_start(faults)),
+            Err(_) if !problems.is_empty() => return Err(error::unsupported_data(problems)),
             Err(error) => return Err(error),
         }
     }
-    let Some(first) = longs.first() else {
-        return Err(error::no_policy());
-    };
-    faults.extend(snapshot_faults(&first.snapshot));
+    assert!(!longs.is_empty(), "valid settings have a policy");
+    let first = &longs[0];
+    problems.extend(undated_purchases(db, &first.snapshot).await?);
 
     let last = longs.iter().map(|long| long.snapshot.calc_horizon_date);
     let last = last.max().unwrap_or(settings.start_date);
@@ -174,29 +174,23 @@ async fn read(db: &mut PgConnection, simulation: &Simulation) -> Result<StartDat
         (costed, costs, standard)
     })
     .await?;
-    for long in &longs {
-        faults.extend(revision_faults(db, long, &costs.names).await?);
-    }
     let revisions = made_revisions(&longs);
-    faults.extend(route_faults(db, &revisions).await?);
-    faults.extend(missing_stations(db, &revisions).await?);
-    let standard = match standard {
-        Ok(standard) => standard,
-        Err(errors) => {
-            let texts = errors.faults().iter();
-            faults.extend(texts.map(|fault| StartFault::new("cost", 1, fault.message.clone())));
-            faults.dedup();
-            return Err(error::invalid_start(faults));
-        }
-    };
-    faults.extend(value_faults(&first.snapshot, &standard, &costs));
-    let margin = margin_days(&first.snapshot);
-    faults.dedup();
-    if !faults.is_empty() {
-        return Err(error::invalid_start(faults));
+    problems.extend(missing_sources(&longs, &costs.names));
+    if let Err(errors) = &standard {
+        problems.extend(revision_problem(db, errors, (settings.start_date, last)).await?);
     }
-    if let Some(error) = longs.iter_mut().find_map(|long| long.refused.take()) {
-        return Err(SimError::from(error).into());
+    problems.extend(missing_stations(db, &revisions).await?);
+    match &standard {
+        Ok(standard) => problems.extend(items_without_cost(&first.snapshot, standard, &costs)),
+        Err(errors) => problems.extend(cost_problem(errors)),
+    }
+    let margin = margin_days(&first.snapshot);
+    if !problems.is_empty() {
+        return Err(error::unsupported_data(problems));
+    }
+    let standard = standard.map_err(wamn_mrp::Error::from)?;
+    if let Some((day, error)) = longs.iter_mut().find_map(|long| long.refused.take()) {
+        return Err(error::plan_refused(day, error));
     }
 
     let end = settings.end_date().unwrap_or(settings.start_date);
@@ -205,8 +199,8 @@ async fn read(db: &mut PgConnection, simulation: &Simulation) -> Result<StartDat
     let end = end.ok_or_else(|| error::out_of_range("the last date of the simulation"))?;
     let end_at = midnight(db, &timezone, end).await?;
     let schedule = static_on(db, start_at, end_at, &revisions).await?;
-    if let Some(fault) = closed_stations(db, &schedule).await? {
-        return Err(error::invalid_start(vec![fault]));
+    if let Some(problem) = closed_stations(db, &schedule).await? {
+        return Err(error::unsupported_data(vec![problem]));
     }
     let clock = clock(db, &timezone, settings.start_date, start_at, &schedule).await?;
     let stations = stations(db, &schedule).await?;
@@ -350,26 +344,109 @@ async fn read_long(
             options.read_through = Some(needed);
             continue;
         }
-        // The first plan checks the complete data with its own dates.
-        let through = snapshot.snapshot.calc_horizon_date;
-        if let (Some((day, shown)), Some(end)) = (days.first(), horizons.first()) {
-            let data = &mut snapshot.snapshot;
-            (data.snapshot_date, data.display_horizon_date) = (*day, *shown);
-            data.calc_horizon_date = *end;
-        }
-        let (snapshot, refused) = blocking(move || {
-            let refused = mrp_core::validate(&snapshot.snapshot).err();
-            snapshot.snapshot.calc_horizon_date = through;
-            (snapshot, refused)
-        })
-        .await?;
-        return Ok(Long {
+        let warnings = std::mem::take(&mut snapshot.warnings);
+        let mut long = Long {
             snapshot: snapshot.snapshot,
             horizons: days.iter().map(|(day, _)| *day).zip(horizons).collect(),
-            warnings: snapshot.warnings,
-            refused,
-        });
+            warnings,
+            uncovered: BTreeMap::new(),
+            refused: None,
+        };
+        let days = days.clone();
+        return blocking(move || {
+            check_plans(&mut long, &days);
+            long
+        })
+        .await;
     }
+}
+
+/// Validates the data with the dates of every plan, as each plan does.
+///
+/// An item can lose its last source during the run, or have no source between
+/// two others. Only the valid sources differ between two plans, so plans with
+/// the same sources need one check. The snapshot then has the dates of the
+/// first plan and still covers the complete range.
+fn check_plans(long: &mut Long, days: &[(NaiveDate, NaiveDate)]) {
+    let data = &mut long.snapshot;
+    let through = data.calc_horizon_date;
+    let sources = data.sources.iter().enumerate();
+    let dated: Vec<usize> = sources
+        .filter(|(_, row)| row.effective_date.is_some() || row.expiration_date.is_some())
+        .map(|(place, _)| place)
+        .collect();
+    let mut checked = BTreeSet::new();
+    let mut uncovered = BTreeMap::new();
+    for (day, shown) in days {
+        (data.snapshot_date, data.display_horizon_date) = (*day, *shown);
+        data.calc_horizon_date = long.horizons[day];
+        let valid = dated.iter().copied();
+        let valid = valid.filter(|place| graph::intersects_horizon(&data.sources[*place], data));
+        if !checked.insert(valid.collect::<Vec<_>>()) {
+            continue;
+        }
+        let Err(error) = mrp_core::validate(data) else {
+            continue;
+        };
+        for fault in catalog_faults(data).unwrap_or_default() {
+            // A fault with a record belongs to an existing source.
+            if fault.record.is_none() && fault.error.is_missing_route() {
+                uncovered.entry(fault.node).or_insert(*day);
+            }
+        }
+        let known = error
+            .node()
+            .is_some_and(|node| uncovered.contains_key(node));
+        if !(known && error.is_missing_route()) {
+            long.refused.get_or_insert((*day, error));
+        }
+    }
+    if let Some((day, shown)) = days.first() {
+        (data.snapshot_date, data.display_horizon_date) = (*day, *shown);
+    }
+    data.calc_horizon_date = through;
+    long.uncovered = nearest_sources(data, uncovered);
+}
+
+/// Describes the last source before and the first one after a plan without a source.
+fn nearest_sources(
+    snapshot: &PlanningSnapshot,
+    uncovered: BTreeMap<NodeKey, NaiveDate>,
+) -> BTreeMap<NodeKey, (NaiveDate, String)> {
+    let policies = snapshot.policies.iter().filter(|policy| policy.phantom);
+    let phantoms: BTreeSet<_> = policies
+        .map(|policy| (&policy.item_id, &policy.site_location_id))
+        .collect();
+    let mut sources = BTreeMap::<_, Vec<_>>::new();
+    for source in snapshot.sources.iter().filter(|source| source.active) {
+        let key = (&source.item_id, &source.site_location_id);
+        // Only a BOM can replace a phantom.
+        if source.source_type == SourceType::Make || !phantoms.contains(&key) {
+            sources.entry(key).or_default().push(source);
+        }
+    }
+    let describe = |node: &NodeKey, day: NaiveDate| {
+        let key = (&node.item_id, &node.site_location_id);
+        let rows = sources.get(&key).map(Vec::as_slice).unwrap_or_default();
+        let ends = rows.iter().filter_map(|source| source.expiration_date);
+        let starts = rows.iter().filter_map(|source| source.effective_date);
+        let last = ends.filter(|end| *end < day).max();
+        match (last, starts.filter(|start| *start > day).min()) {
+            (None, None) if phantoms.contains(&key) => "no make source".into(),
+            (None, None) => "no source".into(),
+            (Some(last), None) => format!("last source ends on {last}"),
+            (None, Some(next)) => format!("first source starts on {next}"),
+            (Some(last), Some(next)) => {
+                format!("source ends on {last}, next source starts on {next}")
+            }
+        }
+    };
+    let rows = uncovered.into_iter();
+    rows.map(|(node, day)| {
+        let text = describe(&node, day);
+        (node, (day, text))
+    })
+    .collect()
 }
 
 /// Calculates the horizon of every day, on all processors.
@@ -403,109 +480,70 @@ fn calculate(
 
 // ---- Checks ----
 
-fn names(names: impl IntoIterator<Item = String>) -> (u64, String) {
-    let all: BTreeSet<_> = names.into_iter().collect();
-    let shown: Vec<_> = all.iter().take(NAME_LIMIT).map(String::as_str).collect();
-    let mut text = shown.join(", ");
-    if all.len() > NAME_LIMIT {
-        text += &format!(" and {} more", all.len() - NAME_LIMIT);
-    }
-    (u64::try_from(all.len()).unwrap_or(u64::MAX), text)
-}
-
-/// Counts the orders that a simulation cannot take over.
-async fn operational_faults(
+/// Finds open purchases that never arrive in the simulation.
+async fn undated_purchases(
     db: &mut PgConnection,
-    start_at: DateTime<Utc>,
-) -> Result<Vec<StartFault>, Error> {
-    let counts: (i64, i64, i64, i64, i64) = sqlx::query_as(concat!(
-        "WITH reservations AS (",
-        include_str!("../../wamn-mrp/src/extract/active_allocation_lines.sql"),
-        ")
-         SELECT (SELECT count(*) FROM work_order w JOIN work_order_status s ON s.id = w.status_id
-                 WHERE s.open),
-                (SELECT count(*) FROM mrp_firm_planned_order WHERE status = 'firmed'),
-                (SELECT count(*) FROM transfer_order_line l
-                 JOIN transfer_order h ON h.id = l.transfer_order_id
-                 JOIN transfer_order_status hs ON hs.id = h.status_id
-                 JOIN transfer_order_line_status ls ON ls.id = l.status_id
-                 WHERE hs.open AND ls.open
-                   AND (l.quantity > l.fulfilled_quantity OR l.fulfilled_quantity > l.received_quantity)),
-                (SELECT count(*) FROM reservations),
-                (SELECT count(*) FROM sched_setup_matrix)"
-    ))
-    .bind(start_at)
-    .fetch_one(db)
-    .await?;
-    let (work, firm, transfers, reservations, setups) = counts;
-    let rows = [
-        ("open work orders", work),
-        ("firm planned orders", firm),
-        ("open transfer order lines", transfers),
-        ("active reservations", reservations),
-        ("setup times that depend on the order of the work", setups),
-    ];
-    Ok(rows
-        .into_iter()
-        .filter_map(|(subject, count)| {
-            let count = u64::try_from(count).ok().filter(|count| *count > 0)?;
-            let text = format!("The database has {count} {subject}. The simulation needs none.");
-            Some(StartFault::new(subject, count, text))
-        })
-        .collect())
-}
-
-/// Finds stock and purchases that the loop cannot treat.
-fn snapshot_faults(snapshot: &PlanningSnapshot) -> Vec<StartFault> {
-    let mut faults = Vec::new();
-    let lots: BTreeSet<_> = snapshot
-        .opening_stock
-        .iter()
-        .flat_map(|row| row.expiring.keys())
-        .collect();
-    if !lots.is_empty() {
-        let (count, text) = names(lots.into_iter().map(|id| id.0.clone()));
-        let text = format!(
-            "{count} lots of usable stock have an expiration date: {text}. The simulation needs none."
-        );
-        faults.push(StartFault::new(
-            "stock with an expiration date",
-            count,
-            text,
-        ));
-    }
+    snapshot: &PlanningSnapshot,
+) -> Result<Option<DataProblem>, Error> {
     let start = snapshot.snapshot_date;
-    let late = snapshot.supplies.iter().filter(|row| {
+    let purchases = snapshot.supplies.iter().filter(|row| {
         matches!(
             row.supply_type,
             SupplyType::PurchaseOrderLine | SupplyType::PurchaseOrderLineRelease
         ) && row.fixed_receipt_date.is_none_or(|date| date < start)
     });
-    let (count, text) = names(late.map(|row| {
-        let date = row.fixed_receipt_date;
-        let date = date.map_or_else(|| "no date".to_owned(), |date| date.to_string());
-        let key = row.durable_key.trim_start_matches("order:");
-        format!("{key} ({date})")
-    }));
-    if count > 0 {
-        let text = format!(
-            "{count} open purchases have no receipt date from {start} on: {text}. They never arrive."
-        );
-        faults.push(StartFault::new(
-            "open purchases without a usable date",
-            count,
-            text,
-        ));
+    let dates: BTreeMap<Uuid, Option<NaiveDate>> = purchases
+        .filter_map(|row| Some((Uuid::try_parse(&row.id.0).ok()?, row.fixed_receipt_date)))
+        .collect();
+    let ids: Vec<_> = dates.keys().copied().collect();
+    let numbers: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, number FROM purchase_order_line WHERE id = ANY($1)
+         UNION ALL SELECT id, number FROM purchase_order_line_release WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await?;
+    let names = numbers.into_iter().map(|(id, number)| match dates[&id] {
+        Some(date) => format!("{number} ({date})"),
+        None => format!("{number} (no date)"),
+    });
+    let one = format!("open purchase has no receipt date from {start} on and never arrives");
+    let several = format!("open purchases have no receipt date from {start} on and never arrive");
+    let texts = (&*one, &*several);
+    Ok(DataProblem::named(
+        DataProblemCode::UndatedPurchases,
+        names,
+        texts,
+    ))
+}
+
+/// Names the items that MRP plans, but without a valid source for one of the plans.
+///
+/// Such a plan fails, also if nobody needs the item.
+fn missing_sources(longs: &[Long], names: &cost_core::Names) -> Option<DataProblem> {
+    let mut found = BTreeMap::new();
+    for (node, plan) in longs.iter().flat_map(|long| &long.uncovered) {
+        let first = found.entry(node).or_insert(plan);
+        *first = plan.min(*first);
     }
-    faults
+    let rows = found.into_iter().map(|(node, (day, dates))| {
+        let item = number(&names.items, &node.item_id);
+        let site = number(&names.sites, &node.site_location_id);
+        format!("{item} at {site} (plan of {day}, {dates})")
+    });
+    let texts = (
+        "item has no valid source for a plan of the run",
+        "items have no valid source for a plan of the run",
+    );
+    DataProblem::named(DataProblemCode::MissingSource, rows, texts)
 }
 
 /// Finds stock and purchases without a standard cost.
-fn value_faults(
+fn items_without_cost(
     snapshot: &PlanningSnapshot,
     standard: &StandardCosts,
     costs: &CostInput,
-) -> Option<StartFault> {
+) -> Option<DataProblem> {
     let stock = snapshot.opening_stock.iter().map(|row| &row.node);
     let orders = snapshot.supplies.iter().map(|row| &row.node);
     let missing = stock.chain(orders).filter(|node| {
@@ -515,13 +553,12 @@ fn value_faults(
         };
         !standard.preferred.contains_key(&node)
     });
-    let (count, text) = names(missing.map(|node| place(&costs.names, node)));
-    (count > 0).then(|| {
-        let text = format!(
-            "{count} items in stock or on order have no source, so they have no standard cost: {text}."
-        );
-        StartFault::new("stock without a cost", count, text)
-    })
+    let texts = (
+        "item in stock or on order has no source and so no standard cost",
+        "items in stock or on order have no source and so no standard cost",
+    );
+    let names = missing.map(|node| place(&costs.names, node));
+    DataProblem::named(DataProblemCode::StockWithoutCost, names, texts)
 }
 
 fn number<'a>(names: &'a BTreeMap<ExtKey, cost_core::Name>, id: &'a ExtKey) -> &'a str {
@@ -534,64 +571,57 @@ fn place(names: &cost_core::Names, node: &PoolNodeKey) -> String {
     format!("{item} at {site}")
 }
 
-/// Finds make sources that have no single BOM revision for the whole range.
-async fn revision_faults(
+/// Repeats the problems of the standard cost, except those of [revision_problem].
+fn cost_problem(errors: &CostErrors) -> Option<DataProblem> {
+    let faults = errors.faults().iter();
+    let faults = faults.filter(|fault| fault.code != CostFaultCode::MissingRevision);
+    let shown = faults.clone().take(problems::SHOWN);
+    let sentences: Vec<_> = shown.map(|fault| fault.message.clone()).collect();
+    DataProblem::sentences(DataProblemCode::Cost, faults.count(), &sentences)
+}
+
+/// Names the known revisions of each make source without a single BOM revision.
+///
+/// The standard cost covers all sources and all days of the run, so it already
+/// found these sources.
+async fn revision_problem(
     db: &mut PgConnection,
-    long: &Long,
-    names: &cost_core::Names,
-) -> Result<Vec<StartFault>, Error> {
-    let data = &long.snapshot;
-    let (start, end) = (data.snapshot_date, data.calc_horizon_date);
-    let mut faults = Vec::new();
-    for source in &data.sources {
-        if source.source_type != SourceType::Make
-            || source.bom_revision_id.is_some()
-            || !horizon::enters(source, start, end)
-        {
+    errors: &CostErrors,
+    (start, end): (NaiveDate, NaiveDate),
+) -> Result<Option<DataProblem>, Error> {
+    let faults = errors.faults().iter();
+    let faults = faults.filter(|fault| fault.code == CostFaultCode::MissingRevision);
+    let mut sentences = Vec::new();
+    for fault in faults.clone().take(problems::SHOWN) {
+        let (Some(source), Some(item), Some(site)) =
+            (&fault.item_source_id, &fault.item, &fault.site)
+        else {
             continue;
-        }
+        };
         let revisions: Vec<String> = sqlx::query_scalar(
             "SELECT r.number FROM item_source s
              JOIN bom_revision r ON r.bom_id = s.bom_id AND r.site_location_id = s.site_location_id
               AND (s.bom_revision_id IS NULL OR r.id = s.bom_revision_id)
              WHERE s.id = $1::text::uuid ORDER BY r.number",
         )
-        .bind(&source.id.0)
+        .bind(&source.0)
         .fetch_all(&mut *db)
         .await?;
-        let known = if revisions.is_empty() {
-            "It has none.".to_owned()
-        } else {
-            format!("Its revisions are {}.", revisions.join(", "))
+        let known = match &revisions[..] {
+            [] => "It has none.".to_owned(),
+            [one] => format!("Its only revision is {one}."),
+            all => format!("Its revisions are {}.", all.join(", ")),
         };
-        let text = format!(
-            "Item {} at site {} needs one active BOM revision that is valid from {start} to {end}. {known}",
-            number(&names.items, &source.item_id),
-            number(&names.sites, &source.site_location_id),
-        );
-        faults.push(StartFault::new("BOM revision", 1, text));
+        sentences.push(format!(
+            "Item {} at site {} needs exactly one active BOM revision that is valid from {start} to {end}. {known}",
+            item.item, site.site,
+        ));
     }
-    Ok(faults)
-}
-
-/// Finds revisions without an active operation.
-async fn route_faults(
-    db: &mut PgConnection,
-    revisions: &[Uuid],
-) -> Result<Option<StartFault>, Error> {
-    let missing: Vec<String> = sqlx::query_scalar(
-        "SELECT r.number FROM bom_revision r WHERE r.id = ANY($1) AND NOT EXISTS (
-             SELECT FROM bom_operation o JOIN bom_operation_status s ON s.id = o.status_id
-             WHERE o.bom_revision_id = r.id AND s.code = 'active')",
-    )
-    .bind(revisions)
-    .fetch_all(db)
-    .await?;
-    let (count, text) = names(missing);
-    Ok((count > 0).then(|| {
-        let text = format!("{count} BOM revisions have no active operation: {text}.");
-        StartFault::new("BOM revisions without an operation", count, text)
-    }))
+    Ok(DataProblem::sentences(
+        DataProblemCode::BomRevision,
+        faults.count(),
+        &sentences,
+    ))
 }
 
 /// Finds work centers without an active station.
@@ -601,7 +631,7 @@ async fn route_faults(
 async fn missing_stations(
     db: &mut PgConnection,
     revisions: &[Uuid],
-) -> Result<Option<StartFault>, Error> {
+) -> Result<Option<DataProblem>, Error> {
     let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH station AS ({STATIONS})
          SELECT c.number, min(o.number) FROM bom_operation o
@@ -616,14 +646,14 @@ async fn missing_stations(
     .bind(revisions)
     .fetch_all(db)
     .await?;
-    Ok(station_fault(rows))
+    Ok(station_problem(rows))
 }
 
 /// Finds work centers whose stations have no open time in the whole schedule.
 async fn closed_stations(
     db: &mut PgConnection,
     schedule: &StaticSchedule,
-) -> Result<Option<StartFault>, Error> {
+) -> Result<Option<DataProblem>, Error> {
     let open: BTreeSet<_> = schedule
         .calendars
         .iter()
@@ -662,19 +692,18 @@ async fn closed_stations(
     .bind(closed)
     .fetch_all(db)
     .await?;
-    Ok(station_fault(rows))
+    Ok(station_problem(rows))
 }
 
 /// Names each work center with one of its operations.
-fn station_fault(rows: Vec<(String, String)>) -> Option<StartFault> {
+fn station_problem(rows: Vec<(String, String)>) -> Option<DataProblem> {
     let rows = rows.into_iter();
-    let (count, text) = names(rows.map(|(center, step)| format!("{center} (operation {step})")));
-    (count > 0).then(|| {
-        let text = format!(
-            "{count} work centers have no active station with open time: {text}. Nothing can be made there."
-        );
-        StartFault::new("work centers without an open station", count, text)
-    })
+    let names = rows.map(|(center, step)| format!("{center} (operation {step})"));
+    let texts = (
+        "work center has no active station with open time, so nobody can work there",
+        "work centers have no active station with open time, so nobody can work there",
+    );
+    DataProblem::named(DataProblemCode::ClosedWorkCenters, names, texts)
 }
 
 // ---- Parts of the factory ----

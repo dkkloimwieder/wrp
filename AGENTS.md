@@ -157,6 +157,7 @@ The specification lives in `docs/plan/`.
 `wamn_mrp_v2_3.md` defines the engine, the `wamn_mrp` tables, and the regression table.
 `wamn_schema_v0_101.md` defines the base catalog and the operational tables that the engine reads.
 `wamn_sched_v0_8.md` defines production scheduling and the scheduling tables.
+`wamn_sim_v0_1.md` defines the factory simulation, its formulas and its limits.
 
 The MRP engine has three stages with a strict boundary.
 
@@ -181,9 +182,13 @@ The repository separates planning, database access, and migrations.
   If a migration changes a table, rebuild `docs/openapi.json` with the `make_openapi` example.
   To make a catalog record editable, add it to `src/import/records.rs` and rebuild the document.
   `extract::catalog_faults` in `wamn-mrp` and `wamn-sched` collects the errors that refuse such an edit. Reuse the rules of a run there.
-- `crates/cost-core/`, `crates/sim-core/` and `crates/wamn-sim/` are for standard costs and the factory simulation. The first two have no database.
+- `crates/cost-core/` calculates standard costs and `crates/sim-core/` runs the factory simulation. Both have no database.
+- `crates/wamn-sim/` reads the start data, controls a simulation run, stores its results and provides the `wamn-sim` command.
+  Add a new simulation setting to `sim-core/src/settings.rs`, to the field list in `wamn-sim/src/settings.rs` and to the OpenAPI example.
 - `crates/wamn-sim/src/start.rs` reads and checks the start data of a simulation. `crates/sim-core/src/planner.rs` gives both planners the state of the simulated factory.
   Do not repeat a rule of `wamn-mrp` or `wamn-sched` there. Move such a rule to `mrp-core` or `sched-core`. The `row_23` and `row_24` tests compare both paths.
+  `crates/wamn-sim/src/problems.rs` has the texts for data that prevents a run. Keep each message on one line, because the API shows only the first line of `error_message`.
+  `crates/wamn-sim/src/message.rs` replaces IDs by business numbers in the message of a failed run. If an error can name another table, add the table there.
 - `migrations/0001_wamn_base_standin.sql` creates the base catalog stand-ins and lookup rows for MRP, the shift calendars, `work_center_shift_calendar` and `system_setting`.
 - `migrations/0002_wamn_mrp.sql` creates the MRP tables and protects the output of finished runs.
 - `migrations/0003_sched_base_standin.sql` adds the base catalog stand-ins for employees, equipment and production executions.
@@ -198,6 +203,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0012_combine_days_setting.sql` adds `combine_days` to `system_setting` and `mrp_run`.
 - `migrations/0013_cost.sql` adds unit costs, hourly rates, normal lots and the calculated table `item_standard_cost`. Only `calculate_standard_costs` writes that table.
 - `migrations/0014_simulation.sql` creates `sim_run`, `sim_result` and `sim_item_cost` for the runs and results of the factory simulation.
+- `migrations/0015_simulation_warnings.sql` adds `warnings` to `sim_run`.
 
 ### Scheduling milestone 3
 

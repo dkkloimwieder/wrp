@@ -1,0 +1,54 @@
+{
+  "note": "The numbers are invented. Random events with 20 trials for each policy.",
+  "start_date": "2026-01-05",
+  "warm_up_days": 180,
+  "days": 120,
+  "trials": 20,
+  "seed": 1,
+  "policies": [
+    {
+      "name": "base",
+      "replan_days": 1,
+      "display_horizon_days": 180,
+      "combine_days": 7,
+      "plan_capacity": true,
+      "capacity_limit_pct": "90",
+      "capacity_buffer_days": 0,
+      "max_days_early": 0,
+      "material_scope": "operation",
+      "priority_policy": "due_date",
+      "forecast_scenario": "baseline"
+    },
+    {
+      "name": "combine 30 days",
+      "replan_days": 1,
+      "display_horizon_days": 180,
+      "combine_days": 30,
+      "plan_capacity": true,
+      "capacity_limit_pct": "90",
+      "capacity_buffer_days": 0,
+      "max_days_early": 0,
+      "material_scope": "operation",
+      "priority_policy": "due_date",
+      "forecast_scenario": "baseline"
+    }
+  ],
+  "events": {
+    "station_stops": {
+      "mean_open_hours": "200",
+      "repair_hours": {"low": "1", "likely": "4", "high": "24"}
+    },
+    "run_time_factor": {"low": "0.90", "likely": "1.00", "high": "1.25"},
+    "setup_time_factor": {"low": "0.80", "likely": "1.00", "high": "1.50"},
+    "late_purchases": {
+      "percent": "20",
+      "days": {"low": "1", "likely": "3", "high": "15"}
+    },
+    "late_transfers": {
+      "percent": "10",
+      "days": {"low": "1", "likely": "1", "high": "5"}
+    },
+    "part_use_factor": {"low": "1.00", "likely": "1.01", "high": "1.05"},
+    "assembly_scrap_pct": {"low": "0", "likely": "2", "high": "13"}
+  }
+}

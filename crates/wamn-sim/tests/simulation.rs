@@ -4,17 +4,21 @@
 mod factory;
 
 use factory::mrp::allocation::{Demand, Supply};
-use factory::{Factory, TestResult, decimal, settings};
+use factory::{Factory, TestResult, decimal, prepare, settings};
 use mrp_core::fixture::day;
 use mrp_core::{DemandRef, ExtKey};
 use rust_decimal::Decimal;
-use serde_json::{Value, json};
+use serde_json::json;
 use sim_core::runner::{NoRunWatch, run};
 use sim_core::settings::{
     CombineDays, EventRange, Events, LateEvents, RunSettings, StationStopEvents,
 };
 use sqlx::PgPool;
-use wamn_sim::{Error, RunStatus, Simulation, admit, read_run, simulate, start_data};
+use uuid::Uuid;
+use wamn_sim::{
+    DataProblemCode, Error, NewRun, RunRecord, RunStatus, SimulationSettings, StartedRun, admit,
+    execute, read_run, start_data, start_run,
+};
 
 fn range(low: &str, likely: &str, high: &str) -> EventRange {
     EventRange {
@@ -43,6 +47,19 @@ fn events() -> Events {
     }
 }
 
+async fn begin(pool: &PgPool, run: RunSettings) -> Result<StartedRun, Error> {
+    start_run(pool, SimulationSettings { note: None, run }).await
+}
+
+/// Runs a complete simulation and returns its ID and its warnings.
+async fn simulate(pool: &PgPool, run: RunSettings) -> Result<(Uuid, Vec<String>), Error> {
+    let run = begin(pool, run).await?;
+    let id = run.run_id();
+    let mut warnings = Vec::new();
+    run.complete(|found| warnings = found.to_vec()).await?;
+    Ok((id, warnings))
+}
+
 /// Two policies with a warm-up of three days.
 fn two_policies() -> RunSettings {
     let mut settings = settings(27, &["base", "combine 20"]);
@@ -66,15 +83,15 @@ async fn one_call_runs_and_stores_a_complete_simulation(pool: PgPool) -> TestRes
         .await?;
     let mut settings = two_policies();
     settings.policies[1].replan_days = 2;
-    let done = simulate(&pool, settings.clone()).await?;
-    let [warning] = &done.warnings[..] else {
-        return Err(format!("one warning, got {:?}", done.warnings).into());
+    let (id, warnings) = simulate(&pool, settings.clone()).await?;
+    let [warning] = &warnings[..] else {
+        return Err(format!("one warning, got {warnings:?}").into());
     };
     assert!(warning.starts_with("Last source for item"), "{warning}");
     assert!(warning.contains(&f.wire.to_string()), "{warning}");
-    let id = done.run_id;
     let stored = read_run(&pool, id).await?;
     let record = &stored.record;
+    assert_eq!(record.warnings.as_ref(), Some(&warnings));
     assert_eq!(record.status, RunStatus::Completed);
     assert_eq!((record.trials_done, record.trials_total), (4, 4));
     assert_eq!((record.replans_done, record.replans_total), (90, 90));
@@ -113,12 +130,9 @@ async fn one_call_runs_and_stores_a_complete_simulation(pool: PgPool) -> TestRes
 
     // A second run with another number of threads gives the same rows.
     settings.threads = Some(1);
-    let again = simulate(&pool, settings).await?;
-    assert_eq!(again.warnings, done.warnings);
-    let again = read_run(&pool, again.run_id)
-        .await?
-        .policies
-        .ok_or("no results")?;
+    let (again, found) = simulate(&pool, settings).await?;
+    assert_eq!(found, warnings);
+    let again = read_run(&pool, again).await?.policies.ok_or("no results")?;
     assert_eq!(again, policies);
     Ok(())
 }
@@ -131,8 +145,8 @@ async fn random_events_run_on_data_of_the_database(pool: PgPool) -> TestResult {
     settings.trials = 4;
     settings.events = Some(events());
     settings.policies[0].plan_capacity = Some(true);
-    let simulation = Simulation::prepare(&pool, settings).await?;
-    let mut data = start_data(&pool, &simulation).await?;
+    let complete = prepare(&pool, settings).await?;
+    let mut data = start_data(&pool, &complete).await?;
     let mut results = Vec::new();
     for threads in [1, 8] {
         data.settings.threads = Some(threads);
@@ -154,9 +168,15 @@ async fn random_events_run_on_data_of_the_database(pool: PgPool) -> TestResult {
     Ok(())
 }
 
+fn counts(error: &Error) -> Vec<(DataProblemCode, u64)> {
+    assert!(error.is_unsupported_data(), "{error}");
+    let problems = error.data_problems().iter();
+    problems.map(|p| (p.code, p.count)).collect()
+}
+
 async fn refused(pool: &PgPool) -> TestResult<Error> {
-    let simulation = Simulation::prepare(pool, two_policies()).await?;
-    match start_data(pool, &simulation).await {
+    let complete = prepare(pool, two_policies()).await?;
+    match start_data(pool, &complete).await {
         Ok(_) => Err("the start data has no fault".into()),
         Err(error) => Ok(error),
     }
@@ -201,40 +221,45 @@ async fn the_start_check_counts_every_unsupported_order(pool: PgPool) -> TestRes
     .await?;
 
     let error = refused(&pool).await?;
-    assert!(error.is_invalid_start(), "{error}");
-    let faults: Vec<_> = error
-        .start_faults()
-        .iter()
-        .map(|fault| (fault.subject, fault.count))
-        .collect();
     assert_eq!(
-        faults,
+        counts(&error),
         [
-            ("open work orders", 2),
-            ("firm planned orders", 1),
-            ("open transfer order lines", 2),
-            ("stock with an expiration date", 1),
-            ("open purchases without a usable date", 2),
+            (DataProblemCode::OpenWorkOrders, 2),
+            (DataProblemCode::FirmPlannedOrders, 1),
+            (DataProblemCode::OpenTransferOrders, 2),
+            (DataProblemCode::ExpiringStock, 1),
+            (DataProblemCode::UndatedPurchases, 2),
         ]
     );
-    let text = error.to_string();
-    for part in ["2 open work orders", "lot-1", "(no date)", "(2026-01-04)"] {
-        assert!(text.contains(part), "{part}: {text}");
-    }
+    let last = error.data_problems().last().ok_or("no problem")?;
+    assert_eq!(
+        last.message,
+        "2 open purchases have no receipt date from 2026-01-05 on and never arrive: \
+             test-late-1 (2026-01-04), test-late-2 (no date)."
+    );
+    Ok(())
+}
 
-    // The failed run keeps the text and has no results.
-    let simulation = Simulation::prepare(&pool, two_policies()).await?;
-    let handle = admit(&pool, &simulation.new_run()?).await?;
-    let id = handle.run_id();
-    let error = simulation
-        .execute(&pool, handle)
-        .await
-        .expect_err("a fault");
+// The data can change between the check before the answer and the calculation.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_order_after_the_start_gives_the_text_of_the_first_check(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let run = begin(&pool, two_policies()).await?;
+    let id = run.run_id();
+    f.west.work_order("job", f.pump, 3, 0, 0, 4).await?;
+    let error = run.complete(|_| {}).await.expect_err("an open job");
     assert!(error.is_run_failed(), "{error}");
     let record = read_run(&pool, id).await?.record;
     assert_eq!(record.status, RunStatus::Failed);
+    assert_eq!(record.warnings, None);
     let message = record.error_message.ok_or("no message")?;
-    assert!(message.contains("2 open work orders"), "{message}");
+    let error = begin(&pool, two_policies()).await.expect_err("an open job");
+    assert!(error.is_unsupported_data(), "{error}");
+    let expected = "The database has 1 open work order. A simulation cannot start with this data.";
+    assert_eq!(error.data_problems()[0].message, expected);
+    // A backtrace can follow in the next lines.
+    assert_eq!(message.lines().next(), Some(expected));
     Ok(())
 }
 
@@ -259,16 +284,11 @@ async fn the_start_check_finds_reservations_and_setup_times(pool: PgPool) -> Tes
     .execute(&pool)
     .await?;
     let error = refused(&pool).await?;
-    let faults: Vec<_> = error
-        .start_faults()
-        .iter()
-        .map(|fault| (fault.subject, fault.count))
-        .collect();
     assert_eq!(
-        faults,
+        counts(&error),
         [
-            ("active reservations", 1),
-            ("setup times that depend on the order of the work", 4),
+            (DataProblemCode::Reservations, 1),
+            (DataProblemCode::SetupMatrix, 4),
         ]
     );
     Ok(())
@@ -296,19 +316,27 @@ async fn the_start_check_names_invalid_catalog_data(pool: PgPool) -> TestResult 
         .execute(&pool)
         .await?;
     let error = refused(&pool).await?;
-    let faults = error.start_faults();
-    let subjects: Vec<_> = faults.iter().map(|fault| fault.subject).collect();
-    assert_eq!(subjects, ["BOM revision", "cost", "cost"], "{error}");
-    assert!(faults[0].message.contains("test-valve") && faults[0].message.contains("valve-B"));
+    // The missing revision has only the text that names the known revisions.
+    let one_each = [
+        (DataProblemCode::BomRevision, 1),
+        (DataProblemCode::Cost, 1),
+    ];
+    assert_eq!(counts(&error), one_each, "{error}");
+    let message = &error.data_problems()[0].message;
+    let start = "Item test-valve at site test-site needs exactly one active BOM revision that is valid from 2026-01-05 to ";
+    assert!(message.starts_with(start), "{message}");
+    assert!(
+        message.contains("Its revisions are ") && message.contains("valve-B"),
+        "{message}"
+    );
 
     sqlx::raw_sql("DELETE FROM bom_revision WHERE number = 'valve-B'")
         .execute(&pool)
         .await?;
     let error = refused(&pool).await?;
-    let faults = error.start_faults();
-    assert_eq!(faults.len(), 1, "{error}");
-    assert_eq!(faults[0].subject, "cost");
-    assert!(faults[0].message.contains("test-wire"), "{error}");
+    assert_eq!(counts(&error), [(DataProblemCode::Cost, 1)], "{error}");
+    let message = &error.data_problems()[0].message;
+    assert!(message.contains("test-wire"), "{message}");
 
     sqlx::query("UPDATE item SET unit_cost = 1 WHERE id = $1")
         .bind(f.wire)
@@ -321,12 +349,10 @@ async fn the_start_check_names_invalid_catalog_data(pool: PgPool) -> TestResult 
         .await?;
     f.west.stock("odds", odd, 3).await?;
     let error = refused(&pool).await?;
-    let faults = error.start_faults();
-    assert_eq!(faults.len(), 1, "{error}");
-    assert_eq!(faults[0].subject, "stock without a cost");
-    assert!(
-        faults[0].message.contains("test-odd at test-site"),
-        "{error}"
+    assert_eq!(counts(&error), [(DataProblemCode::StockWithoutCost, 1)]);
+    assert_eq!(
+        error.data_problems()[0].message,
+        "1 item in stock or on order has no source and so no standard cost: test-odd at test-site."
     );
     Ok(())
 }
@@ -336,17 +362,17 @@ async fn the_start_check_names_work_centers_without_an_open_station(pool: PgPool
     let f = Factory::new(&pool, "UTC").await?;
     f.demand().await?;
     let expect = |error: Error, count: u64, parts: &[&str]| {
-        assert!(error.is_invalid_start(), "{error}");
-        let faults = error.start_faults();
-        let found = faults
+        assert!(error.is_unsupported_data(), "{error}");
+        let problems = error.data_problems();
+        let found = problems
             .iter()
-            .find(|fault| fault.subject == "work centers without an open station");
-        let found = found.expect("the fault");
+            .find(|problem| problem.code == DataProblemCode::ClosedWorkCenters);
+        let found = found.expect("the problem");
         assert_eq!(found.count, count, "{error}");
         for part in parts {
             assert!(found.message.contains(part), "{part}: {error}");
         }
-        faults.len()
+        problems.len()
     };
     let motor = "test-east-center (operation test-motor-test-east-A-10)";
     let pump = "test-press (operation test-pump-test-site-A-10-next)";
@@ -394,28 +420,28 @@ async fn the_start_check_names_work_centers_without_an_open_station(pool: PgPool
     )
     .execute(&pool)
     .await?;
-    let simulation = Simulation::prepare(&pool, two_policies()).await?;
-    start_data(&pool, &simulation).await?;
+    let complete = prepare(&pool, two_policies()).await?;
+    start_data(&pool, &complete).await?;
     Ok(())
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn settings_of_the_system_count_only_at_the_preparation(pool: PgPool) -> TestResult {
     Factory::new(&pool, "UTC").await?.demand().await?;
-    let simulation = Simulation::prepare(&pool, two_policies()).await?;
-    let before = start_data(&pool, &simulation).await?;
+    let complete = prepare(&pool, two_policies()).await?;
+    let before = start_data(&pool, &complete).await?;
     sqlx::query(
         "UPDATE system_setting SET plan_capacity = true, combine_days = 30, capacity_buffer_days = 5",
     )
     .execute(&pool)
     .await?;
-    let after = start_data(&pool, &simulation).await?;
+    let after = start_data(&pool, &complete).await?;
     assert_eq!(after.settings, before.settings);
     for (after, before) in after.policies.iter().zip(&before.policies) {
         assert_eq!(after.snapshot, before.snapshot);
     }
-    let later = Simulation::prepare(&pool, two_policies()).await?;
-    let policy = &later.settings().policies[0];
+    let later = prepare(&pool, two_policies()).await?;
+    let policy = &later.run.policies[0];
     assert_eq!(policy.plan_capacity, Some(true));
     assert_eq!(policy.combine_days, Some(CombineDays::Days(30)));
     assert_eq!(policy.capacity_buffer_days, Some(5));
@@ -424,7 +450,7 @@ async fn settings_of_the_system_count_only_at_the_preparation(pool: PgPool) -> T
     sqlx::query("UPDATE system_setting SET timezone = 'Asia/Tokyo'")
         .execute(&pool)
         .await?;
-    let error = start_data(&pool, &simulation).await.expect_err("a change");
+    let error = start_data(&pool, &complete).await.expect_err("a change");
     assert!(error.is_timezone_changed(), "{error}");
     Ok(())
 }
@@ -440,8 +466,8 @@ async fn a_sales_line_without_a_date_is_due_on_the_start_date(pool: PgPool) -> T
     .bind(f.bolt)
     .fetch_one(&pool)
     .await?;
-    let simulation = Simulation::prepare(&pool, settings(4, &["base"])).await?;
-    let data = start_data(&pool, &simulation).await?;
+    let complete = prepare(&pool, settings(4, &["base"])).await?;
+    let data = start_data(&pool, &complete).await?;
     let demand = DemandRef::SalesOrderLine(ExtKey(line.to_string()));
     let inputs = &data.policies[0];
     assert_eq!(inputs.undated, [demand.clone()].into());
@@ -462,9 +488,7 @@ async fn wrong_settings_name_every_fault(pool: PgPool) -> TestResult {
     let mut settings = two_policies();
     settings.days = 0;
     settings.policies[1].name = "base".into();
-    let error = Simulation::prepare(&pool, settings)
-        .await
-        .expect_err("faults");
+    let error = prepare(&pool, settings).await.expect_err("faults");
     assert!(error.is_invalid_settings());
     let fields: Vec<_> = error.setting_faults().iter().map(|f| &*f.field).collect();
     assert_eq!(fields, ["days", "policies[1].name"]);
@@ -478,8 +502,8 @@ async fn policies_share_equal_planning_inputs_and_cover_the_last_plan(pool: PgPo
     settings.policies[1].max_days_early = -1;
     settings.policies[2].replan_days = 7;
     settings.policies[3].combine_days = Some(CombineDays::Days(30));
-    let simulation = Simulation::prepare(&pool, settings).await?;
-    let data = start_data(&pool, &simulation).await?;
+    let complete = prepare(&pool, settings).await?;
+    let data = start_data(&pool, &complete).await?;
     let same = |a: usize, b: usize| std::sync::Arc::ptr_eq(&data.policies[a], &data.policies[b]);
     assert!(same(0, 1) && same(0, 2) && !same(0, 3));
     let base = &data.policies[0];
@@ -489,7 +513,241 @@ async fn policies_share_equal_planning_inputs_and_cover_the_last_plan(pool: PgPo
     assert!(last > day(59 + 40 + 60), "{last}");
     assert!(base.snapshot.calc_horizon_date >= last);
     assert!(data.factory.clock.day(last).is_ok());
-    let stored: Value = simulation.new_run()?.settings;
-    assert_eq!(stored["policies"].as_array().map(Vec::len), Some(4));
+    Ok(())
+}
+
+/// Starts a run that must fail and returns its row with the first line of its message.
+async fn failed(pool: &PgPool, run: RunSettings) -> TestResult<(RunRecord, String)> {
+    let run = begin(pool, run).await?;
+    let id = run.run_id();
+    let end = run.complete(|_| {}).await;
+    assert!(end.is_err_and(|error| error.is_run_failed()));
+    let record = read_run(pool, id).await?.record;
+    assert_eq!(record.status, RunStatus::Failed);
+    let message = record.error_message.as_deref().unwrap_or_default();
+    let first = message.lines().next().unwrap_or_default().to_owned();
+    Ok((record, first))
+}
+
+/// Sets the dates of a source. The planning time zone of the test is UTC.
+async fn limit(
+    pool: &PgPool,
+    source: Uuid,
+    first: Option<i32>,
+    last: Option<i32>,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE item_source SET effective_at = $2::date::timestamptz,
+                expiration_at = $3::date::timestamptz WHERE id = $1",
+    )
+    .bind(source)
+    .bind(first.map(day))
+    .bind(last.map(day))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_source_that_ends_before_the_last_plan_prevents_the_run(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    // Nobody needs this item, but MRP plans it.
+    let odd = f.west.item("odd").await?;
+    let source = f.west.buy(odd, 1).await?;
+    sqlx::query("UPDATE item SET unit_cost = 1 WHERE id = $1")
+        .bind(odd)
+        .execute(&pool)
+        .await?;
+    limit(&pool, source, None, Some(5)).await?;
+    let (record, message) = failed(&pool, settings(8, &["base"])).await?;
+    assert_eq!(
+        message,
+        "1 item has no valid source for a plan of the run: \
+         test-odd at test-site (plan of 2026-01-11, last source ends on 2026-01-10)."
+    );
+    assert_eq!((record.trials_done, record.replans_done), (0, 0));
+    assert_eq!(record.warnings, None);
+
+    // The plan of the last day of the source still works. The run then has only a warning.
+    let last_plan = async |days: u32| {
+        let complete = prepare(&pool, settings(days, &["base"])).await?;
+        start_data(&pool, &complete).await
+    };
+    let data = last_plan(6).await?;
+    assert_eq!(data.warnings.len(), 1, "{:?}", data.warnings);
+    let error = last_plan(7).await.expect_err("one more day");
+    assert_eq!(counts(&error), [(DataProblemCode::MissingSource, 1)]);
+
+    // Another policy has its last plan before the end of the source.
+    let mut weekly = settings(8, &["base"]);
+    weekly.policies[0].replan_days = 5;
+    start_data(&pool, &prepare(&pool, weekly).await?).await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_gap_between_two_sources_prevents_the_run(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    // Without the slow part, the plans look only a few days further than they show.
+    sqlx::raw_sql(
+        "UPDATE item_planning_policy SET planning_method = 'none'
+             WHERE item_id IN (SELECT id FROM item WHERE number IN ('test-slow', 'test-valve'))",
+    )
+    .execute(&pool)
+    .await?;
+    let odd = f.west.item("odd").await?;
+    let early = f.west.buy(odd, 1).await?;
+    let late = f.west.buy(odd, 1).await?;
+    let never = f.west.item("never").await?;
+    let kit = f.west.item("wrong-kit").await?;
+    f.west.buy(kit, 1).await?;
+    sqlx::query("UPDATE item_planning_policy SET phantom = true WHERE item_id = $1")
+        .bind(kit)
+        .execute(&pool)
+        .await?;
+    sqlx::raw_sql("UPDATE item SET unit_cost = 1 WHERE unit_cost IS NULL")
+        .execute(&pool)
+        .await?;
+    limit(&pool, early, None, Some(1)).await?;
+    limit(&pool, late, Some(25), None).await?;
+    // The first and the last plan have a source, but not all plans between them.
+    let mut run = settings(30, &["base"]);
+    run.policies[0].display_horizon_days = 2;
+    let complete = prepare(&pool, run.clone()).await?;
+    let error = start_data(&pool, &complete).await.expect_err("no source");
+    assert_eq!(counts(&error), [(DataProblemCode::MissingSource, 3)]);
+    assert_eq!(
+        error.data_problems()[0].message,
+        "3 items have no valid source for a plan of the run: \
+         test-never at test-site (plan of 2026-01-05, no source), \
+         test-odd at test-site (plan of 2026-01-07, source ends on 2026-01-06, \
+         next source starts on 2026-01-30), \
+         test-wrong-kit at test-site (plan of 2026-01-05, no make source)."
+    );
+    sqlx::query("DELETE FROM item_planning_policy WHERE item_id IN ($1, $2)")
+        .bind(never)
+        .bind(kit)
+        .execute(&pool)
+        .await?;
+    // A plan that sees the next source in time covers the gap.
+    limit(&pool, late, Some(3), None).await?;
+    let (id, warnings) = simulate(&pool, run).await?;
+    assert_eq!(warnings, [""; 0]);
+    assert_eq!(read_run(&pool, id).await?.record.replans_done, 30);
+    Ok(())
+}
+
+/// Checks that a planner can read the message.
+fn assert_readable(message: &str) {
+    assert!(!message.contains("ExtKey"), "{message}");
+    let words = message.split(|c: char| !c.is_ascii_hexdigit() && c != '-');
+    let ids: Vec<_> = words.filter(|word| Uuid::try_parse(word).is_ok()).collect();
+    assert!(ids.is_empty(), "{message}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_error_of_the_extraction_names_the_calendar(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    sqlx::query(
+        "INSERT INTO calendar_exception (calendar_id, exception_date, working_day)
+         SELECT $1, date '2026-01-06' + n, false FROM generate_series(1, 9000) n
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(f.east.site.calendar)
+    .execute(&pool)
+    .await?;
+    let code: String = sqlx::query_scalar("SELECT code FROM calendar WHERE id = $1")
+        .bind(f.east.site.calendar)
+        .fetch_one(&pool)
+        .await?;
+    let (_, message) = failed(&pool, settings(3, &["base"])).await?;
+    assert_readable(&message);
+    assert!(message.starts_with("the start data could not be read for MRP: "));
+    assert!(
+        message.ends_with(&format!(" for calendar {code}")),
+        "{message}"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_cost_fault_names_the_source_without_an_id(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    let bom: String = sqlx::query_scalar(
+        "UPDATE bom_operation o SET status_id = s.id
+         FROM bom_operation_status s, item_source i JOIN bom b ON b.id = i.bom_id
+         WHERE s.code = 'inactive' AND i.item_id = $1 AND i.bom_revision_id = o.bom_revision_id
+         RETURNING b.number",
+    )
+    .bind(f.motor)
+    .fetch_one(&pool)
+    .await?;
+    let (_, message) = failed(&pool, settings(3, &["base"])).await?;
+    assert_eq!(
+        message,
+        format!(
+            "Source test-motor at test-east (make with BOM {bom}) of item test-motor \
+             at site test-east has no active operation."
+        )
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_error_of_a_plan_names_the_item(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    let sale = f.west.sales_order("huge").await?;
+    f.west
+        .sales_line(sale, 1, f.bolt, 100_000_000, 0, 9)
+        .await?;
+    let (_, message) = failed(&pool, settings(3, &["base"])).await?;
+    assert_eq!(
+        message,
+        "policy \"base\", trial 1, plan of 2026-01-05: MRP failed: \
+         a single split would exceed the limit of 10000 lots for item test-bolt"
+    );
+    Ok(())
+}
+
+// The check of the start data finds each missing source, so remove one after it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_missing_route_names_the_item_the_site_and_the_source(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    let settings = settings(3, &["base"]);
+    let mut data = start_data(&pool, &prepare(&pool, settings).await?).await?;
+    let bolt = ExtKey(f.bolt.to_string());
+    let inputs = std::sync::Arc::make_mut(&mut data.policies[0]);
+    for source in &mut inputs.snapshot.sources {
+        if source.item_id == bolt {
+            source.expiration_date = Some(day(0));
+        }
+    }
+    let new = NewRun {
+        settings: json!({"policies": [{"name": "base"}]}),
+        trials_total: 1,
+        replans_total: 3,
+    };
+    let run = admit(&pool, &new).await?;
+    let id = run.run_id();
+    let start = async { Ok::<_, String>((data, Vec::new())) };
+    let end = execute(run, start, |data, progress| {
+        sim_core::runner::run(&data, progress).map_err(|error| error.to_string())
+    });
+    assert!(end.await.is_err_and(|error| error.is_run_failed()));
+    let message = read_run(&pool, id).await?.record.error_message;
+    let message = message.ok_or("no message")?;
+    assert_readable(&message);
+    let vendor: String = sqlx::query_scalar(
+        "SELECT v.number FROM vendor v JOIN item_source s ON s.vendor_id = v.id WHERE s.item_id = $1",
+    )
+    .bind(f.bolt)
+    .fetch_one(&pool)
+    .await?;
+    let expected = format!(
+        "policy \"base\", trial 1, plan of 2026-01-06: MRP failed: missing effective route for \
+         item test-bolt at site test-site on 2026-01-06 with sources \
+         [test-bolt at test-site (buy from {vendor})]"
+    );
+    assert_eq!(message.lines().next(), Some(&*expected));
     Ok(())
 }

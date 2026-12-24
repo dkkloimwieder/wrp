@@ -172,6 +172,24 @@ fn a_fault_is_readable_as_text_and_as_json() {
 }
 
 #[test]
+fn a_seed_and_a_name_have_an_upper_limit() {
+    let seed = |seed| faults(|s| s.seed = seed);
+    // A web page reads a JSON number exactly up to this value.
+    assert_eq!(seed(9_007_199_254_740_991), Vec::<String>::new());
+    assert_eq!(
+        seed(9_007_199_254_740_992),
+        ["seed: must be at most 9007199254740991"]
+    );
+    // The limit counts characters and not bytes.
+    let name = |length| faults(|s| s.policies[0].name = "ü".repeat(length));
+    assert_eq!(name(100), Vec::<String>::new());
+    assert_eq!(
+        name(101),
+        ["policies[0].name: must have at most 100 characters"]
+    );
+}
+
+#[test]
 fn the_size_of_a_run_has_limits() {
     let none = Vec::<String>::new();
     let trials = |trials| faults(|s| s.trials = trials);

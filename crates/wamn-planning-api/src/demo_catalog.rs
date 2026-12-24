@@ -4,11 +4,12 @@ use axum::{
     extract::Query,
     http::{StatusCode, Uri},
 };
+use rust_decimal::Decimal;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::error::Error;
+use crate::{actions::decimal_string, error::Error};
 
 const SITE: &str = "D10-SITE";
 const SECOND_SITE: &str = "D10-SITE-2";
@@ -27,6 +28,20 @@ const SHIFT: &str = "D10-SHIFTS";
 struct Parameters {
     max_order_factor: Option<u32>,
     sites: Option<u32>,
+    yield_pct: Option<String>,
+    scrap_allowance_pct: Option<String>,
+}
+
+/// Percentages for the simulation, each absent for its default value.
+struct Losses {
+    yield_pct: Option<Decimal>,
+    scrap_allowance_rate: Option<Decimal>,
+}
+
+impl Losses {
+    fn used(&self) -> bool {
+        self.yield_pct.is_some() || self.scrap_allowance_rate.is_some()
+    }
 }
 
 #[derive(Deserialize)]
@@ -74,7 +89,7 @@ fn local_code(site: &str, code: &str) -> String {
 ///
 /// With two sites, the second site makes every fifth shared assembly that has
 /// only purchased parts. The first site makes everything else.
-fn document(max_order_factor: u32, two_sites: bool) -> Result<Value, Error> {
+fn document(max_order_factor: u32, two_sites: bool, losses: &Losses) -> Result<Value, Error> {
     let items: Vec<Item> = read(include_str!("../demo/item.csv"))?;
     let lines: Vec<Line> = read(include_str!("../demo/bom.csv"))?;
     let sites: &[&str] = if two_sites {
@@ -104,7 +119,13 @@ fn document(max_order_factor: u32, two_sites: bool) -> Result<Value, Error> {
     };
 
     let mut tables = BTreeMap::<&str, Vec<Value>>::new();
-    let mut add = |table, row| tables.entry(table).or_default().push(row);
+    let mut add = |table: &'static str, mut row: Value| {
+        // With losses, a lot could start a part of a unit.
+        if table == "item_source" && losses.used() {
+            row["order_multiple"] = json!("1");
+        }
+        tables.entry(table).or_default().push(row);
+    };
     add(
         "subsidiary",
         json!({"number":"D10-SUB","name":"Demo manufacturing","status":"active"}),
@@ -270,6 +291,9 @@ fn document(max_order_factor: u32, two_sites: bool) -> Result<Value, Error> {
             source["bom"] = json!(bom);
             // A normal lot fills two shifts. The factor changes only the limit.
             source["standard_lot_qty"] = json!(item.max_order_qty.to_string());
+            if let Some(percent) = losses.yield_pct {
+                source["yield_pct"] = json!(percent.to_string());
+            }
             add(
                 "bom",
                 json!({"number":bom,"type":"standard","status":"active"}),
@@ -313,14 +337,15 @@ fn document(max_order_factor: u32, two_sites: bool) -> Result<Value, Error> {
             line = 0;
         }
         line += 10;
-        add(
-            "bom_operation_line",
-            json!({
-                "number":format!("{op}-{line}"),"bom_operation":op,"line_number":line,
-                "type":"input","status":"active","requirement":"material",
-                "item":r.component,"quantity_per_unit":r.quantity,"uom":UNIT
-            }),
-        );
+        let mut input = json!({
+            "number":format!("{op}-{line}"),"bom_operation":op,"line_number":line,
+            "type":"input","status":"active","requirement":"material",
+            "item":r.component,"quantity_per_unit":r.quantity,"uom":UNIT
+        });
+        if let Some(rate) = losses.scrap_allowance_rate {
+            input["scrap_allowance_rate"] = json!(rate.to_string());
+        }
+        add("bom_operation_line", input);
     }
     Ok(Value::Object(
         tables
@@ -330,11 +355,48 @@ fn document(max_order_factor: u32, two_sites: bool) -> Result<Value, Error> {
     ))
 }
 
+/// Reads the two percentages. A default value counts as absent, so it changes nothing.
+fn losses(params: &Parameters) -> Result<Losses, Error> {
+    let read = |field: &str, text: &Option<String>, rule: &str, valid: fn(Decimal) -> bool| {
+        let Some(text) = text else {
+            return Ok(None);
+        };
+        decimal_string(text)
+            .filter(|&percent| valid(percent))
+            .map(|percent| Some(percent.normalize()))
+            .ok_or_else(|| {
+                Error::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("{field} must be a decimal number {rule}"),
+                )
+            })
+    };
+    let yield_pct = read(
+        "yield_pct",
+        &params.yield_pct,
+        "above 0 and at most 100 with up to six decimal places.",
+        |n| n > Decimal::ZERO && n <= Decimal::ONE_HUNDRED && n.normalize().scale() <= 6,
+    )?;
+    // The rate of a BOM line has six decimal places.
+    let allowance = read(
+        "scrap_allowance_pct",
+        &params.scrap_allowance_pct,
+        "from 0 to 100 with up to four decimal places.",
+        |n| (Decimal::ZERO..=Decimal::ONE_HUNDRED).contains(&n) && n.normalize().scale() <= 4,
+    )?;
+    Ok(Losses {
+        yield_pct: yield_pct.filter(|n| *n != Decimal::ONE_HUNDRED),
+        scrap_allowance_rate: allowance
+            .filter(|n| !n.is_zero())
+            .map(|n| (n / Decimal::ONE_HUNDRED).normalize()),
+    })
+}
+
 pub(crate) async fn get(uri: Uri) -> Result<Json<Value>, Error> {
     let invalid = || {
         Error::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Supply max_order_factor once as a whole number from 1 to 1000 and sites once as 1 or 2.",
+            "Supply each parameter once: max_order_factor as a whole number from 1 to 1000, sites as 1 or 2, yield_pct and scrap_allowance_pct as decimal numbers.",
         )
     };
     let Query(params) = Query::<Parameters>::try_from_uri(&uri).map_err(|_| invalid())?;
@@ -347,5 +409,5 @@ pub(crate) async fn get(uri: Uri) -> Result<Json<Value>, Error> {
         2 => true,
         _ => return Err(invalid()),
     };
-    document(factor, two_sites).map(Json)
+    document(factor, two_sites, &losses(&params)?).map(Json)
 }

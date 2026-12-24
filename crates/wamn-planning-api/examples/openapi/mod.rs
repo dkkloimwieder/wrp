@@ -7,6 +7,7 @@ mod catalog;
 mod readable;
 #[path = "../../src/import/records.rs"]
 mod records;
+mod simulation;
 #[path = "../../src/tables.rs"]
 mod tables;
 
@@ -70,6 +71,8 @@ fn column(ty: &str) -> Result<Value> {
         "numeric" => {
             json!({"type":"string","description":"Decimal without trailing fractional zeros."})
         }
+        // Only the results of a simulation have a JSON column.
+        "jsonb" => array(reference("SimulationWorkCenterHours")),
         _ => bail!("Unknown read column type {ty}."),
     })
 }
@@ -109,6 +112,39 @@ fn notes(table: &str) -> &'static [(&'static str, &'static str)] {
             (
                 "receiving_operation_schedule_id",
                 "Link for display only. The scheduled operation that uses the goods and starts first, or null.",
+            ),
+        ],
+        "sim_result" => &[
+            (
+                "work_centers",
+                "Hours of each work center in this trial, also of one without work.",
+            ),
+            (
+                "job_cost_at_standard",
+                "Minus output_standard_cost this is the sum of cause_lot_size, cause_run_time, cause_material, cause_scrap and cause_source.",
+            ),
+            (
+                "loss_value",
+                "Run cost of the jobs without good units. It is already part of job_cost_at_standard.",
+            ),
+        ],
+        "sim_item_cost" => &[
+            (
+                "units",
+                "Good units made, bought and transferred, over all trials.",
+            ),
+            ("standard_cost", "Standard cost of one unit."),
+            (
+                "run_cost",
+                "Cost of one unit in the simulation. Null if units is 0.",
+            ),
+            (
+                "cost_difference",
+                "run_cost minus standard_cost. Null if units is 0.",
+            ),
+            (
+                "cause_parts_cost",
+                "Total difference of the cost of the parts. Do not add it over items, because it repeats the differences of lower levels.",
             ),
         ],
         "sched_exception_message" => &[(
@@ -349,6 +385,11 @@ pub(super) async fn build(db: &mut PgConnection) -> Result<String> {
             counts.insert(name.into(), reference(count));
         }
         schemas[group] = complete(Value::Object(fields));
+    }
+    for &name in tables::SIMULATION_RESULTS {
+        let (row, types) = read_row(db, name).await?;
+        schemas[name] = row;
+        columns.insert(name, types);
     }
     schemas["Import"] = object(Value::Object(import), &[]);
     schemas["ImportCounts"] = object(Value::Object(counts), &[]);

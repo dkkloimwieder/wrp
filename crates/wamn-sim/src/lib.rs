@@ -3,21 +3,32 @@
 #![warn(missing_docs)]
 
 mod control;
+mod engine;
 mod error;
+mod launch;
+mod message;
+mod problems;
 mod run;
-mod simulation;
+mod settings;
 mod start;
 mod store;
 mod table;
 
 pub use control::{Counters, NewRun, RunHandle, admit, fail_lost_runs};
-pub use error::{Error, StartFault};
+pub use error::Error;
+pub use launch::{StartedRun, start_run};
+pub use problems::{DataProblem, DataProblemCode};
 pub use run::{Progress, execute};
+pub use settings::{
+    CompleteSettings, SimulationSettings, complete_settings, parse_settings, processors,
+};
 #[doc(inline)]
 pub use sim_core::settings::SettingFault;
-pub use simulation::{SimulatedRun, Simulation, simulate};
 pub use start::start_data;
-pub use store::{ListOptions, RunList, RunRecord, RunStatus, StoredRun, list_runs, read_run};
+pub use store::{
+    ListOptions, RunList, RunRecord, RunSort, RunStatus, StoredRun, list_runs, read_record,
+    read_run,
+};
 pub use table::format_run;
 
 /// A run with a short time between two progress updates, for integration tests.

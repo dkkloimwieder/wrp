@@ -7,6 +7,7 @@ use clap::Parser;
 use futures_util::TryStreamExt;
 use sqlx::PgPool;
 use tokio::net::TcpListener;
+use wamn_planning_api::{RunEvent, RunObserver};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -28,11 +29,28 @@ async fn main() -> Result<()> {
     let pool = PgPool::connect(&url)
         .await
         .context("Could not connect to PostgreSQL")?;
+    // A service that stopped during a simulation left its run in the state running.
+    match wamn_sim::fail_lost_runs(&pool).await {
+        Ok(runs) => {
+            for run in runs {
+                eprintln!("Simulation run {run} lost its service and is now failed.");
+            }
+        }
+        // All other requests work without the simulation tables.
+        Err(error) => eprintln!("Could not check for lost simulation runs: {error}"),
+    }
     let listener = TcpListener::bind(cli.listen)
         .await
         .with_context(|| format!("Could not listen on {}", cli.listen))?;
     println!("Listening on http://{}", listener.local_addr()?);
-    let app = wamn_planning_api::router(pool).layer(axum::middleware::map_response(
+    let observe: RunObserver = |id, event| match event {
+        RunEvent::Warning(warning) => eprintln!("Simulation run {id}: {warning}"),
+        RunEvent::Failure(error) => {
+            eprintln!("Simulation run {id} ended with an error: {error}");
+        }
+    };
+    let app = wamn_planning_api::router(pool).layer(axum::Extension(observe));
+    let app = app.layer(axum::middleware::map_response(
         async |response: axum::response::Response| {
             if let Some(error) = response
                 .extensions()

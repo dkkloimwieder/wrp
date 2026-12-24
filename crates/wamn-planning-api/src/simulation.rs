@@ -1,0 +1,375 @@
+//! Start, list and detail of factory simulations.
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use axum::{
+    Extension, Json,
+    extract::{Path, Query, State, rejection::PathRejection},
+    http::{StatusCode, Uri},
+};
+use chrono::{DateTime, SecondsFormat, Utc};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use sim_core::report::{PolicyReport, Statistic, report};
+use sqlx::PgPool;
+use uuid::Uuid;
+use wamn_sim::{ListOptions, RunRecord, RunSort, RunStatus};
+
+use crate::{
+    actions::action,
+    error::{Error, JsonBody},
+};
+
+const DEFAULT_LIMIT: u32 = 100;
+const MAX_LIMIT: u32 = 1000;
+// A page shows one or two runs at a time. The reports of a run can have several megabytes.
+const KEPT_RUNS: usize = 8;
+
+impl From<wamn_sim::Error> for Error {
+    fn from(error: wamn_sim::Error) -> Self {
+        let refused = |title: &str, count: usize, noun: &str, errors: Value| {
+            let ending = if count == 1 { "" } else { "s" };
+            Self::with_details(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("{title} {count} {noun}{ending}."),
+                json!({"errors":errors}),
+            )
+        };
+        if error.is_invalid_settings() {
+            let faults = error.setting_faults();
+            let errors = faults
+                .iter()
+                .map(|fault| {
+                    json!({"code":"invalid_setting","field":fault.field,"message":fault.message})
+                })
+                .collect();
+            refused("The settings have", faults.len(), "error", errors)
+        } else if error.is_unsupported_data() {
+            let problems = error.data_problems();
+            let title = "The simulation cannot start. The data has";
+            refused(title, problems.len(), "problem", json!(problems))
+        } else if error.is_run_in_progress() {
+            Self::with_details(
+                StatusCode::CONFLICT,
+                "Another simulation runs in this database.",
+                json!({"run_id":error.running_run().map(|id| id.to_string())}),
+            )
+        } else if error.is_unknown_run() {
+            Self::new(StatusCode::NOT_FOUND, "Unknown run.")
+        } else {
+            Self::from_source(error)
+        }
+    }
+}
+
+/// News of a simulation that works after its answer.
+#[derive(Debug, Clone, Copy)]
+pub enum RunEvent<'a> {
+    /// A fact about the start data that does not prevent the run.
+    Warning(&'a str),
+    /// The run ended without results.
+    Failure(&'a wamn_sim::Error),
+}
+
+/// Receives the news of each simulation with its run ID.
+///
+/// Add it to the router as an [Extension]. Without it, the news is only in the
+/// row of the run, if the run could store it.
+pub type RunObserver = fn(Uuid, RunEvent<'_>);
+
+pub(crate) async fn run(
+    State(pool): State<PgPool>,
+    observer: Option<Extension<RunObserver>>,
+    JsonBody(document): JsonBody<Value>,
+) -> Result<(StatusCode, Json<Value>), Error> {
+    let settings = wamn_sim::parse_settings(&document)?;
+    // A client that disconnects must not stop the run between its admission and its work.
+    let id = action(async move {
+        let run = wamn_sim::start_run(&pool, settings).await?;
+        let id = run.run_id();
+        let report = move |event: RunEvent<'_>| {
+            if let Some(Extension(observe)) = observer {
+                observe(id, event);
+            }
+        };
+        tokio::spawn(async move {
+            let warned = |warnings: &[String]| {
+                for warning in warnings {
+                    report(RunEvent::Warning(warning));
+                }
+            };
+            if let Err(error) = run.complete(warned).await {
+                report(RunEvent::Failure(&error));
+            }
+        });
+        Ok::<_, wamn_sim::Error>(id)
+    })
+    .await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"run_id":id.to_string(),"status":"running"})),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Parameters {
+    status: Option<String>,
+    sort: Option<String>,
+    limit: Option<String>,
+    offset: Option<String>,
+}
+
+fn invalid(name: &str) -> Error {
+    Error::new(
+        StatusCode::BAD_REQUEST,
+        format!("Invalid parameter {name}."),
+    )
+}
+
+fn options(uri: &Uri) -> Result<ListOptions, Error> {
+    let Query(params) = Query::<Parameters>::try_from_uri(uri)
+        .map_err(|_| Error::new(StatusCode::BAD_REQUEST, "Invalid query parameters."))?;
+    let status = match params.status.as_deref() {
+        None => None,
+        Some("running") => Some(RunStatus::Running),
+        Some("completed") => Some(RunStatus::Completed),
+        Some("failed") => Some(RunStatus::Failed),
+        Some(_) => return Err(invalid("status")),
+    };
+    let (sort, descending) = match params.sort.as_deref() {
+        None | Some("-started_at") => (RunSort::StartedAt, true),
+        Some("started_at") => (RunSort::StartedAt, false),
+        Some("status") => (RunSort::Status, false),
+        Some("-status") => (RunSort::Status, true),
+        Some(_) => return Err(invalid("sort")),
+    };
+    let number = |text: &Option<String>, name: &str, default| {
+        text.as_ref()
+            .map_or(Ok(default), |text| text.parse())
+            .map_err(|_| invalid(name))
+    };
+    let limit = number(&params.limit, "limit", DEFAULT_LIMIT)?;
+    if !(1..=MAX_LIMIT).contains(&limit) {
+        return Err(invalid("limit"));
+    }
+    Ok(ListOptions {
+        status,
+        sort,
+        descending,
+        limit,
+        offset: number(&params.offset, "offset", 0)?,
+    })
+}
+
+pub(crate) async fn list(State(pool): State<PgPool>, uri: Uri) -> Result<Json<Value>, Error> {
+    let list = wamn_sim::list_runs(&pool, &options(&uri)?).await?;
+    let runs: Vec<_> = list
+        .runs
+        .iter()
+        .map(|record| {
+            let mut run = summary(record);
+            run.insert("policies".into(), json!(record.policy_names()));
+            run
+        })
+        .collect();
+    Ok(Json(json!({"simulations":runs,"total":list.total})))
+}
+
+fn time(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+// The list and the detail share these fields.
+fn summary(record: &RunRecord) -> Map<String, Value> {
+    let settings = &record.settings;
+    // Errors of the libraries can append a backtrace after the first line.
+    let message = record
+        .error_message
+        .as_ref()
+        .map(|text| text.lines().next().unwrap_or_default());
+    [
+        ("id", json!(record.id.to_string())),
+        ("status", json!(record.status)),
+        ("note", json!(record.note())),
+        ("started_at", json!(time(record.started_at))),
+        ("heartbeat_at", json!(time(record.heartbeat_at))),
+        ("completed_at", json!(record.completed_at.map(time))),
+        ("error_message", json!(message)),
+        ("engine_version", json!(record.engine_version)),
+        ("trials_total", json!(record.trials_total)),
+        ("trials_done", json!(record.trials_done)),
+        ("replans_total", json!(record.replans_total)),
+        ("replans_done", json!(record.replans_done)),
+        ("start_date", settings["start_date"].clone()),
+        ("counted_from", settings["counted_from"].clone()),
+        ("end_date", settings["end_date"].clone()),
+        ("timezone", settings["timezone"].clone()),
+        ("warm_up_days", settings["warm_up_days"].clone()),
+        ("days", settings["days"].clone()),
+        ("trials", settings["trials"].clone()),
+        ("seed", settings["seed"].clone()),
+    ]
+    .map(|(name, value)| (name.to_owned(), value))
+    .into_iter()
+    .collect()
+}
+
+type Reports = Arc<Vec<PolicyReport>>;
+
+/// Reports of completed runs. Their results never change, so the trials are read once.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct CompletedRuns(Arc<Mutex<VecDeque<(Uuid, Reports)>>>);
+
+impl CompletedRuns {
+    fn get(&self, id: Uuid) -> Option<Reports> {
+        let runs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_, reports) = runs.iter().find(|(run, _)| *run == id)?;
+        Some(Arc::clone(reports))
+    }
+
+    fn keep(&self, id: Uuid, reports: Reports) {
+        let mut runs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // Two requests can calculate the same reports.
+        runs.retain(|(run, _)| *run != id);
+        runs.truncate(KEPT_RUNS - 1);
+        runs.push_front((id, reports));
+    }
+}
+
+pub(crate) async fn detail(
+    State(pool): State<PgPool>,
+    Extension(completed): Extension<CompletedRuns>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<Value>, Error> {
+    let id = path
+        .ok()
+        .and_then(|Path(id)| Uuid::parse_str(&id).ok())
+        .ok_or_else(|| Error::new(StatusCode::BAD_REQUEST, "Invalid run id."))?;
+    // Someone can delete a run, so its row decides first.
+    let record = wamn_sim::read_record(&pool, id).await?;
+    if record.status != RunStatus::Completed {
+        return Ok(Json(answer(&record, None, &BTreeMap::new())));
+    }
+    let reports = match completed.get(id) {
+        Some(reports) => reports,
+        None => {
+            let stored = wamn_sim::read_run(&pool, id).await?;
+            let reports = Arc::new(report(&stored.policies.unwrap_or_default()));
+            completed.keep(id, Arc::clone(&reports));
+            reports
+        }
+    };
+    // The catalog can change after the run, so its names are read for each answer.
+    let centers = work_centers(&pool).await?;
+    Ok(Json(answer(&record, Some(&reports), &centers)))
+}
+
+#[derive(sqlx::FromRow)]
+struct WorkCenter {
+    id: Uuid,
+    number: String,
+    name: String,
+    site_location_id: Uuid,
+    site: String,
+}
+
+async fn work_centers(pool: &PgPool) -> sqlx::Result<BTreeMap<String, WorkCenter>> {
+    let rows: Vec<WorkCenter> = sqlx::query_as(
+        "SELECT w.id, w.number, w.name, w.site_location_id, l.number AS site
+         FROM work_center w JOIN location l ON l.id = w.site_location_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|center| (center.id.to_string(), center))
+        .collect())
+}
+
+fn answer(
+    record: &RunRecord,
+    reports: Option<&[PolicyReport]>,
+    centers: &BTreeMap<String, WorkCenter>,
+) -> Value {
+    let settings = record.start_settings();
+    let changes = record.policy_changes();
+    let names = record.policy_names();
+    let policies: Vec<_> = names
+        .iter()
+        .zip(&changes)
+        .enumerate()
+        .map(|(index, (name, changes))| {
+            let mut own = settings["policies"][index].clone();
+            if let Some(fields) = own.as_object_mut() {
+                fields.remove("name");
+            }
+            let result = reports.and_then(|reports| reports.get(index));
+            json!({
+                "number":index + 1, "name":name, "settings":own, "changes":changes,
+                "values":result.map(|result| statistics(&result.values)),
+                "work_centers":result.map(|result| hours(result, centers)),
+                "compared_with_first":result.and_then(|result| result.compared_with_first)
+            })
+        })
+        .collect();
+    let mut run = summary(record);
+    run.insert("warnings".into(), json!(record.warnings));
+    run.insert("varied".into(), json!(record.varied()));
+    run.insert("settings".into(), settings);
+    run.insert("policies".into(), json!(policies));
+    Value::Object(run)
+}
+
+fn statistics(values: &BTreeMap<&'static str, Statistic>) -> Map<String, Value> {
+    values
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), statistic(value)))
+        .collect()
+}
+
+// All numbers of a statistic are decimal strings, as in the table reads.
+fn statistic(statistic: &Statistic) -> Value {
+    let text = |value: Option<Decimal>| value.map(|value| value.normalize().to_string());
+    match *statistic {
+        Statistic::Single { value } => json!({"value":text(value)}),
+        Statistic::Several {
+            mean,
+            p10,
+            p50,
+            p90,
+            trials_with_value,
+        } => json!({
+            "mean":text(mean), "p10":text(p10), "p50":text(p50), "p90":text(p90),
+            "trials_with_value":trials_with_value
+        }),
+    }
+}
+
+fn hours(policy: &PolicyReport, centers: &BTreeMap<String, WorkCenter>) -> Vec<Value> {
+    policy
+        .work_centers
+        .iter()
+        .map(|hours| {
+            // Someone can delete a work center after the run.
+            let center = centers.get(&hours.work_center_id.0);
+            let mut entry = statistics(&hours.values);
+            for (name, value) in [
+                ("work_center_id", json!(hours.work_center_id.0)),
+                ("number", json!(center.map(|c| &c.number))),
+                ("name", json!(center.map(|c| &c.name))),
+                (
+                    "site_location_id",
+                    json!(center.map(|c| c.site_location_id.to_string())),
+                ),
+                ("site", json!(center.map(|c| &c.site))),
+            ] {
+                entry.insert(name.into(), value);
+            }
+            Value::Object(entry)
+        })
+        .collect()
+}

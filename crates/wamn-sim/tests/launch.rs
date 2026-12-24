@@ -1,0 +1,267 @@
+//! Defaults, first checks and admission of a simulation.
+
+#[path = "../../wamn-mrp/tests/common/mod.rs"]
+mod mrp;
+
+use mrp::allocation::{Demand, Supply};
+use mrp_core::fixture::day;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use wamn_sim::{
+    DataProblemCode, Error, RunStatus, parse_settings, processors, read_record, start_run,
+};
+
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+fn document() -> Value {
+    json!({
+        "note": "invented", "start_date": day(0), "warm_up_days": 5, "days": 10, "trials": 2,
+        "policies": [{"name": "system"}, {
+            "name": "own", "replan_days": 7, "display_horizon_days": 60, "combine_days": "item",
+            "plan_capacity": false, "capacity_limit_pct": "85.50", "capacity_buffer_days": 0,
+            "max_days_early": -1, "material_scope": "order", "priority_policy": "critical_ratio"
+        }],
+        "events": {"part_use_factor": {"low": "1", "likely": "1.01", "high": "1.05"}}
+    })
+}
+
+async fn begin(pool: &PgPool, document: &Value) -> Result<uuid::Uuid, Error> {
+    loop {
+        match start_run(pool, parse_settings(document)?).await {
+            // PostgreSQL frees the lock of a dropped run a moment later.
+            Err(error) if error.is_run_in_progress() => {}
+            simulation => return Ok(simulation?.run_id()),
+        }
+    }
+}
+
+async fn runs(pool: &PgPool) -> sqlx::Result<i64> {
+    sqlx::query_scalar("SELECT count(*) FROM sim_run")
+        .fetch_one(pool)
+        .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> TestResult {
+    sqlx::query(
+        "UPDATE system_setting SET timezone = 'America/New_York', plan_capacity = true,
+                capacity_limit_pct = 92.50, capacity_buffer_days = 3, combine_days = 14",
+    )
+    .execute(&pool)
+    .await?;
+    let id = begin(&pool, &document()).await?;
+    // A later change of the system settings does not change the stored ones.
+    sqlx::query("UPDATE system_setting SET combine_days = NULL, plan_capacity = false")
+        .execute(&pool)
+        .await?;
+    let record = read_record(&pool, id).await?;
+    let expected = json!({
+        "note": "invented", "start_date": day(0), "warm_up_days": 5, "days": 10, "trials": 2,
+        "seed": 0, "threads": processors(),
+        "policies": [{
+            "name": "system", "replan_days": 1, "display_horizon_days": 180, "combine_days": 14,
+            "plan_capacity": true, "capacity_limit_pct": "92.5", "capacity_buffer_days": 3,
+            "max_days_early": 0, "material_scope": "operation", "priority_policy": "due_date",
+            "forecast_scenario": "baseline"
+        }, {
+            "name": "own", "replan_days": 7, "display_horizon_days": 60, "combine_days": "item",
+            "plan_capacity": false, "capacity_limit_pct": "85.50", "capacity_buffer_days": 0,
+            "max_days_early": -1, "material_scope": "order", "priority_policy": "critical_ratio",
+            "forecast_scenario": "baseline"
+        }],
+        "events": {
+            "station_stops": null, "setup_time_factor": null, "run_time_factor": null,
+            "late_purchases": null, "late_transfers": null,
+            "part_use_factor": {"low": "1", "likely": "1.01", "high": "1.05"},
+            "assembly_scrap_pct": null
+        }
+    });
+    assert_eq!(record.start_settings(), expected);
+    let mut stored = expected.clone();
+    stored["timezone"] = json!("America/New_York");
+    stored["counted_from"] = json!(day(5));
+    stored["end_date"] = json!(day(15));
+    assert_eq!(record.settings, stored);
+    // Two policies with two trials. 15 days give 15 and 3 replans.
+    assert_eq!((record.trials_total, record.replans_total), (4, 36));
+
+    // The settings of a run start the same run again.
+    let again = parse_settings(&record.start_settings())?;
+    assert_eq!(json!(again.run.policies), expected["policies"]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn empty_system_settings_store_the_settings_of_the_items(pool: PgPool) -> TestResult {
+    let mut plain = document();
+    plain.as_object_mut().ok_or("object")?.remove("events");
+    let id = begin(&pool, &plain).await?;
+    let settings = read_record(&pool, id).await?.settings;
+    assert_eq!(settings["policies"][0]["combine_days"], "item");
+    assert_eq!(settings["policies"][0]["capacity_limit_pct"], "90");
+    let events = settings["events"].as_object().ok_or("events")?;
+    assert_eq!(events.len(), 7);
+    assert!(events.values().all(Value::is_null));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_scenario_without_a_forecast_is_a_wrong_setting(pool: PgPool) -> TestResult {
+    let mut settings = document();
+    settings["policies"][1]["forecast_scenario"] = json!("high");
+    let error = begin(&pool, &settings).await.expect_err("no forecast");
+    assert!(error.is_invalid_settings(), "{error}");
+    let fault = &error.setting_faults()[0];
+    assert_eq!(fault.field, "policies[1].forecast_scenario");
+    assert_eq!(fault.message, "names a scenario without a forecast");
+    assert_eq!(runs(&pool).await?, 0);
+
+    let fixture = mrp::Fixture::new(pool.clone()).await?;
+    let item = fixture.item("gear").await?;
+    fixture.forecast(item, "high", 5, 3).await?;
+    begin(&pool, &settings).await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn unsupported_start_data_is_counted_before_the_start(pool: PgPool) -> TestResult {
+    let f = mrp::Fixture::new(pool.clone()).await?;
+    let gear = f.item("gear").await?;
+    let origin = f.site("origin", f.site.subsidiary, 127).await?;
+    // Closed, unlimited and expired rows do not count.
+    let mut done = f.clone();
+    done.order_status = "closed";
+    done.work_order("done", gear, 1, 1, 0, 1).await?;
+    let past = done.transfer_order("past", origin.id, 0, 1).await?;
+    done.transfer_line(past, 1, gear, 5, 5, 5).await?;
+    f.lot_stock("old", gear, 5, 0).await?;
+    let stock = f.stock("free", gear, 50).await?;
+    let sale = f.sales_order("sale").await?;
+    let line = f.sales_line(sale, 1, gear, 9, 0, 3).await?;
+    let expired = f.allocation("expired").await?;
+    let demand = Demand::Sales(line, None);
+    f.lock(expired, 1, gear, Supply::Inventory(&stock), demand, 1)
+        .await?;
+    sqlx::query("UPDATE allocation SET expires_at = $1")
+        .bind(mrp::at(0))
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO production_execution (number, site_location_id, started_at, ended_at) VALUES ('old', $1, $2, $3), ('new', $1, NULL, NULL)")
+        .bind(f.site.id)
+        .bind(mrp::at(-3))
+        .bind(mrp::at(-2))
+        .execute(&pool)
+        .await?;
+    begin(&pool, &document()).await?;
+    assert_eq!(runs(&pool).await?, 1);
+
+    f.work_order("job", gear, 5, 0, 1, 2).await?;
+    f.work_order("job-2", gear, 5, 0, 1, 2).await?;
+    let moving = f.transfer_order("moving", origin.id, 0, 4).await?;
+    f.transfer_line(moving, 1, gear, 5, 5, 0).await?;
+    let active = f.allocation("active").await?;
+    f.lock(active, 1, gear, Supply::Inventory(&stock), demand, 1)
+        .await?;
+    f.lot_stock("fresh", gear, 5, 30).await?;
+    sqlx::query("UPDATE production_execution SET started_at = $1 WHERE number = 'new'")
+        .bind(mrp::at(-1))
+        .execute(&pool)
+        .await?;
+    let error = begin(&pool, &document()).await.expect_err("open data");
+    assert!(error.is_unsupported_data(), "{error}");
+    let found: Vec<_> = error
+        .data_problems()
+        .iter()
+        .map(|problem| (problem.code, problem.count))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (DataProblemCode::OpenWorkOrders, 2),
+            (DataProblemCode::OpenTransferOrders, 1),
+            (DataProblemCode::Reservations, 1),
+            (DataProblemCode::ExpiringStock, 1),
+            (DataProblemCode::RunningExecutions, 1),
+        ]
+    );
+    assert_eq!(
+        error.data_problems()[0].message,
+        "The database has 2 open work orders. A simulation cannot start with this data."
+    );
+    // Nothing was stored, and the lock is free.
+    assert_eq!(runs(&pool).await?, 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn firm_orders_and_the_setup_matrix_prevent_a_start(pool: PgPool) -> TestResult {
+    let f = mrp::Fixture::new(pool.clone()).await?;
+    let gear = f.item("gear").await?;
+    f.buy(gear, 2).await?;
+    let sale = f.sales_order("sale").await?;
+    f.sales_line(sale, 1, gear, 9, 0, 5).await?;
+    let options = wamn_mrp::RunOptions {
+        extract: wamn_mrp::ExtractOptions::new(mrp::snapshot_at()),
+        run_type: wamn_mrp::RunType::Authoritative,
+        snapshot_uri: None,
+    };
+    wamn_mrp::run(&pool, &options).await?;
+    let order: uuid::Uuid = sqlx::query_scalar("SELECT id FROM mrp_planned_order")
+        .fetch_one(&pool)
+        .await?;
+    // A plan that nobody confirmed does not matter.
+    begin(&pool, &document()).await?;
+    let firm = wamn_mrp::firm_planned_order(&pool, order).await?;
+    sqlx::raw_sql(
+        "INSERT INTO sched_setup_family (id, code, name) VALUES (uuidv7(), 'RED', 'Red');
+         INSERT INTO sched_resource_group (id, site_location_id, code, name)
+         SELECT uuidv7(), id, 'G', 'G' FROM location WHERE site;
+         INSERT INTO sched_setup_matrix (id, group_id, from_type, to_setup_family_id, setup_s)
+         SELECT uuidv7(), g.id, 'any', f.id, 60 FROM sched_resource_group g, sched_setup_family f",
+    )
+    .execute(&pool)
+    .await?;
+    let error = begin(&pool, &document()).await.expect_err("firm order");
+    let codes: Vec<_> = error.data_problems().iter().map(|p| p.code).collect();
+    assert_eq!(
+        codes,
+        [
+            DataProblemCode::FirmPlannedOrders,
+            DataProblemCode::SetupMatrix
+        ]
+    );
+    // The purchase order after the conversion is allowed.
+    wamn_mrp::convert_firm_planned_order(&pool, firm.id).await?;
+    sqlx::query("DELETE FROM sched_setup_matrix")
+        .execute(&pool)
+        .await?;
+    begin(&pool, &document()).await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_first_and_the_last_accepted_date_start_a_run(pool: PgPool) -> TestResult {
+    for date in ["0001-01-01", "9999-12-31"] {
+        let mut settings = document();
+        settings["start_date"] = json!(date);
+        let id = begin(&pool, &settings).await?;
+        assert_eq!(
+            read_record(&pool, id).await?.settings["start_date"],
+            json!(date)
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_of_an_empty_factory_completes(pool: PgPool) -> TestResult {
+    let run = start_run(&pool, parse_settings(&document())?).await?;
+    let id = run.run_id();
+    run.complete(|warnings| assert!(warnings.is_empty(), "{warnings:?}"))
+        .await?;
+    let record = read_record(&pool, id).await?;
+    assert_eq!(record.status, RunStatus::Completed);
+    assert_eq!((record.trials_done, record.replans_done), (4, 36));
+    assert_eq!(record.warnings, Some(Vec::new()));
+    Ok(())
+}

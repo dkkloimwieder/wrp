@@ -359,6 +359,38 @@ Without exactly one active source for the route, it ejects the transfer. It neve
 It also ejects transfers that wait for their own goods, such as two transfer orders that supply each other. The message names the cycle.
 See [§2, point 11](docs/plan/wamn_sched_v0_8.md#2-locked-policy-decisions) and [§4.6](docs/plan/wamn_sched_v0_8.md#46-transfers) of the scheduling document for all rules.
 
+## The wamn-sim command
+
+`wamn-sim` runs the factory forward in time under several planning policies and compares them.
+It plans, schedules and works in memory. It changes no orders and no stock in the database.
+The [simulation document](docs/plan/wamn_sim_v0_1.md) explains the loop, the random events, the formulas and the limits.
+Do not mix it with `simulation` in the MRP and scheduling runs. That option saves one plan without publishing it.
+
+The command reads `DATABASE_URL` or accepts `--database-url`.
+
+- `run --input FILE` simulates all policies of a settings file, stores the results and prints them. The command waits for the end.
+- `show RUN_ID` prints the state and the results of a stored run.
+
+Two example files compare a window of 7 days with one of 30 days for combined needs.
+[no-events.json](crates/wamn-sim/examples/no-events.json) has one trial without random events.
+[events.json](crates/wamn-sim/examples/events.json) has 20 trials with station stops, late orders, scrap and other events. All numbers in both files are invented.
+
+```bash
+cargo run --release -p wamn-sim -- run --input crates/wamn-sim/examples/no-events.json
+```
+
+A simulation needs a catalog with [costs and rates](#calculate-the-standard-cost).
+The run does not start if the database has open work orders, firm planned orders, open transfer orders, reservations or usable stock with an expiration date.
+It also refuses running production executions and a setup matrix. The message gives the number of each.
+Other problems need the complete data, for example a missing price or an open purchase without a receipt date. They end the run as `failed` before its first trial. The message names at most ten records for each type of problem and gives the number of the others.
+Each item that MRP plans needs a valid source for every plan of the run, even without demand. If its last source ends before the last plan, the run fails in the same way.
+Warnings do not stop the run. For example, the last source of an item can end after the last plan, but within its horizon. `run` prints them at once, and `show` prints them with the results.
+Use a fresh database with the [demo catalog](#plan-and-schedule-10000-items) and sales for the counted days.
+Give the sales enough time after the warm-up, and choose a warm-up that is longer than the longest chain of lead times.
+
+Only one simulation runs in a database at a time. If the command stops early, the run has no results.
+The next start then marks it as failed.
+
 ## Planning API
 
 The service has no login. Use it only on your local machine.
@@ -509,6 +541,23 @@ List the planned transfers with their origin.
 ```bash
 curl -fsS "$api/mrp/table/mrp_planned_order?order_type=transfer&limit=5" | jq '.rows'
 ```
+
+### Add planned yield and scrap
+
+`GET /api/demo/catalog` accepts two percentages for the [simulation](#simulate-the-factory). Supply each one at most once.
+
+- `yield_pct` sets the planned yield of every make source. Use a number above 0 and at most 100 with up to six decimal places. The default is 100.
+- `scrap_allowance_pct` sets the scrap allowance of every BOM line. Use a number from 0 to 100 with up to four decimal places. The default is 0.
+
+If one of them has another value than its default, every source gets `order_multiple` 1. Lots then start whole units.
+With both defaults the catalog does not change.
+
+```bash
+curl -fsS "$api/demo/catalog?sites=2&max_order_factor=5&yield_pct=95&scrap_allowance_pct=2" |
+  curl -fsS --json @- "$api/import" | jq '.item'
+```
+
+A later import with the defaults does not reset these fields. Use a fresh database to return to them.
 
 ### Compare two schedules
 
@@ -752,6 +801,33 @@ The answer lists the first 500 problems. `errors_total` counts all of them. Each
 `wamn-mrp standard-cost --date 2026-01-05` runs the same calculation and prints every problem.
 The stored costs change only through this calculation. Compare `cost_date` and `calculated_at` with your last change of a price or rate.
 
+### Simulate the factory
+
+`POST /api/simulation/run` starts a [simulation](#the-wamn-sim-command) and answers at once with HTTP 202 and the run ID.
+The body has the same format as the settings file. The work continues in the background.
+
+```bash
+run_id=$(curl -fsS --json @crates/wamn-sim/examples/no-events.json "$api/simulation/run" | jq -er '.run_id')
+curl -fsS "$api/simulation/$run_id" | jq '{status,replans_done,replans_total,error_message}'
+curl -fsS "$api/simulation?status=completed&limit=10" | jq '.simulations'
+```
+
+- Wrong settings give HTTP 422. The answer lists all of them, each with its field, for example `policies[1].capacity_limit_pct`.
+- Data that a simulation cannot start with also gives HTTP 422, with a code and the number of rows. The service finds other problems of the data later, because they need the complete data. The run then ends as `failed`, and `error_message` is one line of text. It names at most ten records for each type of problem and gives the number of the others. Some problems appear only after you correct the first ones, for example a station that never opens or an error of MRP or the scheduler.
+- `warnings` in the detail lists facts about the data that do not stop the run. For example, the last source of an item can end after the last plan, but within its horizon. The list is null until the run has read its data. The service also writes the warnings to its log.
+- If another simulation runs in the database, the answer is HTTP 409 with its `run_id`.
+- `heartbeat_at` changes about every two seconds. If it is much older, the service of the run stopped. The next start of the service or of a simulation marks such a run as `failed`.
+
+When the status is `completed`, the detail has the report of each policy and the comparison with the first one.
+Read single trials and the cost of each item with the [table read](#read-one-table). The parameter `run` is required here.
+
+```bash
+curl -fsS "$api/simulation/$run_id" |
+  jq '.policies[] | {name, missed: .values.missed_lines, stock: .values.stock_value_avg}'
+curl -fsS "$api/simulation/table/sim_result?run=$run_id&sort=policy_number,trial" | jq '.total'
+curl -fsS "$api/simulation/table/sim_item_cost?run=$run_id&sort=-cost_difference&limit=5" | jq '.rows'
+```
+
 ### Change the forecast
 
 Export the baseline forecast for the demo site.
@@ -818,6 +894,11 @@ A separate dependency graph follows actual assignments, including old jobs. It c
 `wamn-sched` saves the result and ejected orders together.
 See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for work order dates and shift segments.
 
+### Simulation crates
+
+[wamn-sim](crates/wamn-sim/) reads the start data in one read-only transaction, controls the run and stores the results.
+[sim-core](crates/sim-core/) runs the factory in memory. It calls `mrp-core`, `sched-core` and `cost-core`.
+
 ### Database migrations
 
 - [0001](migrations/0001_wamn_base_standin.sql) creates the base catalog stand-ins and lookup rows for MRP. It also creates `lot`, `lot_status`, `shift_calendar`, `shift_calendar_window`, `shift_calendar_exception`, `work_center_shift_calendar` and `system_setting`.
@@ -834,6 +915,8 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
   It rewrites all stored planned orders once, so it can take minutes on a database with millions of them.
 - [0012](migrations/0012_combine_days_setting.sql) adds `combine_days` to `system_setting` and `mrp_run`.
 - [0013](migrations/0013_cost.sql) adds `item.unit_cost`, the hourly rates of work centers, `item_source.standard_lot_qty` and the table `item_standard_cost`.
+- [0014](migrations/0014_simulation.sql) creates `sim_run`, `sim_result` and `sim_item_cost` for the factory simulation.
+- [0015](migrations/0015_simulation_warnings.sql) adds `warnings` to `sim_run`.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.
@@ -1405,6 +1488,7 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 
 ## Known limits
 
+- The factory simulation has [its own limits](docs/plan/wamn_sim_v0_1.md#12-limits).
 - With `material_scope = 'operation'`, a job can start and then wait for the parts of a later operation.
 - The scheduler plans transfers without trucks and without loading capacity. Any number of transfers can leave at the same time.
 - Even if the goods are ready, a transfer never leaves before its planned dispatch date.

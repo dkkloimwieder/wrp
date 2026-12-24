@@ -7,14 +7,14 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sim_core::result::{
-    ItemCost, PolicyTrials, SimulationResult, TrialValues, WorkCenterHours, validate,
+    ItemCost, PolicyTrials, SimulationResult, TrialValues, WorkCenterHours, round_stored, validate,
     validate_trials,
 };
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
-use crate::{Error, error};
+use crate::{Error, error, settings};
 
 // These limit the size of one JSON parameter. A trial has an entry for each
 // work center. A run can have more than 100,000 item costs.
@@ -24,7 +24,8 @@ const ITEMS_PER_INSERT: usize = 5_000;
 const READ_ONLY: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
 
 const RUN_COLUMNS: &str = "id, engine_version, settings::text AS settings, status, trials_total,
-    trials_done, replans_total, replans_done, started_at, heartbeat_at, completed_at, error_message";
+    trials_done, replans_total, replans_done, started_at, heartbeat_at, completed_at, error_message,
+    warnings::text AS warnings";
 
 /// The state of a stored run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, sqlx::Type)]
@@ -66,6 +67,10 @@ pub struct RunRecord {
     pub completed_at: Option<DateTime<Utc>>,
     /// The reason of a failed run.
     pub error_message: Option<String>,
+    /// Facts about the start data that did not prevent the run.
+    ///
+    /// Absent until the run has read its start data without a problem.
+    pub warnings: Option<Vec<String>>,
 }
 
 /// A stored run with the values of each policy and trial.
@@ -82,6 +87,14 @@ impl RunRecord {
     #[must_use]
     pub fn note(&self) -> Option<&str> {
         self.settings.get("note")?.as_str()
+    }
+
+    /// Returns the settings without the fields that the start added.
+    ///
+    /// [parse_settings](crate::parse_settings) accepts them for a new run.
+    #[must_use]
+    pub fn start_settings(&self) -> Value {
+        settings::without_added(&self.settings)
     }
 
     /// Returns the seed of the settings.
@@ -150,13 +163,24 @@ fn same_value(one: Option<&Value>, other: Option<&Value>) -> bool {
     }
 }
 
+/// The first sort key of a list of runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunSort {
+    /// The start of the run.
+    StartedAt,
+    /// The state of the run as text. Runs with the same state have the newest first.
+    Status,
+}
+
 /// Which runs [list_runs] reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListOptions {
     /// Only runs in this state, or all runs.
     pub status: Option<RunStatus>,
-    /// Sorts by the start of the run, the newest or the oldest first.
-    pub newest_first: bool,
+    /// The value that sorts the list.
+    pub sort: RunSort,
+    /// Whether the highest value comes first.
+    pub descending: bool,
     /// Highest number of runs in the answer.
     pub limit: u32,
     /// Number of runs to skip.
@@ -172,7 +196,7 @@ pub struct RunList {
     pub runs: Vec<RunRecord>,
 }
 
-/// Reads one page of runs, sorted by their start.
+/// Reads one page of runs in a fixed order.
 ///
 /// # Errors
 ///
@@ -185,10 +209,14 @@ pub async fn list_runs(pool: &PgPool, options: &ListOptions) -> Result<RunList, 
             .bind(options.status)
             .fetch_one(&mut *tx)
             .await?;
-    let direction = if options.newest_first { "DESC" } else { "ASC" };
+    let direction = if options.descending { "DESC" } else { "ASC" };
+    let order = match options.sort {
+        RunSort::StartedAt => format!("started_at {direction}, id {direction}"),
+        RunSort::Status => format!("status {direction}, started_at DESC, id DESC"),
+    };
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {RUN_COLUMNS} FROM sim_run WHERE $1::text IS NULL OR status = $1
-         ORDER BY started_at {direction}, id {direction} LIMIT $2 OFFSET $3"
+         ORDER BY {order} LIMIT $2 OFFSET $3"
     )))
     .bind(options.status)
     .bind(i64::from(options.limit))
@@ -200,6 +228,29 @@ pub async fn list_runs(pool: &PgPool, options: &ListOptions) -> Result<RunList, 
         total: u64::try_from(total).map_err(decode)?,
         runs: rows.iter().map(run_record).collect::<sqlx::Result<_>>()?,
     })
+}
+
+/// Reads one run without its values.
+///
+/// This stays fast for a run with many trials. Use it to see the progress.
+///
+/// # Errors
+///
+/// Returns [an unknown run](Error::is_unknown_run) if there is no such run,
+/// or an error for a database failure.
+pub async fn read_record(pool: &PgPool, id: Uuid) -> Result<RunRecord, Error> {
+    record(&mut *pool.acquire().await?, id).await
+}
+
+async fn record(db: &mut PgConnection, id: Uuid) -> Result<RunRecord, Error> {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {RUN_COLUMNS} FROM sim_run WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| error::unknown_run(id))?;
+    Ok(run_record(&row)?)
 }
 
 /// Reads one run with the values of its trials.
@@ -214,14 +265,7 @@ pub async fn list_runs(pool: &PgPool, options: &ListOptions) -> Result<RunList, 
 pub async fn read_run(pool: &PgPool, id: Uuid) -> Result<StoredRun, Error> {
     // The status and the rows must come from the same state of the database.
     let mut tx = pool.begin_with(READ_ONLY).await?;
-    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT {RUN_COLUMNS} FROM sim_run WHERE id = $1"
-    )))
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| error::unknown_run(id))?;
-    let record = run_record(&row)?;
+    let record = record(&mut tx, id).await?;
     let policies = if record.status == RunStatus::Completed {
         let rows = sqlx::query(
             "SELECT *, work_centers::text AS work_center_text FROM sim_result
@@ -240,6 +284,8 @@ pub async fn read_run(pool: &PgPool, id: Uuid) -> Result<StoredRun, Error> {
 
 fn run_record(row: &PgRow) -> sqlx::Result<RunRecord> {
     let settings: String = row.try_get("settings")?;
+    let warnings: Option<String> = row.try_get("warnings")?;
+    let warnings = warnings.map(|text| serde_json::from_str(&text)).transpose();
     Ok(RunRecord {
         id: row.try_get("id")?,
         engine_version: row.try_get("engine_version")?,
@@ -253,6 +299,7 @@ fn run_record(row: &PgRow) -> sqlx::Result<RunRecord> {
         heartbeat_at: row.try_get("heartbeat_at")?,
         completed_at: row.try_get("completed_at")?,
         error_message: row.try_get("error_message")?,
+        warnings: warnings.map_err(decode)?,
     })
 }
 
@@ -346,7 +393,21 @@ struct TrialRow<'a> {
     policy_name: &'a str,
     trial: usize,
     #[serde(flatten)]
-    values: &'a TrialValues,
+    values: TrialValues,
+}
+
+// The work centers are JSON, where no column type rounds a number.
+fn stored(values: &TrialValues) -> TrialValues {
+    let mut values = values.clone();
+    let number = |value: Decimal| round_stored(value).normalize();
+    for hours in &mut values.work_centers {
+        hours.setup_hours = number(hours.setup_hours);
+        hours.run_hours = number(hours.run_hours);
+        hours.stop_hours = number(hours.stop_hours);
+        hours.open_hours = number(hours.open_hours);
+        hours.load_pct = hours.load_pct.map(number);
+    }
+    values
 }
 
 #[derive(Serialize)]
@@ -371,7 +432,7 @@ pub(crate) fn rows(run_id: Uuid, result: &SimulationResult) -> Result<Rows, Erro
                 policy_number: index + 1,
                 policy_name: &policy.name,
                 trial: trial + 1,
-                values,
+                values: stored(values),
             });
         }
     }

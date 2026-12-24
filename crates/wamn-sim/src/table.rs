@@ -88,7 +88,7 @@ const GROUPS: &[Group] = &[
 ///
 /// With several trials a cell has the mean and the values at 10, 50 and 90
 /// percent. With one trial it has only the value. A run without results
-/// gives only its state. The hours of each work center are not in the text.
+/// gives only its state and the warnings of its start data. The hours of each work center are not in the text.
 #[must_use]
 pub fn format_run(run: &StoredRun) -> String {
     let record = &run.record;
@@ -108,6 +108,9 @@ pub fn format_run(run: &StoredRun) -> String {
     if let Some(message) = &record.error_message {
         text.push_str(message);
         text.push('\n');
+    }
+    for warning in record.warnings.iter().flatten() {
+        let _ = writeln!(text, "Warning: {warning}");
     }
     let Some(policies) = &run.policies else {
         return text;

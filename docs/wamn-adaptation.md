@@ -189,6 +189,19 @@ A second calculation waits. Changes of item sources and the storage of rows that
 A transaction that needs both tables must lock `item_source` first. Otherwise a deletion of a source can end in a deadlock.
 The calculation reads costs, rates, setup times and run rates with 15 decimals. A setup time or run rate of 1000000000000 or more is an error.
 
+## Adapt the simulation
+
+Keep the three tables of [migration 0014](../migrations/0014_simulation.sql) and `sim_run.warnings` from [migration 0015](../migrations/0015_simulation_warnings.sql). Only `wamn-sim` writes them. Exclude them from the generated write operations.
+The [simulation document](plan/wamn_sim_v0_1.md) defines the loop and the results.
+
+- One database session owns a run from its start to its end. It holds the advisory lock `WAMN-SIM`, the 64-bit number of these eight ASCII bytes. Reserve this key.
+- This lock does not stop MRP, scheduling or postings. The simulation reads its data once, in one read-only transaction.
+- The calculation needs one process for the whole run, with several threads and minutes or hours of time. It cannot continue after a stop.
+- Call `wamn_sim::fail_lost_runs` when a service starts. It marks runs without a lock as failed.
+- `sim_item_cost` refers to `item` and `location`. An item with simulation results cannot be deleted. Delete the run first, which also deletes its results.
+- `sim_run.settings` contains the complete settings. `sim_result.work_centers` has the ID of each work center in JSON without a foreign key.
+- All values use one currency.
+
 ## Replace the posting commands
 
 [ops.rs](../crates/wamn-mrp/src/ops.rs) supplies two stand-ins for base catalog commands. Neither writes the inventory transaction history in `inv_trx`.

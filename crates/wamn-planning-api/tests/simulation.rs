@@ -1,0 +1,516 @@
+//! Simulations over HTTP: start, progress, results and tables.
+
+#[path = "simulation/client.rs"]
+mod client;
+mod common;
+#[path = "../../wamn-sim/tests/common/mod.rs"]
+mod fake;
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use client::{RUN, call, get, post, service, stop, wait_for_end};
+use fake::{TestResult, keys, new_run, result, result_rows};
+use serde_json::{Value, json};
+use sqlx::{Connection, PgConnection, PgPool};
+use tokio::time::{sleep, timeout};
+use uuid::Uuid;
+use wamn_sim::{Counters, RunHandle, RunStatus, admit, read_record};
+
+fn settings() -> Value {
+    json!({
+        "note": "two policies", "start_date": "2026-01-05", "days": 3, "threads": 1,
+        "policies": [{"name": "base", "combine_days": 7}, {"name": "weekly", "replan_days": 7}]
+    })
+}
+
+async fn runs(pool: &PgPool) -> sqlx::Result<i64> {
+    sqlx::query_scalar("SELECT count(*) FROM sim_run")
+        .fetch_one(pool)
+        .await
+}
+
+/// Starts a run after PostgreSQL has freed the lock of an earlier one.
+async fn admit_next(pool: &PgPool) -> Result<RunHandle> {
+    loop {
+        match admit(pool, &new_run()).await {
+            Err(error) if error.is_run_in_progress() => {}
+            run => return Ok(run?),
+        }
+    }
+}
+
+/// Holds the end of every run until the returned session closes.
+async fn hold_ends(pool: &PgPool) -> Result<PgConnection> {
+    sqlx::raw_sql(
+        "CREATE FUNCTION wait_for_test() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.status <> 'running' THEN PERFORM pg_advisory_xact_lock(45); END IF;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER wait_for_test BEFORE UPDATE ON sim_run
+         FOR EACH ROW EXECUTE FUNCTION wait_for_test()",
+    )
+    .execute(pool)
+    .await?;
+    let mut barrier = pool.acquire().await?.detach();
+    sqlx::query("SELECT pg_advisory_lock(45)")
+        .execute(&mut barrier)
+        .await?;
+    Ok(barrier)
+}
+
+// Test 45 of the order.
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_45_one_of_two_starts_runs_and_the_other_gets_409(pool: PgPool) -> TestResult {
+    // The first run must not end before the second request, however fast it is.
+    let barrier = hold_ends(&pool).await?;
+    let body = settings().to_string();
+    let post = || common::request(&pool, "POST", RUN, "application/json", body.as_bytes());
+    let (one, two) = tokio::join!(post(), post());
+    let (one, two) = (one?, two?);
+    let (winner, loser) = if one.status == 202 {
+        (one, two)
+    } else {
+        (two, one)
+    };
+    assert_eq!((winner.status, loser.status), (202, 409), "{}", loser.body);
+    let started: Value = serde_json::from_str(&winner.body)?;
+    let id = started["run_id"].as_str().context("run_id")?;
+    assert_eq!(started, json!({"run_id": id, "status": "running"}));
+    let refused: Value = serde_json::from_str(&loser.body)?;
+    assert_eq!(
+        refused,
+        json!({"code": "conflict", "message": "Another simulation runs in this database.",
+               "run_id": id})
+    );
+    assert_eq!(runs(&pool).await?, 1);
+    let run = get(&pool, &format!("/api/simulation/{id}")).await?;
+    assert_eq!(run["status"], "running");
+    assert_eq!(run["policies"][0]["settings"]["combine_days"], 7);
+    assert_eq!(run["policies"][1]["settings"]["combine_days"], "item");
+    assert_eq!(run["replans_total"], 4);
+
+    barrier.close().await?;
+    wait_for_end(&pool, id.parse()?).await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_without_its_session_becomes_failed_and_is_in_the_log(pool: PgPool) -> TestResult {
+    let barrier = hold_ends(&pool).await?;
+    let (program, address) = service(&pool)?;
+    let work = async {
+        let id = post(&address, &settings()).await?;
+
+        // End the session while it stores the end of the run.
+        let session: i32 = timeout(Duration::from_secs(60), async {
+            loop {
+                let waiting = sqlx::query_scalar(
+                    "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND objid = 45
+                       AND NOT granted AND database =
+                           (SELECT oid FROM pg_database WHERE datname = current_database())",
+                )
+                .fetch_optional(&pool)
+                .await?;
+                if let Some(pid) = waiting {
+                    return anyhow::Ok(pid);
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+        let ended: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 10000)")
+            .bind(session)
+            .fetch_one(&pool)
+            .await?;
+        ensure!(ended, "The session of the run is still alive");
+        barrier.close().await?;
+        anyhow::Ok((id, wait_for_end(&pool, id).await?))
+    };
+    let end = work.await;
+    let log = stop(program)?;
+    let (id, status) = end.with_context(|| format!("log: {log}"))?;
+    assert_eq!(status, RunStatus::Failed);
+    let message = read_record(&pool, id).await?.error_message;
+    let message = message.context("message")?;
+    assert!(message.contains("lost its database session"), "{message}");
+    assert!(log.contains(&id.to_string()), "{log}");
+    Ok(())
+}
+
+// Test 45 of the order: a stopped service, as seen by the next service.
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_45_a_new_service_marks_the_run_of_a_stopped_one(pool: PgPool) -> TestResult {
+    let run = admit(&pool, &new_run()).await?;
+    let id = run.run_id();
+    // The first service sees that the run is alive.
+    let start = || stop(service(&pool)?.0);
+    assert_eq!(start()?, "");
+    assert_eq!(read_record(&pool, id).await?.status, RunStatus::Running);
+    drop(run);
+    // The lock ends with the session of the stopped service.
+    timeout(Duration::from_secs(30), async {
+        while read_record(&pool, id).await?.status == RunStatus::Running {
+            start()?;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    let run = get(&pool, &format!("/api/simulation/{id}")).await?;
+    assert_eq!(run["status"], "failed");
+    assert!(run["completed_at"].is_string());
+    let message = run["error_message"].as_str().context("message")?;
+    assert!(message.contains("lost its database session"), "{message}");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_wrong_setting_is_named_by_its_field(pool: PgPool) -> TestResult {
+    let wrong = json!({
+        "start_date": "2026-01-05", "days": 4000, "trials": 1001, "seed": 9_007_199_254_740_992_i64,
+        "policies": [
+            {"name": "base", "forecast_scenario": ""},
+            {"name": "base", "capacity_limit_pct": 80}
+        ],
+        "events": {"late_purchases": {"percent": "20", "days": {"low": "4", "likely": "3", "high": "15"}}}
+    });
+    let error = call(&pool, "POST", RUN, &wrong, 422).await?;
+    assert_eq!(error["code"], "invalid_data");
+    assert_eq!(error["message"], "The settings have 7 errors.");
+    let fields: Vec<_> = error["errors"]
+        .as_array()
+        .context("errors")?
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry["code"], "invalid_setting");
+            assert!(entry["message"].is_string());
+            entry["field"].as_str().unwrap_or_default()
+        })
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            "seed",
+            "policies[1].capacity_limit_pct",
+            "days",
+            "trials",
+            "policies[0].forecast_scenario",
+            "policies[1].name",
+            "events.late_purchases.days",
+        ]
+    );
+    let mut unknown = settings();
+    unknown["policies"][1]["forecast_scenario"] = json!("high");
+    let error = call(&pool, "POST", RUN, &unknown, 422).await?;
+    assert_eq!(error["message"], "The settings have 1 error.");
+    assert_eq!(error["errors"][0]["field"], "policies[1].forecast_scenario");
+    for (body, status) in [("[]", 400), ("{", 400)] {
+        let media = "application/json";
+        let reply = common::request(&pool, "POST", RUN, media, body.as_bytes()).await?;
+        assert_eq!(reply.status, status);
+    }
+    assert_eq!(runs(&pool).await?, 0);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn unsupported_start_data_is_refused_with_its_counts(pool: PgPool) -> TestResult {
+    keys(&pool).await?;
+    sqlx::query(
+        "INSERT INTO production_execution (number, site_location_id, started_at)
+         SELECT 'E' || n, id, now() FROM location, generate_series(1, 2) n WHERE site",
+    )
+    .execute(&pool)
+    .await?;
+    let error = call(&pool, "POST", RUN, &settings(), 422).await?;
+    assert_eq!(
+        error,
+        json!({
+            "code": "invalid_data",
+            "message": "The simulation cannot start. The data has 1 problem.",
+            "errors": [{
+                "code": "running_executions", "count": 2,
+                "message": "The database has 2 running production executions. A simulation cannot start with this data."
+            }]
+        })
+    );
+    assert_eq!(runs(&pool).await?, 0);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResult {
+    let keys = keys(&pool).await?;
+    let mut new = new_run();
+    let policy = |name: &str, days: Value| json!({"name": name, "combine_days": days, "capacity_limit_pct": "90"});
+    new.settings = json!({
+        "note": "invented", "start_date": "2026-01-05", "counted_from": "2026-01-07",
+        "end_date": "2026-01-17", "timezone": "UTC", "warm_up_days": 2, "days": 10, "trials": 2,
+        "seed": 7, "policies": [policy("base", json!(7)), policy("combine 30", json!(30))]
+    });
+    let mut run = admit(&pool, &new).await?;
+    let id = run.run_id();
+    let path = format!("/api/simulation/{id}");
+    let before = get(&pool, &path).await?;
+    let done = Counters {
+        trials: 1,
+        replans: 11,
+    };
+    run.save_progress(done).await?;
+    let during = get(&pool, &path).await?;
+    assert_eq!(
+        (&before["replans_done"], &during["replans_done"]),
+        (&json!(0), &json!(11))
+    );
+    assert_eq!(
+        (&during["trials_done"], &during["trials_total"]),
+        (&json!(1), &json!(4))
+    );
+    assert!(during["heartbeat_at"].as_str() > before["heartbeat_at"].as_str());
+    assert_eq!(during["completed_at"], Value::Null);
+    assert_eq!(during["varied"], json!(["combine_days"]));
+    // The settings start the same run again. The other three fields are results of the start.
+    let mut again = new.settings.clone();
+    for name in ["counted_from", "end_date", "timezone"] {
+        assert_eq!(during[name], again[name]);
+        again.as_object_mut().context("settings")?.remove(name);
+    }
+    assert_eq!(during["settings"], again);
+    assert_eq!(
+        during["policies"],
+        json!([
+            {"number": 1, "name": "base", "changes": {},
+             "settings": {"combine_days": 7, "capacity_limit_pct": "90"},
+             "values": null, "work_centers": null, "compared_with_first": null},
+            {"number": 2, "name": "combine 30", "changes": {"combine_days": 30},
+             "settings": {"combine_days": 30, "capacity_limit_pct": "90"},
+             "values": null, "work_centers": null, "compared_with_first": null}
+        ])
+    );
+
+    run.finish(&result(keys), done).await?;
+    let router = wamn_planning_api::router(pool.clone());
+    let read = async || {
+        let reply = common::request_with_router(router.clone(), "GET", &path, "", b"").await?;
+        assert_eq!(reply.content_type, "application/json");
+        anyhow::Ok((reply.status, reply.body))
+    };
+    let (status, body) = read().await?;
+    assert_eq!(status, 200, "{body}");
+    let complete: Value = serde_json::from_str(&body)?;
+    assert_eq!(complete["status"], "completed");
+    let [first, second] = complete["policies"]
+        .as_array()
+        .context("policies")?
+        .as_slice()
+    else {
+        return Err("two policies".into());
+    };
+    assert_eq!(
+        first["values"].as_object().map(serde_json::Map::len),
+        Some(34)
+    );
+    // Missed lines are 10 and 1 for the base policy and 5 and 1 for the other one.
+    assert_eq!(
+        first["values"]["missed_lines"],
+        json!({"mean": "5.5", "p10": "1", "p50": "1", "p90": "10", "trials_with_value": 2})
+    );
+    assert_eq!(
+        first["values"]["average_days_late"],
+        json!({"mean": "2.5", "p10": "2.5", "p50": "2.5", "p90": "2.5", "trials_with_value": 1})
+    );
+    assert_eq!(first["compared_with_first"], Value::Null);
+    assert_eq!(
+        second["compared_with_first"]["missed_lines"],
+        json!({"better": 1, "equal": 1, "worse": 0})
+    );
+    let center = &first["work_centers"][0];
+    assert_eq!(
+        center["work_center_id"],
+        json!(keys.work_center.to_string())
+    );
+    assert_eq!(center["site_location_id"], json!(keys.site.to_string()));
+    assert_eq!(center["number"], "test-site-center");
+    assert_eq!(center["site"], "test-site");
+    assert_eq!(center["load_pct"]["mean"], "62.5");
+    assert!(first.get("trials").is_none());
+
+    // The trials are read once. A deleted run is still unknown at once.
+    sqlx::query("UPDATE sim_result SET setup_hours = 99")
+        .execute(&pool)
+        .await?;
+    assert_eq!(read().await?, (200, body));
+    // The names come from the present catalog, also for a run that was read before.
+    let center = async || {
+        let answer: Value = serde_json::from_str(&read().await?.1)?;
+        let center = &answer["policies"][0]["work_centers"][0];
+        assert_eq!(center["load_pct"]["mean"], "62.5");
+        anyhow::Ok((center["number"].clone(), center["site"].clone()))
+    };
+    sqlx::query("UPDATE work_center SET number = 'renamed'")
+        .execute(&pool)
+        .await?;
+    assert_eq!(center().await?, (json!("renamed"), json!("test-site")));
+    sqlx::query("DELETE FROM work_center")
+        .execute(&pool)
+        .await?;
+    assert_eq!(center().await?, (Value::Null, Value::Null));
+    sqlx::query("DELETE FROM sim_run").execute(&pool).await?;
+    assert_eq!(result_rows(&pool).await?, (0, 0));
+    assert_eq!(read().await?.0, 404);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_trial_gives_single_values_and_a_failure_gives_its_message(pool: PgPool) -> TestResult {
+    let keys = keys(&pool).await?;
+    let mut single = result(keys);
+    for policy in &mut single.policies {
+        policy.trials.truncate(1);
+    }
+    let mut new = new_run();
+    new.trials_total = 2;
+    let mut run = admit(&pool, &new).await?;
+    run.finish(&single, Counters::default()).await?;
+    let answer = get(&pool, &format!("/api/simulation/{}", run.run_id())).await?;
+    let policy = &answer["policies"][1];
+    assert_eq!(policy["values"]["missed_lines"], json!({"value": "5"}));
+    assert_eq!(policy["compared_with_first"], Value::Null);
+
+    let mut run = admit_next(&pool).await?;
+    run.fail("no route for item gear\nstack frame", Counters::default())
+        .await?;
+    let answer = get(&pool, &format!("/api/simulation/{}", run.run_id())).await?;
+    assert_eq!(answer["status"], "failed");
+    assert_eq!(answer["error_message"], "no route for item gear");
+    assert_eq!(answer["policies"][0]["values"], Value::Null);
+
+    for (path, status) in [
+        (format!("/api/simulation/{}", Uuid::now_v7()), 404),
+        ("/api/simulation/first".to_owned(), 400),
+        (RUN.to_owned(), 405),
+    ] {
+        call(&pool, "GET", &path, &Value::Null, status).await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_list_has_pages_a_sort_and_a_state_filter(pool: PgPool) -> TestResult {
+    assert_eq!(
+        get(&pool, "/api/simulation").await?,
+        json!({"simulations": [], "total": 0})
+    );
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let mut run = admit_next(&pool).await?;
+        run.fail("no stock", Counters::default()).await?;
+        ids.push(run.run_id().to_string());
+    }
+    let run = admit_next(&pool).await?;
+    ids.push(run.run_id().to_string());
+    let page = async |query: &str| {
+        let list = get(&pool, &format!("/api/simulation{query}")).await?;
+        let rows = list["simulations"].as_array().context("rows")?;
+        let positions: Vec<_> = rows
+            .iter()
+            .map(|row| ids.iter().position(|id| row["id"] == *id))
+            .collect();
+        let positions: Option<Vec<_>> = positions.into_iter().collect();
+        anyhow::Ok((list["total"].as_i64(), positions.context("unknown run")?))
+    };
+    for (query, total, expected) in [
+        ("", 3, vec![2, 1, 0]),
+        ("?sort=started_at", 3, vec![0, 1, 2]),
+        ("?sort=-started_at&limit=1&offset=1", 3, vec![1]),
+        ("?status=failed&limit=1", 2, vec![1]),
+        ("?status=completed", 0, vec![]),
+        ("?sort=status", 3, vec![1, 0, 2]),
+        ("?sort=-status", 3, vec![2, 1, 0]),
+    ] {
+        assert_eq!(page(query).await?, (Some(total), expected), "{query}");
+    }
+    let list = get(&pool, "/api/simulation?limit=1").await?;
+    let row = &list["simulations"][0];
+    assert_eq!(row["policies"], json!(["base", "combine 30"]));
+    assert_eq!(
+        (&row["note"], &row["seed"]),
+        (&json!("invented"), &json!(7))
+    );
+    assert_eq!(row["days"], 10);
+    for query in [
+        "?status=lost",
+        "?sort=note",
+        "?limit=0",
+        "?limit=1001",
+        "?offset=-1",
+        "?offset=x",
+        "?run=1",
+        "?limit=1&limit=2",
+    ] {
+        let path = format!("/api/simulation{query}");
+        call(&pool, "GET", &path, &Value::Null, 400).await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn both_result_tables_need_a_run_and_have_readable_columns(pool: PgPool) -> TestResult {
+    let keys = keys(&pool).await?;
+    let mut run = admit(&pool, &new_run()).await?;
+    let id = run.run_id();
+    let table = |name: &str, query: &str| format!("/api/simulation/table/{name}{query}");
+    for (path, status) in [
+        (table("sim_result", ""), 400),
+        (table("sim_item_cost", "?run=x"), 400),
+        (
+            table("sim_item_cost", &format!("?run={}", Uuid::now_v7())),
+            404,
+        ),
+        (table("sim_run", &format!("?run={id}")), 404),
+    ] {
+        call(&pool, "GET", &path, &Value::Null, status).await?;
+    }
+    let error = call(&pool, "GET", &table("sim_result", ""), &Value::Null, 400).await?;
+    assert_eq!(error["message"], "Invalid parameter run.");
+    for name in ["sim_result", "sim_item_cost"] {
+        let page = get(&pool, &table(name, &format!("?run={id}"))).await?;
+        assert_eq!(page, json!({"rows": [], "total": 0}));
+    }
+
+    run.finish(&result(keys), Counters::default()).await?;
+    // A second run must not add rows.
+    let mut other = admit_next(&pool).await?;
+    other.finish(&result(keys), Counters::default()).await?;
+    let read = async |name: &str, query: &str| {
+        get(&pool, &table(name, &format!("?run={id}{query}"))).await
+    };
+    let trials = read("sim_result", "&sort=-lines_on_time&policy_number=1").await?;
+    assert_eq!(trials["total"], 2);
+    let best = &trials["rows"][0];
+    assert_eq!(
+        (&best["trial"], &best["lines_on_time"]),
+        (&json!(2), &json!(99))
+    );
+    assert_eq!(best["setup_hours"], "1.000015");
+    let hours = &best["work_centers"][0];
+    assert_eq!(hours["load_pct"], "62.5");
+    assert_eq!(hours["work_center_id"], json!(keys.work_center.to_string()));
+
+    let costs = read("sim_item_cost", "&sort=-cost_difference").await?;
+    assert_eq!(costs["total"], 2);
+    assert_eq!(costs["rows"][0]["cost_difference"], "2.5");
+    assert_eq!(costs["rows"][0]["run_cost"], "12.5");
+    assert_eq!(costs["rows"][1]["cost_difference"], Value::Null);
+    let found = read(
+        "sim_item_cost",
+        "&search=gear&search_in=item.number,item.name&sort=item.number,site_location.number,item.base_uom.code&limit=1",
+    )
+    .await?;
+    assert_eq!(found["total"], 2);
+    let groups = read("sim_result", "&group_by=policy_name").await?;
+    assert_eq!(groups["rows"][0]["count"], 2);
+    assert_eq!(groups["rows"][0]["sum_lines_due"], "200");
+    Ok(())
+}

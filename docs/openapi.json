@@ -2249,6 +2249,599 @@
         ],
         "type": "object"
       },
+      "SimulationError": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "description": "invalid_setting for a wrong setting. Every other code names data that a simulation cannot start with.",
+            "enum": [
+              "invalid_setting",
+              "open_work_orders",
+              "firm_planned_orders",
+              "open_transfer_orders",
+              "reservations",
+              "expiring_stock",
+              "running_executions",
+              "setup_matrix"
+            ],
+            "type": "string"
+          },
+          "count": {
+            "description": "Number of rows with this data. Absent for invalid_setting.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "field": {
+            "description": "Only for invalid_setting. Place of the value, for example policies[1].capacity_limit_pct or events.late_purchases.days.high.",
+            "type": "string"
+          },
+          "message": {
+            "description": "For invalid_setting, the text continues a sentence that starts with the field.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "SimulationOutcomes": {
+        "additionalProperties": false,
+        "description": "Number of trials. Each trial is compared with the same trial of the first policy.",
+        "properties": {
+          "better": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "equal": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "worse": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "better",
+          "equal",
+          "worse"
+        ],
+        "type": "object"
+      },
+      "SimulationSettings": {
+        "additionalProperties": false,
+        "description": "Null has the same meaning as an omitted field. Unknown fields are errors. The detail of a run returns the settings with a value for every default.",
+        "properties": {
+          "days": {
+            "description": "Counted days after the warm-up.",
+            "maximum": 3650,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "events": {
+            "additionalProperties": false,
+            "description": "Random events. An omitted or null event never happens.",
+            "properties": {
+              "assembly_scrap_pct": {
+                "additionalProperties": false,
+                "description": "Percent of the started units that a lot loses, from 0 to 100. It replaces the planned yield. The values follow a triangular distribution with low <= likely <= high.",
+                "properties": {
+                  "high": {
+                    "description": "Highest value. Decimal string with at most six decimal places.",
+                    "type": "string"
+                  },
+                  "likely": {
+                    "description": "Most frequent value. Decimal string with at most six decimal places.",
+                    "type": "string"
+                  },
+                  "low": {
+                    "description": "Lowest value. Decimal string with at most six decimal places.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "high",
+                  "likely",
+                  "low"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "late_purchases": {
+                "additionalProperties": false,
+                "description": "Late purchases. The planner learns the new date on the promised date.",
+                "properties": {
+                  "days": {
+                    "additionalProperties": false,
+                    "description": "Calendar days late from 0 to 100000, rounded half up to whole days and at least 1. The values follow a triangular distribution with low <= likely <= high.",
+                    "properties": {
+                      "high": {
+                        "description": "Highest value. Decimal string with at most six decimal places.",
+                        "type": "string"
+                      },
+                      "likely": {
+                        "description": "Most frequent value. Decimal string with at most six decimal places.",
+                        "type": "string"
+                      },
+                      "low": {
+                        "description": "Lowest value. Decimal string with at most six decimal places.",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "high",
+                      "likely",
+                      "low"
+                    ],
+                    "type": "object"
+                  },
+                  "percent": {
+                    "description": "Percent of the purchases that arrive late, from 0 to 100. Decimal string with at most six decimal places.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "days",
+                  "percent"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "late_transfers": {
+                "additionalProperties": false,
+                "description": "Late transfers. The planner learns the new date on the promised date.",
+                "properties": {
+                  "days": {
+                    "additionalProperties": false,
+                    "description": "Calendar days late from 0 to 100000, rounded half up to whole days and at least 1. The values follow a triangular distribution with low <= likely <= high.",
+                    "properties": {
+                      "high": {
+                        "description": "Highest value. Decimal string with at most six decimal places.",
+                        "type": "string"
+                      },
+                      "likely": {
+                        "description": "Most frequent value. Decimal string with at most six decimal places.",
+                        "type": "string"
+                      },
+                      "low": {
+                        "description": "Lowest value. Decimal string with at most six decimal places.",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "high",
+                      "likely",
+                      "low"
+                    ],
+                    "type": "object"
+                  },
+                  "percent": {
+                    "description": "Percent of the transfers that arrive late, from 0 to 100. Decimal string with at most six decimal places.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "days",
+                  "percent"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "part_use_factor": {
+                "additionalProperties": false,
+                "description": "Multiplies the BOM quantity without its scrap allowance. Factor from 0 to 100000. The values follow a triangular distribution with low <= likely <= high.",
+                "properties": {
+                  "high": {
+                    "description": "Highest value. Decimal string with at most six decimal places.",
+                    "type": "string"
+                  },
+                  "likely": {
+                    "description": "Most frequent value. Decimal string with at most six decimal places.",
+                    "type": "string"
+                  },
+                  "low": {
+                    "description": "Lowest value. Decimal string with at most six decimal places.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "high",
+                  "likely",
+                  "low"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "run_time_factor": {
+                "additionalProperties": false,
+                "description": "Multiplies the run time of each operation. Factor from 0 to 100000. The values follow a triangular distribution with low <= likely <= high.",
+                "properties": {
+                  "high": {
+                    "description": "Highest value. Decimal string with at most six decimal places.",
+                    "type": "string"
+                  },
+                  "likely": {
+                    "description": "Most frequent value. Decimal string with at most six decimal places.",
+                    "type": "string"
+                  },
+                  "low": {
+                    "description": "Lowest value. Decimal string with at most six decimal places.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "high",
+                  "likely",
+                  "low"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "setup_time_factor": {
+                "additionalProperties": false,
+                "description": "Multiplies the setup time of each operation. Factor from 0 to 100000. The values follow a triangular distribution with low <= likely <= high.",
+                "properties": {
+                  "high": {
+                    "description": "Highest value. Decimal string with at most six decimal places.",
+                    "type": "string"
+                  },
+                  "likely": {
+                    "description": "Most frequent value. Decimal string with at most six decimal places.",
+                    "type": "string"
+                  },
+                  "low": {
+                    "description": "Lowest value. Decimal string with at most six decimal places.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "high",
+                  "likely",
+                  "low"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "station_stops": {
+                "additionalProperties": false,
+                "description": "Stops of each station, also of an idle one.",
+                "properties": {
+                  "mean_open_hours": {
+                    "description": "Mean open hours of a station from the end of a repair to the next stop. The time follows an exponential distribution. Above 0 and at most 100000. Decimal string with at most six decimal places.",
+                    "type": "string"
+                  },
+                  "repair_hours": {
+                    "additionalProperties": false,
+                    "description": "Elapsed hours of a repair, from 0 to 100000. The values follow a triangular distribution with low <= likely <= high.",
+                    "properties": {
+                      "high": {
+                        "description": "Highest value. Decimal string with at most six decimal places.",
+                        "type": "string"
+                      },
+                      "likely": {
+                        "description": "Most frequent value. Decimal string with at most six decimal places.",
+                        "type": "string"
+                      },
+                      "low": {
+                        "description": "Lowest value. Decimal string with at most six decimal places.",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "high",
+                      "likely",
+                      "low"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "mean_open_hours",
+                  "repair_hours"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "required": [],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "note": {
+            "description": "Free text for the list.",
+            "maxLength": 500,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policies": {
+            "description": "The policies to compare. The first one is the base of the comparison.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "capacity_buffer_days": {
+                  "description": "Preferred buffer in site working days. Omit or send null for the system setting.",
+                  "maximum": 2147483647,
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "capacity_limit_pct": {
+                  "description": "Decimal string from 1 to 100. A limit on the work center wins. Omit or send null for the system setting.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "combine_days": {
+                  "description": "Calendar days of needs to combine into one lot, or \"item\" for the policy of each item. Omit or send null for the system setting.",
+                  "maximum": 2147483647,
+                  "minimum": 0,
+                  "pattern": "^item$",
+                  "type": [
+                    "integer",
+                    "string",
+                    "null"
+                  ]
+                },
+                "display_horizon_days": {
+                  "description": "Calendar days that each plan covers. At least replan_days. Default 180.",
+                  "maximum": 2147483647,
+                  "minimum": 1,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "forecast_scenario": {
+                  "description": "Default baseline. Every other scenario needs at least one forecast row.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "material_scope": {
+                  "description": "Default operation.",
+                  "enum": [
+                    "operation",
+                    "order",
+                    null
+                  ],
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "max_days_early": {
+                  "description": "Calendar days that an order may start before the MRP release date. -1 removes the limit. Default 0.",
+                  "maximum": 2147483647,
+                  "minimum": -1,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "description": "Different for each policy.",
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "plan_capacity": {
+                  "description": "Whether MRP plans with capacity. Omit or send null for the system setting.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "priority_policy": {
+                  "description": "Default due_date.",
+                  "enum": [
+                    "due_date",
+                    "priority_due_date",
+                    "critical_ratio",
+                    null
+                  ],
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "replan_days": {
+                  "description": "Days from one plan to the next. Default 1.",
+                  "maximum": 2147483647,
+                  "minimum": 1,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "type": "array"
+          },
+          "seed": {
+            "description": "Start value of the random events. Default 0.",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "start_date": {
+            "description": "First simulated date in the planning time zone.",
+            "format": "date",
+            "type": "string"
+          },
+          "threads": {
+            "description": "Threads of the calculation. At most and by default the number of processors of the service. The results do not depend on it.",
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "trials": {
+            "description": "Repetitions of each policy with other random events. Default 1.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "warm_up_days": {
+            "description": "Simulated days before the results count. Together with days at most 3650. Default 0.",
+            "maximum": 3649,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "start_date",
+          "days",
+          "policies"
+        ],
+        "type": "object"
+      },
+      "SimulationStatistic": {
+        "description": "One value over all trials. With one trial it has only value. Numbers are decimal strings. A trial without the value does not count. If no trial has it, the numbers are null.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "value": {
+                "description": "The value of the only trial.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "mean": {
+                "description": "Mean, rounded to six decimal places.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "p10": {
+                "description": "Value at 10 percent. Of n sorted values, the number ceil(0.1 * n).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "p50": {
+                "description": "Value at 50 percent.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "p90": {
+                "description": "Value at 90 percent.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "trials_with_value": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "mean",
+              "p10",
+              "p50",
+              "p90",
+              "trials_with_value"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SimulationWorkCenterHours": {
+        "additionalProperties": false,
+        "properties": {
+          "load_pct": {
+            "description": "Setup and run hours in percent of the open hours. Null without open hours.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "open_hours": {
+            "description": "Open hours of the stations.",
+            "type": "string"
+          },
+          "run_hours": {
+            "description": "Hours of production.",
+            "type": "string"
+          },
+          "setup_hours": {
+            "description": "Hours of setup.",
+            "type": "string"
+          },
+          "stop_hours": {
+            "description": "Hours of station stops. They are not part of the load.",
+            "type": "string"
+          },
+          "work_center_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "load_pct",
+          "open_hours",
+          "run_hours",
+          "setup_hours",
+          "stop_hours",
+          "work_center_id"
+        ],
+        "type": "object"
+      },
       "allocation": {
         "additionalProperties": false,
         "properties": {
@@ -11113,6 +11706,295 @@
         ],
         "type": "object"
       },
+      "sim_item_cost": {
+        "additionalProperties": false,
+        "properties": {
+          "cause_lot_size": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "cause_material": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "cause_parts_cost": {
+            "description": "Total difference of the cost of the parts. Do not add it over items, because it repeats the differences of lower levels.",
+            "type": "string"
+          },
+          "cause_run_time": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "cause_scrap": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "cause_source": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "cost_difference": {
+            "description": "run_cost minus standard_cost. Null if units is 0.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "item_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy_name": {
+            "type": "string"
+          },
+          "policy_number": {
+            "type": "integer"
+          },
+          "run_cost": {
+            "description": "Cost of one unit in the simulation. Null if units is 0.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sim_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "site_location_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "standard_cost": {
+            "description": "Standard cost of one unit.",
+            "type": "string"
+          },
+          "units": {
+            "description": "Good units made, bought and transferred, over all trials.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "cause_lot_size",
+          "cause_material",
+          "cause_parts_cost",
+          "cause_run_time",
+          "cause_scrap",
+          "cause_source",
+          "cost_difference",
+          "item_id",
+          "policy_name",
+          "policy_number",
+          "run_cost",
+          "sim_run_id",
+          "site_location_id",
+          "standard_cost",
+          "units"
+        ],
+        "type": "object"
+      },
+      "sim_result": {
+        "additionalProperties": false,
+        "properties": {
+          "assembly_value_avg": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "assembly_value_max": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "average_age_not_shipped": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "average_days_late": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cause_lot_size": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "cause_material": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "cause_run_time": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "cause_scrap": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "cause_source": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "cause_source_received": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "finished_value_avg": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "finished_value_max": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "job_cost_at_standard": {
+            "description": "Minus output_standard_cost this is the sum of cause_lot_size, cause_run_time, cause_material, cause_scrap and cause_source.",
+            "type": "string"
+          },
+          "lines_due": {
+            "type": "integer"
+          },
+          "lines_late": {
+            "type": "integer"
+          },
+          "lines_not_shipped": {
+            "type": "integer"
+          },
+          "lines_on_time": {
+            "type": "integer"
+          },
+          "loss_value": {
+            "description": "Run cost of the jobs without good units. It is already part of job_cost_at_standard.",
+            "type": "string"
+          },
+          "max_days_late": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "output_standard_cost": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "policy_name": {
+            "type": "string"
+          },
+          "policy_number": {
+            "type": "integer"
+          },
+          "processing_value_avg": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "processing_value_max": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "purchased_value_avg": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "purchased_value_max": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "run_hours": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "setup_hours": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "sim_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "stock_value_avg": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "stock_value_max": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "stop_hours": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "transit_value_avg": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "transit_value_max": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "trial": {
+            "type": "integer"
+          },
+          "wip_value_avg": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "wip_value_max": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "work_centers": {
+            "description": "Hours of each work center in this trial, also of one without work.",
+            "items": {
+              "$ref": "#/components/schemas/SimulationWorkCenterHours"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "assembly_value_avg",
+          "assembly_value_max",
+          "average_age_not_shipped",
+          "average_days_late",
+          "cause_lot_size",
+          "cause_material",
+          "cause_run_time",
+          "cause_scrap",
+          "cause_source",
+          "cause_source_received",
+          "finished_value_avg",
+          "finished_value_max",
+          "job_cost_at_standard",
+          "lines_due",
+          "lines_late",
+          "lines_not_shipped",
+          "lines_on_time",
+          "loss_value",
+          "max_days_late",
+          "output_standard_cost",
+          "policy_name",
+          "policy_number",
+          "processing_value_avg",
+          "processing_value_max",
+          "purchased_value_avg",
+          "purchased_value_max",
+          "run_hours",
+          "setup_hours",
+          "sim_run_id",
+          "stock_value_avg",
+          "stock_value_max",
+          "stop_hours",
+          "transit_value_avg",
+          "transit_value_max",
+          "trial",
+          "wip_value_avg",
+          "wip_value_max",
+          "work_centers"
+        ],
+        "type": "object"
+      },
       "subsidiary": {
         "additionalProperties": false,
         "properties": {
@@ -17570,6 +18452,24 @@
                 2
               ],
               "type": "integer"
+            }
+          },
+          {
+            "description": "Planned yield of every make source, as a decimal number above 0 and at most 100 with up to six decimal places. If this parameter or scrap_allowance_pct has another value than its default, every source gets order_multiple 1. Lots then start whole units.",
+            "in": "query",
+            "name": "yield_pct",
+            "schema": {
+              "default": "100",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Extra share of every BOM line in percent, as a decimal number from 0 to 100 with up to four decimal places.",
+            "in": "query",
+            "name": "scrap_allowance_pct",
+            "schema": {
+              "default": "0",
+              "type": "string"
             }
           }
         ],
@@ -24413,6 +25313,1373 @@
           }
         },
         "summary": "Set the hourly rates of all work centers at one site or at every site."
+      }
+    },
+    "/api/simulation": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "status",
+            "schema": {
+              "enum": [
+                "running",
+                "completed",
+                "failed"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Runs with the same status have the newest first.",
+            "in": "query",
+            "name": "sort",
+            "schema": {
+              "default": "-started_at",
+              "enum": [
+                "-started_at",
+                "started_at",
+                "status",
+                "-status"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "simulations": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "completed_at": {
+                            "description": "End of the run. Null while it runs.",
+                            "format": "date-time",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "counted_from": {
+                            "description": "First date whose results count.",
+                            "format": "date",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "days": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "end_date": {
+                            "description": "First date after the run.",
+                            "format": "date",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "engine_version": {
+                            "type": "string"
+                          },
+                          "error_message": {
+                            "description": "Present for a failed run. One line of text. For problems of the start data it names at most ten records for each type of problem and gives the number of the others. Some problems appear only after the first ones are corrected. An error of MRP or of the scheduler while the run reads its start data appears alone. A failure of a trial names the policy, the trial and the date of the plan.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "heartbeat_at": {
+                            "description": "Last sign of life, about every two seconds. It stands still while the results are written. If it is much older, the service of the run stopped.",
+                            "format": "date-time",
+                            "type": "string"
+                          },
+                          "id": {
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "note": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "policies": {
+                            "description": "Names of the policies in their order.",
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "replans_done": {
+                            "description": "Finished replans.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "replans_total": {
+                            "description": "Replans of all pairs. Use replans_done / replans_total for a progress bar.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "seed": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "start_date": {
+                            "description": "First simulated date.",
+                            "format": "date",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "started_at": {
+                            "description": "Start of the run.",
+                            "format": "date-time",
+                            "type": "string"
+                          },
+                          "status": {
+                            "enum": [
+                              "running",
+                              "completed",
+                              "failed"
+                            ],
+                            "type": "string"
+                          },
+                          "timezone": {
+                            "description": "Planning time zone of the run.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "trials": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "trials_done": {
+                            "description": "Finished pairs of policy and trial.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "trials_total": {
+                            "description": "Policies multiplied by trials.",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "warm_up_days": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "completed_at",
+                          "counted_from",
+                          "days",
+                          "end_date",
+                          "engine_version",
+                          "error_message",
+                          "heartbeat_at",
+                          "id",
+                          "note",
+                          "policies",
+                          "replans_done",
+                          "replans_total",
+                          "seed",
+                          "start_date",
+                          "started_at",
+                          "status",
+                          "timezone",
+                          "trials",
+                          "trials_done",
+                          "trials_total",
+                          "warm_up_days"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "total": {
+                      "description": "Matching runs before paging.",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "simulations",
+                    "total"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "List simulations."
+      }
+    },
+    "/api/simulation/run": {
+      "post": {
+        "description": "One simulation can run in a database at a time. The service checks the settings and counts unsupported data before it answers. Other problems of the data appear later as a failed run.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimulationSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "run_id": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "running"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "run_id",
+                    "status"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The run is stored and works."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "description": "An active run, a stale order, a cancelled order, an unavailable plan, a required catalog row or a transaction conflict prevents this action.",
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "conflict"
+                      ],
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "run_id": {
+                      "description": "The run that prevents the start. Null while that run has no row yet.",
+                      "format": "uuid",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message",
+                    "run_id"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Another simulation runs in this database."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "description": "The options or data failed validation.",
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "invalid_data"
+                      ],
+                      "type": "string"
+                    },
+                    "errors": {
+                      "items": {
+                        "$ref": "#/components/schemas/SimulationError"
+                      },
+                      "type": "array"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "errors",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Wrong settings or unsupported data. The answer lists all of them. With more than 50 policies, it covers only the first 51."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Start a simulation in the background."
+      }
+    },
+    "/api/simulation/table/{table}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "table",
+            "required": true,
+            "schema": {
+              "enum": [
+                "sim_result",
+                "sim_item_cost"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "ID of the simulation run. Without it the service returns 400. A run that is not completed has no rows.",
+            "in": "query",
+            "name": "run",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Match a literal substring in any search column, ignoring case. Surrounding whitespace is trimmed. Blank terms are invalid. Commas, %, _ and backslashes are literal. All other filters must also match.",
+            "in": "query",
+            "name": "search",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "With search, choose comma-separated text columns from x-search-columns. Defaults to the table's own number, code and name when present. Required if none exist.",
+            "in": "query",
+            "name": "search_in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use column names as query keys. COLUMN=value matches a typed value. A comma always separates values. Timestamps cannot contain commas. Use null to match empty values. COLUMN_from and COLUMN_to give inclusive bounds for dates, times, timestamps, numbers and integers. Exact column names take precedence. Filters apply before grouping.",
+            "explode": true,
+            "in": "query",
+            "name": "filters",
+            "schema": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "style": "form"
+          },
+          {
+            "allowEmptyValue": true,
+            "description": "Comma-separated group columns. An empty value gives one group even when no rows match.",
+            "in": "query",
+            "name": "group_by",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use a comma-separated list of raw table columns or joined keys listed in x-readable-columns. For grouped rows, use group columns, aggregates or listed keys reached through retained IDs. Prefix with - for descending order. Use -status.open for open rows first. Text uses C collation. Nulls come last. The primary key or group columns break ties and give the default order.",
+            "in": "query",
+            "name": "sort",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Rows default to 100 with a maximum of 1000. Groups default to 1000 with a maximum of 10000.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "maximum": 10000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "rows": {
+                      "items": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/sim_result"
+                          },
+                          {
+                            "$ref": "#/components/schemas/sim_item_cost"
+                          },
+                          {
+                            "additionalProperties": true,
+                            "description": "Each group includes its keys and count. Other numeric and integer columns give sum_COLUMN as a decimal string without trailing fractional zeros. Other dates and timestamps give min_COLUMN and max_COLUMN in the original format. An aggregate is null when no values are present.",
+                            "properties": {
+                              "count": {
+                                "minimum": 0,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "count"
+                            ],
+                            "type": "object"
+                          }
+                        ]
+                      },
+                      "type": "array"
+                    },
+                    "total": {
+                      "description": "Matching rows or groups before paging.",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "rows",
+                    "total"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Unknown or repeated parameter, invalid column or invalid value. The message names the parameter."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Unknown table or run."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Search needs search_in because this table has no default search columns."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Read one table in one snapshot."
+      },
+      "x-readable-columns": {
+        "sim_item_cost": [
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name"
+        ]
+      },
+      "x-search-columns": {
+        "sim_item_cost": [
+          "policy_name",
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "site_location.number",
+          "site_location.name"
+        ],
+        "sim_result": [
+          "policy_name"
+        ]
+      }
+    },
+    "/api/simulation/{id}": {
+      "get": {
+        "description": "values, work_centers and compared_with_first are null until the status is completed. compared_with_first is also null for the first policy and for a run with one trial. The answer has no single trials. Read them from the table sim_result. The results of a completed run never change, so stop reading it.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "completed_at": {
+                      "description": "End of the run. Null while it runs.",
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "counted_from": {
+                      "description": "First date whose results count.",
+                      "format": "date",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "days": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "end_date": {
+                      "description": "First date after the run.",
+                      "format": "date",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "engine_version": {
+                      "type": "string"
+                    },
+                    "error_message": {
+                      "description": "Present for a failed run. One line of text. For problems of the start data it names at most ten records for each type of problem and gives the number of the others. Some problems appear only after the first ones are corrected. An error of MRP or of the scheduler while the run reads its start data appears alone. A failure of a trial names the policy, the trial and the date of the plan.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "heartbeat_at": {
+                      "description": "Last sign of life, about every two seconds. It stands still while the results are written. If it is much older, the service of the run stopped.",
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "id": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "note": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "policies": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "changes": {
+                            "additionalProperties": false,
+                            "description": "Only the settings that differ from the first policy.",
+                            "properties": {
+                              "capacity_buffer_days": {
+                                "description": "Preferred buffer in site working days. Omit or send null for the system setting.",
+                                "maximum": 2147483647,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "capacity_limit_pct": {
+                                "description": "Decimal string from 1 to 100. A limit on the work center wins. Omit or send null for the system setting.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "combine_days": {
+                                "description": "Calendar days of needs to combine into one lot, or \"item\" for the policy of each item. Omit or send null for the system setting.",
+                                "maximum": 2147483647,
+                                "minimum": 0,
+                                "pattern": "^item$",
+                                "type": [
+                                  "integer",
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "display_horizon_days": {
+                                "description": "Calendar days that each plan covers. At least replan_days. Default 180.",
+                                "maximum": 2147483647,
+                                "minimum": 1,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "forecast_scenario": {
+                                "description": "Default baseline. Every other scenario needs at least one forecast row.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "material_scope": {
+                                "description": "Default operation.",
+                                "enum": [
+                                  "operation",
+                                  "order",
+                                  null
+                                ],
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "max_days_early": {
+                                "description": "Calendar days that an order may start before the MRP release date. -1 removes the limit. Default 0.",
+                                "maximum": 2147483647,
+                                "minimum": -1,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "plan_capacity": {
+                                "description": "Whether MRP plans with capacity. Omit or send null for the system setting.",
+                                "type": [
+                                  "boolean",
+                                  "null"
+                                ]
+                              },
+                              "priority_policy": {
+                                "description": "Default due_date.",
+                                "enum": [
+                                  "due_date",
+                                  "priority_due_date",
+                                  "critical_ratio",
+                                  null
+                                ],
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "replan_days": {
+                                "description": "Days from one plan to the next. Default 1.",
+                                "maximum": 2147483647,
+                                "minimum": 1,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              }
+                            },
+                            "required": [],
+                            "type": "object"
+                          },
+                          "compared_with_first": {
+                            "oneOf": [
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "missed_lines": {
+                                    "$ref": "#/components/schemas/SimulationOutcomes"
+                                  },
+                                  "setup_hours": {
+                                    "$ref": "#/components/schemas/SimulationOutcomes"
+                                  },
+                                  "stock_value": {
+                                    "$ref": "#/components/schemas/SimulationOutcomes"
+                                  }
+                                },
+                                "required": [
+                                  "missed_lines",
+                                  "setup_hours",
+                                  "stock_value"
+                                ],
+                                "type": "object"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "number": {
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "settings": {
+                            "additionalProperties": false,
+                            "description": "The values that the run used.",
+                            "properties": {
+                              "capacity_buffer_days": {
+                                "description": "Preferred buffer in site working days. Omit or send null for the system setting.",
+                                "maximum": 2147483647,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "capacity_limit_pct": {
+                                "description": "Decimal string from 1 to 100. A limit on the work center wins. Omit or send null for the system setting.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "combine_days": {
+                                "description": "Calendar days of needs to combine into one lot, or \"item\" for the policy of each item. Omit or send null for the system setting.",
+                                "maximum": 2147483647,
+                                "minimum": 0,
+                                "pattern": "^item$",
+                                "type": [
+                                  "integer",
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "display_horizon_days": {
+                                "description": "Calendar days that each plan covers. At least replan_days. Default 180.",
+                                "maximum": 2147483647,
+                                "minimum": 1,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "forecast_scenario": {
+                                "description": "Default baseline. Every other scenario needs at least one forecast row.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "material_scope": {
+                                "description": "Default operation.",
+                                "enum": [
+                                  "operation",
+                                  "order",
+                                  null
+                                ],
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "max_days_early": {
+                                "description": "Calendar days that an order may start before the MRP release date. -1 removes the limit. Default 0.",
+                                "maximum": 2147483647,
+                                "minimum": -1,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "plan_capacity": {
+                                "description": "Whether MRP plans with capacity. Omit or send null for the system setting.",
+                                "type": [
+                                  "boolean",
+                                  "null"
+                                ]
+                              },
+                              "priority_policy": {
+                                "description": "Default due_date.",
+                                "enum": [
+                                  "due_date",
+                                  "priority_due_date",
+                                  "critical_ratio",
+                                  null
+                                ],
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "replan_days": {
+                                "description": "Days from one plan to the next. Default 1.",
+                                "maximum": 2147483647,
+                                "minimum": 1,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              }
+                            },
+                            "required": [],
+                            "type": "object"
+                          },
+                          "values": {
+                            "oneOf": [
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "assembly_value_avg": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Average stock of assemblies that other items use. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "assembly_value_max": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Highest stock of assemblies that other items use. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "average_age_not_shipped": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Average days past the need date of the lines not shipped. Null without such a line. A decimal number, in days."
+                                  },
+                                  "average_days_late": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Average of the lines shipped late. Null without such a line. A decimal number, in days."
+                                  },
+                                  "cause_lot_size": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Difference from lots of another size than the standard lot. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "cause_material": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Difference from the quantity of parts used. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "cause_run_time": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Difference from run hours above or below the rate. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "cause_scrap": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Difference from good units above or below the planned yield. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "cause_source": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Difference from a make source that is not the preferred one. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "cause_source_received": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Difference from the source of bought and transferred units. It is not part of the five. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "finished_value_avg": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Average stock of finished items. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "finished_value_max": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Highest stock of finished items. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "job_cost_at_standard": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Cost of the completed jobs with parts at standard cost. Minus output_standard_cost this is the sum of the five differences cause_lot_size to cause_source. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "lines_due": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Sales lines with a need date in the counted days. A whole number in each trial, in sales lines."
+                                  },
+                                  "lines_late": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Lines shipped after the need date. A whole number in each trial, in sales lines."
+                                  },
+                                  "lines_not_shipped": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Lines that are open at the end. A whole number in each trial, in sales lines."
+                                  },
+                                  "lines_on_time": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Lines with the full quantity shipped by the end of the need date. A whole number in each trial, in sales lines."
+                                  },
+                                  "loss_value": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Run cost of the jobs without good units. It is already part of job_cost_at_standard. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "max_days_late": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Highest value of the lines shipped late. Null without such a line. A whole number in each trial, in days."
+                                  },
+                                  "missed_lines": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "lines_due minus lines_on_time. The comparison uses this value. A whole number in each trial, in sales lines."
+                                  },
+                                  "output_standard_cost": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Good units of the completed jobs at the standard cost of the preferred source. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "processing_value_avg": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Average received goods that are not usable yet. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "processing_value_max": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Highest received goods that are not usable yet. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "purchased_value_avg": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Average stock of purchased items. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "purchased_value_max": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Highest stock of purchased items. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "run_hours": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Hours of production. A decimal number, in hours."
+                                  },
+                                  "setup_hours": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Hours of setup. A decimal number, in hours."
+                                  },
+                                  "stock_value_avg": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Average of the complete stock. The comparison uses this value. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "stock_value_max": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Highest value of the complete stock. This is not the sum of the three highest values. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "stop_hours": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Hours of station stops. They are not part of the load. A decimal number, in hours."
+                                  },
+                                  "transit_value_avg": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Average goods in transit. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "transit_value_max": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Highest goods in transit. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "wip_value_avg": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Average work in progress. A decimal number, in money in the one currency of the catalog."
+                                  },
+                                  "wip_value_max": {
+                                    "$ref": "#/components/schemas/SimulationStatistic",
+                                    "description": "Highest work in progress. A decimal number, in money in the one currency of the catalog."
+                                  }
+                                },
+                                "required": [
+                                  "assembly_value_avg",
+                                  "assembly_value_max",
+                                  "average_age_not_shipped",
+                                  "average_days_late",
+                                  "cause_lot_size",
+                                  "cause_material",
+                                  "cause_run_time",
+                                  "cause_scrap",
+                                  "cause_source",
+                                  "cause_source_received",
+                                  "finished_value_avg",
+                                  "finished_value_max",
+                                  "job_cost_at_standard",
+                                  "lines_due",
+                                  "lines_late",
+                                  "lines_not_shipped",
+                                  "lines_on_time",
+                                  "loss_value",
+                                  "max_days_late",
+                                  "missed_lines",
+                                  "output_standard_cost",
+                                  "processing_value_avg",
+                                  "processing_value_max",
+                                  "purchased_value_avg",
+                                  "purchased_value_max",
+                                  "run_hours",
+                                  "setup_hours",
+                                  "stock_value_avg",
+                                  "stock_value_max",
+                                  "stop_hours",
+                                  "transit_value_avg",
+                                  "transit_value_max",
+                                  "wip_value_avg",
+                                  "wip_value_max"
+                                ],
+                                "type": "object"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "work_centers": {
+                            "oneOf": [
+                              {
+                                "items": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "load_pct": {
+                                      "$ref": "#/components/schemas/SimulationStatistic",
+                                      "description": "Setup and run hours in percent of the open hours. Null without open hours. A decimal number, in percent."
+                                    },
+                                    "name": {
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ]
+                                    },
+                                    "number": {
+                                      "description": "Number in the present catalog. Null if the work center no longer exists. The same applies to the next three fields.",
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ]
+                                    },
+                                    "open_hours": {
+                                      "$ref": "#/components/schemas/SimulationStatistic",
+                                      "description": "Open hours of the stations. A decimal number, in hours."
+                                    },
+                                    "run_hours": {
+                                      "$ref": "#/components/schemas/SimulationStatistic",
+                                      "description": "Hours of production. A decimal number, in hours."
+                                    },
+                                    "setup_hours": {
+                                      "$ref": "#/components/schemas/SimulationStatistic",
+                                      "description": "Hours of setup. A decimal number, in hours."
+                                    },
+                                    "site": {
+                                      "description": "Number of the site.",
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ]
+                                    },
+                                    "site_location_id": {
+                                      "format": "uuid",
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ]
+                                    },
+                                    "stop_hours": {
+                                      "$ref": "#/components/schemas/SimulationStatistic",
+                                      "description": "Hours of station stops. They are not part of the load. A decimal number, in hours."
+                                    },
+                                    "work_center_id": {
+                                      "format": "uuid",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "load_pct",
+                                    "name",
+                                    "number",
+                                    "open_hours",
+                                    "run_hours",
+                                    "setup_hours",
+                                    "site",
+                                    "site_location_id",
+                                    "stop_hours",
+                                    "work_center_id"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "changes",
+                          "compared_with_first",
+                          "name",
+                          "number",
+                          "settings",
+                          "values",
+                          "work_centers"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "replans_done": {
+                      "description": "Finished replans.",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "replans_total": {
+                      "description": "Replans of all pairs. Use replans_done / replans_total for a progress bar.",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "seed": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "settings": {
+                      "$ref": "#/components/schemas/SimulationSettings"
+                    },
+                    "start_date": {
+                      "description": "First simulated date.",
+                      "format": "date",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "started_at": {
+                      "description": "Start of the run.",
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "running",
+                        "completed",
+                        "failed"
+                      ],
+                      "type": "string"
+                    },
+                    "timezone": {
+                      "description": "Planning time zone of the run.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "trials": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "trials_done": {
+                      "description": "Finished pairs of policy and trial.",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "trials_total": {
+                      "description": "Policies multiplied by trials.",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "varied": {
+                      "description": "Names of the settings that are not the same in all policies.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "warm_up_days": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "warnings": {
+                      "description": "Facts about the start data that did not prevent the run, for example a last source that ends after the last plan, but within its horizon. Null until the run has read its start data, and for a run whose start data has a problem.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "completed_at",
+                    "counted_from",
+                    "days",
+                    "end_date",
+                    "engine_version",
+                    "error_message",
+                    "heartbeat_at",
+                    "id",
+                    "note",
+                    "policies",
+                    "replans_done",
+                    "replans_total",
+                    "seed",
+                    "settings",
+                    "start_date",
+                    "started_at",
+                    "status",
+                    "timezone",
+                    "trials",
+                    "trials_done",
+                    "trials_total",
+                    "varied",
+                    "warm_up_days",
+                    "warnings"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Read one simulation with its report."
       }
     }
   }

@@ -1,0 +1,243 @@
+//! Complete simulations over HTTP with the real planners.
+
+#[path = "simulation/client.rs"]
+mod client;
+mod common;
+#[path = "../../wamn-sim/tests/common/factory.rs"]
+mod factory;
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tokio::time::{sleep, timeout};
+use uuid::Uuid;
+
+use client::{RUN, call, get, post, service, stop, wait_for_end};
+use factory::{DISPLAY, Factory, TestResult};
+
+/// Two policies that differ in the days of combined needs.
+fn settings(days: u32, trials: u32) -> Value {
+    json!({
+        "start_date": "2026-01-05", "warm_up_days": 3, "days": days, "trials": trials,
+        "policies": [
+            {"name": "base", "display_horizon_days": DISPLAY},
+            {"name": "combine 20", "display_horizon_days": DISPLAY, "combine_days": 20}
+        ]
+    })
+}
+
+/// Ends the only source of the wire after the last day on which somebody needs it.
+async fn end_wire_source(pool: &PgPool, factory: &Factory) -> sqlx::Result<()> {
+    sqlx::query("UPDATE item_source SET expiration_at = '2026-02-20T00:00Z' WHERE item_id = $1")
+        .bind(factory.wire)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Starts a run and reads its detail until it ends.
+async fn complete(pool: &PgPool, settings: &Value) -> Result<Value> {
+    let started = call(pool, "POST", RUN, settings, 202).await?;
+    let path = format!(
+        "/api/simulation/{}",
+        started["run_id"].as_str().context("run_id")?
+    );
+    timeout(Duration::from_secs(120), async {
+        loop {
+            let run = get(pool, &path).await?;
+            if run["status"] != "running" {
+                return Ok(run);
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?
+}
+
+fn number(value: &Value) -> Result<f64> {
+    Ok(value.as_str().context("a decimal string")?.parse()?)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_started_simulation_completes_with_real_numbers(pool: PgPool) -> TestResult {
+    let factory = Factory::new(&pool, "America/New_York").await?;
+    factory.demand().await?;
+    end_wire_source(&pool, &factory).await?;
+    let run = complete(&pool, &settings(27, 2)).await?;
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["error_message"], Value::Null);
+    // 30 days, two policies and two trials.
+    assert_eq!(
+        (&run["trials_done"], &run["trials_total"]),
+        (&json!(4), &json!(4))
+    );
+    assert_eq!(
+        (&run["replans_done"], &run["replans_total"]),
+        (&json!(120), &json!(120))
+    );
+    let warnings = run["warnings"].as_array().context("warnings")?;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let warning = warnings[0].as_str().context("text")?;
+    assert!(warning.starts_with("Last source for item"), "{warning}");
+
+    let values =
+        |policy: usize, name: &str| run["policies"][policy]["values"][name]["mean"].clone();
+    for policy in 0..2 {
+        // Eleven lines with one before the counted days. A part of the valve takes
+        // 60 days, and nobody orders the gasket of the cap.
+        assert_eq!(values(policy, "lines_due"), "10");
+        assert_eq!(values(policy, "lines_not_shipped"), "2");
+        let shipped =
+            number(&values(policy, "lines_on_time"))? + number(&values(policy, "lines_late"))?;
+        assert!((shipped - 8.0).abs() < 1e-9, "{shipped}");
+        assert!(number(&values(policy, "run_hours"))? > 0.0);
+        let centers = run["policies"][policy]["work_centers"].as_array();
+        assert_eq!(centers.context("work centers")?.len(), 3);
+    }
+    assert!(number(&values(1, "setup_hours"))? < number(&values(0, "setup_hours"))?);
+    assert!(number(&values(1, "stock_value_avg"))? > number(&values(0, "stock_value_avg"))?);
+
+    let id = run["id"].as_str().context("id")?;
+    let trials = get(&pool, &format!("/api/simulation/table/sim_result?run={id}")).await?;
+    assert_eq!(trials["total"], 4);
+    let path = format!("/api/simulation/table/sim_item_cost?run={id}&policy_number=1");
+    let costs = get(&pool, &format!("{path}&item_id={}", factory.bolt)).await?;
+    let bolt = &costs["rows"][0];
+    // A purchased item costs its price in each run.
+    assert_eq!(
+        (&bolt["standard_cost"], &bolt["run_cost"]),
+        (&json!("4"), &json!("4"))
+    );
+    let costs = get(
+        &pool,
+        &format!(
+            "{path}&item_id={}&site_location_id={}",
+            factory.motor, factory.east.site.id
+        ),
+    )
+    .await?;
+    let motor = &costs["rows"][0];
+    // 3 wires at 4 with 5 percent allowance. Then 2700.5 s of setup for 10 units and
+    // 1 / 1.3 h of run time for one unit, at 80 for one hour.
+    assert!(
+        (number(&motor["standard_cost"])? - (12.6 + 80.0 * (2700.5 / 36_000.0 + 1.0 / 1.3))).abs()
+            < 1e-5
+    );
+    assert!(number(&motor["units"])? > 0.0);
+    // The lots are smaller than the standard lot.
+    assert!(number(&motor["cost_difference"])? > 0.0, "{motor}");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn faults_of_the_start_data_end_the_run_with_a_readable_text(pool: PgPool) -> TestResult {
+    let factory = Factory::new(&pool, "UTC").await?;
+    factory.demand().await?;
+    let order = factory.west.purchase_order("late").await?;
+    factory
+        .west
+        .purchase_line(order, 1, factory.bolt, 3, 0, -1)
+        .await?;
+    sqlx::query("UPDATE item SET unit_cost = NULL WHERE id = $1")
+        .bind(factory.wire)
+        .execute(&pool)
+        .await?;
+    let run = complete(&pool, &settings(3, 1)).await?;
+    assert_eq!(run["status"], "failed");
+    assert_eq!(
+        run["error_message"],
+        "1 open purchase has no receipt date from 2026-01-05 on and never arrives: \
+         test-late-1 (2026-01-04). \
+         Purchased item test-wire at site test-east needs unit_cost. Used by: test-motor."
+    );
+    assert!(run["completed_at"].is_string());
+    assert_eq!(run["warnings"], Value::Null);
+    assert_eq!(run["policies"][0]["values"], Value::Null);
+    let id = run["id"].as_str().context("id")?;
+    for table in ["sim_result", "sim_item_cost"] {
+        let rows = get(&pool, &format!("/api/simulation/table/{table}?run={id}")).await?;
+        assert_eq!(rows["total"], 0);
+    }
+    let list = get(&pool, "/api/simulation?status=failed").await?;
+    assert_eq!(
+        list["simulations"][0]["error_message"],
+        run["error_message"]
+    );
+    Ok(())
+}
+
+/// Counts the sessions that hold the lock of a simulation in this database.
+async fn locks(pool: &PgPool) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1
+           AND (classid::bigint << 32 | objid::bigint) = $1
+           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+    )
+    .bind(i64::from_be_bytes(*b"WAMN-SIM"))
+    .fetch_one(pool)
+    .await
+}
+
+// The test, the service and the tasks of the run share one thread. If the
+// calculation used it, nobody would get an answer before its end.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_long_run_refuses_a_second_start_and_blocks_no_other_request(pool: PgPool) -> TestResult {
+    Factory::new(&pool, "UTC").await?.demand().await?;
+    // 120,000 replans take longer than any test waits.
+    let long = settings(57, 1000);
+    let started = call(&pool, "POST", RUN, &long, 202).await?;
+    let id = started["run_id"].as_str().context("run_id")?;
+    let path = format!("/api/simulation/{id}");
+    let after = async |known: u64| {
+        timeout(Duration::from_secs(120), async {
+            loop {
+                let run = get(&pool, &path).await?;
+                ensure!(run["status"] == "running", "{run}");
+                let items = get(&pool, "/api/catalog/table/item?limit=1").await?;
+                assert_eq!(items["total"], 10);
+                let done = run["replans_done"].as_u64().context("replans_done")?;
+                if done > known {
+                    return Ok(done);
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await?
+    };
+    let first = after(0).await?;
+    let refused = call(&pool, "POST", RUN, &long, 409).await?;
+    assert_eq!(refused["run_id"], id);
+    assert!(after(first).await? < 120_000);
+
+    // A deleted run stops its calculation at the next sign of life.
+    sqlx::query("DELETE FROM sim_run").execute(&pool).await?;
+    timeout(Duration::from_secs(60), async {
+        while locks(&pool).await? > 0 {
+            sleep(Duration::from_millis(50)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_service_writes_the_warnings_of_a_run_to_its_log(pool: PgPool) -> TestResult {
+    let factory = Factory::new(&pool, "UTC").await?;
+    factory.demand().await?;
+    end_wire_source(&pool, &factory).await?;
+    let (program, address) = service(&pool)?;
+    let work = async {
+        let id: Uuid = post(&address, &settings(2, 1)).await?;
+        anyhow::Ok((id, wait_for_end(&pool, id).await?))
+    };
+    let end = work.await;
+    let log = stop(program)?;
+    let (id, status) = end.with_context(|| format!("log: {log}"))?;
+    assert_eq!(status, wamn_sim::RunStatus::Completed, "{log}");
+    let warning = format!("Simulation run {id}: Last source for item {}", factory.wire);
+    assert!(log.contains(&warning), "{log}");
+    Ok(())
+}

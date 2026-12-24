@@ -17,12 +17,16 @@ use crate::{SimError, error};
 /// Most trials of a run.
 const MAX_TRIALS: u32 = 1_000;
 /// Most policies of a run.
-const MAX_POLICIES: usize = 50;
+pub const MAX_POLICIES: usize = 50;
 /// Most simulated days, warm-up included.
 ///
 /// With the other limits a run has at most 182,500,000 replans, so every
 /// counter fits a 32-bit integer.
 const MAX_DAYS: u32 = 3_650;
+/// Highest seed. A web page reads a JSON number exactly up to this value.
+const MAX_SEED: u64 = (1 << 53) - 1;
+/// Most characters of a policy name.
+const MAX_NAME: usize = 100;
 /// Highest value of an event range, the same limit as in the event functions.
 const MAX_EVENT_VALUE: u32 = 100_000;
 /// Event values have at most this many decimal places.
@@ -321,6 +325,11 @@ impl RunSettings {
             "policies",
             format!("must have from 1 to {MAX_POLICIES} entries"),
         );
+        faults.check(
+            self.seed <= MAX_SEED,
+            "seed",
+            format!("must be at most {MAX_SEED}"),
+        );
         // Too many days are a fault already, so the date checks use the limit.
         let days = self.simulated_days().min(MAX_DAYS.into());
         let end_date = self.start_date.checked_add_days(Days::new(days));
@@ -338,6 +347,11 @@ impl RunSettings {
                 empty || names.insert(policy.name.as_str()),
                 path("name"),
                 "must differ from every other name",
+            );
+            faults.check(
+                policy.name.chars().count() <= MAX_NAME,
+                path("name"),
+                format!("must have at most {MAX_NAME} characters"),
             );
             policy.validate(path, &mut faults);
             // Results need the first date after the run, even if every plan ends earlier.

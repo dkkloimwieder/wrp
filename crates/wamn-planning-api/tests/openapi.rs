@@ -1,4 +1,6 @@
 mod common;
+#[path = "../../wamn-sim/tests/common/mod.rs"]
+mod fake;
 #[path = "../examples/openapi/mod.rs"]
 mod openapi;
 
@@ -35,6 +37,17 @@ async fn the_service_returns_the_file_built_from_the_database(pool: PgPool) -> R
 }
 
 fn check(doc: &Value, schema: &Value, value: &Value) -> Result<()> {
+    // An import row has a type and also lists its keys as variants.
+    if schema["type"].is_null()
+        && let Some(variants) = schema["oneOf"].as_array().or(schema["anyOf"].as_array())
+    {
+        let faults: Vec<_> = variants
+            .iter()
+            .filter_map(|variant| check(doc, variant, value).err())
+            .collect();
+        ensure!(faults.len() < variants.len(), "No variant fits: {faults:?}");
+        return Ok(());
+    }
     if let Some(reference) = schema["$ref"].as_str() {
         let target = doc
             .pointer(reference.trim_start_matches('#'))
@@ -178,10 +191,13 @@ impl Api {
         let route = match path {
             _ if path.ends_with("/firm") => "/api/mrp/planned-order/{id}/firm",
             _ if path.ends_with("/convert") => "/api/mrp/firm-planned-order/{id}/convert",
+            _ if path.starts_with("/api/simulation/table/") => "/api/simulation/table/{table}",
+            "/api/simulation/run" => path,
+            _ if path.starts_with("/api/simulation/") => "/api/simulation/{id}",
             _ => path,
         };
         let operation = &self.doc["paths"][route][method.to_lowercase()];
-        if status == 200 && method != "GET" {
+        if status < 300 && method != "GET" {
             let input = if media == JSON {
                 serde_json::from_str(body)?
             } else {
@@ -704,5 +720,106 @@ async fn cost_answers_match_the_document(pool: PgPool) -> Result<()> {
         assert!(columns.contains(&json!(key)), "missing {key}");
     }
     assert!(api.doc["components"]["schemas"]["import_item_standard_cost"].is_null());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn simulation_answers_match_the_document(pool: PgPool) -> fake::TestResult {
+    let api = Api {
+        pool,
+        doc: serde_json::from_str(&std::fs::read_to_string(FILE)?)?,
+    };
+    let start = "/api/simulation/run";
+    let wrong = r#"{"start_date":"2026-01-05","days":0,"policies":[]}"#;
+    api.call("POST", start, wrong, 422).await?;
+    let fake = fake::keys(&api.pool).await.context("fixture")?;
+    sqlx::query(
+        "INSERT INTO production_execution (number, site_location_id, started_at)
+         SELECT 'E', id, now() FROM location WHERE site",
+    )
+    .execute(&api.pool)
+    .await?;
+    for example in [
+        include_str!("../../wamn-sim/examples/no-events.json"),
+        include_str!("../../wamn-sim/examples/events.json"),
+    ] {
+        // The document accepts both files. This data prevents the start.
+        let schema = &api.doc["components"]["schemas"]["SimulationSettings"];
+        check(&api.doc, schema, &serde_json::from_str(example)?)?;
+        api.call("POST", start, example, 422).await?;
+    }
+    sqlx::query("DELETE FROM production_execution")
+        .execute(&api.pool)
+        .await?;
+
+    let mut settings = json!({"start_date":"2026-01-05","days":2,"policies":[{"name":"a"}]});
+    let started = api.call("POST", start, &settings.to_string(), 202).await?;
+    let id = started["run_id"].as_str().context("run_id")?.to_owned();
+    let detail = api.get(&format!("/api/simulation/{id}")).await?;
+    // All values of the stored settings are also valid in a new request.
+    settings = detail["settings"].clone();
+    assert_eq!(settings["policies"][0]["replan_days"], 1);
+
+    // The run of another program, with complete results.
+    let mut new = fake::new_run();
+    new.settings = settings.clone();
+    let mut other = settings["policies"][0].clone();
+    other["name"] = json!("combine 30");
+    new.settings["policies"][0]["name"] = json!("base");
+    new.settings["policies"]
+        .as_array_mut()
+        .context("policies")?
+        .push(other);
+    let mut run = loop {
+        match wamn_sim::admit(&api.pool, &new).await {
+            Err(error) if error.is_run_in_progress() => {}
+            run => break run?,
+        }
+    };
+    api.call("POST", start, &settings.to_string(), 409).await?;
+    let path = format!("/api/simulation/{}", run.run_id());
+    let running = api.get(&path).await?;
+    assert_eq!(running["policies"][0]["values"], Value::Null);
+    run.finish(&fake::result(fake), wamn_sim::Counters::default())
+        .await?;
+    let complete = api.get(&path).await?;
+    assert_eq!(
+        complete["policies"][1]["values"]["lines_due"]["mean"],
+        "100"
+    );
+    let list = api.get("/api/simulation").await?;
+    assert_eq!(list["total"], 2);
+    assert_eq!(fake::result_rows(&api.pool).await?, (4, 2));
+
+    let route = "/api/simulation/table/{table}";
+    let page = &api.doc["paths"][route];
+    let columns = page["x-readable-columns"]["sim_item_cost"]
+        .as_array()
+        .context("columns")?;
+    for key in [
+        "item.number",
+        "item.name",
+        "item.base_uom.code",
+        "site_location.number",
+    ] {
+        assert!(columns.contains(&json!(key)), "missing {key}");
+    }
+    for (table, total) in [("sim_result", 4), ("sim_item_cost", 2)] {
+        let sort: Vec<_> = page["x-readable-columns"][table]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(
+                page["x-search-columns"][table]
+                    .as_array()
+                    .context("search")?,
+            )
+            .map(|key| key.as_str().unwrap_or_default())
+            .collect();
+        let query = format!("run={}&sort={}", run.run_id(), sort.join(","));
+        let url = format!("/api/simulation/table/{table}?{query}");
+        let rows = api.get(&url).await?;
+        assert_eq!(rows["total"], total, "{table}");
+    }
     Ok(())
 }

@@ -55,7 +55,7 @@ async fn all_tables_and_values(pool: PgPool) -> Result {
     let expected: Vec<String> = sqlx::query_scalar(
         "SELECT tablename::text FROM pg_tables
          WHERE schemaname=current_schema AND tablename <> '_sqlx_migrations'
-           -- The simulation has its own endpoints. They are not built yet.
+           -- tests/simulation.rs covers these tables. No whole read returns them.
            AND tablename NOT IN ('sim_run', 'sim_result', 'sim_item_cost')
          ORDER BY tablename COLLATE \"C\"",
     )

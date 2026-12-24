@@ -10,7 +10,9 @@ use sim_core::report::report;
 use sim_core::result::{PolicyTrials, SimulationResult, TrialValues};
 use sqlx::PgPool;
 use uuid::Uuid;
-use wamn_sim::{Counters, ListOptions, RunStatus, admit, format_run, list_runs, read_run};
+use wamn_sim::{
+    Counters, ListOptions, RunSort, RunStatus, admit, format_run, list_runs, read_record, read_run,
+};
 
 const DONE: Counters = Counters {
     trials: 4,
@@ -94,6 +96,27 @@ async fn the_report_of_stored_rows_equals_the_report_of_the_result(pool: PgPool)
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn hours_of_a_work_center_are_stored_with_six_places(pool: PgPool) -> TestResult {
+    let mut result = result(keys(&pool).await?);
+    let third = Decimal::ONE / Decimal::from(3);
+    let hours = &mut result.policies[0].trials[0].work_centers[0];
+    (hours.setup_hours, hours.load_pct) = (third, Some(third));
+    hours.run_hours = Decimal::new(6500, 2);
+    let mut run = admit(&pool, &new_run()).await?;
+    run.finish(&result, DONE).await?;
+    let stored: String = sqlx::query_scalar(
+        "SELECT work_centers::text FROM sim_result WHERE policy_number = 1 AND trial = 1",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let stored: Value = serde_json::from_str(&stored)?;
+    assert_eq!(stored[0]["setup_hours"], "0.333333");
+    assert_eq!(stored[0]["load_pct"], "0.333333");
+    assert_eq!(stored[0]["run_hours"], "65");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn many_item_costs_need_several_inserts(pool: PgPool) -> TestResult {
     let keys = keys(&pool).await?;
     let items: Vec<Uuid> = sqlx::query_scalar(
@@ -124,7 +147,8 @@ async fn many_item_costs_need_several_inserts(pool: PgPool) -> TestResult {
 async fn the_list_has_pages_an_order_and_a_state_filter(pool: PgPool) -> TestResult {
     let all = ListOptions {
         status: None,
-        newest_first: true,
+        sort: RunSort::StartedAt,
+        descending: true,
         limit: 10,
         offset: 0,
     };
@@ -143,9 +167,10 @@ async fn the_list_has_pages_an_order_and_a_state_filter(pool: PgPool) -> TestRes
         Ok::<_, wamn_sim::Error>((list.total, ids))
     };
     assert_eq!(read(all).await?, (3, vec![running, failed[1], failed[0]]));
-    let page = |newest_first, limit, offset, status| ListOptions {
+    let page = |descending, limit, offset, status| ListOptions {
         status,
-        newest_first,
+        sort: RunSort::StartedAt,
+        descending,
         limit,
         offset,
     };
@@ -162,6 +187,18 @@ async fn the_list_has_pages_an_order_and_a_state_filter(pool: PgPool) -> TestRes
         read(page(true, 5, 0, Some(RunStatus::Completed))).await?,
         (0, vec![])
     );
+    // The newest run comes first inside each state, for both directions.
+    for (descending, ids) in [
+        (false, [failed[1], failed[0], running]),
+        (true, [running, failed[1], failed[0]]),
+    ] {
+        let by_state = ListOptions {
+            sort: RunSort::Status,
+            descending,
+            ..all
+        };
+        assert_eq!(read(by_state).await?, (3, ids.to_vec()));
+    }
     let list = list_runs(&pool, &all).await?;
     let record = &list.runs[1];
     assert_eq!(record.error_message.as_deref(), Some("no route"));
@@ -171,6 +208,9 @@ async fn the_list_has_pages_an_order_and_a_state_filter(pool: PgPool) -> TestRes
     let stored = read_run(&pool, running).await?;
     assert_eq!(stored.policies, None);
     let missing = read_run(&pool, Uuid::nil()).await;
+    assert!(missing.is_err_and(|error| error.is_unknown_run()));
+    assert_eq!(read_record(&pool, running).await?, stored.record);
+    let missing = read_record(&pool, Uuid::nil()).await;
     assert!(missing.is_err_and(|error| error.is_unknown_run()));
     Ok(())
 }
@@ -235,9 +275,17 @@ async fn the_table_has_one_line_for_each_policy(pool: PgPool) -> TestResult {
             run.run_id()
         )
     );
+    run.save_warnings(&["The source ends".to_owned(), "No hours booked".to_owned()])
+        .await?;
     run.finish(&result(keys), DONE).await?;
     let stored = read_run(&pool, run.run_id()).await?;
     let text = format_run(&stored);
+    let warnings: Vec<_> = text.lines().skip(1).take(3).collect();
+    assert_eq!(
+        warnings[..2],
+        ["Warning: The source ends", "Warning: No hours booked"]
+    );
+    assert!(warnings[2].starts_with("Values: mean"), "{text}");
     // Missed lines 10 and 1: mean 5.5, ranks 1, 1 and 10.
     let sales = "
 Sales lines
@@ -295,6 +343,7 @@ async fn the_schema_refuses_contradictory_rows(pool: PgPool) -> TestResult {
         "sim_run SET trials_done = 5",
         "sim_run SET replans_done = 41",
         "sim_run SET settings = '[]'",
+        "sim_run SET warnings = '{}'",
     ] {
         let error = sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {change}")))
             .execute(&pool)

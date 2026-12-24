@@ -74,6 +74,8 @@ const COST_ERRORS: usize = 500;
 #[derive(Debug)]
 enum ErrorType {
     Request,
+    // More members of the answer.
+    Details(serde_json::Value),
     Costs(Vec<wamn_mrp::CostFault>),
     Rows(Vec<RowError>),
     Internal(Arc<dyn std::error::Error + Send + Sync>),
@@ -128,6 +130,18 @@ impl Error {
     }
     pub(crate) fn body(&self) -> serde_json::Value {
         json!({"code":code(self.status),"message":self.message})
+    }
+
+    /// Adds the members of a JSON object to the answer.
+    pub(crate) fn with_details(
+        status: StatusCode,
+        message: impl Into<String>,
+        details: serde_json::Value,
+    ) -> Self {
+        Self {
+            reason: ErrorType::Details(details),
+            ..Self::new(status, message)
+        }
     }
 
     /// Reports the invalid fields of one record. The message repeats the first one.
@@ -188,6 +202,11 @@ impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let mut body = self.body();
         match &self.reason {
+            ErrorType::Details(details) => {
+                for (name, value) in details.as_object().into_iter().flatten() {
+                    body[name] = value.clone();
+                }
+            }
             ErrorType::Rows(errors) => body["errors"] = json!(errors),
             ErrorType::Costs(faults) => {
                 body["errors"] = json!(faults[..faults.len().min(COST_ERRORS)]);

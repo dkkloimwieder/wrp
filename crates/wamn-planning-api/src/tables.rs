@@ -155,3 +155,5 @@ pub(crate) const SCHEDULING_RESULTS: &[&str] = &[
     "sched_capacity_load_capability",
     "sched_exception_message",
 ];
+
+pub(crate) const SIMULATION_RESULTS: &[&str] = &["sim_result", "sim_item_cost"];

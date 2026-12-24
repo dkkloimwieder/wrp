@@ -1,0 +1,47 @@
+//! The connection of an admitted run to the planners and the factory.
+
+use chrono::NaiveDate;
+use sim_core::planner::Stage;
+use sim_core::runner::{self, RunWatch, TrialId};
+use sqlx::PgPool;
+
+use crate::{CompleteSettings, Error, Progress, RunHandle, execute, start_data};
+
+/// Reads the start data, calculates all trials and stores the end of the run.
+///
+/// `warned` gets the warnings of the start data before the first trial.
+pub(crate) async fn simulate(
+    run: RunHandle,
+    pool: &PgPool,
+    settings: &CompleteSettings,
+    warned: impl FnOnce(&[String]),
+) -> Result<(), Error> {
+    let start = async {
+        let data = start_data(pool, settings)
+            .await
+            .map_err(|error| error.to_string())?;
+        warned(&data.warnings);
+        let warnings = data.warnings.clone();
+        Ok((data, warnings))
+    };
+    execute(run, start, |data, progress| {
+        runner::run(&data, progress).map_err(|error| error.to_string())
+    })
+    .await
+}
+
+impl RunWatch for Progress {
+    fn is_stopped(&self) -> bool {
+        Progress::is_stopped(self)
+    }
+
+    fn stage(&self, _: TrialId, _: NaiveDate, stage: Stage<'_>) {
+        if matches!(stage, Stage::Factory(_)) {
+            self.add_replan();
+        }
+    }
+
+    fn trial_done(&self, _: TrialId) {
+        self.add_trial();
+    }
+}

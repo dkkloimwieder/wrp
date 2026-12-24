@@ -3,11 +3,15 @@
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
 
+use chrono::NaiveDate;
+use mrp_core::PlanError;
 use sim_core::SimError;
 use sim_core::result::ResultError;
 use sim_core::settings::SettingFault;
 use sqlx::postgres::{PgDatabaseError, PgSeverity};
 use uuid::Uuid;
+
+use crate::DataProblem;
 
 /// An operation failure with a capture-site backtrace.
 #[derive(Debug)]
@@ -24,6 +28,8 @@ enum ErrorType {
     RunInProgress(Option<Uuid>),
     #[error("invalid simulation settings: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
     InvalidSettings(Vec<SettingFault>),
+    #[error("{}", .0.iter().map(|problem| problem.message.as_str()).collect::<Vec<_>>().join(" "))]
+    UnsupportedData(Vec<DataProblem>),
     #[error("unknown simulation run {0}")]
     UnknownRun(Uuid),
     #[error("simulation run {0} lost its database session: {1}")]
@@ -38,8 +44,6 @@ enum ErrorType {
     InvalidId(&'static str, String),
     #[error("the result has {0}")]
     OtherExtent(String),
-    #[error("the start data is not ready for a simulation. {}", .0.iter().map(|fault| fault.message.as_str()).collect::<Vec<_>>().join(" "))]
-    InvalidStart(Vec<StartFault>),
     #[error("the planning time zone changed from {0} to {1} since the start of the run")]
     TimezoneChanged(String, String),
     #[error("{0} is outside the supported dates")]
@@ -48,31 +52,12 @@ enum ErrorType {
     Planning(Box<wamn_mrp::Error>),
     #[error("the start data could not be read for the scheduler: {0}")]
     Scheduling(Box<wamn_sched::Error>),
+    #[error("MRP refuses the start data for the plan of {0}: {1}")]
+    PlanRefused(NaiveDate, Box<PlanError>),
     #[error("{0}")]
     Simulation(Box<SimError>),
     #[error("a calculation could not run: {0}")]
     Task(String),
-}
-
-/// Something in the database that prevents a simulation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartFault {
-    /// What is wrong, for example `open work orders`.
-    pub subject: &'static str,
-    /// Number of records with this fault.
-    pub count: u64,
-    /// Complete sentence for a person.
-    pub message: String,
-}
-
-impl StartFault {
-    pub(crate) fn new(subject: &'static str, count: u64, message: String) -> Self {
-        Self {
-            subject,
-            count,
-            message,
-        }
-    }
 }
 
 fn capture(error_type: ErrorType) -> Error {
@@ -89,6 +74,11 @@ pub(crate) fn run_in_progress(running: Option<Uuid>) -> Error {
 /// Reports all faults of the settings together.
 pub(crate) fn invalid_settings(faults: Vec<SettingFault>) -> Error {
     capture(ErrorType::InvalidSettings(faults))
+}
+
+/// Reports all data together that a simulation cannot start with.
+pub(crate) fn unsupported_data(problems: Vec<DataProblem>) -> Error {
+    capture(ErrorType::UnsupportedData(problems))
 }
 
 pub(crate) fn unknown_run(id: Uuid) -> Error {
@@ -133,23 +123,17 @@ pub(crate) fn other_extent(difference: String) -> Error {
     capture(ErrorType::OtherExtent(difference))
 }
 
-/// Reports all faults of the start data together.
-pub(crate) fn invalid_start(faults: Vec<StartFault>) -> Error {
-    capture(ErrorType::InvalidStart(faults))
-}
-
-/// Reports a run without a policy, which valid settings never have.
-pub(crate) fn no_policy() -> Error {
-    let message = "The run has no policy.".to_owned();
-    invalid_start(vec![StartFault::new("policy", 0, message)])
-}
-
 pub(crate) fn timezone_changed(expected: &str, found: &str) -> Error {
     capture(ErrorType::TimezoneChanged(expected.into(), found.into()))
 }
 
 pub(crate) fn out_of_range(name: &'static str) -> Error {
     capture(ErrorType::OutOfRange(name))
+}
+
+/// Reports data with which the plan of this date cannot start.
+pub(crate) fn plan_refused(date: NaiveDate, source: PlanError) -> Error {
+    capture(ErrorType::PlanRefused(date, Box::new(source)))
 }
 
 /// Reports a calculation that did not run or whose answer cannot be written.
@@ -194,15 +178,15 @@ impl Error {
         }
     }
 
-    /// Returns whether the database has data that a simulation does not support.
-    pub fn is_invalid_start(&self) -> bool {
-        matches!(self.error_type, ErrorType::InvalidStart(_))
+    /// Returns whether the database has data that a simulation cannot start with.
+    pub fn is_unsupported_data(&self) -> bool {
+        matches!(self.error_type, ErrorType::UnsupportedData(_))
     }
 
-    /// Returns each fault of the start data, otherwise nothing.
-    pub fn start_faults(&self) -> &[StartFault] {
+    /// Returns the data that prevents the start, otherwise nothing.
+    pub fn data_problems(&self) -> &[DataProblem] {
         match &self.error_type {
-            ErrorType::InvalidStart(faults) => faults,
+            ErrorType::UnsupportedData(problems) => problems,
             _ => &[],
         }
     }
@@ -215,7 +199,7 @@ impl Error {
     /// Returns whether MRP cannot use the catalog.
     pub fn is_planning(&self) -> bool {
         match &self.error_type {
-            ErrorType::Planning(_) => true,
+            ErrorType::Planning(_) | ErrorType::PlanRefused(..) => true,
             ErrorType::Simulation(error) => error.is_planning(),
             _ => false,
         }
@@ -305,6 +289,7 @@ impl std::error::Error for Error {
             ErrorType::InvalidResult(source) => Some(source.as_ref()),
             ErrorType::Planning(source) => Some(source.as_ref()),
             ErrorType::Scheduling(source) => Some(source.as_ref()),
+            ErrorType::PlanRefused(_, source) => Some(source.as_ref()),
             ErrorType::Simulation(source) => Some(source.as_ref()),
             _ => None,
         }

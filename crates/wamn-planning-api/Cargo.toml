@@ -19,16 +19,19 @@ rust_decimal.workspace = true
 sched-core.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
+sim-core.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 uuid.workspace = true
 wamn-mrp.workspace = true
 wamn-sched.workspace = true
+wamn-sim.workspace = true
 
 [dev-dependencies]
 wamn-planning-api = { path = ".", features = ["test-util"] }
 mrp-core = { workspace = true, features = ["test-util"] }
+sim-core = { workspace = true, features = ["test-util"] }
 wamn-mrp = { workspace = true, features = ["test-util"] }
 wamn-sched = { workspace = true, features = ["test-util"] }
 
