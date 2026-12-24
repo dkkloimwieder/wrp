@@ -204,6 +204,16 @@ impl Error {
         matches!(self.error_type, ErrorType::Database(_))
     }
 
+    /// Returns whether the database failed, also during the work of MRP or the scheduler.
+    pub(crate) fn is_database_failure(&self) -> bool {
+        match &self.error_type {
+            ErrorType::Database(_) => true,
+            ErrorType::Planning(source) => source.is_database(),
+            ErrorType::Scheduling(source) => source.is_database(),
+            _ => false,
+        }
+    }
+
     /// Returns whether another simulation holds the lock of this database.
     pub fn is_run_in_progress(&self) -> bool {
         matches!(self.error_type, ErrorType::RunInProgress(_))

@@ -25,6 +25,7 @@ use wamn_sim::{
 const DONE: Counters = Counters {
     trials: 1,
     replans: 11,
+    skipped_replans: 0,
 };
 
 async fn started() -> Result<((), Vec<String>), String> {

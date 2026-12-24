@@ -18,6 +18,7 @@ use wamn_sim::{Counters, admit};
 const DONE: Counters = Counters {
     trials: 4,
     replans: 40,
+    skipped_replans: 0,
 };
 
 const TABLES: [&str; 6] = [

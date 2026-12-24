@@ -121,6 +121,7 @@ The repository separates planning, database access, and migrations.
   Add a new simulation setting to `sim-core/src/settings.rs`, to the field list in `wamn-sim/src/settings.rs` and to the OpenAPI example.
   Also add it to the list in `sim-core/src/registry.rs`. That list has the label, the limits and the modes of each setting.
   If a part of the input has no effect yet, add it to `wamn-sim/src/unbuilt.rs`, so that a run refuses it.
+  Count the plans of a policy only with `RunSettings::plans`. The totals and the progress use it. A replan that nobody calculates goes to `Progress::skip_replans`, so that the speed leaves it out.
 - `crates/sim-core/src/charts.rs` records the values of days, sites, sales lines and items for charts, one value for each trial. Never store a statistic over trials there. Only the counted days change these values, also if the factory works on after them.
   `crates/wamn-sim/src/metric.rs` is the registry of the metrics. A new metric is one entry there. Do not add an endpoint for a chart. Rebuild `docs/openapi.json` after a change.
 - After the counted days, a trial of the simulation works on in extra days until each due line is shipped. `Ledger::close` ends the books at the last counted day.

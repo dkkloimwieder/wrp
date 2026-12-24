@@ -55,8 +55,8 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 | --- | --- | --- |
 | `note` | text, at most 500 characters | none |
 | `start_date` | date as YYYY-MM-DD, year 0001 to 9999 | required |
-| `warm_up_days` | from 0. Together with `days` at most 3650. | 0 |
-| `days` | from 1 | required |
+| `warm_up_days` | from 0. Together with `days` at most 3650. | the longest chain of lead times, at least 120 |
+| `days` | from 1 | 90 |
 | `max_extra_days` | 0 to 366. 0 ends each trial at T. | 180 |
 | `trials` | 1 to 1000 | 1 |
 | `seed` | 0 to 9007199254740991 | 0 |
@@ -64,6 +64,8 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 | `stock_items` | list of at most 100 different item numbers. Their stock history comes first, see section 10. | empty |
 | `policies` | 1 to 50 | required |
 | `event_variants` | see section 8 | no events |
+| `vary` | at most 20 entries, see below | none |
+| `vary_combinations` | true, false. If true, `vary` has exactly two entries. | false |
 
 | Policy setting | Values | If omitted |
 | --- | --- | --- |
@@ -87,6 +89,42 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 - The run stores the settings with a value for every default. It also stores the planning time zone, the first counted date and the end date.
   A later change of the system settings has no effect on the run.
 - If the planning time zone changes between the start and the read of the start data, the run fails.
+
+### Several values of one setting
+
+`vary` compares several values of a setting without a complete policy for each of them. For example:
+
+```json
+"vary": [
+  {"place": "policy", "setting": "max_days_early", "values": [14, -1]},
+  {"place": "policy", "setting": "combine_days", "values": [7, 30, "item"]}
+]
+```
+
+- `place` is `policy`, `item_settings` or `conditions`. Only `policy` is possible yet. A start refuses the other two with "is not built yet".
+- An entry has 1 to 49 values in the form of the setting.
+- Each value gives one more policy, a copy of the first one with this value. The new policies follow the given ones in the order of `vary`. The example gives five more policies.
+- If `vary_combinations` is true, each pair of values gives one policy. Without it, every new policy differs from the first one in one setting only.
+- The name has the label of the setting, for example "Early start: 14". If a policy has this name already, " (2)" follows.
+- A new policy that is equal to an earlier one is left out. The answers give the number of these entries. An omitted setting is equal to its system setting.
+- All policies together are at most 50. A fault gives the exact number.
+- If a rule of the complete run refuses a value, the fault names the value, for example `vary[0].values[1]`.
+
+### Length of the warm-up
+
+The factory starts with the stock and the open purchases of the database, but without work. The warm-up must be long enough for the first orders to go through all levels.
+The longest chain is the number of calendar days from the start date until an order for a sold item gives usable units. The parts come first, then the lead time of the item itself. Each item uses the source that sets its standard cost.
+
+- If `warm_up_days` is omitted, the start reads the item data and uses the longest chain, but at least 120 days. The run stores the number and never changes it.
+- If `warm_up_days` is below the chain or below 120, the run has a warning.
+
+### Check without a start
+
+`wamn-sim check --input FILE` and `POST /api/simulation/check` show the effect of a start. They store nothing, need no lock and also work during a run.
+The answer has all faults, all problems of the data, the policies and conditions, the number of replans, the warnings and the expected time.
+It cannot find an error that only a later plan has.
+
+The expected time is the number of replans until the last counted day, multiplied by the time for each replan. This time comes from the last completed run of the same program version. It counts only the replans that this run really calculated. Extra days can add time. The answer names this run and its threads. It has no time without such a run, and another catalog makes the time wrong.
 
 ## 3. Start data
 
@@ -509,6 +547,10 @@ A completed run without rows in `sim_case` is older than this table. It has one 
 - The first line of `sim_run.error_message` is complete. A line break in a name becomes a space. If the program records backtraces, they follow in the next lines. The API shows only the first line.
 - The message has business numbers in place of the IDs of items, sites, calendars and other catalog records. A record that somebody deleted during the run keeps its ID. Warnings can contain IDs.
 - A program error while the run reads its start data or calculates also ends the run as failed with its text.
+- If a trial fails, its policy has no results in this condition. The later trials of the pair stop, and the other pairs go on. The message belongs to the first failed trial and names the trial and the date of the plan.
+- The first policy is the base of the comparison. If it fails in any condition, the run fails. Its message also names the policy.
+- A program error after a failed trial of the same pair does not count. So the result is the same with every number of threads.
+- The replans that a failed pair does not make count as done. They do not count in the time for each replan.
 - The calculation runs on its own threads, so the API service answers other requests during a run.
 
 The command `wamn-sim run --input FILE` waits for the end and prints the report. `wamn-sim show RUN_ID` prints it again.
@@ -547,7 +589,7 @@ The order of the owner did not settle these points.
 4. The planner runs at the later of two midnights. Sales ship from the first one.
 5. Jobs, purchases and transfers share one sequence of numbers, so ties follow the order of creation.
 6. A sales line without a date gets the start date as its need date.
-7. An error of a planner in the counted days fails the whole run. The message names the policy, the trial and the date. Decision 50 has the rule for the extra days.
+7. An error of a planner in the counted days fails its policy in this condition, not the other ones. See section 11. Decision 50 has the rule for the extra days.
 
 ### Factory
 
@@ -626,3 +668,14 @@ The order of the owner did not settle these points.
 54. The checksum of the catalog also contains statuses, types and names. A new name then looks like other data, but no change stays hidden.
 55. The API estimates the rest of the calculation from its speed until now. It gives no number after a request to cancel or before each thread made one plan. The last sign of life must also be at most one minute old.
 56. A problem that only the changed data of a case has fails this case and not the run.
+
+### Failure, warm-up and estimate
+
+57. A fault of the changed data of the first policy ends the run before any trial. It comes before all other failures.
+58. The trials of a failed pair also count as done, so that a completed run shows its total.
+59. The remaining time also counts the replans that nobody made, because the run stores only one counter. So it is not exact after a failure, and too long until the first trial ends without its extra days.
+60. All items with an open sale count for the chain, on any date. Otherwise the length of the run decides about the warm-up, and the warm-up about the length.
+61. If MRP refuses the item data, an omitted warm-up is 120 days. The run or the check then gives the complete list of problems.
+62. The check gives every other error of the data as one entry with the code `start_data`.
+63. If the first third of the simulated days has no sale, the check gives a warning.
+64. `GET /api/simulation/setting` has the field `available`. It is false for a setting that a start still refuses.

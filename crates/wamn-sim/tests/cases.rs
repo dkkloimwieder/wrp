@@ -20,6 +20,7 @@ use wamn_sim::{
 const DONE: Counters = Counters {
     trials: 8,
     replans: 80,
+    skipped_replans: 0,
 };
 
 const PATH: &str = "item_settings.safety_stock_days";
@@ -252,6 +253,7 @@ async fn the_speed_counts_from_the_end_of_the_start_data(pool: PgPool) -> TestRe
     let done = Counters {
         trials: 4,
         replans: 40,
+        skipped_replans: 0,
     };
     run.finish(&result(keys), done).await?;
     let after = read_record(&pool, run.run_id()).await?;
@@ -259,6 +261,27 @@ async fn the_speed_counts_from_the_end_of_the_start_data(pool: PgPool) -> TestRe
     let total = after.seconds_per_replan.ok_or("speed")? * Decimal::from(40);
     assert!(total > Decimal::ZERO);
     assert!(total <= Decimal::from(limit.num_milliseconds() + 1) / Decimal::from(1000));
+
+    // Nobody calculated the skipped replans, so they have no part in the speed.
+    for (skipped_replans, known) in [(38, true), (40, false)] {
+        let mut run = admit(&pool, &new_run()).await?;
+        run.start_calculation(&StartFacts::from(Vec::new())).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let done = Counters {
+            skipped_replans,
+            ..done
+        };
+        run.finish(&result(keys), done).await?;
+        let end = read_record(&pool, run.run_id()).await?;
+        assert_eq!(
+            (end.replans_done, end.seconds_per_replan.is_some()),
+            (40, known)
+        );
+        if let Some(each) = end.seconds_per_replan {
+            // Two replans need the 50 milliseconds.
+            assert!(each >= Decimal::new(25, 3), "{each}");
+        }
+    }
 
     // Without a replan or without results, nobody knows a speed.
     let mut run = admit(&pool, &new_run()).await?;

@@ -38,15 +38,7 @@ impl RunRecord {
     /// The variants of the events are not in it.
     #[must_use]
     pub fn condition_changes(&self) -> Vec<BTreeMap<String, Value>> {
-        let conditions = self.conditions();
-        let entries: Vec<BTreeMap<_, _>> = conditions
-            .iter()
-            .map(|row| row.settings.iter().map(|(k, v)| (k.clone(), v)).collect())
-            .collect();
-        differences(&entries)
-            .into_iter()
-            .map(|row| row.into_iter().map(|(k, v)| (k, v.clone())).collect())
-            .collect()
+        condition_changes(&self.conditions())
     }
 
     /// Returns the names of the settings that are not the same in all conditions.
@@ -102,6 +94,18 @@ impl RunRecord {
         let open = u64::from(self.replans_total.saturating_sub(self.replans_done));
         Some(worked.checked_mul(open)?.div_ceil(done * 1_000))
     }
+}
+
+/// Does the work of [RunRecord::condition_changes] for conditions without a run.
+pub(crate) fn condition_changes(conditions: &[StoredCondition]) -> Vec<BTreeMap<String, Value>> {
+    let entries: Vec<BTreeMap<_, _>> = conditions
+        .iter()
+        .map(|row| row.settings.iter().map(|(k, v)| (k.clone(), v)).collect())
+        .collect();
+    differences(&entries)
+        .into_iter()
+        .map(|row| row.into_iter().map(|(k, v)| (k, v.clone())).collect())
+        .collect()
 }
 
 pub(crate) fn conditions(settings: &Value) -> Vec<StoredCondition> {

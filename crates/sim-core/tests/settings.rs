@@ -437,3 +437,13 @@ fn two_equal_variants_of_one_event_are_a_fault() {
         ["event_variants.run_time_pct[1]: is equal to variant 1"]
     );
 }
+
+#[test]
+fn a_run_without_days_counts_ninety() {
+    let text = r#"{"start_date": "2026-01-05", "policies": [{"name": "a"}]}"#;
+    let settings: RunSettings = serde_json::from_str(text).unwrap();
+    assert_eq!((settings.days, settings.warm_up_days), (90, 0));
+    // The total also has the 180 extra days, and an estimate counts without them.
+    assert_eq!(settings.plans(&settings.policies[0]), 270);
+    assert_eq!(settings.counted_replans(), Some(90));
+}

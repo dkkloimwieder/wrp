@@ -80,7 +80,8 @@ async fn a_started_simulation_completes_with_real_numbers(pool: PgPool) -> TestR
         (&json!(120), &json!(120))
     );
     let warnings = run["warnings"].as_array().context("warnings")?;
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    // The second one is about the short warm-up.
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
     let warning = warnings[0].as_str().context("text")?;
     assert!(warning.starts_with("Last source for item"), "{warning}");
 
@@ -346,6 +347,9 @@ async fn the_service_stops_its_run_for_another_process(pool: PgPool) -> TestResu
     let log = stop(program)?;
     let (id, status) = end.with_context(|| format!("log: {log}"))?;
     assert_eq!(status, RunStatus::Canceled);
-    assert_eq!(log, format!("Simulation run {id} was canceled.\n"));
+    // The first line is the warning about the short warm-up.
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(lines.len(), 2, "{log}");
+    assert_eq!(lines[1], format!("Simulation run {id} was canceled."));
     Ok(())
 }

@@ -20,7 +20,7 @@ use sim_core::settings::{
 use sqlx::{PgConnection, PgPool};
 
 use crate::change::{self, decimal, read_change};
-use crate::{Error, Vary, error, unbuilt, vary};
+use crate::{Error, Vary, error, unbuilt, vary, warm_up};
 
 /// Most characters of a note.
 const MAX_NOTE: usize = 500;
@@ -36,16 +36,21 @@ pub struct SimulationSettings {
     pub vary: Vec<Vary>,
     /// Whether the run has every pair of values of the two entries of `vary`.
     pub vary_combinations: bool,
+    /// Whether the start calculates the warm-up from the lead times.
+    ///
+    /// The number in `run` then has no meaning.
+    pub warm_up_omitted: bool,
 }
 
 impl From<RunSettings> for SimulationSettings {
-    /// Creates settings without a note and without `vary`.
+    /// Creates settings without a note and without `vary`. The warm-up is the one of the run.
     fn from(run: RunSettings) -> Self {
         Self {
             note: None,
             run,
             vary: Vec::new(),
             vary_combinations: false,
+            warm_up_omitted: false,
         }
     }
 }
@@ -183,7 +188,7 @@ const RUN: &[Field] = &[
     optional("note", Shape::Text),
     required("start_date", Shape::Date),
     optional("warm_up_days", Shape::Whole(0, DAYS)),
-    required("days", Shape::Whole(1, DAYS)),
+    optional("days", Shape::Whole(1, DAYS)),
     optional("max_extra_days", Shape::Whole(0, DAYS)),
     optional("trials", Shape::Whole(1, DAYS)),
     optional("seed", Shape::Whole(0, EXACT)),
@@ -262,6 +267,7 @@ pub fn parse_settings(document: &Value) -> Result<SimulationSettings, Error> {
         vary_combinations,
         &mut faults,
     );
+    let warm_up_omitted = !fields.contains_key("warm_up_days");
     let run: RunSettings = serde_json::from_value(Value::Object(fields)).map_err(|source| {
         // The description of the fields accepts only values that this reader accepts.
         error::invalid_settings(vec![SettingFault::new("settings", source.to_string())])
@@ -297,6 +303,7 @@ pub fn parse_settings(document: &Value) -> Result<SimulationSettings, Error> {
             run,
             vary,
             vary_combinations,
+            warm_up_omitted,
         })
     } else {
         Err(error::invalid_settings(faults))
@@ -513,6 +520,7 @@ fn placeholder(shape: &Shape) -> Value {
 
 /// Replaces every omitted value with its default or its system setting.
 ///
+/// An omitted warm-up needs a read of the item data.
 /// [start_run](crate::start_run) does the same. Call this only to read
 /// [start_data](crate::start_data) without a run.
 ///
@@ -524,7 +532,35 @@ pub async fn complete_settings(
     pool: &PgPool,
     settings: SimulationSettings,
 ) -> Result<CompleteSettings, Error> {
-    complete(&mut *pool.acquire().await?, settings).await
+    let mut db = pool.acquire().await?;
+    let mut prepared = complete(&mut db, settings).await?;
+    prepared.fill_warm_up(&mut db).await?;
+    Ok(prepared.settings)
+}
+
+/// Settings with every default except perhaps the warm-up.
+pub(crate) struct Prepared {
+    pub(crate) settings: CompleteSettings,
+    pub(crate) warm_up_omitted: bool,
+    pub(crate) origins: vary::Origins,
+}
+
+impl Prepared {
+    /// Calculates the warm-up if the user did not name one.
+    ///
+    /// # Errors
+    ///
+    /// Returns invalid settings if the run gets too many days, or an error for a
+    /// database failure.
+    pub(crate) async fn fill_warm_up(&mut self, db: &mut PgConnection) -> Result<(), Error> {
+        if self.warm_up_omitted {
+            let run = &self.settings.run;
+            self.settings.run.warm_up_days = warm_up::default_days(db, run).await?;
+            self.settings.run.validate(processors())?;
+            self.warm_up_omitted = false;
+        }
+        Ok(())
+    }
 }
 
 /// Checks the rules of all settings and refuses every part that has no effect yet.
@@ -541,7 +577,7 @@ pub(crate) fn check(run: &RunSettings, vary: &[Vary]) -> Result<(), Error> {
 pub(crate) async fn complete(
     db: &mut PgConnection,
     settings: SimulationSettings,
-) -> Result<CompleteSettings, Error> {
+) -> Result<Prepared, Error> {
     // Not every caller gets its settings from parse_settings.
     check(&settings.run, &settings.vary)?;
     let (timezone, plan_capacity, limit, buffer, combine_days): (
@@ -561,7 +597,12 @@ pub(crate) async fn complete(
         mut run,
         vary,
         vary_combinations,
+        warm_up_omitted,
     } = settings;
+    if warm_up_omitted {
+        // Only the start data gives the number.
+        run.warm_up_days = 0;
+    }
     run.threads.get_or_insert_with(processors);
     for policy in &mut run.policies {
         policy.plan_capacity.get_or_insert(plan_capacity);
@@ -578,15 +619,24 @@ pub(crate) async fn complete(
     }
     // Equal entries are equal only with their system settings.
     let expanded = vary::expand(run, &vary, vary_combinations)?;
-    let mut run = expanded.settings;
+    let (mut run, origins) = (expanded.settings, expanded.origins);
+    if let Err(invalid) = run.validate(processors()) {
+        return Err(error::invalid_settings(
+            origins.rename_all(invalid.setting_faults()),
+        ));
+    }
     let entries = run.conditions;
     run.conditions = matrix(&entries, &run.event_variants);
-    Ok(CompleteSettings {
-        note,
-        entries,
-        generated_from: expanded.generated_from,
-        run,
-        timezone,
+    Ok(Prepared {
+        settings: CompleteSettings {
+            note,
+            entries,
+            generated_from: expanded.generated_from,
+            run,
+            timezone,
+        },
+        warm_up_omitted,
+        origins,
     })
 }
 

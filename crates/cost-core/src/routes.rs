@@ -70,6 +70,14 @@ impl<'a> Routes<'a> {
         valid.into_iter().min_by_key(|s| (s.priority, &s.id))
     }
 
+    /// Returns the preferred source of each item and site.
+    fn all_preferred(&self) -> BTreeMap<NodeKey, &'a ItemSource> {
+        let nodes = self.sources.keys();
+        nodes
+            .filter_map(|node| Some((node.clone(), self.preferred(node)?)))
+            .collect()
+    }
+
     fn children(&self, source: &ItemSource) -> Vec<NodeKey> {
         match source.source_type {
             SourceType::Buy => Vec::new(),
@@ -102,6 +110,15 @@ impl<'a> Routes<'a> {
         }
         Dependencies { open, users }
     }
+}
+
+/// Returns the source that sets the standard cost of each item and site.
+///
+/// This is the source with the lowest priority number, then the smallest key, on the
+/// first day of the snapshot. If none is valid on this day, the first later one counts.
+/// The costs can be incomplete.
+pub fn preferred_sources(snapshot: &PlanningSnapshot) -> BTreeMap<NodeKey, &ItemSource> {
+    Routes::new(snapshot).all_preferred()
 }
 
 /// Edges between items at sites.

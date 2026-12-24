@@ -6,7 +6,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::control::end_lost_runs;
-use crate::settings::{complete, document};
+use crate::settings::{Prepared, complete, document};
 use crate::{
     CompleteSettings, Error, NewRun, RunHandle, RunStatus, SimulationSettings, admit, engine,
     error, problems, read_record,
@@ -80,6 +80,8 @@ impl StartedRun {
 /// are those that need only a count. The calculation repeats them with all
 /// others in its own transaction, because the data can change until then.
 ///
+/// If the settings name no warm-up, this also reads the item data for its length.
+///
 /// # Errors
 ///
 /// Returns [invalid settings](Error::is_invalid_settings) for a forecast
@@ -89,17 +91,15 @@ pub async fn start_run(pool: &PgPool, settings: SimulationSettings) -> Result<St
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .await?;
-    let settings = complete(&mut tx, settings).await?;
-    let mut faults = unknown_items(&mut tx, &settings.run).await?;
-    faults.extend(unknown_scenarios(&mut tx, &settings.run).await?);
-    if !faults.is_empty() {
-        return Err(error::invalid_settings(faults));
-    }
-    let problems = problems::counted(&mut tx, settings.run.start_date, &settings.timezone).await?;
+    let mut prepared = prepare(&mut tx, settings).await?;
+    let run = &prepared.settings.run;
+    let problems = problems::counted(&mut tx, run.start_date, &prepared.settings.timezone).await?;
     if !problems.is_empty() {
         return Err(error::unsupported_data(problems));
     }
+    prepared.fill_warm_up(&mut tx).await?;
     tx.commit().await?;
+    let settings = prepared.settings;
 
     let new = new_run(&settings, document(&settings)?);
     Ok(StartedRun {
@@ -107,6 +107,26 @@ pub async fn start_run(pool: &PgPool, settings: SimulationSettings) -> Result<St
         pool: pool.clone(),
         settings,
     })
+}
+
+/// Fills in the defaults, makes the entries of `vary` and checks the names of the forecasts
+/// and of the items.
+///
+/// The warm-up can still be open.
+pub(crate) async fn prepare(
+    db: &mut PgConnection,
+    settings: SimulationSettings,
+) -> Result<Prepared, Error> {
+    let prepared = complete(db, settings).await?;
+    let mut faults = unknown_items(db, &prepared.settings.run).await?;
+    faults.extend(unknown_scenarios(db, &prepared.settings.run).await?);
+    if faults.is_empty() {
+        Ok(prepared)
+    } else {
+        Err(error::invalid_settings(
+            prepared.origins.rename_all(&faults),
+        ))
+    }
 }
 
 // Valid settings have at most 200,800,000 replans. Admission refuses a larger number.

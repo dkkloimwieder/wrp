@@ -24,9 +24,10 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
 pub struct Progress {
     trials: AtomicU32,
     replans: AtomicU32,
+    skipped: AtomicU32,
     stopped: AtomicBool,
     // Replans of one trial of each policy that the start data does not allow.
-    impossible: OnceLock<Vec<u32>>,
+    impossible: OnceLock<Vec<u64>>,
     // Each step of the start data holds it for reading.
     steps: Arc<RwLock<()>>,
 }
@@ -34,22 +35,17 @@ pub struct Progress {
 impl Progress {
     /// Counts one finished replan.
     pub fn add_replan(&self) {
-        self.add_replans(1);
-    }
-
-    /// Counts replans that are finished or that no trial needs any more.
-    pub fn add_replans(&self, count: u32) {
-        self.replans.fetch_add(count, Ordering::Relaxed);
+        self.replans.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Sets the number of replans of each policy that no trial can make.
-    pub(crate) fn set_impossible(&self, replans: Vec<u32>) {
+    pub(crate) fn set_impossible(&self, replans: Vec<u64>) {
         // The start data comes once in a run.
         self.impossible.get_or_init(|| replans);
     }
 
     /// Returns the replans that no trial of a policy can make.
-    pub(crate) fn impossible(&self, policy: usize) -> u32 {
+    pub(crate) fn impossible(&self, policy: usize) -> u64 {
         let replans = self.impossible.get().and_then(|all| all.get(policy));
         replans.copied().unwrap_or(0)
     }
@@ -57,6 +53,15 @@ impl Progress {
     /// Counts one finished pair of case and trial.
     pub fn add_trial(&self) {
         self.trials.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts replans that nobody calculates, so that the counter reaches the total.
+    ///
+    /// They have no part in the speed of the run.
+    pub fn skip_replans(&self, replans: u64) {
+        let replans = u32::try_from(replans).unwrap_or(u32::MAX);
+        self.replans.fetch_add(replans, Ordering::Relaxed);
+        self.skipped.fetch_add(replans, Ordering::Relaxed);
     }
 
     fn stop(&self) {
@@ -110,12 +115,15 @@ impl Progress {
         Counters {
             trials: self.trials.load(Ordering::Relaxed),
             replans: self.replans.load(Ordering::Relaxed),
+            skipped_replans: self.skipped.load(Ordering::Relaxed),
         }
     }
 }
 
-// A thread cannot be stopped from outside. This also covers a dropped future.
-struct StopOnDrop(Arc<Progress>);
+/// Stops the work of a [Progress] at the end or the drop of a future.
+///
+/// A thread cannot be stopped from outside.
+pub(crate) struct StopOnDrop(pub(crate) Arc<Progress>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {

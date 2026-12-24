@@ -24,6 +24,8 @@ pub use error::{
     ComponentRef, CostErrors, CostFault, CostFaultCode, ItemAtSite, ItemRef, OperationRef, SiteRef,
     USED_BY_LIMIT, WorkCenterRef,
 };
+#[doc(inline)]
+pub use routes::preferred_sources;
 
 /// Cost inputs that the planning snapshot does not contain.
 ///

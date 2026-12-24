@@ -6,13 +6,14 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use serde_json::Value;
 use sqlx::PgPool;
 use tokio::runtime::Builder;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 use wamn_sim::{
-    Error, RunStatus, SimulationSettings, StartedRun, cancel_run, delete_runs, format_run,
-    parse_settings, read_run, start_run,
+    Error, RunStatus, SimulationSettings, StartedRun, cancel_run, check_settings, delete_runs,
+    format_check, format_run, parse_settings, read_run, start_run,
 };
 
 /// Exit code of the command run if somebody canceled the run.
@@ -42,6 +43,15 @@ enum Command {
         #[arg(long)]
         input: PathBuf,
     },
+    /// Check the settings and the data without a start, and print what a run would do.
+    ///
+    /// The command stores nothing and also works during a run. If the simulation
+    /// cannot start, the exit code is 1.
+    Check {
+        /// JSON file with the settings. See crates/wamn-sim/examples.
+        #[arg(long)]
+        input: PathBuf,
+    },
     /// Print the state and the results of a stored run.
     Show {
         /// ID of the run.
@@ -64,12 +74,14 @@ enum Command {
     },
 }
 
-fn read_settings(path: &Path) -> Result<SimulationSettings> {
+fn read_document(path: &Path) -> Result<Value> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("Could not read {}", path.display()))?;
-    let document =
-        serde_json::from_str(&text).with_context(|| format!("{} is not JSON", path.display()))?;
-    parse_settings(&document).map_err(listed)
+    serde_json::from_str(&text).with_context(|| format!("{} is not JSON", path.display()))
+}
+
+fn read_settings(path: &Path) -> Result<SimulationSettings> {
+    parse_settings(&read_document(path)?).map_err(listed)
 }
 
 // One line for each fault. The error itself has all of them in one sentence.
@@ -176,6 +188,14 @@ async fn main() -> Result<ExitCode> {
                 end => end?,
             }
             show(&pool, id).await?;
+        }
+        Command::Check { input } => {
+            let document = read_document(&input)?;
+            let answer = check_settings(&connect(cli.database_url).await?, &document).await?;
+            print!("{}", format_check(&answer));
+            if !answer.can_start {
+                return Ok(ExitCode::FAILURE);
+            }
         }
         Command::Show { run_id } => show(&connect(cli.database_url).await?, run_id).await?,
         Command::Cancel { run_id } => {

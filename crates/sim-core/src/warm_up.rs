@@ -1,26 +1,80 @@
 //! The longest chain of lead times, for the length of the warm-up.
 
-use chrono::NaiveDate;
+use std::collections::{BTreeMap, BTreeSet};
+
+use cost_core::preferred_sources;
+use mrp_core::schedule::CalendarIndex;
+use mrp_core::{NodeKey, PlanningSnapshot, SourceType, graph};
 
 use crate::SimError;
-use crate::input::PlanningInputs;
-use crate::item_settings::ItemContext;
 
-/// Returns the calendar days that the longest chain of an item with an open sale takes.
+/// Fewest warm-up days of a run that does not name them.
+pub const LEAST_DAYS: u32 = 120;
+
+/// Returns the calendar days until an order for a sold item gives usable units.
 ///
-/// Nothing calls it yet, and the answer is always zero.
+/// The order starts on the date of the snapshot, and no item has stock. So the parts come
+/// first, level by level, and then the lead time of the item itself. Each item uses the
+/// source that sets its standard cost, with the stored lead time. The longest of the
+/// `sold` items counts.
+///
+/// An item without a source or without a calendar adds no days, because the checks of
+/// the start data report it.
 ///
 /// # Errors
 ///
-/// Returns an error if a date is outside the calendars.
-#[expect(
-    unused_variables,
-    reason = "the length of the warm-up is not built yet"
-)]
+/// Returns an error for a cycle of sources or for a missing BOM revision.
 pub fn longest_chain(
-    inputs: &PlanningInputs,
-    context: &ItemContext,
-    start: NaiveDate,
+    snapshot: &PlanningSnapshot,
+    sold: &BTreeSet<NodeKey>,
 ) -> Result<u32, SimError> {
-    Ok(0)
+    let start = snapshot.snapshot_date;
+    let graph = graph::build(snapshot)?;
+    let calendars = CalendarIndex::new(snapshot)?;
+    let sources = preferred_sources(snapshot);
+    let revisions: BTreeMap<_, _> = snapshot.boms.iter().map(|row| (&row.id, row)).collect();
+    let policies = snapshot.policies.iter();
+    let policies: BTreeMap<_, _> = policies
+        .map(|row| ((&row.item_id, &row.site_location_id), row))
+        .collect();
+    let mut usable = BTreeMap::new();
+    // The reverse order has every part before its parents.
+    for node in graph.order.iter().rev() {
+        let mut date = start;
+        if let Some(source) = sources.get(node) {
+            let ready = |item, site| usable.get(&(item, site)).copied().unwrap_or(start);
+            let parts = match source.source_type {
+                SourceType::Buy => start,
+                SourceType::Transfer => source
+                    .src_site_location_id
+                    .as_ref()
+                    .map_or(start, |origin| ready(&node.item_id, origin)),
+                SourceType::Make => {
+                    let revision = source.bom_revision_id.as_ref();
+                    let revision = revision.and_then(|id| revisions.get(id));
+                    let lines = revision.into_iter().flat_map(|row| &row.components);
+                    let lines =
+                        lines.map(|line| ready(&line.component_item_id, &node.site_location_id));
+                    lines.max().unwrap_or(start)
+                }
+            };
+            let policy = policies.get(&(&node.item_id, &node.site_location_id));
+            date = match policy {
+                // Nobody makes a phantom, so it only passes on the date of its parts.
+                Some(policy) if policy.phantom => parts,
+                _ => {
+                    let processing = policy.map_or(0, |policy| policy.gr_processing_days);
+                    let route = calendars.for_source(source);
+                    let order = route.and_then(|route| route.forward(parts, processing));
+                    order.map_or(parts, |order| order.available_date)
+                }
+            };
+        }
+        usable.insert((&node.item_id, &node.site_location_id), date);
+    }
+    let dates = sold
+        .iter()
+        .filter_map(|node| usable.get(&(&node.item_id, &node.site_location_id)));
+    let days = dates.map(|date| (*date - start).num_days()).max();
+    Ok(days.and_then(|days| u32::try_from(days).ok()).unwrap_or(0))
 }

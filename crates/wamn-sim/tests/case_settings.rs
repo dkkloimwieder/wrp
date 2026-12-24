@@ -85,10 +85,28 @@ fn a_part_that_is_not_built_yet_is_refused_and_not_ignored() {
         json!([{"place": "policy", "setting": "max_days_early", "values": [14, -1]}]);
     assert_eq!(
         faults(&document),
+        ["invalid_setting conditions is not built yet"]
+    );
+    // A policy setting can be in vary, because a run already uses it.
+    document["conditions"] = json!(null);
+    assert_eq!(faults(&document), Vec::<String>::new());
+    document["vary"] = json!([
+        {"place": "item_settings", "setting": "safety_stock_days", "values": [{"set": 5}]},
+        {"place": "policy", "setting": "max_days_early", "values": [14]},
+        {"place": "conditions", "setting": "transfer_days", "values": [{"set": 5}]}
+    ]);
+    assert_eq!(
+        faults(&document),
         [
-            "invalid_setting conditions is not built yet",
-            "invalid_setting vary is not built yet",
+            "invalid_setting vary[0].setting is not built yet",
+            "invalid_setting vary[2].setting is not built yet",
         ]
+    );
+    // A setting of the complete run has one value for all policies.
+    document["vary"] = json!([{"place": "policy", "setting": "days", "values": [30]}]);
+    assert_eq!(
+        faults(&document),
+        ["invalid_setting vary[0].setting is not a setting of policy"]
     );
 }
 

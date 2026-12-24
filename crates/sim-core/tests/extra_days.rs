@@ -5,7 +5,7 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::NaiveDate;
@@ -246,7 +246,7 @@ fn a_plan_that_does_not_fit_ends_only_the_extra_days() {
         let start = "Policy daily: the extra days end early in 2 of 2 trials. ";
         assert!(warnings[0].starts_with(start), "{warnings:?}");
         let [plans, rest] = [&watch.plans, &watch.left_out].map(|n| n.load(Ordering::Relaxed));
-        assert_eq!(u64::from(plans + rest), data.settings.replans().unwrap());
+        assert_eq!(plans + rest, data.settings.replans().unwrap());
     }
 }
 
@@ -283,8 +283,8 @@ fn the_counted_days_can_end_at_a_repeated_midnight() {
 struct Watch {
     stop_at: NaiveDate,
     dates: Mutex<BTreeSet<NaiveDate>>,
-    plans: AtomicU32,
-    left_out: AtomicU32,
+    plans: AtomicU64,
+    left_out: AtomicU64,
 }
 
 impl Watch {
@@ -292,8 +292,8 @@ impl Watch {
         Self {
             stop_at,
             dates: Mutex::default(),
-            plans: AtomicU32::new(0),
-            left_out: AtomicU32::new(0),
+            plans: AtomicU64::new(0),
+            left_out: AtomicU64::new(0),
         }
     }
 }
@@ -310,7 +310,11 @@ impl RunWatch for Watch {
         }
     }
 
-    fn plans_left_out(&self, _: TrialId, plans: u32) {
+    fn plans_left_out(&self, _: TrialId, plans: u64) {
+        self.left_out.fetch_add(plans, Ordering::Relaxed);
+    }
+
+    fn trial_skipped(&self, _: TrialId, plans: u64) {
         self.left_out.fetch_add(plans, Ordering::Relaxed);
     }
 }
@@ -334,7 +338,32 @@ fn made_plans_and_plans_left_out_add_up_to_the_total() {
         let watch = Watch::new(NaiveDate::MAX);
         run(&data, &watch).unwrap();
         let [plans, rest] = [&watch.plans, &watch.left_out].map(|n| n.load(Ordering::Relaxed));
-        assert_eq!(u64::from(plans + rest), data.settings.replans().unwrap());
+        assert_eq!(plans + rest, data.settings.replans().unwrap());
         assert_eq!(rest > 0, left_out, "lead time {lead_days}");
     }
+}
+
+#[test]
+fn a_failed_case_leaves_out_its_plans_of_the_extra_days_too() {
+    let mut settings = settings(6, &["base", "failed", "changed"]);
+    settings.trials = 2;
+    let mut data = start(&one_line(8, &[]), &settings, 20);
+    data.cases[1].fault = Some("no lot".into());
+    // The second plan of the last policy has no horizon, so its first trial fails there.
+    Arc::make_mut(&mut data.cases[2].horizons).remove(&date(1));
+    data.settings.threads = Some(1);
+    let watch = Watch::new(NaiveDate::MAX);
+    let result = run(&data, &watch).unwrap();
+    let extra = result.cases[0]
+        .trials()
+        .iter()
+        .map(|trial| trial.extra_days);
+    assert_eq!(extra.collect::<Vec<_>>(), [Some(3); 2]);
+    assert!(result.cases[1..].iter().all(|case| case.outcome.is_err()));
+    let [plans, rest] = [&watch.plans, &watch.left_out].map(|n| n.load(Ordering::Relaxed));
+    // Nine plans for each trial of the first policy, and one until the failure.
+    assert_eq!((plans, plans + rest), (19, 6 * 26));
+    assert_eq!(data.settings.replans(), Some(6 * 26));
+    // An estimate knows nothing about the extra days.
+    assert_eq!(data.settings.counted_replans(), Some(6 * 6));
 }

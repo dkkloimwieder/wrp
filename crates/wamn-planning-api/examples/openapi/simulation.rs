@@ -189,19 +189,19 @@ fn settings() -> Value {
             "place":{"type":"string","enum":["policy","item_settings","conditions"]},
             "setting":{"type":"string","description":"The key of a setting of this place."},
             "group":nullable(json!({"type":"string","enum":["purchased","assembly","finished"],"description":"Only for item_settings."})),
-            "values":{"type":"array","minItems":1,"maxItems":49,"description":"Values in the form of the setting. Null means the stored value, but not for a policy setting."}
+            "values":{"type":"array","minItems":1,"maxItems":49,"items":{"type":["integer","boolean","string","object","null"],"additionalProperties":true},"description":"Values in the form of the setting. Null means the stored value, but not for a policy setting."}
         }),
         &["place", "setting", "values"],
     )));
     vary["description"] = json!(
-        "Settings to compare with several values, at most 20 entries. Each value gives one more policy or condition. Not possible yet."
+        "Settings to compare with several values, at most 20 entries. Each value gives one more policy or condition, a copy of the first one with this value and a name such as Early start: 14. An entry that is equal to an earlier one is left out. Only the place policy is possible yet."
     );
     let mut settings = object(
         json!({
             "note":nullable(json!({"type":"string","maxLength":500,"description":"Free text for the list."})),
             "start_date":{"type":"string","format":"date","description":"First simulated date in the planning time zone."},
-            "warm_up_days":whole(0, 3649, "Simulated days before the results count. Together with days at most 3650. Default 0."),
-            "days":{"type":"integer","minimum":1,"maximum":3650,"description":"Counted days after the warm-up."},
+            "warm_up_days":whole(0, 3649, "Simulated days before the results count. Together with days at most 3650. If it is omitted, the start reads the item data and uses the longest chain of lead times of the items with an open sale, but at least 120 days. Fewer days give a warning."),
+            "days":whole(1, 3650, "Counted days after the warm-up. Default 90."),
             "max_extra_days":whole(0, 366, "Most calendar days after the counted days in which a trial waits for its open lines. The factory works on with the same plans, events and later sales. A trial ends as soon as each due line is shipped. 0 ends each trial with the last counted day. One value for all policies. Default 180."),
             "trials":whole(1, 1000, "Repetitions of each policy with other random events. Default 1."),
             "seed":whole(0, (1 << 53) - 1, "Start value of the random events. Default 0."),
@@ -213,7 +213,7 @@ fn settings() -> Value {
             "vary":vary,
             "vary_combinations":nullable(json!({"type":"boolean","description":"Whether the run has every pair of values of the two entries of vary. Default false."}))
         }),
-        &["start_date", "days", "policies"],
+        &["start_date", "policies"],
     );
     settings["description"] = json!(
         "Null has the same meaning as an omitted field. Unknown fields are errors. The detail of a run returns the settings with a value for every default."
@@ -390,12 +390,12 @@ fn summary() -> Value {
         "heartbeat_at":time("Last sign of life, about every two seconds. It stands still while the results are written. If it is much older, the service of the run stopped."),
         "cancel_requested_at":nullable(time("First request to cancel the run, or null. A running run with this time still stops and can only end as canceled.")),
         "completed_at":nullable(time("End of the run. Null while it runs.")),
-        "error_message":{"type":["string","null"],"description":"Present for a failed run. One line of text. For problems of the start data it names at most ten records for each type of problem and gives the number of the others. Some problems appear only after the first ones are corrected. An error of MRP or of the scheduler while the run reads its start data appears alone. A failure of a trial names the policy, the trial and the date of the plan."},
+        "error_message":{"type":["string","null"],"description":"Present for a failed run. One line of text. For problems of the start data it names at most ten records for each type of problem and gives the number of the others. Some problems appear only after the first ones are corrected. An error of MRP or of the scheduler while the run reads its start data appears alone. A failure of a trial names the policy, the trial and the date of the plan. Only a failure of the first policy or a program error ends the complete run."},
         "engine_version":{"type":"string"},
         "trials_total":count("Policies multiplied by conditions and trials."),
-        "trials_done":count("Finished trials of all policies and conditions."),
+        "trials_done":count("Finished trials of all policies and conditions, and those that a failed result does not need."),
         "replans_total":count("Replans of all pairs if each trial uses all extra days. It never changes. Use replans_done / replans_total for a progress bar."),
-        "replans_done":count("Finished replans, and the replans of extra days that a finished trial did not need or could not make. It never falls. It jumps at the end of a trial and reaches the total with the last trial."),
+        "replans_done":count("Finished replans, those of extra days that a finished trial did not need or could not make, and those that a failed result does not make. It never falls. It jumps at the end of a trial and reaches the total with the last trial."),
         "remaining_seconds":{"type":["integer","null"],"minimum":0,"description":"Estimated rest of the calculation. Null if the run is not running or was canceled, before each thread has made one plan, and without a sign of life in the last minute."},
         "failed_cases":count("Results of a completed run that failed. A result is one policy in one condition."),
         "start_date":date("First simulated date."),
@@ -416,6 +416,19 @@ fn event_numbers() -> Value {
     object(numbers, &[])
 }
 
+fn item_change() -> Value {
+    let average = json!({"type":["string","null"],"description":"Average over the items with a value, rounded to six decimal places. Null without such an item."});
+    let count = json!({"type":"integer","minimum":0});
+    complete(json!({
+        "setting":{"type":"string"},
+        "group":{"type":"string","enum":["purchased","assembly","finished"]},
+        "items":with_note(count.clone(), "Items at a site to which the setting can apply."),
+        "changed":with_note(count.clone(), "Items at a site with another value than before."),
+        "not_possible":with_note(count, "Items at a site that keep their planning method."),
+        "average_before":average,"average_after":average
+    }))
+}
+
 fn detail() -> Value {
     let outcomes = reference("SimulationOutcomes");
     let mut centers = json!({
@@ -430,21 +443,11 @@ fn detail() -> Value {
     {
         fields.extend(values);
     }
-    let average = json!({"type":["string","null"],"description":"Average over the items with a value, rounded to six decimal places. Null without such an item."});
-    let count = json!({"type":"integer","minimum":0});
-    let item_change = complete(json!({
-        "setting":{"type":"string"},
-        "group":{"type":"string","enum":["purchased","assembly","finished"]},
-        "items":with_note(count.clone(), "Items at a site to which the setting can apply."),
-        "changed":with_note(count.clone(), "Items at a site with another value than before."),
-        "not_possible":with_note(count, "Items at a site that keep their planning method."),
-        "average_before":average,"average_after":average
-    }));
     let result = complete(json!({
         "condition_number":{"type":"integer","minimum":1},
         "status":{"type":"string","enum":["completed","failed"],"description":"A policy can fail in one condition. The others keep their results."},
         "error_message":{"type":["string","null"],"description":"Present for a failed result. One line of text."},
-        "item_changes":array(item_change),
+        "item_changes":array(item_change()),
         "values":or_null(complete(statistics(TRIAL_VALUES))),
         "work_centers":or_null(array(complete(centers))),
         "extra_days":with_note(or_null(complete(json!({
@@ -508,7 +511,7 @@ fn start() -> Value {
         json!({}),
     );
     post["description"] = json!(
-        "One simulation can run in a database at a time. The service checks the settings and counts unsupported data before it answers. Other problems of the data appear later as a failed run."
+        "One simulation can run in a database at a time. The service checks the settings and counts unsupported data before it answers. If warm_up_days is omitted, it also reads the item data, which takes some seconds. Send the warm_up_days of the check to avoid this. Other problems of the data appear later as a failed run."
     );
     let responses = &mut post["responses"];
     if let Some(responses) = responses.as_object_mut() {
@@ -539,6 +542,118 @@ fn start() -> Value {
         error_schema(422, "SimulationError"),
     );
     post
+}
+
+fn check() -> Value {
+    let count = |text: &str| json!({"type":"integer","minimum":0,"description":text});
+    let maybe = |text: &str| nullable(count(text));
+    let text = |text: &str| json!({"type":"string","description":text});
+    let error = object(
+        json!({
+            "code":text("A code of a wrong setting as in the answer 422 of the start, or a code of data that a simulation cannot use. start_data is any other error of the data. It appears alone."),
+            "field":text("Only for a wrong setting. Place of the value in the request, for example vary[0].values[1]."),
+            "message":text("For a wrong setting, the text continues a sentence that starts with the field."),
+            "count":{"type":"integer","minimum":1,"description":"Number of records with this problem. Absent for a wrong setting."}
+        }),
+        &["code", "message"],
+    );
+    let entry = |changes: Value| json!({"number":{"type":"integer","minimum":1},"name":{"type":"string"},"changes":changes});
+    let policy = complete(entry(with_note(
+        object(policy_paths(), &[]),
+        "Only the settings that differ from the first policy.",
+    )));
+    let mut condition = entry(object(changes(Place::Conditions), &[]));
+    condition["event_variants"] = event_numbers();
+    let case = complete(json!({
+        "policy_number":{"type":"integer","minimum":1},
+        "condition_number":{"type":"integer","minimum":1},
+        "error_message":{"type":["string","null"],"description":"Why the changed data is not valid. This policy then fails in this condition."},
+        "item_changes":array(item_change())
+    }));
+    let estimate = complete(json!({
+        "seconds":count("Seconds of the calculation until the last counted day, without the read of the data. Extra days can add time."),
+        "seconds_per_replan":text("Decimal string. Seconds of the measured run divided by the replans that it really calculated."),
+        "from_run":{"type":"string","format":"uuid","description":"The measured run, the last completed one of this program version. Another catalog makes the time wrong."},
+        "from_run_threads":count("Threads of the measured run."),
+        "threads":count("Threads of the new run.")
+    }));
+    let mut post = operation(
+        "Check the settings of a simulation without a start.",
+        complete(json!({
+            "can_start":{"type":"boolean","description":"False with an error, or if the first policy fails in a condition."},
+            "errors":with_note(array(error), "All wrong settings, or all problems of the data."),
+            "warnings":with_note(array(json!({"type":"string"})), "Facts that do not prevent a start. The run also has those about the data."),
+            "days":maybe("Counted days of the run. Null for a wrong value."),
+            "warm_up_days":maybe("Warm-up of the run. Null if the request omits it and has a wrong setting."),
+            "longest_chain_days":maybe("Longest chain of lead times in calendar days. Null if the data was not read."),
+            "policies":with_note(array(policy), "The policies of the run, also those from vary. Empty with a wrong setting."),
+            "conditions":with_note(array(complete(condition)), "The conditions of the run. Empty with a wrong setting."),
+            "left_out":count("Entries of vary that are equal to an earlier one."),
+            "cases":with_note(nullable(array(case)), "Each policy in each condition. Null if the data was not read."),
+            "trials":maybe("Trials of all policies and conditions. Null with a wrong setting."),
+            "replans":maybe("Replans of all trials until the last counted day. Null with a wrong setting."),
+            "estimate":or_null(estimate)
+        })),
+        &[400, 413, 415, 500],
+    );
+    post["requestBody"] = json!({
+        "required":true,"content":{(JSON):{"schema":reference("SimulationSettings")}}
+    });
+    post["description"] = json!(
+        "Stores nothing, needs no lock and works also during a run. Wrong settings and problems of the data are a part of the answer 200. 400 means that the body is not a JSON object. The check reads the complete data, so it takes some seconds. It stops if the client leaves. It cannot find an error that only a later plan has. estimate is null without a completed run of this program version."
+    );
+    post
+}
+
+fn setting_list() -> Value {
+    let text = json!({"type":"string"});
+    let maybe_text = json!({"type":["string","null"]});
+    let choice = json!({"value":{"type":["string","boolean"]},"label":text});
+    let named = json!({"value":text,"label":text});
+    let mut distribution = named.clone();
+    distribution["help"] = text.clone();
+    let groups = json!({"type":"string","enum":["purchased","assembly","finished"]});
+    let setting = complete(json!({
+        "key":text,
+        "place":{"type":"string","enum":["policy","item_settings","conditions"]},
+        "label":with_note(text.clone(), "Name for a user. Generated names and messages use it."),
+        "help":text,
+        "unit":{"type":["string","null"],"description":"What a number counts: days, units or percent."},
+        "type":{"type":"string","enum":["whole","decimal","flag","choice","text"]},
+        "modes":with_note(array(json!({"type":"string","enum":["set","percent"]})), "Modes of a change object. Empty means a plain value."),
+        "min":with_note(maybe_text.clone(), "Lowest number of set or of the plain value."),
+        "max":with_note(maybe_text.clone(), "Highest number of set or of the plain value."),
+        "decimal_places":{"type":["integer","null"]},
+        "percent_min":maybe_text,"percent_max":maybe_text,
+        "default":{"type":["string","integer","boolean","null"],"description":"The present default of a policy setting. Null means the stored value of each item, or no change."},
+        "choices":nullable(array(complete(choice))),
+        "groups":with_note(array(groups), "Item groups that can have their own change."),
+        "needs_event":with_note(maybe_text.clone(), "Key of the event that needs a variant for this setting."),
+        "vary":{"type":"boolean","description":"Whether vary accepts the setting."},
+        "available":{"type":"boolean","description":"False if a start refuses the setting, because it is not built yet."}
+    }));
+    let value = complete(json!({
+        "path":with_note(text.clone(), "Path inside of a variant, for example days.low."),
+        "label":text,"unit":text,"min":text,"max":text,"decimal_places":{"type":"integer"}
+    }));
+    let event = complete(json!({
+        "key":text,"place":{"type":"string","enum":["event_variants"]},"label":text,"help":text,
+        "note":with_note(text.clone(), "What one value is for and which numbers are normal."),
+        "values":array(value)
+    }));
+    let mut get = operation(
+        "List all settings of a simulation.",
+        complete(json!({
+            "groups":array(complete(named)),
+            "distributions":array(complete(distribution)),
+            "settings":array(json!({"oneOf":[setting,event]}))
+        })),
+        &[500],
+    );
+    get["description"] = json!(
+        "Labels, limits and defaults of the settings of a policy, of its items and of a condition, and the random events. The service uses the same list for its rules."
+    );
+    get
 }
 
 fn list() -> Value {
@@ -654,6 +769,8 @@ fn tables_page() -> Value {
 pub(super) fn add(paths: &mut Value, all: &mut Value, types: &TableColumns) {
     schemas(all);
     paths["/api/simulation/run"]["post"] = start();
+    paths["/api/simulation/check"]["post"] = check();
+    paths["/api/simulation/setting"]["get"] = setting_list();
     paths["/api/simulation"]["get"] = list();
     paths["/api/simulation/{id}"]["get"] = detail();
     paths["/api/simulation/{id}/cancel"]["post"] = cancel();

@@ -36,6 +36,8 @@ pub const MAX_POLICIES: usize = 50;
 /// With the other limits a run has at most 200,800,000 replans, so every
 /// counter fits a 32-bit integer.
 const MAX_DAYS: u32 = 3_650;
+/// Counted days of a run that names none.
+pub const DEFAULT_DAYS: u32 = 90;
 /// Highest number of extra days, one complete year.
 ///
 /// Each yearly closure is then in the extra days. A line that is still open after a
@@ -60,6 +62,7 @@ pub struct RunSettings {
     #[serde(default)]
     pub warm_up_days: u32,
     /// Counted days after the warm-up.
+    #[serde(default = "default_days")]
     pub days: u32,
     /// Most calendar days after the counted days in which a trial waits for its open lines.
     ///
@@ -147,6 +150,10 @@ pub struct Policy {
 
 fn one() -> u32 {
     1
+}
+
+fn default_days() -> u32 {
+    DEFAULT_DAYS
 }
 
 fn default_extra_days() -> u32 {
@@ -584,19 +591,39 @@ impl RunSettings {
             .map_while(move |day| start.checked_add_days(Days::new(day)))
     }
 
+    /// Returns the number of plans that a policy can make in one trial with all extra days.
+    ///
+    /// The totals and the progress count with it.
+    pub fn plans(&self, policy: &Policy) -> u64 {
+        plans_in(self.most_days(), policy)
+    }
+
+    /// Returns the replans of all cases and trials until the last counted day.
+    ///
+    /// Every completed run makes them, so an estimate of its time counts them. The extra
+    /// days are not in it, because nobody knows how many a trial needs.
+    pub fn counted_replans(&self) -> Option<u64> {
+        self.sum_of(|policy| plans_in(self.simulated_days(), policy))
+    }
+
     /// Returns the replans of all cases and trials if each trial uses all extra days.
     ///
     /// Returns `None` if the number is too large. Valid settings always have a number.
     pub fn replans(&self) -> Option<u64> {
-        let days = self.most_days();
+        self.sum_of(|policy| self.plans(policy))
+    }
+
+    fn sum_of(&self, plans: impl Fn(&Policy) -> u64) -> Option<u64> {
         self.policies
             .iter()
-            .try_fold(0_u64, |sum, policy| {
-                sum.checked_add(days.div_ceil(policy.replan_days.max(1).into()))
-            })?
+            .try_fold(0_u64, |sum, policy| sum.checked_add(plans(policy)))?
             .checked_mul(u64::try_from(self.conditions.len()).ok()?)?
             .checked_mul(self.trials.into())
     }
+}
+
+fn plans_in(days: u64, policy: &Policy) -> u64 {
+    days.div_ceil(policy.replan_days.max(1).into())
 }
 
 impl Policy {

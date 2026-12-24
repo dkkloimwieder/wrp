@@ -62,7 +62,8 @@ async fn run_calculates_a_small_factory_and_prints_its_table(pool: PgPool) -> Te
     assert!(out.status.success(), "{log}");
     let warning = format!("Warning: Last source for item {}", factory.wire);
     assert!(log.starts_with(&warning), "{log}");
-    assert_eq!(log.lines().count(), 1, "{log}");
+    // The second warning is about the short warm-up.
+    assert_eq!(log.lines().count(), 2, "{log}");
 
     let stored = read_run(&pool, id).await?;
     let text = String::from_utf8(out.stdout)?;

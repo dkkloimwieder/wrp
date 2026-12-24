@@ -9,7 +9,7 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use chrono::NaiveDate;
 use common::random_plant::{DAYS, all_variants, plant};
@@ -20,7 +20,7 @@ use rust_decimal::Decimal;
 use sched_core::RunDuration;
 use sched_core::material::MaterialScope;
 use sim_core::fixture::{DAY_S, date, sale, settings};
-use sim_core::input::{Case, StartData};
+use sim_core::input::{Case, PlanningInputs, StartData};
 use sim_core::matrix::matrix;
 use sim_core::planner::Stage;
 use sim_core::result::{SimulationResult, TrialValues, round_stored, validate};
@@ -301,15 +301,94 @@ fn row_33_a_pooled_policy_has_fewer_setup_hours_and_more_stock() {
     assert_eq!(pooled.cause_lot_size, units(-100));
 }
 
+/// Makes the plans of a case on these days fail in every trial.
+fn remove_horizons(data: &mut StartData, case: usize, days: std::ops::Range<u32>) {
+    let horizons = Arc::make_mut(&mut data.cases[case].horizons);
+    for day in days {
+        horizons.remove(&date(day));
+    }
+}
+
+/// Counts the plans and the trials as the progress of a run does.
+#[derive(Default)]
+struct Count {
+    made: AtomicU64,
+    skipped: AtomicU64,
+    done: AtomicU32,
+    without_result: AtomicU32,
+}
+
+impl RunWatch for Count {
+    fn stage(&self, _: TrialId, _: NaiveDate, stage: Stage<'_>) {
+        if matches!(stage, Stage::Factory(_)) {
+            self.made.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn trial_done(&self, _: TrialId) {
+        self.done.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn trial_skipped(&self, _: TrialId, plans: u64) {
+        self.skipped.fetch_add(plans, Ordering::Relaxed);
+        self.without_result.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// Test 8 of the order.
+#[test]
+fn a_failed_policy_leaves_the_results_of_the_others() {
+    let mut data = start(&plant(3).0, 4);
+    let complete = with_threads(&mut data, 4);
+    // The second policy makes a plan every third day, so its second plan fails.
+    remove_horizons(&mut data, 1, 3..DAYS);
+    let mut results = Vec::new();
+    for threads in [1, 8] {
+        data.settings.threads = Some(threads);
+        let count = Count::default();
+        let result = run(&data, &count).unwrap();
+        validate(&result).unwrap();
+        let message = result.cases[1].outcome.as_ref().unwrap_err();
+        assert!(
+            message.starts_with("trial 1, plan of 2026-01-08: invalid start data: "),
+            "{message}"
+        );
+        for policy in [0, 2] {
+            assert_eq!(result.cases[policy], complete.cases[policy]);
+        }
+        let costs = complete.item_costs.iter();
+        let costs: Vec<_> = costs.filter(|cost| cost.policy_number != 2).collect();
+        assert_eq!(result.item_costs.iter().collect::<Vec<_>>(), costs);
+        // The progress ends at the total, also with the plans that nobody made.
+        let [made, skipped] = [&count.made, &count.skipped].map(|n| n.load(Ordering::Relaxed));
+        assert_eq!(made + skipped, data.settings.replans().unwrap());
+        assert!(skipped >= 4 * 3, "{skipped}");
+        assert_eq!(count.done.load(Ordering::Relaxed), 8);
+        assert_eq!(count.without_result.load(Ordering::Relaxed), 4);
+        results.push(result);
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+#[test]
+fn a_failure_of_the_first_policy_in_any_condition_fails_the_run() {
+    let mut data = with_conditions(&plant(3).0, &["today", "later"], all_variants());
+    remove_horizons(&mut data, 1, 6..DAYS);
+    remove_horizons(&mut data, 2, 0..DAYS);
+    for threads in [1, 8] {
+        data.settings.threads = Some(threads);
+        let text = run(&data, &NoRunWatch).unwrap_err().to_string();
+        let start = "policy \"daily\", condition \"later\", trial 1, plan of 2026-01-11: ";
+        assert!(text.starts_with(start), "{text}");
+    }
+}
+
 #[test]
 fn the_first_failure_names_its_policy_trial_and_date() {
     let mut data = start(&plant(3).0, 4);
-    // The second policy fails on its second plan, the third one at once.
-    for (policy, days) in [(1, 3..DAYS), (2, 0..DAYS)] {
-        let horizons = Arc::make_mut(&mut data.cases[policy].horizons);
-        for day in days {
-            horizons.remove(&date(day));
-        }
+    // The first policy fails on its fourth plan, the third one at once.
+    for (policy, days) in [(0, 3..DAYS), (2, 0..DAYS)] {
+        remove_horizons(&mut data, policy, days);
     }
     for threads in [1, 2, 8] {
         data.settings.threads = Some(threads);
@@ -318,7 +397,7 @@ fn the_first_failure_names_its_policy_trial_and_date() {
             assert!(error.is_invalid_start(), "{error}");
             let text = error.to_string();
             assert!(
-                text.starts_with("policy \"every third day\", trial 1, plan of 2026-01-08: "),
+                text.starts_with("policy \"daily\", trial 1, plan of 2026-01-08: "),
                 "{text}"
             );
         }
@@ -586,14 +665,118 @@ fn a_sum_that_overflows_names_its_trial_for_every_number_of_threads() {
     assert!(text.starts_with(expected), "{text}");
 }
 
+/// Two policies. The sum of the second one overflows in the third of eight trials.
+fn overflow() -> StartData {
+    let mut b = PlantBuilder::new(60);
+    let p = b.item("P");
+    b.catalog.buy(&p, 0);
+    let opening = |quantity| Opening {
+        sales: vec![sale("1", &p, quantity, 1)],
+        ..Opening::default()
+    };
+    let small = opening(units(1));
+    let large = opening(decimal("30000000000000000000000000000"));
+    let plant = b.build(large);
+    let mut settings = settings(8, &["small", "large"]);
+    settings.trials = 8;
+    let mut input = CostInput::default();
+    input
+        .unit_costs
+        .insert(ExtKey("P".into()), decimal("0.0001"));
+    let basis = plant.costs_from(&settings, input);
+    let mut data = plant.start(settings, basis);
+    let mut first = PlanningInputs::clone(&data.bases[0]);
+    first.sales[0].quantity = units(1);
+    first.opening.sales = small.sales;
+    data.bases.push(Arc::new(first));
+    data.cases[0].base = 1;
+    data
+}
+
+/// Panics in some trials of the second policy. One thread holds the first trial of it.
+struct Panics {
+    trials: &'static [u32],
+    held: AtomicU32,
+}
+
+impl RunWatch for Panics {
+    #[expect(clippy::panic, reason = "the test needs a program error")]
+    fn stage(&self, trial: TrialId, _: NaiveDate, _: Stage<'_>) {
+        if trial.case.policy == 0 {
+            return;
+        }
+        if self.trials.contains(&trial.trial) {
+            self.held.fetch_add(1, Ordering::Relaxed);
+            panic!("the balance of trial {} is impossible", trial.trial);
+        }
+        // With several threads, the panic is then always earlier than the first sum.
+        let start = std::time::Instant::now();
+        while trial.trial == 1
+            && self.held.load(Ordering::Relaxed) == 0
+            && start.elapsed().as_secs() < 20
+        {
+            std::thread::yield_now();
+        }
+    }
+}
+
+#[test]
+fn a_panic_after_a_failed_trial_of_the_same_case_does_not_count() {
+    let mut data = overflow();
+    let watch = |trials, held| Panics {
+        trials,
+        held: AtomicU32::new(held),
+    };
+    let mut results = Vec::new();
+    // One thread never comes to the trial with the panic.
+    for (threads, held) in [(1, 1), (8, 0)] {
+        data.settings.threads = Some(threads);
+        let result = run(&data, &watch(&[5], held)).unwrap();
+        let message = result.cases[1].outcome.as_ref().unwrap_err();
+        assert!(
+            message.starts_with("trial 3, plan of 2026-01-12: "),
+            "{message}"
+        );
+        assert_eq!(result.cases[0].trials().len(), 8);
+        results.push(result);
+    }
+    assert_eq!(results[0], results[1]);
+
+    // A panic before the failed trial is a program error and ends the run.
+    for (threads, held) in [(1, 1), (8, 0)] {
+        data.settings.threads = Some(threads);
+        let watch = watch(&[2, 5], held);
+        let run = std::panic::AssertUnwindSafe(|| run(&data, &watch));
+        let text = std::panic::catch_unwind(run).unwrap_err();
+        assert_eq!(
+            *text.downcast::<String>().unwrap(),
+            "policy \"large\", trial 2, plan of 2026-01-05: \
+             the balance of trial 2 is impossible"
+        );
+    }
+}
+
 #[test]
 fn a_fault_of_changed_data_fails_its_case_before_the_first_plan() {
     let mut data = with_conditions(&plant(1).0, &["today", "later"], all_variants());
-    data.cases[1].fault = Some("the maximum is below the reorder point".into());
-    let text = run(&data, &NoRunWatch).unwrap_err().to_string();
-    let expected = "policy \"daily\", condition \"later\", trial 1, plan of 2026-01-05: \
-                    invalid start data: the maximum is below the reorder point";
+    let fault = "the maximum is below the reorder point";
+    data.cases[2].fault = Some(fault.into());
+    let count = Count::default();
+    let result = run(&data, &count).unwrap();
+    assert_eq!(result.cases[2].outcome, Err(fault.to_owned()));
+    assert_eq!(result.cases[3].trials().len(), 3);
+    let policy = &data.settings.policies[1];
+    let plans = data.settings.plans(policy) * 3;
+    assert_eq!(count.skipped.load(Ordering::Relaxed), plans);
+
+    // A fault of the first policy ends the run before any trial.
+    data.cases[1].fault = Some(fault.into());
+    let count = Count::default();
+    let text = run(&data, &count).unwrap_err().to_string();
+    let expected = "policy \"daily\", condition \"later\": invalid start data: \
+                    the maximum is below the reorder point";
     assert!(text.starts_with(expected), "{text}");
+    assert_eq!(count.made.load(Ordering::Relaxed), 0);
 }
 
 #[test]

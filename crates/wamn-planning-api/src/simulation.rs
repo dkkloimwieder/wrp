@@ -156,6 +156,24 @@ pub(crate) async fn run(
     Ok((StatusCode::ACCEPTED, Json(answer)))
 }
 
+/// Tells what a start with these settings would do.
+///
+/// The work ends if the client leaves, so this must not run as an action.
+pub(crate) async fn check(
+    State(pool): State<PgPool>,
+    JsonBody(document): JsonBody<Value>,
+) -> Result<Json<Value>, Error> {
+    if !document.is_object() {
+        return Err(Error::bad_request());
+    }
+    let answer = wamn_sim::check_settings(&pool, &document).await?;
+    Ok(Json(json!(answer)))
+}
+
+pub(crate) async fn settings(State(pool): State<PgPool>) -> Result<Json<Value>, Error> {
+    Ok(Json(wamn_sim::setting_list(&pool).await?))
+}
+
 // The size of the run, because the start can make more entries than the request has.
 fn started(run: &wamn_sim::StartedRun) -> Value {
     let settings = run.settings();

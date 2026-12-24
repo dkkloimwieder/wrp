@@ -17,6 +17,7 @@ use wamn_sim::{
 const DONE: Counters = Counters {
     trials: 4,
     replans: 40,
+    skipped_replans: 0,
 };
 
 #[sqlx::test(migrations = "../../migrations")]

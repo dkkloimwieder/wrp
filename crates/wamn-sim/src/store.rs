@@ -154,8 +154,7 @@ impl RunRecord {
     /// stored has the value null here.
     #[must_use]
     pub fn policy_changes(&self) -> Vec<BTreeMap<String, &Value>> {
-        let policies: Vec<_> = policies(&self.settings).map(paths).collect();
-        differences(&policies)
+        policy_changes(&self.settings)
     }
 
     /// Returns the paths of the settings that are not the same in all policies.
@@ -164,6 +163,12 @@ impl RunRecord {
         let changes = self.policy_changes().into_iter();
         changes.flat_map(BTreeMap::into_keys).collect()
     }
+}
+
+/// Does the work of [RunRecord::policy_changes] for settings without a run.
+pub(crate) fn policy_changes(settings: &Value) -> Vec<BTreeMap<String, &Value>> {
+    let policies: Vec<_> = policies(settings).map(paths).collect();
+    differences(&policies)
 }
 
 /// Returns what differs from the first entry. The entry of the first one is empty.

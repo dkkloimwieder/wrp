@@ -18,6 +18,8 @@ use fake::{TestResult, keys, new_run, result, result_rows};
 use matrix::{matrix_result, matrix_run};
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, PgPool};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
 use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
@@ -25,7 +27,7 @@ use wamn_sim::{Counters, RunHandle, RunStatus, admit, read_record};
 
 fn settings() -> Value {
     json!({
-        "note": "two policies", "start_date": "2026-01-05", "days": 3, "threads": 1,
+        "note": "two policies", "start_date": "2026-01-05", "warm_up_days": 0, "days": 3, "threads": 1,
         "policies": [{"name": "base", "combine_days": 7}, {"name": "weekly", "replan_days": 7}]
     })
 }
@@ -300,6 +302,7 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
     let done = Counters {
         trials: 1,
         replans: 11,
+        skipped_replans: 0,
     };
     run.save_progress(done).await?;
     let during = get(&pool, &path).await?;
@@ -653,5 +656,135 @@ async fn the_detail_has_a_result_for_each_condition(pool: PgPool) -> TestResult 
     let row = &list["simulations"][0];
     assert_eq!(row["conditions"], json!(["today", "slow"]));
     assert_eq!(row["failed_cases"], 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_check_answers_200_also_with_faults(pool: PgPool) -> TestResult {
+    let path = "/api/simulation/check";
+    let check = async |body: &Value, status| call(&pool, "POST", path, body, status).await;
+    let mut body = settings();
+    body["vary"] = json!([{"place": "policy", "setting": "max_days_early", "values": [14]}]);
+    let answer = check(&body, 200).await?;
+    assert_eq!(answer["can_start"], true, "{answer}");
+    assert_eq!(answer["policies"][2]["name"], "Early start: 14");
+    assert_eq!(
+        answer["policies"][2]["changes"],
+        json!({"max_days_early": 14})
+    );
+    assert_eq!(answer["cases"].as_array().map(Vec::len), Some(3));
+    assert_eq!(
+        (&answer["trials"], &answer["replans"]),
+        (&json!(3), &json!(7))
+    );
+    assert_eq!(answer["estimate"], Value::Null);
+    body["days"] = json!("many");
+    let answer = check(&body, 200).await?;
+    assert_eq!(answer["can_start"], false);
+    assert_eq!(
+        answer["errors"],
+        json!([{"code": "invalid_setting", "field": "days", "message": "must be a whole number"}])
+    );
+    assert_eq!(
+        (&answer["days"], &answer["cases"]),
+        (&Value::Null, &Value::Null)
+    );
+    check(&json!([]), 400).await?;
+    assert_eq!(runs(&pool).await?, 0);
+    Ok(())
+}
+
+/// Counts the sessions of the database that wait for a lock of a table.
+async fn waiting(pool: &PgPool) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks
+         WHERE NOT granted AND locktype = 'relation'
+           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+    )
+    .fetch_one(pool)
+    .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_check_stops_after_the_client_leaves(pool: PgPool) -> TestResult {
+    // The check first counts the rows of one table and later reads the other one.
+    let hold = async |table: &str| {
+        let mut session = pool.acquire().await?.detach();
+        let lock = format!("BEGIN; LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(lock))
+            .execute(&mut session)
+            .await?;
+        anyhow::Ok(session)
+    };
+    let first = hold("production_execution").await?;
+    let last = hold("bom_operation").await?;
+    let (program, address) = service(&pool)?;
+    let work = async {
+        let body = settings().to_string();
+        let mut stream = TcpStream::connect(&address).await?;
+        let request = format!(
+            "POST /api/simulation/check HTTP/1.1\r\nhost: {address}\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await?;
+        while waiting(&pool).await? == 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+        drop(stream);
+        sleep(Duration::from_millis(500)).await;
+        first.close().await?;
+        // The present query ends, and nobody asks the next one.
+        while waiting(&pool).await? > 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+        sleep(Duration::from_secs(1)).await;
+        ensure!(waiting(&pool).await? == 0, "the check goes on");
+        anyhow::Ok(())
+    };
+    let end = timeout(Duration::from_secs(60), work).await;
+    let log = stop(program)?;
+    end?.with_context(|| format!("log: {log}"))?;
+    last.close().await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_settings_list_has_every_setting_and_the_present_defaults(pool: PgPool) -> TestResult {
+    sqlx::query(
+        "UPDATE system_setting SET plan_capacity = true, capacity_limit_pct = 85.50,
+                capacity_buffer_days = 2, combine_days = 14",
+    )
+    .execute(&pool)
+    .await?;
+    let list = get(&pool, "/api/simulation/setting").await?;
+    let rows = list["settings"].as_array().context("settings")?;
+    let count = |place: &str| rows.iter().filter(|row| row["place"] == place).count();
+    let places = ["policy", "item_settings", "conditions", "event_variants"];
+    assert_eq!(places.map(count), [10, 11, 5, 7]);
+    let find = |key: &str| {
+        let row = rows.iter().find(|row| row["key"] == key);
+        row.with_context(|| format!("no {key}"))
+    };
+    for (key, default) in [
+        ("plan_capacity", json!(true)),
+        ("capacity_limit_pct", json!("85.5")),
+        ("capacity_buffer_days", json!(2)),
+        ("combine_days", json!(14)),
+        ("max_days_early", json!(0)),
+        ("material_scope", json!("operation")),
+        ("safety_stock_days", Value::Null),
+    ] {
+        assert_eq!(find(key)?["default"], default, "{key}");
+    }
+    let scenario = json!([{"value": "baseline", "label": "baseline"}]);
+    assert_eq!(find("forecast_scenario")?["choices"], scenario);
+    assert_eq!(find("max_days_early")?["available"], true);
+    assert_eq!(find("safety_stock_days")?["available"], false);
+    assert_eq!(
+        list["groups"][1],
+        json!({"value": "assembly", "label": "Assemblies"})
+    );
+    assert_eq!(list["distributions"].as_array().map(Vec::len), Some(3));
     Ok(())
 }

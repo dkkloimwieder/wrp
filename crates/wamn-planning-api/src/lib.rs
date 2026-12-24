@@ -114,6 +114,8 @@ fn routes(pool: PgPool, limit: i64, timeout: Duration) -> Router {
                 .layer(send_timeout),
         )
         .route("/api/simulation/run", post(simulation::run))
+        .route("/api/simulation/check", post(simulation::check))
+        .route("/api/simulation/setting", get(simulation::settings))
         .route("/api/simulation", get(simulation::list))
         .route(
             "/api/simulation/{id}",

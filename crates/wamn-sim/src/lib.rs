@@ -18,12 +18,14 @@ pub mod metric;
 mod problems;
 mod record;
 mod run;
+mod setting_list;
 mod settings;
 mod start;
 mod store;
 mod table;
 mod unbuilt;
 mod vary;
+mod warm_up;
 
 pub use check::{CheckAnswer, CheckedCase, Estimate, check_settings};
 pub use control::{Counters, NewRun, RunHandle, StartFacts, admit, fail_lost_runs};
@@ -34,6 +36,7 @@ pub use manage::{MAX_DELETED_RUNS, cancel_run, delete_runs};
 pub use problems::{DataProblem, DataProblemCode};
 pub use record::StoredCondition;
 pub use run::{Progress, execute};
+pub use setting_list::setting_list;
 pub use settings::{
     CompleteSettings, SimulationSettings, complete_settings, parse_settings, processors,
 };
@@ -44,7 +47,7 @@ pub use store::{
     ListOptions, RunList, RunRecord, RunSort, RunStatus, StoredRun, list_runs, read_record,
     read_run,
 };
-pub use table::format_run;
+pub use table::{format_check, format_run};
 pub use vary::Vary;
 
 /// A run with a short time between two progress updates, for integration tests.

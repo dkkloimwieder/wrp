@@ -88,10 +88,12 @@ enum End<'a> {
 /// Numbers of finished trials and replans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Counters {
-    /// Finished pairs of case and trial.
+    /// Finished pairs of case and trial, and those that a failed case does not need.
     pub trials: u32,
-    /// Finished replans of all threads, and those that a finished trial did not need.
+    /// Finished replans of all threads, and those that nobody needs any more.
     pub replans: u32,
+    /// The part of `replans` that nobody calculated. The speed of the run leaves it out.
+    pub skipped_replans: u32,
 }
 
 impl RunHandle {
@@ -188,7 +190,8 @@ impl RunHandle {
     fn seconds_per_replan(&self, done: Counters) -> Option<Decimal> {
         let micros = self.calculation_started?.elapsed().as_micros();
         let seconds = Decimal::from_i128_with_scale(i128::try_from(micros).ok()?, 6);
-        let each = seconds.checked_div(done.replans.into())?;
+        let made = done.replans.saturating_sub(done.skipped_replans);
+        let each = seconds.checked_div(made.into())?;
         // The column needs a number above zero.
         Some(each.round_dp(9).max(Decimal::new(1, 9)))
     }

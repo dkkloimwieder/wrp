@@ -73,8 +73,16 @@ fn null_and_an_omitted_value_mean_the_default() {
     });
     assert_eq!(parse_settings(&explicit).unwrap(), omitted);
     let run = omitted.run;
-    assert_eq!((run.warm_up_days, run.trials, run.seed), (0, 1, 0));
+    assert_eq!((run.trials, run.seed), (1, 0));
     assert_eq!(run.max_extra_days, 180);
+    // The start calculates the warm-up, but only if the user names none.
+    assert!(omitted.warm_up_omitted);
+    let mut document = small();
+    document["warm_up_days"] = json!(0);
+    assert!(!parse_settings(&document).unwrap().warm_up_omitted);
+    let days = document.as_object_mut().unwrap().remove("days");
+    assert_eq!(days, Some(json!(10)));
+    assert_eq!(parse_settings(&document).unwrap().run.days, 90);
     assert_eq!(run.policies[0].display_horizon_days, 180);
     let mut document = small();
     document["event_variants"] = json!({"late_purchases": null, "run_time_pct": []});
@@ -237,11 +245,7 @@ fn the_database_can_store_every_accepted_date_and_text() {
 fn required_values_limits_and_the_document_itself_are_checked() {
     assert_eq!(
         faults(&json!({})),
-        [
-            "start_date is required",
-            "days is required",
-            "policies is required"
-        ]
+        ["start_date is required", "policies is required"]
     );
     for document in [json!([]), json!(null), json!("x")] {
         assert_eq!(faults(&document), ["settings must be a JSON object"]);

@@ -42,7 +42,7 @@ use wamn_sched::static_on;
 use crate::settings::check;
 use crate::{
     CompleteSettings, DataProblem, DataProblemCode, Error, Progress, error, fingerprint, problems,
-    processors,
+    processors, warm_up,
 };
 
 /// Days after the last extra day in which every site must have a working day.
@@ -78,7 +78,7 @@ const STATIONS: &str =
 pub async fn start_data(pool: &PgPool, settings: &CompleteSettings) -> Result<StartData, Error> {
     // Not every caller gets its settings from complete_settings.
     check(&settings.run, &[])?;
-    let (data, _) = start_data_of_run(pool, settings, &Arc::default()).await?;
+    let (data, _) = start_data_of_check(pool, settings, &Arc::default()).await?;
     Ok(data)
 }
 
@@ -92,8 +92,24 @@ pub async fn start_data_unrestricted(
     pool: &PgPool,
     settings: &CompleteSettings,
 ) -> Result<StartData, Error> {
-    let (data, _) = start_data_of_run(pool, settings, &Arc::default()).await?;
+    let (data, _) = start_data_of_check(pool, settings, &Arc::default()).await?;
     Ok(data)
+}
+
+/// Does the work of [start_data] without the checksums of the data.
+///
+/// The second value is the longest chain of lead times in calendar days.
+pub(crate) async fn start_data_of_check(
+    pool: &PgPool,
+    settings: &CompleteSettings,
+    progress: &Arc<Progress>,
+) -> Result<(StartData, u32), Error> {
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let read = read_shorter(&mut tx, settings, progress).await?;
+    tx.commit().await?;
+    Ok(read)
 }
 
 /// Does the work of [start_data] with the threads of a run that somebody can cancel.
@@ -107,14 +123,13 @@ pub(crate) async fn start_data_of_run(
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
-    let data = read_shorter(&mut tx, settings, progress).await?;
+    let (data, _) = read_shorter(&mut tx, settings, progress).await?;
     let checksums = fingerprint::fingerprint(&mut tx).await?;
     tx.commit().await?;
     // The total of the run has the plans of all extra days.
-    let count = |run: &RunSettings, policy| run.replan_dates(policy).count();
     let impossible = settings.run.policies.iter().map(|policy| {
-        let plans = count(&settings.run, policy).saturating_sub(count(&data.settings, policy));
-        u32::try_from(plans).unwrap_or(u32::MAX)
+        let possible = data.settings.plans(policy);
+        settings.run.plans(policy).saturating_sub(possible)
     });
     progress.set_impossible(impossible.collect());
     Ok((data, checksums))
@@ -125,15 +140,15 @@ async fn read_shorter(
     db: &mut PgConnection,
     settings: &CompleteSettings,
     progress: &Arc<Progress>,
-) -> Result<StartData, Error> {
+) -> Result<(StartData, u32), Error> {
     match read(db, settings, progress).await {
         // Another read takes long with many items, so this is only for the errors that need it.
         Err(error) if settings.run.max_extra_days > 0 && error.can_need_a_shorter_range() => {
             let mut settings = settings.clone();
             settings.run.max_extra_days = 0;
-            let mut data = read(db, &settings, progress).await?;
+            let (mut data, chain) = read(db, &settings, progress).await?;
             data.warnings.insert(0, fewer_days(0, &error.to_string()));
-            Ok(data)
+            Ok((data, chain))
         }
         read => read,
     }
@@ -216,7 +231,7 @@ async fn read(
     db: &mut PgConnection,
     complete: &CompleteSettings,
     progress: &Arc<Progress>,
-) -> Result<StartData, Error> {
+) -> Result<(StartData, u32), Error> {
     let mut settings = complete.run.clone();
     settings.validate(processors())?;
     let timezone: String =
@@ -293,7 +308,7 @@ async fn read(
         costs,
         standard,
         revisions,
-        ..
+        last: counted_through,
     } = data;
     let mut facts = Vec::new();
     if let Some(LatePlans { uncovered, refused }) = late {
@@ -321,8 +336,9 @@ async fn read(
     let owners = owners(db, &longs, &details).await?;
     let pools = pools(db).await?;
     let lines = route_lines(db, &longs, &schedule).await?;
+    let sold = warm_up::sold(db).await?;
 
-    let complete = move |_: &Progress| -> Result<(StartData, Vec<ExtKey>), Error> {
+    let complete = move |_: &Progress| -> Result<(StartData, u32, Vec<ExtKey>), Error> {
         let ids: Vec<_> = schedule
             .resources
             .iter()
@@ -403,6 +419,9 @@ async fn read(
         }
         warnings.extend(item_settings::warnings(&cases, &settings));
         warnings.extend(sim_core::conditions::warnings(&settings, &bases));
+        // Every extraction has the same sources. The base of the comparison is the first one.
+        let chain = warm_up::chain(&bases[0], counted_through, &settings, &sold)?;
+        warnings.extend(warm_up::warning(settings.warm_up_days, chain));
         let mut data = StartData {
             bases,
             conditions,
@@ -417,11 +436,11 @@ async fn read(
         let charts = data.chart_plan()?;
         data.warnings.extend_from_slice(charts.warnings());
         let lines = charts.lines_without_cost().into_iter().cloned().collect();
-        Ok((data, lines))
+        Ok((data, chain, lines))
     };
-    let (mut data, lines) = progress.blocking(complete).await??;
+    let (mut data, chain, lines) = progress.blocking(complete).await??;
     data.warnings.extend(lines_without_cost(db, &lines).await?);
-    Ok(data)
+    Ok((data, chain))
 }
 
 /// Standard costs of the stored data for the range of the counted plans.
@@ -739,6 +758,8 @@ fn check_range(
         uncovered: BTreeMap::new(),
         refused: None,
     };
+    // The simulation writes no rows of a plan, so their limit has no meaning here.
+    long.snapshot.max_plan_rows = None;
     let covered = long.snapshot.calc_horizon_date;
     let needed = |horizons: &[NaiveDate]| {
         let last = horizons.iter().copied().max();
@@ -1335,7 +1356,7 @@ async fn stations(
     Ok(stations)
 }
 
-async fn sales_details(db: &mut PgConnection) -> Result<SalesDetails, Error> {
+pub(crate) async fn sales_details(db: &mut PgConnection) -> Result<SalesDetails, Error> {
     let releases: Vec<(Uuid, Uuid)> =
         sqlx::query_as("SELECT id, sales_order_line_id FROM sales_order_line_release")
             .fetch_all(&mut *db)

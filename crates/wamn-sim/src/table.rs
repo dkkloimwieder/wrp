@@ -3,11 +3,12 @@
 use std::fmt::Write as _;
 
 use rust_decimal::{Decimal, RoundingStrategy};
+use sim_core::item_settings::ItemChange;
 use sim_core::registry::{self, Place};
 use sim_core::report::{CaseStatistics, Outcomes, Statistic, report};
-use sim_core::result::{CaseTrials, TRIAL_VALUES, ValueType};
+use sim_core::result::{TRIAL_VALUES, ValueType};
 
-use crate::StoredRun;
+use crate::{CheckAnswer, StoredRun};
 
 /// A group of values that fits next to the policy names.
 type Group = (&'static str, &'static [(&'static str, &'static str)]);
@@ -120,7 +121,9 @@ pub fn format_run(run: &StoredRun) -> String {
             policy.to_owned()
         }
     };
-    write_changes(&mut text, results, label);
+    let changes = results.iter();
+    let changes = changes.map(|case| (label(&case.policy, &case.condition), &*case.item_changes));
+    write_changes(&mut text, changes);
     let reports = report(results).into_iter();
     let mut completed = Vec::new();
     for case in reports {
@@ -217,14 +220,102 @@ fn whole_number(value: Decimal) -> String {
     value.normalize().to_string()
 }
 
+/// Formats the answer of a check as text.
+#[must_use]
+pub fn format_check(answer: &CheckAnswer) -> String {
+    let mut text = String::from(if answer.can_start {
+        "The simulation can start.\n"
+    } else {
+        "The simulation cannot start.\n"
+    });
+    for error in &answer.errors {
+        // A fault of a setting names its field. Its text goes on after it.
+        let field = error["field"].as_str().map(|field| format!("{field} "));
+        let message = error["message"].as_str().unwrap_or_default();
+        let _ = writeln!(text, "Error: {}{message}", field.unwrap_or_default());
+    }
+    for warning in &answer.warnings {
+        let _ = writeln!(text, "Warning: {warning}");
+    }
+    let number = |value: Option<u32>| value.map_or_else(|| "-".to_owned(), |n| n.to_string());
+    let _ = writeln!(
+        text,
+        "Days: {} warm-up and {} counted. Longest chain of lead times: {} days.",
+        number(answer.warm_up_days),
+        number(answer.days),
+        number(answer.longest_chain_days)
+    );
+    for (title, entries) in [
+        ("Policies", &answer.policies),
+        ("Conditions", &answer.conditions),
+    ] {
+        if entries.is_empty() {
+            continue;
+        }
+        let _ = writeln!(text, "{title}");
+        for entry in entries {
+            let name = entry["name"].as_str().unwrap_or_default();
+            let _ = writeln!(text, "  {} {name}", entry["number"]);
+        }
+    }
+    if answer.left_out > 0 {
+        let _ = writeln!(text, "Left out as equal: {}", answer.left_out);
+    }
+    let name = |list: &[serde_json::Value], number: u32| {
+        let index = usize::try_from(number).unwrap_or_default().checked_sub(1);
+        let entry = index.and_then(|index| list.get(index));
+        let name = entry.and_then(|entry| entry["name"].as_str());
+        name.unwrap_or_default().to_owned()
+    };
+    let label = |policy: u32, condition: u32| {
+        let policy = name(&answer.policies, policy);
+        match answer.conditions.len() {
+            0 | 1 => policy,
+            _ => format!("{policy} / {}", name(&answer.conditions, condition)),
+        }
+    };
+    let cases = answer.cases.iter().flatten();
+    for case in cases.clone() {
+        if let Some(message) = &case.error_message {
+            let case = label(case.policy_number, case.condition_number);
+            let _ = writeln!(text, "Failed: {case}: {message}");
+        }
+    }
+    write_changes(
+        &mut text,
+        cases.map(|case| {
+            let label = label(case.policy_number, case.condition_number);
+            (label, &*case.item_changes)
+        }),
+    );
+    if let (Some(trials), Some(replans)) = (answer.trials, answer.replans) {
+        let _ = writeln!(text, "Trials: {trials}. Replans: {replans}.");
+    }
+    if let Some(estimate) = &answer.estimate {
+        let (hours, rest) = (estimate.seconds / 3_600, estimate.seconds % 3_600);
+        let _ = writeln!(
+            text,
+            "Expected time: {hours} h {} min {} s, without the read of the data. Extra days can add time. Run {} needed {} s for each replan.",
+            rest / 60,
+            rest % 60,
+            estimate.from_run,
+            estimate.seconds_per_replan.round_dp(6).normalize()
+        );
+    }
+    text
+}
+
 /// Writes what the item settings changed, if a policy has any.
-fn write_changes(text: &mut String, results: &[CaseTrials], label: impl Fn(&str, &str) -> String) {
+fn write_changes<'a>(
+    text: &mut String,
+    cases: impl IntoIterator<Item = (String, &'a [ItemChange])>,
+) {
     let average = |value: Option<Decimal>| {
         value.map_or_else(|| "-".to_owned(), |value| value.normalize().to_string())
     };
     let mut rows = Vec::new();
-    for case in results {
-        for change in &case.item_changes {
+    for (label, changes) in cases {
+        for change in changes {
             let setting = registry::setting(Place::ItemSettings, change.setting);
             let cells = vec![
                 setting.map_or(change.setting, |row| row.label).to_owned(),
@@ -235,7 +326,7 @@ fn write_changes(text: &mut String, results: &[CaseTrials], label: impl Fn(&str,
                 average(change.average_before),
                 average(change.average_after),
             ];
-            rows.push((label(&case.policy, &case.condition), cells));
+            rows.push((label.clone(), cells));
         }
     }
     if rows.is_empty() {

@@ -195,7 +195,10 @@ impl Api {
             _ if path.ends_with("/firm") => "/api/mrp/planned-order/{id}/firm",
             _ if path.ends_with("/convert") => "/api/mrp/firm-planned-order/{id}/convert",
             _ if path.starts_with("/api/simulation/table/") => "/api/simulation/table/{table}",
-            "/api/simulation/run" | "/api/simulation/delete" => path,
+            "/api/simulation/run"
+            | "/api/simulation/check"
+            | "/api/simulation/setting"
+            | "/api/simulation/delete" => path,
             _ if path.starts_with("/api/simulation/") && path.ends_with("/cancel") => {
                 "/api/simulation/{id}/cancel"
             }
@@ -762,7 +765,8 @@ async fn simulation_answers_match_the_document(pool: PgPool) -> fake::TestResult
         .execute(&api.pool)
         .await?;
 
-    let mut settings = json!({"start_date":"2026-01-05","days":2,"policies":[{"name":"a"}]});
+    let mut settings =
+        json!({"start_date":"2026-01-05","warm_up_days":0,"days":2,"policies":[{"name":"a"}]});
     let started = api.call("POST", start, &settings.to_string(), 202).await?;
     let id = started["run_id"].as_str().context("run_id")?.to_owned();
     let detail = api.get(&format!("/api/simulation/{id}")).await?;
@@ -954,5 +958,41 @@ async fn the_detail_of_several_conditions_matches_the_document(pool: PgPool) -> 
     let answer = api.get(&path).await?;
     assert_eq!(answer["policies"][1]["results"][1]["status"], "failed");
     api.get("/api/simulation").await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_check_and_the_settings_list_match_the_document(pool: PgPool) -> fake::TestResult {
+    let api = Api {
+        pool,
+        doc: serde_json::from_str(&std::fs::read_to_string(FILE)?)?,
+    };
+    api.get("/api/simulation/setting").await?;
+    let check = "/api/simulation/check";
+    let mut run = wamn_sim::admit(&api.pool, &fake::new_run()).await?;
+    run.start_calculation(&Vec::new().into()).await?;
+    let done = wamn_sim::Counters {
+        trials: 4,
+        replans: 40,
+        skipped_replans: 0,
+    };
+    run.finish(&fake::result(fake::keys(&api.pool).await?), done)
+        .await?;
+    // MRP plans no item of the fixture, because it has no sources.
+    sqlx::query("DELETE FROM item_planning_policy")
+        .execute(&api.pool)
+        .await?;
+    let mut body = json!({
+        "start_date":"2026-01-05","warm_up_days":0,"days":2,"policies":[{"name":"a"}],
+        "vary":[{"place":"policy","setting":"replan_days","values":[1, 2]}]
+    });
+    // The second number is above the planning horizon, which no schema can say.
+    for (days, can_start) in [(2, true), (200, false)] {
+        body["vary"][0]["values"][1] = json!(days);
+        let answer = api.call("POST", check, &body.to_string(), 200).await?;
+        assert_eq!(answer["can_start"], can_start, "{answer}");
+        assert_eq!(answer["estimate"].is_object(), can_start);
+    }
+    api.call("POST", check, "[]", 400).await?;
     Ok(())
 }

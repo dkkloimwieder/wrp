@@ -1,15 +1,23 @@
 //! The check of settings without a start.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
+use chrono::Days;
 use rust_decimal::Decimal;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
+use sim_core::input::StartData;
 use sim_core::item_settings::ItemChange;
-use sim_core::settings::SettingFault;
+use sim_core::settings::DEFAULT_DAYS;
 use sqlx::PgPool;
 
-use crate::{Error, error};
+use crate::run::StopOnDrop;
+use crate::settings::document as complete_document;
+use crate::start::start_data_of_check;
+use crate::{
+    CompleteSettings, Error, Progress, estimate, launch, message, parse_settings, problems, record,
+    store,
+};
 
 /// What a start with these settings would do.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -20,8 +28,8 @@ pub struct CheckAnswer {
     pub errors: Vec<Value>,
     /// Facts that do not prevent a start.
     pub warnings: Vec<String>,
-    /// The counted days of the run.
-    pub days: u32,
+    /// The counted days of the run. Absent if the settings have a wrong value.
+    pub days: Option<u32>,
     /// The warm-up of the run. Absent if a fault leaves it unknown.
     pub warm_up_days: Option<u32>,
     /// The longest chain of lead times in calendar days.
@@ -34,10 +42,11 @@ pub struct CheckAnswer {
     pub left_out: u32,
     /// The first check of each case. Absent if the data was not read.
     pub cases: Option<Vec<CheckedCase>>,
-    /// Trials of all cases.
-    pub trials: u32,
-    /// Replans of all cases and trials.
-    pub replans: u32,
+    /// Trials of all cases. Absent if the settings have a fault.
+    pub trials: Option<u32>,
+    /// Replans of all cases and trials until the last counted day. Absent if the settings
+    /// have a fault.
+    pub replans: Option<u32>,
     /// The expected time. Absent without an earlier run.
     pub estimate: Option<Estimate>,
 }
@@ -58,7 +67,7 @@ pub struct CheckedCase {
 /// The expected time of a calculation without the read of the data.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Estimate {
-    /// The seconds of the complete calculation.
+    /// The seconds of the calculation until the last counted day. Extra days can add time.
     pub seconds: u64,
     /// The seconds for each replan in the measured run.
     #[serde(with = "rust_decimal::serde::str")]
@@ -71,22 +80,190 @@ pub struct Estimate {
     pub threads: u32,
 }
 
+impl CheckAnswer {
+    /// Returns the answer for settings that nobody read yet.
+    fn new(document: &Value) -> Self {
+        let number = |name: &str| document[name].as_u64().and_then(|n| u32::try_from(n).ok());
+        let days = &document["days"];
+        Self {
+            can_start: false,
+            errors: Vec::new(),
+            warnings: Vec::new(),
+            days: if days.is_null() {
+                Some(DEFAULT_DAYS)
+            } else {
+                number("days")
+            },
+            warm_up_days: number("warm_up_days"),
+            longest_chain_days: None,
+            policies: Vec::new(),
+            conditions: Vec::new(),
+            left_out: 0,
+            cases: None,
+            trials: None,
+            replans: None,
+            estimate: None,
+        }
+    }
+
+    /// Adds the size of the run. The entries are those that a start stores.
+    fn describe(&mut self, settings: &CompleteSettings) -> Result<(), Error> {
+        let run = &settings.run;
+        let stored = complete_document(settings)?;
+        let names = store::policy_names(&stored).into_iter();
+        let policies = names.zip(store::policy_changes(&stored)).zip(1..);
+        self.policies = policies
+            .map(|((name, changes), number)| json!({"number": number, "name": name, "changes": changes}))
+            .collect();
+        let conditions = record::conditions(&stored);
+        let changes = record::condition_changes(&conditions);
+        let conditions = conditions.into_iter().zip(changes).zip(1..);
+        self.conditions = conditions
+            .map(|((condition, changes), number)| {
+                json!({
+                    "number": number, "name": condition.name, "changes": changes,
+                    "event_variants": condition.event_variants
+                })
+            })
+            .collect();
+        let left_out = stored["generated_from"]["left_out"].as_u64();
+        self.left_out = left_out.and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+        self.days = Some(run.days);
+        let cases = u32::try_from(run.cases()).ok();
+        self.trials = cases.and_then(|cases| cases.checked_mul(run.trials));
+        Ok(())
+    }
+
+    /// Adds the errors that the user can correct. Every other error goes on.
+    fn refuse(&mut self, error: Error) -> Result<(), Error> {
+        if error.is_invalid_settings() {
+            self.errors = error.setting_faults().iter().map(|f| json!(f)).collect();
+        } else if error.is_unsupported_data() {
+            self.errors = error.data_problems().iter().map(|p| json!(p)).collect();
+        } else {
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
 /// Checks settings against the data and stores nothing.
 ///
-/// The work ends before its next step when `stop` is true.
+/// This works also during a run, because it needs no lock. It makes the same entries
+/// and has the same checks as a start, and it also reads the complete data. A fault of
+/// the settings or of the data is a part of the answer. Nobody can find an error here
+/// that only a later plan has.
+///
+/// The work stops before its next step when the future is dropped.
 ///
 /// # Errors
 ///
-/// Always returns invalid settings, because the check is not built yet.
-#[expect(unused_variables, reason = "the check is not built yet")]
-pub async fn check_settings(
-    pool: &PgPool,
-    document: &Value,
-    stop: &AtomicBool,
-) -> Result<CheckAnswer, Error> {
-    let fault = SettingFault::new(
-        "settings",
-        "cannot be checked, because this is not built yet",
-    );
-    Err(error::invalid_settings(vec![fault]))
+/// Returns an error for a database failure.
+pub async fn check_settings(pool: &PgPool, document: &Value) -> Result<CheckAnswer, Error> {
+    let mut answer = CheckAnswer::new(document);
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .await?;
+    let prepared = match parse_settings(document) {
+        Ok(settings) => launch::prepare(&mut tx, settings).await,
+        Err(error) => Err(error),
+    };
+    let mut prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            answer.refuse(error)?;
+            return Ok(answer);
+        }
+    };
+    answer.describe(&prepared.settings)?;
+    let run = &prepared.settings.run;
+    let problems = problems::counted(&mut tx, run.start_date, &prepared.settings.timezone).await?;
+    answer.errors = problems.iter().map(|problem| json!(problem)).collect();
+    if let Err(error) = prepared.fill_warm_up(&mut tx).await {
+        answer.refuse(error)?;
+        return Ok(answer);
+    }
+    tx.commit().await?;
+    let settings = prepared.settings;
+    let replans = settings.run.counted_replans();
+    answer.warm_up_days = Some(settings.run.warm_up_days);
+    answer.replans = replans.and_then(|count| u32::try_from(count).ok());
+
+    let progress = Arc::new(Progress::default());
+    let _stop = StopOnDrop(Arc::clone(&progress));
+    if answer.errors.is_empty() {
+        match start_data_of_check(pool, &settings, &progress).await {
+            Ok((data, chain)) => {
+                answer.longest_chain_days = Some(chain);
+                answer.warnings.clone_from(&data.warnings);
+                answer.warnings.extend(late_sales(&data));
+                answer.cases = Some(cases(pool, &data).await?);
+            }
+            Err(error) if error.is_unsupported_data() => answer.refuse(error)?,
+            Err(error) if error.is_database_failure() => return Err(error),
+            Err(error) => {
+                let text = readable(pool, &error.to_string()).await?;
+                answer.errors = vec![json!({"code": "start_data", "count": 1, "message": text})];
+            }
+        }
+    }
+    if let (Some(speed), Some(replans)) = (estimate::last_speed(pool).await?, replans) {
+        let threads = settings.run.threads.unwrap_or(1);
+        answer.estimate = speed.seconds(replans).map(|seconds| Estimate {
+            seconds,
+            seconds_per_replan: speed.seconds_per_replan.normalize(),
+            from_run: speed.run_id.to_string(),
+            from_run_threads: speed.threads,
+            threads,
+        });
+        if speed.threads != threads {
+            answer.warnings.push(format!(
+                "The expected time comes from a run with another number of threads. That run had {}, and this one has {threads}.",
+                speed.threads
+            ));
+        }
+    }
+    let first = answer.cases.iter().flatten();
+    let mut first = first.filter(|case| case.policy_number == 1);
+    // A failure of the base policy ends the run.
+    answer.can_start = answer.errors.is_empty() && first.all(|case| case.error_message.is_none());
+    Ok(answer)
+}
+
+async fn cases(pool: &PgPool, data: &StartData) -> Result<Vec<CheckedCase>, Error> {
+    let number = |index: usize| u32::try_from(index).unwrap_or(u32::MAX - 1) + 1;
+    let mut cases = Vec::with_capacity(data.cases.len());
+    for start in &data.cases {
+        let error_message = match &start.fault {
+            Some(fault) => Some(readable(pool, fault).await?),
+            None => None,
+        };
+        cases.push(CheckedCase {
+            policy_number: number(start.case.policy),
+            condition_number: number(start.case.condition),
+            error_message,
+            item_changes: start.item_changes.clone(),
+        });
+    }
+    Ok(cases)
+}
+
+/// Returns the first line of a failure with business numbers in place of the keys.
+async fn readable(pool: &PgPool, text: &str) -> Result<String, Error> {
+    let text = message::readable(&mut *pool.acquire().await?, text).await;
+    Ok(text.lines().next().unwrap_or_default().to_owned())
+}
+
+/// Returns a warning if the first third of the simulated days has no sale.
+fn late_sales(data: &StartData) -> Option<String> {
+    let settings = &data.settings;
+    let days = settings.simulated_days() / 3;
+    let end = settings.start_date.checked_add_days(Days::new(days))?;
+    let mut sales = data.bases.first()?.opening.sales.iter();
+    let time = match days {
+        1 => "on the first simulated day".to_owned(),
+        days => format!("in the first {days} simulated days"),
+    };
+    (days > 0 && !sales.any(|sale| sale.need_date < end))
+        .then(|| format!("No sale is due {time}, so the factory has little work then."))
 }

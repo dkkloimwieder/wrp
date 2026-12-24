@@ -71,6 +71,14 @@ fn counted(run: &StoredRun) -> Vec<TrialValues> {
     .collect()
 }
 
+/// Returns the warnings of a run without the one about its short warm-up.
+fn warnings(run: &StoredRun) -> Vec<&str> {
+    let warnings = run.record.warnings.iter().flatten().map(String::as_str);
+    let (short, others): (Vec<_>, _) = warnings.partition(|text| text.starts_with("The warm-up "));
+    assert_eq!(short.len(), 1, "{:?}", run.record.warnings);
+    others
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn extra_days_change_only_the_shipments_and_are_stored(pool: PgPool) -> TestResult {
     let f = Factory::new(&pool, "America/New_York").await?;
@@ -106,8 +114,8 @@ async fn extra_days_change_only_the_shipments_and_are_stored(pool: PgPool) -> Te
         assert_eq!((before.extra_days, after.extra_days), (Some(0), Some(40)));
         assert!(after.lines_not_shipped >= 1);
     }
-    assert_eq!(without.record.warnings, Some(Vec::new()));
-    let warnings = with.record.warnings.clone().ok_or("no warnings")?;
+    assert!(warnings(&without).is_empty());
+    let warnings = warnings(&with);
     assert_eq!(warnings.len(), 2, "{warnings:?}");
     for (warning, policy) in warnings.iter().zip(["base", "every fifth day"]) {
         assert!(
@@ -160,7 +168,7 @@ async fn a_run_ends_with_its_last_line_and_counts_all_plans(pool: PgPool) -> Tes
     let record = &run.record;
     assert_eq!(record.replans_done, record.replans_total);
     assert_eq!(record.replans_total, 203 + 41);
-    assert_eq!(record.warnings, Some(Vec::new()));
+    assert!(warnings(&run).is_empty());
     Ok(())
 }
 
@@ -342,7 +350,8 @@ async fn a_closure_after_the_counted_days_ends_only_the_extra_days(pool: PgPool)
     assert_eq!(extra, [Some(21), Some(25)]);
     let record = &run.record;
     assert_eq!(record.replans_done, record.replans_total);
-    let warnings = record.warnings.as_ref().ok_or("no warnings")?;
+    let warnings = warnings(&run);
+    assert_eq!(warnings.len(), 4, "{warnings:?}");
     for (warning, start) in warnings.iter().zip([
         "Policy base: the extra days end before 2026-02-10, because the plan does not fit the ",
         "Policy every fifth day: the extra days end before 2026-02-14, because the plan does not ",

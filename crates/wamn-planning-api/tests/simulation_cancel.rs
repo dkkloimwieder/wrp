@@ -23,6 +23,7 @@ const DELETE: &str = "/api/simulation/delete";
 const DONE: Counters = Counters {
     trials: 1,
     replans: 11,
+    skipped_replans: 0,
 };
 
 fn cancel_path(id: Uuid) -> String {

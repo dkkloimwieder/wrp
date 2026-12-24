@@ -372,6 +372,7 @@ The command reads `DATABASE_URL` or accepts `--database-url`.
 - `run --input FILE` simulates all policies of a settings file, stores the results and prints them. The command waits for the end.
 - `show RUN_ID` prints the state and the results of a stored run.
 - `cancel RUN_ID` stops a running simulation, also one of another command or of the API service. It does not wait for the end, which takes a few seconds.
+- `check --input FILE` checks the settings and the data without a start. It prints the policies, the number of replans and the expected time. If the simulation cannot start, the exit code is 1.
 - `delete RUN_ID...` deletes up to 100 completed, failed or canceled runs with all their results. If one of them is running or unknown, it deletes nothing.
 
 Two example files compare a window of 7 days with one of 30 days for combined needs.
@@ -829,6 +830,8 @@ curl -fsS "$api/simulation/$run_id" | jq '{status,replans_done,replans_total,err
 curl -fsS "$api/simulation?status=completed&limit=10" | jq '.simulations'
 ```
 
+- `POST /api/simulation/check` takes the same body and starts nothing. It answers with all faults, the problems of the data, the policies, the number of replans and the expected time.
+- `GET /api/simulation/setting` lists every setting with its label, limits and default.
 - Wrong settings give HTTP 422. The answer lists all of them, each with its field, for example `policies[1].capacity_limit_pct`.
 - Data that a simulation cannot start with also gives HTTP 422, with a code and the number of rows. The service finds other problems of the data later, because they need the complete data. The run then ends as `failed`, and `error_message` is one line of text. It names at most ten records for each type of problem and gives the number of the others. Some problems appear only after you correct the first ones, for example a station that never opens or an error of MRP or the scheduler.
 - `warnings` in the detail lists facts about the data that do not stop the run. For example, the last source of an item can end after the last plan, but within its horizon. The list is null until the run has read its data. The service also writes the warnings to its log.
@@ -839,7 +842,7 @@ curl -fsS "$api/simulation?status=completed&limit=10" | jq '.simulations'
 
 When the status is `completed`, `policies[].results` has the report of the policy for each of the `conditions` and the comparison with the first policy.
 `results[].extra_days` has the mean and the highest number of extra days and of open lines. It is null for a run from before the extra days.
-A result can have the status `failed` with a message. The other results of the run stay valid.
+A result can have the status `failed` with a message. The other results of the run stay valid. If the first policy fails, the complete run fails.
 Read single trials and the cost of each item with the [table read](#read-one-table). The parameter `run` is required here.
 
 ```bash

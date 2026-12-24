@@ -3,6 +3,7 @@
 //! The reader knows them and checks them, but a run must not ignore them
 //! silently. Whoever builds a part removes its line here.
 
+use sim_core::registry::Place;
 use sim_core::settings::{Condition, EventChoice, RunSettings, STORED_DATA, SettingFault};
 
 use crate::Vary;
@@ -22,6 +23,15 @@ const ITEM_SETTINGS: &[&str] = &[
     "planning_method",
     "forecast_qty",
 ];
+
+/// Returns whether a run uses this setting.
+pub(crate) fn is_built(place: Place, key: &str) -> bool {
+    match place {
+        Place::ItemSettings => !ITEM_SETTINGS.contains(&key),
+        Place::Conditions => false,
+        Place::Policy | Place::EventVariants => true,
+    }
+}
 
 /// Returns a fault for each part of valid settings that has no effect yet.
 pub(crate) fn faults(run: &RunSettings, vary: &[Vary]) -> Vec<SettingFault> {
@@ -46,8 +56,11 @@ pub(crate) fn faults(run: &RunSettings, vary: &[Vary]) -> Vec<SettingFault> {
         let message = format!("with several variants of one event {MESSAGE}");
         faults.push(SettingFault::new("event_variants", message));
     }
-    if !vary.is_empty() {
-        faults.push(SettingFault::new("vary", MESSAGE));
+    for (index, entry) in vary.iter().enumerate() {
+        if !is_built(entry.place, &entry.setting) {
+            let field = format!("vary[{index}].setting");
+            faults.push(SettingFault::new(field, MESSAGE));
+        }
     }
     faults
 }

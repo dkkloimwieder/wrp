@@ -293,12 +293,14 @@ async fn the_first_and_the_last_accepted_date_start_a_run(pool: PgPool) -> TestR
 async fn a_run_of_an_empty_factory_completes(pool: PgPool) -> TestResult {
     let run = start_run(&pool, parse_settings(&document())?).await?;
     let id = run.run_id();
-    run.complete(|warnings| assert!(warnings.is_empty(), "{warnings:?}"))
+    let expected = "The warm-up has 5 days, which is less than the usual 120 days. \
+                    The results can depend on the start.";
+    run.complete(|warnings| assert_eq!(warnings, [expected]))
         .await?;
     let record = read_record(&pool, id).await?;
     assert_eq!(record.status, RunStatus::Completed);
     // The counter has also the replans of the extra days that nobody needs.
     assert_eq!((record.trials_done, record.replans_done), (4, 446));
-    assert_eq!(record.warnings, Some(Vec::new()));
+    assert_eq!(record.warnings, Some(vec![expected.to_owned()]));
     Ok(())
 }

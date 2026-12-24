@@ -3,6 +3,9 @@
 //! A case is one policy in one condition. A shared counter gives out the pairs
 //! of case and trial. The order is policy, condition, trial. Each result has
 //! its own place, so the number of threads cannot change the answer.
+//!
+//! A case can fail without the others. Its first failed trial decides, so the
+//! trials before that one still end, and the trials after it do not count.
 
 use std::any::Any;
 use std::cell::Cell;
@@ -52,11 +55,18 @@ pub trait RunWatch: Sync {
     ///
     /// The call comes directly before the end of the trial.
     #[expect(unused_variables, reason = "the names explain the empty default")]
-    fn plans_left_out(&self, trial: TrialId, plans: u32) {}
+    fn plans_left_out(&self, trial: TrialId, plans: u64) {}
 
     /// Sees the end of a trial.
     #[expect(unused_variables, reason = "the names explain the empty default")]
     fn trial_done(&self, trial: TrialId) {}
+
+    /// Sees a trial without a result, because its case failed.
+    ///
+    /// `plans` is the number of plans that the trial did not make. If the complete run
+    /// fails, nobody calls this for every trial.
+    #[expect(unused_variables, reason = "the names explain the empty default")]
+    fn trial_skipped(&self, trial: TrialId, plans: u64) {}
 }
 
 /// A watch that never stops the run and looks at nothing.
@@ -67,20 +77,26 @@ impl RunWatch for NoRunWatch {}
 
 /// Runs every trial of every case and returns their results.
 ///
-/// Uses the threads of the settings, or one for each processor. Without a
-/// fault, the answer depends only on the start data.
+/// Uses the threads of the settings, or one for each processor. The answer depends
+/// only on the start data and not on the number of threads.
+///
+/// If a trial fails, its case has the message of its first failed trial and no
+/// results. The message names the trial and the date of the plan. The other cases
+/// go on.
 ///
 /// # Errors
 ///
-/// After a failure no new trial starts. Trials before the failed one still end,
-/// so the answer is always the failure of the first case and trial. It
-/// names both and the date of the plan. If the watch stops the run, the
+/// The first policy is the base of every comparison, so a failure of one of its cases
+/// is an error of the run. The error is the first failure in the order of the cases
+/// and trials, and it also names the policy and the condition. A fault of the start
+/// data of this policy comes before all others. If the watch stops the run, the
 /// error is [SimError::is_stopped].
 ///
 /// # Panics
 ///
-/// Panics if a trial finds a program error. The payload is a [String] with the
-/// case, the trial, the date of the plan and the text of the first panic.
+/// Panics if a trial finds a program error, also for a later policy. A program error
+/// after a failed trial of the same case does not count. The payload is a [String]
+/// with the case, the trial, the date of the plan and the text of the first panic.
 pub fn run(data: &StartData, watch: &impl RunWatch) -> Result<SimulationResult, SimError> {
     let settings = &data.settings;
     let conditions = 0..settings.conditions.len();
@@ -112,22 +128,17 @@ pub fn run(data: &StartData, watch: &impl RunWatch) -> Result<SimulationResult, 
 
     let mut charts = data.chart_plan()?;
     let rows = charts.take_rows(&data.basis).into_iter();
-    let cases = rows.map(|charts| {
-        Mutex::new(Results {
-            charts,
-            ..Results::default()
-        })
-    });
+    let cases = rows.map(|charts| CaseRun::new(trials, charts));
     let run = Run {
         data,
         trials,
         cases: cases.collect(),
         charts: &charts,
         next: AtomicUsize::new(0),
-        failed: AtomicUsize::new(usize::MAX),
-        failure: Mutex::new(None),
-        pairs,
+        end: AtomicUsize::new(pairs),
+        stopped: Mutex::new(None),
     };
+    run.keep_faults()?;
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| run.work(watch));
@@ -192,18 +203,20 @@ impl Results {
     }
 }
 
-/// Why a trial has no result.
+/// Why a case has no results.
 #[derive(Debug)]
 enum Failure {
+    /// The changed start data is not valid, so no trial starts.
+    Fault(String),
+    /// A trial and the date of its plan.
+    Trial(usize, Option<NaiveDate>, Reason),
+}
+
+#[derive(Debug)]
+enum Reason {
     Error(SimError),
     /// Text of a panic, which shows a program error.
     Panic(String),
-}
-
-impl Failure {
-    fn is_stopped(&self) -> bool {
-        matches!(self, Self::Error(error) if error.is_stopped())
-    }
 }
 
 fn panic_text(panic: &(dyn Any + Send)) -> &str {
@@ -212,142 +225,286 @@ fn panic_text(panic: &(dyn Any + Send)) -> &str {
         .unwrap_or("a panic without a text")
 }
 
+/// The state of one case that the threads share.
+#[derive(Debug)]
+struct CaseRun {
+    /// Trials from this position on have no use, because an earlier one failed.
+    limit: AtomicUsize,
+    state: Mutex<CaseState>,
+}
+
+#[derive(Debug, Default)]
+struct CaseState {
+    results: Results,
+    /// The failure of the first failed trial until now.
+    failure: Option<Failure>,
+}
+
+impl CaseRun {
+    fn new(trials: usize, charts: Charts) -> Self {
+        let state = CaseState {
+            results: Results {
+                charts,
+                ..Results::default()
+            },
+            failure: None,
+        };
+        Self {
+            limit: AtomicUsize::new(trials),
+            state: Mutex::new(state),
+        }
+    }
+
+    fn has_use(&self, trial: usize) -> bool {
+        trial < self.limit.load(Ordering::Relaxed)
+    }
+}
+
 struct Run<'a> {
     data: &'a StartData,
     charts: &'a ChartPlan,
     trials: usize,
-    pairs: usize,
     next: AtomicUsize,
-    /// Lowest pair with a failure.
-    failed: AtomicUsize,
-    cases: Vec<Mutex<Results>>,
-    failure: Mutex<Option<(usize, Failure)>>,
+    /// Pairs from this position on have no use. It is lower than the number of all
+    /// pairs only if the complete run certainly fails.
+    end: AtomicUsize,
+    cases: Vec<CaseRun>,
+    /// The error of a trial that the watch stopped.
+    stopped: Mutex<Option<SimError>>,
 }
 
-// After a panic of another thread, nobody reads the results.
+// A panic inside of a lock is a failure of its trial, and the state stays usable.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Run<'_> {
+    /// Keeps the faults that the start data already has.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first fault of the first policy.
+    fn keep_faults(&self) -> Result<(), SimError> {
+        for (start, case) in self.data.cases.iter().zip(&self.cases) {
+            let Some(fault) = &start.fault else { continue };
+            if start.case.policy == 0 {
+                let place = case_place(&self.data.settings, start.case);
+                return Err(error::in_trial(place, error::invalid_start(fault)));
+            }
+            case.limit.store(0, Ordering::Relaxed);
+            lock(&case.state).failure = Some(Failure::Fault(fault.clone()));
+        }
+        Ok(())
+    }
+
     fn work(&self, watch: &impl RunWatch) {
         loop {
             let pair = self.next.fetch_add(1, Ordering::Relaxed);
-            if pair >= self.pairs || pair > self.failed.load(Ordering::Relaxed) {
+            if pair >= self.end.load(Ordering::Relaxed) {
                 return;
             }
-            let (start, trial) = (pair / self.trials, pair % self.trials);
-            let id = |trial| TrialId {
-                case: self.data.cases[start].case,
-                // The settings limit the number of trials.
-                trial: u32::try_from(trial).unwrap_or(u32::MAX - 1) + 1,
+            let (index, trial) = (pair / self.trials, pair % self.trials);
+            let start = &self.data.cases[index];
+            let id = TrialId {
+                case: start.case,
+                trial: number(trial),
             };
-            let watch = PairWatch {
+            let settings = &self.data.settings;
+            let plans = settings.plans(&settings.policies[start.case.policy]);
+            if !self.cases[index].has_use(trial) {
+                watch.trial_skipped(id, plans);
+                continue;
+            }
+            let own = PairWatch {
                 run: self,
                 outer: watch,
                 pair,
-                id: id(trial),
+                index,
+                trial,
+                id,
                 date: Cell::new(None),
                 plans: Cell::new(0),
             };
-            // The panic of a scoped thread loses its text, so catch it here. The
-            // run then fails, and nobody reads what the trial left behind.
+            // The panic of a scoped thread loses its text, so catch it here. Nobody
+            // reads what the trial left behind.
             let result = catch_unwind(AssertUnwindSafe(|| {
-                let start_data = &self.data.cases[start];
-                let (result, end) = run_trial(self.data, self.charts, start_data, watch.id, &watch)
-                    .map_err(|error| (trial, error))?;
-                let mut results = lock(&self.cases[start]);
-                results.add(trial, result)?;
-                if let Some(end) = end {
-                    results.add_early_end(trial, end);
-                }
-                drop(results);
-                let settings = &self.data.settings;
-                let dates = settings.replan_dates(&settings.policies[start_data.case.policy]);
-                let left_out = dates.count().saturating_sub(watch.plans.get());
-                let left_out = u32::try_from(left_out).unwrap_or(u32::MAX);
-                watch.outer.plans_left_out(watch.id, left_out);
-                watch.outer.trial_done(watch.id);
-                Ok(())
+                let (result, end) = run_trial(self.data, self.charts, start, id, &own)?;
+                Ok::<_, SimError>(self.add(index, trial, (result, end), own.date.get()))
             }));
-            let (failed, failure) = match result {
-                Ok(Ok(())) => continue,
-                Ok(Err((failed, error))) => (failed, Failure::Error(error)),
-                Err(panic) => (trial, Failure::Panic(panic_text(&*panic).to_owned())),
+            let reason = match result {
+                Ok(Ok(true)) => {
+                    watch.plans_left_out(id, plans.saturating_sub(own.plans.get()));
+                    watch.trial_done(id);
+                    continue;
+                }
+                // Another trial has the failure. This one made all of its plans.
+                Ok(Ok(false)) => None,
+                Ok(Err(error)) if error.is_stopped() => {
+                    if watch.is_stopped() {
+                        lock(&self.stopped).get_or_insert(error);
+                        return;
+                    }
+                    None
+                }
+                Ok(Err(error)) => Some(Reason::Error(error)),
+                Err(panic) => Some(Reason::Panic(panic_text(&*panic).to_owned())),
             };
-            // All trials of a case have the same plans, so the date fits each of them.
-            let place = place(&self.data.settings, id(failed), watch.date.get());
-            self.fail(start * self.trials + failed, place, failure);
+            if let Some(reason) = reason {
+                let mut state = lock(&self.cases[index].state);
+                self.fail(index, &mut state, (trial, own.date.get()), reason);
+            }
+            watch.trial_skipped(id, plans.saturating_sub(own.plans.get()));
         }
     }
 
-    fn fail(&self, pair: usize, place: String, failure: Failure) {
-        self.failed.fetch_min(pair, Ordering::Relaxed);
-        let mut first = lock(&self.failure);
-        // A trial that another failure stopped says nothing about its own data.
-        let later = |(known, first): &(usize, Failure)| {
-            (first.is_stopped(), *known) > (failure.is_stopped(), pair)
+    /// Adds the result of a trial. Returns whether the case can still have results.
+    ///
+    /// A sum can fail at another trial, because this one was waiting for it. All trials
+    /// of a case have the same plans, so the date fits each of them.
+    fn add(
+        &self,
+        index: usize,
+        trial: usize,
+        (result, end): (TrialResult, Option<EarlyEnd>),
+        date: Option<NaiveDate>,
+    ) -> bool {
+        let case = &self.cases[index];
+        let mut state = lock(&case.state);
+        if !case.has_use(trial) {
+            return false;
+        }
+        if let Err((failed, error)) = state.results.add(trial, result) {
+            self.fail(index, &mut state, (failed, date), Reason::Error(error));
+            return false;
+        }
+        if let Some(end) = end {
+            state.results.add_early_end(trial, end);
+        }
+        self.end_after_certain_failure(index, &state);
+        true
+    }
+
+    /// Keeps the failure of a trial if no earlier trial of the case failed.
+    fn fail(
+        &self,
+        index: usize,
+        state: &mut CaseState,
+        (trial, date): (usize, Option<NaiveDate>),
+        reason: Reason,
+    ) {
+        let case = &self.cases[index];
+        if !case.has_use(trial) {
+            return;
+        }
+        case.limit.store(trial, Ordering::Relaxed);
+        state.failure = Some(Failure::Trial(trial, date, reason));
+        // The items of a trial need much memory, and nobody adds these any more.
+        drop(state.results.waiting.split_off(&trial));
+        self.end_after_certain_failure(index, state);
+    }
+
+    /// Ends the work after a failure that certainly fails the complete run.
+    ///
+    /// A panic is certain only after all earlier trials of its case. If one of them has
+    /// an error, only the case fails.
+    fn end_after_certain_failure(&self, index: usize, state: &CaseState) {
+        let Some(Failure::Trial(trial, _, reason)) = &state.failure else {
+            return;
         };
-        if first.as_ref().is_none_or(later) {
-            let failure = match failure {
-                Failure::Error(error) if error.is_stopped() => Failure::Error(error),
-                Failure::Error(error) => Failure::Error(error::in_trial(place, error)),
-                Failure::Panic(text) => Failure::Panic(format!("{place}: {text}")),
-            };
-            *first = Some((pair, failure));
+        let certain = match reason {
+            _ if self.data.cases[index].case.policy == 0 => true,
+            Reason::Error(_) => false,
+            Reason::Panic(_) => state.results.values.range(..trial).count() == *trial,
+        };
+        if certain {
+            // The trials before the failed one can still give an earlier failure.
+            let end = index * self.trials + trial + 1;
+            self.end.fetch_min(end, Ordering::Relaxed);
         }
     }
 
     fn finish(self) -> Result<SimulationResult, SimError> {
-        let failure = self.failure.into_inner();
-        match failure.unwrap_or_else(PoisonError::into_inner) {
-            Some((_, Failure::Error(error))) => return Err(error),
-            Some((_, Failure::Panic(text))) => resume_unwind(Box::new(text)),
-            None => {}
-        }
         let settings = &self.data.settings;
+        let stopped = self.stopped.into_inner();
+        let stopped = stopped.unwrap_or_else(PoisonError::into_inner);
+        let starts = self.data.cases.iter();
+        let cases = self.cases.into_iter().map(|case| {
+            let state = case.state.into_inner();
+            state.unwrap_or_else(PoisonError::into_inner)
+        });
         let mut result = SimulationResult {
-            cases: Vec::with_capacity(self.cases.len()),
+            cases: Vec::with_capacity(self.data.cases.len()),
             item_costs: Vec::new(),
             charts: Charts::default(),
             warnings: Vec::new(),
         };
-        for (start, results) in self.data.cases.iter().zip(self.cases) {
-            let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+        for (start, state) in starts.zip(cases) {
             let case = start.case;
             let (policy, condition) = (
                 &settings.policies[case.policy].name,
                 &settings.conditions[case.condition].name,
             );
-            let several = settings.conditions.len() > 1;
-            let name = case_name(policy, several.then_some(condition.as_str()));
-            result.warnings.extend(results.early_end_warning(&name));
+            let outcome = match state.failure {
+                None if state.results.values.len() < self.trials => {
+                    // Only the watch leaves trials without a result and without a failure.
+                    return Err(stopped.unwrap_or_else(error::stopped));
+                }
+                None => {
+                    let several = settings.conditions.len() > 1;
+                    let name = case_name(policy, several.then_some(condition.as_str()));
+                    let warning = state.results.early_end_warning(&name);
+                    result.warnings.extend(warning);
+                    let costs = state.results.sums.costs(&self.data.basis, case);
+                    result.item_costs.extend(costs);
+                    result.charts.append(state.results.charts);
+                    Ok(state.results.values.into_values().collect())
+                }
+                Some(Failure::Fault(text)) => Err(text),
+                Some(Failure::Trial(trial, date, reason)) => {
+                    let trial = trial_place(settings, trial, date);
+                    let run = format!("{}, {trial}", case_place(settings, case));
+                    match reason {
+                        Reason::Panic(text) => resume_unwind(Box::new(format!("{run}: {text}"))),
+                        Reason::Error(error) if case.policy == 0 => {
+                            return Err(error::in_trial(run, error));
+                        }
+                        Reason::Error(error) => Err(error::in_trial(trial, error).to_string()),
+                    }
+                }
+            };
             result.cases.push(CaseTrials {
                 case,
                 policy: policy.clone(),
                 condition: condition.clone(),
-                outcome: Ok(results.values.into_values().collect()),
+                outcome,
                 item_changes: start.item_changes.clone(),
             });
-            let costs = results.sums.costs(&self.data.basis, case);
-            result.item_costs.extend(costs);
-            result.charts.append(results.charts);
         }
-        Ok(result)
+        // A stopped trial can also come before the failure of its case.
+        stopped.map_or(Ok(result), Err)
     }
 }
 
-fn place(settings: &RunSettings, id: TrialId, date: Option<NaiveDate>) -> String {
-    let policy = &settings.policies[id.case.policy].name;
+/// Returns the number of a trial for a user. The settings limit the trials.
+fn number(trial: usize) -> u32 {
+    u32::try_from(trial).unwrap_or(u32::MAX - 1) + 1
+}
+
+fn case_place(settings: &RunSettings, case: Case) -> String {
+    let policy = &settings.policies[case.policy].name;
     // A run without own conditions keeps its short text.
-    let condition = match &settings.conditions[..] {
-        [_] => String::new(),
-        all => format!(", condition {:?}", all[id.case.condition].name),
-    };
-    let date = date.or(Some(settings.start_date));
-    let date = date.map(|date| date.to_string()).unwrap_or_default();
-    let trial = id.trial;
-    format!("policy {policy:?}{condition}, trial {trial}, plan of {date}")
+    match &settings.conditions[..] {
+        [_] => format!("policy {policy:?}"),
+        all => format!(
+            "policy {policy:?}, condition {:?}",
+            all[case.condition].name
+        ),
+    }
+}
+
+fn trial_place(settings: &RunSettings, trial: usize, date: Option<NaiveDate>) -> String {
+    let date = date.unwrap_or(settings.start_date);
+    format!("trial {}, plan of {date}", number(trial))
 }
 
 /// The watch of one trial, which also ends it after the failure of an earlier one.
@@ -355,15 +512,19 @@ struct PairWatch<'a, W> {
     run: &'a Run<'a>,
     outer: &'a W,
     pair: usize,
+    index: usize,
+    trial: usize,
     id: TrialId,
     date: Cell<Option<NaiveDate>>,
     // Finished plans.
-    plans: Cell<usize>,
+    plans: Cell<u64>,
 }
 
 impl<W: RunWatch> PlanWatch for &PairWatch<'_, W> {
     fn is_stopped(&self) -> bool {
-        self.outer.is_stopped() || self.run.failed.load(Ordering::Relaxed) < self.pair
+        self.outer.is_stopped()
+            || !self.run.cases[self.index].has_use(self.trial)
+            || self.pair >= self.run.end.load(Ordering::Relaxed)
     }
 
     fn stage(&self, date: NaiveDate, stage: Stage<'_>) {
@@ -384,9 +545,6 @@ fn run_trial(
 ) -> Result<(TrialResult, Option<EarlyEnd>), SimError> {
     let settings = &data.settings;
     let policy = &settings.policies[id.case.policy];
-    if let Some(fault) = &start.fault {
-        return Err(error::invalid_start(fault));
-    }
     let factory = &data.conditions[id.case.condition].factory;
     let known_days = settings.conditions[id.case.condition].known_days();
     let inputs = &data.inputs(start)?;

@@ -43,7 +43,7 @@ pub fn matrix(entries: &[Condition], variants: &EventVariants) -> Vec<Condition>
                 parts.insert(0, entry.name.clone());
             }
             matrix.push(Condition {
-                name: unique(parts.join("; "), &mut names),
+                name: unique_name(parts.join("; "), &mut names),
                 event_variants: choice.clone(),
                 ..entry.clone()
             });
@@ -71,7 +71,10 @@ fn choices(variants: &EventVariants) -> Vec<EventChoice> {
     choices
 }
 
-fn unique(name: String, names: &mut BTreeSet<String>) -> String {
+/// Returns the name, or the name with a number after it if somebody has it already.
+///
+/// The answer is then in `names`.
+pub fn unique_name(name: String, names: &mut BTreeSet<String>) -> String {
     let numbered = (2..).map(|number| format!("{name} ({number})"));
     let mut candidates = std::iter::once(name.clone()).chain(numbered);
     let Some(name) = candidates.find(|candidate| !names.contains(candidate)) else {

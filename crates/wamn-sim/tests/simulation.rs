@@ -85,9 +85,10 @@ async fn one_call_runs_and_stores_a_complete_simulation(pool: PgPool) -> TestRes
     let mut settings = two_policies();
     settings.policies[1].replan_days = 2;
     let (id, warnings) = simulate(&pool, settings.clone()).await?;
-    let [warning] = &warnings[..] else {
-        return Err(format!("one warning, got {warnings:?}").into());
+    let [warning, short] = &warnings[..] else {
+        return Err(format!("two warnings, got {warnings:?}").into());
     };
+    assert!(short.starts_with("The warm-up has 3 days, but "), "{short}");
     assert!(warning.starts_with("Last source for item"), "{warning}");
     assert!(warning.contains(&f.wire.to_string()), "{warning}");
     let stored = read_run(&pool, id).await?;
@@ -205,7 +206,9 @@ async fn the_charts_of_a_real_run_agree_with_its_report(pool: PgPool) -> TestRes
     settings.event_variants = events();
     settings.stock_items = vec!["test-wire".into()];
     let (run, warnings) = simulate(&pool, settings.clone()).await?;
-    assert_eq!(warnings, [] as [String; 0]);
+    // The charts have no limit here. The only warning is about the short warm-up.
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with("The warm-up "), "{warnings:?}");
     charts_agree(&pool, run).await?;
 
     // Some lines ship in the extra days, with their real days late.
@@ -249,8 +252,9 @@ async fn a_sales_line_without_an_estimated_cost_gives_a_warning(pool: PgPool) ->
         .execute(&pool)
         .await?;
     let (run, warnings) = simulate(&pool, two_policies()).await?;
+    // The first warning is about the short warm-up.
     assert_eq!(
-        warnings,
+        warnings[1..],
         [
             "2 sales lines have no estimated cost, so the values of late sales leave them out: \
           test-odd-1, test-odd-2."
@@ -731,7 +735,7 @@ async fn a_source_that_ends_before_the_last_plan_prevents_the_run(pool: PgPool) 
         start_data(&pool, &complete).await
     };
     let data = last_plan(6).await?;
-    assert_eq!(data.warnings.len(), 1, "{:?}", data.warnings);
+    assert_eq!(data.warnings.len(), 2, "{:?}", data.warnings);
     let error = last_plan(7).await.expect_err("one more day");
     assert_eq!(counts(&error), [(DataProblemCode::MissingSource, 1)]);
 
@@ -789,7 +793,10 @@ async fn a_gap_between_two_sources_prevents_the_run(pool: PgPool) -> TestResult 
     // A plan that sees the next source in time covers the gap.
     limit(&pool, late, Some(3), None).await?;
     let (id, warnings) = simulate(&pool, run).await?;
-    assert_eq!(warnings, [""; 0]);
+    let [warning] = &warnings[..] else {
+        return Err(format!("one warning, got {warnings:?}").into());
+    };
+    assert!(warning.starts_with("The warm-up has "), "{warning}");
     assert_eq!(read_run(&pool, id).await?.record.replans_done, 30);
     Ok(())
 }

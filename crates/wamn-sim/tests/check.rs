@@ -1,0 +1,427 @@
+//! The check before a start, the entries of `vary`, the default warm-up and the estimate.
+
+#[path = "common/factory.rs"]
+mod factory;
+
+use factory::{DISPLAY, Factory, TestResult};
+use mrp_core::fixture::day;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+use wamn_sim::{
+    CheckAnswer, Error, RunStatus, StartedRun, check_settings, format_check, last_speed,
+    parse_settings, read_record, read_run, start_run,
+};
+
+fn document(days: u32) -> Value {
+    json!({
+        "start_date": day(0), "warm_up_days": 0, "days": days, "max_extra_days": 0, "threads": 2,
+        "policies": [{"name": "base", "display_horizon_days": DISPLAY}]
+    })
+}
+
+fn vary(setting: &str, values: Value) -> Value {
+    json!({"place": "policy", "setting": setting, "values": values})
+}
+
+async fn start(pool: &PgPool, document: &Value) -> Result<StartedRun, Error> {
+    loop {
+        match start_run(pool, parse_settings(document)?).await {
+            // PostgreSQL frees the lock of the last run a moment later.
+            Err(error) if error.is_run_in_progress() => {}
+            run => return run,
+        }
+    }
+}
+
+/// Runs a simulation and returns its ID.
+async fn complete(pool: &PgPool, document: &Value) -> Result<Uuid, Error> {
+    let run = start(pool, document).await?;
+    let id = run.run_id();
+    run.complete(|_| ()).await?;
+    Ok(id)
+}
+
+async fn runs(pool: &PgPool) -> sqlx::Result<i64> {
+    sqlx::query_scalar("SELECT count(*) FROM sim_run")
+        .fetch_one(pool)
+        .await
+}
+
+fn names(entries: &[Value]) -> Vec<&str> {
+    entries
+        .iter()
+        .filter_map(|row| row["name"].as_str())
+        .collect()
+}
+
+fn errors(answer: &CheckAnswer) -> Vec<String> {
+    let rows = answer.errors.iter();
+    rows.map(|row| {
+        let text = |name: &str| row[name].as_str().unwrap_or_default().to_owned();
+        format!("{} {} {}", text("code"), text("field"), text("message"))
+    })
+    .collect()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_check_and_the_start_make_the_same_entries(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let mut settings = document(4);
+    settings["trials"] = json!(2);
+    settings["policies"].as_array_mut().ok_or("policies")?.push(
+        json!({"name": "Early start: 14", "replan_days": 3, "display_horizon_days": DISPLAY}),
+    );
+    settings["vary"] = json!([
+        // The system setting is the setting of each item, so the text is not a new policy.
+        vary("combine_days", json!(["item", 20])),
+        vary("max_days_early", json!([14, 0, -1])),
+        vary("plan_capacity", json!([true])),
+        vary("capacity_limit_pct", json!(["85.50"])),
+    ]);
+    let answer = check_settings(&pool, &settings).await?;
+    assert_eq!(errors(&answer), Vec::<String>::new());
+    assert!(answer.can_start);
+    assert_eq!(runs(&pool).await?, 0);
+    let expected = [
+        "base",
+        "Early start: 14",
+        "Combined days of made items: 20",
+        // The user has a policy with this name.
+        "Early start: 14 (2)",
+        "Early start: -1",
+        "Plan with capacity: Yes",
+        "Capacity limit: 85.5",
+    ];
+    assert_eq!(names(&answer.policies), expected);
+    assert_eq!(names(&answer.conditions), ["stored data"]);
+    assert_eq!(answer.left_out, 2);
+    assert_eq!(answer.policies[4]["changes"], json!({"max_days_early": -1}));
+    assert_eq!((answer.days, answer.warm_up_days), (Some(4), Some(0)));
+    // Six policies plan on each of the four days, and one on two of them.
+    assert_eq!((answer.trials, answer.replans), (Some(14), Some(52)));
+    let cases = answer.cases.as_ref().ok_or("cases")?;
+    assert_eq!(cases.len(), 7);
+    assert!(cases.iter().all(|case| case.error_message.is_none()));
+
+    let id = complete(&pool, &settings).await?;
+    let record = read_record(&pool, id).await?;
+    assert_eq!(record.policy_names(), expected);
+    assert_eq!((record.trials_done, record.replans_done), (14, 52));
+    assert_eq!((record.trials_total, record.replans_total), (14, 52));
+    assert_eq!(record.left_out(), 2);
+    let from = record.generated_from();
+    assert_eq!(
+        (&from["policies"], &from["conditions"]),
+        (&json!(2), &json!(1))
+    );
+    assert_eq!(from["vary"][1]["values"], json!([14, 0, -1]));
+    let warnings = record.warnings.clone().ok_or("warnings")?;
+    // The last warning is only about the settings of the check.
+    assert_eq!(
+        answer.warnings,
+        [&warnings[..], &[NO_SALE.to_owned()]].concat()
+    );
+
+    // The stored settings name each policy, so they start the same run without vary.
+    let again = record.start_settings();
+    let answer = check_settings(&pool, &again).await?;
+    assert_eq!(names(&answer.policies), expected);
+    assert_eq!(answer.left_out, 0);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn pairs_of_two_settings_come_only_on_request(pool: PgPool) -> TestResult {
+    let mut settings = document(4);
+    settings["vary"] = json!([
+        vary("max_days_early", json!([14, -1])),
+        vary("material_scope", json!(["order", "operation"])),
+    ]);
+    let single = check_settings(&pool, &settings).await?;
+    assert_eq!(
+        names(&single.policies),
+        [
+            "base",
+            "Early start: 14",
+            "Early start: -1",
+            "Parts before the start: Parts of the complete job"
+        ]
+    );
+    settings["vary_combinations"] = json!(true);
+    let pairs = check_settings(&pool, &settings).await?;
+    assert_eq!(
+        names(&pairs.policies),
+        [
+            "base",
+            "Early start: 14; Parts before the start: Parts of the complete job",
+            "Early start: 14; Parts before the start: Parts of the operation",
+            "Early start: -1; Parts before the start: Parts of the complete job",
+            "Early start: -1; Parts before the start: Parts of the operation"
+        ]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn faults_are_in_the_answer_and_no_data_is_read(pool: PgPool) -> TestResult {
+    let mut settings = document(4);
+    settings["days"] = json!(0);
+    settings["colour"] = json!("red");
+    settings
+        .as_object_mut()
+        .ok_or("object")?
+        .remove("warm_up_days");
+    let answer = check_settings(&pool, &settings).await?;
+    assert!(!answer.can_start);
+    assert_eq!(
+        errors(&answer),
+        [
+            "invalid_setting colour is not a known setting",
+            "invalid_setting days must be at least 1"
+        ]
+    );
+    assert_eq!(
+        (answer.warm_up_days, answer.longest_chain_days),
+        (None, None)
+    );
+    assert_eq!((answer.cases, answer.estimate), (None, None));
+
+    // These faults appear only after the system settings and the values of vary.
+    let mut settings = document(4);
+    settings["policies"][0]["display_horizon_days"] = json!(180);
+    settings["vary"] = json!([
+        vary("replan_days", json!([7, 200])),
+        vary("forecast_scenario", json!(["none"]))
+    ]);
+    let answer = check_settings(&pool, &settings).await?;
+    assert_eq!(
+        errors(&answer),
+        [
+            "invalid_setting vary[0].values[1] gives the policy \"Days between plans: 200\", \
+             in which Planning horizon must be at least Days between plans"
+        ]
+    );
+    settings["vary"][0]["values"] = json!([7]);
+    let fault = "vary[1].values[0] names a scenario without a forecast";
+    let answer = check_settings(&pool, &settings).await?;
+    assert_eq!(errors(&answer), [format!("invalid_setting {fault}")]);
+    let error = start(&pool, &settings).await.err().ok_or("refused")?;
+    assert_eq!(error.setting_faults()[0].to_string(), fault);
+
+    let values: Vec<_> = (1..=49).collect();
+    settings["policies"] = json!([{"name": "a"}, {"name": "b"}]);
+    settings["vary"] = json!([vary("max_days_early", json!(values))]);
+    let answer = check_settings(&pool, &settings).await?;
+    assert_eq!(
+        errors(&answer),
+        ["too_many_cases vary gives 51 policies * 1 condition = 51 cases. The limit is 50."]
+    );
+    // An equal entry does not count.
+    settings["vary"][0]["values"][0] = json!(0);
+    let answer = check_settings(&pool, &settings).await?;
+    assert_eq!((answer.policies.len(), answer.left_out), (50, 1));
+    assert_eq!(runs(&pool).await?, 0);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn problems_of_the_data_have_their_codes(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    // A start finds this only in the calculation.
+    sqlx::query("UPDATE item SET unit_cost = NULL WHERE id = $1")
+        .bind(f.wire)
+        .execute(&pool)
+        .await?;
+    let answer = check_settings(&pool, &document(4)).await?;
+    assert!(!answer.can_start && answer.cases.is_none());
+    assert_eq!(answer.errors.len(), 1, "{:?}", answer.errors);
+    assert_eq!(answer.errors[0]["code"], "cost");
+    assert_eq!(names(&answer.policies), ["base"]);
+    sqlx::query(
+        "INSERT INTO production_execution (number, site_location_id, started_at)
+         SELECT 'E', id, now() FROM location WHERE number = 'test-site'",
+    )
+    .execute(&pool)
+    .await?;
+    let answer = check_settings(&pool, &document(4)).await?;
+    assert_eq!(answer.errors[0]["code"], "running_executions");
+    let text = format_check(&answer);
+    let expected = "The simulation cannot start.\n\
+                    Error: The database has 1 running production execution. \
+                    A simulation cannot start with this data.\n";
+    assert!(text.starts_with(expected), "{text}");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_omitted_warm_up_covers_the_longest_chain(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let mut settings = document(4);
+    let answer = check_settings(&pool, &settings).await?;
+    // The part of the valve needs 60 days and the valve one more. The site works from
+    // Monday to Saturday and closes on the 14th of January.
+    let days = i32::try_from(answer.longest_chain_days.ok_or("chain")?)?;
+    assert_eq!(day(days), day(72));
+    let short = "The warm-up has 0 days, but the longest chain of lead times has 72 days. \
+                 The results can depend on the start.";
+    assert_eq!(answer.warnings, [short, NO_SALE]);
+
+    let fields = settings.as_object_mut().ok_or("object")?;
+    fields.remove("warm_up_days");
+    fields.insert("days".into(), json!(null));
+    let answer = check_settings(&pool, &settings).await?;
+    assert_eq!((answer.warm_up_days, answer.days), (Some(120), Some(90)));
+    assert_eq!(answer.replans, Some(210));
+    assert_eq!(answer.warnings, Vec::<String>::new());
+
+    // Nobody sells the other items, so their lead times have no effect.
+    for (item, days, expected) in [(f.pump, 0, 120), (f.gasket, 900, 120), (f.slow, 200, 235)] {
+        sqlx::query("UPDATE item_source SET lead_time_days = $2 WHERE item_id = $1")
+            .bind(item)
+            .bind(days)
+            .execute(&pool)
+            .await?;
+        if item == f.gasket {
+            sqlx::query("UPDATE sales_order_line SET ordered_quantity = 0 WHERE item_id = $1")
+                .bind(f.cap)
+                .execute(&pool)
+                .await?;
+        }
+        let answer = check_settings(&pool, &settings).await?;
+        assert_eq!(answer.warm_up_days, Some(expected), "{days} days");
+    }
+    // The start stores the same number and never changes it later.
+    let run = start(&pool, &settings).await?;
+    let record = read_record(&pool, run.run_id()).await?;
+    assert_eq!(record.settings["warm_up_days"], 235);
+    assert_eq!(record.settings["counted_from"], json!(day(235)));
+    assert_eq!(record.replans_total, 325);
+
+    sqlx::query("UPDATE item_source SET lead_time_days = 3500 WHERE item_id = $1")
+        .bind(f.slow)
+        .execute(&pool)
+        .await?;
+    let answer = check_settings(&pool, &settings).await?;
+    let [error] = &errors(&answer)[..] else {
+        return Err(format!("one error, got {:?}", answer.errors).into());
+    };
+    assert!(
+        error.contains("must be at most 3650 together with"),
+        "{error}"
+    );
+    Ok(())
+}
+
+const NO_SALE: &str =
+    "No sale is due on the first simulated day, so the factory has little work then.";
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_estimate_needs_a_completed_run_of_this_version(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    assert_eq!(last_speed(&pool).await?, None);
+    let id = complete(&pool, &document(4)).await?;
+    let speed = last_speed(&pool).await?.ok_or("speed")?;
+    assert_eq!((speed.run_id, speed.threads), (id, 2));
+    assert_eq!(
+        read_record(&pool, id).await?.seconds_per_replan,
+        Some(speed.seconds_per_replan)
+    );
+
+    // A check works during a run and shows this run only after its end.
+    let running = start(&pool, &document(4)).await?;
+    let mut settings = document(40);
+    settings["threads"] = json!(1);
+    let answer = check_settings(&pool, &settings).await?;
+    let estimate = answer.estimate.as_ref().ok_or("estimate")?;
+    let seconds = (speed.seconds_per_replan * Decimal::from(40)).ceil();
+    assert_eq!(Decimal::from(estimate.seconds), seconds);
+    assert_eq!(estimate.from_run, id.to_string());
+    assert_eq!((estimate.from_run_threads, estimate.threads), (2, 1));
+    let threads = "another number of threads. That run had 2, and this one has 1.";
+    assert!(answer.warnings.iter().any(|text| text.ends_with(threads)));
+    let text = format_check(&answer);
+    assert!(text.starts_with("The simulation can start.\n"), "{text}");
+    assert!(
+        text.contains("\nTrials: 1. Replans: 40.\nExpected time: 0 h "),
+        "{text}"
+    );
+    drop(running);
+
+    sqlx::query("ALTER TABLE sim_run DISABLE TRIGGER USER")
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE sim_run SET engine_version = 'old'")
+        .execute(&pool)
+        .await?;
+    assert_eq!(last_speed(&pool).await?, None);
+    assert_eq!(check_settings(&pool, &settings).await?.estimate, None);
+    Ok(())
+}
+
+// Test 8 of the order on data of the database.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_policy_that_fails_later_keeps_the_results_of_the_first_one(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    // One lot has at most six pumps, and MRP refuses more than 10,000 lots for one need.
+    sqlx::query(
+        "INSERT INTO demand_forecast (id, item_id, site_location_id, demand_pool_id, bucket_date,
+                                      quantity, uom_id, scenario)
+         SELECT uuidv7(), i.id, l.id, default_demand_pool_id(), $2, 100000, i.stock_uom_id, 'much'
+         FROM item i, location l WHERE i.id = $1 AND l.number = 'test-site'",
+    )
+    .bind(f.pump)
+    .bind(day(20))
+    .execute(&pool)
+    .await?;
+    let mut settings = document(6);
+    settings["trials"] = json!(3);
+    settings["vary"] = json!([vary("forecast_scenario", json!(["much"]))]);
+    settings["max_extra_days"] = json!(10);
+    let answer = check_settings(&pool, &settings).await?;
+    assert!(answer.can_start, "{:?}", answer.errors);
+    let id = complete(&pool, &settings).await?;
+    let stored = read_run(&pool, id).await?;
+    let record = &stored.record;
+    assert_eq!(
+        (record.status, record.failed_cases),
+        (RunStatus::Completed, 1)
+    );
+    // The plans that nobody made count as done, also those of the extra days. The check
+    // counts without them.
+    assert_eq!((record.trials_done, record.replans_done), (6, 96));
+    assert_eq!(answer.replans, Some(36));
+    let results = stored.results.ok_or("results")?;
+    assert_eq!(results[0].trials().len(), 3);
+    let message = results[1].outcome.as_ref().err().ok_or("failed")?;
+    assert!(
+        message.starts_with("trial 1, plan of 2026-01-05: MRP failed: "),
+        "{message}"
+    );
+    assert!(message.contains("test-pump"), "{message}");
+    let rows = sqlx::query("SELECT DISTINCT policy_number FROM sim_result")
+        .fetch_all(&pool)
+        .await?;
+    let numbers: Vec<i32> = rows.iter().map(|row| row.get(0)).collect();
+    assert_eq!(numbers, [1]);
+
+    // The first policy is the base of the comparison, so its failure ends the run.
+    settings["policies"][0]["forecast_scenario"] = json!("much");
+    let run = start(&pool, &settings).await?;
+    let id = run.run_id();
+    let error = run.complete(|_| ()).await.err().ok_or("failed")?;
+    assert!(error.is_run_failed(), "{error}");
+    let record = read_record(&pool, id).await?;
+    let message = record.error_message.ok_or("message")?;
+    assert!(
+        message.starts_with("policy \"base\", trial 1, plan of 2026-01-05: "),
+        "{message}"
+    );
+    Ok(())
+}
