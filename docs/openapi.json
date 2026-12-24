@@ -184,6 +184,12 @@
             },
             "type": "array"
           },
+          "item_standard_cost": {
+            "items": {
+              "$ref": "#/components/schemas/item_standard_cost"
+            },
+            "type": "array"
+          },
           "item_status": {
             "items": {
               "$ref": "#/components/schemas/item_status"
@@ -492,6 +498,7 @@
           "item",
           "item_planning_policy",
           "item_source",
+          "item_standard_cost",
           "item_status",
           "item_type",
           "location",
@@ -538,6 +545,145 @@
           "work_order_operation_type",
           "work_order_status",
           "work_order_type"
+        ],
+        "type": "object"
+      },
+      "CostError": {
+        "additionalProperties": false,
+        "description": "The service omits the fields that do not apply. missing_unit_cost: a purchased item has no unit_cost. missing_rate: a work center lacks labor_rate or overhead_rate, and operation is one example that uses it. missing_standard_lot: a make source has setup time but no standard_lot_qty. missing_run_rate: an operation has no run_rate above 0 and below 1000000000000. missing_source: a component or a transferred item has no active source on the date. missing_revision: a make source has no active BOM revision or more than one on the date. missing_operation: the BOM revision has no active operation. invalid_component: a BOM line has no positive quantity or a unit of another family. invalid_setup_time: a setup time is negative or not below 1000000000000. invalid_source: a source has an unusable value, which the message names. cost_out_of_range: a cost is too large to store. cycle: items need each other.",
+        "properties": {
+          "bom_operation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "bom_operation_line_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "code": {
+            "enum": [
+              "cycle",
+              "missing_source",
+              "missing_revision",
+              "invalid_source",
+              "invalid_component",
+              "missing_unit_cost",
+              "missing_rate",
+              "missing_standard_lot",
+              "missing_operation",
+              "missing_run_rate",
+              "invalid_setup_time",
+              "cost_out_of_range"
+            ],
+            "type": "string"
+          },
+          "component": {
+            "type": "string"
+          },
+          "component_item_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "component_name": {
+            "type": "string"
+          },
+          "cycle": {
+            "description": "Each item needs the next, and the last one needs the first. Only for cycle.",
+            "items": {
+              "$ref": "#/components/schemas/CostErrorItem"
+            },
+            "type": "array"
+          },
+          "item": {
+            "type": "string"
+          },
+          "item_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "item_name": {
+            "type": "string"
+          },
+          "item_source_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "message": {
+            "description": "Complete sentence with the numbers.",
+            "type": "string"
+          },
+          "operation": {
+            "type": "string"
+          },
+          "site": {
+            "type": "string"
+          },
+          "site_location_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "site_name": {
+            "type": "string"
+          },
+          "used_by": {
+            "description": "The first 100 assemblies that use the item here or after a transfer. For missing_unit_cost and missing_source.",
+            "items": {
+              "$ref": "#/components/schemas/CostErrorItem"
+            },
+            "type": "array"
+          },
+          "used_by_total": {
+            "description": "Number of all these assemblies.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "work_center": {
+            "type": "string"
+          },
+          "work_center_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "work_center_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "CostErrorItem": {
+        "additionalProperties": false,
+        "description": "Numbers, names and IDs of an item and a site.",
+        "properties": {
+          "item": {
+            "type": "string"
+          },
+          "item_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "item_name": {
+            "type": "string"
+          },
+          "site": {
+            "type": "string"
+          },
+          "site_location_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "site_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "item",
+          "item_id",
+          "site",
+          "site_location_id"
         ],
         "type": "object"
       },
@@ -3971,6 +4117,14 @@
             "description": "Use item_type.code. Required for a new row.",
             "type": "string"
           },
+          "unit_cost": {
+            "description": "Use a decimal string to preserve precision.",
+            "type": [
+              "string",
+              "number",
+              "null"
+            ]
+          },
           "uom_type": {
             "description": "Use unit_of_measure_type.code. Required for a new row.",
             "type": "string"
@@ -4190,6 +4344,14 @@
             "description": "Site number.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "standard_lot_qty": {
+            "description": "Use a decimal string to preserve precision.",
+            "type": [
+              "string",
+              "number",
               "null"
             ]
           },
@@ -6202,12 +6364,28 @@
               "null"
             ]
           },
+          "labor_rate": {
+            "description": "Use a decimal string to preserve precision.",
+            "type": [
+              "string",
+              "number",
+              "null"
+            ]
+          },
           "name": {
             "description": "Required for a new row.",
             "type": "string"
           },
           "number": {
             "type": "string"
+          },
+          "overhead_rate": {
+            "description": "Use a decimal string to preserve precision.",
+            "type": [
+              "string",
+              "number",
+              "null"
+            ]
           },
           "plan_capacity": {
             "type": "boolean"
@@ -6829,6 +7007,13 @@
           "type_id": {
             "type": "integer"
           },
+          "unit_cost": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "uom_type_id": {
             "format": "uuid",
             "type": "string"
@@ -6861,6 +7046,7 @@
           "status_id",
           "stock_uom_id",
           "type_id",
+          "unit_cost",
           "uom_type_id",
           "weight",
           "weight_uom_id"
@@ -7073,6 +7259,13 @@
               "null"
             ]
           },
+          "standard_lot_qty": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "vendor_id": {
             "format": "uuid",
             "type": [
@@ -7101,8 +7294,62 @@
           "site_location_id",
           "source_type",
           "src_site_location_id",
+          "standard_lot_qty",
           "vendor_id",
           "yield_pct"
+        ],
+        "type": "object"
+      },
+      "item_standard_cost": {
+        "additionalProperties": false,
+        "properties": {
+          "calculated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "cost_date": {
+            "format": "date",
+            "type": "string"
+          },
+          "item_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "item_source_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "labor_cost": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "material_cost": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "overhead_cost": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
+          "site_location_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "total_cost": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "calculated_at",
+          "cost_date",
+          "item_id",
+          "item_source_id",
+          "labor_cost",
+          "material_cost",
+          "overhead_cost",
+          "site_location_id",
+          "total_cost"
         ],
         "type": "object"
       },
@@ -11379,11 +11626,25 @@
             "format": "uuid",
             "type": "string"
           },
+          "labor_rate": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
           },
           "number": {
             "type": "string"
+          },
+          "overhead_rate": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "plan_capacity": {
             "type": "boolean"
@@ -11402,8 +11663,10 @@
         "required": [
           "capacity_limit_pct",
           "id",
+          "labor_rate",
           "name",
           "number",
+          "overhead_rate",
           "plan_capacity",
           "site_location_id",
           "status_id",
@@ -13193,7 +13456,7 @@
     },
     "/api/catalog/item-source": {
       "post": {
-        "description": "Send all editable fields, including nulls. Use base-unit decimal strings with up to six fractional places. Validation uses the current planning date and default MRP horizon without expanding daily capacity. For active sources in that horizon, fixed batches and the smallest reorder under min_max must fit the split limit and individual lots must fit storage. Affected make operations must have valid timing. Changes take effect on the next extraction. Use vendor_id for buy, bom_id and optionally bom_revision_id for make, or a different src_site_location_id for transfer. Set other references to null. Active lots must satisfy the minimum, maximum and multiple together. These limits count units started. Priority ties and overlapping dates are allowed. The import key must stay unique.",
+        "description": "Send all editable fields, including nulls. Use base-unit decimal strings with up to six fractional places. Validation uses the current planning date and default MRP horizon without expanding daily capacity. For active sources in that horizon, fixed batches and the smallest reorder under min_max must fit the split limit and individual lots must fit storage. Affected make operations must have valid timing. Changes take effect on the next extraction. Use vendor_id for buy, bom_id and optionally bom_revision_id for make, or a different src_site_location_id for transfer. Set other references to null. Only a make source can have standard_lot_qty. Active lots must satisfy the minimum, maximum and multiple together. These limits count units started. Priority ties and overlapping dates are allowed. The import key must stay unique.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -13278,6 +13541,13 @@
                       "null"
                     ]
                   },
+                  "standard_lot_qty": {
+                    "description": "Units started in a normal lot, as a positive decimal string in base units with up to six fractional places, or null. Only a make source can have a value. Another source_type with a value returns 422. The standard cost divides each setup by it and needs it for a source with setup time. Planning does not read it.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "vendor_id": {
                     "format": "uuid",
                     "type": [
@@ -13305,6 +13575,7 @@
                   "site_location_id",
                   "source_type",
                   "src_site_location_id",
+                  "standard_lot_qty",
                   "vendor_id",
                   "yield_pct"
                 ],
@@ -13468,7 +13739,7 @@
         }
       ],
       "put": {
-        "description": "Send all editable fields, including nulls. Use base-unit decimal strings with up to six fractional places. Validation uses the current planning date and default MRP horizon without expanding daily capacity. For active sources in that horizon, fixed batches and the smallest reorder under min_max must fit the split limit and individual lots must fit storage. Affected make operations must have valid timing. Changes take effect on the next extraction. Omit keys or send their existing values. There is no version check. The last write wins, so a stale row can overwrite another edit. Use vendor_id for buy, bom_id and optionally bom_revision_id for make, or a different src_site_location_id for transfer. Set other references to null. Active lots must satisfy the minimum, maximum and multiple together. These limits count units started. Priority ties and overlapping dates are allowed. The import key must stay unique.",
+        "description": "Send all editable fields, including nulls. Use base-unit decimal strings with up to six fractional places. Validation uses the current planning date and default MRP horizon without expanding daily capacity. For active sources in that horizon, fixed batches and the smallest reorder under min_max must fit the split limit and individual lots must fit storage. Affected make operations must have valid timing. Changes take effect on the next extraction. Omit keys or send their existing values. There is no version check. The last write wins, so a stale row can overwrite another edit. Use vendor_id for buy, bom_id and optionally bom_revision_id for make, or a different src_site_location_id for transfer. Set other references to null. Only a make source can have standard_lot_qty. Active lots must satisfy the minimum, maximum and multiple together. These limits count units started. Priority ties and overlapping dates are allowed. The import key must stay unique.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -13557,6 +13828,13 @@
                       "null"
                     ]
                   },
+                  "standard_lot_qty": {
+                    "description": "Units started in a normal lot, as a positive decimal string in base units with up to six fractional places, or null. Only a make source can have a value. Another source_type with a value returns 422. The standard cost divides each setup by it and needs it for a source with setup time. Planning does not read it.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "vendor_id": {
                     "format": "uuid",
                     "type": [
@@ -13582,6 +13860,7 @@
                   "priority",
                   "source_type",
                   "src_site_location_id",
+                  "standard_lot_qty",
                   "vendor_id",
                   "yield_pct"
                 ],
@@ -13674,6 +13953,219 @@
           }
         },
         "summary": "Replace an existing source."
+      }
+    },
+    "/api/catalog/item/{id}": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "format": "uuid",
+            "type": "string"
+          }
+        }
+      ],
+      "put": {
+        "description": "Send unit_cost, including null for empty optional values. Other rows of the same set stay unchanged. There is no version check. The last write wins. A cost changes no plan, so the service runs no planning check.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "consumption_uom_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "description": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "has_stock_uom": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "boolean"
+                  },
+                  "id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "name": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "string"
+                  },
+                  "number": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "string"
+                  },
+                  "purchase_uom_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "reference_number": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "sales_uom_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "status_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "integer"
+                  },
+                  "stock_uom_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "type_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": "integer"
+                  },
+                  "unit_cost": {
+                    "description": "Purchase cost of one base unit as a decimal string of 0 or more and below 1000000000000, or null. The standard cost needs it for every item with an active buy source on the cost date, at any site, even if another source of the item has a better priority. Made and transferred items need none.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "uom_type_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "weight": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "weight_uom_id": {
+                    "description": "Read only. Omit it or send the stored value.",
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "unit_cost"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/item"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordError"
+                }
+              }
+            },
+            "description": "Invalid field or new planning error. Each entry names the table and the field. For a planning error, field lists the changed fields, or the key of a deleted row."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Change an item row."
       }
     },
     "/api/catalog/location-calendar/{site_location_id}": {
@@ -15116,7 +15608,8 @@
                 "vendor_calendar",
                 "item_planning_policy",
                 "item_source",
-                "employee"
+                "employee",
+                "item_standard_cost"
               ],
               "type": "string"
             }
@@ -15427,6 +15920,9 @@
                             "$ref": "#/components/schemas/employee"
                           },
                           {
+                            "$ref": "#/components/schemas/item_standard_cost"
+                          },
+                          {
                             "additionalProperties": true,
                             "description": "Each group includes its keys and count. Other numeric and integer columns give sum_COLUMN as a decimal string without trailing fractional zeros. Other dates and timestamps give min_COLUMN and max_COLUMN in the original format. An aggregate is null when no values are present.",
                             "properties": {
@@ -15632,6 +16128,14 @@
           "src_site_location.name",
           "vendor.number",
           "vendor.name"
+        ],
+        "item_standard_cost": [
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "item_source.source_type",
+          "site_location.number",
+          "site_location.name"
         ],
         "location": [
           "parent_location.number",
@@ -15907,6 +16411,14 @@
           "src_site_location.name",
           "vendor.number",
           "vendor.name"
+        ],
+        "item_standard_cost": [
+          "item.number",
+          "item.base_uom.code",
+          "item.name",
+          "item_source.source_type",
+          "site_location.number",
+          "site_location.name"
         ],
         "item_status": [
           "code",
@@ -16532,7 +17044,7 @@
         }
       ],
       "put": {
-        "description": "Send plan_capacity, capacity_limit_pct, including null for empty optional values. Other rows of the same set stay unchanged. There is no version check. The last write wins. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity.",
+        "description": "Send plan_capacity, capacity_limit_pct, labor_rate, overhead_rate, including null for empty optional values. Other rows of the same set stay unchanged. There is no version check. The last write wins. The service checks the whole catalog for the current planning date, the default MRP horizon and the stored capacity setting. It returns 422 if the edit adds an error that would stop the next MRP run. Earlier errors do not block the edit. The check does not simulate demand or expand daily capacity. An edit of the two rates alone runs no planning check.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -16551,6 +17063,13 @@
                     "format": "uuid",
                     "type": "string"
                   },
+                  "labor_rate": {
+                    "description": "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The standard cost needs both rates of every work center that an active make source uses.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "name": {
                     "description": "Read only. Omit it or send the stored value.",
                     "type": "string"
@@ -16558,6 +17077,13 @@
                   "number": {
                     "description": "Read only. Omit it or send the stored value.",
                     "type": "string"
+                  },
+                  "overhead_rate": {
+                    "description": "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The standard cost needs both rates of every work center that an active make source uses.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   },
                   "plan_capacity": {
                     "description": "With false, MRP places work here without a limit on the total load.",
@@ -16579,7 +17105,9 @@
                 },
                 "required": [
                   "plan_capacity",
-                  "capacity_limit_pct"
+                  "capacity_limit_pct",
+                  "labor_rate",
+                  "overhead_rate"
                 ],
                 "type": "object"
               }
@@ -16670,6 +17198,158 @@
           }
         },
         "summary": "Change a work_center row."
+      }
+    },
+    "/api/cost/standard/run": {
+      "post": {
+        "description": "Replaces all rows of item_standard_cost. Read them with GET /api/catalog/table/item_standard_cost. The key is item_id and site_location_id. The stored costs change only through this call. An item without an active source on the date gets no row. The cost comes from the source with the lowest priority number and then the smallest ID. With an error, the service stores nothing and keeps the earlier costs.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "date": {
+                    "description": "Selects the active sources and BOM revisions. Defaults to today in the planning time zone.",
+                    "format": "date",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "calculated_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "date": {
+                      "format": "date",
+                      "type": "string"
+                    },
+                    "items": {
+                      "description": "Number of rows in item_standard_cost.",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "calculated_at",
+                    "date",
+                    "items"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "description": "The options or data failed validation.",
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "invalid_data"
+                      ],
+                      "type": "string"
+                    },
+                    "errors": {
+                      "description": "The first 500 errors. Cycles and missing rates come first.",
+                      "items": {
+                        "$ref": "#/components/schemas/CostError"
+                      },
+                      "type": "array"
+                    },
+                    "errors_total": {
+                      "description": "Number of all errors.",
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "errors",
+                    "message",
+                    "errors_total"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Missing or invalid cost data."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Calculate and store the standard cost of every item and site."
       }
     },
     "/api/demand-forecast.csv": {
@@ -23569,6 +24249,170 @@
           }
         },
         "summary": "Set the planning time zone."
+      }
+    },
+    "/api/setting/work-center-rate": {
+      "put": {
+        "description": "Overwrites the rates of every selected work center, also of inactive ones. Null clears a rate. Send all three fields. Use PUT /api/catalog/work-center/{id} for one work center.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "labor_rate": {
+                    "description": "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The standard cost needs both rates of every work center that an active make source uses.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "overhead_rate": {
+                    "description": "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The standard cost needs both rates of every work center that an active make source uses.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "site_location_id": {
+                    "description": "Site location ID. Null selects every site.",
+                    "format": "uuid",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "labor_rate",
+                  "overhead_rate",
+                  "site_location_id"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "labor_rate": {
+                      "description": "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The standard cost needs both rates of every work center that an active make source uses.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "overhead_rate": {
+                      "description": "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The standard cost needs both rates of every work center that an active make source uses.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "site_location_id": {
+                      "description": "Site location ID. Null selects every site.",
+                      "format": "uuid",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "work_centers": {
+                      "description": "Number of work centers with these rates.",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "labor_rate",
+                    "overhead_rate",
+                    "site_location_id",
+                    "work_centers"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error400"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error404"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error409"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error413"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error415"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error422"
+                }
+              }
+            },
+            "description": "Request failed."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error500"
+                }
+              }
+            },
+            "description": "Request failed."
+          }
+        },
+        "summary": "Set the hourly rates of all work centers at one site or at every site."
       }
     }
   }

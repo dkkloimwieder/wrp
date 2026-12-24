@@ -755,3 +755,33 @@ async fn combine_days_can_be_set_and_overridden(pool: PgPool) -> Result<()> {
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn standard_cost_prints_all_errors_or_the_number_of_items(pool: PgPool) -> Result<()> {
+    success(&pool, SEED)?;
+    let args = ["standard-cost", "--date", "2026-02-02"];
+    let errors = failure(&pool, &args)?;
+    assert!(errors.contains("The standard cost has "), "{errors}");
+    for field in ["unit_cost", "labor_rate", "run_rate"] {
+        assert!(errors.contains(field), "missing {field} in {errors}");
+    }
+    let rows = "SELECT count(*) FROM item_standard_cost WHERE cost_date = '2026-02-02'";
+    let count: i64 = sqlx::query_scalar(rows).fetch_one(&pool).await?;
+    assert_eq!(count, 0);
+
+    sqlx::raw_sql(
+        "UPDATE item SET unit_cost = 2;
+         UPDATE work_center SET labor_rate = 30, overhead_rate = 50;
+         UPDATE bom_operation SET run_rate = 10",
+    )
+    .execute(&pool)
+    .await?;
+    let output = success(&pool, &args)?;
+    let count: i64 = sqlx::query_scalar(rows).fetch_one(&pool).await?;
+    assert!(count > 0);
+    assert!(
+        output.starts_with(&format!("Standard cost for 2026-02-02  items {count}  ")),
+        "{output}"
+    );
+    Ok(())
+}

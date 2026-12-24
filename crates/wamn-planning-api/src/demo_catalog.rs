@@ -15,6 +15,9 @@ const SECOND_SITE: &str = "D10-SITE-2";
 // Elapsed days in transit to each site.
 const DAYS_TO_SITE: u32 = 3;
 const DAYS_TO_SECOND_SITE: u32 = 5;
+// Labor and overhead for one hour at each site.
+const SITE_RATES: [&str; 2] = ["30", "50"];
+const SECOND_SITE_RATES: [&str; 2] = ["27", "46"];
 const UNIT: &str = "D10-EA";
 const FAMILY: &str = "D10-COUNT";
 const CALENDAR: &str = "D10-WEEK";
@@ -36,6 +39,8 @@ struct Item {
     period_order_days: Option<u32>,
     stock_qty: u32,
     max_order_qty: u32,
+    // Only purchased items have a value.
+    unit_cost: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -161,6 +166,11 @@ fn document(max_order_factor: u32, two_sites: bool) -> Result<Value, Error> {
         }
     }
     for &site in sites {
+        let [labor_rate, overhead_rate] = if site == SECOND_SITE {
+            SECOND_SITE_RATES
+        } else {
+            SITE_RATES
+        };
         for (i, name) in [
             "Cutting", "Turning", "Milling", "Drilling", "Welding", "Grinding", "Painting",
             "Assembly", "Testing", "Packing",
@@ -173,7 +183,8 @@ fn document(max_order_factor: u32, two_sites: bool) -> Result<Value, Error> {
             let group = local_code(site, &format!("D10-G{i}"));
             add(
                 "work_center",
-                json!({"site_location":site,"number":number,"name":name,"type":"standard","status":"active"}),
+                json!({"site_location":site,"number":number,"name":name,"type":"standard","status":"active",
+                       "labor_rate":labor_rate,"overhead_rate":overhead_rate}),
             );
             add(
                 "work_center_shift_calendar",
@@ -204,13 +215,14 @@ fn document(max_order_factor: u32, two_sites: bool) -> Result<Value, Error> {
             && (made_at == SECOND_SITE
                 || moved_parts.contains(&number)
                 || number.starts_with("D10-F"));
-        add(
-            "item",
-            json!({
-                "number":number,"name":item.name,"type":"inventory","status":"active",
-                "uom_type":FAMILY,"stock_uom":UNIT,"purchase_uom":UNIT,"sales_uom":UNIT,"consumption_uom":UNIT
-            }),
-        );
+        let mut row = json!({
+            "number":number,"name":item.name,"type":"inventory","status":"active",
+            "uom_type":FAMILY,"stock_uom":UNIT,"purchase_uom":UNIT,"sales_uom":UNIT,"consumption_uom":UNIT
+        });
+        if let Some(cost) = item.unit_cost {
+            row["unit_cost"] = json!(cost);
+        }
+        add("item", row);
         let mut policy = json!({
             "item":number,"site_location":SITE,"planning_method":"mrp",
             "lot_sizing_rule":if item.period_order_days.is_some() {"poq"}else{"l4l"},
@@ -256,6 +268,8 @@ fn document(max_order_factor: u32, two_sites: bool) -> Result<Value, Error> {
             let bom = format!("{number}-B");
             source["source_type"] = json!("make");
             source["bom"] = json!(bom);
+            // A normal lot fills two shifts. The factor changes only the limit.
+            source["standard_lot_qty"] = json!(item.max_order_qty.to_string());
             add(
                 "bom",
                 json!({"number":bom,"type":"standard","status":"active"}),

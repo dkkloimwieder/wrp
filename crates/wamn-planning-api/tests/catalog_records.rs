@@ -81,6 +81,12 @@ fn id(row: &Value) -> &str {
     row["id"].as_str().unwrap_or_default()
 }
 
+/// The editable fields of a work center without rates.
+fn capacity(plan_capacity: bool, limit: Value) -> Value {
+    json!({"plan_capacity":plan_capacity,"capacity_limit_pct":limit,
+           "labor_rate":null,"overhead_rate":null})
+}
+
 /// Keeps only the editable fields of a stored row.
 fn only(row: &Value, fields: &[&str]) -> Value {
     fields
@@ -190,10 +196,7 @@ async fn unknown_records_and_invalid_keys_are_reported(pool: PgPool) -> Result<(
     let break_ = json!({"start_at":"2027-01-01T00:00:00Z","end_at":"2027-01-02T00:00:00Z",
         "available":false,"reason":null});
     for (table, body) in [
-        (
-            "work-center",
-            json!({"plan_capacity":true,"capacity_limit_pct":null}),
-        ),
+        ("work-center", capacity(true, Value::Null)),
         (
             "bom-operation",
             json!({"setup_time":null,"run_rate":"1","work_center_id":none,"optional":false}),
@@ -310,7 +313,7 @@ async fn a_work_center_changes_its_capacity_for_the_next_run(pool: PgPool) -> Re
     assert_eq!(saved["number"], "ASSY");
     unchanged(&pool, "work_center", &others, &assembly).await?;
     assert_eq!(hours(&plan(&pool).await?), [json!(14400)]);
-    let off = json!({"plan_capacity":false,"capacity_limit_pct":null});
+    let off = capacity(false, Value::Null);
     let saved = put(&pool, &path, off, 200).await?;
     assert_eq!(saved.get("capacity_limit_pct"), Some(&Value::Null));
     assert!(hours(&plan(&pool).await?).is_empty());
@@ -326,7 +329,7 @@ async fn a_required_work_center_cannot_be_limited_without_hours(pool: PgPool) ->
     )
     .execute(&pool)
     .await?;
-    let on = json!({"plan_capacity":true,"capacity_limit_pct":null});
+    let on = capacity(true, Value::Null);
     let idle = row(&pool, "work_center", "number", "IDLE").await?;
     let path = format!("/api/catalog/work-center/{}", id(&idle));
     put(&pool, &path, on.clone(), 200).await?;
@@ -1230,7 +1233,7 @@ async fn a_setup_must_fit_the_scheduler_and_the_capacity_search(pool: PgPool) ->
     let error = put(
         &pool,
         &format!("/api/catalog/work-center/{}", id(&center)),
-        json!({"plan_capacity":true,"capacity_limit_pct":"10"}),
+        capacity(true, json!("10")),
         422,
     )
     .await?;

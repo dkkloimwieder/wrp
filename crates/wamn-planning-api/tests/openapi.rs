@@ -371,6 +371,7 @@ async fn input_pages_document_only_their_tables_and_supported_sorts(pool: PgPool
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(FILE)?)?;
     // Keep these examples independent of the list used to generate the document.
     for (path, table, key) in [
+        ("catalog", "item_standard_cost", "item_source.source_type"),
         ("catalog", "item_source", "src_site_location.number"),
         ("catalog", "item_source", "vendor.number"),
         ("catalog", "item_source", "item.base_uom.code"),
@@ -537,6 +538,7 @@ async fn record_edits_match_their_documented_rows_and_errors(pool: PgPool) -> Re
     };
     let catalog = api.get("/api/catalog").await?;
     for (table, path) in [
+        ("item", "item"),
         ("work_center", "work-center"),
         ("bom_operation", "bom-operation"),
         ("bom_operation_line", "bom-operation-line"),
@@ -629,5 +631,78 @@ fn catalog_writes_require_every_mutable_field_and_return_the_read_schema() -> Re
             );
         }
     }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn cost_answers_match_the_document(pool: PgPool) -> Result<()> {
+    let api = Api {
+        pool,
+        doc: serde_json::from_str(&std::fs::read_to_string(FILE)?)?,
+    };
+    api.post("/api/import", DEMO).await?;
+    let run = "/api/cost/standard/run";
+    // Add a cycle of two items, so that every nested list occurs.
+    sqlx::query(
+        "INSERT INTO item_source (id, item_id, site_location_id, source_type, src_site_location_id)
+         SELECT uuidv7(), item_id, src_site_location_id, 'transfer', site_location_id
+         FROM item_source WHERE source_type = 'transfer'",
+    )
+    .execute(&api.pool)
+    .await?;
+    let error = api
+        .call("POST", run, r#"{"date":"2026-01-05"}"#, 422)
+        .await?;
+    let codes: Vec<_> = error["errors"]
+        .as_array()
+        .context("errors")?
+        .iter()
+        .filter_map(|e| e["code"].as_str())
+        .collect();
+    assert!(codes.is_sorted_by_key(|c| *c != "cycle"), "{codes:?}");
+    for code in [
+        "cycle",
+        "missing_unit_cost",
+        "missing_rate",
+        "missing_run_rate",
+    ] {
+        assert!(codes.contains(&code), "missing {code} in {codes:?}");
+    }
+    sqlx::raw_sql(
+        "DELETE FROM item_source WHERE lead_time_days = 0 AND source_type = 'transfer';
+         UPDATE item SET unit_cost = 2;
+         UPDATE bom_operation SET run_rate = 10",
+    )
+    .execute(&api.pool)
+    .await?;
+    let rate = "/api/setting/work-center-rate";
+    let body = r#"{"site_location_id":null,"labor_rate":"30","overhead_rate":"50"}"#;
+    api.call("PUT", rate, body, 200).await?;
+    let body = r#"{"site_location_id":null,"labor_rate":"-1","overhead_rate":null}"#;
+    api.call("PUT", rate, body, 422).await?;
+    let body = r#"{"site_location_id":"00000000-0000-0000-0000-000000000000","labor_rate":null,"overhead_rate":null}"#;
+    api.call("PUT", rate, body, 404).await?;
+    api.post(run, "{}").await?;
+    let catalog = api.get("/api/catalog").await?;
+    assert_eq!(
+        catalog["item_standard_cost"].as_array().map(Vec::len),
+        Some(5)
+    );
+
+    // The document names the table and its joined columns.
+    let page = &api.doc["paths"]["/api/catalog/table/{table}"];
+    let columns = page["x-readable-columns"]["item_standard_cost"]
+        .as_array()
+        .context("columns")?;
+    for key in [
+        "item.number",
+        "item.name",
+        "item.base_uom.code",
+        "site_location.number",
+        "item_source.source_type",
+    ] {
+        assert!(columns.contains(&json!(key)), "missing {key}");
+    }
+    assert!(api.doc["components"]["schemas"]["import_item_standard_cost"].is_null());
     Ok(())
 }

@@ -75,13 +75,26 @@ fn bought_at_second(made: &BTreeSet<String>) -> Result<BTreeSet<String>> {
 #[sqlx::test(migrations = "../../migrations")]
 async fn one_site_leaves_the_catalog_unchanged(pool: PgPool) -> Result<()> {
     let body = catalog(&pool, "").await?;
+    // The costs came later. Without them, the answer is still the same.
+    let mut data: Value = serde_json::from_str(&body)?;
+    for (table, fields) in [
+        ("item", &["unit_cost"][..]),
+        ("item_source", &["standard_lot_qty"]),
+        ("work_center", &["labor_rate", "overhead_rate"]),
+    ] {
+        for row in data[table].as_array_mut().context("rows")? {
+            let row = row.as_object_mut().context("row")?;
+            row.retain(|field, _| !fields.contains(&field.as_str()));
+        }
+    }
+    let before = data.to_string();
     let digest: String = sqlx::query_scalar("SELECT encode(sha256($1),'hex')")
-        .bind(body.as_bytes())
+        .bind(before.as_bytes())
         .fetch_one(&pool)
         .await?;
     // Digest of the answer before the sites parameter existed.
     assert_eq!(
-        (body.len(), digest.as_str()),
+        (before.len(), digest.as_str()),
         (
             12_400_252,
             "94e0fc892861b2f57523763d1ff4094c176652098d5783f041bf9d928a4ae49c"

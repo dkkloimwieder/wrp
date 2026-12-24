@@ -9,17 +9,21 @@ pub mod ops;
 pub mod persist;
 mod run;
 pub mod snapshot_file;
+mod standard_cost;
 
 pub use control::{RunOptions, RunType, set_planning_timezone};
 pub use convert::{
     AvailabilityChange, ConvertedOrder, FallbackAssignment, convert_firm_planned_order,
 };
+#[doc(inline)]
+pub use cost_core::{CostFault, CostFaultCode};
 pub use error::Error;
 pub use extract::{CombineDays, ExtractOptions, Extracted, extract};
 pub use firm::{FirmPlannedOrder, firm_planned_order};
 pub use mrp_core::RunStatus;
 pub use persist::PersistSummary;
 pub use run::{RunOutcome, run};
+pub use standard_cost::{StandardCostSummary, calculate_standard_costs};
 
 /// Individual stages for integration tests that interrupt or interleave runs.
 ///

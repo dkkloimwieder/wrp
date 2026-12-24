@@ -75,6 +75,7 @@ pub(crate) const CATALOG: &[&str] = &[
     "item_planning_policy",
     "item_source",
     "employee",
+    "item_standard_cost",
 ];
 
 pub(crate) const OPERATIONS: &[&str] = &[

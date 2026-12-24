@@ -18,7 +18,9 @@ use crate::error::{Error, JsonBody};
 type Response = Result<Json<Value>, Error>;
 
 // Dropping the HTTP handler detaches the task. An admitted run can still finish.
-async fn action<T, E>(work: impl Future<Output = Result<T, E>> + Send + 'static) -> Result<T, Error>
+pub(crate) async fn action<T, E>(
+    work: impl Future<Output = Result<T, E>> + Send + 'static,
+) -> Result<T, Error>
 where
     T: Send + 'static,
     E: Send + Into<Error> + 'static,
@@ -45,7 +47,9 @@ fn invalid(message: impl Into<String>) -> Error {
 
 impl From<wamn_mrp::Error> for Error {
     fn from(error: wamn_mrp::Error) -> Self {
-        if error.is_unknown_order() || error.is_unknown_run() {
+        if error.is_invalid_cost_data() {
+            Error::costs(error.cost_faults().to_vec())
+        } else if error.is_unknown_order() || error.is_unknown_run() {
             Error::new(StatusCode::NOT_FOUND, message(&error))
         } else if error.is_run_in_progress()
             || error.is_stale_planned_order()

@@ -9,6 +9,7 @@ mod firm_planned_orders;
 mod forecasts;
 mod horizon;
 mod master;
+pub use master::cost::{cost_input, cost_snapshot};
 mod orders;
 mod stock;
 mod transfers;

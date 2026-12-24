@@ -640,6 +640,10 @@ pub(crate) fn sort_fields<'a>(
             "requirement_id" if inputs => related!("requirement", "operation_requirement", "code"),
             "inventory_type_id" => related!("inventory_type", "inventory_type", "code"),
             "calendar_id" => related!("calendar", "calendar", "code"),
+            // A source has no number of its own.
+            "item_source_id" if table == "item_standard_cost" => {
+                related!("item_source", "item_source", "source_type")
+            }
             "shift_calendar_id" if inputs => related!("shift_calendar", "shift_calendar", "code"),
             _ => continue,
         };

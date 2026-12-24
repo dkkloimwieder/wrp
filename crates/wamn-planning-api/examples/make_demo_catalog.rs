@@ -34,6 +34,9 @@ fn build_limit(ops: u64, rate: Decimal) -> Result<u64> {
     })
 }
 
+// An own sequence, so that new columns change no earlier value.
+const COST_SEED: u64 = 1303;
+
 /// Builds item and component CSV text in a stable order.
 pub fn generate() -> Result<(String, String)> {
     let mut rng = SplitMix64(702);
@@ -139,7 +142,7 @@ pub fn generate() -> Result<(String, String)> {
             let period = if category == "finished" { "" } else { "7" };
             writeln!(
                 builds,
-                "{number},{name},{category},{level},{days},,{period},{stock},{max}"
+                "{number},{name},{category},{level},{days},,{period},{stock},{max},"
             )?;
             let center = rng.below(10);
             for (i, (component, qty)) in lines.iter().enumerate() {
@@ -158,8 +161,9 @@ pub fn generate() -> Result<(String, String)> {
         }
     }
     let mut items = String::from(
-        "number,name,kind,levels,lead_time_days,vendor,period_order_days,stock_qty,max_order_qty\n",
+        "number,name,kind,levels,lead_time_days,vendor,period_order_days,stock_qty,max_order_qty,unit_cost\n",
     );
+    let mut costs = SplitMix64(COST_SEED);
     for (i, (days, largest)) in purchases.into_iter().enumerate() {
         let stock = if i % 4 == 0 { 200 } else { 0 };
         let max = largest
@@ -167,10 +171,13 @@ pub fn generate() -> Result<(String, String)> {
             .and_then(|n| n.checked_next_multiple_of(100))
             .context("Purchase quantity overflow")?
             .clamp(500, 5000);
+        let cents = 50 + costs.below(4951);
         writeln!(
             items,
-            "D10-P{i:04},Part {i},purchased,0,{days},D10-V{:02},7,{stock},{max}",
-            i % 20
+            "D10-P{i:04},Part {i},purchased,0,{days},D10-V{:02},7,{stock},{max},{}.{:02}",
+            i % 20,
+            cents / 100,
+            cents % 100
         )?;
     }
     items.push_str(&builds);

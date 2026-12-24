@@ -69,6 +69,12 @@ enum Command {
     Firm { planned_order_id: Uuid },
     /// Create or retrieve the operational order for a firm planned order.
     Convert { firm_planned_order_id: Uuid },
+    /// Calculate and store the standard cost of every item and site.
+    StandardCost {
+        /// Date for sources and BOM revisions (YYYY-MM-DD, defaults to today in the planning time zone).
+        #[arg(long)]
+        date: Option<NaiveDate>,
+    },
 }
 
 #[derive(Args)]
@@ -217,6 +223,17 @@ async fn main() -> Result<()> {
             let c = wamn_mrp::firm_planned_order(&pool, planned_order_id).await?;
             println!("Firm planned order {}  created {}", c.id, c.created);
             show::origin(c.origin_run_id, c.origin_snapshot_at);
+        }
+        Command::StandardCost { date } => {
+            let result = wamn_mrp::calculate_standard_costs(&pool, date).await?;
+            println!(
+                "Standard cost for {}  items {}  calculated {}",
+                result.cost_date,
+                result.items,
+                result
+                    .calculated_at
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            );
         }
         Command::Convert {
             firm_planned_order_id,

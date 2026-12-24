@@ -95,6 +95,7 @@ The command reads `DATABASE_URL` or accepts `--database-url`. A snapshot capture
   see a firm planned order and its origin.
 - `firm PLANNED_ORDER_ID` freezes the selected order from the current plan. A retry returns the same
   firm planned order.
+- `standard-cost` calculates and stores the [standard cost](#calculate-the-standard-cost) of every item and site. Use `--date` to choose the date.
 - `convert FIRM_PLANNED_ORDER_ID` creates or retrieves the purchase, work or transfer order for that
   firm planned order. If the new order changes availability, the command prints the frozen date and
   the new date. For a new work order, it also prints one line for each fallback assignment. Retries
@@ -397,6 +398,9 @@ The generator caps this lot at the maximum. Each reference lot takes one working
 At factor 1, the generator finds the largest quantity of each purchased part that one maximum order of a direct parent uses.
 It multiplies that quantity by ten and rounds up to a multiple of 100. The minimum is 500 units and the maximum is 5,000.
 The six-day dampener suppresses advice to move split purchases later within a seven-day order period.
+The catalog also contains invented data for the [standard cost](#calculate-the-standard-cost).
+Each purchased part costs from 0.50 to 50.00. Each work center has hourly rates of 30 for labor and 50 for overhead.
+Each build source has a normal lot equal to its maximum quantity at factor 1.
 For large demand, [choose the maximum order quantities](#choose-maximum-order-quantities-for-large-demand) before the catalog import.
 
 Each item's sales span starts `min_days` calendar days after `start_date` plus `days_per_level` days per BOM level (both default to zero).
@@ -460,6 +464,7 @@ For large demand, start at 1 and choose the smallest factor that keeps the order
 A larger factor can give fewer orders, but a larger build lot can take more working days.
 MRP uses the lead times stored in the catalog to extend the calculation horizon.
 The factor does not change those lead times, so the horizon can be too short for a large lot.
+It also leaves `standard_lot_qty` unchanged, so the standard cost does not depend on it.
 
 ### Add a second site
 
@@ -470,6 +475,7 @@ Every MRP run then fails with HTTP 422 and the message `missing effective route`
 
 With `sites=2`, the catalog adds `D10-SITE-2` with the same working days and shifts.
 The new site has its own ten work centers with three resources each. Their codes start with `D10-2-`.
+Its hourly rates are 27 for labor and 46 for overhead.
 The item numbers stay the same at both sites.
 
 - `D10-SITE-2` makes every fifth of the 500 shared assemblies that have only purchased parts. The first is `D10-S004`. The BOM, operations and rates stay the same.
@@ -672,7 +678,8 @@ Use these paths to change one record without an import. Other rows of the same s
 
 | Methods | Path after `/api/catalog` | Editable fields |
 | --- | --- | --- |
-| PUT | `/work-center/{id}` | `plan_capacity`, `capacity_limit_pct` |
+| PUT | `/item/{id}` | `unit_cost` |
+| PUT | `/work-center/{id}` | `plan_capacity`, `capacity_limit_pct`, `labor_rate`, `overhead_rate` |
 | PUT, DELETE | `/work-center-shift-calendar/{work_center_id}/{shift_calendar_id}` | None. PUT with `{}` adds the link. |
 | PUT | `/bom-operation/{id}` | `setup_time`, `run_rate`, `work_center_id`, `optional` |
 | PUT | `/bom-operation-line/{id}` | `quantity_per_unit`, `scrap_allowance_rate` |
@@ -697,7 +704,53 @@ It uses today's planning date, the default 180-day horizon and the stored capaci
 `setup_time` can be at most 2,147,483,647 seconds. With capacity planning on, the setups of a route must also fit the regular hours between today and 1,830 days after the calculation horizon.
 Edits of shifts, resources and BOM operations also check the scheduler. A step needs a resource or group.
 An active resource needs an active shift calendar with working time in the next 180 days. To take a resource out of use, set `active` to `false`.
+A cost changes no plan. If an edit changes only `unit_cost`, `labor_rate` or `overhead_rate`, the service skips the planning check.
 HTTP 409 refuses a deletion and names the tables whose rows refer to the record.
+
+### Calculate the standard cost
+
+The standard cost is the expected cost of one base unit of an item at a site.
+It has three values: material, labor and overhead. All amounts use one currency.
+Enter these inputs through the import or the [record edits](#edit-one-catalog-record).
+
+| Field | Meaning | Needed for |
+| --- | --- | --- |
+| `item.unit_cost` | Purchase cost of one base unit | Every item with an active buy source on the cost date, at any site, even if another source has a better priority |
+| `work_center.labor_rate`, `work_center.overhead_rate` | Cost of one hour of station time, for setup and for run time | Every work center in an active route on the cost date |
+| `item_source.standard_lot_qty` | Units started in a normal lot | Every make source with setup time. Other source types cannot have a value. |
+
+This call sets the rates of all work centers at one site. With `site_location_id` set to null, it changes every site.
+Send all three fields. Null clears a rate.
+
+```bash
+site=$(curl -fsS "$api/catalog/table/location?number=D10-SITE" | jq -er '.rows[0].id')
+curl -fsS -X PUT --json "{\"site_location_id\":\"$site\",\"labor_rate\":\"30\",\"overhead_rate\":\"50\"}" \
+  "$api/setting/work-center-rate" | jq
+```
+
+Calculate the costs and list the most expensive items.
+Omit `date` for today in the planning time zone. The date selects the sources and BOM revisions.
+
+```bash
+curl -fsS --json '{"date":"2026-01-05"}' "$api/cost/standard/run" | jq
+curl -fsS "$api/catalog/table/item_standard_cost?sort=-total_cost&limit=5" | jq '.rows'
+```
+
+The calculation starts at the lowest level.
+
+- Buy: the material cost is `unit_cost`. Labor and overhead are zero.
+- Transfer: the cost at the sending site. Freight is not included.
+- Make: the parts with their scrap allowance, plus `setup hours / standard_lot_qty + 1 / run_rate` hours at the rates of the work center for each operation. The planned yield of the source divides the sum. Labor and overhead of the parts stay in their own values.
+- Phantom: only its parts, from its make source. Its operations add nothing.
+
+If an item has several sources, the source with the lowest priority number and then the smallest ID sets the cost.
+MRP also compares lead times when it chooses a source, so an order can use another source.
+The calculation rounds only the stored values, half-up to six places.
+
+If data is missing, the call returns HTTP 422 with all problems and stores nothing.
+The answer lists the first 500 problems. `errors_total` counts all of them. Each one has a code, a message and the IDs of the records to correct.
+`wamn-mrp standard-cost --date 2026-01-05` runs the same calculation and prints every problem.
+The stored costs change only through this calculation. Compare `cost_date` and `calculated_at` with your last change of a price or rate.
 
 ### Change the forecast
 
@@ -740,6 +793,7 @@ cargo run -p wamn-planning-api --example make_openapi
 ## Architecture
 
 [wamn-planning-api](crates/wamn-planning-api/) serves the [Planning API](#planning-api) and calls the MRP and scheduling libraries.
+[cost-core](crates/cost-core/) calculates the standard cost in memory. `wamn-mrp` reads its inputs and stores the result.
 
 ### MRP stages and crates
 
@@ -779,6 +833,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0011](migrations/0011_planned_yield.sql) adds `yield_pct` to `item_source` and `start_qty` to work orders and to planned and firm planned orders.
   It rewrites all stored planned orders once, so it can take minutes on a database with millions of them.
 - [0012](migrations/0012_combine_days_setting.sql) adds `combine_days` to `system_setting` and `mrp_run`.
+- [0013](migrations/0013_cost.sql) adds `item.unit_cost`, the hourly rates of work centers, `item_source.standard_lot_qty` and the table `item_standard_cost`.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.
@@ -1359,6 +1414,7 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
   Two operations of a lot can be days apart if a work center is full.
   It leaves station assignments to the scheduler. Late inputs can delay projected availability without changing bookings.
 - MRP does not divide demand among sources by quota.
+- The standard cost has one unit cost for each item, without a price for each vendor, without freight and without the cost of storage.
 - Retention. The engine cannot prune a terminal run with output rows. The guards protect immutable output without a blanket `DELETE` exception.
 - Future orders. With capacity on, a committed order beyond the calculation horizon keeps its open inputs even if no current sale needs its output.
   A receipt that misses the applicable cutoff cannot cover the shortage.

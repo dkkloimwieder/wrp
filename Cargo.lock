@@ -2092,6 +2092,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "cost-core",
  "mrp-core",
  "rust_decimal",
  "serde",

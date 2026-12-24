@@ -4,6 +4,7 @@
 //! planning or scheduling logic.
 
 mod actions;
+mod costs;
 mod demo_catalog;
 mod demo_demand;
 mod error;
@@ -109,6 +110,8 @@ fn routes(pool: PgPool, limit: i64, timeout: Duration) -> Router {
         )
         .route("/api/demo/catalog", get(demo_catalog::get))
         .route("/api/demo/demand", post(demo_demand::post))
+        .route("/api/cost/standard/run", post(costs::run))
+        .route("/api/setting/work-center-rate", put(costs::rates))
         .fallback(async || Error::new(StatusCode::NOT_FOUND, "Unknown path."))
         .method_not_allowed_fallback(async || {
             Error::new(

@@ -135,6 +135,7 @@ When the run uses capacity, a work center with `plan_capacity = false` has unlim
 A null work center limit uses the system percentage.
 Migration 0012 adds `combine_days` to `system_setting` and `mrp_run`. The number replaces the grouping of made items for a whole run (section 4.2).
 `ExtractOptions.combine_days` overrides this setting for one run with `Days(n)` or `Item`. With `None`, read the system setting.
+Migration 0013 adds the inputs and the result of the standard cost (section 4.6). MRP does not read them.
 
 ```sql
 ALTER TABLE system_setting
@@ -262,6 +263,41 @@ CREATE TABLE item_source (
         FOREIGN KEY (src_site_location_id, src_site_location_id) REFERENCES location(id, site_location_id)
 );
 CREATE INDEX item_source_lookup_idx ON item_source (item_id, site_location_id) WHERE active;
+
+-- Migration 0013. All amounts use one currency.
+ALTER TABLE item
+    ADD COLUMN unit_cost numeric CHECK (unit_cost >= 0 AND unit_cost < 1000000000000);
+
+-- Cost of one hour of station time.
+ALTER TABLE work_center
+    ADD COLUMN labor_rate numeric CHECK (labor_rate >= 0 AND labor_rate < 1000000000000),
+    ADD COLUMN overhead_rate numeric CHECK (overhead_rate >= 0 AND overhead_rate < 1000000000000);
+
+-- Units started in a normal lot. Only the standard cost uses it, to spread the setup.
+ALTER TABLE item_source
+    ADD COLUMN standard_lot_qty numeric(18, 6)
+        CHECK (standard_lot_qty > 0 AND standard_lot_qty < 'Infinity'),
+    ADD CONSTRAINT item_source_standard_lot_type_check
+        CHECK (standard_lot_qty IS NULL OR source_type = 'make');
+
+-- Only the standard cost calculation writes these rows. All values are for one base unit.
+CREATE TABLE item_standard_cost (
+    item_id          uuid NOT NULL,
+    site_location_id uuid NOT NULL,
+    item_source_id   uuid NOT NULL,
+    cost_date        date NOT NULL,
+    material_cost    numeric(24, 6) NOT NULL CHECK (material_cost >= 0),
+    labor_cost       numeric(24, 6) NOT NULL CHECK (labor_cost >= 0),
+    overhead_cost    numeric(24, 6) NOT NULL CHECK (overhead_cost >= 0),
+    total_cost       numeric(25, 6) NOT NULL
+        GENERATED ALWAYS AS (material_cost + labor_cost + overhead_cost) STORED,
+    calculated_at    timestamptz NOT NULL,
+    PRIMARY KEY (item_id, site_location_id),
+    -- Calculated data must not block the deletion of an unused source.
+    FOREIGN KEY (item_source_id, item_id, site_location_id)
+        REFERENCES item_source(id, item_id, site_location_id) ON DELETE CASCADE
+);
+CREATE INDEX item_standard_cost_source_idx ON item_standard_cost (item_source_id);
 
 CREATE TABLE demand_forecast (
     id                uuid PRIMARY KEY,
@@ -1514,6 +1550,45 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
        Retain traceability to the frozen firm planned order line and disclose the fallback
        assignment. At adoption, WAMN must enforce work-center site membership.
      * Preserve frozen receiving time where available. If operational processing changes availability at conversion, report the frozen and new availability dates to the planner.
+
+### 4.6 Standard Cost (`cost-core`)
+
+The standard cost is the expected cost of one good base unit of an item at a site.
+`cost-core` calculates it from a `PlanningSnapshot` and a `CostInput` without a database.
+`wamn-mrp` reads both in one repeatable read transaction and replaces all rows of `item_standard_cost` in the same transaction.
+MRP does not read the costs, and a run does not change them.
+
+* **Sources.** Calculate every active source that touches the cost interval. The command uses one day, the cost date.
+  The default is today in the planning time zone.
+  The standard cost comes from the source with the lowest priority number and then the smallest ID among the sources valid on the first day.
+  Do not compare lead times, because they depend on demand.
+  Select the BOM revision by the rule of section 4.2 for the cost interval.
+* **Values.** Each cost has three values: material, labor and overhead. For a make source, let $Y$ be `yield_pct / 100`,
+  $L$ be `standard_lot_qty` and $q$ the component quantity in base units for one started unit with the scrap allowance.
+  Use the unit conversion of section 4.1, without its final rounding.
+  * Buy: material = `item.unit_cost`, labor = 0 and overhead = 0.
+  * Transfer: the three values of the item at the sending site. No freight.
+  * Make: hours for one unit $h = \text{setup hours} / L + 1 / \text{run\_rate}$ for each operation.
+    * material = $\sum (q \times \text{component material}) / Y$
+    * labor = $(\sum (q \times \text{component labor}) + \sum (h \times \text{labor rate})) / Y$
+    * overhead = $(\sum (q \times \text{component overhead}) + \sum (h \times \text{overhead rate})) / Y$
+  * A phantom adds only its parts, from its make source. Its operations add no hours. Multiply quantities along the path and divide once for each part.
+* **Precision.** Use exact decimals. Round half-up to six places only for storage.
+* **Problems.** Report all problems in one answer and store nothing. Never use zero for a missing value.
+  * `missing_unit_cost` names a purchased item and the assemblies that use it.
+  * `missing_rate` names a work center without both rates and one operation that uses it.
+  * `missing_standard_lot` names an item and a source with setup time but no `standard_lot_qty`.
+  * `missing_run_rate` and `invalid_setup_time` name an operation. Check the stored operations, because the lead time estimate skips routes without a rate.
+    Both values must be below 1000000000000. Read them with 15 decimals. A run rate that rounds to zero is missing.
+  * `missing_source` names a component or a transferred item without a source at its site.
+  * `missing_revision` names a make source without exactly one active revision, and `missing_operation` one without an active operation.
+  * `invalid_component` names a BOM line without a positive quantity or with a unit of another family.
+  * `invalid_source` names a source with an unusable value, and `cost_out_of_range` one whose cost does not fit.
+  * `cycle` names the items that need each other.
+* **Rows.** Store one row for each item and site with a source on the cost date. A calculation removes the rows of all other items.
+  A change of a price, rate or BOM leaves the stored costs unchanged until the next calculation.
+* **Interface.** `wamn-mrp standard-cost [--date]`, `POST /api/cost/standard/run` and `PUT /api/setting/work-center-rate`.
+  Import and catalog edits accept the inputs. No import can write `item_standard_cost`.
 
 ---
 

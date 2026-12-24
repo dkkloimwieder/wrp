@@ -13,7 +13,10 @@ impl ItemSource {
 }
 
 /// Return the choice day and all sources valid then, preferring earlier days in a gap.
-pub(crate) fn sources_for<'a>(
+///
+/// The day is limited to the snapshot interval. The sources follow their IDs.
+/// The list is empty if no active source is valid within the interval.
+pub fn sources_for<'a>(
     sources: &[&'a ItemSource],
     day: NaiveDate,
     snapshot: &PlanningSnapshot,

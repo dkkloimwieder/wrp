@@ -3,9 +3,11 @@ use serde_json::{Value, json};
 use super::{
     TableColumns, array, complete, nullable, object,
     readable::{FIRM_FIELDS, FIRM_STATUSES},
-    records::{Insert, RECORDS},
+    records::{COST_FIELDS, Insert, RECORDS},
     reference, tables,
 };
+
+use wamn_mrp::CostFaultCode;
 
 const JSON: &str = "application/json";
 const CSV: &str = "text/csv";
@@ -643,10 +645,15 @@ fn catalog_edits(paths: &mut Value, schemas: &Value, types: &TableColumns) {
         }
         row
     };
+    let write_source = || {
+        let mut row = write_row("item_source");
+        row["properties"]["standard_lot_qty"]["description"] = json!(STANDARD_LOT);
+        row
+    };
     let policy = "/api/catalog/item-planning-policy/{item_id}/{site_location_id}";
     let source = "/api/catalog/item-source/{id}";
     let create = "/api/catalog/item-source";
-    let mut new_source = write_row("item_source")["properties"].take();
+    let mut new_source = write_source()["properties"].take();
     if let Some(fields) = new_source.as_object_mut() {
         fields.remove("id");
     }
@@ -655,7 +662,7 @@ fn catalog_edits(paths: &mut Value, schemas: &Value, types: &TableColumns) {
         complete(new_source),
         reference("item_source"),
     );
-    let source_rules = "Use vendor_id for buy, bom_id and optionally bom_revision_id for make, or a different src_site_location_id for transfer. Set other references to null. Active lots must satisfy the minimum, maximum and multiple together. These limits count units started. Priority ties and overlapping dates are allowed. The import key must stay unique.";
+    let source_rules = "Use vendor_id for buy, bom_id and optionally bom_revision_id for make, or a different src_site_location_id for transfer. Set other references to null. Only a make source can have standard_lot_qty. Active lots must satisfy the minimum, maximum and multiple together. These limits count units started. Priority ties and overlapping dates are allowed. The import key must stay unique.";
     let checks = "Send all editable fields, including nulls. Use base-unit decimal strings with up to six fractional places. Validation uses the current planning date and default MRP horizon without expanding daily capacity. For active sources in that horizon, fixed batches and the smallest reorder under min_max must fit the split limit and individual lots must fit storage. Affected make operations must have valid timing. Changes take effect on the next extraction.";
     post["description"] = json!(format!("{checks} {source_rules}"));
     paths[create]["post"] = post;
@@ -675,7 +682,11 @@ fn catalog_edits(paths: &mut Value, schemas: &Value, types: &TableColumns) {
             source_rules,
         ),
     ] {
-        let mut input = write_row(table);
+        let mut input = if path == source {
+            write_source()
+        } else {
+            write_row(table)
+        };
         if let Some(fields) = input["required"].as_array_mut() {
             fields.retain(|f| f != "item_id" && f != "site_location_id" && f != "id");
         }
@@ -701,8 +712,14 @@ fn catalog_edits(paths: &mut Value, schemas: &Value, types: &TableColumns) {
     }
 }
 
+const UNIT_COST: &str = "Purchase cost of one base unit as a decimal string of 0 or more and below 1000000000000, or null. The standard cost needs it for every item with an active buy source on the cost date, at any site, even if another source of the item has a better priority. Made and transferred items need none.";
+const HOURLY_RATE: &str = "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The standard cost needs both rates of every work center that an active make source uses.";
+const STANDARD_LOT: &str = "Units started in a normal lot, as a positive decimal string in base units with up to six fractional places, or null. Only a make source can have a value. Another source_type with a value returns 422. The standard cost divides each setup by it and needs it for a source with setup time. Planning does not read it.";
+
 fn record_rule(table: &str, field: &str) -> Value {
     match (table, field) {
+        ("item", "unit_cost") => json!({"description":UNIT_COST}),
+        ("work_center", "labor_rate" | "overhead_rate") => json!({"description":HOURLY_RATE}),
         ("work_center", "capacity_limit_pct") => {
             json!({"description":"Decimal string from 1 to 100. Null uses the system setting."})
         }
@@ -774,7 +791,15 @@ fn record_edits(paths: &mut Value, schemas: &mut Value) {
             }
             schema
         };
-        let mut checks = CHECK.to_owned();
+        let mut checks =
+            if record.fields.iter().all(|f| COST_FIELDS.contains(f)) && !record.fields.is_empty() {
+                "A cost changes no plan, so the service runs no planning check.".to_owned()
+            } else {
+                CHECK.to_owned()
+            };
+        if table == "work_center" {
+            checks += " An edit of the two rates alone runs no planning check.";
+        }
         if matches!(table, "bom_operation" | "sched_resource")
             || table.starts_with("shift_calendar")
         {
@@ -823,6 +848,7 @@ fn record_edits(paths: &mut Value, schemas: &mut Value) {
         let summary = match (record.insert, record.fields.is_empty()) {
             (Insert::Put, true) => format!("Add a {table} row."),
             (Insert::Put, false) => format!("Create or replace a {table} row."),
+            _ if table.starts_with('i') => format!("Change an {table} row."),
             _ => format!("Change a {table} row."),
         };
         let mut put = write(&summary, object(fields, record.fields), reference(table));
@@ -862,6 +888,98 @@ fn record_edits(paths: &mut Value, schemas: &mut Value) {
         }
         paths[record.key_path()] = path;
     }
+}
+
+fn costs(paths: &mut Value, schemas: &mut Value) {
+    use CostFaultCode::*;
+    let text = json!({"type":"string"});
+    let id = json!({"type":"string","format":"uuid"});
+    let place = json!({"item":text,"item_name":text,"item_id":id,
+        "site":text,"site_name":text,"site_location_id":id});
+    schemas["CostErrorItem"] = object(
+        place.clone(),
+        &["item", "item_id", "site", "site_location_id"],
+    );
+    schemas["CostErrorItem"]["description"] =
+        json!("Numbers, names and IDs of an item and a site.");
+    let mut fields = place;
+    for name in [
+        "component",
+        "component_name",
+        "work_center",
+        "work_center_name",
+        "operation",
+    ] {
+        fields[name] = text.clone();
+    }
+    for name in [
+        "component_item_id",
+        "bom_operation_line_id",
+        "work_center_id",
+        "bom_operation_id",
+        "item_source_id",
+    ] {
+        fields[name] = id.clone();
+    }
+    fields["code"] = json!({"type":"string","enum":[
+        Cycle, MissingSource, MissingRevision, InvalidSource, InvalidComponent, MissingUnitCost,
+        MissingRate, MissingStandardLot, MissingOperation, MissingRunRate, InvalidSetupTime,
+        CostOutOfRange
+    ]});
+    fields["message"] =
+        json!({"type":"string","description":"Complete sentence with the numbers."});
+    fields["used_by"] = array(reference("CostErrorItem"));
+    fields["used_by"]["description"] = json!(
+        "The first 100 assemblies that use the item here or after a transfer. For missing_unit_cost and missing_source."
+    );
+    fields["used_by_total"] =
+        json!({"type":"integer","minimum":0,"description":"Number of all these assemblies."});
+    fields["cycle"] = array(reference("CostErrorItem"));
+    fields["cycle"]["description"] =
+        json!("Each item needs the next, and the last one needs the first. Only for cycle.");
+    schemas["CostError"] = object(fields, &["code", "message"]);
+    schemas["CostError"]["description"] = json!(
+        "The service omits the fields that do not apply. missing_unit_cost: a purchased item has no unit_cost. missing_rate: a work center lacks labor_rate or overhead_rate, and operation is one example that uses it. missing_standard_lot: a make source has setup time but no standard_lot_qty. missing_run_rate: an operation has no run_rate above 0 and below 1000000000000. missing_source: a component or a transferred item has no active source on the date. missing_revision: a make source has no active BOM revision or more than one on the date. missing_operation: the BOM revision has no active operation. invalid_component: a BOM line has no positive quantity or a unit of another family. invalid_setup_time: a setup time is negative or not below 1000000000000. invalid_source: a source has an unusable value, which the message names. cost_out_of_range: a cost is too large to store. cycle: items need each other."
+    );
+    let mut failed = error_schema(422, "CostError");
+    failed["properties"]["errors_total"] =
+        json!({"type":"integer","minimum":1,"description":"Number of all errors."});
+    failed["properties"]["errors"]["description"] =
+        json!("The first 500 errors. Cycles and missing rates come first.");
+    if let Some(required) = failed["required"].as_array_mut() {
+        required.push(json!("errors_total"));
+    }
+    let date = json!({"type":["string","null"],"format":"date","description":"Selects the active sources and BOM revisions. Defaults to today in the planning time zone."});
+    let mut run = write(
+        "Calculate and store the standard cost of every item and site.",
+        object(json!({"date":date}), &[]),
+        complete(json!({
+            "date":{"type":"string","format":"date"},
+            "items":{"type":"integer","minimum":0,"description":"Number of rows in item_standard_cost."},
+            "calculated_at":{"type":"string","format":"date-time"}
+        })),
+    );
+    run["description"] = json!(
+        "Replaces all rows of item_standard_cost. Read them with GET /api/catalog/table/item_standard_cost. The key is item_id and site_location_id. The stored costs change only through this call. An item without an active source on the date gets no row. The cost comes from the source with the lowest priority number and then the smallest ID. With an error, the service stores nothing and keeps the earlier costs."
+    );
+    run["responses"]["422"] = response("Missing or invalid cost data.", JSON, failed);
+    paths["/api/cost/standard/run"]["post"] = run;
+
+    let site = json!({"type":["string","null"],"format":"uuid","description":"Site location ID. Null selects every site."});
+    let rate = json!({"type":["string","null"],"description":HOURLY_RATE});
+    let rates = json!({"site_location_id":site,"labor_rate":rate,"overhead_rate":rate});
+    let mut saved = rates.clone();
+    saved["work_centers"] = json!({"type":"integer","minimum":0,"description":"Number of work centers with these rates."});
+    let mut put = write(
+        "Set the hourly rates of all work centers at one site or at every site.",
+        complete(rates),
+        complete(saved),
+    );
+    put["description"] = json!(
+        "Overwrites the rates of every selected work center, also of inactive ones. Null clears a rate. Send all three fields. Use PUT /api/catalog/work-center/{id} for one work center."
+    );
+    put["responses"]["404"] = error(404);
+    paths["/api/setting/work-center-rate"]["put"] = put;
 }
 
 pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
@@ -1004,6 +1122,7 @@ pub(super) fn paths(schemas: &mut Value, types: &TableColumns) -> Value {
         "schema":{"type":"integer","enum":[1,2],"default":1},
         "description":"Number of sites. With 2, D10-SITE-2 makes 100 shared assemblies for D10-SITE and receives all finished products from it by transfer. Supply the parameter at most once."
     }]);
+    costs(&mut paths, schemas);
     paths["/api/demo/catalog"]["get"] = catalog;
     paths["/api/demo/demand"]["post"] = demand();
     paths["/api/demand-forecast.csv"] = forecast();

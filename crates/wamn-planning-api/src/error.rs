@@ -68,9 +68,13 @@ pub(crate) struct RowError {
     pub(crate) message: String,
 }
 
+// A catalog without any cost data can have one error for each item.
+const COST_ERRORS: usize = 500;
+
 #[derive(Debug)]
 enum ErrorType {
     Request,
+    Costs(Vec<wamn_mrp::CostFault>),
     Rows(Vec<RowError>),
     Internal(Arc<dyn std::error::Error + Send + Sync>),
 }
@@ -141,6 +145,17 @@ impl Error {
         }
     }
 
+    /// Reports all problems of the cost data. The answer lists the first ones.
+    pub(crate) fn costs(faults: Vec<wamn_mrp::CostFault>) -> Self {
+        let count = faults.len();
+        let noun = if count == 1 { "error" } else { "errors" };
+        let message = format!("The standard cost has {count} {noun}.");
+        Self {
+            reason: ErrorType::Costs(faults),
+            ..Self::new(StatusCode::UNPROCESSABLE_ENTITY, message)
+        }
+    }
+
     pub(crate) fn rows(errors: Vec<RowError>) -> Self {
         Self {
             reason: ErrorType::Rows(errors),
@@ -172,8 +187,13 @@ pub(crate) fn code(status: StatusCode) -> &'static str {
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let mut body = self.body();
-        if let ErrorType::Rows(errors) = &self.reason {
-            body["errors"] = json!(errors);
+        match &self.reason {
+            ErrorType::Rows(errors) => body["errors"] = json!(errors),
+            ErrorType::Costs(faults) => {
+                body["errors"] = json!(faults[..faults.len().min(COST_ERRORS)]);
+                body["errors_total"] = json!(faults.len());
+            }
+            ErrorType::Request | ErrorType::Internal(_) => {}
         }
         let mut response = (self.status, Json(body)).into_response();
         if let ErrorType::Internal(error) = self.reason {

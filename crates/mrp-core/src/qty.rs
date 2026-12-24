@@ -35,7 +35,7 @@ pub fn component_requirement(
 
 /// A BOM path's products before division, independent of the displayed phantom quantities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RequirementBasis {
+pub struct RequirementBasis {
     numerator: Decimal,
     denominator: Decimal,
     inexact_levels: u32,
@@ -52,7 +52,12 @@ impl From<Decimal> for RequirementBasis {
 }
 
 /// Extend a requirement through one component line without dividing at a phantom.
-pub(crate) fn component_basis(
+///
+/// # Errors
+///
+/// Rejects a scrap allowance below zero and any other value that is not positive.
+/// Also fails if a product leaves the supported precision.
+pub fn component_basis(
     parent: RequirementBasis,
     quantity_per_unit: Decimal,
     comp_rate: Decimal,
@@ -97,6 +102,18 @@ pub(crate) fn component_basis(
 }
 
 impl RequirementBasis {
+    /// Divide the products without the rounding of a requirement.
+    ///
+    /// # Errors
+    ///
+    /// Returns an arithmetic error if the quotient cannot be represented.
+    pub fn ratio(self) -> Result<Decimal, PlanError> {
+        self.numerator
+            .checked_div(self.denominator)
+            .map(|ratio| ratio.normalize())
+            .ok_or_else(|| error::arithmetic_overflow("component conversion"))
+    }
+
     /// Round this row without changing the basis used by its children.
     pub(crate) fn rounded(self) -> Result<Decimal, PlanError> {
         let required = round_requirement(self.numerator, self.denominator, self.inexact_levels)?;

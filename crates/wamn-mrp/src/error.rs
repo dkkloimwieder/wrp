@@ -75,6 +75,8 @@ enum ErrorType {
     ReceiptSchedule(Box<mrp_core::PlanError>),
     #[error("planning failed: {0}")]
     Planning(Box<mrp_core::PlanError>),
+    #[error("{0}")]
+    CostData(cost_core::CostErrors),
     #[error("unsupported snapshot format version {0}")]
     UnsupportedSnapshotVersion(u64),
     #[error("invalid snapshot document: {0}")]
@@ -399,6 +401,17 @@ impl Error {
     pub fn is_planning_error(&self) -> bool {
         matches!(self.error_type, ErrorType::Planning(_))
     }
+    /// Returns whether missing or invalid cost data prevented the standard cost.
+    pub fn is_invalid_cost_data(&self) -> bool {
+        matches!(self.error_type, ErrorType::CostData(_))
+    }
+    /// Returns all problems of the cost data, or none for another failure.
+    pub fn cost_faults(&self) -> &[cost_core::CostFault] {
+        match &self.error_type {
+            ErrorType::CostData(errors) => errors.faults(),
+            _ => &[],
+        }
+    }
     /// Returns whether the snapshot uses an unsupported format version.
     pub fn is_unsupported_snapshot_version(&self) -> bool {
         matches!(self.error_type, ErrorType::UnsupportedSnapshotVersion(_))
@@ -420,6 +433,12 @@ impl Error {
 impl From<mrp_core::PlanError> for Error {
     fn from(source: mrp_core::PlanError) -> Self {
         capture(ErrorType::Planning(Box::new(source)))
+    }
+}
+
+impl From<cost_core::CostErrors> for Error {
+    fn from(source: cost_core::CostErrors) -> Self {
+        capture(ErrorType::CostData(source))
     }
 }
 

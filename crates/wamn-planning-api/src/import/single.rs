@@ -23,7 +23,7 @@ use super::{
     catalog::Table,
     edit::{KeyPath, import_key_taken, path_key, unknown},
     lock,
-    records::{Insert, RECORDS, Record},
+    records::{COST_FIELDS, Insert, RECORDS, Record},
     resolve, write,
 };
 use crate::{
@@ -31,6 +31,9 @@ use crate::{
     error::{Error, JsonBody},
     read,
 };
+
+/// Range of a unit cost or an hourly rate.
+pub(crate) const COST_RANGE: &str = "must be 0 or more and below 1000000000000.";
 
 type Response = Result<Json<Value>, Error>;
 
@@ -92,12 +95,20 @@ async fn change(pool: &PgPool, record: &Record, key: Option<Row>, input: Option<
         }
     };
 
+    let names = changed(record, stored.as_ref(), row.as_ref());
+    // A deletion or a link gives the key here, which is no cost field.
+    let only_costs = names.split(", ").all(|field| COST_FIELDS.contains(&field));
+
     // Most edits leave no error at all. Compare with the earlier state only
     // if errors remain, because each check reads the whole catalog.
     let now = Utc::now();
     let mut attempt = tx.begin().await?;
     apply(&mut attempt, record, table, &key, row.as_ref()).await?;
-    let after = faults(&mut attempt, record, now).await?;
+    let after = if only_costs {
+        Vec::new()
+    } else {
+        faults(&mut attempt, record, now).await?
+    };
     if after.is_empty() {
         attempt.commit().await?;
     } else {
@@ -115,7 +126,6 @@ async fn change(pool: &PgPool, record: &Record, key: Option<Row>, input: Option<
                 1 => message += " It also adds 1 other error.",
                 n => message += &format!(" It also adds {n} other errors."),
             }
-            let names = changed(record, stored.as_ref(), row.as_ref());
             return Err(refuse(record.table, &names, message));
         }
         apply(&mut tx, record, table, &key, row.as_ref()).await?;
@@ -408,6 +418,7 @@ async fn write_error(
         "start_at, end_at" => "end_at must be after start_at.",
         "efficiency_factor" => "must be positive.",
         "quantity_per_unit" | "scrap_allowance_rate" => "must be nonnegative.",
+        "unit_cost" | "labor_rate" | "overhead_rate" => COST_RANGE,
         _ => "This value is not allowed.",
     };
     Ok(refuse(record.table, &fields, reason))

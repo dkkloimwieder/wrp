@@ -45,7 +45,8 @@ pub(super) struct Table {
 
 pub(super) fn writable(name: &str) -> bool {
     (tables::CATALOG.contains(&name)
-        && name != "system_setting"
+        // Only the calculation writes standard costs.
+        && !matches!(name, "system_setting" | "item_standard_cost")
         && (name == "unit_of_measure_type"
             || !(name.ends_with("_status") || name.ends_with("_type"))))
         || tables::OPERATIONS.contains(&name)

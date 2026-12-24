@@ -4,6 +4,9 @@ use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
 use super::{Batch, Count, Row, RowError, SETS, catalog::Table};
 
+// The source type is part of the import key, so every row has it. Name the lot instead.
+const LOT_TYPE_CHECK: &str = "item_source_standard_lot_type_check";
+
 // All identifiers and default expressions come from the catalog. Only the
 // bound JSON contains user data. Keep absent fields distinct from JSON null.
 fn statement(name: &str, table: &Table) -> String {
@@ -244,6 +247,8 @@ pub(super) async fn merge(
                 .max()
                 .map(|(_, field)| field.to_string())
                 .unwrap_or_default()
+        } else if constraint == Some(LOT_TYPE_CHECK) {
+            "standard_lot_qty".into()
         } else if let Some(check) = constraint {
             let columns = constraint_columns(db, name, check).await?;
             columns
@@ -264,10 +269,13 @@ pub(super) async fn merge(
                 .into()
             },
             |c| {
-                yield_reason.map_or_else(
-                    || format!("Constraint {c} failed."),
-                    |reason| format!("The yield {reason}."),
-                )
+                if let Some(reason) = yield_reason {
+                    format!("The yield {reason}.")
+                } else if c == LOT_TYPE_CHECK {
+                    "Only a make source can have a standard lot.".into()
+                } else {
+                    format!("Constraint {c} failed.")
+                }
             },
         );
         errors.push(RowError::new(name, start + low, &field, message));

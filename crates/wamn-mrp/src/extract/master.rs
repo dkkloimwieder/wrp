@@ -12,6 +12,8 @@ use rust_decimal::Decimal;
 use sqlx::{PgConnection, Row, postgres::PgRow};
 use uuid::Uuid;
 
+pub(super) mod cost;
+
 use super::{duration, horizon, key};
 use crate::{Error, error};
 

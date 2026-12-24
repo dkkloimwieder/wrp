@@ -125,6 +125,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0010_sched_transfer.sql` creates `sched_transfer` and adds `sched_transfer_id` to `sched_exception_message`.
 - `migrations/0011_planned_yield.sql` adds `yield_pct` to `item_source` and `start_qty` (units started) to work orders and to planned and firm planned orders.
 - `migrations/0012_combine_days_setting.sql` adds `combine_days` to `system_setting` and `mrp_run`.
+- `migrations/0013_cost.sql` adds unit costs, hourly rates, normal lots and the calculated table `item_standard_cost`. Only `calculate_standard_costs` writes that table.
 - `migrations/0014_simulation.sql` creates `sim_run`, `sim_result` and `sim_item_cost` for the runs and results of the factory simulation.
 
 ### Scheduling milestone 3

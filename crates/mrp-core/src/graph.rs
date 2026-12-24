@@ -29,7 +29,10 @@ fn node(item: &ExtKey, site: &ExtKey) -> NodeKey {
     }
 }
 
-pub(crate) fn intersects_horizon(source: &ItemSource, snapshot: &PlanningSnapshot) -> bool {
+/// Returns whether the dates of a source touch the calculation interval.
+///
+/// Does not check whether the source is active.
+pub fn intersects_horizon(source: &ItemSource, snapshot: &PlanningSnapshot) -> bool {
     let start = snapshot.snapshot_date;
     let end = snapshot.calc_horizon_date;
     start.max(source.effective_date.unwrap_or(start))

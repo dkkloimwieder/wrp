@@ -167,6 +167,28 @@ Keep three load tables. Each `load_date` uses the planning time zone. Store dura
 
 Keep the output guards on both run tables. Allow `capacity_delay` in `mrp_action_message` and link it to the lot's `mrp_supply` row.
 
+## Adapt the standard cost
+
+Keep the columns and the table of [migration 0013](../migrations/0013_cost.sql). The base catalog at version 0.101 has no costs or rates.
+Section 4.6 of the [MRP document](plan/wamn_mrp_v2_3.md) defines the calculation.
+
+| Column | PostgreSQL type | Use |
+| --- | --- | --- |
+| `item.unit_cost` | `numeric`, default null | Purchase cost of one base unit. Purchase order prices stay separate. |
+| `work_center.labor_rate`, `work_center.overhead_rate` | `numeric`, default null | Cost of one hour of station time for setup and run time. These columns are the only place for rates. |
+| `item_source.standard_lot_qty` | `numeric(18, 6)`, default null | Units started in a normal lot, for make sources only. |
+
+A null value means that nobody entered the cost. Do not replace it with zero.
+All amounts use one currency. Before you use the costs with several subsidiaries, decide how to handle their currencies.
+
+`item_standard_cost` contains calculated data. Only `wamn_mrp::calculate_standard_costs` writes it.
+Its foreign key deletes the row together with an unused source. Exclude the table from the generated write operations.
+`total_cost` is a generated column. `cost_date` is the date that selected the sources and BOM revisions.
+Before it reads, the calculation locks `item_source` in `EXCLUSIVE` mode and then this table in `SHARE ROW EXCLUSIVE` mode.
+A second calculation waits. Changes of item sources and the storage of rows that reference one also wait, for example MRP results. Reads continue.
+A transaction that needs both tables must lock `item_source` first. Otherwise a deletion of a source can end in a deadlock.
+The calculation reads costs, rates, setup times and run rates with 15 decimals. A setup time or run rate of 1000000000000 or more is an error.
+
 ## Replace the posting commands
 
 [ops.rs](../crates/wamn-mrp/src/ops.rs) supplies two stand-ins for base catalog commands. Neither writes the inventory transaction history in `inv_trx`.

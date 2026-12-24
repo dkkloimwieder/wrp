@@ -37,12 +37,27 @@ impl Record {
     }
 }
 
+/// Fields that change only costs. Such an edit needs no planning check.
+pub(crate) const COST_FIELDS: &[&str] = &["unit_cost", "labor_rate", "overhead_rate"];
+
 pub(crate) const RECORDS: &[Record] = &[
+    Record {
+        table: "item",
+        key: &["id"],
+        fixed: &[],
+        fields: &["unit_cost"],
+        insert: Insert::Never,
+    },
     Record {
         table: "work_center",
         key: &["id"],
         fixed: &[],
-        fields: &["plan_capacity", "capacity_limit_pct"],
+        fields: &[
+            "plan_capacity",
+            "capacity_limit_pct",
+            "labor_rate",
+            "overhead_rate",
+        ],
         insert: Insert::Never,
     },
     Record {

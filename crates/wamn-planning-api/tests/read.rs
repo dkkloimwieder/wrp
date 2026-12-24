@@ -22,7 +22,7 @@ const CATALOG: &str = "
     operation_requirement item work_center shift_calendar shift_calendar_window
     shift_calendar_exception work_center_shift_calendar vendor customer bom bom_item
     bom_site bom_revision bom_operation bom_operation_line calendar calendar_exception
-    location_calendar vendor_calendar item_planning_policy item_source employee";
+    location_calendar vendor_calendar item_planning_policy item_source item_standard_cost employee";
 const OPERATIONS: &str = "
     purchase_order purchase_order_line purchase_order_line_release sales_order
     sales_order_line sales_order_line_release transfer_order transfer_order_line
