@@ -150,12 +150,12 @@ fn meaning(name: &str) -> &'static str {
         "open_hours" => "Open hours of the stations.",
         "load_pct" => "Setup and run hours in percent of the open hours. Null without open hours.",
         "output_standard_cost" => {
-            "Good units of the completed jobs at the standard cost of the preferred source."
+            "Good units of the completed jobs at the estimated cost of the preferred source."
         }
         "job_cost_at_standard" => {
-            "Cost of the completed jobs with parts at standard cost. Minus output_standard_cost this is the sum of the five differences cause_lot_size to cause_source."
+            "Cost of the completed jobs with parts at estimated cost. Minus output_standard_cost this is the sum of the five differences cause_lot_size to cause_source."
         }
-        "cause_lot_size" => "Difference from lots of another size than the standard lot.",
+        "cause_lot_size" => "Difference from lots of another size than the normal lot size.",
         "cause_run_time" => "Difference from run hours above or below the rate.",
         "cause_material" => "Difference from the quantity of parts used.",
         "cause_scrap" => "Difference from good units above or below the planned yield.",

@@ -554,8 +554,8 @@ fn items_without_cost(
         !standard.preferred.contains_key(&node)
     });
     let texts = (
-        "item in stock or on order has no source and so no standard cost",
-        "items in stock or on order have no source and so no standard cost",
+        "item in stock or on order has no source and so no estimated cost",
+        "items in stock or on order have no source and so no estimated cost",
     );
     let names = missing.map(|node| place(&costs.names, node));
     DataProblem::named(DataProblemCode::StockWithoutCost, names, texts)

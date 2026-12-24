@@ -111,7 +111,7 @@ async fn the_standard_cost_has_no_error_at_both_sites(pool: PgPool) -> Result<()
     let started = std::time::Instant::now();
     let run = call(&pool, "POST", path, br#"{"date":"2026-01-05"}"#).await?;
     eprintln!(
-        "Standard cost of {} items took {:?}",
+        "Estimated cost of {} items took {:?}",
         run["items"],
         started.elapsed()
     );

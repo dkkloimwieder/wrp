@@ -167,8 +167,8 @@ fn causes(row: &ItemTotals) -> [Decimal; 6] {
 fn row_31_the_differences_explain_every_job() {
     let example = example();
     let (cost_a, cost_b) = (example.standard(&example.a), example.standard(&example.b));
-    assert_six(cost_a, "17.010526", "standard cost of A");
-    assert_six(cost_b, "58.900585", "standard cost of B");
+    assert_six(cost_a, "17.010526", "estimated cost of A");
+    assert_six(cost_b, "58.900585", "estimated cost of B");
     // Lot size, run time, material, scrap, source, parts cost, then the five
     // together, all six, job cost with parts at standard, run cost, units at standard.
     let table = [

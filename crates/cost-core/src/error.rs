@@ -212,7 +212,7 @@ impl fmt::Display for CostErrors {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let count = self.faults.len();
         let noun = if count == 1 { "error" } else { "errors" };
-        write!(f, "The standard cost has {count} {noun}.")?;
+        write!(f, "The estimated cost has {count} {noun}.")?;
         for fault in &self.faults {
             write!(f, "\n{}", fault.message)?;
         }

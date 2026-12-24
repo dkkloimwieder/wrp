@@ -163,7 +163,7 @@ impl Error {
     pub(crate) fn costs(faults: Vec<wamn_mrp::CostFault>) -> Self {
         let count = faults.len();
         let noun = if count == 1 { "error" } else { "errors" };
-        let message = format!("The standard cost has {count} {noun}.");
+        let message = format!("The estimated cost has {count} {noun}.");
         Self {
             reason: ErrorType::Costs(faults),
             ..Self::new(StatusCode::UNPROCESSABLE_ENTITY, message)

@@ -11766,7 +11766,7 @@
             "type": "string"
           },
           "standard_cost": {
-            "description": "Standard cost of one unit.",
+            "description": "Estimated cost of one unit.",
             "type": "string"
           },
           "units": {
@@ -14424,7 +14424,7 @@
                     ]
                   },
                   "standard_lot_qty": {
-                    "description": "Units started in a normal lot, as a positive decimal string in base units with up to six fractional places, or null. Only a make source can have a value. Another source_type with a value returns 422. The standard cost divides each setup by it and needs it for a source with setup time. Planning does not read it.",
+                    "description": "Units started in a normal lot, as a positive decimal string in base units with up to six fractional places, or null. Only a make source can have a value. Another source_type with a value returns 422. The estimated cost divides each setup by it and needs it for a source with setup time. Planning does not read it.",
                     "type": [
                       "string",
                       "null"
@@ -14711,7 +14711,7 @@
                     ]
                   },
                   "standard_lot_qty": {
-                    "description": "Units started in a normal lot, as a positive decimal string in base units with up to six fractional places, or null. Only a make source can have a value. Another source_type with a value returns 422. The standard cost divides each setup by it and needs it for a source with setup time. Planning does not read it.",
+                    "description": "Units started in a normal lot, as a positive decimal string in base units with up to six fractional places, or null. Only a make source can have a value. Another source_type with a value returns 422. The estimated cost divides each setup by it and needs it for a source with setup time. Planning does not read it.",
                     "type": [
                       "string",
                       "null"
@@ -14929,7 +14929,7 @@
                     "type": "integer"
                   },
                   "unit_cost": {
-                    "description": "Purchase cost of one base unit as a decimal string of 0 or more and below 1000000000000, or null. The standard cost needs it for every item with an active buy source on the cost date, at any site, even if another source of the item has a better priority. Made and transferred items need none.",
+                    "description": "Purchase cost of one base unit as a decimal string of 0 or more and below 1000000000000, or null. The estimated cost needs it for every item with an active buy source on the cost date, at any site, even if another source of the item has a better priority. Made and transferred items need none.",
                     "type": [
                       "string",
                       "null"
@@ -17946,7 +17946,7 @@
                     "type": "string"
                   },
                   "labor_rate": {
-                    "description": "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The standard cost needs both rates of every work center that an active make source uses.",
+                    "description": "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The estimated cost needs both rates of every work center that an active make source uses.",
                     "type": [
                       "string",
                       "null"
@@ -17961,7 +17961,7 @@
                     "type": "string"
                   },
                   "overhead_rate": {
-                    "description": "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The standard cost needs both rates of every work center that an active make source uses.",
+                    "description": "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The estimated cost needs both rates of every work center that an active make source uses.",
                     "type": [
                       "string",
                       "null"
@@ -18231,7 +18231,7 @@
             "description": "Request failed."
           }
         },
-        "summary": "Calculate and store the standard cost of every item and site."
+        "summary": "Calculate and store the estimated cost of every item and site."
       }
     },
     "/api/demand-forecast.csv": {
@@ -25161,14 +25161,14 @@
                 "additionalProperties": false,
                 "properties": {
                   "labor_rate": {
-                    "description": "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The standard cost needs both rates of every work center that an active make source uses.",
+                    "description": "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The estimated cost needs both rates of every work center that an active make source uses.",
                     "type": [
                       "string",
                       "null"
                     ]
                   },
                   "overhead_rate": {
-                    "description": "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The standard cost needs both rates of every work center that an active make source uses.",
+                    "description": "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The estimated cost needs both rates of every work center that an active make source uses.",
                     "type": [
                       "string",
                       "null"
@@ -25202,14 +25202,14 @@
                   "additionalProperties": false,
                   "properties": {
                     "labor_rate": {
-                      "description": "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The standard cost needs both rates of every work center that an active make source uses.",
+                      "description": "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The estimated cost needs both rates of every work center that an active make source uses.",
                       "type": [
                         "string",
                         "null"
                       ]
                     },
                     "overhead_rate": {
-                      "description": "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The standard cost needs both rates of every work center that an active make source uses.",
+                      "description": "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The estimated cost needs both rates of every work center that an active make source uses.",
                       "type": [
                         "string",
                         "null"
@@ -26274,7 +26274,7 @@
                                   },
                                   "cause_lot_size": {
                                     "$ref": "#/components/schemas/SimulationStatistic",
-                                    "description": "Difference from lots of another size than the standard lot. A decimal number, in money in the one currency of the catalog."
+                                    "description": "Difference from lots of another size than the normal lot size. A decimal number, in money in the one currency of the catalog."
                                   },
                                   "cause_material": {
                                     "$ref": "#/components/schemas/SimulationStatistic",
@@ -26306,7 +26306,7 @@
                                   },
                                   "job_cost_at_standard": {
                                     "$ref": "#/components/schemas/SimulationStatistic",
-                                    "description": "Cost of the completed jobs with parts at standard cost. Minus output_standard_cost this is the sum of the five differences cause_lot_size to cause_source. A decimal number, in money in the one currency of the catalog."
+                                    "description": "Cost of the completed jobs with parts at estimated cost. Minus output_standard_cost this is the sum of the five differences cause_lot_size to cause_source. A decimal number, in money in the one currency of the catalog."
                                   },
                                   "lines_due": {
                                     "$ref": "#/components/schemas/SimulationStatistic",
@@ -26338,7 +26338,7 @@
                                   },
                                   "output_standard_cost": {
                                     "$ref": "#/components/schemas/SimulationStatistic",
-                                    "description": "Good units of the completed jobs at the standard cost of the preferred source. A decimal number, in money in the one currency of the catalog."
+                                    "description": "Good units of the completed jobs at the estimated cost of the preferred source. A decimal number, in money in the one currency of the catalog."
                                   },
                                   "processing_value_avg": {
                                     "$ref": "#/components/schemas/SimulationStatistic",

@@ -272,7 +272,7 @@ pub(super) async fn merge(
                 if let Some(reason) = yield_reason {
                     format!("The yield {reason}.")
                 } else if c == LOT_TYPE_CHECK {
-                    "Only a make source can have a standard lot.".into()
+                    "Only a make source can have a normal lot size.".into()
                 } else {
                     format!("Constraint {c} failed.")
                 }

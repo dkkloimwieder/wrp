@@ -761,7 +761,7 @@ async fn standard_cost_prints_all_errors_or_the_number_of_items(pool: PgPool) ->
     success(&pool, SEED)?;
     let args = ["standard-cost", "--date", "2026-02-02"];
     let errors = failure(&pool, &args)?;
-    assert!(errors.contains("The standard cost has "), "{errors}");
+    assert!(errors.contains("The estimated cost has "), "{errors}");
     for field in ["unit_cost", "labor_rate", "run_rate"] {
         assert!(errors.contains(field), "missing {field} in {errors}");
     }
@@ -780,7 +780,7 @@ async fn standard_cost_prints_all_errors_or_the_number_of_items(pool: PgPool) ->
     let count: i64 = sqlx::query_scalar(rows).fetch_one(&pool).await?;
     assert!(count > 0);
     assert!(
-        output.starts_with(&format!("Standard cost for 2026-02-02  items {count}  ")),
+        output.starts_with(&format!("Estimated cost for 2026-02-02  items {count}  ")),
         "{output}"
     );
     Ok(())

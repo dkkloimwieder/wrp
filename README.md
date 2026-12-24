@@ -759,6 +759,7 @@ HTTP 409 refuses a deletion and names the tables whose rows refer to the record.
 ### Calculate the standard cost
 
 The standard cost is the expected cost of one base unit of an item at a site.
+Messages and the planning UI call it the estimated cost. They call `standard_lot_qty` the normal lot size.
 It has three values: material, labor and overhead. All amounts use one currency.
 Enter these inputs through the import or the [record edits](#edit-one-catalog-record).
 

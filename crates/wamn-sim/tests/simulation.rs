@@ -352,7 +352,7 @@ async fn the_start_check_names_invalid_catalog_data(pool: PgPool) -> TestResult 
     assert_eq!(counts(&error), [(DataProblemCode::StockWithoutCost, 1)]);
     assert_eq!(
         error.data_problems()[0].message,
-        "1 item in stock or on order has no source and so no standard cost: test-odd at test-site."
+        "1 item in stock or on order has no source and so no estimated cost: test-odd at test-site."
     );
     Ok(())
 }

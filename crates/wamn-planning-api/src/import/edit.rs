@@ -338,7 +338,7 @@ async fn write_error(
         "planning_method, pool_isolated" => "rop cannot isolate pools",
         "reorder_point_qty, max_stock_qty" => "maximum stock must exceed the reorder point",
         "standard_lot_qty" => "must be positive",
-        "source_type, standard_lot_qty" => "only a make source can have a standard lot",
+        "source_type, standard_lot_qty" => "only a make source can have a normal lot size",
         "min_order_qty, max_order_qty" => "the maximum must be positive and at least the minimum",
         "effective_at, expiration_at" => "expiration cannot precede the effective date",
         _ if fields.contains("source_type") => {

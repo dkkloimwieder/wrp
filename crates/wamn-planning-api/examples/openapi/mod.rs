@@ -133,7 +133,7 @@ fn notes(table: &str) -> &'static [(&'static str, &'static str)] {
                 "units",
                 "Good units made, bought and transferred, over all trials.",
             ),
-            ("standard_cost", "Standard cost of one unit."),
+            ("standard_cost", "Estimated cost of one unit."),
             (
                 "run_cost",
                 "Cost of one unit in the simulation. Null if units is 0.",

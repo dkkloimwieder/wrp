@@ -402,7 +402,7 @@ fn the_text_starts_with_the_number_of_errors() {
     let (snapshot, input) = c.finish();
     let text = standard_costs(&snapshot, &input).map_or_else(|e| e.to_string(), |_| String::new());
     let mut lines = text.lines();
-    assert_eq!(lines.next(), Some("The standard cost has 2 errors."));
+    assert_eq!(lines.next(), Some("The estimated cost has 2 errors."));
     assert!(lines.next().is_some_and(|l| l.contains("labor_rate")));
     assert!(lines.next().is_some_and(|l| l.contains("unit_cost")));
 }

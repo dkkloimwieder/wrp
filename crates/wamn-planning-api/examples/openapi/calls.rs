@@ -712,9 +712,9 @@ fn catalog_edits(paths: &mut Value, schemas: &Value, types: &TableColumns) {
     }
 }
 
-const UNIT_COST: &str = "Purchase cost of one base unit as a decimal string of 0 or more and below 1000000000000, or null. The standard cost needs it for every item with an active buy source on the cost date, at any site, even if another source of the item has a better priority. Made and transferred items need none.";
-const HOURLY_RATE: &str = "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The standard cost needs both rates of every work center that an active make source uses.";
-const STANDARD_LOT: &str = "Units started in a normal lot, as a positive decimal string in base units with up to six fractional places, or null. Only a make source can have a value. Another source_type with a value returns 422. The standard cost divides each setup by it and needs it for a source with setup time. Planning does not read it.";
+const UNIT_COST: &str = "Purchase cost of one base unit as a decimal string of 0 or more and below 1000000000000, or null. The estimated cost needs it for every item with an active buy source on the cost date, at any site, even if another source of the item has a better priority. Made and transferred items need none.";
+const HOURLY_RATE: &str = "Cost of one hour of station time as a decimal string of 0 or more and below 1000000000000, or null. Setup hours and run hours both use it. The estimated cost needs both rates of every work center that an active make source uses.";
+const STANDARD_LOT: &str = "Units started in a normal lot, as a positive decimal string in base units with up to six fractional places, or null. Only a make source can have a value. Another source_type with a value returns 422. The estimated cost divides each setup by it and needs it for a source with setup time. Planning does not read it.";
 
 fn record_rule(table: &str, field: &str) -> Value {
     match (table, field) {
@@ -951,7 +951,7 @@ fn costs(paths: &mut Value, schemas: &mut Value) {
     }
     let date = json!({"type":["string","null"],"format":"date","description":"Selects the active sources and BOM revisions. Defaults to today in the planning time zone."});
     let mut run = write(
-        "Calculate and store the standard cost of every item and site.",
+        "Calculate and store the estimated cost of every item and site.",
         object(json!({"date":date}), &[]),
         complete(json!({
             "date":{"type":"string","format":"date"},

@@ -227,7 +227,7 @@ async fn main() -> Result<()> {
         Command::StandardCost { date } => {
             let result = wamn_mrp::calculate_standard_costs(&pool, date).await?;
             println!(
-                "Standard cost for {}  items {}  calculated {}",
+                "Estimated cost for {}  items {}  calculated {}",
                 result.cost_date,
                 result.items,
                 result

@@ -432,14 +432,14 @@ impl CostBasis {
             .copied()
             .ok_or_else(|| {
                 let item = text(&node.item_id, &node.site_location_id);
-                error::invalid_start(format!("{item} has no standard cost"))
+                error::invalid_start(format!("{item} has no estimated cost"))
             })
     }
 
     pub(crate) fn source(&self, id: &ExtKey) -> Result<&SourceBasis, SimError> {
         self.sources
             .get(id)
-            .ok_or_else(|| error::invalid_plan(format!("source {} has no standard cost", id.0)))
+            .ok_or_else(|| error::invalid_plan(format!("source {} has no estimated cost", id.0)))
     }
 
     /// Returns the cost and the route of a make source.

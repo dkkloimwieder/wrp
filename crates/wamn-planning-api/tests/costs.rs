@@ -63,7 +63,7 @@ async fn every_cost_input_can_be_edited_and_the_result_is_a_table(pool: PgPool) 
     assert_eq!(error["errors_total"], json!(errors.len()));
     assert_eq!(
         error["message"],
-        format!("The standard cost has {} errors.", errors.len())
+        format!("The estimated cost has {} errors.", errors.len())
     );
 
     // Repair each error with the ids in the answer.
@@ -211,7 +211,7 @@ async fn a_long_error_list_is_cut_at_500(pool: PgPool) -> Result<()> {
     assert!(total > 501, "{total}");
     assert_eq!(
         error["message"],
-        format!("The standard cost has {total} errors.")
+        format!("The estimated cost has {total} errors.")
     );
     Ok(())
 }
@@ -401,7 +401,7 @@ async fn import_names_the_standard_lot_of_a_buy_or_transfer_source(pool: PgPool)
         if source["source_type"] != "make" {
             expected.push(json!({
                 "table":"item_source","row":row,"field":"standard_lot_qty",
-                "message":"Only a make source can have a standard lot."
+                "message":"Only a make source can have a normal lot size."
             }));
         }
     }

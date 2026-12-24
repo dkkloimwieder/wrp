@@ -32,7 +32,7 @@ const GROUPS: &[Group] = &[
         ],
     ),
     (
-        "Average value at standard cost",
+        "Average value at estimated cost",
         &[
             ("stock_value_avg", "stock"),
             ("purchased_value_avg", "purchased"),
@@ -44,7 +44,7 @@ const GROUPS: &[Group] = &[
         ],
     ),
     (
-        "Highest value at standard cost",
+        "Highest value at estimated cost",
         &[
             ("stock_value_max", "stock"),
             ("purchased_value_max", "purchased"),
