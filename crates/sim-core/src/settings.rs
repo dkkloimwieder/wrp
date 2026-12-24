@@ -1,7 +1,8 @@
 //! Settings of a simulation run and of its planning policies.
 //!
 //! The settings come from a JSON file. Unknown fields are errors, so a
-//! misspelled name cannot change a run silently.
+//! misspelled name cannot change a run silently. Decimal values are text, as in
+//! the Planning API.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -75,7 +76,11 @@ pub struct Policy {
     /// Usable percent of the open hours. A limit on the work center wins.
     ///
     /// Absent means the system setting.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "rust_decimal::serde::str_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub capacity_limit_pct: Option<Decimal>,
     /// Days between the planned end of a lot and its need. Absent means the system setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -228,6 +233,7 @@ pub struct Events {
 #[serde(deny_unknown_fields)]
 pub struct StationStopEvents {
     /// Mean open hours from one repair to the next stop.
+    #[serde(with = "rust_decimal::serde::str")]
     pub mean_open_hours: Decimal,
     /// Elapsed hours of a repair.
     pub repair_hours: EventRange,
@@ -238,6 +244,7 @@ pub struct StationStopEvents {
 #[serde(deny_unknown_fields)]
 pub struct LateEvents {
     /// Percent of the orders that are late.
+    #[serde(with = "rust_decimal::serde::str")]
     pub percent: Decimal,
     /// Calendar days late, rounded to whole days and at least one.
     pub days: EventRange,
@@ -248,10 +255,13 @@ pub struct LateEvents {
 #[serde(deny_unknown_fields)]
 pub struct EventRange {
     /// Lowest value.
+    #[serde(with = "rust_decimal::serde::str")]
     pub low: Decimal,
     /// Most frequent value.
+    #[serde(with = "rust_decimal::serde::str")]
     pub likely: Decimal,
     /// Highest value.
+    #[serde(with = "rust_decimal::serde::str")]
     pub high: Decimal,
 }
 

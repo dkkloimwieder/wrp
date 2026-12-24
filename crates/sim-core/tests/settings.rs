@@ -53,15 +53,15 @@ fn json_of_the_order_is_read_with_its_defaults() -> serde_json::Result<()> {
             "policies": [
                 {"name": "base", "combine_days": 7},
                 {"name": "other", "replan_days": 7, "display_horizon_days": 200,
-                 "combine_days": "item", "plan_capacity": true, "capacity_limit_pct": 85.5,
+                 "combine_days": "item", "plan_capacity": true, "capacity_limit_pct": "85.5",
                  "capacity_buffer_days": 2, "max_days_early": -1, "material_scope": "order",
                  "priority_policy": "critical_ratio", "forecast_scenario": "high"}
             ],
             "events": {
-                "station_stops": {"mean_open_hours": 200, "repair_hours": {"low": 1, "likely": 4, "high": 24}},
-                "run_time_factor": {"low": 0.90, "likely": 1, "high": "1.25"},
-                "late_purchases": {"percent": 20, "days": {"low": 1, "likely": 3, "high": 15}},
-                "assembly_scrap_pct": {"low": 0, "likely": 2, "high": 13}
+                "station_stops": {"mean_open_hours": "200", "repair_hours": {"low": "1", "likely": "4", "high": "24"}},
+                "run_time_factor": {"low": "0.90", "likely": "1", "high": "1.25"},
+                "late_purchases": {"percent": "20", "days": {"low": "1", "likely": "3", "high": "15"}},
+                "assembly_scrap_pct": {"low": "0", "likely": "2", "high": "13"}
             }
         }"#,
     )?;
@@ -99,6 +99,9 @@ fn unknown_names_and_values_are_errors() {
     };
     assert!(read(r#""combine_days": 0"#).is_ok());
     for policy in [
+        // A decimal is text, because serde_json reads a JSON number in two ways.
+        r#""capacity_limit_pct": 85.5"#,
+        r#""capacity_limit_pct": 85"#,
         r#""combine_day": 1"#,
         r#""combine_days": "items""#,
         r#""combine_days": -1"#,
