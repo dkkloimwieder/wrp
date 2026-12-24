@@ -19,8 +19,9 @@ use sim_core::calendar::SimClock;
 use sim_core::charts::{Charts, SiteDayValues};
 use sim_core::fixture::{DAY_S, purchase, sale};
 use sim_core::ids::{PurchaseId, SupplyKey};
+use sim_core::input::Case;
 use sim_core::ledger::{ItemSums, ItemTotals, Ledger, TrialResult};
-use sim_core::result::{PolicyTrials, SimulationResult, validate};
+use sim_core::result::{CaseTrials, SimulationResult, validate};
 use sim_core::world::{OpenSale, Opening, World};
 
 struct Example {
@@ -141,7 +142,7 @@ impl Example {
 
     fn standard(&self, item: &PoolNodeKey) -> Decimal {
         let trial = self.jobs(4);
-        let rows = trial.items.costs(&self.basis, 1);
+        let rows = trial.items.costs(&self.basis, Case::default());
         let row = rows.into_iter().find(|row| row.item_id == item.item_id);
         row.map(|row| row.standard_cost).unwrap_or_default()
     }
@@ -253,12 +254,14 @@ fn row_31_the_differences_explain_every_job() {
 fn row_31_the_plant_total_leaves_out_the_cost_of_lower_levels() {
     let example = example();
     let trial = example.jobs(4);
-    let item_costs = trial.items.costs(&example.basis, 1);
+    let item_costs = trial.items.costs(&example.basis, Case::default());
     let v = trial.values;
     let result = SimulationResult {
-        policies: vec![PolicyTrials {
-            name: "base".into(),
-            trials: vec![v.clone()],
+        cases: vec![CaseTrials {
+            case: Case::default(),
+            policy: "base".into(),
+            condition: "stored data".into(),
+            outcome: Ok(vec![v.clone()]),
         }],
         item_costs,
         charts: Charts::default(),
@@ -405,7 +408,7 @@ fn row_40_a_lot_without_good_units_is_a_loss() {
     // The scrap contains the planned good units of this job, so its cost must count.
     assert_near(causes(&row).iter().sum(), d("88.64"), "all six");
 
-    let costs = trial.items.costs(&example.basis, 1);
+    let costs = trial.items.costs(&example.basis, Case::default());
     assert_eq!(costs.len(), 1);
     assert_eq!((costs[0].units, costs[0].run_cost), (Decimal::ZERO, None));
 
@@ -414,9 +417,16 @@ fn row_40_a_lot_without_good_units_is_a_loss() {
     for items in [trial.items, example.jobs(1).items] {
         assert!(sums.add(&items).is_ok());
     }
-    let costs = sums.costs(&example.basis, 3);
+    let costs = sums.costs(
+        &example.basis,
+        Case {
+            policy: 2,
+            condition: 1,
+        },
+    );
     assert_eq!(costs.len(), 1);
-    assert_eq!((costs[0].policy_number, costs[0].units), (3, d("18")));
+    let numbers = (costs[0].policy_number, costs[0].condition_number);
+    assert_eq!((numbers, costs[0].units), ((3, 2), d("18")));
     // (296 + 88.64) / 18
     assert_eq!(costs[0].run_cost, Some(d("21.368889")));
 }
@@ -742,7 +752,7 @@ proptest! {
             }
         }
         let trial = factory.finish(&example.clock);
-        let costs = trial.items.costs(&example.basis, 1);
+        let costs = trial.items.costs(&example.basis, Case::default());
         for cost in costs {
             let node = sim_core::fixture::node(&cost.item_id.0, &cost.site_location_id.0);
             let row = totals_of(&trial, &example.basis, &node);

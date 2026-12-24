@@ -14,6 +14,7 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sim_core::result::{TrialValues, WorkCenterHours};
+use sim_core::settings::STORED_DATA;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -21,7 +22,7 @@ pub use read::{
     AnswerDimension, AnswerMetric, Cell, FailedCase, KeyValue, Member, MetricAnswer, MetricRow,
 };
 
-use crate::store::{READ_ONLY, STORED_DATA, record};
+use crate::store::{READ_ONLY, record};
 use crate::{Error, RunStatus};
 
 /// Most metrics of one request.

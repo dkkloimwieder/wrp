@@ -1,5 +1,7 @@
 //! The planner of a policy, with the real MRP and the real scheduler.
 
+use std::collections::BTreeMap;
+
 use chrono::NaiveDate;
 use mrp_core::{CompactPlanningResult, PlanningSnapshot, plan_compact};
 use rust_decimal::Decimal;
@@ -72,12 +74,15 @@ pub struct PolicyPlanner<'a, W> {
 impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
     /// Prepares the planner for a trial that starts with the opening of the inputs.
     ///
+    /// `horizons` has the calculation horizon of each planning day.
+    ///
     /// # Errors
     ///
     /// Returns invalid start data if the routes do not contain every BOM line.
     pub fn new(
         factory: &'a FactoryData,
         inputs: &'a PlanningInputs,
+        horizons: &'a BTreeMap<NaiveDate, NaiveDate>,
         policy: &'a Policy,
         watch: W,
     ) -> Result<Self, SimError> {
@@ -85,7 +90,7 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
             factory,
             policy,
             shop: Shop::new(factory, inputs)?,
-            input: PlanInput::new(factory, inputs, policy)?,
+            input: PlanInput::new(factory, inputs, horizons, policy)?,
             watch,
         })
     }

@@ -200,7 +200,7 @@ async fn every_wrong_setting_is_named_by_its_field(pool: PgPool) -> TestResult {
             {"name": "base", "forecast_scenario": ""},
             {"name": "base", "capacity_limit_pct": 80}
         ],
-        "events": {"late_purchases": {"percent": "20", "days": {"low": "4", "likely": "3", "high": "15"}}}
+        "event_variants": {"late_purchases": [{"percent": "20", "days": {"low": "4", "high": "3"}}]}
     });
     let error = call(&pool, "POST", RUN, &wrong, 422).await?;
     assert_eq!(error["code"], "invalid_data");
@@ -224,8 +224,18 @@ async fn every_wrong_setting_is_named_by_its_field(pool: PgPool) -> TestResult {
             "trials",
             "policies[0].forecast_scenario",
             "policies[1].name",
-            "events.late_purchases.days",
+            "event_variants.late_purchases[0].days",
         ]
+    );
+    let mut mode = settings();
+    mode["policies"][0]["item_settings"] = json!({"safety_stock_days": {"percent": "5"}});
+    let error = call(&pool, "POST", RUN, &mode, 422).await?;
+    assert_eq!(
+        error["errors"][0],
+        json!({
+            "code": "unsupported_mode", "message": "supports only set",
+            "field": "policies[0].item_settings.safety_stock_days.percent"
+        })
     );
     let mut unknown = settings();
     unknown["policies"][1]["forecast_scenario"] = json!("high");
@@ -321,8 +331,8 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
     // Each trial has one open line. The first trial used 20 extra days. The second policy
     // has the values of a run from before the extra days.
     let mut found = result(keys);
-    found.policies[0].trials[0].extra_days = Some(20);
-    for trial in &mut found.policies[1].trials {
+    found.cases[0].outcome.as_mut().unwrap()[0].extra_days = Some(20);
+    for trial in found.cases[1].outcome.as_mut().unwrap() {
         trial.extra_days = None;
     }
     run.finish(&found, done).await?;
@@ -421,8 +431,8 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
 async fn one_trial_gives_single_values_and_a_failure_gives_its_message(pool: PgPool) -> TestResult {
     let keys = keys(&pool).await?;
     let mut single = result(keys);
-    for policy in &mut single.policies {
-        policy.trials.truncate(1);
+    for case in &mut single.cases {
+        case.outcome.as_mut().expect("values").truncate(1);
     }
     let mut new = new_run();
     new.trials_total = 2;

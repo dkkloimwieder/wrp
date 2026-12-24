@@ -5,8 +5,11 @@
 //! same operation gets the same value. Two policies get the same value too.
 //!
 //! The functions take validated numbers. If an event is off, do not call its function. A
-//! factor of 1 is not the same as "off", because "off" uses the planned quantity with its
-//! allowance.
+//! change of 0 percent is not the same as "off", because "off" uses the planned quantity with
+//! its allowance.
+//!
+//! The [Distribution] of a range decides which of its values are common. Two ranges with the
+//! same distribution give the same place inside the range for the same key.
 //!
 //! Settings have at most six decimal places. All calculations use whole millionths, so the
 //! result is exact and the same on every machine. No floating point is used.
@@ -18,12 +21,16 @@ use std::fmt;
 
 use rust_decimal::Decimal;
 
-use crate::random::{EventType, Trial, draw};
+use crate::random::{Distribution, EventType, Generator, Trial, draw};
 
 /// Millionths in one unit.
 const MICROS: u64 = 1_000_000;
 /// Decimal places of a setting, a factor and a stock quantity.
 const PLACES: u32 = 6;
+/// Decimal places of a percent change. Its factor is then exact in millionths.
+const CHANGE_PLACES: u32 = 4;
+/// The highest percent change.
+const MAX_CHANGE: u32 = 1_000;
 /// The largest value of a range. It stays below `random::MAX_VALUE` in millionths.
 const MAX_SETTING: u32 = 100_000;
 /// Millionths in 100 percent.
@@ -44,14 +51,10 @@ enum ErrorType {
         low: Decimal,
         high: Decimal,
     },
-    #[error("{0} has more than six decimal places")]
-    TooPrecise(Decimal),
-    #[error("{low} / {likely} / {high} is not in the order low, likely, high")]
-    OutOfOrder {
-        low: Decimal,
-        likely: Decimal,
-        high: Decimal,
-    },
+    #[error("{0} has more than {1} decimal places")]
+    TooPrecise(Decimal, u32),
+    #[error("{low} is above {high}")]
+    OutOfOrder { low: Decimal, high: Decimal },
 }
 
 impl EventError {
@@ -61,10 +64,10 @@ impl EventError {
         matches!(self.error_type, ErrorType::OutOfBounds { .. })
     }
 
-    /// Returns true if a value has more than six decimal places.
+    /// Returns true if a value has too many decimal places.
     #[must_use]
     pub fn is_too_precise(&self) -> bool {
-        matches!(self.error_type, ErrorType::TooPrecise(_))
+        matches!(self.error_type, ErrorType::TooPrecise(..))
     }
 
     /// Returns true if the values of a range are not in ascending order.
@@ -103,48 +106,102 @@ fn micros(value: Decimal, low: Decimal, high: Decimal) -> Result<u64, EventError
     }
     let exact = value.normalize();
     if exact.scale() > PLACES {
-        return Err(ErrorType::TooPrecise(value).into());
+        return Err(ErrorType::TooPrecise(value, PLACES).into());
     }
     let mantissa = u64::try_from(exact.mantissa()).map_err(|_| out_of_bounds)?;
     Ok(mantissa * 10_u64.pow(PLACES - exact.scale()))
 }
 
-/// A range with a triangular distribution. Its values are from 0 to 100,000.
+/// A range with a distribution. Its values are from 0 to 100,000.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Range {
     low: u64,
-    likely: u64,
     high: u64,
+    distribution: Distribution,
 }
 
 impl Range {
-    /// Checks the three values of a range. They can be equal.
+    /// Checks both ends of a range. They can be equal.
     ///
     /// # Errors
     ///
-    /// Returns [EventError] if the values are not in ascending order, are outside 0 to
-    /// 100,000 or have more than six decimal places.
-    pub fn new(low: Decimal, likely: Decimal, high: Decimal) -> Result<Self, EventError> {
-        Self::up_to(MAX_SETTING.into(), low, likely, high)
+    /// Returns [EventError] if `low` is above `high`, or if a value is outside 0 to
+    /// 100,000 or has more than six decimal places.
+    pub fn new(
+        low: Decimal,
+        high: Decimal,
+        distribution: Distribution,
+    ) -> Result<Self, EventError> {
+        Self::up_to(MAX_SETTING.into(), low, high, distribution)
     }
 
     fn up_to(
         limit: Decimal,
         low: Decimal,
-        likely: Decimal,
         high: Decimal,
+        distribution: Distribution,
     ) -> Result<Self, EventError> {
         let limited = |value| micros(value, Decimal::ZERO, limit);
         let range = Self {
             low: limited(low)?,
-            likely: limited(likely)?,
             high: limited(high)?,
+            distribution,
         };
-        if low > likely || likely > high {
-            return Err(ErrorType::OutOfOrder { low, likely, high }.into());
-        }
+        in_order(low, high)?;
         Ok(range)
     }
+
+    fn draw(self, generator: &mut Generator) -> u64 {
+        generator.ranged(self.distribution, self.low, self.high)
+    }
+}
+
+fn in_order(low: Decimal, high: Decimal) -> Result<(), EventError> {
+    if low > high {
+        return Err(ErrorType::OutOfOrder { low, high }.into());
+    }
+    Ok(())
+}
+
+/// A range of percent changes from -100 to 1,000. The change 0 keeps the planned value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangeRange(Range);
+
+impl ChangeRange {
+    /// Checks both ends of a range. They can be equal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [EventError] if `low` is above `high`, or if a value is outside -100 to
+    /// 1,000 or has more than four decimal places.
+    pub fn new(
+        low: Decimal,
+        high: Decimal,
+        distribution: Distribution,
+    ) -> Result<Self, EventError> {
+        let range = Range {
+            low: factor_micros(low)?,
+            high: factor_micros(high)?,
+            distribution,
+        };
+        in_order(low, high)?;
+        Ok(Self(range))
+    }
+}
+
+/// Converts a percent change to its factor in millionths.
+fn factor_micros(change: Decimal) -> Result<u64, EventError> {
+    let (low, high) = (-Decimal::ONE_HUNDRED, Decimal::from(MAX_CHANGE));
+    if change < low || change > high {
+        let value = change;
+        return Err(ErrorType::OutOfBounds { value, low, high }.into());
+    }
+    if change.normalize().scale() > CHANGE_PLACES {
+        return Err(ErrorType::TooPrecise(change, CHANGE_PLACES).into());
+    }
+    // Four places of a percent are six places of the factor, so this is exact.
+    let percent = micros(change - low, Decimal::ZERO, high - low)?;
+    Ok(percent / 100)
 }
 
 /// A range of percentages from 0 to 100.
@@ -152,14 +209,18 @@ impl Range {
 pub struct PercentRange(Range);
 
 impl PercentRange {
-    /// Checks the three percentages of a range. They can be equal.
+    /// Checks both ends of a range. They can be equal.
     ///
     /// # Errors
     ///
-    /// Returns [EventError] if the values are not in ascending order, are outside 0 to 100 or
-    /// have more than six decimal places.
-    pub fn new(low: Decimal, likely: Decimal, high: Decimal) -> Result<Self, EventError> {
-        Range::up_to(Decimal::ONE_HUNDRED, low, likely, high).map(Self)
+    /// Returns [EventError] if `low` is above `high`, or if a value is outside 0 to 100 or
+    /// has more than six decimal places.
+    pub fn new(
+        low: Decimal,
+        high: Decimal,
+        distribution: Distribution,
+    ) -> Result<Self, EventError> {
+        Range::up_to(Decimal::ONE_HUNDRED, low, high, distribution).map(Self)
     }
 }
 
@@ -258,8 +319,7 @@ pub fn station_stop(trial: Trial, station: &str, number: u32, stops: StationStop
     let mut generator = draw(trial, EventType::StationStop, &[station], number, 0);
     // Always draw in this order. The open time must not change with the repair setting.
     let open = generator.exponential(stops.mean_open.0);
-    let Range { low, likely, high } = stops.repair;
-    let repair = generator.triangular(low, likely, high);
+    let repair = stops.repair.draw(&mut generator);
     let seconds = |hours: u64| round_micros(hours * 3600).max(1);
     StationStop {
         open_s: seconds(open),
@@ -291,12 +351,12 @@ fn days_late(trial: Trial, event: EventType, texts: &[&str], number: u32, late: 
     if !generator.chance(late.percent.0, ALL_MICROS) {
         return 0;
     }
-    let Range { low, likely, high } = late.days;
-    let days = round_micros(generator.triangular(low, likely, high)).max(1);
-    let Ok(days) = u32::try_from(days) else {
-        unreachable!("a range ends at {MAX_SETTING} days");
-    };
-    days
+    let Range {
+        low,
+        high,
+        distribution,
+    } = late.days;
+    generator.whole_days(distribution, low, high)
 }
 
 /// A random factor with six decimal places.
@@ -358,7 +418,7 @@ fn rounded_product(quantity: Decimal, factor: u64, divisor: Decimal) -> Option<D
 ///
 /// `operation` is the operation number from the BOM.
 #[must_use]
-pub fn setup_factor(trial: Trial, job: OrderKey<'_>, operation: i32, range: Range) -> Factor {
+pub fn setup_factor(trial: Trial, job: OrderKey<'_>, operation: i32, range: ChangeRange) -> Factor {
     let texts = [job.item, job.site];
     factor(
         trial,
@@ -374,7 +434,7 @@ pub fn setup_factor(trial: Trial, job: OrderKey<'_>, operation: i32, range: Rang
 ///
 /// `operation` is the operation number from the BOM.
 #[must_use]
-pub fn run_factor(trial: Trial, job: OrderKey<'_>, operation: i32, range: Range) -> Factor {
+pub fn run_factor(trial: Trial, job: OrderKey<'_>, operation: i32, range: ChangeRange) -> Factor {
     let texts = [job.item, job.site];
     factor(
         trial,
@@ -391,7 +451,12 @@ pub fn run_factor(trial: Trial, job: OrderKey<'_>, operation: i32, range: Range)
 /// `path` has the durable key of each BOM line from the job to the part. It has more than one
 /// key if the part is below a phantom. If a durable key is empty, use the ID of the BOM line.
 #[must_use]
-pub fn part_use_factor(trial: Trial, job: OrderKey<'_>, path: &[&str], range: Range) -> Factor {
+pub fn part_use_factor(
+    trial: Trial,
+    job: OrderKey<'_>,
+    path: &[&str],
+    range: ChangeRange,
+) -> Factor {
     let texts = [&[job.item, job.site], path].concat();
     factor(trial, EventType::PartUse, &texts, job.number, 0, range)
 }
@@ -402,9 +467,10 @@ fn factor(
     texts: &[&str],
     number: u32,
     part: i32,
-    Range { low, likely, high }: Range,
+    range: ChangeRange,
 ) -> Factor {
-    Factor(draw(trial, event, texts, number, part).triangular(low, likely, high))
+    let mut generator = draw(trial, event, texts, number, part);
+    Factor(range.0.draw(&mut generator))
 }
 
 /// Returns the scrapped units of a lot.
@@ -422,8 +488,7 @@ pub fn scrapped_units(
 ) -> Option<Decimal> {
     let texts = [job.item, job.site];
     let mut generator = draw(trial, EventType::Scrap, &texts, job.number, 0);
-    let Range { low, likely, high } = percent.0;
-    let percent = generator.triangular(low, likely, high);
+    let percent = percent.0.draw(&mut generator);
     let started = started.normalize();
     if started.scale() > 0 {
         let scrapped = rounded_product(started, percent, Decimal::ONE_HUNDRED)?;

@@ -15,7 +15,8 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use sim_core::report::{ExtraDays, PolicyReport, Statistic, report};
+use sim_core::input::Case;
+use sim_core::report::{CaseReport, CaseStatistics, ExtraDays, Statistic, report};
 use sqlx::PgPool;
 use uuid::Uuid;
 use wamn_sim::{ListOptions, MAX_DELETED_RUNS, RunRecord, RunSort, RunStatus};
@@ -44,9 +45,7 @@ impl From<wamn_sim::Error> for Error {
             let faults = error.setting_faults();
             let errors = faults
                 .iter()
-                .map(|fault| {
-                    json!({"code":"invalid_setting","field":fault.field,"message":fault.message})
-                })
+                .map(|fault| json!({"code":fault.code,"field":fault.field,"message":fault.message}))
                 .collect();
             refused("The settings have", faults.len(), "error", errors)
         } else if error.is_unsupported_data() {
@@ -312,7 +311,7 @@ fn summary(record: &RunRecord) -> Map<String, Value> {
     .collect()
 }
 
-type Reports = Arc<Vec<PolicyReport>>;
+type Reports = Arc<Vec<CaseReport>>;
 
 /// Reports of completed runs. Their results never change, so the trials are read once.
 #[derive(Clone, Default, Debug)]
@@ -349,7 +348,7 @@ pub(crate) async fn detail(
         Some(reports) => reports,
         None => {
             let stored = wamn_sim::read_run(&pool, id).await?;
-            let reports = Arc::new(report(&stored.policies.unwrap_or_default()));
+            let reports = Arc::new(report(&stored.results.unwrap_or_default()));
             completed.keep(id, Arc::clone(&reports));
             reports
         }
@@ -383,7 +382,7 @@ async fn work_centers(pool: &PgPool) -> sqlx::Result<BTreeMap<String, WorkCenter
 
 fn answer(
     record: &RunRecord,
-    reports: Option<&[PolicyReport]>,
+    reports: Option<&[CaseReport]>,
     centers: &BTreeMap<String, WorkCenter>,
 ) -> Value {
     let settings = record.start_settings();
@@ -398,7 +397,13 @@ fn answer(
             if let Some(fields) = own.as_object_mut() {
                 fields.remove("name");
             }
-            let result = reports.and_then(|reports| reports.get(index));
+            // Every stored run has one condition.
+            let case = Case {
+                policy: index,
+                condition: 0,
+            };
+            let report = reports.into_iter().flatten().find(|row| row.case == case);
+            let result = report.and_then(|report| report.outcome.as_ref().ok());
             json!({
                 "number":index + 1, "name":name, "settings":own, "changes":changes,
                 "values":result.map(|result| statistics(&result.values)),
@@ -450,9 +455,8 @@ fn statistic(statistic: &Statistic) -> Value {
     }
 }
 
-fn hours(policy: &PolicyReport, centers: &BTreeMap<String, WorkCenter>) -> Vec<Value> {
-    policy
-        .work_centers
+fn hours(case: &CaseStatistics, centers: &BTreeMap<String, WorkCenter>) -> Vec<Value> {
+    case.work_centers
         .iter()
         .map(|hours| {
             // Someone can delete a work center after the run.

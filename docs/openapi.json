@@ -2253,9 +2253,13 @@
         "additionalProperties": false,
         "properties": {
           "code": {
-            "description": "invalid_setting for a wrong setting. Every other code names data that a simulation cannot start with.",
+            "description": "The first five codes name a wrong setting: invalid_setting for a wrong type, value or name, unsupported_mode, conflicting_settings, missing_event and too_many_cases. Every other code names data that a simulation cannot start with.",
             "enum": [
               "invalid_setting",
+              "unsupported_mode",
+              "conflicting_settings",
+              "missing_event",
+              "too_many_cases",
               "open_work_orders",
               "firm_planned_orders",
               "open_transfer_orders",
@@ -2267,16 +2271,16 @@
             "type": "string"
           },
           "count": {
-            "description": "Number of rows with this data. Absent for invalid_setting.",
+            "description": "Number of rows with this data. Absent for a wrong setting.",
             "minimum": 1,
             "type": "integer"
           },
           "field": {
-            "description": "Only for invalid_setting. Place of the value, for example policies[1].capacity_limit_pct or events.late_purchases.days.high.",
+            "description": "Only for a wrong setting. Place of the value, for example policies[1].capacity_limit_pct or event_variants.late_purchases[0].days.high.",
             "type": "string"
           },
           "message": {
-            "description": "For invalid_setting, the text continues a sentence that starts with the field.",
+            "description": "For a wrong setting, the text continues a sentence that starts with the field.",
             "type": "string"
           }
         },
@@ -3225,241 +3229,315 @@
             "minimum": 1,
             "type": "integer"
           },
-          "events": {
+          "event_variants": {
             "additionalProperties": false,
-            "description": "Random events. An omitted or null event never happens.",
+            "description": "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. Several variants of one event are not possible yet.",
             "properties": {
               "assembly_scrap_pct": {
-                "additionalProperties": false,
-                "description": "Percent of the started units that a lot loses, from 0 to 100. It replaces the planned yield. The values follow a triangular distribution with low <= likely <= high.",
-                "properties": {
-                  "high": {
-                    "description": "Highest value. Decimal string with at most six decimal places.",
-                    "type": "string"
+                "description": "A job loses a part of its started units. This replaces the planned yield. One value for each job. 0 means no loss, also if the plan expects one. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "distribution": {
+                      "description": "Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. normal: The middle of the range is the most common value. The ends are rare. even: Every value in the range is equally likely. For days late, every whole day. long_tail: Most values are near low, and a few are near high.",
+                      "enum": [
+                        "normal",
+                        "even",
+                        "long_tail",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "high": {
+                      "description": "To. Decimal string from 0 to 100 with at most 6 decimal places.",
+                      "type": "string"
+                    },
+                    "low": {
+                      "description": "From. Decimal string from 0 to 100 with at most 6 decimal places.",
+                      "type": "string"
+                    }
                   },
-                  "likely": {
-                    "description": "Most frequent value. Decimal string with at most six decimal places.",
-                    "type": "string"
-                  },
-                  "low": {
-                    "description": "Lowest value. Decimal string with at most six decimal places.",
-                    "type": "string"
-                  }
+                  "required": [
+                    "high",
+                    "low"
+                  ],
+                  "type": "object"
                 },
-                "required": [
-                  "high",
-                  "likely",
-                  "low"
-                ],
                 "type": [
-                  "object",
+                  "array",
                   "null"
                 ]
               },
               "late_purchases": {
-                "additionalProperties": false,
-                "description": "Late purchases. The planner learns the new date on the promised date.",
-                "properties": {
-                  "days": {
-                    "additionalProperties": false,
-                    "description": "Calendar days late from 0 to 100000, rounded half up to whole days and at least 1. The values follow a triangular distribution with low <= likely <= high.",
-                    "properties": {
-                      "high": {
-                        "description": "Highest value. Decimal string with at most six decimal places.",
-                        "type": "string"
+                "description": "A share of the purchases arrives late. The others arrive on the promised date. One value for each late purchase. Whole days, at least 1. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "days": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "high": {
+                          "description": "Days late to. Decimal string from 0 to 100000 with at most 6 decimal places.",
+                          "type": "string"
+                        },
+                        "low": {
+                          "description": "Days late from. Decimal string from 0 to 100000 with at most 6 decimal places.",
+                          "type": "string"
+                        }
                       },
-                      "likely": {
-                        "description": "Most frequent value. Decimal string with at most six decimal places.",
-                        "type": "string"
-                      },
-                      "low": {
-                        "description": "Lowest value. Decimal string with at most six decimal places.",
-                        "type": "string"
-                      }
+                      "required": [
+                        "high",
+                        "low"
+                      ],
+                      "type": "object"
                     },
-                    "required": [
-                      "high",
-                      "likely",
-                      "low"
-                    ],
-                    "type": "object"
+                    "distribution": {
+                      "description": "Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. normal: The middle of the range is the most common value. The ends are rare. even: Every value in the range is equally likely. For days late, every whole day. long_tail: Most values are near low, and a few are near high.",
+                      "enum": [
+                        "normal",
+                        "even",
+                        "long_tail",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "percent": {
+                      "description": "Late. Decimal string from 0 to 100 with at most 6 decimal places.",
+                      "type": "string"
+                    }
                   },
-                  "percent": {
-                    "description": "Percent of the purchases that arrive late, from 0 to 100. Decimal string with at most six decimal places.",
-                    "type": "string"
-                  }
+                  "required": [
+                    "days",
+                    "percent"
+                  ],
+                  "type": "object"
                 },
-                "required": [
-                  "days",
-                  "percent"
-                ],
                 "type": [
-                  "object",
+                  "array",
                   "null"
                 ]
               },
               "late_transfers": {
-                "additionalProperties": false,
-                "description": "Late transfers. The planner learns the new date on the promised date.",
-                "properties": {
-                  "days": {
-                    "additionalProperties": false,
-                    "description": "Calendar days late from 0 to 100000, rounded half up to whole days and at least 1. The values follow a triangular distribution with low <= likely <= high.",
-                    "properties": {
-                      "high": {
-                        "description": "Highest value. Decimal string with at most six decimal places.",
-                        "type": "string"
+                "description": "A share of the transfers arrives late. The others arrive on the promised date. One value for each late transfer. Whole days, at least 1. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "days": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "high": {
+                          "description": "Days late to. Decimal string from 0 to 100000 with at most 6 decimal places.",
+                          "type": "string"
+                        },
+                        "low": {
+                          "description": "Days late from. Decimal string from 0 to 100000 with at most 6 decimal places.",
+                          "type": "string"
+                        }
                       },
-                      "likely": {
-                        "description": "Most frequent value. Decimal string with at most six decimal places.",
-                        "type": "string"
-                      },
-                      "low": {
-                        "description": "Lowest value. Decimal string with at most six decimal places.",
-                        "type": "string"
-                      }
+                      "required": [
+                        "high",
+                        "low"
+                      ],
+                      "type": "object"
                     },
-                    "required": [
-                      "high",
-                      "likely",
-                      "low"
-                    ],
-                    "type": "object"
+                    "distribution": {
+                      "description": "Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. normal: The middle of the range is the most common value. The ends are rare. even: Every value in the range is equally likely. For days late, every whole day. long_tail: Most values are near low, and a few are near high.",
+                      "enum": [
+                        "normal",
+                        "even",
+                        "long_tail",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "percent": {
+                      "description": "Late. Decimal string from 0 to 100 with at most 6 decimal places.",
+                      "type": "string"
+                    }
                   },
-                  "percent": {
-                    "description": "Percent of the transfers that arrive late, from 0 to 100. Decimal string with at most six decimal places.",
-                    "type": "string"
-                  }
+                  "required": [
+                    "days",
+                    "percent"
+                  ],
+                  "type": "object"
                 },
-                "required": [
-                  "days",
-                  "percent"
-                ],
                 "type": [
-                  "object",
+                  "array",
                   "null"
                 ]
               },
-              "part_use_factor": {
-                "additionalProperties": false,
-                "description": "Multiplies the BOM quantity without its scrap allowance. Factor from 0 to 100000. The values follow a triangular distribution with low <= likely <= high.",
-                "properties": {
-                  "high": {
-                    "description": "Highest value. Decimal string with at most six decimal places.",
-                    "type": "string"
+              "part_use_pct": {
+                "description": "A job uses more or fewer parts than the BOM quantity without its scrap allowance. One value for each part of a job. 0 is the BOM quantity without the allowance, and 3 is 3 % more. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "distribution": {
+                      "description": "Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. normal: The middle of the range is the most common value. The ends are rare. even: Every value in the range is equally likely. For days late, every whole day. long_tail: Most values are near low, and a few are near high.",
+                      "enum": [
+                        "normal",
+                        "even",
+                        "long_tail",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "high": {
+                      "description": "To. Decimal string from -100 to 1000 with at most 4 decimal places.",
+                      "type": "string"
+                    },
+                    "low": {
+                      "description": "From. Decimal string from -100 to 1000 with at most 4 decimal places.",
+                      "type": "string"
+                    }
                   },
-                  "likely": {
-                    "description": "Most frequent value. Decimal string with at most six decimal places.",
-                    "type": "string"
-                  },
-                  "low": {
-                    "description": "Lowest value. Decimal string with at most six decimal places.",
-                    "type": "string"
-                  }
+                  "required": [
+                    "high",
+                    "low"
+                  ],
+                  "type": "object"
                 },
-                "required": [
-                  "high",
-                  "likely",
-                  "low"
-                ],
                 "type": [
-                  "object",
+                  "array",
                   "null"
                 ]
               },
-              "run_time_factor": {
-                "additionalProperties": false,
-                "description": "Multiplies the run time of each operation. Factor from 0 to 100000. The values follow a triangular distribution with low <= likely <= high.",
-                "properties": {
-                  "high": {
-                    "description": "Highest value. Decimal string with at most six decimal places.",
-                    "type": "string"
+              "run_time_pct": {
+                "description": "The real run time is longer or shorter than the planned one. One value for each operation of a job. 0 is the planned time, 25 is 25 % longer and -10 is 10 % shorter. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "distribution": {
+                      "description": "Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. normal: The middle of the range is the most common value. The ends are rare. even: Every value in the range is equally likely. For days late, every whole day. long_tail: Most values are near low, and a few are near high.",
+                      "enum": [
+                        "normal",
+                        "even",
+                        "long_tail",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "high": {
+                      "description": "To. Decimal string from -99.9999 to 1000 with at most 4 decimal places.",
+                      "type": "string"
+                    },
+                    "low": {
+                      "description": "From. Decimal string from -99.9999 to 1000 with at most 4 decimal places.",
+                      "type": "string"
+                    }
                   },
-                  "likely": {
-                    "description": "Most frequent value. Decimal string with at most six decimal places.",
-                    "type": "string"
-                  },
-                  "low": {
-                    "description": "Lowest value. Decimal string with at most six decimal places.",
-                    "type": "string"
-                  }
+                  "required": [
+                    "high",
+                    "low"
+                  ],
+                  "type": "object"
                 },
-                "required": [
-                  "high",
-                  "likely",
-                  "low"
-                ],
                 "type": [
-                  "object",
+                  "array",
                   "null"
                 ]
               },
-              "setup_time_factor": {
-                "additionalProperties": false,
-                "description": "Multiplies the setup time of each operation. Factor from 0 to 100000. The values follow a triangular distribution with low <= likely <= high.",
-                "properties": {
-                  "high": {
-                    "description": "Highest value. Decimal string with at most six decimal places.",
-                    "type": "string"
+              "setup_time_pct": {
+                "description": "The real setup time is longer or shorter than the planned one. One value for each operation of a job. 0 is the planned time, 25 is 25 % longer and -10 is 10 % shorter. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "distribution": {
+                      "description": "Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. normal: The middle of the range is the most common value. The ends are rare. even: Every value in the range is equally likely. For days late, every whole day. long_tail: Most values are near low, and a few are near high.",
+                      "enum": [
+                        "normal",
+                        "even",
+                        "long_tail",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "high": {
+                      "description": "To. Decimal string from -100 to 1000 with at most 4 decimal places.",
+                      "type": "string"
+                    },
+                    "low": {
+                      "description": "From. Decimal string from -100 to 1000 with at most 4 decimal places.",
+                      "type": "string"
+                    }
                   },
-                  "likely": {
-                    "description": "Most frequent value. Decimal string with at most six decimal places.",
-                    "type": "string"
-                  },
-                  "low": {
-                    "description": "Lowest value. Decimal string with at most six decimal places.",
-                    "type": "string"
-                  }
+                  "required": [
+                    "high",
+                    "low"
+                  ],
+                  "type": "object"
                 },
-                "required": [
-                  "high",
-                  "likely",
-                  "low"
-                ],
                 "type": [
-                  "object",
+                  "array",
                   "null"
                 ]
               },
               "station_stops": {
-                "additionalProperties": false,
-                "description": "Stops of each station, also of an idle one.",
-                "properties": {
-                  "mean_open_hours": {
-                    "description": "Mean open hours of a station from the end of a repair to the next stop. The time follows an exponential distribution. Above 0 and at most 100000. Decimal string with at most six decimal places.",
-                    "type": "string"
-                  },
-                  "repair_hours": {
-                    "additionalProperties": false,
-                    "description": "Elapsed hours of a repair, from 0 to 100000. The values follow a triangular distribution with low <= likely <= high.",
-                    "properties": {
-                      "high": {
-                        "description": "Highest value. Decimal string with at most six decimal places.",
-                        "type": "string"
-                      },
-                      "likely": {
-                        "description": "Most frequent value. Decimal string with at most six decimal places.",
-                        "type": "string"
-                      },
-                      "low": {
-                        "description": "Lowest value. Decimal string with at most six decimal places.",
-                        "type": "string"
-                      }
+                "description": "Every station stops from time to time and needs a repair, also an idle one. One value for each stop. The open hours are a mean, so short times between two stops are common and long ones are rare. The repair counts elapsed hours. The type of the distribution decides which repair times are common. low is at most high. Two equal values are a fixed value.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "distribution": {
+                      "description": "Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. normal: The middle of the range is the most common value. The ends are rare. even: Every value in the range is equally likely. For days late, every whole day. long_tail: Most values are near low, and a few are near high.",
+                      "enum": [
+                        "normal",
+                        "even",
+                        "long_tail",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     },
-                    "required": [
-                      "high",
-                      "likely",
-                      "low"
-                    ],
-                    "type": "object"
-                  }
+                    "mean_open_hours": {
+                      "description": "Mean open hours between stops. Decimal string from 0.000001 to 100000 with at most 6 decimal places.",
+                      "type": "string"
+                    },
+                    "repair_hours": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "high": {
+                          "description": "Repair hours to. Decimal string from 0 to 100000 with at most 6 decimal places.",
+                          "type": "string"
+                        },
+                        "low": {
+                          "description": "Repair hours from. Decimal string from 0 to 100000 with at most 6 decimal places.",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "high",
+                        "low"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "mean_open_hours",
+                    "repair_hours"
+                  ],
+                  "type": "object"
                 },
-                "required": [
-                  "mean_open_hours",
-                  "repair_hours"
-                ],
                 "type": [
-                  "object",
+                  "array",
                   "null"
                 ]
               }
@@ -3558,7 +3636,7 @@
                 },
                 "name": {
                   "description": "Different for each policy.",
-                  "maxLength": 100,
+                  "maxLength": 200,
                   "minLength": 1,
                   "type": "string"
                 },
@@ -3725,6 +3803,760 @@
             "type": "object"
           }
         ]
+      },
+      "SimulationStoredSettings": {
+        "additionalProperties": false,
+        "description": "The settings with a value for every default. Without events, a new start accepts them.",
+        "properties": {
+          "days": {
+            "description": "Counted days after the warm-up.",
+            "maximum": 3650,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "event_variants": {
+            "additionalProperties": false,
+            "description": "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. Several variants of one event are not possible yet.",
+            "properties": {
+              "assembly_scrap_pct": {
+                "description": "A job loses a part of its started units. This replaces the planned yield. One value for each job. 0 means no loss, also if the plan expects one. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "distribution": {
+                      "description": "Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. normal: The middle of the range is the most common value. The ends are rare. even: Every value in the range is equally likely. For days late, every whole day. long_tail: Most values are near low, and a few are near high.",
+                      "enum": [
+                        "normal",
+                        "even",
+                        "long_tail",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "high": {
+                      "description": "To. Decimal string from 0 to 100 with at most 6 decimal places.",
+                      "type": "string"
+                    },
+                    "low": {
+                      "description": "From. Decimal string from 0 to 100 with at most 6 decimal places.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "high",
+                    "low"
+                  ],
+                  "type": "object"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "late_purchases": {
+                "description": "A share of the purchases arrives late. The others arrive on the promised date. One value for each late purchase. Whole days, at least 1. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "days": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "high": {
+                          "description": "Days late to. Decimal string from 0 to 100000 with at most 6 decimal places.",
+                          "type": "string"
+                        },
+                        "low": {
+                          "description": "Days late from. Decimal string from 0 to 100000 with at most 6 decimal places.",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "high",
+                        "low"
+                      ],
+                      "type": "object"
+                    },
+                    "distribution": {
+                      "description": "Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. normal: The middle of the range is the most common value. The ends are rare. even: Every value in the range is equally likely. For days late, every whole day. long_tail: Most values are near low, and a few are near high.",
+                      "enum": [
+                        "normal",
+                        "even",
+                        "long_tail",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "percent": {
+                      "description": "Late. Decimal string from 0 to 100 with at most 6 decimal places.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "days",
+                    "percent"
+                  ],
+                  "type": "object"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "late_transfers": {
+                "description": "A share of the transfers arrives late. The others arrive on the promised date. One value for each late transfer. Whole days, at least 1. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "days": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "high": {
+                          "description": "Days late to. Decimal string from 0 to 100000 with at most 6 decimal places.",
+                          "type": "string"
+                        },
+                        "low": {
+                          "description": "Days late from. Decimal string from 0 to 100000 with at most 6 decimal places.",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "high",
+                        "low"
+                      ],
+                      "type": "object"
+                    },
+                    "distribution": {
+                      "description": "Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. normal: The middle of the range is the most common value. The ends are rare. even: Every value in the range is equally likely. For days late, every whole day. long_tail: Most values are near low, and a few are near high.",
+                      "enum": [
+                        "normal",
+                        "even",
+                        "long_tail",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "percent": {
+                      "description": "Late. Decimal string from 0 to 100 with at most 6 decimal places.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "days",
+                    "percent"
+                  ],
+                  "type": "object"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "part_use_pct": {
+                "description": "A job uses more or fewer parts than the BOM quantity without its scrap allowance. One value for each part of a job. 0 is the BOM quantity without the allowance, and 3 is 3 % more. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "distribution": {
+                      "description": "Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. normal: The middle of the range is the most common value. The ends are rare. even: Every value in the range is equally likely. For days late, every whole day. long_tail: Most values are near low, and a few are near high.",
+                      "enum": [
+                        "normal",
+                        "even",
+                        "long_tail",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "high": {
+                      "description": "To. Decimal string from -100 to 1000 with at most 4 decimal places.",
+                      "type": "string"
+                    },
+                    "low": {
+                      "description": "From. Decimal string from -100 to 1000 with at most 4 decimal places.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "high",
+                    "low"
+                  ],
+                  "type": "object"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "run_time_pct": {
+                "description": "The real run time is longer or shorter than the planned one. One value for each operation of a job. 0 is the planned time, 25 is 25 % longer and -10 is 10 % shorter. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "distribution": {
+                      "description": "Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. normal: The middle of the range is the most common value. The ends are rare. even: Every value in the range is equally likely. For days late, every whole day. long_tail: Most values are near low, and a few are near high.",
+                      "enum": [
+                        "normal",
+                        "even",
+                        "long_tail",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "high": {
+                      "description": "To. Decimal string from -99.9999 to 1000 with at most 4 decimal places.",
+                      "type": "string"
+                    },
+                    "low": {
+                      "description": "From. Decimal string from -99.9999 to 1000 with at most 4 decimal places.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "high",
+                    "low"
+                  ],
+                  "type": "object"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "setup_time_pct": {
+                "description": "The real setup time is longer or shorter than the planned one. One value for each operation of a job. 0 is the planned time, 25 is 25 % longer and -10 is 10 % shorter. The type of the distribution decides which values are common. low is at most high. Two equal values are a fixed value.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "distribution": {
+                      "description": "Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. normal: The middle of the range is the most common value. The ends are rare. even: Every value in the range is equally likely. For days late, every whole day. long_tail: Most values are near low, and a few are near high.",
+                      "enum": [
+                        "normal",
+                        "even",
+                        "long_tail",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "high": {
+                      "description": "To. Decimal string from -100 to 1000 with at most 4 decimal places.",
+                      "type": "string"
+                    },
+                    "low": {
+                      "description": "From. Decimal string from -100 to 1000 with at most 4 decimal places.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "high",
+                    "low"
+                  ],
+                  "type": "object"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "station_stops": {
+                "description": "Every station stops from time to time and needs a repair, also an idle one. One value for each stop. The open hours are a mean, so short times between two stops are common and long ones are rare. The repair counts elapsed hours. The type of the distribution decides which repair times are common. low is at most high. Two equal values are a fixed value.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "distribution": {
+                      "description": "Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. normal: The middle of the range is the most common value. The ends are rare. even: Every value in the range is equally likely. For days late, every whole day. long_tail: Most values are near low, and a few are near high.",
+                      "enum": [
+                        "normal",
+                        "even",
+                        "long_tail",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "mean_open_hours": {
+                      "description": "Mean open hours between stops. Decimal string from 0.000001 to 100000 with at most 6 decimal places.",
+                      "type": "string"
+                    },
+                    "repair_hours": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "high": {
+                          "description": "Repair hours to. Decimal string from 0 to 100000 with at most 6 decimal places.",
+                          "type": "string"
+                        },
+                        "low": {
+                          "description": "Repair hours from. Decimal string from 0 to 100000 with at most 6 decimal places.",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "high",
+                        "low"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "mean_open_hours",
+                    "repair_hours"
+                  ],
+                  "type": "object"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              }
+            },
+            "required": [],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "events": {
+            "additionalProperties": false,
+            "description": "Only in a run from before the variants. The old form of the random events with low, likely and high. A new start refuses it, so ask for new event_variants.",
+            "properties": {
+              "assembly_scrap_pct": {
+                "additionalProperties": false,
+                "properties": {
+                  "high": {
+                    "description": "Decimal string.",
+                    "type": "string"
+                  },
+                  "likely": {
+                    "description": "Decimal string.",
+                    "type": "string"
+                  },
+                  "low": {
+                    "description": "Decimal string.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "high",
+                  "likely",
+                  "low"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "late_purchases": {
+                "additionalProperties": false,
+                "properties": {
+                  "days": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "high": {
+                        "description": "Decimal string.",
+                        "type": "string"
+                      },
+                      "likely": {
+                        "description": "Decimal string.",
+                        "type": "string"
+                      },
+                      "low": {
+                        "description": "Decimal string.",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "high",
+                      "likely",
+                      "low"
+                    ],
+                    "type": "object"
+                  },
+                  "percent": {
+                    "description": "Decimal string.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "days",
+                  "percent"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "late_transfers": {
+                "additionalProperties": false,
+                "properties": {
+                  "days": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "high": {
+                        "description": "Decimal string.",
+                        "type": "string"
+                      },
+                      "likely": {
+                        "description": "Decimal string.",
+                        "type": "string"
+                      },
+                      "low": {
+                        "description": "Decimal string.",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "high",
+                      "likely",
+                      "low"
+                    ],
+                    "type": "object"
+                  },
+                  "percent": {
+                    "description": "Decimal string.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "days",
+                  "percent"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "part_use_factor": {
+                "additionalProperties": false,
+                "properties": {
+                  "high": {
+                    "description": "Decimal string.",
+                    "type": "string"
+                  },
+                  "likely": {
+                    "description": "Decimal string.",
+                    "type": "string"
+                  },
+                  "low": {
+                    "description": "Decimal string.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "high",
+                  "likely",
+                  "low"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "run_time_factor": {
+                "additionalProperties": false,
+                "properties": {
+                  "high": {
+                    "description": "Decimal string.",
+                    "type": "string"
+                  },
+                  "likely": {
+                    "description": "Decimal string.",
+                    "type": "string"
+                  },
+                  "low": {
+                    "description": "Decimal string.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "high",
+                  "likely",
+                  "low"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "setup_time_factor": {
+                "additionalProperties": false,
+                "properties": {
+                  "high": {
+                    "description": "Decimal string.",
+                    "type": "string"
+                  },
+                  "likely": {
+                    "description": "Decimal string.",
+                    "type": "string"
+                  },
+                  "low": {
+                    "description": "Decimal string.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "high",
+                  "likely",
+                  "low"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "station_stops": {
+                "additionalProperties": false,
+                "properties": {
+                  "mean_open_hours": {
+                    "description": "Decimal string.",
+                    "type": "string"
+                  },
+                  "repair_hours": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "high": {
+                        "description": "Decimal string.",
+                        "type": "string"
+                      },
+                      "likely": {
+                        "description": "Decimal string.",
+                        "type": "string"
+                      },
+                      "low": {
+                        "description": "Decimal string.",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "high",
+                      "likely",
+                      "low"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "mean_open_hours",
+                  "repair_hours"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "required": [],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "max_extra_days": {
+            "description": "Most calendar days after the counted days in which a trial waits for its open lines. The factory works on with the same plans, events and later sales. A trial ends as soon as each due line is shipped. 0 ends each trial with the last counted day. One value for all policies. Default 180.",
+            "maximum": 366,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "note": {
+            "description": "Free text for the list.",
+            "maxLength": 500,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policies": {
+            "description": "The policies to compare. The first one is the base of the comparison.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "capacity_buffer_days": {
+                  "description": "Preferred buffer in site working days. Omit or send null for the system setting.",
+                  "maximum": 2147483647,
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "capacity_limit_pct": {
+                  "description": "Decimal string from 1 to 100. A limit on the work center wins. Omit or send null for the system setting.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "combine_days": {
+                  "description": "Calendar days of needs to combine into one lot, or \"item\" for the policy of each item. Omit or send null for the system setting.",
+                  "maximum": 2147483647,
+                  "minimum": 0,
+                  "pattern": "^item$",
+                  "type": [
+                    "integer",
+                    "string",
+                    "null"
+                  ]
+                },
+                "display_horizon_days": {
+                  "description": "Calendar days that each plan covers. At least replan_days. Default 180.",
+                  "maximum": 2147483647,
+                  "minimum": 1,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "forecast_scenario": {
+                  "description": "Default baseline. Every other scenario needs at least one forecast row.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "material_scope": {
+                  "description": "Default operation.",
+                  "enum": [
+                    "operation",
+                    "order",
+                    null
+                  ],
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "max_days_early": {
+                  "description": "Calendar days that an order may start before the MRP release date. -1 removes the limit. Default 0.",
+                  "maximum": 2147483647,
+                  "minimum": -1,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "description": "Different for each policy.",
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "plan_capacity": {
+                  "description": "Whether MRP plans with capacity. Omit or send null for the system setting.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "priority_policy": {
+                  "description": "Default due_date.",
+                  "enum": [
+                    "due_date",
+                    "priority_due_date",
+                    "critical_ratio",
+                    null
+                  ],
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "replan_days": {
+                  "description": "Days from one plan to the next. Default 1.",
+                  "maximum": 2147483647,
+                  "minimum": 1,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "type": "array"
+          },
+          "seed": {
+            "description": "Start value of the random events. Default 0.",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "start_date": {
+            "description": "First simulated date in the planning time zone.",
+            "format": "date",
+            "type": "string"
+          },
+          "stock_items": {
+            "description": "Numbers of items whose stock history comes first. The items with the highest sales value in the counted days follow, until the limit of 50000 rows or 2000000 values for all trials. One row is one policy, item, site and week. The run gets a warning if it leaves out an item with sales or a chosen item. Default empty.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 100,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "threads": {
+            "description": "Threads of the calculation. At most and by default the number of processors of the service. The results do not depend on it.",
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "trials": {
+            "description": "Repetitions of each policy with other random events. Default 1.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "warm_up_days": {
+            "description": "Simulated days before the results count. Together with days at most 3650. Default 0.",
+            "maximum": 3649,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "start_date",
+          "days",
+          "policies"
+        ],
+        "type": "object"
       },
       "SimulationWorkCenterHours": {
         "additionalProperties": false,
@@ -27803,7 +28635,7 @@
                       ]
                     },
                     "settings": {
-                      "$ref": "#/components/schemas/SimulationSettings"
+                      "$ref": "#/components/schemas/SimulationStoredSettings"
                     },
                     "start_date": {
                       "description": "First simulated date.",

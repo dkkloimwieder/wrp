@@ -11,12 +11,16 @@ use std::thread::available_parallelism;
 use chrono::{Datelike, NaiveDate};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
+use sim_core::matrix::matrix;
+use sim_core::registry::{self, Place, SETTINGS};
 use sim_core::settings::{
-    CombineDays, Events, MAX_POLICIES, MAX_STOCK_ITEMS, RunSettings, SettingFault,
+    CombineDays, EQUAL_VARIANT, EventKey, FaultCode, LOW_ABOVE_HIGH, MAX_POLICIES, MAX_STOCK_ITEMS,
+    RunSettings, SettingFault, too_many_cases,
 };
 use sqlx::{PgConnection, PgPool};
 
-use crate::{Error, error};
+use crate::change::{self, decimal, read_change};
+use crate::{Error, Vary, error, unbuilt, vary};
 
 /// Most characters of a note.
 const MAX_NOTE: usize = 500;
@@ -28,6 +32,22 @@ pub struct SimulationSettings {
     pub note: Option<String>,
     /// All other settings. An absent value means a default.
     pub run: RunSettings,
+    /// Settings that the run compares with several values.
+    pub vary: Vec<Vary>,
+    /// Whether the run has every pair of values of the two entries of `vary`.
+    pub vary_combinations: bool,
+}
+
+impl From<RunSettings> for SimulationSettings {
+    /// Creates settings without a note and without `vary`.
+    fn from(run: RunSettings) -> Self {
+        Self {
+            note: None,
+            run,
+            vary: Vec::new(),
+            vary_combinations: false,
+        }
+    }
 }
 
 /// Settings with a value in place of every default.
@@ -61,8 +81,15 @@ enum Shape {
     CombineDays,
     OneOf(&'static [&'static str]),
     Object(&'static [Field]),
-    List(&'static [Field]),
+    /// An object with these fields and every change of a place in the registry.
+    Changes(Place, &'static [Field]),
+    List(&'static Shape),
+    /// Item numbers.
     Texts,
+    /// A value with its own reader.
+    Any,
+    /// An old field with the text that names the new one.
+    Replaced(&'static str),
 }
 
 const fn required(name: &'static str, shape: Shape) -> Field {
@@ -85,32 +112,46 @@ const fn optional(name: &'static str, shape: Shape) -> Field {
 const DAYS: i64 = i32::MAX as i64;
 const EXACT: i64 = (1 << 53) - 1;
 
-const RANGE: &[Field] = &[
+const DISTRIBUTION: Field = optional(
+    "distribution",
+    Shape::OneOf(&["normal", "even", "long_tail"]),
+);
+
+const ENDS: Shape = Shape::Object(&[
     required("low", Shape::Decimal),
-    required("likely", Shape::Decimal),
     required("high", Shape::Decimal),
-];
+]);
 
-const LATE: &[Field] = &[
+const RANGES: Shape = Shape::List(&Shape::Object(&[
+    required("low", Shape::Decimal),
+    required("high", Shape::Decimal),
+    DISTRIBUTION,
+]));
+
+const LATE: Shape = Shape::List(&Shape::Object(&[
     required("percent", Shape::Decimal),
-    required("days", Shape::Object(RANGE)),
+    required("days", ENDS),
+    DISTRIBUTION,
+]));
+
+const STOPS: Shape = Shape::List(&Shape::Object(&[
+    required("mean_open_hours", Shape::Decimal),
+    required("repair_hours", ENDS),
+    DISTRIBUTION,
+]));
+
+const EVENT_VARIANTS: &[Field] = &[
+    optional("setup_time_pct", RANGES),
+    optional("run_time_pct", RANGES),
+    optional("part_use_pct", RANGES),
+    optional("assembly_scrap_pct", RANGES),
+    optional("late_purchases", LATE),
+    optional("late_transfers", LATE),
+    optional("station_stops", STOPS),
 ];
 
-const EVENTS: &[Field] = &[
-    optional(
-        "station_stops",
-        Shape::Object(&[
-            required("mean_open_hours", Shape::Decimal),
-            required("repair_hours", Shape::Object(RANGE)),
-        ]),
-    ),
-    optional("setup_time_factor", Shape::Object(RANGE)),
-    optional("run_time_factor", Shape::Object(RANGE)),
-    optional("late_purchases", Shape::Object(LATE)),
-    optional("late_transfers", Shape::Object(LATE)),
-    optional("part_use_factor", Shape::Object(RANGE)),
-    optional("assembly_scrap_pct", Shape::Object(RANGE)),
-];
+/// The old form of the random events. It has no equal form with two values.
+const OLD_EVENTS: Field = optional("events", Shape::Replaced("is replaced by event_variants"));
 
 const POLICY: &[Field] = &[
     required("name", Shape::Text),
@@ -127,7 +168,10 @@ const POLICY: &[Field] = &[
         Shape::OneOf(&["due_date", "priority_due_date", "critical_ratio"]),
     ),
     optional("forecast_scenario", Shape::Text),
+    optional("item_settings", Shape::Changes(Place::ItemSettings, &[])),
 ];
+
+const CONDITION: &[Field] = &[required("name", Shape::Text), OLD_EVENTS];
 
 const RUN: &[Field] = &[
     optional("note", Shape::Text),
@@ -139,8 +183,15 @@ const RUN: &[Field] = &[
     optional("seed", Shape::Whole(0, EXACT)),
     optional("threads", Shape::Whole(1, DAYS)),
     optional("stock_items", Shape::Texts),
-    required("policies", Shape::List(POLICY)),
-    optional("events", Shape::Object(EVENTS)),
+    required("policies", Shape::List(&Shape::Object(POLICY))),
+    optional(
+        "conditions",
+        Shape::List(&Shape::Changes(Place::Conditions, CONDITION)),
+    ),
+    OLD_EVENTS,
+    optional("event_variants", Shape::Object(EVENT_VARIANTS)),
+    optional("vary", Shape::Any),
+    optional("vary_combinations", Shape::Flag),
 ];
 
 /// What the first pass over the document found.
@@ -153,7 +204,7 @@ struct Found {
 
 impl Found {
     fn replace(&mut self, path: &str, message: impl Into<String>, shape: &Shape) -> Value {
-        self.faults.push(fault(path, message));
+        self.faults.push(SettingFault::new(path, message));
         self.placeholders.push(path.to_owned());
         placeholder(shape)
     }
@@ -161,8 +212,8 @@ impl Found {
 
 /// Reads the settings of a run and reports every fault together.
 ///
-/// In a list with too many policies, the entries after the first one too many
-/// are not checked. So a wrong document can neither take much time nor give a
+/// In a list with too many policies or conditions, the entries after the first one
+/// too many are not checked. So a wrong document can neither take much time nor give a
 /// fault for each of its entries.
 ///
 /// Null means the same as an omitted value.
@@ -174,9 +225,9 @@ impl Found {
 pub fn parse_settings(document: &Value) -> Result<SimulationSettings, Error> {
     let mut found = Found::default();
     let mut fields = match document {
-        Value::Object(fields) => read_object(fields, RUN, "", &mut found),
+        Value::Object(fields) => read_object(fields, None, RUN, "", &mut found),
         _ => {
-            return Err(error::invalid_settings(vec![fault(
+            return Err(error::invalid_settings(vec![SettingFault::new(
                 "settings",
                 "must be a JSON object",
             )]));
@@ -194,29 +245,71 @@ pub fn parse_settings(document: &Value) -> Result<SimulationSettings, Error> {
         .as_ref()
         .is_some_and(|note| note.chars().count() > MAX_NOTE)
     {
-        faults.push(fault(
+        faults.push(SettingFault::new(
             "note",
             format!("must have at most {MAX_NOTE} characters"),
         ));
     }
+    let vary_combinations = fields.remove("vary_combinations") == Some(json!(true));
+    let vary = vary::read(
+        fields.remove("vary").as_ref(),
+        vary_combinations,
+        &mut faults,
+    );
     let run: RunSettings = serde_json::from_value(Value::Object(fields)).map_err(|source| {
         // The description of the fields accepts only values that this reader accepts.
-        error::invalid_settings(vec![fault("settings", source.to_string())])
+        error::invalid_settings(vec![SettingFault::new("settings", source.to_string())])
     })?;
     if let Err(invalid) = run.validate(processors()) {
         // A rule must not judge a placeholder.
-        let real = invalid
-            .setting_faults()
-            .iter()
-            .filter(|rule| !placeholders.iter().any(|path| depends(&rule.field, path)))
-            .cloned();
-        faults.extend(real);
+        let rules = invalid.setting_faults().iter();
+        let real = rules.filter(|rule| !placeholders.iter().any(|path| depends(rule, path)));
+        // The lists of the run end after the first entry too many.
+        let count = |list: &Value| list.as_array().map_or(1, Vec::len).max(1);
+        let events = EventKey::ALL.into_iter();
+        let events = events.map(|event| count(&document["event_variants"][event.key()]));
+        let combinations = events.fold(1, usize::saturating_mul);
+        faults.extend(real.map(|rule| {
+            let (policies, conditions) = (&document["policies"], &document["conditions"]);
+            let exact = (rule.code == FaultCode::TooManyCases).then(|| {
+                too_many_cases(
+                    count(policies),
+                    count(conditions),
+                    combinations,
+                    "conditions",
+                )
+            });
+            exact.flatten().unwrap_or_else(|| rule.clone())
+        }));
     }
     if faults.is_empty() {
-        Ok(SimulationSettings { note, run })
+        faults = unbuilt::faults(&run, &vary);
+    }
+    if faults.is_empty() {
+        Ok(SimulationSettings {
+            note,
+            run,
+            vary,
+            vary_combinations,
+        })
     } else {
         Err(error::invalid_settings(faults))
     }
+}
+
+/// Reads one plain value of a policy setting. A wrong type gives a fault and no value.
+pub(crate) fn read_policy_value(
+    key: &str,
+    value: &Value,
+    path: &str,
+    faults: &mut Vec<SettingFault>,
+) -> Option<Value> {
+    let field = POLICY.iter().find(|field| field.name == key)?;
+    let mut found = Found::default();
+    let read = read_value(value, &field.shape, path, &mut found);
+    let valid = found.faults.is_empty();
+    faults.extend(found.faults);
+    valid.then_some(read)
 }
 
 /// Returns the number of processors, the highest and the default number of threads.
@@ -225,26 +318,43 @@ pub fn processors() -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-fn fault(field: impl Into<String>, message: impl Into<String>) -> SettingFault {
-    SettingFault {
-        field: field.into(),
-        message: message.into(),
-    }
-}
-
-// A rule can judge the placeholder, a part of it, or the range around it.
-fn depends(rule: &str, placeholder: &str) -> bool {
+// Whether a rule judged a placeholder and not a value of the user.
+fn depends(rule: &SettingFault, placeholder: &str) -> bool {
     let inside = |inner: &str, outer: &str| {
         inner
             .strip_prefix(outer)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
     };
-    inside(rule, placeholder) || (rule.starts_with("events.") && inside(placeholder, rule))
+    let field = rule.field.as_str();
+    // Nobody knows whether a wrong list, or a list with a wrong value, has a variant.
+    if rule.code == FaultCode::MissingEvent {
+        let key = field.rsplit('.').next().unwrap_or(field);
+        let setting = registry::setting(Place::ItemSettings, key);
+        let event = setting.and_then(|setting| setting.needs_event);
+        return event.is_some_and(|event| {
+            let list = format!("event_variants.{}", event.key());
+            inside(&list, placeholder) || inside(placeholder, &list)
+        });
+    }
+    // The distribution does not change the order of the two ends.
+    if rule.message == LOW_ABOVE_HIGH {
+        let ends = ["low", "high"].map(|end| format!("{field}.{end}"));
+        return ends.iter().any(|end| inside(end, placeholder));
+    }
+    // A variant can be equal to a placeholder in the same list.
+    if rule.message.starts_with(EQUAL_VARIANT) {
+        let list = field.split('[').next().unwrap_or(field);
+        return inside(field, placeholder) || inside(placeholder, list);
+    }
+    inside(field, placeholder)
 }
 
 // Returns the present known fields, with a placeholder for each value of a wrong type.
+//
+// With a place, the object also has every change of this place in the registry.
 fn read_object(
     object: &Map<String, Value>,
+    changes: Option<Place>,
     fields: &[Field],
     path: &str,
     found: &mut Found,
@@ -256,11 +366,17 @@ fn read_object(
             format!("{path}.{name}")
         }
     };
+    let changes = SETTINGS.iter().filter(|setting| {
+        // A setting without a mode is a plain field.
+        Some(setting.place) == changes && !setting.modes.is_empty()
+    });
     for name in object.keys() {
-        if !fields.iter().any(|field| field.name == name) {
+        let known = fields.iter().any(|field| field.name == name)
+            || changes.clone().any(|setting| setting.key == name);
+        if !known {
             found
                 .faults
-                .push(fault(place(name), "is not a known setting"));
+                .push(SettingFault::new(place(name), "is not a known setting"));
         }
     }
     let mut read = Map::new();
@@ -270,9 +386,25 @@ fn read_object(
             None | Some(Value::Null) => {
                 found.replace(&place(field.name), "is required", &field.shape)
             }
+            Some(_) if let Shape::Replaced(message) = field.shape => {
+                found
+                    .faults
+                    .push(SettingFault::new(place(field.name), message));
+                continue;
+            }
             Some(value) => read_value(value, &field.shape, &place(field.name), found),
         };
         read.insert(field.name.to_owned(), value);
+    }
+    for setting in changes {
+        let Some(value) = object.get(setting.key).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let grouped = !setting.groups.is_empty();
+        let path = place(setting.key);
+        if let Some(change) = read_change(value, setting, grouped, &path, &mut found.faults) {
+            read.insert(setting.key.to_owned(), change);
+        }
     }
     read
 }
@@ -282,17 +414,23 @@ fn read_value(value: &Value, shape: &Shape, path: &str, found: &mut Found) -> Va
     let message = match shape {
         Shape::Object(fields) => match value {
             Value::Object(object) => {
-                return Value::Object(read_object(object, fields, path, found));
+                return Value::Object(read_object(object, None, fields, path, found));
             }
             _ => "must be an object".to_owned(),
         },
-        Shape::List(fields) => match value {
+        Shape::Changes(place, fields) => match value {
+            Value::Object(object) => {
+                return Value::Object(read_object(object, Some(*place), fields, path, found));
+            }
+            _ => "must be an object".to_owned(),
+        },
+        Shape::Any | Shape::Replaced(_) => return value.clone(),
+        Shape::List(shape) => match value {
             Value::Array(entries) => {
-                // One entry too many already breaks the rule for the number of policies.
+                // One entry too many already breaks the rule for the number of cases.
                 let read = entries.iter().take(MAX_POLICIES + 1).enumerate();
                 let read = read.map(|(index, entry)| {
-                    let shape = Shape::Object(fields);
-                    read_value(entry, &shape, &format!("{path}[{index}]"), found)
+                    read_value(entry, shape, &format!("{path}[{index}]"), found)
                 });
                 return Value::Array(read.collect());
             }
@@ -316,8 +454,8 @@ fn read_value(value: &Value, shape: &Shape, path: &str, found: &mut Found) -> Va
         },
         Shape::Date if text.is_some_and(is_date) => return value.clone(),
         Shape::Date => "must be a date such as 2026-01-05".to_owned(),
-        Shape::Decimal if text.is_some_and(is_decimal) => return value.clone(),
-        Shape::Decimal => "must be a decimal number as text, such as \"12.5\"".to_owned(),
+        Shape::Decimal if text.and_then(decimal).is_some() => return value.clone(),
+        Shape::Decimal => change::DECIMAL.to_owned(),
         Shape::Flag if value.is_boolean() => return value.clone(),
         Shape::Flag => "must be true or false".to_owned(),
         Shape::OneOf(names) if text.is_some_and(|text| names.contains(&text)) => {
@@ -347,10 +485,6 @@ fn is_date(text: &str) -> bool {
         .is_ok_and(|date| (1..=9999).contains(&date.year()) && date.to_string() == text)
 }
 
-fn is_decimal(text: &str) -> bool {
-    !text.contains('_') && Decimal::from_str_exact(text).is_ok()
-}
-
 // The type is right. The value breaks only rules of this field or of the range around it.
 fn placeholder(shape: &Shape) -> Value {
     match shape {
@@ -362,7 +496,8 @@ fn placeholder(shape: &Shape) -> Value {
         Shape::CombineDays => json!("item"),
         Shape::OneOf(names) => json!(names[0]),
         Shape::List(_) | Shape::Texts => json!([]),
-        Shape::Object(fields) => fields
+        Shape::Any | Shape::Replaced(_) => Value::Null,
+        Shape::Object(fields) | Shape::Changes(_, fields) => fields
             .iter()
             .filter(|field| field.required)
             .map(|field| (field.name.to_owned(), placeholder(&field.shape)))
@@ -386,12 +521,23 @@ pub async fn complete_settings(
     complete(&mut *pool.acquire().await?, settings).await
 }
 
+/// Checks the rules of all settings and refuses every part that has no effect yet.
+pub(crate) fn check(run: &RunSettings, vary: &[Vary]) -> Result<(), Error> {
+    run.validate(processors())?;
+    let faults = unbuilt::faults(run, vary);
+    if faults.is_empty() {
+        Ok(())
+    } else {
+        Err(error::invalid_settings(faults))
+    }
+}
+
 pub(crate) async fn complete(
     db: &mut PgConnection,
     settings: SimulationSettings,
 ) -> Result<CompleteSettings, Error> {
     // Not every caller gets its settings from parse_settings.
-    settings.run.validate(processors())?;
+    check(&settings.run, &settings.vary)?;
     let (timezone, plan_capacity, limit, buffer, combine_days): (
         String,
         bool,
@@ -404,7 +550,7 @@ pub(crate) async fn complete(
     )
     .fetch_one(db)
     .await?;
-    let SimulationSettings { note, mut run } = settings;
+    let SimulationSettings { note, mut run, .. } = settings;
     run.threads.get_or_insert_with(processors);
     for policy in &mut run.policies {
         policy.plan_capacity.get_or_insert(plan_capacity);
@@ -419,6 +565,7 @@ pub(crate) async fn complete(
                 CombineDays::Days(days.unsigned_abs())
             }));
     }
+    run.conditions = matrix(&run.conditions, &run.event_variants);
     Ok(CompleteSettings {
         note,
         run,
@@ -429,19 +576,16 @@ pub(crate) async fn complete(
 // These fields are results of the start. A new start does not accept them.
 const ADDED: [&str; 3] = ["timezone", "counted_from", "end_date"];
 
-/// Builds the stored settings. Every field is present, and an event that is off is null.
+/// Builds the stored settings. Every field is present, and an event that is off has an empty list.
 pub(crate) fn document(settings: &CompleteSettings) -> Result<Value, Error> {
     let encode = |source| Error::from(sqlx::Error::Encode(Box::new(source)));
     let run = &settings.run;
-    let mut events =
-        serde_json::to_value(run.events.as_ref().unwrap_or(&Events::default())).map_err(encode)?;
-    for field in EVENTS {
-        // Indexing adds a missing field with the value null.
-        let _ = &mut events[field.name];
-    }
     let mut document = serde_json::to_value(run).map_err(encode)?;
+    // Every run has only the stored data as its condition, so nobody needs the list yet.
+    if let Some(fields) = document.as_object_mut() {
+        fields.remove("conditions");
+    }
     document["note"] = json!(settings.note);
-    document["events"] = events;
     document["timezone"] = json!(settings.timezone);
     document["counted_from"] = json!(run.counted_from());
     document["end_date"] = json!(run.end_date());

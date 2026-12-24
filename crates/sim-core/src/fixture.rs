@@ -14,7 +14,7 @@ use sched_core::{BookingPhase, LocalDay, SchedTime, TimeInterval};
 use crate::assign::{LotLine, NeedRow, PegRow, PlannedLot};
 use crate::calendar::{ClockDay, SimClock};
 use crate::ids::{NeedKey, PegSupply};
-use crate::settings::{Policy, RunSettings};
+use crate::settings::{Condition, EventVariants, Policy, RunSettings, STORED_DATA};
 use crate::world::{OpenPurchase, OpenSale, OperationRun, WorkSegment};
 
 pub mod changes;
@@ -77,7 +77,8 @@ pub fn clock(days: u32, sites: &[(&str, i64)]) -> SimClock {
     SimClock::new(date(0), table, cutoffs).expect("the fixture clock must be valid")
 }
 
-/// Builds settings with one default policy for each name, no events and no extra days.
+/// Builds settings with one default policy for each name, one
+/// condition without a change, no events and no extra days.
 pub fn settings(days: u32, policies: &[&str]) -> RunSettings {
     RunSettings {
         start_date: date(0),
@@ -89,7 +90,8 @@ pub fn settings(days: u32, policies: &[&str]) -> RunSettings {
         threads: None,
         stock_items: Vec::new(),
         policies: policies.iter().map(|&name| Policy::new(name)).collect(),
-        events: None,
+        conditions: vec![Condition::new(STORED_DATA)],
+        event_variants: EventVariants::default(),
     }
 }
 

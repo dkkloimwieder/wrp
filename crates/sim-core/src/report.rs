@@ -1,4 +1,6 @@
 //! Statistics over the trials and the comparison with the first policy.
+//!
+//! A policy is compared with the first one only in the same condition.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -6,28 +8,43 @@ use std::collections::BTreeMap;
 use rust_decimal::Decimal;
 use serde::Serialize;
 
+use crate::input::Case;
 use crate::result::{
-    PolicyTrials, TRIAL_VALUES, TrialValues, ValueInfo, WORK_CENTER_VALUES, WorkCenterHours,
+    CaseTrials, TRIAL_VALUES, TrialValues, ValueInfo, WORK_CENTER_VALUES, WorkCenterHours,
     round_stored,
 };
 use mrp_core::ExtKey;
 
-/// The report of one policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PolicyReport {
+/// The report of one policy in one condition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaseReport {
+    /// The positions of the policy and of the condition.
+    pub case: Case,
     /// The policy name.
-    pub name: String,
+    pub policy: String,
+    /// The name of the condition.
+    pub condition: String,
+    /// The statistics, or the message of a failed case.
+    pub outcome: Result<CaseStatistics, String>,
+}
+
+/// The statistics of one completed case.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CaseStatistics {
     /// One statistic for each name in [TRIAL_VALUES].
     pub values: BTreeMap<&'static str, Statistic>,
     /// One entry for each work center, in the order of the IDs.
     pub work_centers: Vec<WorkCenterReport>,
-    /// Absent for the first policy and for a run with one trial.
+    /// Comparison with the first policy in the same condition.
+    ///
+    /// Absent for the first policy, for a run with one trial, and if the first
+    /// policy failed in this condition.
     pub compared_with_first: Option<Comparison>,
-    /// Absent for a run from before the extra days.
+    /// Extra days and open lines. Absent for a run from before the extra days.
     pub extra_days: Option<ExtraDays>,
 }
 
-/// The extra days of all trials of a policy, and the lines that were still open after them.
+/// The extra days of all trials of a case, and the lines that were still open after them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ExtraDays {
     /// Mean number of extra days, rounded to six places.
@@ -40,7 +57,7 @@ pub struct ExtraDays {
     pub open_lines_max: u32,
 }
 
-/// The statistics of one work center under one policy.
+/// The statistics of one work center in one case.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WorkCenterReport {
     /// The work center.
@@ -50,7 +67,7 @@ pub struct WorkCenterReport {
     pub values: BTreeMap<&'static str, Statistic>,
 }
 
-/// One value over all trials of a policy.
+/// One value over all trials of a case.
 ///
 /// A value can be absent in a trial. An example is the average of the days
 /// late if no line was shipped late.
@@ -82,7 +99,8 @@ pub enum Statistic {
 
 /// In how many trials a policy was better than the first policy.
 ///
-/// Each trial is compared with the same trial of the first policy.
+/// Each trial is compared with the same trial of the first policy in the same
+/// condition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Comparison {
     /// Fewer missed lines are better.
@@ -104,40 +122,53 @@ pub struct Outcomes {
     pub worse: u32,
 }
 
-/// Calculates the report of all policies in their order.
+/// Calculates the report of all cases in their order.
 ///
 /// All values are first rounded to six places. The report of a result is
 /// therefore equal to the report of the stored rows of that result.
 ///
 /// # Panics
 ///
-/// Panics if the policies do not have the same number of trials, at least
-/// one. [crate::result::validate_trials] refuses such a result.
+/// Panics if the completed cases do not have the same number of trials, at least
+/// one. [crate::result::validate_cases] refuses such a result.
 #[must_use]
-pub fn report(policies: &[PolicyTrials]) -> Vec<PolicyReport> {
-    let Some(first) = policies.first() else {
-        return Vec::new();
-    };
-    let count = first.trials.len();
-    assert!(count > 0, "a policy without trials has no report");
-    policies
+pub fn report(cases: &[CaseTrials]) -> Vec<CaseReport> {
+    let mut completed = cases.iter().filter_map(|row| row.outcome.as_ref().ok());
+    let count = completed.next().map_or(1, Vec::len);
+    assert!(count > 0, "a case without trials has no report");
+    let first: BTreeMap<_, _> = cases
         .iter()
-        .enumerate()
-        .map(|(index, policy)| {
-            assert_eq!(
-                policy.trials.len(),
-                count,
-                "policy {:?} has another number of trials",
-                policy.name
-            );
-            PolicyReport {
-                name: policy.name.clone(),
-                values: statistics(TRIAL_VALUES, &policy.trials.iter().collect::<Vec<_>>()),
-                work_centers: work_centers(&policy.trials),
-                compared_with_first: (index > 0 && count > 1)
-                    .then(|| compare(&first.trials, &policy.trials)),
-                extra_days: extra_days(&policy.trials),
-            }
+        .filter(|row| row.case.policy == 0)
+        .filter_map(|row| Some((row.case.condition, row.outcome.as_ref().ok()?)))
+        .collect();
+    let calculate = |row: &CaseTrials, trials: &Vec<TrialValues>| {
+        assert_eq!(
+            trials.len(),
+            count,
+            "policy {:?} has another number of trials in condition {:?}",
+            row.policy,
+            row.condition
+        );
+        let first = first.get(&row.case.condition);
+        CaseStatistics {
+            values: statistics(TRIAL_VALUES, &trials.iter().collect::<Vec<_>>()),
+            work_centers: work_centers(trials),
+            compared_with_first: first
+                .filter(|_| row.case.policy > 0 && count > 1)
+                .map(|first| compare(first, trials)),
+            extra_days: extra_days(trials),
+        }
+    };
+    cases
+        .iter()
+        .map(|row| CaseReport {
+            case: row.case,
+            policy: row.policy.clone(),
+            condition: row.condition.clone(),
+            outcome: match &row.outcome {
+                Ok(trials) => Ok(calculate(row, trials)),
+                Err(message) => Err(message.clone()),
+            },
         })
         .collect()
 }
@@ -158,14 +189,15 @@ fn extra_days(trials: &[TrialValues]) -> Option<ExtraDays> {
     })
 }
 
-/// Describes the lines that were still open after the last extra day, one text for each policy.
+/// Describes the lines that were still open after the last extra day, one text for each case.
 ///
 /// A run without extra days has no such text.
 #[must_use]
-pub fn open_line_warnings(policies: &[PolicyTrials]) -> Vec<String> {
-    let policies = policies.iter().filter_map(|policy| {
-        let open = policy
-            .trials
+pub fn open_line_warnings(cases: &[CaseTrials]) -> Vec<String> {
+    let several = cases.iter().any(|row| row.case.condition > 0);
+    let texts = cases.iter().filter_map(|row| {
+        let all = row.outcome.as_ref().ok()?;
+        let open = all
             .iter()
             .filter(|trial| trial.lines_not_shipped > 0 && trial.extra_days > Some(0));
         let trials = open.clone().count();
@@ -176,16 +208,24 @@ pub fn open_line_warnings(policies: &[PolicyTrials]) -> Vec<String> {
             _ => format!("{lines} sales lines were"),
         };
         let ending = if days == 1 { "" } else { "s" };
-        let place = match policy.trials.len() {
+        let place = match all.len() {
             1 => String::new(),
             all => format!(" in the worst trial. {trials} of {all} trials had an open line"),
         };
+        let case = case_name(&row.policy, several.then_some(&*row.condition));
         Some(format!(
-            "Policy {}: {lines} still not shipped after {days} extra day{ending}{place}.",
-            policy.name
+            "{case}: {lines} still not shipped after {days} extra day{ending}{place}."
         ))
     });
-    policies.collect()
+    texts.collect()
+}
+
+/// Names a case at the start of a warning. A run with one condition does not name it.
+pub(crate) fn case_name(policy: &str, condition: Option<&str>) -> String {
+    match condition {
+        Some(condition) => format!("Policy {policy}, condition {condition}"),
+        None => format!("Policy {policy}"),
+    }
 }
 
 fn work_centers(trials: &[TrialValues]) -> Vec<WorkCenterReport> {

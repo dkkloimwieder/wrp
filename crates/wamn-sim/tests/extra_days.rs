@@ -3,6 +3,7 @@
 #[path = "common/factory.rs"]
 mod factory;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,13 +13,13 @@ use mrp_core::fixture::day;
 use mrp_core::horizon::calculation_horizons;
 use sim_core::result::TrialValues;
 use sim_core::runner::{NoRunWatch, run};
-use sim_core::settings::{EventRange, Events, LateEvents, RunSettings};
+use sim_core::settings::{EventVariants, LateVariant, Range, RunSettings};
 use sqlx::PgPool;
 use tokio::time::sleep;
 use uuid::Uuid;
 use wamn_sim::{
-    Error, RunStatus, SimulationSettings, StoredRun, cancel_run, format_run, read_record, read_run,
-    start_data, start_run,
+    Error, RunStatus, StoredRun, cancel_run, format_run, read_record, read_run, start_data,
+    start_run,
 };
 
 const DISPLAY_DAYS: i32 = factory::DISPLAY.cast_signed();
@@ -33,7 +34,7 @@ fn short() -> RunSettings {
 }
 
 async fn simulate(pool: &PgPool, run: RunSettings) -> Result<StoredRun, Error> {
-    let run = start_run(pool, SimulationSettings { note: None, run }).await?;
+    let run = start_run(pool, run.into()).await?;
     let id = run.run_id();
     run.complete(|_| {}).await?;
     read_run(pool, id).await
@@ -50,8 +51,8 @@ async fn item_costs(pool: &PgPool, run: Uuid) -> sqlx::Result<Vec<String>> {
 }
 
 fn trials(run: &StoredRun) -> Vec<TrialValues> {
-    let policies = run.policies.iter().flatten();
-    policies.flat_map(|policy| policy.trials.clone()).collect()
+    let cases = run.results.iter().flatten();
+    cases.flat_map(|case| case.trials().to_vec()).collect()
 }
 
 /// Every value that must not see the extra days.
@@ -79,19 +80,15 @@ async fn extra_days_change_only_the_shipments_and_are_stored(pool: PgPool) -> Te
         .await?;
     let mut settings = short();
     settings.trials = 2;
-    let range = |low, likely, high| EventRange {
-        low: decimal(low),
-        likely: decimal(likely),
-        high: decimal(high),
-    };
-    settings.events = Some(Events {
-        run_time_factor: Some(range("0.9", "1.2", "2")),
-        late_purchases: Some(LateEvents {
+    let range = |low, high| Range::normal(decimal(low), decimal(high));
+    settings.event_variants = EventVariants {
+        run_time_pct: vec![range("-10", "100")],
+        late_purchases: vec![LateVariant {
             percent: 40.into(),
-            days: range("1", "3", "15"),
-        }),
-        ..Events::default()
-    });
+            days: range("1", "15"),
+        }],
+        ..EventVariants::default()
+    };
     settings.max_extra_days = 0;
     let without = simulate(&pool, settings.clone()).await?;
     settings.max_extra_days = 40;
@@ -238,8 +235,8 @@ async fn only_a_used_extra_day_calculates_its_horizon(pool: PgPool) -> TestResul
     let complete = prepare(&pool, short()).await?;
     let mut data = start_data(&pool, &complete).await?;
     // 15 counted plans, and the first and the last plan of the extra days.
-    let inputs = &data.policies[0];
-    assert_eq!(inputs.horizons.len(), 17);
+    let inputs = &data.bases[0];
+    assert_eq!(data.cases[0].horizons.len(), 17);
     let later = run(&data, &NoRunWatch)?;
 
     let days = (0..195).map(|n| (day(n), day(n + DISPLAY_DAYS)));
@@ -248,9 +245,13 @@ async fn only_a_used_extra_day_calculates_its_horizon(pool: PgPool) -> TestResul
     assert!(horizons.last() <= Some(&inputs.snapshot.calc_horizon_date));
     let mut full = (**inputs).clone();
     full.later_horizons = false;
-    full.horizons = days.clone().map(|(day, _)| day).zip(horizons).collect();
-    let full = Arc::new(full);
-    data.policies = data.policies.iter().map(|_| full.clone()).collect();
+    let horizons: BTreeMap<_, _> = days.clone().map(|(day, _)| day).zip(horizons).collect();
+    let horizons = Arc::new(horizons);
+    data.bases[0] = Arc::new(full);
+    for case in &mut data.cases {
+        assert_eq!(case.base, 0);
+        case.horizons = horizons.clone();
+    }
     assert_eq!(run(&data, &NoRunWatch)?, later);
 
     // A source that ends in the extra days adds its last day and the day after it. An end
@@ -265,8 +266,9 @@ async fn only_a_used_extra_day_calculates_its_horizon(pool: PgPool) -> TestResul
         .bind(end)
         .execute(&pool)
         .await?;
-        let inputs = &start_data(&pool, &complete).await?.policies[0];
-        assert_eq!(inputs.horizons.len(), calculated, "{end}");
+        let data = start_data(&pool, &complete).await?;
+        let inputs = &data.bases[0];
+        assert_eq!(data.cases[0].horizons.len(), calculated, "{end}");
         let horizons = calculation_horizons(&inputs.snapshot, days.clone())?;
         assert!(horizons.iter().max() <= Some(&inputs.snapshot.calc_horizon_date));
     }
@@ -297,14 +299,7 @@ async fn a_cancel_works_in_the_extra_days(pool: PgPool) -> TestResult {
     settings.threads = Some(1);
     settings.policies.truncate(1);
     let counted_plans = 15;
-    let run = start_run(
-        &pool,
-        SimulationSettings {
-            note: None,
-            run: settings,
-        },
-    )
-    .await?;
+    let run = start_run(&pool, settings.into()).await?;
     let id = run.run_id();
     let work = tokio::spawn(run.complete(|_| {}));
     let stopped = loop {
@@ -390,14 +385,7 @@ async fn impossible_plans_count_at_the_end_of_each_trial(pool: PgPool) -> TestRe
     settings.trials = 20;
     settings.threads = Some(1);
     settings.policies.truncate(1);
-    let run = start_run(
-        &pool,
-        SimulationSettings {
-            note: None,
-            run: settings,
-        },
-    )
-    .await?;
+    let run = start_run(&pool, settings.into()).await?;
     let id = run.run_id();
     let work = tokio::spawn(run.complete(|_| {}));
     let mut seen = false;
@@ -434,7 +422,7 @@ async fn a_warning_names_only_the_days_that_were_read(pool: PgPool) -> TestResul
     let mut settings = short();
     settings.max_extra_days = 5;
     let data = start_data(&pool, &prepare(&pool, settings.clone()).await?).await?;
-    let through = data.policies[0].snapshot.calc_horizon_date;
+    let through = data.bases[0].snapshot.calc_horizon_date;
     let expected = format!("No sale and no forecast is due from 2026-01-20 through {through}. ");
     assert!(
         data.warnings[0].starts_with(&expected),
@@ -505,7 +493,7 @@ async fn a_wrong_source_that_starts_later_ends_the_extra_days(pool: PgPool) -> T
     .await?;
     let data = start_data(&pool, &prepare(&pool, settings).await?).await?;
     let days = (0..195).map(|n| (day(n), day(n + DISPLAY_DAYS)));
-    let horizons = calculation_horizons(&data.policies[0].snapshot, days)?;
+    let horizons = calculation_horizons(&data.bases[0].snapshot, days)?;
     let possible = horizons.iter().take_while(|end| **end < start).count();
     assert!((20..180).contains(&possible), "{possible}");
     assert_eq!(

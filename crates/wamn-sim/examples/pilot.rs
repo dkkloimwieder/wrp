@@ -227,9 +227,9 @@ async fn main() -> Result<()> {
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner);
     for (index, policy) in data.settings.policies.iter().enumerate() {
-        let rows = trials.iter().filter(|(id, _)| id.policy == index);
+        let rows = trials.iter().filter(|(id, _)| id.case.policy == index);
         let all: Vec<_> = rows.flat_map(|(_, clock)| clock.rows.clone()).collect();
-        let first = trials.iter().find(|(id, _)| id.policy == index);
+        let first = trials.iter().find(|(id, _)| id.case.policy == index);
         let first = first
             .map(|(_, clock)| clock.rows.as_slice())
             .unwrap_or_default();
@@ -242,11 +242,11 @@ async fn main() -> Result<()> {
         print_mean("  all", &all);
     }
     println!();
-    for policy in &result.policies {
-        let trial = &policy.trials[0];
+    for case in &result.cases {
+        let trial = &case.trials()[0];
         println!(
             "{}: due {}, on time {}, late {}, not shipped {}, stock {:.0}, setup {:.1} h, run {:.1} h",
-            policy.name,
+            case.policy,
             trial.lines_due,
             trial.lines_on_time,
             trial.lines_late,
@@ -272,7 +272,7 @@ async fn main() -> Result<()> {
                 writeln!(
                     file,
                     "{},{},{},{},{},{},{},{},{}",
-                    id.policy + 1,
+                    id.case.policy + 1,
                     id.trial,
                     row.date,
                     steps.join(","),

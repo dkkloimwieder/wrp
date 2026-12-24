@@ -1022,13 +1022,5 @@ async fn an_answer_never_mixes_two_conditions(pool: PgPool) -> TestResult {
         answer["dimensions"][0]["members"][0]["details"]["quantity"],
         "4"
     );
-
-    // The report still has only the first condition.
-    let policies = wamn_sim::read_run(&pool, run).await?.policies;
-    let trials = policies.unwrap_or_default();
-    assert_eq!(
-        trials.iter().map(|p| p.trials.len()).collect::<Vec<_>>(),
-        [5, 5]
-    );
     Ok(())
 }

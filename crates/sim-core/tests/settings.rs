@@ -11,7 +11,7 @@ use sched_core::PriorityPolicy;
 use sched_core::material::MaterialScope;
 use sim_core::fixture::{date, settings};
 use sim_core::settings::{
-    CombineDays, EventRange, Events, LateEvents, Policy, RunSettings, StationStopEvents,
+    CombineDays, Distribution, EventVariants, LateVariant, Policy, Range, RunSettings, StopVariant,
 };
 
 const MAX_THREADS: u32 = 8;
@@ -20,12 +20,8 @@ fn number(text: &str) -> Decimal {
     text.parse().unwrap()
 }
 
-fn range(low: &str, likely: &str, high: &str) -> EventRange {
-    EventRange {
-        low: number(low),
-        likely: number(likely),
-        high: number(high),
-    }
+fn range(low: &str, high: &str) -> Range {
+    Range::normal(number(low), number(high))
 }
 
 /// Returns each fault as its path, a colon and its message.
@@ -57,11 +53,11 @@ fn json_of_the_order_is_read_with_its_defaults() -> serde_json::Result<()> {
                  "capacity_buffer_days": 2, "max_days_early": -1, "material_scope": "order",
                  "priority_policy": "critical_ratio", "forecast_scenario": "high"}
             ],
-            "events": {
-                "station_stops": {"mean_open_hours": "200", "repair_hours": {"low": "1", "likely": "4", "high": "24"}},
-                "run_time_factor": {"low": "0.90", "likely": "1", "high": "1.25"},
-                "late_purchases": {"percent": "20", "days": {"low": "1", "likely": "3", "high": "15"}},
-                "assembly_scrap_pct": {"low": "0", "likely": "2", "high": "13"}
+            "event_variants": {
+                "station_stops": [{"mean_open_hours": "200", "repair_hours": {"low": "1", "high": "24"}, "distribution": "even"}],
+                "run_time_pct": [{"low": "-10", "high": "25"}, {"low": "0", "high": "5", "distribution": "long_tail"}],
+                "late_purchases": [{"percent": "20", "days": {"low": "1", "high": "15"}}],
+                "assembly_scrap_pct": []
             }
         }"#,
     )?;
@@ -81,9 +77,15 @@ fn json_of_the_order_is_read_with_its_defaults() -> serde_json::Result<()> {
         PriorityPolicy::from(other.priority_policy),
         PriorityPolicy::CriticalRatio
     );
-    let events = settings.events.as_ref().unwrap();
-    assert_eq!(events.run_time_factor, Some(range("0.90", "1", "1.25")));
-    assert_eq!(events.late_transfers, None);
+    let events = &settings.event_variants;
+    // An omitted distribution is the normal one.
+    let mut second = range("0", "5");
+    second.distribution = Distribution::LongTail;
+    assert_eq!(events.run_time_pct, [range("-10", "25"), second]);
+    let repair = events.station_stops[0].repair_hours;
+    assert_eq!(repair.distribution, Distribution::Even);
+    assert_eq!(events.late_purchases[0].days, range("1", "15"));
+    assert!(events.late_transfers.is_empty() && events.assembly_scrap_pct.is_empty());
 
     let text = serde_json::to_string(&settings)?;
     assert_eq!(serde_json::from_str::<RunSettings>(&text)?, settings);
@@ -132,10 +134,7 @@ fn every_fault_is_in_one_error() {
         s.policies[0].forecast_scenario = " ".into();
         s.policies.push(Policy::new("other"));
         s.policies[1].capacity_limit_pct = Some(number("0"));
-        s.events = Some(Events {
-            assembly_scrap_pct: Some(range("0", "2", "101")),
-            ..Events::default()
-        });
+        s.event_variants.assembly_scrap_pct = vec![range("0", "101")];
     });
     assert_eq!(
         found,
@@ -148,7 +147,7 @@ fn every_fault_is_in_one_error() {
             "policies[0].max_days_early: must be at least -1",
             "policies[0].forecast_scenario: must not be empty",
             "policies[1].capacity_limit_pct: must be from 1 to 100",
-            "events.assembly_scrap_pct.high: must be from 0 to 100",
+            "event_variants.assembly_scrap_pct[0].high: must be from 0 to 100",
         ]
     );
 }
@@ -184,7 +183,9 @@ fn a_fault_is_readable_as_text_and_as_json() {
     );
     assert_eq!(
         serde_json::to_value(&error.setting_faults()[0]).unwrap(),
-        serde_json::json!({"field": "days", "message": "must be at least 1"})
+        serde_json::json!({
+            "code": "invalid_setting", "field": "days", "message": "must be at least 1"
+        })
     );
 }
 
@@ -199,10 +200,10 @@ fn a_seed_and_a_name_have_an_upper_limit() {
     );
     // The limit counts characters and not bytes.
     let name = |length| faults(|s| s.policies[0].name = "ü".repeat(length));
-    assert_eq!(name(100), Vec::<String>::new());
+    assert_eq!(name(200), Vec::<String>::new());
     assert_eq!(
-        name(101),
-        ["policies[0].name: must have at most 100 characters"]
+        name(201),
+        ["policies[0].name: must have at most 200 characters"]
     );
 }
 
@@ -271,7 +272,7 @@ fn policies_need_different_names_and_a_plan_past_the_next_plan() {
     assert_eq!(short(7), Vec::<String>::new());
     assert_eq!(
         short(6),
-        ["policies[0].display_horizon_days: must be at least replan_days"]
+        ["policies[0].display_horizon_days: must be at least Days between plans"]
     );
 }
 
@@ -347,56 +348,92 @@ fn extra_days_follow_the_counted_days_and_have_a_limit() {
 
 #[test]
 fn events_need_ordered_ranges_inside_their_limits() {
-    let events = |events: Events| faults(|s| s.events = Some(events));
-    assert_eq!(events(Events::default()), Vec::<String>::new());
+    let events = |variants: EventVariants| faults(|s| s.event_variants = variants);
+    assert_eq!(events(EventVariants::default()), Vec::<String>::new());
     let late = |percent, days| {
-        events(Events {
-            late_transfers: Some(LateEvents {
+        events(EventVariants {
+            late_transfers: vec![LateVariant {
                 percent: number(percent),
                 days,
-            }),
-            ..Events::default()
+            }],
+            ..EventVariants::default()
         })
     };
-    // The order uses a range with low = likely.
-    assert_eq!(late("10", range("1", "1", "5")), Vec::<String>::new());
+    assert_eq!(late("10", range("1", "5")), Vec::<String>::new());
+    assert_eq!(late("10", range("5", "5")), Vec::<String>::new());
     assert_eq!(
-        late("101", range("1", "1", "5")),
-        ["events.late_transfers.percent: must be from 0 to 100"]
-    );
-    for days in [range("2", "1", "5"), range("1", "6", "5")] {
-        assert_eq!(
-            late("10", days),
-            ["events.late_transfers.days: must have low <= likely <= high"]
-        );
-    }
-    assert_eq!(
-        late("10", range("-1", "1", "5")),
-        ["events.late_transfers.days.low: must be from 0 to 100000"]
+        late("101", range("1", "5")),
+        ["event_variants.late_transfers[0].percent: must be from 0 to 100"]
     );
     assert_eq!(
-        late("10", range("1", "1", "1.0000001")),
-        ["events.late_transfers.days.high: must have at most 6 decimal places"]
+        late("10", range("6", "5")),
+        ["event_variants.late_transfers[0].days: low must not be above high"]
+    );
+    assert_eq!(
+        late("10", range("-1", "5")),
+        ["event_variants.late_transfers[0].days.low: must be from 0 to 100000"]
+    );
+    assert_eq!(
+        late("10", range("1", "1.0000001")),
+        ["event_variants.late_transfers[0].days.high: must have at most 6 decimal places"]
     );
 
     let stops = |mean, repair_hours| {
-        events(Events {
-            station_stops: Some(StationStopEvents {
+        events(EventVariants {
+            station_stops: vec![StopVariant {
                 mean_open_hours: number(mean),
                 repair_hours,
-            }),
-            ..Events::default()
+            }],
+            ..EventVariants::default()
         })
     };
-    assert_eq!(stops("200", range("1", "4", "24")), Vec::<String>::new());
+    assert_eq!(stops("200", range("1", "24")), Vec::<String>::new());
     for mean in ["-1", "0", "100000.1"] {
         assert_eq!(
-            stops(mean, range("1", "4", "24")),
-            ["events.station_stops.mean_open_hours: must be above 0 and at most 100000"]
+            stops(mean, range("1", "24")),
+            ["event_variants.station_stops[0].mean_open_hours: must be from 0.000001 to 100000"]
         );
     }
     assert_eq!(
-        stops("200", range("1", "4", "100001")),
-        ["events.station_stops.repair_hours.high: must be from 0 to 100000"]
+        stops("200", range("1", "100001")),
+        ["event_variants.station_stops[0].repair_hours.high: must be from 0 to 100000"]
+    );
+
+    let changes = |setup: Range, run: Range| {
+        events(EventVariants {
+            setup_time_pct: vec![setup],
+            run_time_pct: vec![run],
+            ..EventVariants::default()
+        })
+    };
+    let widest = changes(range("-100", "1000"), range("-99.9999", "1000"));
+    assert_eq!(widest, Vec::<String>::new());
+    assert_eq!(
+        changes(range("0", "0.00001"), range("-100", "0")),
+        [
+            "event_variants.setup_time_pct[0].high: must have at most 4 decimal places",
+            "event_variants.run_time_pct[0].low: must be from -99.9999 to 1000",
+        ]
+    );
+}
+
+#[test]
+fn two_equal_variants_of_one_event_are_a_fault() {
+    let runs = |variants: Vec<Range>| faults(|s| s.event_variants.run_time_pct = variants);
+    let with = |distribution, low, high| Range {
+        distribution,
+        ..range(low, high)
+    };
+    let even = Distribution::Even;
+    // Another distribution makes another variant, but not for a fixed value.
+    let different = vec![range("0", "5"), with(even, "0", "5"), range("5", "5")];
+    assert_eq!(runs(different), Vec::<String>::new());
+    assert_eq!(
+        runs(vec![range("1", "2"), range("0", "5"), range("0.0", "5.00")]),
+        ["event_variants.run_time_pct[2]: is equal to variant 2"]
+    );
+    assert_eq!(
+        runs(vec![range("5", "5"), with(even, "5", "5")]),
+        ["event_variants.run_time_pct[1]: is equal to variant 1"]
     );
 }

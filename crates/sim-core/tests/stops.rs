@@ -6,7 +6,7 @@ use rust_decimal::Decimal;
 use sched_core::{SchedTime, TimeInterval};
 use sim_core::events::{MeanHours, Range, StationStops, station_stop};
 use sim_core::fixture::DAY_S;
-use sim_core::random::Trial;
+use sim_core::random::{Distribution, Trial};
 use sim_core::stations::StationStopList;
 
 const TRIAL: Trial = Trial { seed: 7, number: 3 };
@@ -18,7 +18,7 @@ fn hours(tenths: i64) -> Decimal {
 fn stops(mean: i64) -> StationStops {
     StationStops {
         mean_open: MeanHours::new(hours(mean)).unwrap(),
-        repair: Range::new(hours(1), hours(20), hours(400)).unwrap(),
+        repair: Range::new(hours(1), hours(400), Distribution::Normal).unwrap(),
     }
 }
 

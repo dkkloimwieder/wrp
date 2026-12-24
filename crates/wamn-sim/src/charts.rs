@@ -8,7 +8,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::Error;
-use crate::store::{FIRST_CONDITION, check_id};
+use crate::store::check_id;
 
 // Both limits together keep one JSON document below ten megabytes. With many trials
 // the values of the trials decide its size, and with few trials the keys of the rows.
@@ -26,7 +26,6 @@ const STOCK_COLUMNS: usize = 2;
 #[derive(Serialize)]
 struct Row<'a, T> {
     sim_run_id: &'a str,
-    condition_number: u32,
     #[serde(flatten)]
     row: T,
 }
@@ -34,6 +33,7 @@ struct Row<'a, T> {
 #[derive(Serialize)]
 struct Line<'a> {
     policy_number: u32,
+    condition_number: u32,
     sales_order_line_id: &'a str,
     sales_order_id: &'a str,
     customer_id: &'a str,
@@ -52,6 +52,7 @@ impl<'a> From<&'a LineRow> for Line<'a> {
     fn from(row: &'a LineRow) -> Self {
         Self {
             policy_number: row.policy_number,
+            condition_number: row.condition_number,
             sales_order_line_id: &row.sales_order_line_id.0,
             sales_order_id: &row.owner.sales_order_id.0,
             customer_id: &row.owner.customer_id.0,
@@ -157,7 +158,6 @@ async fn insert_rows<'a, T, R: Serialize>(
             .iter()
             .map(|row| Row {
                 sim_run_id,
-                condition_number: FIRST_CONDITION,
                 row: stored(row),
             })
             .collect();

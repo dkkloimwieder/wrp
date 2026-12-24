@@ -1,7 +1,7 @@
 //! The JSON document of a run and its faults.
 
 use serde_json::{Value, json};
-use sim_core::settings::CombineDays;
+use sim_core::settings::{CombineDays, EventVariants};
 use wamn_sim::{SimulationSettings, parse_settings, processors};
 
 fn faults(document: &Value) -> Vec<String> {
@@ -31,22 +31,25 @@ fn both_example_files_are_valid_and_say_that_their_numbers_are_invented() {
         let note = settings.note.as_deref().unwrap();
         assert!(note.starts_with("The numbers are invented."), "{note}");
     }
-    assert_eq!(quiet.run.events, None);
+    assert_eq!(quiet.run.event_variants, EventVariants::default());
     assert_eq!(quiet.run.trials, 1);
-    // The order gives these ranges as low / likely / high.
-    let events = serde_json::to_value(random.run.events.unwrap()).unwrap();
+    let events = serde_json::to_value(random.run.event_variants).unwrap();
     let range =
-        |low: &str, likely: &str, high: &str| json!({"low": low, "likely": likely, "high": high});
+        |low: &str, high: &str| json!([{"low": low, "high": high, "distribution": "normal"}]);
+    let late = |percent: &str, high: &str| json!([{"percent": percent, "days": {"low": "1", "high": high}, "distribution": "long_tail"}]);
     assert_eq!(
         events,
         json!({
-            "station_stops": {"mean_open_hours": "200", "repair_hours": range("1", "4", "24")},
-            "run_time_factor": range("0.90", "1.00", "1.25"),
-            "setup_time_factor": range("0.80", "1.00", "1.50"),
-            "late_purchases": {"percent": "20", "days": range("1", "3", "15")},
-            "late_transfers": {"percent": "10", "days": range("1", "1", "5")},
-            "part_use_factor": range("1.00", "1.01", "1.05"),
-            "assembly_scrap_pct": range("0", "2", "13")
+            "setup_time_pct": range("-20", "50"),
+            "run_time_pct": range("-10", "25"),
+            "part_use_pct": range("0", "4"),
+            "assembly_scrap_pct": range("0", "10"),
+            "late_purchases": late("20", "15"),
+            "late_transfers": late("10", "5"),
+            "station_stops": [{
+                "mean_open_hours": "200", "repair_hours": {"low": "1", "high": "24"},
+                "distribution": "long_tail"
+            }]
         })
     );
     // Only the events and the trials differ, so the two results can be compared.
@@ -59,21 +62,22 @@ fn null_and_an_omitted_value_mean_the_default() {
     let explicit = json!({
         "note": null, "start_date": "2026-01-05", "warm_up_days": null, "days": 10,
         "max_extra_days": null, "trials": null, "seed": null, "threads": null, "events": null,
+        "event_variants": null,
         "policies": [{
             "name": "base", "replan_days": null, "display_horizon_days": null,
             "combine_days": null, "plan_capacity": null, "capacity_limit_pct": null,
             "capacity_buffer_days": null, "max_days_early": null, "material_scope": null,
-            "priority_policy": null, "forecast_scenario": null
-        }]
+            "priority_policy": null, "forecast_scenario": null, "item_settings": null
+        }],
+        "conditions": null, "vary": null, "vary_combinations": null
     });
     assert_eq!(parse_settings(&explicit).unwrap(), omitted);
     let run = omitted.run;
     assert_eq!((run.warm_up_days, run.trials, run.seed), (0, 1, 0));
     assert_eq!(run.max_extra_days, 180);
     assert_eq!(run.policies[0].display_horizon_days, 180);
-    let events = json!({"late_purchases": null});
     let mut document = small();
-    document["events"] = events;
+    document["event_variants"] = json!({"late_purchases": null, "run_time_pct": []});
     assert_eq!(faults(&document), Vec::<String>::new());
 }
 
@@ -133,13 +137,16 @@ fn wrong_types_and_wrong_values_are_reported_together() {
             {"replan": 1},
             "third"
         ],
-        "events": {
-            "run_time_factor": {"low": "2", "likely": "x", "high": "1"},
-            "setup_time_factor": {"low": "2", "likely": "1", "high": "3"},
-            "late_purchases": {"percent": "120", "days": {"low": "1", "likely": "3"}},
-            "assembly_scrap_pct": {"low": "4", "likely": "3", "high": "15", "mid": "1"},
-            "fire": {}
-        }
+        "event_variants": {
+            "run_time_pct": [{"low": "2", "high": "x"}, {"low": "2", "high": "1"}],
+            "setup_time_pct": [{"low": "2", "high": "3", "likely": "2"}],
+            "late_purchases": [{"percent": "120", "days": {"low": "1"}, "distribution": "flat"}],
+            "assembly_scrap_pct": [{"low": "4", "high": "3"}, {"low": "1", "high": "2"},
+                                   {"low": "1.0", "high": "2.0"}],
+            "late_transfers": {"percent": "5"},
+            "run_time_factor": {}
+        },
+        "events": {}
     });
     assert_eq!(
         faults(&document),
@@ -159,16 +166,20 @@ fn wrong_types_and_wrong_values_are_reported_together() {
             "policies[2].replan is not a known setting",
             "policies[2].name is required",
             "policies[3] must be an object",
-            "events.fire is not a known setting",
-            "events.run_time_factor.likely must be a decimal number as text, such as \"12.5\"",
-            "events.late_purchases.days.high is required",
-            "events.assembly_scrap_pct.mid is not a known setting",
+            "events is replaced by event_variants",
+            "event_variants.run_time_factor is not a known setting",
+            "event_variants.setup_time_pct[0].likely is not a known setting",
+            "event_variants.run_time_pct[0].high must be a decimal number as text, such as \"12.5\"",
+            "event_variants.late_purchases[0].days.high is required",
+            "event_variants.late_purchases[0].distribution must be one of: normal, even, long_tail",
+            "event_variants.late_transfers must be a list",
             // The rules for the values come last.
             "policies[1].name must differ from every other name",
             "policies[1].capacity_limit_pct must be from 1 to 100",
-            "events.setup_time_factor must have low <= likely <= high",
-            "events.late_purchases.percent must be from 0 to 100",
-            "events.assembly_scrap_pct must have low <= likely <= high",
+            "event_variants.run_time_pct[1] low must not be above high",
+            "event_variants.assembly_scrap_pct[0] low must not be above high",
+            "event_variants.assembly_scrap_pct[2] is equal to variant 2",
+            "event_variants.late_purchases[0].percent must be from 0 to 100",
         ]
     );
 }
@@ -255,4 +266,20 @@ fn required_values_limits_and_the_document_itself_are_checked() {
     document["days"] = json!(3650);
     document["warm_up_days"] = json!("none");
     assert_eq!(faults(&document), ["warm_up_days must be a whole number"]);
+}
+
+#[test]
+fn a_wrong_number_does_not_make_two_variants_equal() {
+    let mut document = small();
+    // The placeholder of the wrong number is zero.
+    document["event_variants"] = json!({"run_time_pct": [
+        {"low": "0", "high": "x"}, {"low": "0", "high": "0"}, {"low": "3", "high": "2"}
+    ]});
+    assert_eq!(
+        faults(&document),
+        [
+            "event_variants.run_time_pct[0].high must be a decimal number as text, such as \"12.5\"",
+            "event_variants.run_time_pct[2] low must not be above high",
+        ]
+    );
 }

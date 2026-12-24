@@ -6,9 +6,12 @@ use mrp_core::ExtKey;
 use rust_decimal::Decimal;
 use serde_json::json;
 use sim_core::charts::Charts;
-use sim_core::report::{ExtraDays, Outcomes, Statistic, nearest_rank, open_line_warnings, report};
+use sim_core::input::Case;
+use sim_core::report::{
+    CaseStatistics, ExtraDays, Outcomes, Statistic, nearest_rank, open_line_warnings,
+};
 use sim_core::result::{
-    ItemCost, PolicyTrials, SimulationResult, TRIAL_VALUES, TrialValues, Unit, ValueType, run_cost,
+    CaseTrials, ItemCost, SimulationResult, TRIAL_VALUES, TrialValues, Unit, ValueType, run_cost,
     validate, work_center_hours,
 };
 
@@ -17,11 +20,41 @@ fn d(text: &str) -> Decimal {
     text.parse().unwrap()
 }
 
-fn policy(name: &str, trials: Vec<TrialValues>) -> PolicyTrials {
-    PolicyTrials {
-        name: name.into(),
-        trials,
+fn policy(name: &str, trials: Vec<TrialValues>) -> CaseTrials {
+    case(name, "stored data", Ok(trials))
+}
+
+fn case(policy: &str, condition: &str, outcome: Result<Vec<TrialValues>, String>) -> CaseTrials {
+    CaseTrials {
+        case: Case::default(),
+        policy: policy.into(),
+        condition: condition.into(),
+        outcome,
     }
+}
+
+/// Gives each row its place. The rows of one policy follow each other.
+fn numbered(mut rows: Vec<CaseTrials>, conditions: usize) -> Vec<CaseTrials> {
+    for (index, row) in rows.iter_mut().enumerate() {
+        row.case = Case {
+            policy: index / conditions,
+            condition: index % conditions,
+        };
+    }
+    rows
+}
+
+/// Calculates the statistics of completed policies in one condition.
+#[expect(
+    clippy::unwrap_used,
+    reason = "The policies of these tests are complete."
+)]
+fn report(policies: &[CaseTrials]) -> Vec<CaseStatistics> {
+    let reports = sim_core::report::report(&numbered(policies.to_vec(), 1));
+    reports
+        .into_iter()
+        .map(|row| row.outcome.unwrap())
+        .collect()
 }
 
 /// Lines on time, late and not shipped. Each late line is 2 days late and each open line 4 days old.
@@ -49,9 +82,9 @@ fn several(values: [&str; 4], trials_with_value: usize) -> Statistic {
     }
 }
 
-fn result(policies: Vec<PolicyTrials>, item_costs: Vec<ItemCost>) -> SimulationResult {
+fn result(policies: Vec<CaseTrials>, item_costs: Vec<ItemCost>) -> SimulationResult {
     SimulationResult {
-        policies,
+        cases: numbered(policies, 1),
         item_costs,
         charts: Charts::default(),
         warnings: Vec::new(),
@@ -61,6 +94,7 @@ fn result(policies: Vec<PolicyTrials>, item_costs: Vec<ItemCost>) -> SimulationR
 fn item(policy_number: u32) -> ItemCost {
     ItemCost {
         policy_number,
+        condition_number: 1,
         item_id: ExtKey("item".into()),
         site_location_id: ExtKey("site".into()),
         units: d("4"),
@@ -317,6 +351,18 @@ fn extra_days_have_a_mean_and_a_maximum_for_each_policy() {
           in the worst trial. 2 of 3 trials had an open line."
         ]
     );
+    // With several conditions the text names the condition. A failed case has no text.
+    let rows = numbered(
+        vec![
+            case("base", "today", Ok(vec![trial(Some(1), 1)])),
+            case("base", "slow", Err("no plan".into())),
+        ],
+        2,
+    );
+    assert_eq!(
+        open_line_warnings(&rows),
+        ["Policy base, condition today: 1 sales line was still not shipped after 1 extra day."]
+    );
 }
 
 #[test]
@@ -400,12 +446,114 @@ fn faults_name_the_policy_and_the_trial() {
         vec![],
         "a work center occurs twice",
     );
-    fault(vec![twin.clone()], vec![item(2)], "unknown policy number");
-    fault(vec![twin.clone()], vec![item(0)], "unknown policy number");
+    fault(vec![twin.clone()], vec![item(2)], "no completed case");
+    fault(vec![twin.clone()], vec![item(0)], "no completed case");
     fault(vec![twin.clone()], vec![item(1), item(1)], "twice");
     let no_units = ItemCost {
         units: d("0"),
         ..item(1)
     };
     fault(vec![twin], vec![no_units], "run cost");
+}
+
+#[test]
+fn a_policy_is_compared_only_in_the_same_condition() {
+    let missed = |numbers: [u32; 2]| Ok(numbers.map(|n| lines(10 - n, 0, n)).to_vec());
+    let rows = numbered(
+        vec![
+            case("base", "today", missed([4, 4])),
+            case("base", "slow", missed([8, 8])),
+            case("other", "today", missed([5, 5])),
+            case("other", "slow", missed([5, 8])),
+        ],
+        2,
+    );
+    let compared: Vec<_> = sim_core::report::report(&rows)
+        .into_iter()
+        .map(|row| row.outcome.unwrap().compared_with_first)
+        .collect();
+    let outcomes = |better, equal, worse| Outcomes {
+        better,
+        equal,
+        worse,
+    };
+    assert_eq!(compared[..2], [None, None]);
+    let [today, slow] = [2, 3].map(|index| compared[index].unwrap().missed_lines);
+    assert_eq!(today, outcomes(0, 0, 2));
+    assert_eq!(slow, outcomes(1, 1, 0));
+}
+
+#[test]
+fn a_failed_case_has_a_message_and_no_statistics() {
+    let trials = || Ok(vec![lines(1, 0, 0); 2]);
+    let rows = numbered(
+        vec![
+            case("base", "today", trials()),
+            case("base", "slow", Err("no plan".into())),
+            case("other", "today", Err("too many lots".into())),
+            case("other", "slow", trials()),
+        ],
+        2,
+    );
+    let mut complete = SimulationResult {
+        cases: rows.clone(),
+        item_costs: vec![item(1)],
+        charts: Charts::default(),
+        warnings: Vec::new(),
+    };
+    validate(&complete).unwrap();
+    // Policy 2 in condition 1 failed, so it has no cost.
+    complete.item_costs = vec![item(2)];
+    let error = validate(&complete).unwrap_err().to_string();
+    assert!(error.contains("no completed case"), "{error}");
+
+    let reports = sim_core::report::report(&rows);
+    let messages: Vec<_> = reports
+        .iter()
+        .map(|row| row.outcome.as_ref().err())
+        .collect();
+    let failed = ["no plan", "too many lots"].map(String::from);
+    assert_eq!(messages, [None, Some(&failed[0]), Some(&failed[1]), None]);
+    // The first policy has no trial to compare with in the second condition.
+    let last = reports[3].outcome.as_ref().unwrap();
+    assert_eq!(last.compared_with_first, None);
+    assert_eq!(last.values["lines_due"], several(["1"; 4], 2));
+}
+
+#[test]
+fn a_result_needs_every_policy_in_every_condition() {
+    let good = || Ok(vec![lines(1, 0, 0)]);
+    let complete = numbered(
+        vec![
+            case("base", "today", good()),
+            case("base", "slow", good()),
+            case("other", "today", good()),
+            case("other", "slow", good()),
+        ],
+        2,
+    );
+    let fault = |change: &dyn Fn(&mut Vec<CaseTrials>), expected: &str| {
+        let mut cases = complete.clone();
+        change(&mut cases);
+        let result = SimulationResult {
+            cases,
+            item_costs: Vec::new(),
+            charts: Charts::default(),
+            warnings: Vec::new(),
+        };
+        let error = validate(&result).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+    };
+    fault(&|rows| rows.truncate(3), "not in every condition");
+    fault(&|rows| rows.swap(1, 2), "case 2 is not policy 1");
+    fault(&|rows| rows[3].policy = "third".into(), "is also \"third\"");
+    fault(
+        &|rows| rows[3].condition = "fast".into(),
+        "is also \"fast\"",
+    );
+    fault(&|rows| rows[1].condition = "today".into(), "occurs twice");
+    fault(
+        &|rows| rows[3].outcome = Ok(vec![lines(1, 0, 0); 2]),
+        "policy \"other\", condition \"slow\" has 2 trials",
+    );
 }

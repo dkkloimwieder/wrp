@@ -122,7 +122,7 @@ async fn a_run_without_its_session_cannot_store_anything(pool: PgPool) -> TestRe
     assert!(error.is_run_lost(), "{error}");
     let lost = read_run(&pool, first.run_id()).await?;
     assert_eq!(lost.record.status, RunStatus::Failed);
-    assert_eq!(lost.policies, None);
+    assert_eq!(lost.results, None);
     assert_eq!(result_rows(&pool).await?, (0, 0));
     second.finish(&result, NONE).await?;
     Ok(())
@@ -289,7 +289,7 @@ async fn execute_stores_the_progress_and_the_results(pool: PgPool) -> TestResult
     let stored = read_run(&pool, id).await?;
     assert_eq!(stored.record.replans_done, 40);
     assert_eq!(stored.record.warnings, warnings);
-    assert_eq!(stored.policies, Some(expected.policies));
+    assert_eq!(stored.results, Some(expected.cases));
     Ok(())
 }
 
@@ -309,22 +309,25 @@ fn sleep_until_two_updates() {
 async fn a_failure_of_each_stage_is_stored_without_results(pool: PgPool) -> TestResult {
     let good = result(keys(&pool).await?);
     let mut wrong_sum = good.clone();
-    wrong_sum.policies[0].trials[1].lines_due += 1;
+    wrong_sum.cases[0].outcome.as_mut().expect("values")[1].lines_due += 1;
     let mut unknown_item = good.clone();
     unknown_item.item_costs[1].item_id.0 = uuid::Uuid::nil().to_string();
     let mut no_id = good.clone();
     no_id.item_costs[0].item_id.0 = "gear".into();
     // These results are valid, but the settings of the run name other policies or trials.
     let mut other_name = good.clone();
-    other_name.policies[1].name = "something else".into();
+    other_name.cases[1].policy = "something else".into();
     let mut other_order = good.clone();
-    other_order.policies.reverse();
+    other_order.cases.reverse();
+    for (policy, case) in other_order.cases.iter_mut().enumerate() {
+        case.case.policy = policy;
+    }
     let mut one_policy = good.clone();
-    one_policy.policies.truncate(1);
+    one_policy.cases.truncate(1);
     one_policy.item_costs.truncate(1);
     let mut one_trial = good.clone();
-    for policy in &mut one_trial.policies {
-        policy.trials.truncate(1);
+    for case in &mut one_trial.cases {
+        case.outcome.as_mut().expect("values").truncate(1);
     }
 
     type Calculated = Result<SimulationResult, String>;

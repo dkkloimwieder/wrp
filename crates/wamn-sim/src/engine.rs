@@ -46,7 +46,7 @@ impl RunWatch for Progress {
 
     // So the counter only grows and reaches the total with the last trial.
     fn plans_left_out(&self, trial: TrialId, plans: u32) {
-        self.add_replans(plans.saturating_add(self.impossible(trial.policy)));
+        self.add_replans(plans.saturating_add(self.impossible(trial.case.policy)));
     }
 
     fn trial_done(&self, _: TrialId) {

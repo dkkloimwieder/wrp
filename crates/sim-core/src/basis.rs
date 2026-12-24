@@ -13,7 +13,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use sched_core::{SchedTime, TimeInterval};
 
 use crate::calendar::SimClock;
-use crate::settings::RunSettings;
+use crate::settings::{ItemGroup, RunSettings};
 use crate::{SimError, error};
 
 const VALUE_SCALE: u32 = 10;
@@ -170,21 +170,13 @@ pub struct StationCalendar {
     pub open: Vec<TimeInterval>,
 }
 
-/// Group of an item in the stock values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StockGroup {
-    Purchased,
-    Assembly,
-    Finished,
-}
-
 /// An item at a site.
 #[derive(Debug)]
 pub(crate) struct Place {
     pub(crate) node: NodeKey,
     /// Unrounded standard cost of the preferred source.
     pub(crate) standard: Decimal,
-    pub(crate) group: StockGroup,
+    pub(crate) group: ItemGroup,
 }
 
 /// Cost of one source and the parts of it that the differences need.
@@ -372,9 +364,9 @@ impl CostBasis {
                 })?)?;
             }
             let group = match origin.source_type {
-                SourceType::Make if used.contains(&node.item_id) => StockGroup::Assembly,
-                SourceType::Make => StockGroup::Finished,
-                SourceType::Buy | SourceType::Transfer => StockGroup::Purchased,
+                SourceType::Make if used.contains(&node.item_id) => ItemGroup::Assembly,
+                SourceType::Make => ItemGroup::Finished,
+                SourceType::Buy | SourceType::Transfer => ItemGroup::Purchased,
             };
             positions
                 .entry(node.item_id.clone())

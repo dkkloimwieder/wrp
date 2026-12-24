@@ -12,7 +12,20 @@ use rust_decimal::Decimal;
 use sched_core::{PriorityPolicy, material::MaterialScope};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
+use crate::registry::{self, Place};
 use crate::{SimError, error};
+
+mod conditions;
+mod items;
+mod variants;
+
+pub use crate::random::Distribution;
+pub use conditions::{Condition, STORED_DATA};
+pub use items::{ByGroup, Change, ItemChanges, ItemGroup, ItemSettings, PlanningChoice};
+pub use variants::{
+    EQUAL_VARIANT, EventChoice, EventKey, EventVariants, Events, LOW_ABOVE_HIGH, LateVariant,
+    Range, StopVariant,
+};
 
 /// Most trials of a run.
 const MAX_TRIALS: u32 = 1_000;
@@ -32,12 +45,10 @@ const MAX_EXTRA_DAYS: u32 = 366;
 const MAX_SEED: u64 = (1 << 53) - 1;
 /// Most items whose stock history a user can ask for.
 pub const MAX_STOCK_ITEMS: usize = 100;
-/// Most characters of a policy name.
-const MAX_NAME: usize = 100;
-/// Highest value of an event range, the same limit as in the event functions.
-const MAX_EVENT_VALUE: u32 = 100_000;
-/// Event values have at most this many decimal places.
-const EVENT_SCALE: u32 = 6;
+/// Most cases of a run. A case is one policy in one condition.
+pub const MAX_CASES: usize = 50;
+/// Most characters of a name of a policy or a condition. Two long labels fit.
+const MAX_NAME: usize = 200;
 
 /// All inputs of a run except the data from the database.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,9 +83,19 @@ pub struct RunSettings {
     pub stock_items: Vec<String>,
     /// Policies to compare. The first one is the base of the comparison.
     pub policies: Vec<Policy>,
-    /// Random events. Absent means none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub events: Option<Events>,
+    /// Outside conditions. Each policy runs in each of them.
+    ///
+    /// The list is never empty. An omitted or empty list in JSON gives one
+    /// entry with the name [STORED_DATA] and without a change. A run needs the
+    /// matrix of these entries and the event variants, see [crate::matrix].
+    #[serde(
+        default = "conditions::stored_data",
+        deserialize_with = "conditions::read_list"
+    )]
+    pub conditions: Vec<Condition>,
+    /// Variants of the random events. An event without a variant never happens.
+    #[serde(default)]
+    pub event_variants: EventVariants,
 }
 
 /// One set of planning rules.
@@ -119,6 +140,9 @@ pub struct Policy {
     /// Forecast that MRP uses.
     #[serde(default = "default_scenario")]
     pub forecast_scenario: String,
+    /// Changes of the stored item settings.
+    #[serde(default, skip_serializing_if = "ItemSettings::is_empty")]
+    pub item_settings: ItemSettings,
 }
 
 fn one() -> u32 {
@@ -216,77 +240,53 @@ impl<'de> Deserialize<'de> for CombineDays {
     }
 }
 
-/// Random events. An absent event never happens.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Events {
-    /// Stations that stop and need a repair.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub station_stops: Option<StationStopEvents>,
-    /// Factor on the setup time of each operation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub setup_time_factor: Option<EventRange>,
-    /// Factor on the run time of each operation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_time_factor: Option<EventRange>,
-    /// Purchases that arrive after their promised date.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub late_purchases: Option<LateEvents>,
-    /// Transfers that arrive after their promised date.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub late_transfers: Option<LateEvents>,
-    /// Factor on the BOM quantity without its allowance.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub part_use_factor: Option<EventRange>,
-    /// Percent of the started units that a lot loses.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assembly_scrap_pct: Option<EventRange>,
+/// What a fault of a setting is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaultCode {
+    /// A wrong type, a wrong value or an unknown name.
+    InvalidSetting,
+    /// The setting does not have this mode or this item group.
+    UnsupportedMode,
+    /// Two settings change the same thing.
+    ConflictingSettings,
+    /// The event that the setting needs has no variant.
+    MissingEvent,
+    /// The run has more policies in conditions than the limit.
+    TooManyCases,
 }
 
-/// Stops of every station.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StationStopEvents {
-    /// Mean open hours from one repair to the next stop.
-    #[serde(with = "rust_decimal::serde::str")]
-    pub mean_open_hours: Decimal,
-    /// Elapsed hours of a repair.
-    pub repair_hours: EventRange,
-}
-
-/// Orders that arrive late.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LateEvents {
-    /// Percent of the orders that are late.
-    #[serde(with = "rust_decimal::serde::str")]
-    pub percent: Decimal,
-    /// Calendar days late, rounded to whole days and at least one.
-    pub days: EventRange,
-}
-
-/// Low, likely and high value of a triangular distribution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EventRange {
-    /// Lowest value.
-    #[serde(with = "rust_decimal::serde::str")]
-    pub low: Decimal,
-    /// Most frequent value.
-    #[serde(with = "rust_decimal::serde::str")]
-    pub likely: Decimal,
-    /// Highest value.
-    #[serde(with = "rust_decimal::serde::str")]
-    pub high: Decimal,
+impl FaultCode {
+    /// All codes in the order of the documents.
+    pub const ALL: [Self; 5] = [
+        Self::InvalidSetting,
+        Self::UnsupportedMode,
+        Self::ConflictingSettings,
+        Self::MissingEvent,
+        Self::TooManyCases,
+    ];
 }
 
 /// One wrong setting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SettingFault {
+    /// What the fault is about.
+    pub code: FaultCode,
     /// Place of the value in the settings, for example `policies[1].capacity_limit_pct`.
     pub field: String,
     /// What the value must be. The text continues a sentence that starts with the field.
     pub message: String,
+}
+
+impl SettingFault {
+    /// Creates the fault of a wrong type, a wrong value or an unknown name.
+    pub fn new(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: FaultCode::InvalidSetting,
+            field: field.into(),
+            message: message.into(),
+        }
+    }
 }
 
 impl fmt::Display for SettingFault {
@@ -301,12 +301,77 @@ struct Faults(Vec<SettingFault>);
 impl Faults {
     fn check(&mut self, valid: bool, field: impl Into<String>, message: impl Into<String>) {
         if !valid {
-            self.0.push(SettingFault {
-                field: field.into(),
-                message: message.into(),
-            });
+            self.0.push(SettingFault::new(field, message));
         }
     }
+
+    fn add(&mut self, code: FaultCode, field: String, message: String) {
+        self.0.push(SettingFault {
+            code,
+            field,
+            message,
+        });
+    }
+
+    /// Checks a name against its own rules and the names before it.
+    fn check_name<'a>(
+        &mut self,
+        name: &'a str,
+        path: &str,
+        limit: usize,
+        names: &mut BTreeSet<&'a str>,
+    ) {
+        let empty = name.trim().is_empty();
+        self.check(!empty, path, "must not be empty");
+        self.check(
+            empty || names.insert(name),
+            path,
+            "must differ from every other name",
+        );
+        self.check(
+            name.chars().count() <= limit,
+            path,
+            format!("must have at most {limit} characters"),
+        );
+    }
+}
+
+/// Returns the fault of a run with too many cases, or nothing.
+///
+/// `list` is the field that makes the number too large if no event has several
+/// variants.
+#[must_use]
+pub fn too_many_cases(
+    policies: usize,
+    conditions: usize,
+    combinations: usize,
+    list: &str,
+) -> Option<SettingFault> {
+    let cases = policies
+        .saturating_mul(conditions)
+        .saturating_mul(combinations);
+    if cases <= MAX_CASES {
+        return None;
+    }
+    let count = |number: usize, one: &str, many: &str| {
+        let noun = if number == 1 { one } else { many };
+        format!("{number} {noun}")
+    };
+    let mut factors = vec![
+        count(policies, "policy", "policies"),
+        count(conditions, "condition", "conditions"),
+    ];
+    let mut field = list;
+    if combinations > 1 {
+        factors.push(format!("{combinations} event combinations"));
+        field = "event_variants";
+    }
+    let factors = factors.join(" * ");
+    Some(SettingFault {
+        code: FaultCode::TooManyCases,
+        field: field.to_owned(),
+        message: format!("gives {factors} = {cases} cases. The limit is {MAX_CASES}."),
+    })
 }
 
 impl RunSettings {
@@ -382,18 +447,7 @@ impl RunSettings {
         let mut names = BTreeSet::new();
         for (index, policy) in self.policies.iter().enumerate() {
             let path = |name: &str| format!("policies[{index}].{name}");
-            let empty = policy.name.trim().is_empty();
-            faults.check(!empty, path("name"), "must not be empty");
-            faults.check(
-                empty || names.insert(policy.name.as_str()),
-                path("name"),
-                "must differ from every other name",
-            );
-            faults.check(
-                policy.name.chars().count() <= MAX_NAME,
-                path("name"),
-                format!("must have at most {MAX_NAME} characters"),
-            );
+            faults.check_name(&policy.name, &path("name"), MAX_NAME, &mut names);
             policy.validate(path, &mut faults);
             // Results need the first date after the run, even if every plan ends earlier.
             let horizon = Days::new(policy.display_horizon_days.into());
@@ -403,14 +457,87 @@ impl RunSettings {
                 "goes past the last supported date",
             );
         }
-        if let Some(events) = &self.events {
-            events.validate(&mut faults);
+        faults.check(
+            !self.conditions.is_empty(),
+            "conditions",
+            "must have at least 1 entry",
+        );
+        // The names of the matrix come from the program, so they have no limit.
+        let made = self
+            .conditions
+            .iter()
+            .any(|c| !c.event_variants.0.is_empty());
+        let limit = if made { usize::MAX } else { MAX_NAME };
+        let mut names = BTreeSet::new();
+        for (index, condition) in self.conditions.iter().enumerate() {
+            let path = format!("conditions[{index}]");
+            faults.check_name(&condition.name, &format!("{path}.name"), limit, &mut names);
+            condition.validate(&path, &mut faults);
+        }
+        self.event_variants.validate(&mut faults);
+        faults.check(
+            !made || self.has_matrix(),
+            "conditions",
+            "must name one variant of each event",
+        );
+        self.check_needed_events(&mut faults);
+        // Too many policies have a fault already.
+        if self.policies.len() <= MAX_POLICIES {
+            let combinations = if made {
+                1
+            } else {
+                self.event_variants.combinations()
+            };
+            let (policies, conditions) = (self.policies.len(), self.conditions.len());
+            let many = too_many_cases(policies, conditions, combinations, "conditions");
+            faults.0.extend(many);
         }
         if faults.0.is_empty() {
             Ok(())
         } else {
             Err(error::invalid_settings(faults.0))
         }
+    }
+
+    // A planner that expects scrap or extra parts makes no sense without the real event.
+    fn check_needed_events(&self, faults: &mut Faults) {
+        for (index, policy) in self.policies.iter().enumerate() {
+            for key in policy.item_settings.keys() {
+                let setting = registry::setting(Place::ItemSettings, key);
+                let event = setting.and_then(|setting| setting.needs_event);
+                if let Some(event) = event.filter(|event| self.event_variants.count(*event) == 0) {
+                    let label = registry::event(event).label;
+                    faults.add(
+                        FaultCode::MissingEvent,
+                        format!("policies[{index}].item_settings.{key}"),
+                        format!("needs at least one variant of the event {label}"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Returns whether every condition names one variant of each event that is on.
+    ///
+    /// Without variants this is always true.
+    pub fn has_matrix(&self) -> bool {
+        let mut conditions = self.conditions.iter();
+        conditions.all(|condition| self.event_variants.fits(&condition.event_variants))
+    }
+
+    /// Returns the number of cases. A case is one policy in one condition.
+    ///
+    /// Before the matrix of the event variants, this is the number without them.
+    pub fn cases(&self) -> usize {
+        self.policies.len().saturating_mul(self.conditions.len())
+    }
+
+    /// Returns the random events of the condition at this position.
+    pub fn events_of(&self, condition: usize) -> Events {
+        let condition = self.conditions.get(condition);
+        condition.map_or_else(Events::default, |condition| {
+            self.event_variants.choose(&condition.event_variants)
+        })
     }
 
     /// Returns the number of simulated days, warm-up included and extra days not included.
@@ -457,7 +584,7 @@ impl RunSettings {
             .map_while(move |day| start.checked_add_days(Days::new(day)))
     }
 
-    /// Returns the replans of all policies and trials if each trial uses all extra days.
+    /// Returns the replans of all cases and trials if each trial uses all extra days.
     ///
     /// Returns `None` if the number is too large. Valid settings always have a number.
     pub fn replans(&self) -> Option<u64> {
@@ -467,6 +594,7 @@ impl RunSettings {
             .try_fold(0_u64, |sum, policy| {
                 sum.checked_add(days.div_ceil(policy.replan_days.max(1).into()))
             })?
+            .checked_mul(u64::try_from(self.conditions.len()).ok()?)?
             .checked_mul(self.trials.into())
     }
 }
@@ -486,6 +614,7 @@ impl Policy {
             material_scope: MaterialScope::default(),
             priority_policy: PriorityRule::default(),
             forecast_scenario: default_scenario(),
+            item_settings: ItemSettings::default(),
         }
     }
 
@@ -496,10 +625,12 @@ impl Policy {
             "must be at least 1",
         );
         // Otherwise a need between two plans could be in neither of them.
+        let label = registry::setting(Place::Policy, "replan_days")
+            .map_or("replan_days", |setting| setting.label);
         faults.check(
             self.display_horizon_days >= self.replan_days.max(1),
             path("display_horizon_days"),
-            "must be at least replan_days",
+            format!("must be at least {label}"),
         );
         faults.check(
             self.capacity_limit_pct
@@ -532,80 +663,6 @@ impl Policy {
             path("forecast_scenario"),
             "must not be empty",
         );
+        self.item_settings.validate(&path("item_settings"), faults);
     }
-}
-
-impl Events {
-    fn validate(&self, faults: &mut Faults) {
-        let limit = Decimal::from(MAX_EVENT_VALUE);
-        if let Some(stops) = &self.station_stops {
-            let path = "events.station_stops.mean_open_hours";
-            let mean = stops.mean_open_hours;
-            faults.check(
-                Decimal::ZERO < mean && mean <= limit,
-                path,
-                format!("must be above 0 and at most {limit}"),
-            );
-            check_places(path, mean, faults);
-            stops
-                .repair_hours
-                .validate("events.station_stops.repair_hours", limit, faults);
-        }
-        for (path, factor) in [
-            ("events.setup_time_factor", &self.setup_time_factor),
-            ("events.run_time_factor", &self.run_time_factor),
-            ("events.part_use_factor", &self.part_use_factor),
-        ] {
-            if let Some(range) = factor {
-                range.validate(path, limit, faults);
-            }
-        }
-        for (path, late) in [
-            ("events.late_purchases", &self.late_purchases),
-            ("events.late_transfers", &self.late_transfers),
-        ] {
-            if let Some(late) = late {
-                let hundred = Decimal::ONE_HUNDRED;
-                check_value(&format!("{path}.percent"), late.percent, hundred, faults);
-                late.days.validate(&format!("{path}.days"), limit, faults);
-            }
-        }
-        if let Some(range) = &self.assembly_scrap_pct {
-            range.validate("events.assembly_scrap_pct", Decimal::ONE_HUNDRED, faults);
-        }
-    }
-}
-
-impl EventRange {
-    fn validate(&self, path: &str, limit: Decimal, faults: &mut Faults) {
-        for (part, value) in [
-            ("low", self.low),
-            ("likely", self.likely),
-            ("high", self.high),
-        ] {
-            check_value(&format!("{path}.{part}"), value, limit, faults);
-        }
-        faults.check(
-            self.low <= self.likely && self.likely <= self.high,
-            path,
-            "must have low <= likely <= high",
-        );
-    }
-}
-
-fn check_value(path: &str, value: Decimal, limit: Decimal, faults: &mut Faults) {
-    faults.check(
-        (Decimal::ZERO..=limit).contains(&value),
-        path,
-        format!("must be from 0 to {limit}"),
-    );
-    check_places(path, value, faults);
-}
-
-fn check_places(path: &str, value: Decimal, faults: &mut Faults) {
-    faults.check(
-        value.normalize().scale() <= EVENT_SCALE,
-        path,
-        format!("must have at most {EVENT_SCALE} decimal places"),
-    );
 }

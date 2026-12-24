@@ -7,12 +7,12 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use chrono::NaiveDate;
-use common::random_plant::{DAYS, all_events, plant};
+use common::random_plant::{DAYS, all_variants, plant};
 use common::{Plant, PlantBuilder, step, units};
 use cost_core::{CostInput, Rate};
 use mrp_core::{ExtKey, SourceType};
@@ -20,15 +20,20 @@ use rust_decimal::Decimal;
 use sched_core::RunDuration;
 use sched_core::material::MaterialScope;
 use sim_core::fixture::{DAY_S, date, sale, settings};
-use sim_core::input::StartData;
+use sim_core::input::{Case, StartData};
+use sim_core::matrix::matrix;
 use sim_core::planner::Stage;
 use sim_core::result::{SimulationResult, TrialValues, round_stored, validate};
 use sim_core::runner::{NoRunWatch, RunWatch, TrialId, run};
-use sim_core::settings::Policy;
+use sim_core::settings::{Condition, EventVariants, Policy, Range, RunSettings};
 use sim_core::world::Opening;
 
 fn decimal(text: &str) -> Decimal {
     text.parse().unwrap()
+}
+
+fn make_matrix(settings: &mut RunSettings) {
+    settings.conditions = matrix(&settings.conditions, &settings.event_variants);
 }
 
 /// A daily, a weekly and an early policy with all random events.
@@ -37,7 +42,8 @@ fn start(plant: &Plant, trials: u32) -> StartData {
     settings.warm_up_days = 2;
     settings.trials = trials;
     settings.seed = 9;
-    settings.events = Some(all_events());
+    settings.event_variants = all_variants();
+    make_matrix(&mut settings);
     settings.policies[1].replan_days = 3;
     settings.policies[2].material_scope = MaterialScope::Order;
     settings.policies[2].max_days_early = -1;
@@ -52,13 +58,20 @@ fn with_threads(data: &mut StartData, threads: u32) -> SimulationResult {
     result
 }
 
+/// Returns the trials of each case by the names of its policy and condition.
+fn by_name(result: &SimulationResult) -> BTreeMap<(&str, &str), &[TrialValues]> {
+    let rows = result.cases.iter();
+    rows.map(|row| ((&*row.policy, &*row.condition), row.trials()))
+        .collect()
+}
+
 #[test]
 fn row_32_the_number_of_threads_does_not_change_the_result() {
     for seed in 0..6 {
         let mut data = start(&plant(seed).0, 5);
         let one = with_threads(&mut data, 1);
-        assert_eq!(one.policies.len(), 3);
-        assert!(one.policies.iter().all(|policy| policy.trials.len() == 5));
+        assert_eq!(one.cases.len(), 3);
+        assert!(one.cases.iter().all(|case| case.trials().len() == 5));
         assert_eq!(with_threads(&mut data, 8), one, "plant {seed}");
     }
 }
@@ -71,10 +84,8 @@ fn row_36_the_order_of_the_policies_and_other_trials_change_nothing() {
         let first = with_threads(&mut data, 4);
         assert_eq!(with_threads(&mut data, 4), first);
         data.settings.policies.reverse();
-        data.policies.reverse();
         let mut turned = with_threads(&mut data, 4);
-        turned.policies.reverse();
-        assert_eq!(turned.policies, first.policies, "plant {seed}");
+        assert_eq!(by_name(&turned), by_name(&first), "plant {seed}");
         for cost in &mut turned.item_costs {
             cost.policy_number = 4 - cost.policy_number;
         }
@@ -86,14 +97,13 @@ fn row_36_the_order_of_the_policies_and_other_trials_change_nothing() {
 
         // Fewer trials give the first ones of the longer run.
         data.settings.policies.reverse();
-        data.policies.reverse();
         data.settings.trials = 2;
         let fewer = with_threads(&mut data, 4);
-        for (fewer, all) in fewer.policies.iter().zip(&first.policies) {
-            assert_eq!(fewer.trials, all.trials[..2]);
+        for (fewer, all) in fewer.cases.iter().zip(&first.cases) {
+            assert_eq!(fewer.trials(), &all.trials()[..2]);
         }
         data.settings.seed += 1;
-        different += usize::from(with_threads(&mut data, 4).policies != fewer.policies);
+        different += usize::from(with_threads(&mut data, 4).cases != fewer.cases);
     }
     assert!(different >= 5, "another seed changed {different} of 6 runs");
 }
@@ -108,7 +118,7 @@ fn five(values: &TrialValues) -> Decimal {
 
 /// Checks both sums of the cost differences and returns the number of items.
 fn check_differences(result: &SimulationResult) -> usize {
-    for trial in result.policies.iter().flat_map(|policy| &policy.trials) {
+    for trial in result.cases.iter().flat_map(|case| case.trials()) {
         let total = trial.job_cost_at_standard - trial.output_standard_cost;
         let limit = total.abs().max(trial.job_cost_at_standard) * decimal("0.000000000001");
         assert!((total - five(trial)).abs() <= limit.max(decimal("0.000000000001")));
@@ -146,7 +156,7 @@ fn row_31_the_differences_explain_the_cost_of_random_plants() {
         let mut data = start(&plant, 2);
         let result = with_threads(&mut data, 4);
         items += check_differences(&result);
-        for trial in result.policies.iter().flat_map(|policy| &policy.trials) {
+        for trial in result.cases.iter().flat_map(|case| case.trials()) {
             sums.cause_lot_size += trial.cause_lot_size.abs();
             sums.cause_run_time += trial.cause_run_time.abs();
             sums.cause_material += trial.cause_material.abs();
@@ -208,7 +218,7 @@ fn row_31_a_second_source_with_another_yield_and_two_levels() {
     let mut data = plant.start(settings, basis);
     let result = with_threads(&mut data, 1);
     assert_eq!(check_differences(&result), 3);
-    let values = &result.policies[0].trials[0];
+    let values = &result.cases[0].trials()[0];
     assert_eq!((values.lines_due, values.lines_not_shipped), (3, 0));
     // The slow source is the preferred one. The first two sales need the fast one.
     assert!(!values.cause_source.is_zero(), "{values:?}");
@@ -259,16 +269,17 @@ fn row_33_a_pooled_policy_has_fewer_setup_hours_and_more_stock() {
         .extend(make.map(|s| (s.id.clone(), units(2))));
     let basis = plant.costs_from(&settings, input);
     let mut data = plant.start(settings, basis);
-    let mut pooled = (*data.policies[1]).clone();
+    let mut pooled = (*data.bases[0]).clone();
     for policy in &mut pooled.snapshot.policies {
         if policy.item_id.0 == "A" {
             policy.combine_days = 7;
         }
     }
-    data.policies[1] = Arc::new(pooled);
+    data.bases.push(Arc::new(pooled));
+    data.cases[1].base = 1;
 
     let result = with_threads(&mut data, 2);
-    let [base, pooled] = [0, 1].map(|index| &result.policies[index].trials[0]);
+    let [base, pooled] = [0, 1].map(|index| &result.cases[index].trials()[0]);
     // One lot of 2 + 1 hours on days 1, 3 and 5, or one of 2 + 3 hours on day 1.
     assert_eq!((base.setup_hours, base.run_hours), (units(6), units(3)));
     assert_eq!((pooled.setup_hours, pooled.run_hours), (units(2), units(3)));
@@ -293,11 +304,10 @@ fn the_first_failure_names_its_policy_trial_and_date() {
     let mut data = start(&plant(3).0, 4);
     // The second policy fails on its second plan, the third one at once.
     for (policy, days) in [(1, 3..DAYS), (2, 0..DAYS)] {
-        let mut inputs = (*data.policies[policy]).clone();
+        let horizons = Arc::make_mut(&mut data.cases[policy].horizons);
         for day in days {
-            inputs.horizons.remove(&date(day));
+            horizons.remove(&date(day));
         }
-        data.policies[policy] = Arc::new(inputs);
     }
     for threads in [1, 2, 8] {
         data.settings.threads = Some(threads);
@@ -365,7 +375,10 @@ impl RunWatch for Broken {
     fn stage(&self, trial: TrialId, date: NaiveDate, stage: Stage<'_>) {
         if trial
             >= (TrialId {
-                policy: 1,
+                case: Case {
+                    policy: 1,
+                    condition: 0,
+                },
                 trial: 2,
             })
             && date == sim_core::fixture::date(3)
@@ -403,7 +416,7 @@ fn every_policy_needs_its_inputs() {
 fn stored_values_and_hours_agree_with_the_load() {
     let mut data = start(&plant(5).0, 1);
     let result = with_threads(&mut data, 1);
-    let trial = &result.policies[0].trials[0];
+    let trial = &result.cases[0].trials()[0];
     let hours: Decimal = trial
         .work_centers
         .iter()
@@ -417,4 +430,156 @@ fn stored_values_and_hours_agree_with_the_load() {
         .map(|row| &row.work_center_id)
         .collect();
     assert_eq!(names.len(), 3);
+}
+
+/// The start of a run with these conditions and these events.
+fn with_conditions(plant: &Plant, names: &[&str], variants: EventVariants) -> StartData {
+    let mut settings = start(plant, 3).settings;
+    settings.conditions = names.iter().map(|name| Condition::new(*name)).collect();
+    settings.event_variants = variants;
+    make_matrix(&mut settings);
+    let basis = plant.costs(&settings);
+    plant.start(settings, basis)
+}
+
+// Test 9 of the order for the second dimension.
+#[test]
+fn equal_conditions_give_the_results_of_a_run_without_conditions() {
+    for seed in 0..4 {
+        let plant = plant(seed).0;
+        let plain = with_threads(&mut start(&plant, 3), 4);
+        let mut data = with_conditions(&plant, &["one", "two"], all_variants());
+        let both = with_threads(&mut data, 4);
+        assert_eq!(both, with_threads(&mut data, 1), "plant {seed}");
+        let order: Vec<_> = both.cases.iter().map(|row| row.case).collect();
+        assert!(order.is_sorted() && order.len() == 6);
+        for row in &both.cases {
+            let expected = &plain.cases[row.case.policy];
+            assert_eq!(row.policy, expected.policy);
+            assert_eq!(
+                row.outcome, expected.outcome,
+                "plant {seed}, {:?}",
+                row.case
+            );
+        }
+        for number in [1, 2] {
+            let rows = both.item_costs.iter();
+            let rows = rows.filter(|cost| cost.condition_number == number);
+            let mut rows: Vec<_> = rows.cloned().collect();
+            for row in &mut rows {
+                row.condition_number = 1;
+            }
+            assert_eq!(rows, plain.item_costs, "plant {seed}, condition {number}");
+        }
+    }
+}
+
+#[test]
+fn a_variant_gives_the_results_of_a_run_with_only_this_variant() {
+    let plant = plant(1).0;
+    let mut variants = all_variants();
+    let slow = Range::normal(units(20), units(60));
+    variants.run_time_pct.push(slow);
+    let names = [
+        "Random run time: -50 to +50 %",
+        "Random run time: +20 to +60 %",
+    ];
+    let both = with_threads(&mut with_conditions(&plant, &["stored data"], variants), 4);
+    let trials = by_name(&both);
+    let mut slow_only = all_variants();
+    slow_only.run_time_pct = vec![slow];
+    for (name, variants) in names.into_iter().zip([all_variants(), slow_only]) {
+        let one = with_threads(&mut with_conditions(&plant, &["one"], variants), 4);
+        for row in &one.cases {
+            assert_eq!(trials[&(&*row.policy, name)], row.trials(), "{name}");
+        }
+    }
+    let of = |name| trials[&("daily", name)];
+    assert_ne!(of(names[0]), of(names[1]));
+}
+
+#[test]
+fn a_run_needs_the_matrix_of_its_events() {
+    let mut data = start(&plant(1).0, 1);
+    data.settings.conditions = vec![Condition::new("today")];
+    let error = run(&data, &NoRunWatch).unwrap_err();
+    assert!(error.is_invalid_start(), "{error}");
+}
+
+#[test]
+fn a_failure_names_its_condition_if_the_run_has_several() {
+    let mut data = with_conditions(&plant(3).0, &["today", "later"], all_variants());
+    // Later cases fail too, but the first policy comes first in every condition.
+    for case in [1, 2, 5] {
+        Arc::make_mut(&mut data.cases[case].horizons).clear();
+    }
+    for threads in [1, 8] {
+        data.settings.threads = Some(threads);
+        let text = run(&data, &NoRunWatch).unwrap_err().to_string();
+        let start = "policy \"daily\", condition \"later\", trial 1, plan of 2026-01-05: ";
+        assert!(text.starts_with(start), "{text}");
+    }
+}
+
+#[test]
+fn every_condition_needs_its_start_data() {
+    let mut data = start(&plant(1).0, 1);
+    data.settings.conditions.push(Condition::new("more"));
+    let error = run(&data, &NoRunWatch).unwrap_err();
+    assert!(error.is_invalid_start(), "{error}");
+
+    let mut data = start(&plant(1).0, 1);
+    data.conditions.clear();
+    let error = run(&data, &NoRunWatch).unwrap_err();
+    assert!(error.is_invalid_start(), "{error}");
+}
+
+/// Holds the first trial until all others have ended.
+#[derive(Default)]
+struct FirstIsLast {
+    done: AtomicU32,
+}
+
+impl RunWatch for FirstIsLast {
+    fn stage(&self, trial: TrialId, _: NaiveDate, _: Stage<'_>) {
+        let start = std::time::Instant::now();
+        while trial.trial == 1
+            && self.done.load(Ordering::Relaxed) < 7
+            && start.elapsed().as_secs() < 20
+        {
+            std::thread::yield_now();
+        }
+    }
+
+    fn trial_done(&self, _: TrialId) {
+        self.done.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn a_sum_that_overflows_names_its_trial_for_every_number_of_threads() {
+    let mut b = PlantBuilder::new(60);
+    let p = b.item("P");
+    b.catalog.buy(&p, 0);
+    let many = decimal("30000000000000000000000000000");
+    let plant = b.build(Opening {
+        sales: vec![sale("1", &p, many, 1)],
+        ..Opening::default()
+    });
+    let mut settings = settings(8, &["x"]);
+    settings.trials = 8;
+    let mut input = CostInput::default();
+    input
+        .unit_costs
+        .insert(ExtKey("P".into()), decimal("0.0001"));
+    let basis = plant.costs_from(&settings, input);
+    let mut data = plant.start(settings, basis);
+    // Two trials fit into the sum, and the third one does not.
+    let expected = "policy \"x\", trial 3, plan of 2026-01-12: ";
+    data.settings.threads = Some(1);
+    let text = run(&data, &NoRunWatch).unwrap_err().to_string();
+    assert!(text.starts_with(expected), "{text}");
+    data.settings.threads = Some(8);
+    let text = run(&data, &FirstIsLast::default()).unwrap_err().to_string();
+    assert!(text.starts_with(expected), "{text}");
 }

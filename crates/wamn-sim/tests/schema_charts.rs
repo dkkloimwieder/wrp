@@ -38,6 +38,7 @@ fn day(policy_number: u32) -> DayRow {
     let values = |first: i64| vec![Decimal::new(first, 1), Decimal::new(12_345_675 + first, 7)];
     DayRow {
         policy_number,
+        condition_number: 1,
         day: date(0),
         seconds: 82_800,
         purchased_value: values(1),
@@ -55,6 +56,7 @@ fn site_day(keys: Keys, policy_number: u32) -> SiteDayRow {
     let day = day(policy_number);
     SiteDayRow {
         policy_number,
+        condition_number: 1,
         site_location_id: key(keys.site),
         day: day.day,
         seconds: day.seconds,
@@ -69,6 +71,7 @@ fn site_day(keys: Keys, policy_number: u32) -> SiteDayRow {
 fn line(keys: Keys, policy_number: u32, results: Vec<LineResult>) -> LineRow {
     LineRow {
         policy_number,
+        condition_number: 1,
         // No sales order has these keys.
         sales_order_line_id: key(Uuid::now_v7()),
         owner: SalesLineOwner {
@@ -92,6 +95,7 @@ fn with_charts(keys: Keys) -> SimulationResult {
     ];
     let stock = |policy_number| StockRow {
         policy_number,
+        condition_number: 1,
         item_id: key(keys.item),
         site_location_id: key(keys.site),
         week: date(0),
@@ -263,7 +267,7 @@ async fn nobody_can_change_a_finished_run(pool: PgPool) -> TestResult {
 async fn extra_days_are_a_number_or_absent(pool: PgPool) -> TestResult {
     let mut result = result(keys(&pool).await?);
     // The other trials have 0, as a run that ends with its counted days.
-    result.policies[1].trials[0].extra_days = None;
+    result.cases[1].outcome.as_mut().unwrap()[0].extra_days = None;
     let mut run = admit(&pool, &new_run()).await?;
     run.finish(&result, DONE).await?;
     let days: Vec<Option<i32>> =
@@ -314,8 +318,8 @@ async fn a_stored_request_to_cancel_stays(pool: PgPool) -> TestResult {
 async fn many_rows_with_one_trial_need_several_inserts(pool: PgPool) -> TestResult {
     let keys = keys(&pool).await?;
     let mut result = result(keys);
-    for policy in &mut result.policies {
-        policy.trials.truncate(1);
+    for case in &mut result.cases {
+        case.outcome.as_mut().expect("values").truncate(1);
     }
     let results = vec![LineResult::Shipped { days_late: 0 }];
     result.charts.lines = (0..12_000)
@@ -413,8 +417,8 @@ async fn many_trials_need_several_inserts(pool: PgPool) -> TestResult {
     const TRIALS: u32 = 1_000;
     let keys = keys(&pool).await?;
     let mut result = result(keys);
-    for policy in &mut result.policies {
-        policy.trials = (0..TRIALS).map(|_| trial(keys, 3)).collect();
+    for case in &mut result.cases {
+        case.outcome = Ok((0..TRIALS).map(|_| trial(keys, 3)).collect());
     }
     let days = (0..TRIALS).map(|days| LineResult::Shipped {
         days_late: u16::try_from(days).unwrap_or_default(),

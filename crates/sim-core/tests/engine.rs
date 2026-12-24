@@ -18,7 +18,7 @@ use sim_core::engine::{Planner, RandomEvents};
 use sim_core::fixture::{DAY_S, date, lot, need, node, part, peg, purchase, sale};
 use sim_core::ids::{JobId, NeedKey, PegSupply, PurchaseId, SaleId, SupplyKey, WorkRef};
 use sim_core::random::Trial;
-use sim_core::settings::{EventRange, Events, LateEvents, StationStopEvents};
+use sim_core::settings::{Events, LateVariant, Range, StopVariant};
 use sim_core::stations::{Schedule, ScheduledDispatch, ScheduledWork};
 use sim_core::world::{Job, JobLine, Opening, OperationStatus, World};
 
@@ -29,21 +29,23 @@ fn decimal(text: &str) -> Decimal {
 }
 
 /// A range with one value.
-fn fixed(text: &str) -> EventRange {
+fn fixed(text: &str) -> Range {
     let value = decimal(text);
-    EventRange {
-        low: value,
-        likely: value,
-        high: value,
-    }
+    Range::normal(value, value)
+}
+
+/// The percent change that multiplies the planned value by this factor.
+fn times(factor: &str) -> Range {
+    let change = (decimal(factor) - Decimal::ONE) * Decimal::ONE_HUNDRED;
+    Range::normal(change, change)
 }
 
 fn random(events: &Events) -> RandomEvents {
     RandomEvents::new(Trial { seed: 1, number: 0 }, events).unwrap()
 }
 
-fn always_late(days: &str) -> LateEvents {
-    LateEvents {
+fn always_late(days: &str) -> LateVariant {
+    LateVariant {
         percent: Decimal::ONE_HUNDRED,
         days: fixed(days),
     }
@@ -177,7 +179,7 @@ fn row_28_the_forecast_of_a_shipped_sale_does_not_come_back() {
 #[test]
 fn row_35_two_policies_see_the_same_stops() {
     let events = random(&Events {
-        station_stops: Some(StationStopEvents {
+        station_stops: Some(StopVariant {
             mean_open_hours: units(20),
             repair_hours: fixed("5"),
         }),
@@ -397,10 +399,14 @@ fn row_37_an_order_that_is_due_today_shows_its_delay_at_once() {
 
 /// Ten units of A need 10 P in the first and 10 Q in the second operation.
 fn two_steps(stock_of_p: i64) -> (Plant, [PoolNodeKey; 3]) {
+    two_steps_of(3_600, stock_of_p)
+}
+
+fn two_steps_of(run_s: u64, stock_of_p: i64) -> (Plant, [PoolNodeKey; 3]) {
     let mut b = PlantBuilder::new(60);
     let [a, p, q] = ["A", "P", "Q"].map(|name| b.item(name));
     b.station("M1", &a.site_location_id, ALL_DAY, &[]);
-    let steps = vec![step(10, "M1", 0, 3_600), step(20, "M1", 0, 3_600)];
+    let steps = vec![step(10, "M1", 0, run_s), step(20, "M1", 0, run_s)];
     b.make(&a, 0, steps, &[(&p, units(1), 0), (&q, units(1), 1)]);
     b.catalog.buy(&p, 2);
     b.catalog.buy(&q, 2);
@@ -415,7 +421,7 @@ fn two_steps(stock_of_p: i64) -> (Plant, [PoolNodeKey; 3]) {
 #[test]
 fn row_38_a_job_waits_for_the_parts_that_it_really_needs() {
     let events = random(&Events {
-        part_use_factor: Some(fixed("1.1")),
+        part_use_pct: Some(times("1.1")),
         ..Events::default()
     });
     for scope in [MaterialScope::Operation, MaterialScope::Order] {
@@ -453,7 +459,7 @@ fn row_38_a_job_waits_for_the_parts_that_it_really_needs() {
 #[test]
 fn a_job_that_needs_fewer_parts_gives_the_others_back() {
     let events = random(&Events {
-        part_use_factor: Some(fixed("0.8")),
+        part_use_pct: Some(times("0.8")),
         ..Events::default()
     });
     let (mut plant, [a, p, _]) = two_steps(10);
@@ -518,16 +524,16 @@ fn row_40_a_lot_without_good_units_is_planned_again() {
 #[test]
 fn a_late_job_does_not_get_a_second_lot() {
     let events = random(&Events {
-        run_time_factor: Some(fixed("60")),
+        run_time_pct: Some(times("10")),
         ..Events::default()
     });
-    let (plant, [a, ..]) = two_steps(10);
+    let (plant, [a, ..]) = two_steps_of(6 * 3_600, 10);
     let run = plant.run(&Options {
         days: 7,
         events: Some(&events),
         ..Options::default()
     });
-    // Two operations of 60 hours instead of one hour.
+    // Two operations of 60 hours instead of six hours.
     assert_eq!(
         run.work(&a),
         [(0, hour(0, 0), hour(2, 12)), (1, hour(2, 12), hour(5, 0))]
@@ -675,7 +681,7 @@ fn work(hours: u64) -> sched_core::SchedOperation {
 
 fn half_time() -> Events {
     Events {
-        run_time_factor: Some(fixed("0.5")),
+        run_time_pct: Some(times("0.5")),
         ..Events::default()
     }
 }
@@ -773,7 +779,7 @@ fn an_operation_starts_in_the_second_in_which_its_passive_time_ends() {
     );
     // The first operation takes six hours. No other event happens at hour 10.
     let events = Events {
-        run_time_factor: Some(fixed("3")),
+        run_time_pct: Some(times("3")),
         ..Events::default()
     };
     let log = bench.run(Some(&events));
@@ -833,7 +839,7 @@ fn work_that_does_not_fit_into_the_rest_of_the_shift_waits() {
     let mut plant = b.build(Opening::default());
     plant.schedule.operations = bench.routes.clone();
     let events = Events {
-        run_time_factor: Some(fixed("3")),
+        run_time_pct: Some(times("3")),
         ..Events::default()
     };
     let log = bench.run_on(&plant, 3, Some(&events));
@@ -850,7 +856,7 @@ fn work_that_does_not_fit_into_the_rest_of_the_shift_waits() {
 fn a_stopped_operation_continues_without_a_new_setup() {
     // Stops of 5 hours after some open hours. The list is known from the calendar.
     let events = Events {
-        station_stops: Some(StationStopEvents {
+        station_stops: Some(StopVariant {
             mean_open_hours: units(6),
             repair_hours: fixed("5"),
         }),
@@ -898,7 +904,7 @@ fn work_that_finds_no_open_time_after_a_stop_stays_on_its_station() {
     // The longest repair of the settings takes 100,000 hours.
     for repair_hours in ["5", "100000"] {
         let events = random(&Events {
-            station_stops: Some(StationStopEvents {
+            station_stops: Some(StopVariant {
                 mean_open_hours: units(6),
                 repair_hours: fixed(repair_hours),
             }),
@@ -953,7 +959,7 @@ fn work_that_finds_no_open_time_after_a_stop_stays_on_its_station() {
 #[test]
 fn a_station_takes_up_its_work_at_the_end_of_a_repair() {
     let events = Events {
-        station_stops: Some(StationStopEvents {
+        station_stops: Some(StopVariant {
             mean_open_hours: units(6),
             repair_hours: fixed("5"),
         }),
@@ -982,7 +988,7 @@ fn work_that_random_events_make_longer_than_a_shift_pauses() {
     let mut plant = b.build(Opening::default());
     plant.schedule.operations = bench.routes.clone();
     let events = Events {
-        run_time_factor: Some(fixed("2")),
+        run_time_pct: Some(times("2")),
         ..Events::default()
     };
     let log = bench.run_on(&plant, 3, Some(&events));
@@ -1115,4 +1121,64 @@ fn a_schedule_that_does_not_fit_the_plan_is_an_error() {
         let result = plant.run_with(&Options::default(), &mut script, &mut log);
         assert!(result.unwrap_err().is_invalid_plan(), "{operations:?}");
     }
+}
+
+#[test]
+fn work_that_random_events_make_longer_than_the_calendar_starts() {
+    // The station has three shifts of 8 hours, and the work needs 35 hours.
+    let closed: Vec<_> = (3..60).collect();
+    let events = random(&Events {
+        run_time_pct: Some(times("5")),
+        ..Events::default()
+    });
+    for interruptible in [true, false] {
+        let mut b = PlantBuilder::new(60);
+        let a = b.item("A");
+        b.station("M1", &a.site_location_id, &[(8 * HOUR, 16 * HOUR)], &closed);
+        let mut long = step(10, "M1", 0, 7 * 3_600);
+        long.run_interruptible = interruptible;
+        b.make(&a, 0, vec![long], &[]);
+        let plant = b.build(Opening {
+            sales: vec![sale("1", &a, 1, 0)],
+            ..Opening::default()
+        });
+        let run = plant.run(&Options {
+            days: 5,
+            events: Some(&events),
+            ..Options::default()
+        });
+        assert_eq!(run.shipped(0), None);
+        let [started] = &run.log.started[..] else {
+            unreachable!("one operation, got {:?}", run.log.started)
+        };
+        assert_eq!((started.at, started.ended_at), (hour(0, 8), None));
+        // The rest ends after the clock, because nobody knows the shifts there.
+        assert!(started.end_at >= hour(60, 0));
+        let worked = started.run.segments.iter().map(|s| s.interval);
+        let worked = worked.filter(|i| i.start_at < hour(60, 0));
+        let worked: i64 = worked.map(|i| i.end_at.0 - i.start_at.0).sum();
+        assert_eq!(worked, 24 * HOUR, "interruptible {interruptible}");
+    }
+}
+
+#[test]
+fn work_that_fits_a_shift_does_not_pause_at_the_end_of_the_calendar() {
+    let mut bench = Bench::default();
+    let mut whole = step(10, "M1", 0, 3_600);
+    whole.run_interruptible = false;
+    bench.lot(vec![(whole, Some("M1"), 15, 16)]);
+    let mut b = PlantBuilder::new(60);
+    b.item("A1");
+    let closed: Vec<_> = (1..60).collect();
+    let site = ExtKey("site".into());
+    b.station("M1", &site, &[(8 * HOUR, 16 * HOUR)], &closed);
+    let mut plant = b.build(Opening::default());
+    plant.schedule.operations = bench.routes.clone();
+    let events = Events {
+        run_time_pct: Some(times("2")),
+        ..Events::default()
+    };
+    // Two hours do not fit into the last hour. A later shift could take them.
+    let log = bench.run_on(&plant, 3, Some(&events));
+    assert_eq!(starts(&log), []);
 }

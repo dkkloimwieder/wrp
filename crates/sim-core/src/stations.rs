@@ -241,6 +241,38 @@ fn place(
     })
 }
 
+/// Places work whose real time can be longer than the open time that is left.
+///
+/// Nobody knows the shifts after the clock. One more shift there takes the
+/// rest, so the station works as long as it is open before. Work that fits a
+/// shift of the calendar keeps its interruption rules and can wait for a later
+/// shift. Longer work pauses, because it would never start otherwise.
+/// Returns `None` if a time is too large.
+fn place_past_clock(
+    calendar: &[TimeInterval],
+    clock_end: SchedTime,
+    op: &SchedOperation,
+    run_s: u64,
+    from: SchedTime,
+) -> Option<OperationWindow> {
+    place(calendar, op, run_s, from).or_else(|| {
+        let mut op = op.clone();
+        let start = calendar.first().map_or(from, |shift| shift.start_at);
+        if project(calendar, &op, run_s, start).is_none() {
+            op.setup_interruptible = true;
+            op.run_interruptible = true;
+        }
+        let first = calendar.partition_point(|shift| shift.end_at <= from);
+        let mut calendar = calendar[first..].to_vec();
+        let last = calendar.last().map_or(from, |shift| shift.end_at);
+        let start_at = last.max(from).max(clock_end);
+        let work_s = op.base_setup_s.checked_add(run_s)?;
+        let end_at = SchedTime(start_at.0.checked_add_unsigned(work_s)?);
+        calendar.push(TimeInterval { start_at, end_at });
+        project(&calendar, &op, run_s, from)
+    })
+}
+
 /// Plans an operation at the first instant that its station allows.
 ///
 /// `op` has the real setup time and `run_s` is the real run time. Returns
@@ -253,14 +285,39 @@ pub(crate) fn begin(
     from: SchedTime,
 ) -> Option<OperationRun> {
     let window = place(calendar, op, run_s, from)?;
-    Some(OperationRun {
+    Some(whole_run(station, op, run_s, window))
+}
+
+/// Plans an operation with its random times, as [begin] does.
+///
+/// If the open time of the calendar is too short, the work ends after
+/// `clock_end`. Returns `None` if a time is too large.
+pub(crate) fn begin_random(
+    station: &ExtKey,
+    calendar: &[TimeInterval],
+    clock_end: SchedTime,
+    op: &SchedOperation,
+    run_s: u64,
+    from: SchedTime,
+) -> Option<OperationRun> {
+    let window = place_past_clock(calendar, clock_end, op, run_s, from)?;
+    Some(whole_run(station, op, run_s, window))
+}
+
+fn whole_run(
+    station: &ExtKey,
+    op: &SchedOperation,
+    run_s: u64,
+    window: OperationWindow,
+) -> OperationRun {
+    OperationRun {
         station: Some(station.clone()),
         start_at: window.start_at,
         end_at: window.end_at,
         setup_s: op.base_setup_s,
         run_s,
         segments: segments(window.setup, window.run),
-    })
+    }
 }
 
 fn segments(setup: Vec<TimeInterval>, run: Vec<TimeInterval>) -> Vec<WorkSegment> {
@@ -303,18 +360,7 @@ pub(crate) fn resume(
         *left = left.checked_sub(seconds)?;
         done.push(WorkSegment { phase, interval });
     }
-    let window = place(calendar, &rest, rest_run, stop.end_at).or_else(|| {
-        // Nobody knows the shifts after the clock. One more shift there takes
-        // the rest, so the station works as long as it is open before.
-        let first = calendar.partition_point(|shift| shift.end_at <= stop.end_at);
-        let mut calendar = calendar[first..].to_vec();
-        let last = calendar.last().map_or(stop.end_at, |shift| shift.end_at);
-        let start_at = last.max(stop.end_at).max(clock_end);
-        let rest_s = rest.base_setup_s.checked_add(rest_run)?;
-        let end_at = SchedTime(start_at.0.checked_add_unsigned(rest_s)?);
-        calendar.push(TimeInterval { start_at, end_at });
-        place(&calendar, &rest, rest_run, stop.end_at)
-    })?;
+    let window = place_past_clock(calendar, clock_end, &rest, rest_run, stop.end_at)?;
     done.extend(segments(window.setup, window.run));
     Some(OperationRun {
         end_at: window.end_at,

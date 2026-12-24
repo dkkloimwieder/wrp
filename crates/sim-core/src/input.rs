@@ -63,9 +63,7 @@ pub struct PlanningInputs {
     pub forecasts: Vec<DemandOccurrence>,
     /// Sales lines without a date. Their shipped units consume no forecast.
     pub undated: BTreeSet<DemandRef>,
-    /// Calculation horizon of each planning day.
-    pub horizons: BTreeMap<NaiveDate, NaiveDate>,
-    /// Whether the planner calculates the horizon of a day without an entry.
+    /// Whether the planner calculates the horizon of a planning day that has none yet.
     ///
     /// So a run that needs no extra days does not wait for their horizons. The snapshot
     /// must cover all of them.
@@ -89,7 +87,7 @@ impl PlanningInputs {
     /// Splits a snapshot of the start date into master data and the state of the factory.
     ///
     /// The snapshot covers all planning days. Its demand is the pool for all
-    /// of them. The horizons have an entry for each planning day.
+    /// of them.
     ///
     /// # Errors
     ///
@@ -99,7 +97,6 @@ impl PlanningInputs {
     pub fn new(
         mut snapshot: PlanningSnapshot,
         details: &SalesDetails,
-        horizons: BTreeMap<NaiveDate, NaiveDate>,
         stations: Vec<sched_core::ExtKey>,
     ) -> Result<Self, SimError> {
         let reserved = !snapshot.hard_allocations.is_empty()
@@ -194,7 +191,6 @@ impl PlanningInputs {
             sales,
             forecasts,
             undated: details.undated.clone(),
-            horizons,
             later_horizons: false,
             vendor_calendars,
             opening,
@@ -202,17 +198,59 @@ impl PlanningInputs {
     }
 }
 
+/// One policy in one condition. It has all trials of this pair.
+///
+/// The order of the cases has the policy first. So all conditions of the first
+/// policy come before the second policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Case {
+    /// Position of the policy in the settings, from zero.
+    pub policy: usize,
+    /// Position of the condition in the settings, from zero.
+    pub condition: usize,
+}
+
+impl Case {
+    /// Returns the policy number and the condition number of the results, from one.
+    #[must_use]
+    pub fn numbers(self) -> (u32, u32) {
+        // Valid settings have at most 50 cases.
+        let number = |position| u32::try_from(position).unwrap_or(u32::MAX - 1) + 1;
+        (number(self.policy), number(self.condition))
+    }
+}
+
+/// Start data of one case.
+#[derive(Debug, Clone)]
+pub struct CaseStart {
+    /// The policy and the condition.
+    pub case: Case,
+    /// Position of the planning inputs in [StartData::bases].
+    pub base: usize,
+    /// Calculation horizon of each planning day.
+    pub horizons: Arc<BTreeMap<NaiveDate, NaiveDate>>,
+}
+
+/// Start data of one condition.
+#[derive(Debug, Clone)]
+pub struct ConditionStart {
+    /// The factory that all policies share in this condition.
+    pub factory: Arc<FactoryData>,
+}
+
 /// Everything that a run needs after the last read of the database.
 #[derive(Debug)]
 pub struct StartData {
     /// Settings with a value in every field.
     pub settings: RunSettings,
-    /// The factory that all policies share.
-    pub factory: FactoryData,
     /// Standard costs, rates and counted days.
     pub basis: CostBasis,
-    /// Inputs of each policy in the order of the settings.
-    pub policies: Vec<Arc<PlanningInputs>>,
+    /// Planning inputs with the stored data, one for each set of planning settings.
+    pub bases: Vec<Arc<PlanningInputs>>,
+    /// Data of each condition in the order of the settings.
+    pub conditions: Vec<ConditionStart>,
+    /// Data of each case, in the order of [Case].
+    pub cases: Vec<CaseStart>,
     /// Order and customer of each open sales line.
     pub owners: BTreeMap<ExtKey, SalesLineOwner>,
     /// Facts about the data that do not prevent the run.
@@ -228,17 +266,22 @@ impl StartData {
     ///
     /// Returns the errors of [ChartPlan::new].
     pub fn chart_plan(&self) -> Result<ChartPlan, SimError> {
-        let names = self.factory.names.items.iter();
+        // The names, the dates and the costs are the same in every condition.
+        let missing = || error::invalid_start("each run needs a condition and a policy");
+        let factory = &self.conditions.first().ok_or_else(missing)?.factory;
+        // A policy changes no sale, so each condition has one list.
+        let base = self.bases.first().ok_or_else(missing)?;
+        let names = factory.names.items.iter();
         let ids: BTreeMap<_, _> = names.map(|(id, number)| (number, id)).collect();
         let listed = self.settings.stock_items.iter();
         let mut plan = ChartPlan::new(&ChartInput {
-            clock: &self.factory.clock,
+            clock: &factory.clock,
             basis: &self.basis,
             trials: self.settings.trials,
-            sales: self
-                .policies
+            cases: self
+                .cases
                 .iter()
-                .map(|inputs| inputs.opening.sales.as_slice())
+                .map(|start| (start.case, base.opening.sales.as_slice()))
                 .collect(),
             owners: &self.owners,
             stock_items: listed
@@ -258,5 +301,18 @@ impl StartData {
             ));
         }
         Ok(plan)
+    }
+
+    /// Returns the planning inputs of a case.
+    ///
+    /// Cases without a change of the stored data share them.
+    ///
+    /// # Errors
+    ///
+    /// Returns invalid start data if the case names inputs that do not exist.
+    pub fn inputs(&self, case: &CaseStart) -> Result<Arc<PlanningInputs>, SimError> {
+        let base = self.bases.get(case.base);
+        base.cloned()
+            .ok_or_else(|| error::invalid_start("each case needs its planning inputs"))
     }
 }

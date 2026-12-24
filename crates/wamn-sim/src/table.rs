@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use rust_decimal::{Decimal, RoundingStrategy};
-use sim_core::report::{Outcomes, PolicyReport, Statistic, report};
+use sim_core::report::{CaseStatistics, Outcomes, Statistic, report};
 use sim_core::result::{TRIAL_VALUES, ValueType};
 
 use crate::StoredRun;
@@ -108,11 +108,15 @@ pub fn format_run(run: &StoredRun) -> String {
     for warning in record.warnings.iter().flatten() {
         let _ = writeln!(text, "Warning: {warning}");
     }
-    let Some(policies) = &run.policies else {
+    let Some(results) = &run.results else {
         return text;
     };
-    let reports = report(policies);
-    let trials = policies.first().map_or(0, |policy| policy.trials.len());
+    // The store has only completed cases, one for each policy.
+    let reports = report(results).into_iter();
+    let reports: Vec<_> = reports
+        .filter_map(|case| Some((case.policy, case.outcome.ok()?)))
+        .collect();
+    let trials = results.first().map_or(0, |case| case.trials().len());
     if trials > 1 {
         let _ = writeln!(
             text,
@@ -120,9 +124,9 @@ pub fn format_run(run: &StoredRun) -> String {
         );
     }
     for (title, columns) in GROUPS {
-        let rows = reports.iter().map(|policy| {
-            let cells = columns.iter().map(|(name, _)| cell(policy, name));
-            (policy.name.clone(), cells.collect())
+        let rows = reports.iter().map(|(policy, statistics)| {
+            let cells = columns.iter().map(|(name, _)| cell(statistics, name));
+            (policy.clone(), cells.collect())
         });
         write_table(
             &mut text,
@@ -136,15 +140,15 @@ pub fn format_run(run: &StoredRun) -> String {
     }
     let extra_days: Vec<_> = reports
         .iter()
-        .filter_map(|policy| {
-            let days = policy.extra_days?;
+        .filter_map(|(policy, statistics)| {
+            let days = statistics.extra_days?;
             let cells = [
                 whole_number(days.mean),
                 days.max.to_string(),
                 whole_number(days.open_lines_mean),
                 days.open_lines_max.to_string(),
             ];
-            Some((policy.name.clone(), cells.to_vec()))
+            Some((policy.clone(), cells.to_vec()))
         })
         .collect();
     if !extra_days.is_empty() {
@@ -157,22 +161,19 @@ pub fn format_run(run: &StoredRun) -> String {
     }
     let compared: Vec<_> = reports
         .iter()
-        .filter_map(|policy| {
-            let compared = policy.compared_with_first?;
+        .filter_map(|(policy, statistics)| {
+            let compared = statistics.compared_with_first?;
             let cells = [
                 compared.missed_lines,
                 compared.stock_value,
                 compared.setup_hours,
             ]
             .map(outcomes);
-            Some((policy.name.clone(), cells.to_vec()))
+            Some((policy.clone(), cells.to_vec()))
         })
         .collect();
     if !compared.is_empty() {
-        let title = format!(
-            "Trials better / equal / worse than policy {}",
-            reports[0].name
-        );
+        let title = format!("Trials better / equal / worse than policy {}", reports[0].0);
         write_table(
             &mut text,
             &title,
@@ -189,7 +190,7 @@ fn whole_number(value: Decimal) -> String {
     value.normalize().to_string()
 }
 
-fn cell(policy: &PolicyReport, name: &str) -> String {
+fn cell(statistics: &CaseStatistics, name: &str) -> String {
     // A mean of whole numbers can have decimal places.
     let whole = TRIAL_VALUES
         .iter()
@@ -205,7 +206,7 @@ fn cell(policy: &PolicyReport, name: &str) -> String {
             format!("{value:.2}")
         }
     };
-    match policy.values[name] {
+    match statistics.values[name] {
         Statistic::Single { value } => number(value),
         Statistic::Several { mean: None, .. } => number(None),
         Statistic::Several {

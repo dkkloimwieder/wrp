@@ -13,7 +13,7 @@ use rust_decimal::Decimal;
 use serde_json::json;
 use sim_core::runner::{NoRunWatch, run};
 use sim_core::settings::{
-    CombineDays, EventRange, Events, LateEvents, RunSettings, StationStopEvents,
+    CombineDays, EventVariants, LateVariant, Range, RunSettings, StopVariant,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -21,39 +21,35 @@ use wamn_sim::metric::{
     Cell, Dimension, KeyValue, METRICS, MetricFilters, MetricRequest, read_metrics,
 };
 use wamn_sim::{
-    DataProblemCode, Error, NewRun, RunRecord, RunStatus, SimulationSettings, StartedRun, admit,
-    execute, read_run, start_data, start_run,
+    DataProblemCode, Error, NewRun, RunRecord, RunStatus, StartedRun, admit, execute, read_run,
+    start_data, start_run,
 };
 
-fn range(low: &str, likely: &str, high: &str) -> EventRange {
-    EventRange {
-        low: decimal(low),
-        likely: decimal(likely),
-        high: decimal(high),
-    }
+fn range(low: &str, high: &str) -> Range {
+    Range::normal(decimal(low), decimal(high))
 }
 
-fn events() -> Events {
-    let late = |percent: i64, days| LateEvents {
+fn events() -> EventVariants {
+    let late = |percent: i64, days| LateVariant {
         percent: percent.into(),
         days,
     };
-    Events {
-        station_stops: Some(StationStopEvents {
+    EventVariants {
+        setup_time_pct: vec![range("-20", "50")],
+        run_time_pct: vec![range("-10", "25")],
+        part_use_pct: vec![range("0", "5")],
+        assembly_scrap_pct: vec![range("0", "13")],
+        late_purchases: vec![late(20, range("1", "15"))],
+        late_transfers: vec![late(10, range("1", "5"))],
+        station_stops: vec![StopVariant {
             mean_open_hours: 40.into(),
-            repair_hours: range("1", "4", "24"),
-        }),
-        setup_time_factor: Some(range("0.8", "1", "1.5")),
-        run_time_factor: Some(range("0.9", "1", "1.25")),
-        late_purchases: Some(late(20, range("1", "3", "15"))),
-        late_transfers: Some(late(10, range("1", "1", "5"))),
-        part_use_factor: Some(range("1", "1.01", "1.05")),
-        assembly_scrap_pct: Some(range("0", "2", "13")),
+            repair_hours: range("1", "24"),
+        }],
     }
 }
 
 async fn begin(pool: &PgPool, run: RunSettings) -> Result<StartedRun, Error> {
-    start_run(pool, SimulationSettings { note: None, run }).await
+    start_run(pool, run.into()).await
 }
 
 /// Runs a complete simulation and returns its ID and its warnings.
@@ -115,8 +111,8 @@ async fn one_call_runs_and_stores_a_complete_simulation(pool: PgPool) -> TestRes
     assert_eq!(record.settings["end_date"], "2026-02-04");
     assert!(record.settings["threads"].as_u64() > Some(0));
 
-    let policies = stored.policies.ok_or("no results")?;
-    let [base, pooled] = [&policies[0].trials, &policies[1].trials];
+    let results = stored.results.ok_or("no results")?;
+    let [base, pooled] = [results[0].trials(), results[1].trials()];
     // Without events, all trials are equal.
     assert_eq!(base[0], base[1]);
     let (base, pooled) = (&base[0], &pooled[0]);
@@ -137,8 +133,8 @@ async fn one_call_runs_and_stores_a_complete_simulation(pool: PgPool) -> TestRes
     settings.threads = Some(1);
     let (again, found) = simulate(&pool, settings).await?;
     assert_eq!(found, warnings);
-    let again = read_run(&pool, again).await?.policies.ok_or("no results")?;
-    assert_eq!(again, policies);
+    let again = read_run(&pool, again).await?.results.ok_or("no results")?;
+    assert_eq!(again, results);
     Ok(())
 }
 
@@ -201,7 +197,7 @@ async fn the_charts_of_a_real_run_agree_with_its_report(pool: PgPool) -> TestRes
     let f = Factory::new(&pool, "UTC").await?;
     f.demand().await?;
     let mut settings = two_policies();
-    settings.events = Some(events());
+    settings.event_variants = events();
     settings.stock_items = vec!["test-wire".into()];
     let (run, warnings) = simulate(&pool, settings.clone()).await?;
     assert_eq!(warnings, [] as [String; 0]);
@@ -286,7 +282,7 @@ async fn the_start_data_leaves_out_the_owners_of_finished_sales(pool: PgPool) ->
     .await?;
     let complete = prepare(&pool, two_policies()).await?;
     let data = start_data(&pool, &complete).await?;
-    let sales = data.policies.iter().flat_map(|row| &row.opening.sales);
+    let sales = data.bases.iter().flat_map(|row| &row.opening.sales);
     let lines: BTreeSet<_> = sales.map(|sale| &sale.line).collect();
     assert_eq!(lines.len(), 10);
     assert_eq!(data.owners.keys().collect::<BTreeSet<_>>(), lines);
@@ -299,7 +295,7 @@ async fn random_events_run_on_data_of_the_database(pool: PgPool) -> TestResult {
     Factory::new(&pool, "UTC").await?.demand().await?;
     let mut settings = two_policies();
     settings.trials = 4;
-    settings.events = Some(events());
+    settings.event_variants = events();
     settings.policies[0].plan_capacity = Some(true);
     let complete = prepare(&pool, settings).await?;
     let mut data = start_data(&pool, &complete).await?;
@@ -309,9 +305,9 @@ async fn random_events_run_on_data_of_the_database(pool: PgPool) -> TestResult {
         results.push(run(&data, &NoRunWatch)?);
     }
     assert_eq!(results[0], results[1]);
-    let trials = &results[0].policies[0].trials;
+    let trials = results[0].cases[0].trials();
     assert!(trials.iter().any(|trial| trial != &trials[0]));
-    for trial in results[0].policies.iter().flat_map(|p| &p.trials) {
+    for trial in results[0].cases.iter().flat_map(|case| case.trials()) {
         assert!(trial.stop_hours > Decimal::ZERO);
         let total = trial.job_cost_at_standard - trial.output_standard_cost;
         let five = trial.cause_lot_size
@@ -593,7 +589,7 @@ async fn settings_of_the_system_count_only_at_the_preparation(pool: PgPool) -> T
     .await?;
     let after = start_data(&pool, &complete).await?;
     assert_eq!(after.settings, before.settings);
-    for (after, before) in after.policies.iter().zip(&before.policies) {
+    for (after, before) in after.bases.iter().zip(&before.bases) {
         assert_eq!(after.snapshot, before.snapshot);
     }
     let later = prepare(&pool, two_policies()).await?;
@@ -625,7 +621,7 @@ async fn a_sales_line_without_a_date_is_due_on_the_start_date(pool: PgPool) -> T
     let complete = prepare(&pool, settings(4, &["base"])).await?;
     let data = start_data(&pool, &complete).await?;
     let demand = DemandRef::SalesOrderLine(ExtKey(line.to_string()));
-    let inputs = &data.policies[0];
+    let inputs = &data.bases[0];
     assert_eq!(inputs.undated, [demand.clone()].into());
     let sales = &inputs.opening.sales;
     let sale = sales
@@ -634,7 +630,7 @@ async fn a_sales_line_without_a_date_is_due_on_the_start_date(pool: PgPool) -> T
         .ok_or("no sale")?;
     assert_eq!(sale.need_date, day(0));
     let result = run(&data, &NoRunWatch)?;
-    let trial = &result.policies[0].trials[0];
+    let trial = &result.cases[0].trials()[0];
     assert_eq!((trial.lines_due, trial.lines_on_time), (1, 1));
     Ok(())
 }
@@ -660,15 +656,15 @@ async fn policies_share_equal_planning_inputs_and_cover_the_last_plan(pool: PgPo
     settings.policies[3].combine_days = Some(CombineDays::Days(30));
     let complete = prepare(&pool, settings).await?;
     let data = start_data(&pool, &complete).await?;
-    let same = |a: usize, b: usize| std::sync::Arc::ptr_eq(&data.policies[a], &data.policies[b]);
-    assert!(same(0, 1) && same(0, 2) && !same(0, 3));
-    let base = &data.policies[0];
-    assert_eq!(base.horizons.len(), 60);
+    let used: Vec<_> = data.cases.iter().map(|start| start.base).collect();
+    assert_eq!((used, data.bases.len()), (vec![0, 0, 0, 1], 2));
+    let (base, horizons) = (&data.bases[0], &data.cases[0].horizons);
+    assert_eq!(horizons.len(), 60);
     // The part with a lead time of 60 working days extends the last horizon most.
-    let last = base.horizons[&(day(0) + chrono::Days::new(59))];
+    let last = horizons[&(day(0) + chrono::Days::new(59))];
     assert!(last > day(59 + 40 + 60), "{last}");
     assert!(base.snapshot.calc_horizon_date >= last);
-    assert!(data.factory.clock.day(last).is_ok());
+    assert!(data.conditions[0].factory.clock.day(last).is_ok());
     Ok(())
 }
 
@@ -914,7 +910,7 @@ async fn a_missing_route_names_the_item_the_site_and_the_source(pool: PgPool) ->
     let settings = settings(3, &["base"]);
     let mut data = start_data(&pool, &prepare(&pool, settings).await?).await?;
     let bolt = ExtKey(f.bolt.to_string());
-    let inputs = std::sync::Arc::make_mut(&mut data.policies[0]);
+    let inputs = std::sync::Arc::make_mut(&mut data.bases[0]);
     for source in &mut inputs.snapshot.sources {
         if source.item_id == bolt {
             source.expiration_date = Some(day(0));

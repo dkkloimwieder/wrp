@@ -36,13 +36,13 @@ use sched_core::{
 use crate::assign::NewPlan;
 use crate::calendar::SimClock;
 use crate::events::{
-    self, EventError, LateOrders, MeanHours, OrderKey, Percent, PercentRange, Range, StationStops,
-    TransferKey,
+    self, ChangeRange, EventError, LateOrders, MeanHours, OrderKey, Percent, PercentRange, Range,
+    StationStops, TransferKey,
 };
 use crate::ids::{JobId, NeedKey, PurchaseId, SaleId, SupplyKey, TransferId, WorkRef};
 use crate::random::Trial;
-use crate::settings::{EventRange, Events, LateEvents, SettingFault};
-use crate::stations::{Schedule, ScheduledDispatch, StationStopList, begin, resume};
+use crate::settings::{self, EventKey, Events, LateVariant, SettingFault, StopVariant};
+use crate::stations::{Schedule, ScheduledDispatch, StationStopList, begin, begin_random, resume};
 use crate::world::{
     Job, JobLine, OperationRun, OperationStatus, ProcessingLot, Purchase, QueuedOperation,
     Transfer, World,
@@ -339,17 +339,17 @@ pub struct TrialPlan<'a> {
 
 /// The random events of one trial with checked settings.
 ///
-/// An absent event never happens. It is not the same as a factor of one,
+/// An absent event never happens. It is not the same as a change of zero,
 /// because the planned number of parts contains the scrap allowance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RandomEvents {
     trial: Trial,
     stops: Option<StationStops>,
-    setup: Option<Range>,
-    run: Option<Range>,
+    setup: Option<ChangeRange>,
+    run: Option<ChangeRange>,
     purchases: Option<LateOrders>,
     transfers: Option<LateOrders>,
-    parts: Option<Range>,
+    parts: Option<ChangeRange>,
     scrap: Option<PercentRange>,
 }
 
@@ -360,47 +360,60 @@ impl RandomEvents {
     ///
     /// Returns invalid settings for a value that [crate::settings::RunSettings::validate] refuses.
     pub fn new(trial: Trial, events: &Events) -> Result<Self, SimError> {
-        let range = |path: &str, row: &EventRange| {
-            Range::new(row.low, row.likely, row.high).map_err(|e| fault(path, &e))
+        // The path names the event, because the condition chose the variant.
+        let wrong = |event: EventKey| {
+            move |error: EventError| fault(&format!("event_variants.{}", event.key()), &error)
         };
-        let late = |path: &str, row: &LateEvents| -> Result<_, SimError> {
-            Ok(LateOrders {
-                percent: Percent::new(row.percent).map_err(|e| fault(path, &e))?,
-                days: range(path, &row.days)?,
+        let change = |event, row: Option<settings::Range>| {
+            row.map(|row| {
+                ChangeRange::new(row.low, row.high, row.distribution).map_err(wrong(event))
             })
+            .transpose()
         };
-        let of = |path, row: &Option<EventRange>| row.as_ref().map(|r| range(path, r)).transpose();
-        let orders =
-            |path, row: &Option<LateEvents>| row.as_ref().map(|r| late(path, r)).transpose();
-        let stops = |row: &crate::settings::StationStopEvents| -> Result<_, SimError> {
-            let path = "events.station_stops";
+        let late = |event, row: Option<LateVariant>| {
+            let read = |row: LateVariant| {
+                Ok(LateOrders {
+                    percent: Percent::new(row.percent)?,
+                    days: Range::new(row.days.low, row.days.high, row.days.distribution)?,
+                })
+            };
+            row.map(|row| read(row).map_err(wrong(event))).transpose()
+        };
+        let stops = |row: StopVariant| {
             Ok(StationStops {
-                mean_open: MeanHours::new(row.mean_open_hours).map_err(|e| fault(path, &e))?,
-                repair: range(path, &row.repair_hours)?,
+                mean_open: MeanHours::new(row.mean_open_hours)?,
+                repair: {
+                    let settings::Range {
+                        low,
+                        high,
+                        distribution,
+                    } = row.repair_hours;
+                    Range::new(low, high, distribution)?
+                },
             })
         };
-        let scrap = |row: &EventRange| {
-            PercentRange::new(row.low, row.likely, row.high)
-                .map_err(|e| fault("events.assembly_scrap_pct", &e))
-        };
+        let stops = events
+            .station_stops
+            .map(|row| stops(row).map_err(wrong(EventKey::StationStops)));
+        let scrap = events.assembly_scrap_pct.map(|row| {
+            PercentRange::new(row.low, row.high, row.distribution)
+                .map_err(wrong(EventKey::AssemblyScrapPct))
+        });
         Ok(Self {
             trial,
-            stops: events.station_stops.as_ref().map(stops).transpose()?,
-            setup: of("events.setup_time_factor", &events.setup_time_factor)?,
-            run: of("events.run_time_factor", &events.run_time_factor)?,
-            purchases: orders("events.late_purchases", &events.late_purchases)?,
-            transfers: orders("events.late_transfers", &events.late_transfers)?,
-            parts: of("events.part_use_factor", &events.part_use_factor)?,
-            scrap: events.assembly_scrap_pct.as_ref().map(scrap).transpose()?,
+            stops: stops.transpose()?,
+            setup: change(EventKey::SetupTimePct, events.setup_time_pct)?,
+            run: change(EventKey::RunTimePct, events.run_time_pct)?,
+            purchases: late(EventKey::LatePurchases, events.late_purchases)?,
+            transfers: late(EventKey::LateTransfers, events.late_transfers)?,
+            parts: change(EventKey::PartUsePct, events.part_use_pct)?,
+            scrap: scrap.transpose()?,
         })
     }
 }
 
 fn fault(path: &str, error: &EventError) -> SimError {
-    error::invalid_settings(vec![SettingFault {
-        field: path.to_owned(),
-        message: format!("is wrong: {error}"),
-    }])
+    error::invalid_settings(vec![SettingFault::new(path, format!("is wrong: {error}"))])
 }
 
 /// Runs the factory from the first plan to the end and returns its last state.
@@ -1360,24 +1373,29 @@ impl<'a, P: Planner> Engine<'a, P> {
         {
             return Ok(false);
         }
-        if let (Some(planned), Place::Station(index)) = (&run, place) {
+        // Without random times, the planned work stays.
+        if let (Some(planned), Place::Station(index), Some(random)) = (&run, place, self.random) {
             let mut run_s = planned.run_s;
-            if let Some(random) = self.random {
-                let job = &self.world.jobs()[&id];
-                let line = step.line_number;
-                let too_long = || error::arithmetic_overflow("number of seconds");
-                if let Some(range) = random.setup {
-                    let key = self.order_key(&job.node, job.count)?;
-                    let factor = events::setup_factor(random.trial, key, line, range);
-                    step.base_setup_s = factor.seconds(step.base_setup_s).ok_or_else(too_long)?;
-                }
-                if let Some(range) = random.run {
-                    let key = self.order_key(&job.node, job.count)?;
-                    let factor = events::run_factor(random.trial, key, line, range);
-                    run_s = factor.seconds(run_s).ok_or_else(too_long)?;
-                }
+            let job = &self.world.jobs()[&id];
+            let line = step.line_number;
+            let too_long = || error::arithmetic_overflow("number of seconds");
+            if let Some(range) = random.setup {
+                let key = self.order_key(&job.node, job.count)?;
+                let factor = events::setup_factor(random.trial, key, line, range);
+                step.base_setup_s = factor.seconds(step.base_setup_s).ok_or_else(too_long)?;
             }
-            run = self.fit(now, index, &step, run_s);
+            if let Some(range) = random.run {
+                let key = self.order_key(&job.node, job.count)?;
+                let factor = events::run_factor(random.trial, key, line, range);
+                run_s = factor.seconds(run_s).ok_or_else(too_long)?;
+            }
+            let station = &self.stations[index];
+            let end_at = self.clock.end_at();
+            let real = begin_random(station.id, station.calendar, end_at, &step, run_s, now);
+            let real = real.ok_or_else(|| {
+                error::outside_clock(format!("the end of the work on station {}", station.key))
+            })?;
+            run = self.now_or_later(now, index, real);
             if run.is_none() {
                 return Ok(false);
             }
@@ -1449,6 +1467,15 @@ impl<'a, P: Planner> Engine<'a, P> {
     ) -> Option<OperationRun> {
         let station = &self.stations[index];
         let run = begin(station.id, station.calendar, step, run_s, now)?;
+        self.now_or_later(now, index, run)
+    }
+
+    fn now_or_later(
+        &mut self,
+        now: SchedTime,
+        index: usize,
+        run: OperationRun,
+    ) -> Option<OperationRun> {
         if run.start_at > now {
             self.wake(run.start_at, Check::Start(Place::Station(index)));
             return None;

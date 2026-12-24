@@ -1,0 +1,99 @@
+//! Conditions of a run: the world outside of our own decisions.
+
+use rust_decimal::Decimal;
+use serde::{Deserialize, Deserializer, Serialize};
+
+use super::items::{check_change, plain};
+use super::{Change, EventChoice, Faults};
+use crate::registry::Place;
+
+/// Name of the condition of a run that has no list of conditions.
+pub const STORED_DATA: &str = "stored data";
+
+/// One set of outside conditions. Each policy runs in each of them.
+///
+/// An absent change keeps the stored data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Condition {
+    /// Unique name in the results.
+    pub name: String,
+    /// Real and planned lead time of purchases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplier_lead_time_days: Option<Change<u32>>,
+    /// Real and planned days of a transfer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_days: Option<Change<u32>>,
+    /// Real and planned setup times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_time: Option<Change<Decimal>>,
+    /// Open quantity of each sales line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sales_qty: Option<Change<Decimal>>,
+    /// Days before its need date on which a plan sees a sale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sales_known_days: Option<Change<u32>>,
+    /// The variant of each random event that is on.
+    ///
+    /// [crate::matrix::matrix] sets it. An entry of the settings does not have it.
+    #[serde(skip)]
+    pub event_variants: EventChoice,
+}
+
+impl Condition {
+    /// Creates a condition with a name and without a change.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            supplier_lead_time_days: None,
+            transfer_days: None,
+            setup_time: None,
+            sales_qty: None,
+            sales_known_days: None,
+            event_variants: EventChoice::default(),
+        }
+    }
+
+    /// Checks every change.
+    pub(super) fn validate(&self, path: &str, faults: &mut Faults) {
+        // A new field does not compile until it is here.
+        let Self {
+            name: _,
+            event_variants: _,
+            supplier_lead_time_days,
+            transfer_days,
+            setup_time,
+            sales_qty,
+            sales_known_days,
+        } = self;
+        let rows = [
+            (
+                "supplier_lead_time_days",
+                supplier_lead_time_days.as_ref().map(plain),
+            ),
+            ("transfer_days", transfer_days.as_ref().map(plain)),
+            ("setup_time", setup_time.as_ref().map(plain)),
+            ("sales_qty", sales_qty.as_ref().map(plain)),
+            ("sales_known_days", sales_known_days.as_ref().map(plain)),
+        ];
+        for (key, change) in rows {
+            if let Some(change) = change {
+                let field = format!("{path}.{key}");
+                check_change(Place::Conditions, key, &field, None, change, faults);
+            }
+        }
+    }
+}
+
+/// Returns the conditions of a run that names none.
+pub(super) fn stored_data() -> Vec<Condition> {
+    vec![Condition::new(STORED_DATA)]
+}
+
+/// Reads the list. An empty list means the same as an omitted one.
+pub(super) fn read_list<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Condition>, D::Error> {
+    let list = Vec::deserialize(deserializer)?;
+    Ok(if list.is_empty() { stored_data() } else { list })
+}

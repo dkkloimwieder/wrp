@@ -10,10 +10,11 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use sched_core::{BookingPhase, SchedTime, TimeInterval};
 
-use crate::basis::{CostBasis, Period, StockGroup, hours, per, plus, times};
+use crate::basis::{CostBasis, Period, hours, per, plus, times};
 use crate::calendar::SimClock;
 use crate::charts::LineResult;
 use crate::result::{TrialValues, work_center_hours};
+use crate::settings::ItemGroup;
 use crate::stock::add;
 use crate::world::{Sale, WorkSegment};
 use crate::{SimError, error};
@@ -21,7 +22,7 @@ use crate::{SimError, error};
 /// Goods whose standard value changes with time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Holding {
-    Stock(StockGroup),
+    Stock(ItemGroup),
     Wip,
     Transit,
     Processing,
@@ -73,9 +74,9 @@ impl Holdings<Decimal> {
             Holding::Stock(group) => {
                 self.stock = add(self.stock, value)?;
                 match group {
-                    StockGroup::Purchased => &mut self.purchased,
-                    StockGroup::Assembly => &mut self.assembly,
-                    StockGroup::Finished => &mut self.finished,
+                    ItemGroup::Purchased => &mut self.purchased,
+                    ItemGroup::Assembly => &mut self.assembly,
+                    ItemGroup::Finished => &mut self.finished,
                 }
             }
             Holding::Wip => &mut self.wip,

@@ -107,11 +107,11 @@ pub async fn start_run(pool: &PgPool, settings: SimulationSettings) -> Result<St
 // Valid settings have at most 200,800,000 replans. Admission refuses a larger number.
 fn new_run(settings: &CompleteSettings, document: Value) -> NewRun {
     let run = &settings.run;
-    let policies = u32::try_from(run.policies.len()).unwrap_or(u32::MAX);
+    let cases = u32::try_from(run.cases()).unwrap_or(u32::MAX);
     let replans = run.replans().and_then(|count| u32::try_from(count).ok());
     NewRun {
         settings: document,
-        trials_total: policies.saturating_mul(run.trials),
+        trials_total: cases.saturating_mul(run.trials),
         replans_total: replans.unwrap_or(u32::MAX),
     }
 }
@@ -130,9 +130,9 @@ async fn unknown_items(
     .await?;
     let positions = positions.into_iter();
     Ok(positions
-        .map(|position| SettingFault {
-            field: format!("stock_items[{}]", position - 1),
-            message: "is not the number of an item".into(),
+        .map(|position| {
+            let field = format!("stock_items[{}]", position - 1);
+            SettingFault::new(field, "is not the number of an item")
         })
         .collect())
 }
@@ -158,9 +158,9 @@ async fn unknown_scenarios(
     .await?;
     Ok(positions
         .into_iter()
-        .map(|position| SettingFault {
-            field: format!("policies[{}].forecast_scenario", position - 1),
-            message: "names a scenario without a forecast".into(),
+        .map(|position| {
+            let field = format!("policies[{}].forecast_scenario", position - 1);
+            SettingFault::new(field, "names a scenario without a forecast")
         })
         .collect())
 }

@@ -22,7 +22,7 @@ use super::{
     MAX_DIMENSIONS, Metric, MetricFilters, MetricStatistic, MetricUnit, Query, SortKey, Source,
     TRIALS, Tally, conditions, named, statistic_names,
 };
-use crate::store::{Case, read_trials};
+use crate::store::{CaseNumbers as Case, read_trials};
 use crate::{Error, RunRecord, error};
 
 /// The answer of a request.

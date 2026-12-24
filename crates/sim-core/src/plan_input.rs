@@ -31,6 +31,7 @@ use crate::{SimError, error};
 pub(crate) struct PlanInput<'a> {
     factory: &'a FactoryData,
     inputs: &'a PlanningInputs,
+    horizons: &'a BTreeMap<NaiveDate, NaiveDate>,
     display_days: u64,
     calendars: CalendarIndex<'a>,
     sources: HashMap<&'a str, &'a ItemSource>,
@@ -46,12 +47,14 @@ impl<'a> PlanInput<'a> {
     pub(crate) fn new(
         factory: &'a FactoryData,
         inputs: &'a PlanningInputs,
+        horizons: &'a BTreeMap<NaiveDate, NaiveDate>,
         policy: &Policy,
     ) -> Result<Self, SimError> {
         let days = factory.processing_days.iter();
         Ok(Self {
             factory,
             inputs,
+            horizons,
             display_days: policy.display_horizon_days.into(),
             calendars: CalendarIndex::new(&inputs.snapshot)?,
             sources: inputs
@@ -103,7 +106,7 @@ impl<'a> PlanInput<'a> {
     ) -> Result<(), SimError> {
         let display = today.checked_add_days(Days::new(self.display_days));
         let display = display.ok_or_else(|| error::outside_clock("the display horizon"))?;
-        let horizon = match self.inputs.horizons.get(&today) {
+        let horizon = match self.horizons.get(&today) {
             Some(date) => Some(*date),
             None if self.inputs.later_horizons => {
                 let data = &self.inputs.snapshot;

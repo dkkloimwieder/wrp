@@ -33,22 +33,23 @@
       "forecast_scenario": "baseline"
     }
   ],
-  "events": {
-    "station_stops": {
-      "mean_open_hours": "200",
-      "repair_hours": {"low": "1", "likely": "4", "high": "24"}
-    },
-    "run_time_factor": {"low": "0.90", "likely": "1.00", "high": "1.25"},
-    "setup_time_factor": {"low": "0.80", "likely": "1.00", "high": "1.50"},
-    "late_purchases": {
-      "percent": "20",
-      "days": {"low": "1", "likely": "3", "high": "15"}
-    },
-    "late_transfers": {
-      "percent": "10",
-      "days": {"low": "1", "likely": "1", "high": "5"}
-    },
-    "part_use_factor": {"low": "1.00", "likely": "1.01", "high": "1.05"},
-    "assembly_scrap_pct": {"low": "0", "likely": "2", "high": "13"}
+  "event_variants": {
+    "setup_time_pct": [{"low": "-20", "high": "50"}],
+    "run_time_pct": [{"low": "-10", "high": "25"}],
+    "part_use_pct": [{"low": "0", "high": "4"}],
+    "assembly_scrap_pct": [{"low": "0", "high": "10"}],
+    "late_purchases": [
+      {"percent": "20", "days": {"low": "1", "high": "15"}, "distribution": "long_tail"}
+    ],
+    "late_transfers": [
+      {"percent": "10", "days": {"low": "1", "high": "5"}, "distribution": "long_tail"}
+    ],
+    "station_stops": [
+      {
+        "mean_open_hours": "200",
+        "repair_hours": {"low": "1", "high": "24"},
+        "distribution": "long_tail"
+      }
+    ]
   }
 }

@@ -17,6 +17,7 @@ use sim_core::calendar::SimClock;
 use sim_core::charts::{ChartInput, ChartPlan, SalesLineOwner};
 use sim_core::fixture::{clock, lot, need, part, settings};
 use sim_core::ids::{JobId, NeedKey, SaleId, SupplyKey, TransferId, WorkRef};
+use sim_core::input::Case;
 use sim_core::ledger::{Ledger, TrialResult};
 use sim_core::world::{
     OpenPurchase, OpenSale, Opening, OperationRun, QueuedOperation, WorkSegment, World,
@@ -219,7 +220,7 @@ pub fn chart_plan(
         clock,
         basis,
         trials: 1,
-        sales: vec![sales],
+        cases: vec![(Case::default(), sales)],
         owners: &owners.collect(),
         stock_items: stock_items
             .iter()

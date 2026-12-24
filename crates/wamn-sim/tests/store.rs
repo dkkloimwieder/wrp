@@ -6,9 +6,8 @@ use common::{TestResult, keys, millionths, new_run, result, result_rows, trial};
 use mrp_core::ExtKey;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use sim_core::charts::Charts;
 use sim_core::report::report;
-use sim_core::result::{PolicyTrials, SimulationResult, TrialValues};
+use sim_core::result::TrialValues;
 use sqlx::PgPool;
 use uuid::Uuid;
 use wamn_sim::{
@@ -28,7 +27,7 @@ async fn a_finished_run_reads_back_every_value(pool: PgPool) -> TestResult {
     run.finish(&expected, DONE).await?;
 
     let stored = read_run(&pool, id).await?;
-    assert_eq!(stored.policies.as_ref(), Some(&expected.policies));
+    assert_eq!(stored.results.as_ref(), Some(&expected.cases));
     let record = &stored.record;
     assert_eq!(record.settings, new_run().settings);
     assert_eq!(record.status, RunStatus::Completed);
@@ -78,23 +77,18 @@ async fn the_report_of_stored_rows_equals_the_report_of_the_result(pool: PgPool)
         cause_scrap: Decimal::new(-value, 7),
         ..trial(keys, 3)
     };
-    let policies = ["base", "combine 30"].map(|name| PolicyTrials {
-        name: name.into(),
-        trials: vec![odd(12_345_675), odd(12_345_665)],
-    });
-    let result = SimulationResult {
-        policies: policies.to_vec(),
-        item_costs: vec![],
-        charts: Charts::default(),
-        warnings: vec![],
-    };
+    let mut result = result(keys);
+    result.item_costs.clear();
+    for case in &mut result.cases {
+        case.outcome = Ok(vec![odd(12_345_675), odd(12_345_665)]);
+    }
     let mut run = admit(&pool, &new_run()).await?;
     run.finish(&result, DONE).await?;
     let stored = read_run(&pool, run.run_id()).await?;
-    let policies = stored.policies.ok_or("no results")?;
-    assert_eq!(report(&policies), report(&result.policies));
-    assert_eq!(policies[0].trials[0].setup_hours, millionths(1_234_568));
-    assert_eq!(policies[0].trials[0].cause_scrap, millionths(-1_234_568));
+    let cases = stored.results.ok_or("no results")?;
+    assert_eq!(report(&cases), report(&result.cases));
+    assert_eq!(cases[0].trials()[0].setup_hours, millionths(1_234_568));
+    assert_eq!(cases[0].trials()[0].cause_scrap, millionths(-1_234_568));
     Ok(())
 }
 
@@ -102,7 +96,7 @@ async fn the_report_of_stored_rows_equals_the_report_of_the_result(pool: PgPool)
 async fn hours_of_a_work_center_are_stored_with_six_places(pool: PgPool) -> TestResult {
     let mut result = result(keys(&pool).await?);
     let third = Decimal::ONE / Decimal::from(3);
-    let hours = &mut result.policies[0].trials[0].work_centers[0];
+    let hours = &mut result.cases[0].outcome.as_mut().expect("values")[0].work_centers[0];
     (hours.setup_hours, hours.load_pct) = (third, Some(third));
     hours.run_hours = Decimal::new(6500, 2);
     let mut run = admit(&pool, &new_run()).await?;
@@ -209,7 +203,7 @@ async fn the_list_has_pages_an_order_and_a_state_filter(pool: PgPool) -> TestRes
     assert_eq!(record.policy_names(), ["base", "combine 30"]);
 
     let stored = read_run(&pool, running).await?;
-    assert_eq!(stored.policies, None);
+    assert_eq!(stored.results, None);
     let missing = read_run(&pool, Uuid::nil()).await;
     assert!(missing.is_err_and(|error| error.is_unknown_run()));
     assert_eq!(read_record(&pool, running).await?, stored.record);
@@ -319,8 +313,8 @@ combine 30 1 / 1 / 0 0 / 2 / 0 0 / 2 / 0";
     assert_eq!(group, [group[0]; 3], "{text}");
 
     let mut single = stored;
-    for policy in single.policies.iter_mut().flatten() {
-        policy.trials.truncate(1);
+    for case in single.results.iter_mut().flatten() {
+        case.outcome.as_mut().expect("values").truncate(1);
     }
     let text = format_run(&single);
     assert!(words(&text).contains("\nbase 100 90 10 9 1\n"), "{text}");
@@ -363,5 +357,30 @@ async fn the_schema_refuses_contradictory_rows(pool: PgPool) -> TestResult {
     // A run takes its results with it.
     sqlx::query("DELETE FROM sim_run").execute(&pool).await?;
     assert_eq!(result_rows(&pool).await?, (0, 0));
+    Ok(())
+}
+
+// Until the tables have a column for the condition, no result may lose it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn results_without_a_place_in_the_tables_are_refused(pool: PgPool) -> TestResult {
+    let good = result(keys(&pool).await?);
+    let mut failed = good.clone();
+    failed.cases[1].outcome = Err("too many lots".into());
+    failed.item_costs.truncate(1);
+    let mut conditions = good.clone();
+    conditions.cases[1].case = sim_core::input::Case {
+        policy: 0,
+        condition: 1,
+    };
+    conditions.cases[1].policy = conditions.cases[0].policy.clone();
+    conditions.cases[1].condition = "slow".into();
+    conditions.item_costs.truncate(1);
+    let mut run = admit(&pool, &new_run()).await?;
+    for (result, text) in [(failed, "no values"), (conditions, "several conditions")] {
+        let error = run.finish(&result, DONE).await.expect_err("no place");
+        assert!(error.is_invalid_result(), "{error}");
+        assert!(error.to_string().contains(text), "{error}");
+    }
+    run.finish(&good, DONE).await?;
     Ok(())
 }

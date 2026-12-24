@@ -1,0 +1,432 @@
+//! Variants of the random events.
+//!
+//! Each event has a list of variants. A run makes every combination of the
+//! variants of all events, see [crate::matrix].
+
+use std::collections::BTreeMap;
+
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+
+use super::Faults;
+use crate::random::Distribution;
+use crate::registry;
+
+/// The message of a range whose ends are in the wrong order. The field is the range.
+pub const LOW_ABOVE_HIGH: &str = "low must not be above high";
+/// The start of the message of a variant that exists already. Its number follows.
+pub const EQUAL_VARIANT: &str = "is equal to variant";
+
+/// Low and high end of a range with its distribution. Equal ends are a fixed value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Range {
+    /// Lowest value.
+    #[serde(with = "rust_decimal::serde::str")]
+    pub low: Decimal,
+    /// Highest value.
+    #[serde(with = "rust_decimal::serde::str")]
+    pub high: Decimal,
+    /// Which values of the range are common.
+    #[serde(default)]
+    pub distribution: Distribution,
+}
+
+impl Range {
+    /// Returns a range with the normal distribution.
+    #[must_use]
+    pub fn normal(low: Decimal, high: Decimal) -> Self {
+        Self {
+            low,
+            high,
+            distribution: Distribution::Normal,
+        }
+    }
+
+    /// Returns whether the range is one value, so its distribution has no effect.
+    #[must_use]
+    pub fn is_fixed(self) -> bool {
+        self.low == self.high
+    }
+
+    // Equal effects have an equal range.
+    fn effective(self) -> Self {
+        if self.is_fixed() {
+            Self::normal(self.low, self.high)
+        } else {
+            self
+        }
+    }
+}
+
+/// The JSON of a range whose distribution is next to it in the variant.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ends {
+    #[serde(with = "rust_decimal::serde::str")]
+    low: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    high: Decimal,
+}
+
+impl Ends {
+    fn with(self, distribution: Distribution) -> Range {
+        Range {
+            low: self.low,
+            high: self.high,
+            distribution,
+        }
+    }
+}
+
+impl From<Range> for Ends {
+    fn from(range: Range) -> Self {
+        Self {
+            low: range.low,
+            high: range.high,
+        }
+    }
+}
+
+/// Orders that arrive late.
+///
+/// In JSON the distribution of the days is next to `percent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "LateJson", into = "LateJson")]
+pub struct LateVariant {
+    /// Percent of the orders that are late.
+    pub percent: Decimal,
+    /// Calendar days late, rounded to whole days and at least one.
+    pub days: Range,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LateJson {
+    #[serde(with = "rust_decimal::serde::str")]
+    percent: Decimal,
+    days: Ends,
+    #[serde(default)]
+    distribution: Distribution,
+}
+
+impl From<LateJson> for LateVariant {
+    fn from(json: LateJson) -> Self {
+        Self {
+            percent: json.percent,
+            days: json.days.with(json.distribution),
+        }
+    }
+}
+
+impl From<LateVariant> for LateJson {
+    fn from(variant: LateVariant) -> Self {
+        Self {
+            percent: variant.percent,
+            days: variant.days.into(),
+            distribution: variant.days.distribution,
+        }
+    }
+}
+
+/// Stops of every station.
+///
+/// In JSON the distribution of the repair is next to `mean_open_hours`. The time
+/// between two stops is always exponential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StopJson", into = "StopJson")]
+pub struct StopVariant {
+    /// Mean open hours from one repair to the next stop.
+    pub mean_open_hours: Decimal,
+    /// Elapsed hours of a repair.
+    pub repair_hours: Range,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StopJson {
+    #[serde(with = "rust_decimal::serde::str")]
+    mean_open_hours: Decimal,
+    repair_hours: Ends,
+    #[serde(default)]
+    distribution: Distribution,
+}
+
+impl From<StopJson> for StopVariant {
+    fn from(json: StopJson) -> Self {
+        Self {
+            mean_open_hours: json.mean_open_hours,
+            repair_hours: json.repair_hours.with(json.distribution),
+        }
+    }
+}
+
+impl From<StopVariant> for StopJson {
+    fn from(variant: StopVariant) -> Self {
+        Self {
+            mean_open_hours: variant.mean_open_hours,
+            repair_hours: variant.repair_hours.into(),
+            distribution: variant.repair_hours.distribution,
+        }
+    }
+}
+
+/// The variants of each random event. An event without a variant never happens.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EventVariants {
+    /// Percent change of the setup time of each operation.
+    pub setup_time_pct: Vec<Range>,
+    /// Percent change of the run time of each operation.
+    pub run_time_pct: Vec<Range>,
+    /// Percent change of the BOM quantity without its allowance.
+    pub part_use_pct: Vec<Range>,
+    /// Percent of the started units that a lot loses.
+    pub assembly_scrap_pct: Vec<Range>,
+    /// Purchases that arrive after their promised date.
+    pub late_purchases: Vec<LateVariant>,
+    /// Transfers that arrive after their promised date.
+    pub late_transfers: Vec<LateVariant>,
+    /// Stations that stop and need a repair.
+    pub station_stops: Vec<StopVariant>,
+}
+
+/// A random event. The order is the one of the matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKey {
+    /// Setup time of an operation.
+    SetupTimePct,
+    /// Run time of an operation.
+    RunTimePct,
+    /// Quantity of a part.
+    PartUsePct,
+    /// Lost units of a lot.
+    AssemblyScrapPct,
+    /// Late purchases.
+    LatePurchases,
+    /// Late transfers.
+    LateTransfers,
+    /// Stops of a station.
+    StationStops,
+}
+
+impl EventKey {
+    /// All events in the order of the matrix.
+    pub const ALL: [Self; 7] = [
+        Self::SetupTimePct,
+        Self::RunTimePct,
+        Self::PartUsePct,
+        Self::AssemblyScrapPct,
+        Self::LatePurchases,
+        Self::LateTransfers,
+        Self::StationStops,
+    ];
+
+    /// Returns the name of the event in JSON.
+    #[must_use]
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::SetupTimePct => "setup_time_pct",
+            Self::RunTimePct => "run_time_pct",
+            Self::PartUsePct => "part_use_pct",
+            Self::AssemblyScrapPct => "assembly_scrap_pct",
+            Self::LatePurchases => "late_purchases",
+            Self::LateTransfers => "late_transfers",
+            Self::StationStops => "station_stops",
+        }
+    }
+}
+
+/// The number of the variant of each event that is on, from 1.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct EventChoice(pub BTreeMap<EventKey, u32>);
+
+/// The values of one combination. An absent event never happens.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Events {
+    /// Percent change of the setup time of each operation.
+    pub setup_time_pct: Option<Range>,
+    /// Percent change of the run time of each operation.
+    pub run_time_pct: Option<Range>,
+    /// Percent change of the BOM quantity without its allowance.
+    pub part_use_pct: Option<Range>,
+    /// Percent of the started units that a lot loses.
+    pub assembly_scrap_pct: Option<Range>,
+    /// Purchases that arrive after their promised date.
+    pub late_purchases: Option<LateVariant>,
+    /// Transfers that arrive after their promised date.
+    pub late_transfers: Option<LateVariant>,
+    /// Stations that stop and need a repair.
+    pub station_stops: Option<StopVariant>,
+}
+
+impl EventVariants {
+    /// Returns the number of variants of an event.
+    #[must_use]
+    pub fn count(&self, event: EventKey) -> usize {
+        match event {
+            EventKey::SetupTimePct => self.setup_time_pct.len(),
+            EventKey::RunTimePct => self.run_time_pct.len(),
+            EventKey::PartUsePct => self.part_use_pct.len(),
+            EventKey::AssemblyScrapPct => self.assembly_scrap_pct.len(),
+            EventKey::LatePurchases => self.late_purchases.len(),
+            EventKey::LateTransfers => self.late_transfers.len(),
+            EventKey::StationStops => self.station_stops.len(),
+        }
+    }
+
+    /// Returns the number of combinations. An event without a variant does not count.
+    #[must_use]
+    pub fn combinations(&self) -> usize {
+        let counts = EventKey::ALL.into_iter().map(|event| self.count(event));
+        counts.fold(1, |product, count| product.saturating_mul(count.max(1)))
+    }
+
+    /// Returns the values of a combination.
+    #[must_use]
+    pub fn choose(&self, choice: &EventChoice) -> Events {
+        let number = |event| choice.0.get(&event).copied();
+        Events {
+            setup_time_pct: pick(&self.setup_time_pct, number(EventKey::SetupTimePct)),
+            run_time_pct: pick(&self.run_time_pct, number(EventKey::RunTimePct)),
+            part_use_pct: pick(&self.part_use_pct, number(EventKey::PartUsePct)),
+            assembly_scrap_pct: pick(&self.assembly_scrap_pct, number(EventKey::AssemblyScrapPct)),
+            late_purchases: pick(&self.late_purchases, number(EventKey::LatePurchases)),
+            late_transfers: pick(&self.late_transfers, number(EventKey::LateTransfers)),
+            station_stops: pick(&self.station_stops, number(EventKey::StationStops)),
+        }
+    }
+
+    /// Returns whether a choice names one existing variant of each event that is on.
+    pub(super) fn fits(&self, choice: &EventChoice) -> bool {
+        EventKey::ALL.into_iter().all(|event| {
+            let count = self.count(event);
+            match choice.0.get(&event).map(|number| usize::try_from(*number)) {
+                None => count == 0,
+                Some(number) => number.is_ok_and(|number| (1..=count).contains(&number)),
+            }
+        })
+    }
+
+    pub(super) fn validate(&self, faults: &mut Faults) {
+        let Self {
+            setup_time_pct,
+            run_time_pct,
+            part_use_pct,
+            assembly_scrap_pct,
+            late_purchases,
+            late_transfers,
+            station_stops,
+        } = self;
+        check(EventKey::SetupTimePct, setup_time_pct, faults);
+        check(EventKey::RunTimePct, run_time_pct, faults);
+        check(EventKey::PartUsePct, part_use_pct, faults);
+        check(EventKey::AssemblyScrapPct, assembly_scrap_pct, faults);
+        check(EventKey::LatePurchases, late_purchases, faults);
+        check(EventKey::LateTransfers, late_transfers, faults);
+        check(EventKey::StationStops, station_stops, faults);
+    }
+}
+
+fn pick<T: Copy>(variants: &[T], number: Option<u32>) -> Option<T> {
+    let index = usize::try_from(number?).ok()?.checked_sub(1)?;
+    variants.get(index).copied()
+}
+
+/// A variant as a list of paths and numbers for the rules.
+trait Variant: Copy + PartialEq {
+    /// The variant without a distribution that has no effect.
+    fn effective(self) -> Self;
+    /// The path of the range, empty for the variant itself, and the range.
+    fn range(&self) -> (&'static str, Range);
+    /// The path and the value of the number that is not in the range.
+    fn single(&self) -> Option<(&'static str, Decimal)>;
+}
+
+impl Variant for Range {
+    fn effective(self) -> Self {
+        Range::effective(self)
+    }
+
+    fn range(&self) -> (&'static str, Range) {
+        ("", *self)
+    }
+
+    fn single(&self) -> Option<(&'static str, Decimal)> {
+        None
+    }
+}
+
+impl Variant for LateVariant {
+    fn effective(self) -> Self {
+        Self {
+            days: self.days.effective(),
+            ..self
+        }
+    }
+
+    fn range(&self) -> (&'static str, Range) {
+        ("days", self.days)
+    }
+
+    fn single(&self) -> Option<(&'static str, Decimal)> {
+        Some(("percent", self.percent))
+    }
+}
+
+impl Variant for StopVariant {
+    fn effective(self) -> Self {
+        Self {
+            repair_hours: self.repair_hours.effective(),
+            ..self
+        }
+    }
+
+    fn range(&self) -> (&'static str, Range) {
+        ("repair_hours", self.repair_hours)
+    }
+
+    fn single(&self) -> Option<(&'static str, Decimal)> {
+        Some(("mean_open_hours", self.mean_open_hours))
+    }
+}
+
+fn check<T: Variant>(event: EventKey, variants: &[T], faults: &mut Faults) {
+    let setting = registry::event(event);
+    for (index, variant) in variants.iter().enumerate() {
+        let place = format!("event_variants.{}[{index}]", event.key());
+        let (path, range) = variant.range();
+        let part = |name: &str| {
+            if path.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{path}.{name}")
+            }
+        };
+        let single = variant
+            .single()
+            .map(|(name, value)| (name.to_owned(), value));
+        let ends = [(part("low"), range.low), (part("high"), range.high)];
+        for (name, number) in single.into_iter().chain(ends) {
+            let rule = setting.values.iter().find(|value| value.path == name);
+            let Some(rule) = rule else {
+                unreachable!("the value {name} of {event:?} is missing in the registry")
+            };
+            if let Some(message) = rule.number_fault(number) {
+                faults.check(false, format!("{place}.{name}"), message);
+            }
+        }
+        let field = if path.is_empty() {
+            place.clone()
+        } else {
+            format!("{place}.{path}")
+        };
+        faults.check(range.low <= range.high, field, LOW_ABOVE_HIGH);
+        let same = |other: &T| other.effective() == variant.effective();
+        if let Some(first) = variants[..index].iter().position(same) {
+            faults.check(false, place, format!("{EQUAL_VARIANT} {}", first + 1));
+        }
+    }
+}

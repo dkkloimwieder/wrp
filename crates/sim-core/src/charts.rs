@@ -15,6 +15,7 @@ use serde::Serialize;
 
 use crate::basis::{CostBasis, Period, Place, per, plus, times};
 use crate::calendar::SimClock;
+use crate::input::Case;
 use crate::result::round_stored;
 use crate::stats::{Holdings, LineEnd};
 use crate::stock::add;
@@ -23,19 +24,19 @@ use crate::{SimError, error};
 
 /// Most rows of [Charts::days].
 const MAX_DAY_ROWS: usize = 50_000;
-/// Most days of all policies and trials.
+/// Most days of all cases and trials.
 const MAX_DAY_VALUES: usize = 400_000;
 /// Most rows of [Charts::site_days].
 const MAX_SITE_ROWS: usize = 25_000;
-/// Most days of all policies, sites and trials.
+/// Most days of all cases, sites and trials.
 const MAX_SITE_VALUES: usize = 300_000;
 /// Most rows of [Charts::lines].
 const MAX_LINE_ROWS: usize = 100_000;
-/// Most results of a sales line in all policies and trials.
+/// Most results of a sales line in all cases and trials.
 const MAX_LINE_VALUES: usize = 4_000_000;
 /// Most rows of [Charts::item_stock].
 const MAX_STOCK_ROWS: usize = 50_000;
-/// Most weeks of an item at a site in all policies and trials.
+/// Most weeks of an item at a site in all cases and trials.
 const MAX_STOCK_VALUES: usize = 2_000_000;
 
 /// The order and the customer of a sales line.
@@ -47,20 +48,20 @@ pub struct SalesLineOwner {
     pub customer_id: ExtKey,
 }
 
-/// The rows of all policies.
+/// The rows of all completed cases.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Charts {
-    /// One row for each policy and counted day.
+    /// One row for each case and counted day.
     pub days: Vec<DayRow>,
-    /// One row for each policy, site and counted day.
+    /// One row for each case, site and counted day.
     pub site_days: Vec<SiteDayRow>,
-    /// One row for each policy and sales line with a need date in the counted days.
+    /// One row for each case and sales line with a need date in the counted days.
     pub lines: Vec<LineRow>,
-    /// One row for each policy, recorded item, site and calendar week.
+    /// One row for each case, recorded item, site and calendar week.
     pub item_stock: Vec<StockRow>,
 }
 
-/// Values of one day under one policy, with one element for each trial.
+/// Values of one day in one case, with one element for each trial.
 ///
 /// A value is the average over all seconds of the day at standard cost. The
 /// field names are the column names of `sim_daily`.
@@ -68,6 +69,8 @@ pub struct Charts {
 pub struct DayRow {
     /// The number of the policy, from 1.
     pub policy_number: u32,
+    /// The number of the condition, from 1.
+    pub condition_number: u32,
     /// The date.
     pub day: NaiveDate,
     /// Counted length of the local day.
@@ -90,7 +93,7 @@ pub struct DayRow {
     pub open_late_lines: Vec<u32>,
 }
 
-/// Values of one site on one day under one policy, with one element for each trial.
+/// Values of one site on one day in one case, with one element for each trial.
 ///
 /// The stock value is the average over all seconds of the day at standard cost.
 /// The other values are sums over the jobs and the shipments of the site. A job
@@ -100,6 +103,8 @@ pub struct DayRow {
 pub struct SiteDayRow {
     /// The number of the policy, from 1.
     pub policy_number: u32,
+    /// The number of the condition, from 1.
+    pub condition_number: u32,
     /// The site.
     pub site_location_id: ExtKey,
     /// The date.
@@ -118,11 +123,13 @@ pub struct SiteDayRow {
     pub shipped_value: Vec<Decimal>,
 }
 
-/// The results of one sales line under one policy.
+/// The results of one sales line in one case.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineRow {
     /// The number of the policy, from 1.
     pub policy_number: u32,
+    /// The number of the condition, from 1.
+    pub condition_number: u32,
     /// The sales line.
     pub sales_order_line_id: ExtKey,
     /// Its order and its customer.
@@ -163,6 +170,8 @@ pub enum LineResult {
 pub struct StockRow {
     /// The number of the policy, from 1.
     pub policy_number: u32,
+    /// The number of the condition, from 1.
+    pub condition_number: u32,
     /// The item.
     pub item_id: ExtKey,
     /// The site.
@@ -179,7 +188,7 @@ pub struct StockRow {
     pub empty_seconds: Vec<u32>,
 }
 
-/// What one trial recorded, in the order of the rows of its policy.
+/// What one trial recorded, in the order of the rows of its case.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrialCharts {
     /// One entry for each counted day.
@@ -232,11 +241,11 @@ pub struct ChartInput<'a> {
     pub clock: &'a SimClock,
     /// Standard costs and counted days.
     pub basis: &'a CostBasis,
-    /// Number of trials of each policy.
+    /// Number of trials of each case.
     pub trials: u32,
-    /// Sales of each policy in the order of the settings. The lines of a policy
-    /// come from its own sales, and the choice of items from those of the first.
-    pub sales: Vec<&'a [OpenSale]>,
+    /// Each case with its sales. The lines of a case come from its own sales, and
+    /// the choice of items from those of the first.
+    pub cases: Vec<(Case, &'a [OpenSale])>,
     /// Order and customer of each sales line.
     pub owners: &'a BTreeMap<ExtKey, SalesLineOwner>,
     /// Items whose stock comes first, in this order.
@@ -256,7 +265,7 @@ struct Span {
 /// It depends only on the start data, so it is equal for all trials.
 #[derive(Debug)]
 pub struct ChartPlan {
-    policies: usize,
+    cases: Vec<Case>,
     trials: usize,
     // The factory can work on after these days. Only their values count.
     period: Period,
@@ -269,7 +278,7 @@ pub struct ChartPlan {
     site_of: Vec<usize>,
     // Whether the trials record the sales lines. False above the limits.
     has_lines: bool,
-    // One list for each policy, sorted by line, until the rows leave the plan.
+    // One list for each case, sorted by line, until the rows leave the plan.
     lines: Vec<Vec<LineRow>>,
     // Recorded places of the basis, and the number of each place in this list.
     places: Vec<usize>,
@@ -306,9 +315,9 @@ impl ChartPlan {
     pub fn new(input: &ChartInput<'_>) -> Result<Self, SimError> {
         let period = input.basis.period();
         let trials = usize::try_from(input.trials).unwrap_or(usize::MAX);
-        let policies = input.sales.len();
+        let cases = input.cases.len();
         let mut plan = Self {
-            policies,
+            cases: input.cases.iter().map(|(case, _)| *case).collect(),
             trials,
             period,
             days: Vec::new(),
@@ -318,15 +327,15 @@ impl ChartPlan {
             sites: Vec::new(),
             site_of: Vec::new(),
             has_lines: false,
-            lines: vec![Vec::new(); policies],
+            lines: vec![Vec::new(); cases],
             places: Vec::new(),
             numbers: Vec::new(),
             warnings: Vec::new(),
         };
         plan.cut(input.clock, input.basis)?;
 
-        // Count first. The rows of many policies need much memory.
-        let rows = input.sales.iter().map(|sales| {
+        // Count first. The rows of many cases need much memory.
+        let rows = input.cases.iter().map(|(_, sales)| {
             let lines = counted(period, sales).map(|sale| &sale.line);
             lines.collect::<BTreeSet<_>>().len()
         });
@@ -338,15 +347,15 @@ impl ChartPlan {
             ));
         } else {
             plan.has_lines = true;
-            let sales = input.sales.iter().zip(1..);
-            plan.lines = sales
-                .map(|(sales, number)| line_rows(input, sales, number))
+            let cases = input.cases.iter();
+            plan.lines = cases
+                .map(|(case, sales)| line_rows(input, sales, *case))
                 .collect::<Result<_, _>>()?;
         }
 
         plan.choose_items(input)?;
 
-        let rows = plan.days.len().saturating_mul(policies);
+        let rows = plan.days.len().saturating_mul(cases);
         let values = rows.saturating_mul(trials);
         if let Some(limit) = exceeded(rows, values, MAX_DAY_ROWS, MAX_DAY_VALUES) {
             plan.warnings.push(format!(
@@ -400,7 +409,7 @@ impl ChartPlan {
         let sites: BTreeSet<_> = basis.places().iter().map(site).collect();
         let sites: Vec<_> = sites.into_iter().collect();
         let rows = self.days.len() * sites.len();
-        let rows = rows.saturating_mul(self.policies);
+        let rows = rows.saturating_mul(self.cases.len());
         let values = rows.saturating_mul(self.trials);
         if let Some(limit) = exceeded(rows, values, MAX_SITE_ROWS, MAX_SITE_VALUES) {
             self.warnings.push(format!(
@@ -419,9 +428,10 @@ impl ChartPlan {
     fn choose_items(&mut self, input: &ChartInput<'_>) -> Result<(), SimError> {
         let basis = input.basis;
         let period = basis.period();
-        // One choice for the run, from the sales of the first policy.
+        // One choice for the run, from the sales of the first case.
         let mut sold = BTreeMap::<&ExtKey, Vec<(usize, Decimal)>>::new();
-        for sale in input.sales.first().copied().unwrap_or_default() {
+        let first = input.cases.first();
+        for sale in first.map_or(&[][..], |(_, sales)| sales) {
             if !period.contains_date(sale.need_date) {
                 continue;
             }
@@ -455,7 +465,7 @@ impl ChartPlan {
             let count = self.places.len() + places.len();
             let rows = count
                 .saturating_mul(self.weeks.len())
-                .saturating_mul(self.policies);
+                .saturating_mul(self.cases.len());
             let values = rows.saturating_mul(self.trials);
             limit = exceeded(rows, values, MAX_STOCK_ROWS, MAX_STOCK_VALUES);
             if limit.is_some() {
@@ -520,9 +530,9 @@ impl ChartPlan {
         &self.day_ends
     }
 
-    /// Returns the rows of each policy with an empty value for each trial.
+    /// Returns the rows of each case with an empty value for each trial.
     ///
-    /// The policies have the order of the settings. The sales lines leave the
+    /// The cases have the order of the input. The sales lines leave the
     /// plan, because a second copy of their texts needs too much memory. Take
     /// the rows once, before the first trial.
     ///
@@ -534,19 +544,21 @@ impl ChartPlan {
         let lines = std::mem::take(&mut self.lines);
         assert_eq!(
             lines.len(),
-            self.policies,
+            self.cases.len(),
             "the rows of the charts can leave the plan only once"
         );
-        let lines = lines.into_iter().zip(1..);
+        let lines = lines.into_iter().zip(&self.cases);
         lines
-            .map(|(lines, policy_number)| self.rows(basis, policy_number, lines))
+            .map(|(lines, case)| self.rows(basis, *case, lines))
             .collect()
     }
 
-    fn rows(&self, basis: &CostBasis, policy_number: u32, mut lines: Vec<LineRow>) -> Charts {
+    fn rows(&self, basis: &CostBasis, case: Case, mut lines: Vec<LineRow>) -> Charts {
+        let (policy_number, condition_number) = case.numbers();
         let empty = || vec![Decimal::ZERO; self.trials];
         let days = self.days.iter().map(|day| DayRow {
             policy_number,
+            condition_number,
             day: day.date,
             seconds: day.seconds,
             purchased_value: empty(),
@@ -561,6 +573,7 @@ impl ChartPlan {
         let site_days = self.sites.iter().flat_map(|site| {
             self.days.iter().map(move |day| SiteDayRow {
                 policy_number,
+                condition_number,
                 site_location_id: site.clone(),
                 day: day.date,
                 seconds: day.seconds,
@@ -578,6 +591,7 @@ impl ChartPlan {
             let place = &basis.places()[*place];
             self.weeks.iter().map(move |week| StockRow {
                 policy_number,
+                condition_number,
                 item_id: place.node.item_id.clone(),
                 site_location_id: place.node.site_location_id.clone(),
                 week: week.date,
@@ -618,8 +632,9 @@ fn counted(period: Period, sales: &[OpenSale]) -> impl Iterator<Item = &OpenSale
 fn line_rows(
     input: &ChartInput<'_>,
     sales: &[OpenSale],
-    policy_number: u32,
+    case: Case,
 ) -> Result<Vec<LineRow>, SimError> {
+    let (policy_number, condition_number) = case.numbers();
     let basis = input.basis;
     let mut rows = BTreeMap::<&ExtKey, LineRow>::new();
     for sale in counted(basis.period(), sales) {
@@ -636,6 +651,7 @@ fn line_rows(
                 let node = basis.position(&sale.node).ok();
                 place.insert(LineRow {
                     policy_number,
+                    condition_number,
                     sales_order_line_id: sale.line.clone(),
                     owner: owner.clone(),
                     item_id: sale.node.item_id.clone(),
@@ -700,7 +716,7 @@ impl Charts {
         }
     }
 
-    /// Adds the rows of the next policy.
+    /// Adds the rows of the next case.
     pub(crate) fn append(&mut self, mut other: Self) {
         self.days.append(&mut other.days);
         self.site_days.append(&mut other.site_days);

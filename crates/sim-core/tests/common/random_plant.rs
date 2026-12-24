@@ -5,7 +5,7 @@ use sched_core::RunDuration;
 use sched_core::material::MaterialScope;
 use sim_core::fixture::{DAY_S, purchase, sale};
 use sim_core::random::Generator;
-use sim_core::settings::{EventRange, Events, LateEvents, StationStopEvents};
+use sim_core::settings::{EventVariants, Events, LateVariant, Range, StopVariant};
 use sim_core::world::Opening;
 
 use super::{HOUR, Options, Plant, PlantBuilder, step, units};
@@ -173,25 +173,34 @@ pub fn plant(seed: u64) -> (Plant, Options<'static>) {
 
 /// Every random event with a noticeable effect.
 pub fn all_events() -> Events {
-    let range = |low, likely, high| EventRange {
-        low: Decimal::new(low, 2),
-        likely: Decimal::new(likely, 2),
-        high: Decimal::new(high, 2),
-    };
-    let late = |percent| LateEvents {
+    let late = |percent| LateVariant {
         percent: units(percent),
-        days: range(100, 200, 500),
+        days: Range::normal(units(1), units(5)),
     };
     Events {
-        station_stops: Some(StationStopEvents {
-            mean_open_hours: units(12),
-            repair_hours: range(50, 300, 2_000),
-        }),
-        setup_time_factor: Some(range(50, 100, 200)),
-        run_time_factor: Some(range(50, 100, 150)),
+        setup_time_pct: Some(Range::normal(units(-50), units(100))),
+        run_time_pct: Some(Range::normal(units(-50), units(50))),
+        part_use_pct: Some(Range::normal(units(-10), units(20))),
+        assembly_scrap_pct: Some(Range::normal(units(0), units(40))),
         late_purchases: Some(late(30)),
         late_transfers: Some(late(30)),
-        part_use_factor: Some(range(90, 100, 120)),
-        assembly_scrap_pct: Some(range(0, 200, 4_000)),
+        station_stops: Some(StopVariant {
+            mean_open_hours: units(12),
+            repair_hours: Range::normal(Decimal::new(5, 1), units(20)),
+        }),
+    }
+}
+
+/// The same events as one variant for each.
+pub fn all_variants() -> EventVariants {
+    let events = all_events();
+    EventVariants {
+        setup_time_pct: events.setup_time_pct.into_iter().collect(),
+        run_time_pct: events.run_time_pct.into_iter().collect(),
+        part_use_pct: events.part_use_pct.into_iter().collect(),
+        assembly_scrap_pct: events.assembly_scrap_pct.into_iter().collect(),
+        late_purchases: events.late_purchases.into_iter().collect(),
+        late_transfers: events.late_transfers.into_iter().collect(),
+        station_stops: events.station_stops.into_iter().collect(),
     }
 }

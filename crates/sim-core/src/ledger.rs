@@ -23,6 +23,7 @@ use crate::charts::{ChartPlan, Recorder, TrialCharts};
 use crate::engine::Observer;
 use crate::error;
 use crate::ids::{JobId, PurchaseId, SaleId, SupplyKey, TransferId};
+use crate::input::Case;
 use crate::result::{ItemCost, TrialValues, run_cost};
 use crate::stats::{self, Holding, Holdings, Stats};
 use crate::stock::{add, subtract};
@@ -123,15 +124,17 @@ impl ItemSums {
 
     /// Returns one row for each entry, sorted by item and site.
     ///
-    /// Policy numbers start at 1.
+    /// The numbers of the policy and of the condition start at 1.
     #[must_use]
-    pub fn costs(&self, basis: &CostBasis, policy_number: u32) -> Vec<ItemCost> {
+    pub fn costs(&self, basis: &CostBasis, case: Case) -> Vec<ItemCost> {
+        let (policy_number, condition_number) = case.numbers();
         let rows = self.0.iter();
         rows.map(|(place, totals)| {
             let place = &basis.places()[*place];
             let causes = &totals.causes;
             ItemCost {
                 policy_number,
+                condition_number,
                 item_id: place.node.item_id.clone(),
                 site_location_id: place.node.site_location_id.clone(),
                 units: totals.units,

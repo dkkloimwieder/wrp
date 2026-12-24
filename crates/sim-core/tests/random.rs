@@ -1,6 +1,6 @@
 //! The generator gives the same independent values for the same keys on every machine.
 
-use sim_core::random::{EventType, Generator, Trial, draw};
+use sim_core::random::{Distribution, EventType, Generator, MAX_VALUE, Trial, draw};
 
 const TRIAL: Trial = Trial {
     seed: 702,
@@ -70,6 +70,14 @@ fn stored_keys_keep_their_values() {
     let next = || draw(TRIAL, EventType::RunTime, &["PUMP", "EAST"], 2, 10);
     assert_eq!(next().fraction(), 5_537_688_804_908_349);
     assert_eq!(next().triangular(900_000, 1_000_000, 1_250_000), 1_066_412);
+    for (distribution, expected) in [
+        (Distribution::Normal, 1_091_978),
+        (Distribution::Even, 1_115_182),
+        (Distribution::LongTail, 966_032),
+    ] {
+        let found = next().ranged(distribution, 900_000, 1_250_000);
+        assert_eq!(found, expected, "{distribution:?}");
+    }
     assert_eq!(next().exponential(200_000_000), 190_802_134);
 }
 
@@ -281,5 +289,91 @@ fn exponential_agrees_with_the_logarithm_of_its_fraction() {
         let wanted = -u.ln() * mean as f64;
         let found = next().exponential(mean) as f64;
         assert!((found - wanted).abs() < 1.0, "{n}: {found} {wanted}");
+    }
+}
+
+const TYPES: [Distribution; 3] = [
+    Distribution::Normal,
+    Distribution::Even,
+    Distribution::LongTail,
+];
+
+#[test]
+fn row_43_each_distribution_has_its_mean_and_its_spread() {
+    // Mean and standard deviation as a part of the width. A sixth is 0.1667.
+    for (distribution, mean, spread) in [
+        (Distribution::Normal, 0.5, 0.9867 / 6.0),
+        (Distribution::Even, 0.5, 1.0 / 12_f64.sqrt()),
+        (Distribution::LongTail, 0.1932, 0.1821),
+    ] {
+        let (low, high) = (1_000_000, 24_000_000);
+        let values: Vec<_> = (0..DRAWS)
+            .map(|n| {
+                draw(TRIAL, EventType::Scrap, &["PUMP", "EAST"], n, 0).ranged(
+                    distribution,
+                    low,
+                    high,
+                )
+            })
+            .collect();
+        assert!(values.iter().all(|value| (low..=high).contains(value)));
+        let places = values
+            .iter()
+            .map(|value| (value - low) as f64 / (high - low) as f64);
+        let found = places.clone().sum::<f64>() / f64::from(DRAWS);
+        assert!((found - mean).abs() < 0.003, "{distribution:?}: {found}");
+        let squares: f64 = places.map(|place| (place - found).powi(2)).sum();
+        let found = (squares / f64::from(DRAWS)).sqrt();
+        assert!((found - spread).abs() < 0.003, "{distribution:?}: {found}");
+    }
+}
+
+#[test]
+fn a_larger_position_never_gives_a_smaller_value() {
+    let mut positions: Vec<_> = (0..20_000).map(Generator::new).collect();
+    positions.sort_by_key(|generator| generator.clone().fraction());
+    for distribution in TYPES {
+        for (low, high) in [(0, 40), (900_000, 1_250_000), (0, MAX_VALUE)] {
+            let value = |generator: &Generator| generator.clone().ranged(distribution, low, high);
+            assert!(positions.iter().map(value).is_sorted(), "{distribution:?}");
+        }
+        // Whole days with and without a whole day in the range.
+        for (low, high) in [
+            (0, 5_000_000),
+            (1_500_000, 4_200_000),
+            (1_200_000, 1_800_000),
+        ] {
+            let days =
+                |generator: &Generator| generator.clone().whole_days(distribution, low, high);
+            assert!(positions.iter().map(days).is_sorted(), "{distribution:?}");
+        }
+    }
+}
+
+#[test]
+fn a_fixed_range_and_every_type_take_one_position() {
+    for distribution in TYPES {
+        let mut generator = Generator::new(5);
+        assert_eq!(generator.ranged(distribution, 7, 7), 7);
+        let mut other = Generator::new(5);
+        other.fraction();
+        assert_eq!(generator.next_u64(), other.next_u64());
+        assert_eq!(generator.whole_days(distribution, 7_000_000, 7_000_000), 7);
+        other.fraction();
+        assert_eq!(generator.next_u64(), other.next_u64());
+    }
+}
+
+#[test]
+fn the_same_position_has_the_same_place_in_two_ranges() {
+    for distribution in TYPES {
+        for state in 0..1000 {
+            let place = |low, width| {
+                let value = Generator::new(state).ranged(distribution, low, low + width);
+                value - low
+            };
+            let (narrow, wide) = (place(5_000_000, 1_000_000), place(0, 100_000_000));
+            assert!(wide.abs_diff(narrow * 100) <= 50, "{narrow} {wide}");
+        }
     }
 }

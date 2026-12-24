@@ -888,3 +888,47 @@ async fn cancel_and_delete_answers_match_the_document(pool: PgPool) -> fake::Tes
         .await?;
     Ok(())
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_detail_of_an_old_run_matches_the_document(pool: PgPool) -> fake::TestResult {
+    let api = Api {
+        pool,
+        doc: serde_json::from_str(&std::fs::read_to_string(FILE)?)?,
+    };
+    // An old run stored every event, and an event that was off had the value null.
+    let mut old = json!({
+        "station_stops": null, "setup_time_factor": null, "run_time_factor": null,
+        "late_purchases": null, "late_transfers": null, "part_use_factor": null,
+        "assembly_scrap_pct": null
+    });
+    for factor in [
+        Value::Null,
+        json!({"low": "0.9", "likely": "1", "high": "1.25"}),
+    ] {
+        old["run_time_factor"] = factor;
+        let mut new = fake::new_run();
+        new.settings = json!({
+            "note": null, "start_date": "2026-01-05", "warm_up_days": 0, "days": 2, "trials": 2,
+            "seed": 0, "threads": 1, "policies": [{"name": "base", "replan_days": 1}],
+            "events": old, "timezone": "UTC", "counted_from": "2026-01-05",
+            "end_date": "2026-01-07"
+        });
+        let run = loop {
+            match wamn_sim::admit(&api.pool, &new).await {
+                Err(error) if error.is_run_in_progress() => {}
+                run => break run?,
+            }
+        };
+        let detail = api
+            .get(&format!("/api/simulation/{}", run.run_id()))
+            .await?;
+        assert_eq!(detail["settings"]["events"], old);
+        // A new start refuses the old form, and its schema says so.
+        let start = &api.doc["components"]["schemas"]["SimulationSettings"];
+        assert!(check(&api.doc, start, &detail["settings"]).is_err());
+        let settings = detail["settings"].to_string();
+        api.call("POST", "/api/simulation/run", &settings, 422)
+            .await?;
+    }
+    Ok(())
+}

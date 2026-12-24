@@ -8,7 +8,9 @@ use mrp_core::fixture::day;
 use rust_decimal::Decimal;
 use serde_json::json;
 use sim_core::charts::{Charts, DayRow, LineResult, LineRow, SalesLineOwner, SiteDayRow, StockRow};
-use sim_core::result::{PolicyTrials, SimulationResult, TrialValues};
+use sim_core::input::Case;
+use sim_core::result::{CaseTrials, SimulationResult, TrialValues};
+use sim_core::settings::STORED_DATA;
 use sqlx::PgPool;
 use uuid::Uuid;
 use wamn_sim::{Counters, NewRun, RunHandle, admit};
@@ -54,6 +56,7 @@ fn day_row(policy_number: u32, offset: i32, seconds: u32, stock: Trials) -> DayR
     let values = decimals;
     DayRow {
         policy_number,
+        condition_number: 1,
         day: day(offset),
         seconds,
         purchased_value: values(stock),
@@ -103,6 +106,7 @@ pub async fn store(pool: &PgPool, with_charts: bool) -> TestResult<ChartRun> {
     let sites = [f.site.id, west.id];
     let line = |policy_number, place: usize, results: [i16; 5]| LineRow {
         policy_number,
+        condition_number: 1,
         sales_order_line_id: key(lines[place]),
         owner: SalesLineOwner {
             sales_order_id: key(orders[place / 2]),
@@ -118,6 +122,7 @@ pub async fn store(pool: &PgPool, with_charts: bool) -> TestResult<ChartRun> {
     };
     let stock = |policy_number, site: usize, week: i32, seconds, quantity: Trials| StockRow {
         policy_number,
+        condition_number: 1,
         item_id: key(items[0]),
         site_location_id: key(sites[site]),
         week: day(week),
@@ -131,6 +136,7 @@ pub async fn store(pool: &PgPool, with_charts: bool) -> TestResult<ChartRun> {
         let [stock, output, cost, scrap] = values.map(decimals);
         SiteDayRow {
             policy_number,
+            condition_number: 1,
             site_location_id: key(sites[site]),
             day: day(offset),
             seconds,
@@ -206,13 +212,18 @@ pub async fn store(pool: &PgPool, with_charts: bool) -> TestResult<ChartRun> {
         cause_scrap: (-number).into(),
         ..TrialValues::default()
     };
-    let policy = |name: &str, first: i64| PolicyTrials {
-        name: name.into(),
-        trials: (first..first + 5).map(trial).collect(),
+    let case = |policy, name: &str, first: i64| CaseTrials {
+        case: Case {
+            policy,
+            condition: 0,
+        },
+        policy: name.into(),
+        condition: STORED_DATA.into(),
+        outcome: Ok((first..first + 5).map(trial).collect()),
     };
     let result = SimulationResult {
+        cases: vec![case(0, "base", 1), case(1, "combine 30", 11)],
         warnings: Vec::new(),
-        policies: vec![policy("base", 1), policy("combine 30", 11)],
         item_costs: Vec::new(),
         charts: if with_charts {
             charts

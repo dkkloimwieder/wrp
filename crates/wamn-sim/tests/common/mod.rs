@@ -6,9 +6,11 @@ use mrp_core::ExtKey;
 use rust_decimal::Decimal;
 use serde_json::json;
 use sim_core::charts::Charts;
+use sim_core::input::Case;
 use sim_core::result::{
-    ItemCost, PolicyTrials, SimulationResult, TrialValues, run_cost, work_center_hours,
+    CaseTrials, ItemCost, SimulationResult, TrialValues, run_cost, work_center_hours,
 };
+use sim_core::settings::STORED_DATA;
 use sqlx::PgPool;
 use uuid::Uuid;
 use wamn_sim::NewRun;
@@ -96,12 +98,18 @@ pub fn trial(keys: Keys, missed: u32) -> TrialValues {
 
 /// Two policies with two trials and one item cost for each policy.
 pub fn result(keys: Keys) -> SimulationResult {
-    let policy = |name: &str, missed: [u32; 2]| PolicyTrials {
-        name: name.into(),
-        trials: missed.map(|missed| trial(keys, missed)).to_vec(),
+    let case = |policy, name: &str, missed: [u32; 2]| CaseTrials {
+        case: Case {
+            policy,
+            condition: 0,
+        },
+        policy: name.into(),
+        condition: STORED_DATA.into(),
+        outcome: Ok(missed.map(|missed| trial(keys, missed)).to_vec()),
     };
     let cost = |policy_number, units: i64| ItemCost {
         policy_number,
+        condition_number: 1,
         item_id: ExtKey(keys.item.to_string()),
         site_location_id: ExtKey(keys.site.to_string()),
         units: units.into(),
@@ -115,7 +123,7 @@ pub fn result(keys: Keys) -> SimulationResult {
         cause_parts_cost: millionths(6),
     };
     SimulationResult {
-        policies: vec![policy("base", [10, 1]), policy("combine 30", [5, 1])],
+        cases: vec![case(0, "base", [10, 1]), case(1, "combine 30", [5, 1])],
         item_costs: vec![cost(1, 4), cost(2, 0)],
         charts: Charts::default(),
         warnings: vec![],

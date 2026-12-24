@@ -215,7 +215,8 @@ impl RunHandle {
 
     // The policies of a stored run come from the settings and from the results.
     fn check_extent(&self, result: &SimulationResult) -> Result<(), Error> {
-        let names = result.policies.iter().map(|policy| &policy.name);
+        // The rows have only one condition, so each case is another policy.
+        let names = result.cases.iter().map(|case| &case.policy);
         if !names.clone().eq(&self.policies) {
             return Err(error::other_extent(format!(
                 "policies {:?}, but the run has {:?}",
@@ -223,7 +224,7 @@ impl RunHandle {
                 self.policies
             )));
         }
-        let trials: usize = result.policies.iter().map(|p| p.trials.len()).sum();
+        let trials: usize = result.cases.iter().map(|case| case.trials().len()).sum();
         if u32::try_from(trials) != Ok(self.trials_total) {
             return Err(error::other_extent(format!(
                 "{trials} trials of all policies, but the run has {}",
@@ -244,20 +245,16 @@ impl RunHandle {
 /// be stored.
 /// Database errors insert no run.
 pub async fn admit(pool: &PgPool, new: &NewRun) -> Result<RunHandle, Error> {
-    let fault = |field: &str, message: &str| SettingFault {
-        field: field.into(),
-        message: message.into(),
-    };
     let mut faults = Vec::new();
     if !new.settings.is_object() {
-        faults.push(fault("settings", "is not a JSON object"));
+        faults.push(SettingFault::new("settings", "is not a JSON object"));
     }
     for (field, total) in [
         ("trials_total", new.trials_total),
         ("replans_total", new.replans_total),
     ] {
         if total == 0 || i32::try_from(total).is_err() {
-            faults.push(fault(field, "must be from 1 to 2147483647"));
+            faults.push(SettingFault::new(field, "must be from 1 to 2147483647"));
         }
     }
     if !faults.is_empty() {
@@ -298,7 +295,7 @@ pub async fn admit(pool: &PgPool, new: &NewRun) -> Result<RunHandle, Error> {
     .await
     .map_err(
         |e| match e.as_database_error().and_then(|db| db.code()).as_deref() {
-            Some("22P05") => error::invalid_settings(vec![fault(
+            Some("22P05") => error::invalid_settings(vec![SettingFault::new(
                 "settings",
                 "contains a text with a null character",
             )]),

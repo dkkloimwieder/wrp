@@ -30,7 +30,7 @@ use sim_core::engine::{
 };
 use sim_core::fixture::{DAY_S, date};
 use sim_core::ids::{JobId, PurchaseId, SaleId, SupplyKey, TransferId};
-use sim_core::input::{FactoryData, PlanningInputs, StartData};
+use sim_core::input::{Case, CaseStart, ConditionStart, FactoryData, PlanningInputs, StartData};
 use sim_core::planner::{PlanWatch, PolicyPlanner, Stage};
 use sim_core::settings::{Policy, RunSettings};
 use sim_core::stations::Schedule;
@@ -371,11 +371,11 @@ impl Plant {
                 forecasts: std::mem::take(&mut snapshot.demands),
                 snapshot,
                 undated: BTreeSet::new(),
-                horizons: horizons.collect(),
                 later_horizons: false,
                 vendor_calendars: BTreeMap::new(),
                 opening: self.opening.clone(),
             },
+            horizons: horizons.collect(),
             factory: FactoryData {
                 clock: self.clock.clone(),
                 schedule: self.schedule.clone(),
@@ -470,7 +470,7 @@ impl Plant {
         CostBasis::new(&self.catalog, &input.unit_costs, &costs, &stations, period).unwrap()
     }
 
-    /// Start data of a complete run in which every policy has the same inputs.
+    /// Start data of a complete run in which every case has the same inputs.
     pub fn start(&self, mut settings: RunSettings, basis: CostBasis) -> StartData {
         for policy in &mut settings.policies {
             policy.display_horizon_days = DISPLAY_DAYS;
@@ -490,12 +490,26 @@ impl Plant {
             (sale.line.clone(), owner)
         });
         let owners = owners.collect();
-        let inputs = Arc::new(prepared.inputs);
+        let factory = Arc::new(prepared.factory);
+        let horizons = Arc::new(prepared.horizons);
+        let conditions = 0..settings.conditions.len();
+        let cases = (0..settings.policies.len())
+            .flat_map(|policy| conditions.clone().map(move |c| (policy, c)))
+            .map(|(policy, condition)| CaseStart {
+                case: Case { policy, condition },
+                base: 0,
+                horizons: horizons.clone(),
+            });
         StartData {
             owners,
-            policies: settings.policies.iter().map(|_| inputs.clone()).collect(),
+            cases: cases.collect(),
+            bases: vec![Arc::new(prepared.inputs)],
+            conditions: conditions
+                .map(|_| ConditionStart {
+                    factory: factory.clone(),
+                })
+                .collect(),
             settings,
-            factory: prepared.factory,
             basis,
             warnings: Vec::new(),
         }
@@ -510,12 +524,19 @@ const CALC_DAYS: u32 = 40;
 pub struct Prepared {
     pub factory: FactoryData,
     pub inputs: PlanningInputs,
+    pub horizons: BTreeMap<NaiveDate, NaiveDate>,
     pub policy: Policy,
 }
 
 impl Prepared {
     pub fn planner<W: PlanWatch>(&self, watch: W) -> PolicyPlanner<'_, W> {
-        PolicyPlanner::new(&self.factory, &self.inputs, &self.policy, watch).unwrap()
+        let Self {
+            factory,
+            inputs,
+            horizons,
+            policy,
+        } = self;
+        PolicyPlanner::new(factory, inputs, horizons, policy, watch).unwrap()
     }
 }
 

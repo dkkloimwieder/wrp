@@ -5,17 +5,18 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use chrono::NaiveDate;
-use common::random_plant::{DAYS, all_events, plant};
+use common::random_plant::{DAYS, all_variants, plant};
 use common::{HOUR, Plant, PlantBuilder, step, units};
 use mrp_core::SourceType;
 use rust_decimal::Decimal;
 use sim_core::calendar::SimClock;
 use sim_core::fixture::{DAY_S, date, sale, settings};
 use sim_core::input::StartData;
+use sim_core::matrix::matrix;
 use sim_core::planner::Stage;
 use sim_core::report::{open_line_warnings, report};
 use sim_core::result::{SimulationResult, TrialValues, validate};
@@ -26,6 +27,7 @@ use sim_core::world::Opening;
 fn start(plant: &Plant, settings: &RunSettings, extra: u32) -> StartData {
     let mut settings = settings.clone();
     settings.max_extra_days = extra;
+    settings.conditions = matrix(&settings.conditions, &settings.event_variants);
     let basis = plant.costs(&settings);
     plant.start(settings, basis)
 }
@@ -41,7 +43,11 @@ fn counted(result: &SimulationResult) -> SimulationResult {
     let mut result = result.clone();
     result.warnings.clear();
     result.charts.lines.clear();
-    for trial in result.policies.iter_mut().flat_map(|p| &mut p.trials) {
+    let trials = result
+        .cases
+        .iter_mut()
+        .filter_map(|case| case.outcome.as_mut().ok());
+    for trial in trials.flatten() {
         *trial = TrialValues {
             lines_on_time: 0,
             lines_late: 0,
@@ -86,7 +92,9 @@ fn extra_days_change_only_the_shipments_of_the_due_lines() {
         settings.warm_up_days = 2;
         settings.trials = 3;
         settings.seed = seed;
-        settings.events = (seed % 2 == 0).then(all_events);
+        if seed % 2 == 0 {
+            settings.event_variants = all_variants();
+        }
         settings.policies[1].replan_days = 5;
         let without = simulate(&plant, &settings, 0);
         settings.threads = Some(1);
@@ -96,8 +104,8 @@ fn extra_days_change_only_the_shipments_of_the_due_lines() {
         assert_eq!(simulate(&plant, &settings, 20), with, "plant {seed}");
 
         let trials = |result: &SimulationResult| -> Vec<TrialValues> {
-            let policies = result.policies.iter();
-            policies.flat_map(|policy| policy.trials.clone()).collect()
+            let cases = result.cases.iter();
+            cases.flat_map(|case| case.trials().to_vec()).collect()
         };
         for (before, after) in trials(&without).iter().zip(&trials(&with)) {
             // A line can ship on time only at the midnight after the counted days.
@@ -125,12 +133,12 @@ fn a_line_due_on_the_last_day_ships_in_the_extra_days_with_its_real_date() {
     let plant = one_line(8, &[]);
     let settings = settings(6, &["base"]);
     let without = simulate(&plant, &settings, 0);
-    let open = &without.policies[0].trials[0];
+    let open = &without.cases[0].trials()[0];
     assert_eq!((open.lines_due, open.lines_not_shipped), (1, 1));
     assert_eq!(open.average_age_not_shipped, Some(Decimal::ZERO));
 
     let with = simulate(&plant, &settings, 30);
-    let late = &with.policies[0].trials[0];
+    let late = &with.cases[0].trials()[0];
     assert_eq!((late.lines_due, late.lines_late), (1, 1));
     assert_eq!((late.lines_on_time, late.lines_not_shipped), (0, 0));
     assert_eq!(late.max_days_late, Some(3));
@@ -138,14 +146,14 @@ fn a_line_due_on_the_last_day_ships_in_the_extra_days_with_its_real_date() {
     assert_eq!(late.average_age_not_shipped, None);
     // Days 6, 7 and 8.
     assert_eq!(late.extra_days, Some(3));
-    assert!(open_line_warnings(&with.policies).is_empty());
-    assert!(open_line_warnings(&without.policies).is_empty());
+    assert!(open_line_warnings(&with.cases).is_empty());
+    assert!(open_line_warnings(&without.cases).is_empty());
 
     // The same run with enough counted days has the same days late.
     let mut longer = settings;
     longer.days = 9;
     let longer = simulate(&plant, &longer, 0);
-    assert_eq!(longer.policies[0].trials[0].max_days_late, Some(3));
+    assert_eq!(longer.cases[0].trials()[0].max_days_late, Some(3));
 }
 
 #[test]
@@ -155,13 +163,13 @@ fn a_line_that_never_ships_ends_at_the_maximum_with_a_warning() {
     for plant in [one_line(60, &[]), one_line(0, &closed)] {
         for (extra, text) in [(1, "1 extra day"), (20, "20 extra days")] {
             let result = simulate(&plant, &settings(6, &["base"]), extra);
-            let trial = &result.policies[0].trials[0];
+            let trial = &result.cases[0].trials()[0];
             assert_eq!((trial.lines_due, trial.lines_not_shipped), (1, 1));
             assert_eq!(trial.extra_days, Some(extra));
             // Due on day 5, open until the end of day 5 + extra.
             assert_eq!(trial.average_age_not_shipped, Some(units(extra.into())));
             let expected = format!("Policy base: 1 sales line was still not shipped after {text}.");
-            assert_eq!(open_line_warnings(&result.policies), [expected]);
+            assert_eq!(open_line_warnings(&result.cases), [expected]);
         }
     }
 }
@@ -171,11 +179,9 @@ fn a_run_with_all_lines_shipped_uses_no_extra_day() {
     let plant = one_line(2, &[]);
     let mut data = start(&plant, &settings(6, &["base"]), 30);
     // A plan of an extra day would fail.
-    let mut inputs = (*data.policies[0]).clone();
-    inputs.horizons.retain(|day, _| *day < date(6));
-    data.policies[0] = inputs.into();
+    Arc::make_mut(&mut data.cases[0].horizons).retain(|day, _| *day < date(6));
     let result = run(&data, &NoRunWatch).unwrap();
-    let trial = &result.policies[0].trials[0];
+    let trial = &result.cases[0].trials()[0];
     assert_eq!((trial.lines_on_time, trial.extra_days), (1, Some(0)));
 }
 
@@ -185,19 +191,24 @@ fn policies_with_other_extra_days_are_compared() {
     settings.trials = 2;
     let mut data = start(&one_line(8, &[]), &settings, 30);
     for (policy, lead_days) in [(1, 10), (2, 2)] {
-        let mut inputs = (*data.policies[policy]).clone();
+        let mut inputs = (*data.bases[0]).clone();
         let sources = inputs.snapshot.sources.iter_mut();
         for source in sources.filter(|source| source.source_type == SourceType::Buy) {
             source.lead_time_days = lead_days;
         }
-        data.policies[policy] = inputs.into();
+        data.cases[policy].base = data.bases.len();
+        data.bases.push(inputs.into());
     }
     let result = run(&data, &NoRunWatch).unwrap();
-    let reports = report(&result.policies);
-    let used = reports.iter().map(|policy| policy.extra_days.unwrap());
+    let reports = report(&result.cases);
+    let values: Vec<_> = reports
+        .iter()
+        .map(|row| row.outcome.as_ref().unwrap())
+        .collect();
+    let used = values.iter().map(|values| values.extra_days.unwrap());
     let used: Vec<_> = used.map(|extra| (extra.mean, extra.max)).collect();
     assert_eq!(used, [(units(3), 3), (units(5), 5), (units(0), 0)]);
-    let missed = |policy: usize| reports[policy].compared_with_first.unwrap().missed_lines;
+    let missed = |policy: usize| values[policy].compared_with_first.unwrap().missed_lines;
     assert_eq!((missed(1).equal, missed(2).better), (2, 2));
 }
 
@@ -216,8 +227,8 @@ fn a_plan_that_does_not_fit_ends_only_the_extra_days() {
         let with = run(&data, &watch).unwrap();
         validate(&with).unwrap();
         assert_eq!(counted(&with), counted(&without));
-        for (policy, extra) in with.policies.iter().zip(extra) {
-            for trial in &policy.trials {
+        for (case, extra) in with.cases.iter().zip(extra) {
+            for trial in case.trials() {
                 assert_eq!(
                     (trial.lines_not_shipped, trial.extra_days),
                     (1, Some(extra))
@@ -257,7 +268,7 @@ fn the_counted_days_can_end_at_a_repeated_midnight() {
         let (mut plant, _) = plant(seed);
         repeat_midnight(&mut plant, 12);
         let mut settings = settings(DAYS, &["base"]);
-        settings.events = Some(all_events());
+        settings.event_variants = all_variants();
         let without = simulate(&plant, &settings, 0);
         // The last extra day can also end at such a midnight.
         repeat_midnight(&mut plant, 13);

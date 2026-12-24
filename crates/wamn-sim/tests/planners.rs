@@ -75,7 +75,7 @@ struct Collector {
 
 impl Collector {
     fn new(data: &StartData, policy: usize) -> Self {
-        let mut purchases: Vec<_> = data.policies[policy]
+        let mut purchases: Vec<_> = data.bases[data.cases[policy].base]
             .opening
             .purchases
             .iter()
@@ -409,8 +409,10 @@ async fn compare(pool: &PgPool, settings: RunSettings, winter_due: bool) -> Test
     for (index, policy) in data.settings.policies.iter().enumerate() {
         let expected = stored(pool, policy, start).await?;
         let collector = Collector::new(&data, index);
-        let inputs = &data.policies[index];
-        let mut planner = PolicyPlanner::new(&data.factory, inputs, policy, &collector)?;
+        let case = &data.cases[index];
+        let inputs = &data.inputs(case)?;
+        let factory = &data.conditions[0].factory;
+        let mut planner = PolicyPlanner::new(factory, inputs, &case.horizons, policy, &collector)?;
         let world = World::new(inputs.opening.clone())?;
         planner.plan(start, SchedTime(0), &world)?;
         let rows = collector.rows();
@@ -569,7 +571,8 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
     let data = start_data(&pool, &settings).await?;
 
     // On day 1, a job of five pumps has finished its first operation, and four motors left.
-    let inputs = &data.policies[0];
+    let inputs = &data.bases[0];
+    let factory = &data.conditions[0].factory;
     let key = |id: Uuid| mrp_core::ExtKey(id.to_string());
     let source = |item: Uuid, site: Uuid| {
         let sources = &inputs.snapshot.sources;
@@ -590,7 +593,7 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
     job.start_qty = 5.into();
     job.release_date = day(0);
     job.receipt_date = day(4);
-    let zone = |date| data.factory.clock.day(date).map(|day| day.local.start_at);
+    let zone = |date| factory.clock.day(date).map(|day| day.local.start_at);
     job.due_at = Some(zone(day(4))?);
     let mut trip = fixture::lot(2, OrderType::Transfer, &node(f.motor, west), 4);
     trip.item_source_id = source(f.motor, west).id;
@@ -627,7 +630,7 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
     let (job_lot, trip_lot) = (job.id, trip.id);
     let hour = |hours: i64| SchedTime(hours * 3_600);
     let station = |key: &str| {
-        let mut resources = data.factory.schedule.resources.iter();
+        let mut resources = factory.schedule.resources.iter();
         let found = resources.find(|row| row.durable_key == key);
         found.expect("a station").id.clone()
     };
@@ -783,7 +786,8 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
     let at = midnight(&pool, today).await?;
     for policy in &data.settings.policies {
         let watch = Snapshots::default();
-        let mut planner = PolicyPlanner::new(&data.factory, inputs, policy, &watch)?;
+        let horizons = &data.cases[0].horizons;
+        let mut planner = PolicyPlanner::new(factory, inputs, horizons, policy, &watch)?;
         planner.plan_by_date(today, now, &world)?;
         let mrp = watch.mrp.take().ok_or("no input of MRP")?;
         let schedule = watch.schedule.take().ok_or("no input of the scheduler")?;
@@ -893,7 +897,10 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
         for (index, policy) in data.settings.policies.iter().enumerate() {
             let expected = stored(&pool, policy, today).await?;
             let collector = Collector::new(&data, index);
-            let mut planner = PolicyPlanner::new(&data.factory, inputs, policy, &collector)?;
+            // One condition, so the cases have the positions of the policies.
+            let factory = &data.conditions[0].factory;
+            let horizons = &data.cases[index].horizons;
+            let mut planner = PolicyPlanner::new(factory, inputs, horizons, policy, &collector)?;
             planner.plan_by_date(today, zone(today)?, &world)?;
             let rows = collector.rows();
             let name = format!("{}, started {started}", policy.name);

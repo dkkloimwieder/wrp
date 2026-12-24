@@ -20,7 +20,7 @@ use sim_core::fixture::{DAY_S, date, purchase, sale};
 use sim_core::input::{PlanningInputs, SalesDetails};
 use sim_core::planner::NoWatch;
 use sim_core::random::Trial;
-use sim_core::settings::{EventRange, Events};
+use sim_core::settings::{Events, Range};
 use sim_core::world::{Opening, OperationStatus};
 
 const ALL_DAY: &[(i64, i64)] = &[(0, DAY_S)];
@@ -29,13 +29,10 @@ fn decimal(text: &str) -> Decimal {
     text.parse().unwrap()
 }
 
-fn fixed(text: &str) -> EventRange {
-    let value = decimal(text);
-    EventRange {
-        low: value,
-        likely: value,
-        high: value,
-    }
+/// The percent change that multiplies the planned value by this factor.
+fn times(factor: &str) -> Range {
+    let change = (decimal(factor) - Decimal::ONE) * Decimal::ONE_HUNDRED;
+    Range::normal(change, change)
 }
 
 fn random(events: &Events) -> RandomEvents {
@@ -70,7 +67,7 @@ fn one_job(parts: i64) -> (Plant, [PoolNodeKey; 2]) {
 #[test]
 fn an_open_job_past_its_date_keeps_it_with_the_time_that_it_needs() {
     let events = random(&Events {
-        run_time_factor: Some(fixed("5")),
+        run_time_pct: Some(times("5")),
         ..Events::default()
     });
     let (plant, [a, _]) = one_job(10);
@@ -108,7 +105,7 @@ fn an_open_job_past_its_date_keeps_it_with_the_time_that_it_needs() {
 #[test]
 fn a_job_that_did_not_start_does_not_get_a_second_lot() {
     let events = random(&Events {
-        part_use_factor: Some(fixed("1.5")),
+        part_use_pct: Some(times("1.5")),
         ..Events::default()
     });
     for scope in [MaterialScope::Operation, MaterialScope::Order] {
@@ -298,7 +295,7 @@ fn part_use_follows_the_units_and_phantoms_without_the_allowance() {
     for (factor, used) in [(None, "96.8"), (Some("1"), "80"), (Some("1.25"), "100")] {
         let events = factor.map(|text| {
             random(&Events {
-                part_use_factor: Some(fixed(text)),
+                part_use_pct: Some(times(text)),
                 ..Events::default()
             })
         });
@@ -597,7 +594,7 @@ fn a_job_whose_station_never_opens_again_is_an_error() {
 fn a_running_operation_closes_its_station_and_bounds_the_next_one() {
     let (plant, [a, _]) = one_job(10);
     let events = random(&Events {
-        run_time_factor: Some(fixed("3")),
+        run_time_pct: Some(times("3")),
         ..Events::default()
     });
     let run = plant.run(&Options {
@@ -663,7 +660,7 @@ fn the_start_splits_master_data_and_the_state_of_the_factory() {
         release_lines: BTreeMap::from([(key("release 1"), key("line 2"))]),
         undated: BTreeSet::new(),
     };
-    let new = |snapshot, details| PlanningInputs::new(snapshot, details, BTreeMap::new(), vec![]);
+    let new = |snapshot, details| PlanningInputs::new(snapshot, details, vec![]);
     let inputs = new(snapshot.clone(), &details).unwrap();
     assert_eq!((inputs.sales.len(), inputs.forecasts.len()), (3, 1));
     let empty = &inputs.snapshot;

@@ -7,10 +7,11 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sim_core::charts::Charts;
+use sim_core::input::Case;
 use sim_core::report::open_line_warnings;
 use sim_core::result::{
-    ItemCost, PolicyTrials, SimulationResult, TrialValues, WorkCenterHours, round_stored, validate,
-    validate_trials,
+    CaseTrials, ItemCost, SimulationResult, TrialValues, WorkCenterHours, round_stored, validate,
+    validate_cases,
 };
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Row};
@@ -103,8 +104,8 @@ pub struct RunRecord {
 pub struct StoredRun {
     /// The row of the run.
     pub record: RunRecord,
-    /// The values in the order of the policies, absent until the run is completed.
-    pub policies: Option<Vec<PolicyTrials>>,
+    /// The values of every case in the order of [Case], absent until the run is completed.
+    pub results: Option<Vec<CaseTrials>>,
 }
 
 impl RunRecord {
@@ -291,48 +292,65 @@ pub async fn read_run(pool: &PgPool, id: Uuid) -> Result<StoredRun, Error> {
     // The status and the rows must come from the same state of the database.
     let mut tx = pool.begin_with(READ_ONLY).await?;
     let record = record(&mut tx, id).await?;
-    let policies = if record.status == RunStatus::Completed {
-        Some(read_policies(&mut tx, id).await?)
+    let results = if record.status == RunStatus::Completed {
+        Some(read_cases(&mut tx, id).await?)
     } else {
         None
     };
     tx.commit().await?;
-    Ok(StoredRun { record, policies })
+    Ok(StoredRun { record, results })
 }
 
-/// A policy in one condition, both by their number from 1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Case {
-    pub(crate) policy: u32,
-    pub(crate) condition: u32,
-}
-
-/// The policies of the report, which has only the first condition.
-async fn read_policies(db: &mut PgConnection, id: Uuid) -> Result<Vec<PolicyTrials>, Error> {
+// The rows of the report have only one condition yet.
+async fn read_cases(db: &mut PgConnection, id: Uuid) -> Result<Vec<CaseTrials>, Error> {
     let rows = sqlx::query(
         "SELECT *, work_centers::text AS work_center_text FROM sim_result
-         WHERE sim_run_id = $1 AND condition_number = $2 ORDER BY policy_number, trial",
+         WHERE sim_run_id = $1 ORDER BY policy_number, condition_number, trial",
     )
     .bind(id)
-    .bind(i64::from(FIRST_CONDITION))
     .fetch_all(db)
     .await?;
-    let mut policies = BTreeMap::new();
+    let mut cases = BTreeMap::new();
     for row in &rows {
-        let values = trial_values(row)?;
-        let policy = match policies.entry(count(row, "policy_number")?) {
-            Entry::Occupied(policy) => policy.into_mut(),
-            Entry::Vacant(place) => place.insert(PolicyTrials {
-                name: row.try_get("policy_name")?,
-                trials: Vec::new(),
-            }),
+        let position = |name| Ok::<_, sqlx::Error>(position(count(row, name)?));
+        let case = Case {
+            policy: position("policy_number")?,
+            condition: position("condition_number")?,
         };
-        policy.trials.push(values);
+        let (_, trials) = match cases.entry(case) {
+            Entry::Occupied(case) => case.into_mut(),
+            Entry::Vacant(place) => {
+                let policy: String = row.try_get("policy_name")?;
+                let condition: String = row.try_get("condition_name")?;
+                place.insert(((policy, condition), Vec::new()))
+            }
+        };
+        trials.push(trial_values(row)?);
     }
-    let policies: Vec<_> = policies.into_values().collect();
+    let cases = cases
+        .into_iter()
+        .map(|(case, ((policy, condition), trials))| CaseTrials {
+            case,
+            policy,
+            condition,
+            outcome: Ok(trials),
+        });
+    let cases: Vec<_> = cases.collect();
     // The report depends on the rules that the stored result had.
-    validate_trials(&policies)?;
-    Ok(policies)
+    validate_cases(&cases)?;
+    Ok(cases)
+}
+
+/// Returns the position of a stored number, which starts at 1.
+fn position(number: u32) -> usize {
+    usize::try_from(number).map_or(0, |number| number.saturating_sub(1))
+}
+
+/// The numbers of a case in the result tables, both from 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CaseNumbers {
+    pub(crate) policy: u32,
+    pub(crate) condition: u32,
 }
 
 // Every value of a trial without its work centers, which can be much larger.
@@ -351,7 +369,7 @@ const TRIAL_COLUMNS: &str = "trial, lines_due, lines_on_time, lines_late, lines_
 pub(crate) async fn read_trials(
     db: &mut PgConnection,
     id: Uuid,
-    case: Case,
+    case: CaseNumbers,
     trials: &[u32],
     work_centers: bool,
 ) -> Result<BTreeMap<u32, TrialValues>, Error> {
@@ -466,18 +484,13 @@ pub(crate) struct Rows<'a> {
     warnings: Vec<String>,
 }
 
-/// Number of the only condition that a run has today.
-pub(crate) const FIRST_CONDITION: u32 = 1;
-/// Name of the condition of a run without a list of conditions.
-pub(crate) const STORED_DATA: &str = "stored data";
-
 // The keys of both rows are the column names of their tables.
 #[derive(Serialize)]
 struct TrialRow<'a> {
     sim_run_id: &'a str,
     condition_number: u32,
     condition_name: &'a str,
-    policy_number: usize,
+    policy_number: u32,
     policy_name: &'a str,
     trial: usize,
     #[serde(flatten)]
@@ -501,7 +514,6 @@ fn stored(values: &TrialValues) -> TrialValues {
 #[derive(Serialize)]
 struct ItemRow<'a> {
     sim_run_id: &'a str,
-    condition_number: u32,
     condition_name: &'a str,
     policy_name: &'a str,
     #[serde(flatten)]
@@ -513,35 +525,43 @@ pub(crate) fn rows(run_id: Uuid, result: &SimulationResult) -> Result<Rows<'_>, 
     charts::check_ids(&result.charts)?;
     let sim_run_id = &run_id.to_string();
     let mut trials = Vec::new();
-    for (index, policy) in result.policies.iter().enumerate() {
-        for (trial, values) in policy.trials.iter().enumerate() {
+    for case in &result.cases {
+        if case.outcome.is_err() {
+            return Err(error::other_extent(format!(
+                "no values for policy {:?}",
+                case.policy
+            )));
+        }
+        let (policy_number, condition_number) = case.case.numbers();
+        for (trial, values) in case.trials().iter().enumerate() {
             for hours in &values.work_centers {
                 check_id("work_center_id", &hours.work_center_id.0)?;
             }
             trials.push(TrialRow {
                 sim_run_id,
-                condition_number: FIRST_CONDITION,
-                condition_name: STORED_DATA,
-                policy_number: index + 1,
-                policy_name: &policy.name,
+                condition_number,
+                condition_name: &case.condition,
+                policy_number,
+                policy_name: &case.policy,
                 trial: trial + 1,
                 values: stored(values),
             });
         }
     }
-    let names: BTreeMap<u32, &str> = (1..)
-        .zip(result.policies.iter().map(|policy| policy.name.as_str()))
+    let cases = result.cases.iter();
+    let names: BTreeMap<_, _> = cases
+        .map(|case| (case.case.numbers(), (&*case.policy, &*case.condition)))
         .collect();
     let mut item_costs = Vec::new();
     for cost in &result.item_costs {
         check_id("item_id", &cost.item_id.0)?;
         check_id("site_location_id", &cost.site_location_id.0)?;
+        // validate refused a number without a completed case.
+        let (policy_name, condition_name) = names[&(cost.policy_number, cost.condition_number)];
         item_costs.push(ItemRow {
             sim_run_id,
-            condition_number: FIRST_CONDITION,
-            condition_name: STORED_DATA,
-            // validate refused a number without a policy.
-            policy_name: names[&cost.policy_number],
+            condition_name,
+            policy_name,
             cost,
         });
     }
@@ -550,11 +570,7 @@ pub(crate) fn rows(run_id: Uuid, result: &SimulationResult) -> Result<Rows<'_>, 
         charts: &result.charts,
         trials: documents(&trials, TRIALS_PER_INSERT)?,
         item_costs: documents(&item_costs, ITEMS_PER_INSERT)?,
-        warnings: [
-            result.warnings.clone(),
-            open_line_warnings(&result.policies),
-        ]
-        .concat(),
+        warnings: [result.warnings.clone(), open_line_warnings(&result.cases)].concat(),
     })
 }
 

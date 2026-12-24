@@ -5,7 +5,7 @@
 //! decimal hours. A policy number and a trial number start at 1.
 
 use std::backtrace::{Backtrace, BacktraceStatus};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use mrp_core::ExtKey;
@@ -13,6 +13,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 
 use crate::charts::{Charts, LineResult};
+use crate::input::Case;
 
 // Decimal columns have the type numeric(24,6).
 const STORED_SCALE: u32 = 6;
@@ -155,9 +156,9 @@ pub const WORK_CENTER_VALUES: &[ValueInfo<WorkCenterHours>] = &[
 /// The complete result of one simulation run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimulationResult {
-    /// The policies in the order of the settings. The first is number 1.
-    pub policies: Vec<PolicyTrials>,
-    /// One entry for each policy, item and site, in any order.
+    /// Every policy in every condition, in the order of [Case].
+    pub cases: Vec<CaseTrials>,
+    /// One entry for each case, item and site, in any order. A failed case has none.
     pub item_costs: Vec<ItemCost>,
     /// Values of the days, sales lines and weeks for charts.
     pub charts: Charts,
@@ -165,13 +166,27 @@ pub struct SimulationResult {
     pub warnings: Vec<String>,
 }
 
-/// The values of all trials of one policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PolicyTrials {
+/// The values of all trials of one policy in one condition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaseTrials {
+    /// The positions of the policy and of the condition.
+    pub case: Case,
     /// The policy name, different for each policy of the run.
-    pub name: String,
-    /// One set of values for each trial. The first is trial 1.
-    pub trials: Vec<TrialValues>,
+    pub policy: String,
+    /// The name of the condition, different for each condition of the run.
+    pub condition: String,
+    /// One set of values for each trial, or the message of a failed case.
+    ///
+    /// The first set is trial 1.
+    pub outcome: Result<Vec<TrialValues>, String>,
+}
+
+impl CaseTrials {
+    /// Returns the values of the trials. A failed case has none.
+    #[must_use]
+    pub fn trials(&self) -> &[TrialValues] {
+        self.outcome.as_deref().unwrap_or_default()
+    }
 }
 
 /// The values of one policy in one trial, counted after the warm-up.
@@ -284,11 +299,13 @@ pub struct WorkCenterHours {
     pub load_pct: Option<Decimal>,
 }
 
-/// Cost of one item at one site under one policy, over all trials.
+/// Cost of one item at one site in one case, over all trials.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemCost {
-    /// The number of the policy in [SimulationResult::policies], from 1.
+    /// The number of the policy in the settings, from 1.
     pub policy_number: u32,
+    /// The number of the condition in the settings, from 1.
+    pub condition_number: u32,
     /// The item.
     pub item_id: ExtKey,
     /// The site.
@@ -367,54 +384,109 @@ pub fn round_stored(value: Decimal) -> Decimal {
 ///
 /// # Errors
 ///
-/// Returns the first fault with its policy and its trial or item:
-/// no policy, an empty or repeated policy name, no trial, policies with a
-/// different number of trials, sales lines that do not add up, days without
+/// Returns the first fault with its case and its trial or item:
+/// no policy, a case that is missing or not in its place, an empty or repeated
+/// name, no trial, cases with a different number of trials, sales lines that do not add up, days without
 /// a line that they describe, a trial with other or repeated work centers, a
 /// value without a place in its column, an
-/// item cost with a wrong policy number, a repeated key, negative units or a
-/// run cost that does not agree with the units, or a row of the charts with a
-/// wrong policy number, a repeated key or another number of trials.
+/// item cost without a completed case, a repeated key, negative units or a
+/// run cost that does not agree with the units, or a row of the charts without a
+/// completed case, with a repeated key or with another number of trials.
 pub fn validate(result: &SimulationResult) -> Result<(), ResultError> {
-    validate_trials(&result.policies)?;
+    validate_cases(&result.cases)?;
     validate_items(result)?;
     validate_charts(result).map_err(fault)
 }
 
-/// Checks the policies and trials as [validate] does, without the item costs.
+/// Checks the cases and trials as [validate] does, without the item costs.
 ///
 /// # Errors
 ///
-/// Returns the first fault with its policy and trial.
-pub fn validate_trials(policies: &[PolicyTrials]) -> Result<(), ResultError> {
-    let Some(first) = policies.first() else {
+/// Returns the first fault with its case and trial.
+pub fn validate_cases(cases: &[CaseTrials]) -> Result<(), ResultError> {
+    if cases.is_empty() {
         return Err(fault("the result has no policy"));
-    };
-    let mut names = BTreeSet::new();
-    for policy in policies {
-        let name = &policy.name;
-        if name.trim().is_empty() {
-            return Err(fault("a policy has no name"));
-        }
-        if !names.insert(name) {
-            return Err(fault(format!("policy {name:?} occurs twice")));
-        }
-        if policy.trials.is_empty() {
-            return Err(fault(format!("policy {name:?} has no trial")));
-        }
-        if policy.trials.len() != first.trials.len() {
+    }
+    let last = cases.iter().map(|row| row.case.condition).max();
+    let conditions = last.unwrap_or(0).saturating_add(1);
+    let mut names = [BTreeSet::new(), BTreeSet::new()];
+    let mut first: Option<(String, &[TrialValues])> = None;
+    for (index, row) in cases.iter().enumerate() {
+        let case = Case {
+            policy: index / conditions,
+            condition: index % conditions,
+        };
+        if row.case != case {
             return Err(fault(format!(
-                "policy {name:?} has {} trials and policy {:?} has {}",
-                policy.trials.len(),
-                first.name,
-                first.trials.len()
+                "case {} is not policy {} in condition {}",
+                index + 1,
+                case.policy + 1,
+                case.condition + 1
             )));
         }
-        for (index, trial) in policy.trials.iter().enumerate() {
-            validate_trial(trial)
-                .and_then(|()| validate_work_centers(trial, first.trials.first()))
-                .map_err(|text| fault(format!("policy {name:?}, trial {}: {text}", index + 1)))?;
+        let [policies, others] = &mut names;
+        // The first case with a policy or a condition gives the name.
+        let of_policy = &cases[index - case.condition].policy;
+        check_name(
+            "policy",
+            &row.policy,
+            of_policy,
+            case.condition == 0,
+            policies,
+        )?;
+        let of_condition = &cases[case.condition].condition;
+        let new = case.policy == 0;
+        check_name("condition", &row.condition, of_condition, new, others)?;
+
+        let place = place(row, conditions);
+        let Ok(trials) = &row.outcome else { continue };
+        if trials.is_empty() {
+            return Err(fault(format!("{place} has no trial")));
         }
+        let (other, expected) = first.get_or_insert_with(|| (place.clone(), trials));
+        if trials.len() != expected.len() {
+            return Err(fault(format!(
+                "{place} has {} trials and {other} has {}",
+                trials.len(),
+                expected.len()
+            )));
+        }
+        for (index, trial) in trials.iter().enumerate() {
+            validate_trial(trial)
+                .and_then(|()| validate_work_centers(trial, expected.first()))
+                .map_err(|text| fault(format!("{place}, trial {}: {text}", index + 1)))?;
+        }
+    }
+    if !cases.len().is_multiple_of(conditions) {
+        return Err(fault("the last policy is not in every condition"));
+    }
+    Ok(())
+}
+
+// The condition is only in the text if the run has more than one.
+fn place(row: &CaseTrials, conditions: usize) -> String {
+    if conditions == 1 {
+        format!("policy {:?}", row.policy)
+    } else {
+        format!("policy {:?}, condition {:?}", row.policy, row.condition)
+    }
+}
+
+fn check_name<'a>(
+    noun: &str,
+    name: &'a str,
+    expected: &str,
+    new: bool,
+    known: &mut BTreeSet<&'a str>,
+) -> Result<(), ResultError> {
+    if name.trim().is_empty() {
+        return Err(fault(format!("a {noun} has no name")));
+    }
+    if name != expected {
+        return Err(fault(format!("{noun} {expected:?} is also {name:?}")));
+    }
+    if new && !known.insert(name) {
+        return Err(fault(format!("{noun} {name:?} occurs twice")));
     }
     Ok(())
 }
@@ -483,24 +555,49 @@ fn validate_work_centers(trial: &TrialValues, first: Option<&TrialValues>) -> Re
         return Err("a work center occurs twice".into());
     }
     if first.is_some_and(|first| ids(first) != own) {
-        return Err("the work centers differ from the first trial of the first policy".into());
+        return Err("the work centers differ from the first trial of the run".into());
     }
     Ok(())
 }
 
+/// Returns the number of trials of each completed case.
+fn completed(result: &SimulationResult) -> BTreeMap<Case, usize> {
+    let completed = result.cases.iter().filter(|row| row.outcome.is_ok());
+    completed
+        .map(|row| (row.case, row.trials().len()))
+        .collect()
+}
+
+/// Returns the case of a policy number and a condition number, which start at 1.
+fn case_of((policy, condition): (u32, u32)) -> Option<Case> {
+    let position = |number: u32| usize::try_from(number).ok()?.checked_sub(1);
+    Some(Case {
+        policy: position(policy)?,
+        condition: position(condition)?,
+    })
+}
+
+fn case_text((policy, condition): (u32, u32)) -> String {
+    format!("policy {policy}, condition {condition}")
+}
+
 fn validate_items(result: &SimulationResult) -> Result<(), ResultError> {
+    let completed = completed(result);
     let mut keys = BTreeSet::new();
     for cost in &result.item_costs {
+        let numbers = (cost.policy_number, cost.condition_number);
         let place = format!(
-            "policy {}, item {}, site {}",
-            cost.policy_number, cost.item_id.0, cost.site_location_id.0
+            "{}, item {}, site {}",
+            case_text(numbers),
+            cost.item_id.0,
+            cost.site_location_id.0
         );
-        let known = usize::try_from(cost.policy_number)
-            .is_ok_and(|number| (1..=result.policies.len()).contains(&number));
-        if !known {
-            return Err(fault(format!("{place}: unknown policy number")));
+        if case_of(numbers).is_none_or(|case| !completed.contains_key(&case)) {
+            return Err(fault(format!(
+                "{place}: no completed case has these numbers"
+            )));
         }
-        if !keys.insert((cost.policy_number, &cost.item_id, &cost.site_location_id)) {
+        if !keys.insert((numbers, &cost.item_id, &cost.site_location_id)) {
             return Err(fault(format!("{place}: the item cost occurs twice")));
         }
         let units = round_stored(cost.units);
@@ -530,12 +627,11 @@ fn validate_items(result: &SimulationResult) -> Result<(), ResultError> {
 }
 
 fn validate_charts(result: &SimulationResult) -> Result<(), String> {
-    let trials = result.policies.first().map_or(0, |p| p.trials.len());
-    let check = |place: &str, policy_number: u32, counts: &[usize]| {
-        let known = usize::try_from(policy_number)
-            .is_ok_and(|number| (1..=result.policies.len()).contains(&number));
-        if !known {
-            return Err(format!("{place}: unknown policy number {policy_number}"));
+    let completed = completed(result);
+    let trials = completed.values().next().copied().unwrap_or(0);
+    let check = |place: &str, numbers: (u32, u32), counts: &[usize]| {
+        if case_of(numbers).is_none_or(|case| !completed.contains_key(&case)) {
+            return Err(format!("{place}: no completed case has these numbers"));
         }
         match counts.iter().find(|count| **count != trials) {
             Some(count) => Err(format!("{place} has {count} values for {trials} trials")),
@@ -550,7 +646,8 @@ fn validate_charts(result: &SimulationResult) -> Result<(), String> {
     } = &result.charts;
     let mut keys = BTreeSet::new();
     for row in days {
-        let place = format!("policy {}, day {}", row.policy_number, row.day);
+        let numbers = (row.policy_number, row.condition_number);
+        let place = format!("{}, day {}", case_text(numbers), row.day);
         let columns = [
             ("purchased_value", &row.purchased_value),
             ("assembly_value", &row.assembly_value),
@@ -562,23 +659,21 @@ fn validate_charts(result: &SimulationResult) -> Result<(), String> {
         ];
         let mut counts: Vec<_> = columns.iter().map(|(_, values)| values.len()).collect();
         counts.push(row.open_late_lines.len());
-        check(&place, row.policy_number, &counts)?;
+        check(&place, numbers, &counts)?;
         for (name, values) in columns {
             for value in values {
                 check_range(name, *value).map_err(|text| format!("{place}: {text}"))?;
             }
         }
-        if !keys.insert((row.policy_number, row.day)) {
+        if !keys.insert((numbers, row.day)) {
             return Err(format!("{place} occurs twice"));
         }
     }
     let mut keys = BTreeSet::new();
     for row in site_days {
         let site = &row.site_location_id;
-        let place = format!(
-            "policy {}, site {}, day {}",
-            row.policy_number, site.0, row.day
-        );
+        let numbers = (row.policy_number, row.condition_number);
+        let place = format!("{}, site {}, day {}", case_text(numbers), site.0, row.day);
         let columns = [
             ("stock_value", &row.stock_value),
             ("output_standard_cost", &row.output_standard_cost),
@@ -586,25 +681,22 @@ fn validate_charts(result: &SimulationResult) -> Result<(), String> {
             ("cause_scrap", &row.cause_scrap),
             ("shipped_value", &row.shipped_value),
         ];
-        check(
-            &place,
-            row.policy_number,
-            &columns.map(|(_, values)| values.len()),
-        )?;
+        check(&place, numbers, &columns.map(|(_, values)| values.len()))?;
         for (name, values) in columns {
             for value in values {
                 check_range(name, *value).map_err(|text| format!("{place}: {text}"))?;
             }
         }
-        if !keys.insert((row.policy_number, site, row.day)) {
+        if !keys.insert((numbers, site, row.day)) {
             return Err(format!("{place} occurs twice"));
         }
     }
     let mut keys = BTreeSet::new();
     for row in lines {
         let id = &row.sales_order_line_id;
-        let place = format!("policy {}, sales line {}", row.policy_number, id.0);
-        check(&place, row.policy_number, &[row.results.len()])?;
+        let numbers = (row.policy_number, row.condition_number);
+        let place = format!("{}, sales line {}", case_text(numbers), id.0);
+        check(&place, numbers, &[row.results.len()])?;
         check_range("quantity", row.quantity).map_err(|text| format!("{place}: {text}"))?;
         for result in &row.results {
             let (LineResult::Shipped { days_late: days }
@@ -613,26 +705,30 @@ fn validate_charts(result: &SimulationResult) -> Result<(), String> {
                 return Err(format!("{place}: {days} days are too many"));
             }
         }
-        if !keys.insert((row.policy_number, id)) {
+        if !keys.insert((numbers, id)) {
             return Err(format!("{place} occurs twice"));
         }
     }
     let mut keys = BTreeSet::new();
     for row in item_stock {
         let (item, site) = (&row.item_id, &row.site_location_id);
+        let numbers = (row.policy_number, row.condition_number);
         let place = format!(
-            "policy {}, item {}, site {}, week {}",
-            row.policy_number, item.0, site.0, row.week
+            "{}, item {}, site {}, week {}",
+            case_text(numbers),
+            item.0,
+            site.0,
+            row.week
         );
         let counts = [row.quantity.len(), row.empty_seconds.len()];
-        check(&place, row.policy_number, &counts)?;
+        check(&place, numbers, &counts)?;
         if let Some(empty) = row.empty_seconds.iter().find(|n| **n > row.seconds) {
             return Err(format!("{place}: {empty} empty seconds of {}", row.seconds));
         }
         for value in &row.quantity {
             check_range("quantity", *value).map_err(|text| format!("{place}: {text}"))?;
         }
-        if !keys.insert((row.policy_number, item, site, row.week)) {
+        if !keys.insert((numbers, item, site, row.week)) {
             return Err(format!("{place} occurs twice"));
         }
     }

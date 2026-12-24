@@ -7,7 +7,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use common::random_plant::{DAYS, all_events, plant};
+use common::random_plant::{DAYS, all_events, all_variants, plant};
 use common::{HOUR, Plant, units};
 use mrp_core::ExtKey;
 use rust_decimal::Decimal;
@@ -16,12 +16,14 @@ use sim_core::calendar::SimClock;
 use sim_core::charts::{Charts, DayRow, LineResult, LineRow, SiteDayRow, StockRow};
 use sim_core::engine::RandomEvents;
 use sim_core::fixture::{date, sale, settings};
-use sim_core::input::StartData;
+use sim_core::input::{Case, CaseStart, StartData};
 use sim_core::ledger::Ledger;
+use sim_core::matrix::matrix;
 use sim_core::planner::NoWatch;
 use sim_core::random::Trial;
 use sim_core::result::{SimulationResult, TrialValues, round_stored, validate};
 use sim_core::runner::{NoRunWatch, run};
+use sim_core::settings::Condition;
 use sim_core::world::{OpenSale, Opening, Sale};
 
 const WARM_UP: u32 = 2;
@@ -32,12 +34,18 @@ fn decimal(text: &str) -> Decimal {
 
 /// Two policies and four trials with all events, and the stock of every item.
 fn start(plant: &Plant) -> StartData {
+    with_conditions(plant, &["today"])
+}
+
+fn with_conditions(plant: &Plant, names: &[&str]) -> StartData {
     let mut settings = settings(DAYS - WARM_UP, &["daily", "every third day"]);
     settings.warm_up_days = WARM_UP;
     settings.trials = 4;
     settings.seed = 3;
     settings.threads = Some(4);
-    settings.events = Some(all_events());
+    settings.event_variants = all_variants();
+    settings.conditions = names.iter().map(|name| Condition::new(*name)).collect();
+    settings.conditions = matrix(&settings.conditions, &settings.event_variants);
     settings.policies[1].replan_days = 3;
     settings.stock_items = plant.names.items.values().cloned().collect();
     let basis = plant.costs(&settings);
@@ -219,14 +227,26 @@ fn check(result: &SimulationResult) {
         lines,
         item_stock,
     } = &result.charts;
-    for (number, policy) in (1..).zip(&result.policies) {
-        let days: Vec<_> = days.iter().filter(|r| r.policy_number == number).collect();
-        let lines: Vec<_> = lines.iter().filter(|r| r.policy_number == number).collect();
-        let items = item_stock.iter().filter(|r| r.policy_number == number);
+    for row in &result.cases {
+        let case = row.case.numbers();
+        let of_case = |policy, condition| (policy, condition) == case;
+        let days = days
+            .iter()
+            .filter(|r| of_case(r.policy_number, r.condition_number));
+        let days: Vec<_> = days.collect();
+        let lines = lines
+            .iter()
+            .filter(|r| of_case(r.policy_number, r.condition_number));
+        let lines: Vec<_> = lines.collect();
+        let items = item_stock
+            .iter()
+            .filter(|r| of_case(r.policy_number, r.condition_number));
         let items: Vec<_> = items.collect();
-        let sites = site_days.iter().filter(|r| r.policy_number == number);
+        let sites = site_days
+            .iter()
+            .filter(|r| of_case(r.policy_number, r.condition_number));
         let sites: Vec<_> = sites.collect();
-        for (trial, values) in policy.trials.iter().enumerate() {
+        for (trial, values) in row.trials().iter().enumerate() {
             check_days(&days, trial, values);
             check_sites(&sites, &days, trial, values);
             check_lines(&lines, trial, values);
@@ -248,7 +268,7 @@ fn days_lines_and_items_agree_with_the_report() {
         let sites = &result.charts.site_days;
         most_sites = most_sites.max(sites.len() / 20);
         shipped += sum(sites.iter().flat_map(|row| &row.shipped_value).copied());
-        for trial in result.policies.iter().flat_map(|policy| &policy.trials) {
+        for trial in result.cases.iter().flat_map(|case| case.trials()) {
             late += trial.lines_late;
             open += trial.lines_not_shipped;
             stock += trial.stock_value_avg;
@@ -374,6 +394,49 @@ fn extra_days_change_only_the_results_of_the_lines() {
     assert!(late > 20, "{late} lines shipped in the extra days");
 }
 
+#[test]
+fn every_condition_has_its_own_rows() {
+    let plant = plant(3).0;
+    let one = checked(&start(&plant));
+    let mut both = checked(&with_conditions(&plant, &["today", "later"]));
+    check(&both);
+    // Equal conditions give equal rows. Only their number differs.
+    for (number, name) in [(2, "later"), (1, "today")] {
+        let mut charts = both.charts.clone();
+        charts.days.retain(|row| row.condition_number == number);
+        charts
+            .site_days
+            .retain(|row| row.condition_number == number);
+        charts.lines.retain(|row| row.condition_number == number);
+        charts
+            .item_stock
+            .retain(|row| row.condition_number == number);
+        for row in &mut charts.days {
+            row.condition_number = 1;
+        }
+        for row in &mut charts.site_days {
+            row.condition_number = 1;
+        }
+        for row in &mut charts.lines {
+            row.condition_number = 1;
+        }
+        for row in &mut charts.item_stock {
+            row.condition_number = 1;
+        }
+        assert!(charts == one.charts, "{name}");
+    }
+    // Rows of a case without results have no place in the tables.
+    both.cases[3].outcome = Err("no lot".into());
+    both.item_costs.clear();
+    let text = validate(&both).unwrap_err().to_string();
+    assert!(
+        text.starts_with(
+            "invalid simulation result: policy 2, condition 2, day 2026-01-07: no completed case"
+        ),
+        "{text}"
+    );
+}
+
 /// Moves the first midnight of a date one hour back, as if its clock showed midnight twice.
 fn with_two_midnights(plant: &mut Plant, day: u32) {
     let mut days = plant.clock.days().to_vec();
@@ -464,7 +527,7 @@ fn the_items_with_the_highest_sales_have_a_stock_history() {
 fn equal_sales(quantities: [Decimal; 4], last: [Decimal; 4]) -> StartData {
     let mut data = sold_items(&vec![1; 2_001]);
     data.settings.trials = 1_000;
-    let inputs = Arc::get_mut(&mut data.policies[0]).unwrap();
+    let inputs = Arc::get_mut(&mut data.bases[0]).unwrap();
     let sales = std::mem::take(&mut inputs.opening.sales).into_iter();
     let sales = sales.flat_map(|sale| {
         let of_item = if sale.line.0 == "2000" {
@@ -511,7 +574,15 @@ fn a_run_above_a_limit_keeps_the_other_charts() {
     let base = data.settings.policies[0].clone();
     data.settings.trials = 1_000;
     data.settings.policies = vec![base; 60];
-    data.policies = vec![data.policies[0].clone(); 60];
+    let start = data.cases[0].clone();
+    let cases = (0..60).map(|policy| CaseStart {
+        case: Case {
+            policy,
+            condition: 0,
+        },
+        ..start.clone()
+    });
+    data.cases = cases.collect();
     let mut plan = data.chart_plan().unwrap();
     assert_eq!(
         plan.warnings(),

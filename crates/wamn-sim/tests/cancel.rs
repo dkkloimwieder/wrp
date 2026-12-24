@@ -94,7 +94,7 @@ async fn a_cancel_stops_the_calculation_of_another_session(pool: PgPool) -> Test
         stored.record.warnings,
         Some(vec!["The source ends".to_owned()])
     );
-    assert_eq!(stored.policies, None);
+    assert_eq!(stored.results, None);
     assert_eq!(result_rows(&pool).await?, (0, 0));
     let text = format_run(&stored);
     assert!(text.contains("status canceled  trials 0 of 4  replans 2 of 40"));
@@ -404,7 +404,7 @@ async fn a_delete_removes_its_runs_with_all_results_and_no_others(pool: PgPool) 
     assert_eq!(deleted, 3);
     assert_eq!(runs(&pool).await?, 1);
     assert_eq!(result_rows(&pool).await?, (4, 2));
-    assert!(read_run(&pool, kept).await?.policies.is_some());
+    assert!(read_run(&pool, kept).await?.results.is_some());
     assert_eq!(delete_runs(&pool, &[]).await?, 0);
     Ok(())
 }

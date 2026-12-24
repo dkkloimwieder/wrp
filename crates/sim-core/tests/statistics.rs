@@ -14,17 +14,20 @@ use sim_core::calendar::{ClockDay, SimClock};
 use sim_core::charts::{ChartInput, ChartPlan, Charts, DayValues, LineResult, StockValues};
 use sim_core::fixture::{DAY_S, clock, date, sale, settings};
 use sim_core::ids::SupplyKey;
+use sim_core::input::Case;
 use sim_core::ledger::TrialResult;
-use sim_core::result::{PolicyTrials, SimulationResult, TrialValues, validate, work_center_hours};
+use sim_core::result::{CaseTrials, SimulationResult, TrialValues, validate, work_center_hours};
 use sim_core::world::OpenSale;
 
 /// A report accepts these values.
 #[track_caller]
 fn assert_valid(values: &TrialValues) {
     let result = SimulationResult {
-        policies: vec![PolicyTrials {
-            name: "base".into(),
-            trials: vec![values.clone()],
+        cases: vec![CaseTrials {
+            case: Case::default(),
+            policy: "base".into(),
+            condition: "stored data".into(),
+            outcome: Ok(vec![values.clone()]),
         }],
         item_costs: Vec::new(),
         charts: Charts::default(),
@@ -596,7 +599,15 @@ fn many_sites_have_no_values_but_the_days_stay() {
             clock: &clock,
             basis: &basis,
             trials: 1_000,
-            sales: vec![&[]; policies],
+            cases: (0..policies)
+                .map(|policy| {
+                    let case = Case {
+                        policy,
+                        condition: 0,
+                    };
+                    (case, &[][..])
+                })
+                .collect(),
             owners: &Default::default(),
             stock_items: Vec::new(),
         })

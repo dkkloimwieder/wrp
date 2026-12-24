@@ -21,7 +21,7 @@ fn document() -> Value {
             "plan_capacity": false, "capacity_limit_pct": "85.50", "capacity_buffer_days": 0,
             "max_days_early": -1, "material_scope": "order", "priority_policy": "critical_ratio"
         }],
-        "events": {"part_use_factor": {"low": "1", "likely": "1.01", "high": "1.05"}}
+        "event_variants": {"part_use_pct": [{"low": "0", "high": "5"}]}
     })
 }
 
@@ -70,11 +70,11 @@ async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> Tes
             "max_days_early": -1, "material_scope": "order", "priority_policy": "critical_ratio",
             "forecast_scenario": "baseline"
         }],
-        "events": {
-            "station_stops": null, "setup_time_factor": null, "run_time_factor": null,
-            "late_purchases": null, "late_transfers": null,
-            "part_use_factor": {"low": "1", "likely": "1.01", "high": "1.05"},
-            "assembly_scrap_pct": null
+        "event_variants": {
+            "setup_time_pct": [], "run_time_pct": [],
+            "part_use_pct": [{"low": "0", "high": "5", "distribution": "normal"}],
+            "assembly_scrap_pct": [], "late_purchases": [], "late_transfers": [],
+            "station_stops": []
         }
     });
     assert_eq!(record.start_settings(), expected);
@@ -95,14 +95,17 @@ async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> Tes
 #[sqlx::test(migrations = "../../migrations")]
 async fn empty_system_settings_store_the_settings_of_the_items(pool: PgPool) -> TestResult {
     let mut plain = document();
-    plain.as_object_mut().ok_or("object")?.remove("events");
+    plain
+        .as_object_mut()
+        .ok_or("object")?
+        .remove("event_variants");
     let id = begin(&pool, &plain).await?;
     let settings = read_record(&pool, id).await?.settings;
     assert_eq!(settings["policies"][0]["combine_days"], "item");
     assert_eq!(settings["policies"][0]["capacity_limit_pct"], "90");
-    let events = settings["events"].as_object().ok_or("events")?;
+    let events = settings["event_variants"].as_object().ok_or("events")?;
     assert_eq!(events.len(), 7);
-    assert!(events.values().all(Value::is_null));
+    assert!(events.values().all(|variants| *variants == json!([])));
     Ok(())
 }
 

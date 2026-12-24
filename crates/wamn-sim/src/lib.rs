@@ -2,6 +2,7 @@
 
 #![warn(missing_docs)]
 
+mod change;
 mod charts;
 mod control;
 mod engine;
@@ -16,6 +17,8 @@ mod settings;
 mod start;
 mod store;
 mod table;
+mod unbuilt;
+mod vary;
 
 pub use control::{Counters, NewRun, RunHandle, admit, fail_lost_runs};
 pub use error::Error;
@@ -34,6 +37,7 @@ pub use store::{
     read_run,
 };
 pub use table::format_run;
+pub use vary::Vary;
 
 /// A run with a short time between two progress updates, for integration tests.
 #[cfg(feature = "test-util")]

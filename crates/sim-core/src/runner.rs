@@ -1,6 +1,7 @@
-//! All policies and trials of a run on several threads.
+//! All cases and trials of a run on several threads.
 //!
-//! A shared counter gives out the pairs of policy and trial. Each result has
+//! A case is one policy in one condition. A shared counter gives out the pairs
+//! of case and trial. The order is policy, condition, trial. Each result has
 //! its own place, so the number of threads cannot change the answer.
 
 use std::any::Any;
@@ -15,20 +16,21 @@ use chrono::NaiveDate;
 
 use crate::charts::{ChartPlan, Charts};
 use crate::engine::{EarlyEnd, RandomEvents, TrialPlan, simulate};
-use crate::input::StartData;
+use crate::input::{Case, CaseStart, StartData};
 use crate::ledger::{ItemSums, Ledger, TrialResult};
 use crate::planner::{PlanWatch, PolicyPlanner, Stage};
 use crate::random::Trial;
-use crate::result::{PolicyTrials, SimulationResult, TrialValues};
+use crate::report::case_name;
+use crate::result::{CaseTrials, SimulationResult, TrialValues};
 use crate::settings::RunSettings;
 use crate::world::World;
 use crate::{SimError, error};
 
-/// One trial of one policy.
+/// One trial of one case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TrialId {
-    /// Position of the policy in the settings, from zero.
-    pub policy: usize,
+    /// The policy and the condition.
+    pub case: Case,
     /// Number of the trial, from one.
     pub trial: u32,
 }
@@ -63,7 +65,7 @@ pub struct NoRunWatch;
 
 impl RunWatch for NoRunWatch {}
 
-/// Runs every trial of every policy and returns their results.
+/// Runs every trial of every case and returns their results.
 ///
 /// Uses the threads of the settings, or one for each processor. Without a
 /// fault, the answer depends only on the start data.
@@ -71,23 +73,36 @@ impl RunWatch for NoRunWatch {}
 /// # Errors
 ///
 /// After a failure no new trial starts. Trials before the failed one still end,
-/// so the answer is always the failure of the first policy and trial. It
+/// so the answer is always the failure of the first case and trial. It
 /// names both and the date of the plan. If the watch stops the run, the
 /// error is [SimError::is_stopped].
 ///
 /// # Panics
 ///
 /// Panics if a trial finds a program error. The payload is a [String] with the
-/// policy, the trial, the date of the plan and the text of the first panic.
+/// case, the trial, the date of the plan and the text of the first panic.
 pub fn run(data: &StartData, watch: &impl RunWatch) -> Result<SimulationResult, SimError> {
     let settings = &data.settings;
-    if data.policies.len() != settings.policies.len() {
+    let conditions = 0..settings.conditions.len();
+    let expected = (0..settings.policies.len()).flat_map(|policy| {
+        let conditions = conditions.clone();
+        conditions.map(move |condition| Case { policy, condition })
+    });
+    if !data.cases.iter().map(|start| start.case).eq(expected) {
         return Err(error::invalid_start(
-            "each policy needs its planning inputs",
+            "each policy needs its start data in every condition",
+        ));
+    }
+    if data.conditions.len() != settings.conditions.len() {
+        return Err(error::invalid_start("each condition needs its factory"));
+    }
+    if !settings.has_matrix() {
+        return Err(error::invalid_start(
+            "each condition needs one variant of each random event",
         ));
     }
     let trials = usize::try_from(settings.trials).unwrap_or(usize::MAX);
-    let pairs = trials.saturating_mul(settings.policies.len());
+    let pairs = trials.saturating_mul(data.cases.len());
     let processors = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
     let threads = settings
         .threads
@@ -97,7 +112,7 @@ pub fn run(data: &StartData, watch: &impl RunWatch) -> Result<SimulationResult, 
 
     let mut charts = data.chart_plan()?;
     let rows = charts.take_rows(&data.basis).into_iter();
-    let policies = rows.map(|charts| {
+    let cases = rows.map(|charts| {
         Mutex::new(Results {
             charts,
             ..Results::default()
@@ -106,7 +121,7 @@ pub fn run(data: &StartData, watch: &impl RunWatch) -> Result<SimulationResult, 
     let run = Run {
         data,
         trials,
-        policies: policies.collect(),
+        cases: cases.collect(),
         charts: &charts,
         next: AtomicUsize::new(0),
         failed: AtomicUsize::new(usize::MAX),
@@ -121,7 +136,7 @@ pub fn run(data: &StartData, watch: &impl RunWatch) -> Result<SimulationResult, 
     run.finish()
 }
 
-/// Results of one policy. The sums need the trials in their order.
+/// Results of one case. The sums need the trials in their order.
 #[derive(Debug, Default)]
 struct Results {
     values: BTreeMap<usize, TrialValues>,
@@ -143,7 +158,7 @@ impl Results {
         self.earliest = ends.min_by_key(|(trial, end)| (end.date, *trial));
     }
 
-    fn early_end_warning(&self, policy: &str) -> Option<String> {
+    fn early_end_warning(&self, case: &str) -> Option<String> {
         let (trial, EarlyEnd { date, reason }) = self.earliest.as_ref()?;
         // A backtrace can follow in the next lines.
         let reason = reason.to_string();
@@ -156,18 +171,21 @@ impl Results {
                 trial + 1
             ),
         };
-        Some(format!(
-            "Policy {policy}: {place} before {date}, because {reason}."
-        ))
+        Some(format!("{case}: {place} before {date}, because {reason}."))
     }
 
-    fn add(&mut self, trial: usize, result: TrialResult) -> Result<(), SimError> {
+    /// Adds a trial and every waiting one after it.
+    ///
+    /// An error comes with the position of the trial whose sum failed, because
+    /// another thread can add the trials of this one.
+    fn add(&mut self, trial: usize, result: TrialResult) -> Result<(), (usize, SimError)> {
         self.charts.record(trial, result.charts);
         self.values.insert(trial, result.values);
         self.waiting.insert(trial, result.items);
         // Dropped after the sum, because the items of all trials need much memory.
         while let Some(items) = self.waiting.remove(&self.added) {
-            self.sums.add(&items)?;
+            let added = self.sums.add(&items);
+            added.map_err(|error| (self.added, error))?;
             self.added += 1;
         }
         Ok(())
@@ -202,7 +220,7 @@ struct Run<'a> {
     next: AtomicUsize,
     /// Lowest pair with a failure.
     failed: AtomicUsize,
-    policies: Vec<Mutex<Results>>,
+    cases: Vec<Mutex<Results>>,
     failure: Mutex<Option<(usize, Failure)>>,
 }
 
@@ -218,9 +236,9 @@ impl Run<'_> {
             if pair >= self.pairs || pair > self.failed.load(Ordering::Relaxed) {
                 return;
             }
-            let trial = pair % self.trials;
-            let id = TrialId {
-                policy: pair / self.trials,
+            let (start, trial) = (pair / self.trials, pair % self.trials);
+            let id = |trial| TrialId {
+                case: self.data.cases[start].case,
                 // The settings limit the number of trials.
                 trial: u32::try_from(trial).unwrap_or(u32::MAX - 1) + 1,
             };
@@ -228,35 +246,38 @@ impl Run<'_> {
                 run: self,
                 outer: watch,
                 pair,
-                id,
+                id: id(trial),
                 date: Cell::new(None),
                 plans: Cell::new(0),
             };
             // The panic of a scoped thread loses its text, so catch it here. The
             // run then fails, and nobody reads what the trial left behind.
             let result = catch_unwind(AssertUnwindSafe(|| {
-                let (result, end) = run_trial(self.data, self.charts, id, &watch)?;
-                let mut results = lock(&self.policies[id.policy]);
+                let start_data = &self.data.cases[start];
+                let (result, end) = run_trial(self.data, self.charts, start_data, watch.id, &watch)
+                    .map_err(|error| (trial, error))?;
+                let mut results = lock(&self.cases[start]);
                 results.add(trial, result)?;
                 if let Some(end) = end {
                     results.add_early_end(trial, end);
                 }
                 drop(results);
                 let settings = &self.data.settings;
-                let dates = settings.replan_dates(&settings.policies[id.policy]);
+                let dates = settings.replan_dates(&settings.policies[start_data.case.policy]);
                 let left_out = dates.count().saturating_sub(watch.plans.get());
                 let left_out = u32::try_from(left_out).unwrap_or(u32::MAX);
-                watch.outer.plans_left_out(id, left_out);
-                watch.outer.trial_done(id);
+                watch.outer.plans_left_out(watch.id, left_out);
+                watch.outer.trial_done(watch.id);
                 Ok(())
             }));
-            let failure = match result {
+            let (failed, failure) = match result {
                 Ok(Ok(())) => continue,
-                Ok(Err(error)) => Failure::Error(error),
-                Err(panic) => Failure::Panic(panic_text(&*panic).to_owned()),
+                Ok(Err((failed, error))) => (failed, Failure::Error(error)),
+                Err(panic) => (trial, Failure::Panic(panic_text(&*panic).to_owned())),
             };
-            let place = place(&self.data.settings, id, watch.date.get());
-            self.fail(pair, place, failure);
+            // All trials of a case have the same plans, so the date fits each of them.
+            let place = place(&self.data.settings, id(failed), watch.date.get());
+            self.fail(start * self.trials + failed, place, failure);
         }
     }
 
@@ -286,21 +307,28 @@ impl Run<'_> {
         }
         let settings = &self.data.settings;
         let mut result = SimulationResult {
-            policies: Vec::with_capacity(self.policies.len()),
+            cases: Vec::with_capacity(self.cases.len()),
             item_costs: Vec::new(),
             charts: Charts::default(),
             warnings: Vec::new(),
         };
-        for ((policy, results), number) in settings.policies.iter().zip(self.policies).zip(1..) {
+        for (start, results) in self.data.cases.iter().zip(self.cases) {
             let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
-            result
-                .warnings
-                .extend(results.early_end_warning(&policy.name));
-            result.policies.push(PolicyTrials {
-                name: policy.name.clone(),
-                trials: results.values.into_values().collect(),
+            let case = start.case;
+            let (policy, condition) = (
+                &settings.policies[case.policy].name,
+                &settings.conditions[case.condition].name,
+            );
+            let several = settings.conditions.len() > 1;
+            let name = case_name(policy, several.then_some(condition.as_str()));
+            result.warnings.extend(results.early_end_warning(&name));
+            result.cases.push(CaseTrials {
+                case,
+                policy: policy.clone(),
+                condition: condition.clone(),
+                outcome: Ok(results.values.into_values().collect()),
             });
-            let costs = results.sums.costs(&self.data.basis, number);
+            let costs = results.sums.costs(&self.data.basis, case);
             result.item_costs.extend(costs);
             result.charts.append(results.charts);
         }
@@ -309,10 +337,16 @@ impl Run<'_> {
 }
 
 fn place(settings: &RunSettings, id: TrialId, date: Option<NaiveDate>) -> String {
-    let policy = &settings.policies[id.policy].name;
+    let policy = &settings.policies[id.case.policy].name;
+    // A run without own conditions keeps its short text.
+    let condition = match &settings.conditions[..] {
+        [_] => String::new(),
+        all => format!(", condition {:?}", all[id.case.condition].name),
+    };
     let date = date.or(Some(settings.start_date));
     let date = date.map(|date| date.to_string()).unwrap_or_default();
-    format!("policy {policy:?}, trial {}, plan of {date}", id.trial)
+    let trial = id.trial;
+    format!("policy {policy:?}{condition}, trial {trial}, plan of {date}")
 }
 
 /// The watch of one trial, which also ends it after the failure of an earlier one.
@@ -343,24 +377,24 @@ impl<W: RunWatch> PlanWatch for &PairWatch<'_, W> {
 fn run_trial(
     data: &StartData,
     charts: &ChartPlan,
+    start: &CaseStart,
     id: TrialId,
     watch: &PairWatch<'_, impl RunWatch>,
 ) -> Result<(TrialResult, Option<EarlyEnd>), SimError> {
     let settings = &data.settings;
-    let policy = &settings.policies[id.policy];
-    let inputs = &data.policies[id.policy];
+    let policy = &settings.policies[id.case.policy];
+    let factory = &data.conditions[id.case.condition].factory;
+    let inputs = &data.inputs(start)?;
     let world = World::new(inputs.opening.clone())?;
     let mut ledger = Ledger::recording(&data.basis, &world, charts)?;
-    let mut planner = PolicyPlanner::new(&data.factory, inputs, policy, watch)?;
+    let mut planner = PolicyPlanner::new(factory, inputs, &start.horizons, policy, watch)?;
     let dates: Vec<_> = settings.replan_dates(policy).collect();
     let trial = Trial {
         seed: settings.seed,
         number: id.trial,
     };
-    let events = settings.events.as_ref();
-    let events = events
-        .map(|events| RandomEvents::new(trial, events))
-        .transpose()?;
+    let events = settings.events_of(id.case.condition);
+    let events = RandomEvents::new(trial, &events)?;
     let outside = || error::outside_clock("the end of the run");
     let plan = TrialPlan {
         scope: policy.material_scope,
@@ -368,13 +402,12 @@ fn run_trial(
         counted_from: settings.counted_from().ok_or_else(outside)?,
         end_date: settings.end_date().ok_or_else(outside)?,
         last_date: settings.last_date().ok_or_else(outside)?,
-        events: events.as_ref(),
+        events: Some(&events),
     };
-    let factory = data.factory.factory();
-    let ended = simulate(&factory, &plan, world, &mut planner, &mut ledger)?;
+    let ended = simulate(&factory.factory(), &plan, world, &mut planner, &mut ledger)?;
     if let Some(end) = &ended.ended_early {
         ledger.end_early(end.date);
     }
-    let result = ledger.finish(&ended.world, &data.factory.clock)?;
+    let result = ledger.finish(&ended.world, &factory.clock)?;
     Ok((result, ended.ended_early))
 }

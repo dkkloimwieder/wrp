@@ -25,7 +25,9 @@ use sim_core::basis::{CostBasis, Period, StationCalendar};
 use sim_core::calendar::{ClockDay, SimClock};
 use sim_core::charts::SalesLineOwner;
 use sim_core::engine::Names;
-use sim_core::input::{FactoryData, PlanningInputs, SalesDetails, StartData};
+use sim_core::input::{
+    Case, CaseStart, ConditionStart, FactoryData, PlanningInputs, SalesDetails, StartData,
+};
 use sim_core::settings::{CombineDays, Policy, RunSettings};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -33,9 +35,8 @@ use wamn_mrp::extract::{cost_input, cost_snapshot};
 use wamn_mrp::{ExtractOptions, Extracted, extract_on};
 use wamn_sched::static_on;
 
-use crate::{
-    CompleteSettings, DataProblem, DataProblemCode, Error, Progress, error, problems, processors,
-};
+use crate::settings::check;
+use crate::{CompleteSettings, DataProblem, DataProblemCode, Error, Progress, error, problems};
 
 /// Days after the last extra day in which every site must have a working day.
 const CLOSED_DAYS: u32 = 366;
@@ -179,7 +180,7 @@ async fn read(
     progress: &Arc<Progress>,
 ) -> Result<StartData, Error> {
     let mut settings = complete.run.clone();
-    settings.validate(processors())?;
+    check(&settings, &[])?;
     let timezone: String =
         sqlx::query_scalar("SELECT timezone FROM system_setting WHERE singleton_key")
             .fetch_one(&mut *db)
@@ -290,7 +291,8 @@ async fn read(
             .collect();
         let mut warnings = BTreeSet::new();
         let mut processing_days = BTreeMap::new();
-        let mut inputs = Vec::with_capacity(longs.len());
+        let mut bases = Vec::with_capacity(longs.len());
+        let mut horizons = Vec::with_capacity(longs.len());
         for long in longs {
             for policy in long
                 .snapshot
@@ -305,9 +307,10 @@ async fn read(
                 processing_days.insert(node, policy.gr_processing_days);
             }
             warnings.extend(long.warnings);
-            let mut own = PlanningInputs::new(long.snapshot, &details, long.horizons, ids.clone())?;
-            own.later_horizons = settings.max_extra_days > 0;
-            inputs.push(Arc::new(own));
+            horizons.push(Arc::new(long.horizons));
+            let mut base = PlanningInputs::new(long.snapshot, &details, ids.clone())?;
+            base.later_horizons = settings.max_extra_days > 0;
+            bases.push(Arc::new(base));
         }
         let period = Period::new(&clock, &settings)?;
         let basis = CostBasis::new(&costed, &costs.unit_costs, &standard, &stations, period)?;
@@ -323,23 +326,36 @@ async fn read(
                 .collect(),
             lines,
         };
-        let mut data = StartData {
-            policies: group_of
-                .iter()
-                .map(|index| inputs[*index].clone())
-                .collect(),
-            settings,
-            factory: FactoryData {
-                clock,
-                schedule,
-                routes,
-                processing_days,
-                names: Names {
-                    items: numbers(costs.names.items),
-                    sites: numbers(costs.names.sites),
-                },
-                pools,
+        let factory = Arc::new(FactoryData {
+            clock,
+            schedule,
+            routes,
+            processing_days,
+            names: Names {
+                items: numbers(costs.names.items),
+                sites: numbers(costs.names.sites),
             },
+            pools,
+        });
+        let conditions = settings.conditions.iter();
+        let conditions = conditions.map(|_| ConditionStart {
+            factory: factory.clone(),
+        });
+        let mut cases = Vec::with_capacity(settings.cases());
+        for (policy, base) in group_of.iter().enumerate() {
+            for condition in 0..settings.conditions.len() {
+                cases.push(CaseStart {
+                    case: Case { policy, condition },
+                    base: *base,
+                    horizons: horizons[*base].clone(),
+                });
+            }
+        }
+        let mut data = StartData {
+            bases,
+            conditions: conditions.collect(),
+            cases,
+            settings,
             basis,
             owners,
             warnings: facts.into_iter().chain(warnings).collect(),

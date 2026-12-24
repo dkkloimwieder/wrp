@@ -1,0 +1,947 @@
+//! The list of all settings of a policy, of its items and of a condition.
+//!
+//! One list feeds the settings answer of the API, the rules for limits, modes,
+//! groups and events, and the labels in names and messages. A path in a fault
+//! keeps the key of a setting. Every other text uses its label.
+//!
+//! The list has no name of a policy or of a condition. The random events have
+//! their own list, because an event has several values.
+
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+
+use crate::settings::{Distribution, EventKey, ItemGroup};
+
+/// The part of the input that has a setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Place {
+    /// A field of a policy.
+    Policy,
+    /// A field of `item_settings` in a policy.
+    ItemSettings,
+    /// A field of an entry of `conditions`.
+    Conditions,
+    /// An event of `event_variants`.
+    EventVariants,
+}
+
+impl Place {
+    /// All places in the order of the settings list.
+    pub const ALL: [Self; 4] = [
+        Self::Policy,
+        Self::ItemSettings,
+        Self::Conditions,
+        Self::EventVariants,
+    ];
+
+    /// Returns the name of the place in JSON.
+    #[must_use]
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Policy => "policy",
+            Self::ItemSettings => "item_settings",
+            Self::Conditions => "conditions",
+            Self::EventVariants => "event_variants",
+        }
+    }
+}
+
+/// The type of the plain value, or of the value of `set`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValueType {
+    /// A whole JSON number.
+    Whole,
+    /// A decimal number as text.
+    Decimal,
+    /// True or false.
+    Flag,
+    /// One of the choices.
+    Choice,
+    /// Any text.
+    Text,
+}
+
+/// What a number of a setting counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingUnit {
+    /// Days.
+    Days,
+    /// Base units of each item.
+    Units,
+    /// Percent.
+    Percent,
+    /// Percent more or less than the planned time or the BOM quantity. 0 is no change.
+    PercentChange,
+    /// Hours.
+    Hours,
+}
+
+/// How a change object changes the stored value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// One value in place of every stored value.
+    Set,
+    /// The stored value plus or minus this percent.
+    Percent,
+}
+
+impl Mode {
+    /// Returns the key of the mode in a change object.
+    #[must_use]
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Set => "set",
+            Self::Percent => "percent",
+        }
+    }
+}
+
+/// The value of a choice as JSON has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum ChoiceValue {
+    /// A text.
+    Text(&'static str),
+    /// True or false.
+    Flag(bool),
+}
+
+/// One possible value of a setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Choice {
+    /// The value in JSON.
+    pub value: ChoiceValue,
+    /// The text for a user.
+    pub label: &'static str,
+}
+
+/// What an omitted setting means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultValue {
+    /// The stored value of each item, or no change.
+    Stored,
+    /// The system setting at the start of the run.
+    System,
+    /// This whole number.
+    Whole(i64),
+    /// This text.
+    Text(&'static str),
+}
+
+/// One setting with its labels and its limits.
+///
+/// The JSON form has no `default`, because the default of some settings and
+/// the names of the forecast scenarios come from the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Setting {
+    /// The name in JSON.
+    pub key: &'static str,
+    /// The part of the input that has it.
+    pub place: Place,
+    /// The name for a user.
+    pub label: &'static str,
+    /// One sentence about the effect.
+    pub help: &'static str,
+    /// What a number counts. Absent if the setting has no unit.
+    pub unit: Option<SettingUnit>,
+    /// The type of the plain value, or of the value of `set`.
+    #[serde(rename = "type")]
+    pub value_type: ValueType,
+    /// The modes of a change object. Empty means a plain value.
+    pub modes: &'static [Mode],
+    /// Lowest number of `set` or of the plain value.
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub min: Option<Decimal>,
+    /// Highest number of `set` or of the plain value.
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub max: Option<Decimal>,
+    /// Most decimal places of `set` or of the plain value.
+    pub decimal_places: Option<u32>,
+    /// Lowest number of `percent`. Absent without this mode.
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub percent_min: Option<Decimal>,
+    /// Highest number of `percent`. Absent without this mode.
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub percent_max: Option<Decimal>,
+    /// What an omitted setting means.
+    #[serde(skip)]
+    pub default: DefaultValue,
+    /// The fixed choices. A setting can also accept other values.
+    pub choices: Option<&'static [Choice]>,
+    /// Item groups that can have their own change. Empty means none.
+    pub groups: &'static [ItemGroup],
+    /// The event that needs at least one variant for this setting.
+    pub needs_event: Option<EventKey>,
+    /// Whether `vary` accepts the setting.
+    pub vary: bool,
+}
+
+/// One random event with its labels and the limits of its values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct EventSetting {
+    /// The event, with its name in JSON.
+    pub key: EventKey,
+    /// Always [Place::EventVariants].
+    pub place: Place,
+    /// The name for a user.
+    pub label: &'static str,
+    /// What the event does.
+    pub help: &'static str,
+    /// What one value is for and which numbers are normal.
+    pub note: &'static str,
+    /// The values of a variant. All are required.
+    pub values: &'static [EventValue],
+}
+
+/// One type of distribution for the range of a variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct DistributionType {
+    /// The type, with its name in JSON.
+    pub value: Distribution,
+    /// The name for a user.
+    pub label: &'static str,
+    /// Which values are common.
+    pub help: &'static str,
+}
+
+/// Every distribution, for all events. The first one is the default.
+pub const DISTRIBUTIONS: &[DistributionType] = &[
+    DistributionType {
+        value: Distribution::Normal,
+        label: "Normal",
+        help: "The middle of the range is the most common value. The ends are rare.",
+    },
+    DistributionType {
+        value: Distribution::Even,
+        label: "Even",
+        help: "Every value in the range is equally likely. For days late, every whole day.",
+    },
+    DistributionType {
+        value: Distribution::LongTail,
+        label: "Long tail",
+        help: "Most values are near low, and a few are near high.",
+    },
+];
+
+/// Returns the label and the help of a distribution.
+#[must_use]
+pub fn distribution(value: Distribution) -> &'static DistributionType {
+    let Some(found) = DISTRIBUTIONS.iter().find(|row| row.value == value) else {
+        unreachable!("the distribution {value:?} is missing in the list")
+    };
+    found
+}
+
+/// One number of a variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct EventValue {
+    /// The path inside the variant, for example `days.low`.
+    pub path: &'static str,
+    /// The name for a user.
+    pub label: &'static str,
+    /// What the number counts.
+    pub unit: SettingUnit,
+    /// Lowest number.
+    #[serde(with = "rust_decimal::serde::str")]
+    pub min: Decimal,
+    /// Highest number.
+    #[serde(with = "rust_decimal::serde::str")]
+    pub max: Decimal,
+    /// Most decimal places.
+    pub decimal_places: u32,
+}
+
+impl EventValue {
+    /// Returns what is wrong with a number, or nothing.
+    #[must_use]
+    pub fn number_fault(&self, number: Decimal) -> Option<String> {
+        limit_fault(
+            (Some(self.min), Some(self.max), Some(self.decimal_places)),
+            number,
+        )
+    }
+}
+
+/// Most decimal places of a percent value.
+const PERCENT_PLACES: u32 = 4;
+/// Most decimal places of a quantity.
+const QUANTITY_PLACES: u32 = 6;
+
+const fn whole(number: u32) -> Option<Decimal> {
+    Some(Decimal::from_parts(number, 0, 0, false, 0))
+}
+
+/// The smallest number above zero with these decimal places.
+const fn smallest(places: u32) -> Option<Decimal> {
+    Some(Decimal::from_parts(1, 0, 0, false, places))
+}
+
+/// Highest number of days that the database can store.
+const MAX_STORED: Option<Decimal> = whole(i32::MAX.cast_unsigned());
+const YEAR: Option<Decimal> = whole(366);
+const HUNDRED: Option<Decimal> = whole(100);
+const PERCENT_MAX: Option<Decimal> = whole(1_000);
+/// With this percent the result can be zero.
+const TO_ZERO: Option<Decimal> = Some(Decimal::from_parts(100, 0, 0, true, 0));
+/// With this percent the result stays above zero.
+const ABOVE_ZERO: Option<Decimal> = Some(Decimal::from_parts(999_999, 0, 0, true, 4));
+
+const SET: &[Mode] = &[Mode::Set];
+const PERCENT: &[Mode] = &[Mode::Percent];
+const BOTH: &[Mode] = &[Mode::Set, Mode::Percent];
+const PURCHASED: &[ItemGroup] = &[ItemGroup::Purchased];
+
+const fn plain(
+    place: Place,
+    key: &'static str,
+    label: &'static str,
+    help: &'static str,
+) -> Setting {
+    Setting {
+        key,
+        place,
+        label,
+        help,
+        unit: None,
+        value_type: ValueType::Text,
+        modes: &[],
+        min: None,
+        max: None,
+        decimal_places: None,
+        percent_min: None,
+        percent_max: None,
+        default: DefaultValue::Stored,
+        choices: None,
+        groups: &[],
+        needs_event: None,
+        vary: true,
+    }
+}
+
+const fn policy(key: &'static str, label: &'static str, help: &'static str) -> Setting {
+    plain(Place::Policy, key, label, help)
+}
+
+const fn items(key: &'static str, label: &'static str, help: &'static str) -> Setting {
+    Setting {
+        groups: &ItemGroup::ALL,
+        ..plain(Place::ItemSettings, key, label, help)
+    }
+}
+
+const fn condition(key: &'static str, label: &'static str, help: &'static str) -> Setting {
+    plain(Place::Conditions, key, label, help)
+}
+
+const fn days(row: Setting, min: Option<Decimal>, max: Option<Decimal>) -> Setting {
+    Setting {
+        unit: Some(SettingUnit::Days),
+        value_type: ValueType::Whole,
+        min,
+        max,
+        decimal_places: Some(0),
+        ..row
+    }
+}
+
+const fn quantity(row: Setting, min: Option<Decimal>) -> Setting {
+    Setting {
+        unit: Some(SettingUnit::Units),
+        value_type: ValueType::Decimal,
+        min,
+        decimal_places: Some(QUANTITY_PLACES),
+        ..row
+    }
+}
+
+/// A setting without `set` has no limits for it.
+const fn percent_only(row: Setting, unit: SettingUnit) -> Setting {
+    Setting {
+        unit: Some(unit),
+        value_type: ValueType::Decimal,
+        ..row
+    }
+}
+
+const fn rate(row: Setting, min: Option<Decimal>) -> Setting {
+    Setting {
+        unit: Some(SettingUnit::Percent),
+        value_type: ValueType::Decimal,
+        min,
+        max: HUNDRED,
+        decimal_places: Some(PERCENT_PLACES),
+        ..row
+    }
+}
+
+/// Adds a list of modes and the limits of a percent.
+const fn modes(row: Setting, modes: &'static [Mode], percent_min: Option<Decimal>) -> Setting {
+    Setting {
+        modes,
+        percent_min,
+        percent_max: match percent_min {
+            Some(_) => PERCENT_MAX,
+            None => None,
+        },
+        ..row
+    }
+}
+
+const fn choice(value: &'static str, label: &'static str) -> Choice {
+    Choice {
+        value: ChoiceValue::Text(value),
+        label,
+    }
+}
+
+const fn flag(value: bool, label: &'static str) -> Choice {
+    Choice {
+        value: ChoiceValue::Flag(value),
+        label,
+    }
+}
+
+/// Every setting, in the order of the settings list.
+pub const SETTINGS: &[Setting] = &[
+    Setting {
+        default: DefaultValue::Whole(1),
+        ..days(
+            policy(
+                "replan_days",
+                "Days between plans",
+                "Days from one plan to the next.",
+            ),
+            whole(1),
+            MAX_STORED,
+        )
+    },
+    Setting {
+        default: DefaultValue::Whole(180),
+        ..days(
+            policy(
+                "display_horizon_days",
+                "Planning horizon",
+                "Calendar days that each plan covers. It is at least the days between plans.",
+            ),
+            whole(1),
+            MAX_STORED,
+        )
+    },
+    Setting {
+        default: DefaultValue::System,
+        choices: Some(&[choice("item", "Setting of each item")]),
+        ..days(
+            policy(
+                "combine_days",
+                "Combined days of made items",
+                "Needs within this many calendar days share one lot, for items that can only be made.",
+            ),
+            whole(0),
+            MAX_STORED,
+        )
+    },
+    Setting {
+        value_type: ValueType::Flag,
+        default: DefaultValue::System,
+        choices: Some(&[flag(true, "Yes"), flag(false, "No")]),
+        ..policy(
+            "plan_capacity",
+            "Plan with capacity",
+            "MRP places lots only where a work center has free hours.",
+        )
+    },
+    Setting {
+        default: DefaultValue::System,
+        // The present rule has no limit for the decimal places.
+        decimal_places: None,
+        ..rate(
+            policy(
+                "capacity_limit_pct",
+                "Capacity limit",
+                "Usable percent of the open hours. A limit on the work center wins.",
+            ),
+            whole(1),
+        )
+    },
+    Setting {
+        default: DefaultValue::System,
+        ..days(
+            policy(
+                "capacity_buffer_days",
+                "Capacity buffer",
+                "Days between the planned end of a lot and its need.",
+            ),
+            whole(0),
+            MAX_STORED,
+        )
+    },
+    Setting {
+        default: DefaultValue::Whole(0),
+        ..days(
+            policy(
+                "max_days_early",
+                "Early start",
+                "Calendar days that a lot may start before its release date. -1 means no limit.",
+            ),
+            Some(Decimal::NEGATIVE_ONE),
+            MAX_STORED,
+        )
+    },
+    Setting {
+        value_type: ValueType::Choice,
+        default: DefaultValue::Text("operation"),
+        choices: Some(&[
+            choice("operation", "Parts of the operation"),
+            choice("order", "Parts of the complete job"),
+        ]),
+        ..policy(
+            "material_scope",
+            "Parts before the start",
+            "Parts that a job needs before it starts.",
+        )
+    },
+    Setting {
+        value_type: ValueType::Choice,
+        default: DefaultValue::Text("due_date"),
+        choices: Some(&[
+            choice("due_date", "Due date"),
+            choice("priority_due_date", "Priority, then due date"),
+            choice("critical_ratio", "Critical ratio"),
+        ]),
+        ..policy(
+            "priority_policy",
+            "Order of the work",
+            "Order in which the scheduler places work.",
+        )
+    },
+    Setting {
+        default: DefaultValue::Text("baseline"),
+        ..policy("forecast_scenario", "Forecast", "Forecast that MRP uses.")
+    },
+    modes(
+        quantity(
+            items(
+                "safety_stock_qty",
+                "Safety stock",
+                "Quantity of each item that stays in stock.",
+            ),
+            whole(0),
+        ),
+        BOTH,
+        TO_ZERO,
+    ),
+    modes(
+        days(
+            items(
+                "safety_stock_days",
+                "Safety stock in days",
+                "Each item keeps stock for this many days of its average demand.",
+            ),
+            whole(0),
+            YEAR,
+        ),
+        SET,
+        None,
+    ),
+    modes(
+        days(
+            items(
+                "order_period_days",
+                "Order period",
+                "One order covers the needs of this many days. The combined days of the policy win.",
+            ),
+            whole(1),
+            YEAR,
+        ),
+        BOTH,
+        TO_ZERO,
+    ),
+    modes(
+        quantity(
+            items(
+                "fixed_order_qty",
+                "Fixed order quantity",
+                "Quantity of each order, for items with a fixed order quantity.",
+            ),
+            smallest(QUANTITY_PLACES),
+        ),
+        BOTH,
+        ABOVE_ZERO,
+    ),
+    modes(
+        quantity(
+            items(
+                "reorder_point_qty",
+                "Reorder point",
+                "Stock at which MRP orders again, for items with a reorder point.",
+            ),
+            whole(0),
+        ),
+        BOTH,
+        TO_ZERO,
+    ),
+    modes(
+        quantity(
+            items(
+                "max_stock_qty",
+                "Maximum stock",
+                "Stock that an order fills up to, for items with a minimum and a maximum.",
+            ),
+            smallest(QUANTITY_PLACES),
+        ),
+        BOTH,
+        ABOVE_ZERO,
+    ),
+    Setting {
+        groups: PURCHASED,
+        ..modes(
+            days(
+                items(
+                    "order_early_days",
+                    "Order early",
+                    "Working days that a purchase arrives before its need.",
+                ),
+                whole(0),
+                YEAR,
+            ),
+            SET,
+            None,
+        )
+    },
+    Setting {
+        needs_event: Some(EventKey::AssemblyScrapPct),
+        ..modes(
+            rate(
+                items(
+                    "planned_yield_pct",
+                    "Planned yield",
+                    "Good units that the plan expects from 100 started units.",
+                ),
+                smallest(PERCENT_PLACES),
+            ),
+            BOTH,
+            ABOVE_ZERO,
+        )
+    },
+    Setting {
+        needs_event: Some(EventKey::PartUsePct),
+        ..modes(
+            rate(
+                items(
+                    "scrap_allowance_pct",
+                    "Scrap allowance",
+                    "Extra parts that the plan adds, in percent. The group is the one of the parent item.",
+                ),
+                whole(0),
+            ),
+            BOTH,
+            TO_ZERO,
+        )
+    },
+    Setting {
+        value_type: ValueType::Choice,
+        choices: Some(&[choice("rop", "Reorder point")]),
+        groups: PURCHASED,
+        ..modes(
+            items(
+                "planning_method",
+                "Planning method",
+                "Order from the stock level in place of the dated needs.",
+            ),
+            SET,
+            None,
+        )
+    },
+    modes(
+        percent_only(
+            items(
+                "forecast_qty",
+                "Forecast quantity",
+                "Forecast quantities that the plan assumes.",
+            ),
+            SettingUnit::Units,
+        ),
+        PERCENT,
+        TO_ZERO,
+    ),
+    modes(
+        days(
+            condition(
+                "supplier_lead_time_days",
+                "Supplier lead time",
+                "Real and planned lead time of purchases. Open purchases keep their dates.",
+            ),
+            whole(0),
+            whole(3_650),
+        ),
+        BOTH,
+        TO_ZERO,
+    ),
+    modes(
+        days(
+            condition(
+                "transfer_days",
+                "Transfer time",
+                "Real and planned days of a transfer between two sites.",
+            ),
+            whole(0),
+            whole(365),
+        ),
+        BOTH,
+        TO_ZERO,
+    ),
+    modes(
+        percent_only(
+            condition(
+                "setup_time",
+                "Setup time",
+                "Real and planned setup times of all operations.",
+            ),
+            SettingUnit::Percent,
+        ),
+        PERCENT,
+        TO_ZERO,
+    ),
+    modes(
+        percent_only(
+            condition(
+                "sales_qty",
+                "Sales quantity",
+                "Open quantity of each sales line. The number of lines stays the same.",
+            ),
+            SettingUnit::Units,
+        ),
+        PERCENT,
+        ABOVE_ZERO,
+    ),
+    modes(
+        days(
+            condition(
+                "sales_known_days",
+                "Notice of sales",
+                "A plan sees a sale only so many days before its need date.",
+            ),
+            whole(0),
+            whole(3_650),
+        ),
+        SET,
+        None,
+    ),
+];
+
+const fn value(
+    path: &'static str,
+    label: &'static str,
+    unit: SettingUnit,
+    (min, max): (Decimal, Decimal),
+    decimal_places: u32,
+) -> EventValue {
+    EventValue {
+        path,
+        label,
+        unit,
+        min,
+        max,
+        decimal_places,
+    }
+}
+
+const fn event_setting(
+    key: EventKey,
+    label: &'static str,
+    help: &'static str,
+    note: &'static str,
+    values: &'static [EventValue],
+) -> EventSetting {
+    EventSetting {
+        key,
+        place: Place::EventVariants,
+        label,
+        help,
+        note,
+        values,
+    }
+}
+
+const ZERO: Decimal = Decimal::ZERO;
+const THOUSAND: Decimal = Decimal::ONE_THOUSAND;
+/// Highest number of hours or days of an event.
+const EVENT_MAX: Decimal = Decimal::from_parts(100_000, 0, 0, false, 0);
+const TO_MINUS_100: (Decimal, Decimal) = (Decimal::from_parts(100, 0, 0, true, 0), THOUSAND);
+const ABOVE_MINUS_100: (Decimal, Decimal) = (Decimal::from_parts(999_999, 0, 0, true, 4), THOUSAND);
+const SHARE: (Decimal, Decimal) = (ZERO, Decimal::ONE_HUNDRED);
+const LONG: (Decimal, Decimal) = (ZERO, EVENT_MAX);
+
+const LATE_VALUES: &[EventValue] = &[
+    value("percent", "Late", SettingUnit::Percent, SHARE, 6),
+    value("days.low", "Days late from", SettingUnit::Days, LONG, 6),
+    value("days.high", "Days late to", SettingUnit::Days, LONG, 6),
+];
+
+/// Every random event, in the order of the matrix.
+pub const EVENTS: &[EventSetting] = &[
+    event_setting(
+        EventKey::SetupTimePct,
+        "Random setup time",
+        "The real setup time is longer or shorter than the planned one.",
+        "One value for each operation of a job. 0 is the planned time, 25 is 25 % longer and -10 is 10 % shorter. The type of the distribution decides which values are common.",
+        &[
+            value("low", "From", SettingUnit::PercentChange, TO_MINUS_100, 4),
+            value("high", "To", SettingUnit::PercentChange, TO_MINUS_100, 4),
+        ],
+    ),
+    event_setting(
+        EventKey::RunTimePct,
+        "Random run time",
+        "The real run time is longer or shorter than the planned one.",
+        "One value for each operation of a job. 0 is the planned time, 25 is 25 % longer and -10 is 10 % shorter. The type of the distribution decides which values are common.",
+        &[
+            value(
+                "low",
+                "From",
+                SettingUnit::PercentChange,
+                ABOVE_MINUS_100,
+                4,
+            ),
+            value("high", "To", SettingUnit::PercentChange, ABOVE_MINUS_100, 4),
+        ],
+    ),
+    event_setting(
+        EventKey::PartUsePct,
+        "Random use of parts",
+        "A job uses more or fewer parts than the BOM quantity without its scrap allowance.",
+        "One value for each part of a job. 0 is the BOM quantity without the allowance, and 3 is 3 % more. The type of the distribution decides which values are common.",
+        &[
+            value("low", "From", SettingUnit::PercentChange, TO_MINUS_100, 4),
+            value("high", "To", SettingUnit::PercentChange, TO_MINUS_100, 4),
+        ],
+    ),
+    event_setting(
+        EventKey::AssemblyScrapPct,
+        "Scrap of assemblies",
+        "A job loses a part of its started units. This replaces the planned yield.",
+        "One value for each job. 0 means no loss, also if the plan expects one. The type of the distribution decides which values are common.",
+        &[
+            value("low", "From", SettingUnit::Percent, SHARE, 6),
+            value("high", "To", SettingUnit::Percent, SHARE, 6),
+        ],
+    ),
+    event_setting(
+        EventKey::LatePurchases,
+        "Late purchases",
+        "A share of the purchases arrives late. The others arrive on the promised date.",
+        "One value for each late purchase. Whole days, at least 1. The type of the distribution decides which values are common.",
+        LATE_VALUES,
+    ),
+    event_setting(
+        EventKey::LateTransfers,
+        "Late transfers",
+        "A share of the transfers arrives late. The others arrive on the promised date.",
+        "One value for each late transfer. Whole days, at least 1. The type of the distribution decides which values are common.",
+        LATE_VALUES,
+    ),
+    event_setting(
+        EventKey::StationStops,
+        "Station stops",
+        "Every station stops from time to time and needs a repair, also an idle one.",
+        "One value for each stop. The open hours are a mean, so short times between two stops are common and long ones are rare. The repair counts elapsed hours. The type of the distribution decides which repair times are common.",
+        &[
+            value(
+                "mean_open_hours",
+                "Mean open hours between stops",
+                SettingUnit::Hours,
+                (Decimal::from_parts(1, 0, 0, false, 6), EVENT_MAX),
+                6,
+            ),
+            value(
+                "repair_hours.low",
+                "Repair hours from",
+                SettingUnit::Hours,
+                LONG,
+                6,
+            ),
+            value(
+                "repair_hours.high",
+                "Repair hours to",
+                SettingUnit::Hours,
+                LONG,
+                6,
+            ),
+        ],
+    ),
+];
+
+/// Finds a setting by its place and its key.
+#[must_use]
+pub fn setting(place: Place, key: &str) -> Option<&'static Setting> {
+    SETTINGS
+        .iter()
+        .find(|setting| setting.place == place && setting.key == key)
+}
+
+/// Returns the labels and limits of an event.
+#[must_use]
+pub fn event(key: EventKey) -> &'static EventSetting {
+    let Some(event) = EVENTS.iter().find(|event| event.key == key) else {
+        unreachable!("the event {key:?} is missing in the list")
+    };
+    event
+}
+
+/// Limits and decimal places of a number. Absent means no limit.
+type Limits = (Option<Decimal>, Option<Decimal>, Option<u32>);
+
+fn limit_fault((min, max, places): Limits, number: Decimal) -> Option<String> {
+    let low = min.is_some_and(|min| number < min);
+    let high = max.is_some_and(|max| number > max);
+    match (min, max) {
+        (Some(min), Some(max)) if low || high => {
+            return Some(format!("must be from {min} to {max}"));
+        }
+        (Some(min), None) if low => return Some(format!("must be at least {min}")),
+        (None, Some(max)) if high => return Some(format!("must be at most {max}")),
+        _ => {}
+    }
+    places
+        .filter(|places| number.normalize().scale() > *places)
+        .map(|places| format!("must have at most {places} decimal places"))
+}
+
+impl Setting {
+    /// Returns what is wrong with the number of a mode, or nothing.
+    ///
+    /// A plain value has the rules of [Mode::Set]. The text continues a sentence
+    /// that starts with the field.
+    #[must_use]
+    pub fn number_fault(&self, mode: Mode, number: Decimal) -> Option<String> {
+        let limits = match mode {
+            Mode::Set => (self.min, self.max, self.decimal_places),
+            Mode::Percent => (self.percent_min, self.percent_max, Some(PERCENT_PLACES)),
+        };
+        limit_fault(limits, number)
+    }
+
+    /// Returns what is wrong with a mode, or nothing.
+    #[must_use]
+    pub fn mode_fault(&self, mode: Mode) -> Option<String> {
+        if self.modes.contains(&mode) {
+            return None;
+        }
+        let known: Vec<_> = self.modes.iter().map(|mode| mode.key()).collect();
+        Some(format!("supports only {}", known.join(" and ")))
+    }
+
+    /// Returns what is wrong with an own change of an item group, or nothing.
+    #[must_use]
+    pub fn group_fault(&self, group: ItemGroup) -> Option<String> {
+        if self.groups.contains(&group) {
+            return None;
+        }
+        let known: Vec<_> = self.groups.iter().map(|group| group.plural()).collect();
+        Some(format!("supports only {}", known.join(" and ")))
+    }
+}

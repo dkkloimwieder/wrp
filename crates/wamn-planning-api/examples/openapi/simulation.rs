@@ -1,7 +1,9 @@
 //! Requests of the factory simulation.
 
 use serde_json::{Value, json};
+use sim_core::registry::{DISTRIBUTIONS, EVENTS};
 use sim_core::result::{TRIAL_VALUES, Unit, ValueInfo, ValueType, WORK_CENTER_VALUES};
+use sim_core::settings::FaultCode;
 use wamn_sim::{DataProblemCode, MAX_DELETED_RUNS};
 
 use super::calls::{JSON, error_schema, operation, response, table_read, write};
@@ -26,50 +28,56 @@ fn decimal(text: &str) -> Value {
     json!({"type":"string","description":format!("{text} Decimal string with at most six decimal places.")})
 }
 
-fn range(text: &str) -> Value {
-    let mut range = complete(json!({
-        "low":decimal("Lowest value."),
-        "likely":decimal("Most frequent value."),
-        "high":decimal("Highest value.")
+fn event_variants() -> Value {
+    let types = DISTRIBUTIONS.iter().map(|row| json!(row.value));
+    let types: Vec<_> = types.collect();
+    let meanings = DISTRIBUTIONS.iter().map(|row| {
+        let name = json!(row.value);
+        format!("{}: {}", name.as_str().unwrap_or_default(), row.help)
+    });
+    let meanings: Vec<_> = meanings.collect();
+    let distribution = nullable(json!({
+        "type":"string","enum":types,
+        "description":format!("Which values of the range are common. Default normal. It has no effect on a fixed value, on the choice of the late orders and on the time between two stops. {}", meanings.join(" "))
     }));
-    range["description"] = json!(format!(
-        "{text} The values follow a triangular distribution with low <= likely <= high."
-    ));
-    range
-}
-
-fn events() -> Value {
-    let factor = |text: &str| nullable(range(&format!("{text} Factor from 0 to 100000.")));
-    let late = |orders: &str| {
-        let percent = format!("Percent of the {orders} that arrive late, from 0 to 100.");
-        let days =
-            "Calendar days late from 0 to 100000, rounded half up to whole days and at least 1.";
-        let mut late = nullable(complete(
-            json!({"percent":decimal(&percent),"days":range(days)}),
+    let mut events = json!({});
+    for event in EVENTS {
+        let mut variant = json!({});
+        for value in event.values {
+            let number = json!({
+                "type":"string",
+                "description":format!(
+                    "{}. Decimal string from {} to {} with at most {} decimal places.",
+                    value.label, value.min, value.max, value.decimal_places
+                )
+            });
+            // A path has at most two parts.
+            match value.path.split_once('.') {
+                None => variant[value.path] = number,
+                Some((range, end)) => variant[range][end] = number,
+            }
+        }
+        for field in variant.as_object_mut().into_iter().flatten() {
+            let (_, value) = field;
+            if value.get("type").is_none() {
+                *value = complete(value.take());
+            }
+        }
+        let required = variant.as_object().into_iter().flatten();
+        let required: Vec<_> = required.map(|(name, _)| name.clone()).collect();
+        let required: Vec<_> = required.iter().map(String::as_str).collect();
+        variant["distribution"] = distribution.clone();
+        let mut list = nullable(array(object(variant, &required)));
+        list["description"] = json!(format!(
+            "{} {} low is at most high. Two equal values are a fixed value.",
+            event.help, event.note
         ));
-        late["description"] = json!(format!(
-            "Late {orders}. The planner learns the new date on the promised date."
-        ));
-        late
-    };
-    let mut stops = nullable(complete(json!({
-        "mean_open_hours":decimal("Mean open hours of a station from the end of a repair to the next stop. The time follows an exponential distribution. Above 0 and at most 100000."),
-        "repair_hours":range("Elapsed hours of a repair, from 0 to 100000.")
-    })));
-    stops["description"] = json!("Stops of each station, also of an idle one.");
-    let mut events = nullable(object(
-        json!({
-            "station_stops":stops,
-            "setup_time_factor":factor("Multiplies the setup time of each operation."),
-            "run_time_factor":factor("Multiplies the run time of each operation."),
-            "late_purchases":late("purchases"),
-            "late_transfers":late("transfers"),
-            "part_use_factor":factor("Multiplies the BOM quantity without its scrap allowance."),
-            "assembly_scrap_pct":nullable(range("Percent of the started units that a lot loses, from 0 to 100. It replaces the planned yield."))
-        }),
-        &[],
-    ));
-    events["description"] = json!("Random events. An omitted or null event never happens.");
+        events[event.key.key()] = list;
+    }
+    let mut events = nullable(object(events, &[]));
+    events["description"] = json!(
+        "Random events. Each event has a list of variants. An event that is omitted, null or an empty list never happens. One variant counts in every case. Several variants of one event are not possible yet."
+    );
     events
 }
 
@@ -91,7 +99,7 @@ fn policy() -> Value {
 
 fn settings() -> Value {
     let mut named = policy();
-    named["name"] = json!({"type":"string","minLength":1,"maxLength":100,"description":"Different for each policy."});
+    named["name"] = json!({"type":"string","minLength":1,"maxLength":200,"description":"Different for each policy."});
     let mut policies = array(object(named, &["name"]));
     policies["minItems"] = json!(1);
     policies["maxItems"] = json!(50);
@@ -109,12 +117,40 @@ fn settings() -> Value {
             "threads":nullable(json!({"type":"integer","minimum":1,"description":"Threads of the calculation. At most and by default the number of processors of the service. The results do not depend on it."})),
             "stock_items":{"type":["array","null"],"items":{"type":"string"},"maxItems":100,"description":"Numbers of items whose stock history comes first. The items with the highest sales value in the counted days follow, until the limit of 50000 rows or 2000000 values for all trials. One row is one policy, item, site and week. The run gets a warning if it leaves out an item with sales or a chosen item. Default empty."},
             "policies":policies,
-            "events":events()
+            "event_variants":event_variants()
         }),
         &["start_date", "days", "policies"],
     );
     settings["description"] = json!(
         "Null has the same meaning as an omitted field. Unknown fields are errors. The detail of a run returns the settings with a value for every default."
+    );
+    settings
+}
+
+/// The settings in the detail of a run. A start does not accept the fields that it adds.
+fn stored_settings() -> Value {
+    let mut settings = settings();
+    let number = json!({"type":"string","description":"Decimal string."});
+    let range = complete(json!({"low":number,"likely":number,"high":number}));
+    let late = nullable(complete(json!({"percent":number,"days":range})));
+    let stops = nullable(complete(
+        json!({"mean_open_hours":number,"repair_hours":range}),
+    ));
+    let range = nullable(range);
+    let mut events = nullable(object(
+        json!({
+            "station_stops":stops,"setup_time_factor":range,"run_time_factor":range,
+            "late_purchases":late,"late_transfers":late,"part_use_factor":range,
+            "assembly_scrap_pct":range
+        }),
+        &[],
+    ));
+    events["description"] = json!(
+        "Only in a run from before the variants. The old form of the random events with low, likely and high. A new start refuses it, so ask for new event_variants."
+    );
+    settings["properties"]["events"] = events;
+    settings["description"] = json!(
+        "The settings with a value for every default. Without events, a new start accepts them."
     );
     settings
 }
@@ -222,16 +258,19 @@ fn schemas(schemas: &mut Value) {
         "Number of trials. Each trial is compared with the same trial of the first policy.",
     );
     schemas["SimulationSettings"] = settings();
+    schemas["SimulationStoredSettings"] = stored_settings();
     let field = |text: &str| json!({"type":"string","description":text});
-    let codes: Vec<_> = std::iter::once(json!("invalid_setting"))
+    let codes: Vec<_> = FaultCode::ALL
+        .iter()
+        .map(|code| json!(code))
         .chain(DataProblemCode::before_start().map(|code| json!(code)))
         .collect();
     schemas["SimulationError"] = object(
         json!({
-            "code":{"type":"string","enum":codes,"description":"invalid_setting for a wrong setting. Every other code names data that a simulation cannot start with."},
-            "field":field("Only for invalid_setting. Place of the value, for example policies[1].capacity_limit_pct or events.late_purchases.days.high."),
-            "message":field("For invalid_setting, the text continues a sentence that starts with the field."),
-            "count":{"type":"integer","minimum":1,"description":"Number of rows with this data. Absent for invalid_setting."}
+            "code":{"type":"string","enum":codes,"description":"The first five codes name a wrong setting: invalid_setting for a wrong type, value or name, unsupported_mode, conflicting_settings, missing_event and too_many_cases. Every other code names data that a simulation cannot start with."},
+            "field":field("Only for a wrong setting. Place of the value, for example policies[1].capacity_limit_pct or event_variants.late_purchases[0].days.high."),
+            "message":field("For a wrong setting, the text continues a sentence that starts with the field."),
+            "count":{"type":"integer","minimum":1,"description":"Number of rows with this data. Absent for a wrong setting."}
         }),
         &["code", "message"],
     );
@@ -313,7 +352,7 @@ fn detail() -> Value {
         array(json!({"type":"string"})),
         "Names of the settings that are not the same in all policies.",
     );
-    fields["settings"] = reference("SimulationSettings");
+    fields["settings"] = reference("SimulationStoredSettings");
     fields["policies"] = array(policy);
     let mut get = operation(
         "Read one simulation with its report.",

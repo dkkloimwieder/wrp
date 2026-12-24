@@ -19,7 +19,7 @@ use sim_core::ids::WorkRef;
 use sim_core::ledger::{Ledger, Totals};
 use sim_core::planner::NoWatch;
 use sim_core::random::Trial;
-use sim_core::settings::{EventRange, Events, LateEvents};
+use sim_core::settings::{Events, LateVariant, Range};
 use sim_core::world::{Job, OperationStatus, WorkSegment};
 
 /// Compares each period with its schedule and returns the number of operations and transfers.
@@ -319,11 +319,7 @@ fn the_ledger_books_every_event_of_the_engine_without_a_loss_of_money() {
 
 #[test]
 fn delays_past_the_clock_do_not_stop_a_run() {
-    let up_to = |high| EventRange {
-        low: Decimal::ONE,
-        likely: Decimal::ONE,
-        high: units(high),
-    };
+    let up_to = |high| Range::normal(Decimal::ONE, units(high));
     // About twice the days of the clock, and the limits of the settings.
     let days = i64::from(CLOCK_DAYS);
     let mut endless = 0;
@@ -371,24 +367,20 @@ fn row_36_the_same_seed_gives_the_same_run() {
 #[test]
 fn row_34_events_that_are_off_change_nothing() {
     let one = Decimal::ONE;
-    let fixed = |value| EventRange {
-        low: value,
-        likely: value,
-        high: value,
-    };
-    let none = LateEvents {
+    let fixed = |value| Range::normal(value, value);
+    let none = LateVariant {
         percent: Decimal::ZERO,
         days: fixed(one),
     };
     // Nothing is set, or every value is without an effect.
     let off = Events::default();
     let neutral = Events {
-        setup_time_factor: Some(fixed(one)),
-        run_time_factor: Some(fixed(one)),
-        late_purchases: Some(none.clone()),
+        setup_time_pct: Some(fixed(Decimal::ZERO)),
+        run_time_pct: Some(fixed(Decimal::ZERO)),
+        late_purchases: Some(none),
         late_transfers: Some(none),
         // These plants have no scrap allowance and a yield of 100 percent.
-        part_use_factor: Some(fixed(one)),
+        part_use_pct: Some(fixed(Decimal::ZERO)),
         assembly_scrap_pct: Some(fixed(Decimal::ZERO)),
         ..Events::default()
     };

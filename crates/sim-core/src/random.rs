@@ -23,10 +23,16 @@
 
 #![deny(clippy::float_arithmetic)]
 
-/// The largest value that [Generator::triangular] and [Generator::exponential] accept.
+use serde::{Deserialize, Serialize};
+
+use crate::quantile;
+
+/// The largest value that the distributions of a [Generator] accept.
 ///
 /// With this limit, every product fits into 128 bits.
 pub const MAX_VALUE: u64 = 1 << 37;
+/// Millionths in one day.
+const DAY: u64 = 1_000_000;
 
 /// One trial of a run. All policies of a run use the same trials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,20 +43,33 @@ pub struct Trial {
     pub number: u32,
 }
 
+/// Which values of a range are common. Every type takes the same random position.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Distribution {
+    /// The middle is the most common value, and the ends are rare.
+    #[default]
+    Normal,
+    /// Every value is equally likely.
+    Even,
+    /// Most values are near the low end, and a few are near the high one.
+    LongTail,
+}
+
 /// The event that uses a random value. Each type has its own values for the same key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventType {
     /// Open time until a station stops, and the repair time.
     StationStop,
-    /// Factor for the setup time of an operation.
+    /// Change of the setup time of an operation.
     SetupTime,
-    /// Factor for the run time of an operation.
+    /// Change of the run time of an operation.
     RunTime,
     /// Late days of a purchase.
     PurchaseDelay,
     /// Late days of a transfer.
     TransferDelay,
-    /// Factor for the used quantity of a part.
+    /// Change of the used quantity of a part.
     PartUse,
     /// Scrapped units of a lot.
     Scrap,
@@ -156,6 +175,44 @@ impl Generator {
             < u128::from(numerator) << Self::FRACTION_BITS
     }
 
+    /// Returns a value between `low` and `high`, rounded half up to a whole unit.
+    ///
+    /// The call takes one random position, as [Self::triangular] does. A larger
+    /// position never gives a smaller value. The values can be equal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the values are out of order or above [MAX_VALUE].
+    pub fn ranged(&mut self, distribution: Distribution, low: u64, high: u64) -> u64 {
+        let position = self.fraction();
+        value_at(position, distribution, low, high)
+    }
+
+    /// Returns whole days from a range in millionths of a day, at least 1.
+    ///
+    /// The even distribution takes one of the whole days in the range, each with
+    /// the same chance. The other types, and a range without a whole day, round the
+    /// value of [Self::ranged] half up. The call takes one random position.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the values are out of order or above [MAX_VALUE].
+    pub fn whole_days(&mut self, distribution: Distribution, low: u64, high: u64) -> u32 {
+        let position = self.fraction();
+        let value = value_at(position, distribution, low, high);
+        let (first, last) = (low.div_ceil(DAY).max(1), high / DAY);
+        let days = if distribution == Distribution::Even && first <= last {
+            let count = u128::from(last - first + 1);
+            first + narrow((u128::from(position) * count) >> Self::FRACTION_BITS)
+        } else {
+            ((value + DAY / 2) / DAY).max(1)
+        };
+        let Ok(days) = u32::try_from(days) else {
+            unreachable!("the largest value has fewer days than 2^32");
+        };
+        days
+    }
+
     /// Returns a value with a triangular distribution, rounded half up to a whole unit.
     ///
     /// The values `low`, `likely` and `high` can be equal.
@@ -191,6 +248,14 @@ impl Generator {
         let product = u128::from(mean) * negative_ln(u);
         narrow((product + (1 << (LOG_BITS - 1))) >> LOG_BITS)
     }
+}
+
+fn value_at(position: u64, distribution: Distribution, low: u64, high: u64) -> u64 {
+    assert!(
+        low <= high && high <= MAX_VALUE,
+        "range {low} / {high} is not in order or above the limit"
+    );
+    low + quantile::distance(distribution, high - low, position)
 }
 
 /// Square root of `square * 2^-53`, rounded half up to a whole number.

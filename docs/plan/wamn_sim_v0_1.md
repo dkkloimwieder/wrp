@@ -63,11 +63,11 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 | `threads` | from 1 to the number of processors | number of processors |
 | `stock_items` | list of at most 100 different item numbers. Their stock history comes first, see section 10. | empty |
 | `policies` | 1 to 50 | required |
-| `events` | see section 8 | no events |
+| `event_variants` | see section 8 | no events |
 
 | Policy setting | Values | If omitted |
 | --- | --- | --- |
-| `name` | text, at most 100 characters, different for each policy | required |
+| `name` | text, at most 200 characters, different for each policy | required |
 | `replan_days` | from 1 | 1 |
 | `display_horizon_days` | from `replan_days` | 180 |
 | `combine_days` | from 0, or `"item"` for the policy of each item | system setting |
@@ -236,18 +236,47 @@ Without it, MRP orders the same goods again at each replan.
 
 ## 8. Random events
 
-All events are off by default. An event that is off is not the same as a factor of 1.
-A range has the values `low`, `likely` and `high` of a triangular distribution, with low <= likely <= high.
-Values have at most six decimal places.
+The setting `event_variants` has a list of variants for each event. An event without a variant never happens.
+One variant counts in every case. The simulation does not accept several variants of one event yet.
 
-| Setting | Unit and limits | Effect |
-| --- | --- | --- |
-| `station_stops.mean_open_hours` | hours, above 0 to 100000 | Mean open time from the end of a repair to the next stop, exponential distribution |
-| `station_stops.repair_hours` | elapsed hours, range, 0 to 100000 | Duration of the repair |
-| `run_time_factor`, `setup_time_factor` | factor, range, 0 to 100000 | Multiplies the seconds of an operation, rounded up to a whole second |
-| `late_purchases`, `late_transfers` | `percent` 0 to 100, `days` range 0 to 100000 | Share of late orders and their calendar days late, rounded half up, at least 1 |
-| `part_use_factor` | factor, range, 0 to 100000 | Parts used = started units * BOM quantity without allowance * factor |
-| `assembly_scrap_pct` | percent, range, 0 to 100 | Share of the started units that a lot loses. It replaces the planned yield. |
+```json
+{
+  "event_variants": {
+    "run_time_pct": [{"low": "0", "high": "5"}],
+    "late_purchases": [
+      {"percent": "20", "days": {"low": "1", "high": "5"}, "distribution": "long_tail"}
+    ],
+    "station_stops": [{"mean_open_hours": "200", "repair_hours": {"low": "1", "high": "8"}}]
+  }
+}
+```
+
+All numbers are decimal text, and `low` is at most `high`. Equal numbers are a fixed value.
+
+| Event | Values and limits | Decimal places | Effect |
+| --- | --- | --- | --- |
+| `setup_time_pct` | percent change, -100 to 1000 | 4 | Changes the setup seconds of an operation, rounded up to a whole second |
+| `run_time_pct` | percent change, -99.9999 to 1000 | 4 | Changes the run seconds of an operation, rounded up to a whole second |
+| `part_use_pct` | percent change, -100 to 1000 | 4 | Parts used = started units * BOM quantity without allowance * (1 + percent / 100) |
+| `assembly_scrap_pct` | percent, 0 to 100 | 6 | Share of the started units that a lot loses. It replaces the planned yield. |
+| `late_purchases`, `late_transfers` | `percent` 0 to 100, `days` 0 to 100000 | 6 | Share of late orders and their calendar days late, at least 1 |
+| `station_stops` | `mean_open_hours` 0.000001 to 100000 | 6 | Mean open time from the end of a repair to the next stop, exponential distribution |
+| | `repair_hours` 0 to 100000 | 6 | Elapsed hours of the repair |
+
+The value 0 means the planned time for `setup_time_pct` and `run_time_pct`.
+For `part_use_pct`, 0 is the BOM quantity without its allowance. For `assembly_scrap_pct`, 0 means no loss. It replaces the loss that the plan expects.
+
+The optional key `distribution` of a variant decides which values of its range are common.
+It has no effect on the choice of the late orders and on the time between two stops.
+
+| Distribution | Common values |
+| --- | --- |
+| `normal`, the default | The middle of the range. The ends are three standard deviations away, and no value is outside. |
+| `even` | Every value is equally likely. For days late, every whole day of the range. |
+| `long_tail` | Values near `low`. The mean is at 19.3 percent of the way to `high`. |
+
+`normal` and `long_tail` round days late half up. With `normal`, the first and the last day of a range are rare.
+With `long_tail`, the first days are the most common ones and the last day is rare.
 
 - Open hours of a stop come from the calendar of the station. An idle station stops too.
 - A stopped operation continues after the repair, without a new setup.
@@ -512,6 +541,7 @@ The order of the owner did not settle these points.
 
 8. Only the first operation in the line of a station can use an early end. If the first one is due and cannot start, others can start.
 9. If random time makes work longer than every shift, the work pauses at the end of the shift. Without this rule, the work never starts.
+   If the open time of the calendar is too short, the rest of the work ends after the calendar. The operation starts anyway.
 10. A late transfer keeps its local arrival time. If the destination is closed on that date, the goods arrive at the start of the next working day.
 11. A late purchase arrives at the cutoff of its new date, also on a closed day.
 12. An order of zero transit days or zero lead time shows its real date at once, because its promised date is already over.
@@ -520,9 +550,9 @@ The order of the owner did not settle these points.
 ### Events
 
 14. The generator uses whole numbers instead of floating point.
-15. Days late are rounded after the draw, so their mean can differ from (low + likely + high) / 3.
+15. Days late are rounded after the draw. A range from 0 has a higher mean than its middle, because a late order is at least one day late.
 16. A higher percent of late orders keeps all orders that were late with a lower percent.
-17. A setting with more than six decimal places is an error and is not rounded.
+17. A number with too many decimal places is an error and is not rounded. A percent change has four, so that its factor is exact.
 
 ### Costs and results
 
