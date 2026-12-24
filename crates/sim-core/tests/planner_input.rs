@@ -1,0 +1,621 @@
+//! What MRP and the scheduler see of the factory at a replan.
+
+#![expect(clippy::unwrap_used, reason = "a failed step stops the test")]
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use common::random_plant::{all_events, plant};
+use common::{HOUR, Options, Plant, PlantBuilder, Run, hour, step, units};
+use mrp_core::{
+    CapacityDay, CapacityInput, CapacityOperation, DemandOccurrence, DemandRef, ExpiringStock,
+    ExtKey, PoolNodeKey, RemainingOperation, SupplyOccurrence, SupplyType, WorkCenterCapacity,
+};
+use rust_decimal::Decimal;
+use sched_core::material::MaterialScope;
+use sched_core::{MaterialStatus, RunDuration};
+use sim_core::engine::{NoObserver, RandomEvents};
+use sim_core::fixture::{DAY_S, date, purchase, sale};
+use sim_core::input::{PlanningInputs, SalesDetails};
+use sim_core::planner::NoWatch;
+use sim_core::random::Trial;
+use sim_core::settings::{EventRange, Events};
+use sim_core::world::{Opening, OperationStatus};
+
+const ALL_DAY: &[(i64, i64)] = &[(0, DAY_S)];
+
+fn decimal(text: &str) -> Decimal {
+    text.parse().unwrap()
+}
+
+fn fixed(text: &str) -> EventRange {
+    let value = decimal(text);
+    EventRange {
+        low: value,
+        likely: value,
+        high: value,
+    }
+}
+
+fn random(events: &Events) -> RandomEvents {
+    RandomEvents::new(Trial { seed: 1, number: 1 }, events).unwrap()
+}
+
+fn supply_of<'a>(run: &'a Run, day: usize, node: &PoolNodeKey) -> &'a SupplyOccurrence {
+    let rows = run.plan_of(day).input.supplies.iter();
+    let rows: Vec<_> = rows.filter(|row| row.node == *node).collect();
+    let [row] = rows[..] else {
+        unreachable!("one supply of {node:?} on day {day}, got {rows:?}")
+    };
+    row
+}
+
+/// A lot of ten that takes 24 hours from day 1 and is planned for day 2.
+fn one_job(parts: i64) -> (Plant, [PoolNodeKey; 2]) {
+    let mut b = PlantBuilder::new(60);
+    let [a, p] = ["A", "P"].map(|name| b.item(name));
+    b.station("M1", &a.site_location_id, ALL_DAY, &[]);
+    let steps = vec![step(10, "M1", 0, 12 * 3_600), step(20, "M1", 0, 12 * 3_600)];
+    b.make(&a, 1, steps, &[(&p, units(1), 0)]);
+    b.catalog.buy(&p, 4);
+    let plant = b.build(Opening {
+        stock: vec![(p.clone(), units(parts))],
+        sales: vec![sale("1", &a, 10, 2)],
+        ..Opening::default()
+    });
+    (plant, [a, p])
+}
+
+#[test]
+fn an_open_job_past_its_date_moves_to_today_with_the_time_that_it_needs() {
+    let events = random(&Events {
+        run_time_factor: Some(fixed("5")),
+        ..Events::default()
+    });
+    let (plant, [a, _]) = one_job(10);
+    let run = plant.run(&Options {
+        days: 8,
+        events: Some(&events),
+        ..Options::default()
+    });
+    // Two operations of 60 hours from day 1 to day 6.
+    assert_eq!(
+        run.work(&a),
+        [(0, hour(1, 0), hour(3, 12)), (1, hour(3, 12), hour(6, 0))]
+    );
+    let row = |day| {
+        let row = supply_of(&run, day, &a);
+        assert!(row.started);
+        assert_eq!(row.start_date, Some(date(1)));
+        assert_eq!(row.fixed_receipt_date, row.available_date);
+        (row.fixed_receipt_date.unwrap(), row.remaining_run_days)
+    };
+    // Until its date, the job keeps the planned interval.
+    assert_eq!(row(2), (date(2), Some(0)));
+    // The first operation ends on day 3 at 12:00. The second needs 12 hours.
+    assert_eq!(row(3), (date(3), Some(1)));
+    // The second operation runs until day 6.
+    assert_eq!(row(4), (date(4), Some(2)));
+    assert_eq!(row(5), (date(5), Some(1)));
+    for plan in &run.plans[2..] {
+        assert_eq!(plan.ordered(&a), units(0), "plan at {:?}", plan.at);
+    }
+    assert_eq!(run.shipped(0), Some(hour(6, 0)));
+}
+
+#[test]
+fn a_job_that_did_not_start_does_not_get_a_second_lot() {
+    let events = random(&Events {
+        part_use_factor: Some(fixed("1.5")),
+        ..Events::default()
+    });
+    for scope in [MaterialScope::Operation, MaterialScope::Order] {
+        let (plant, [a, p]) = one_job(10);
+        let run = plant.run(&Options {
+            days: 9,
+            scope,
+            events: Some(&events),
+            ..Options::default()
+        });
+        // The job is real on day 1, but it needs 15 parts and gets them on day 6.
+        assert_eq!(run.log.created.len(), 1);
+        assert_eq!(run.work(&a)[0].1, hour(6, 0));
+        for day in 2..=6 {
+            let row = supply_of(&run, day, &a);
+            assert!(!row.started);
+            assert_eq!(
+                row.fixed_receipt_date,
+                Some(date(u32::try_from(day).unwrap()))
+            );
+            assert_eq!(run.plan_of(day).ordered(&a), units(0), "day {day}");
+            let parts = run.plan_of(day).input.demands.iter();
+            let parts: Vec<_> = parts.filter(|row| row.node == p).collect();
+            assert_eq!(parts[0].quantity, units(15));
+            // The lot was released on day 1. No later schedule moves this date.
+            assert_eq!(parts[0].need_date, date(1), "day {day}");
+        }
+        assert_eq!(run.plan_of(2).ordered(&p), units(5));
+        for day in 3..9 {
+            assert_eq!(run.plan_of(day).ordered(&p), units(0), "day {day}");
+        }
+    }
+}
+
+#[test]
+fn a_daily_plan_does_not_make_the_same_goods_twice() {
+    let mut made = 0;
+    for seed in 0..60 {
+        let (plant, options) = plant(seed);
+        let run = plant.run(&Options {
+            replan_days: 1,
+            max_days_early: -1,
+            ..options
+        });
+        let finished = run.log.finished.iter().map(|(_, _, job, _)| job);
+        let mut jobs = BTreeMap::<_, Decimal>::new();
+        for job in finished.chain(run.world.jobs().values()) {
+            *jobs.entry(&*job.node).or_default() += job.quantity;
+        }
+        for (node, quantity) in jobs {
+            let shipped = run.world.sales().iter();
+            let shipped = shipped.filter(|sale| sale.shipped_at.is_some());
+            let shipped = shipped.map(|sale| (&sale.order.node, sale.order.quantity));
+            let taken = run.log.taken.iter().flat_map(|(_, _, parts)| parts);
+            let used = taken.chain(&run.log.sent).map(|(node, q)| (node, *q));
+            let open = run.world.assignments().needs();
+            let open = open.map(|(_, need)| (need.node(), need.open()));
+            let needs = shipped.chain(used).chain(open);
+            let needed: Decimal = needs.filter(|row| row.0 == node).map(|row| row.1).sum();
+            let stock = plant.opening.stock.iter().filter(|row| row.0 == *node);
+            let stock: Decimal = stock.map(|row| row.1).sum();
+            let most = (needed - stock).max(units(0));
+            assert!(
+                quantity <= most,
+                "plant {seed}: {quantity} of {node:?} for a need of {most}"
+            );
+            made += 1;
+        }
+    }
+    assert!(made > 100, "only {made} made items");
+}
+
+#[test]
+fn a_late_job_gets_its_parts_before_the_end_of_the_run() {
+    // Late operations wait for parts that MRP must not plan for a later day.
+    let (mut plant, options) = plant(236);
+    for step in plant.schedule.operations.values_mut().flatten() {
+        step.run_interruptible = true;
+    }
+    let run = plant.run(&Options {
+        days: 35,
+        replan_days: 1,
+        ..options
+    });
+    let late = run.world.sales().iter().filter(|s| s.shipped_at.is_none());
+    let late: Vec<_> = late.map(|sale| &sale.order.durable_key).collect();
+    assert!(late.is_empty(), "never shipped: {late:?}");
+}
+
+#[test]
+fn goods_in_processing_stay_a_supply_until_they_are_usable() {
+    let mut b = PlantBuilder::new(60);
+    let [a, p] = ["A", "P"].map(|name| b.item(name));
+    b.first_site(&[], 9 * HOUR);
+    b.station("M1", &a.site_location_id, ALL_DAY, &[]);
+    b.make(&a, 0, vec![step(10, "M1", 0, 3_600)], &[(&p, units(1), 0)]);
+    b.catalog.buy(&p, 20);
+    b.processing(&p, 3);
+    b.processing(&a, 2);
+    let plant = b.build(Opening {
+        purchases: vec![purchase("1", &p, 4, 1)],
+        sales: vec![sale("1", &a, 4, 7)],
+        ..Opening::default()
+    });
+    let run = plant.run(&Options {
+        days: 9,
+        ..Options::default()
+    });
+    // Received on day 1 at 9:00 and usable on day 4 at 9:00.
+    assert_eq!(run.log.arrived[0].0, hour(1, 9));
+    for day in 2..=4 {
+        let row = supply_of(&run, day, &p);
+        assert_eq!(row.supply_type, SupplyType::PurchaseOrderLine);
+        assert_eq!(row.remaining_qty, units(4));
+        assert_eq!(row.fixed_receipt_date, Some(date(4)));
+        assert_eq!(row.available_date, Some(date(4)));
+        assert_eq!(row.gr_processing_days, 0);
+        assert_eq!(run.plan_of(day).ordered(&p), units(0));
+        // The scheduler knows the second.
+        let status = run.plan_of(day).sched_input.orders[0].operations[0].material_status;
+        let ready = hour(4 - u32::try_from(day).unwrap(), 9);
+        assert_eq!(status, MaterialStatus::ReadyAt(ready));
+    }
+    assert_eq!(run.work(&a)[0].1, hour(5, 0));
+    // The made units are in processing on day 6.
+    let row = supply_of(&run, 6, &a);
+    assert_eq!(
+        (row.supply_type, row.available_date, row.remaining_run_days),
+        (SupplyType::WorkOrder, Some(date(7)), None)
+    );
+    assert_eq!(run.plan_of(6).ordered(&a), units(0));
+    assert_eq!(run.shipped(0), Some(hour(7, 9)));
+}
+
+#[test]
+fn no_receipt_of_a_random_plant_lies_in_the_past() {
+    let mut open = 0;
+    for seed in 0..60 {
+        let (plant, mut options) = plant(seed);
+        let events = all_events();
+        let events = RandomEvents::new(Trial { seed, number: 1 }, &events).unwrap();
+        options.events = Some(&events);
+        for plan in &plant.run(&options).plans {
+            for row in &plan.input.supplies {
+                // MRP ignores a receipt before its first day.
+                assert!(
+                    row.fixed_receipt_date >= Some(plan.input.snapshot_date),
+                    "plant {seed}: {row:?}"
+                );
+                assert!(row.available_date >= row.fixed_receipt_date);
+                open += usize::from(row.supply_type == SupplyType::WorkOrder);
+            }
+        }
+    }
+    assert!(open > 200, "only {open} open jobs");
+}
+
+#[test]
+fn part_use_follows_the_units_and_phantoms_without_the_allowance() {
+    let mut b = PlantBuilder::new(60);
+    let [a, kit, p] = ["A", "K", "P"].map(|name| b.item(name));
+    b.station("M1", &a.site_location_id, ALL_DAY, &[]);
+    let steps = vec![step(10, "M1", 0, 60), step(20, "M1", 0, 60)];
+    b.make(&a, 0, steps, &[(&kit, units(5), 1)]);
+    b.make(&kit, 0, vec![step(10, "M1", 0, 60)], &[(&p, units(2), 0)]);
+    b.catalog.buy(&p, 1);
+    let mut plant = b.build(Opening {
+        stock: vec![(p.clone(), units(1_000))],
+        sales: vec![sale("1", &a, 12, 0)],
+        ..Opening::default()
+    });
+    let policies = plant.catalog.policies.iter_mut();
+    for policy in policies.filter(|row| row.item_id == kit.item_id) {
+        policy.phantom = true;
+    }
+    for bom in &mut plant.catalog.boms {
+        bom.components[0].scrap_allowance_rate = decimal("0.1");
+        // The parts are counted in packs of four.
+        bom.components[0].comp_rate = units(4);
+    }
+    for source in &mut plant.catalog.sources {
+        if source.parent_stock_rate.is_some() {
+            // A is stored in dozens and the kit in pairs.
+            let pair = source.item_id == kit.item_id;
+            source.parent_stock_rate = Some(units(if pair { 2 } else { 12 }));
+        }
+    }
+    // 12 pieces are one dozen: 5 * 4 kits, which are 10 pairs with 2 * 4 parts each.
+    for (factor, used) in [(None, "96.8"), (Some("1"), "80"), (Some("1.25"), "100")] {
+        let events = factor.map(|text| {
+            random(&Events {
+                part_use_factor: Some(fixed(text)),
+                ..Events::default()
+            })
+        });
+        let run = plant.run(&Options {
+            days: 1,
+            events: events.as_ref(),
+            ..Options::default()
+        });
+        let [(_, _, parts)] = &run.log.taken[1..] else {
+            unreachable!("two operations, got {:?}", run.log.taken)
+        };
+        // Without a random use, the plan with both allowances counts.
+        let all: Decimal = run.log.taken.iter().flat_map(|t| &t.2).map(|t| t.1).sum();
+        assert_eq!(all, decimal(used), "{factor:?} {parts:?}");
+    }
+}
+
+fn with_capacity(plant: &mut Plant, rates: &[(&str, i64, i64)]) {
+    let day = CapacityDay {
+        station_s: DAY_S,
+        bucket_s: DAY_S,
+    };
+    let center = |name: &str| WorkCenterCapacity {
+        number: name.to_owned(),
+        unlimited: false,
+        weekly: [day; 7],
+        dates: BTreeMap::new(),
+    };
+    let revision = plant.catalog.boms[0].id.clone();
+    let route = rates.iter().map(|(name, setup_s, rate)| CapacityOperation {
+        bom_operation_id: ExtKey(format!("op {name}")),
+        work_center_id: ExtKey((*name).to_owned()),
+        setup_s: units(*setup_s),
+        run_rate: units(*rate),
+    });
+    plant.catalog.capacity = Some(CapacityInput {
+        work_centers: rates
+            .iter()
+            .map(|(name, ..)| (ExtKey((*name).to_owned()), center(name)))
+            .collect(),
+        routes: BTreeMap::from([(revision, route.collect())]),
+        ..CapacityInput::default()
+    });
+}
+
+#[test]
+fn open_jobs_book_the_seconds_that_they_still_need() {
+    let mut b = PlantBuilder::new(60);
+    let a = b.item("A");
+    for name in ["M1", "M2", "M3"] {
+        b.station(name, &a.site_location_id, ALL_DAY, &[]);
+    }
+    let steps = [("M1", 6), ("M2", 30), ("M3", 5)];
+    let steps = steps.iter().zip([10, 20, 30]);
+    let steps = steps.map(|((name, hours), line)| step(line, name, 0, hours * 3_600));
+    b.make(&a, 3, steps.collect(), &[]);
+    let mut plant = b.build(Opening {
+        sales: vec![sale("1", &a, 10, 3)],
+        ..Opening::default()
+    });
+    with_capacity(&mut plant, &[("M1", 0, 2), ("M2", 600, 1), ("M3", 900, 20)]);
+    let run = plant.run(&Options {
+        days: 4,
+        max_days_early: -1,
+        ..Options::default()
+    });
+    let open = |day: usize| {
+        let capacity = run.plan_of(day).input.capacity.as_ref().unwrap();
+        capacity.existing_orders.clone()
+    };
+    assert_eq!(open(0), []);
+    // On day 1, the second operation runs since 6:00 of day 0 for 30 hours.
+    let [job] = &open(1)[..] else {
+        unreachable!("one job")
+    };
+    assert_eq!(job.id, ExtKey("work:000000000001".into()));
+    assert_eq!(job.receipt_date, date(3));
+    let row = |name: &str, remaining_s| RemainingOperation {
+        work_center_id: ExtKey(name.to_owned()),
+        remaining_s,
+    };
+    // The waiting operation books its setup and ten units at the rate of MRP.
+    assert_eq!(
+        job.operations,
+        [row("M2", 12 * HOUR), row("M3", 900 + 1_800)]
+    );
+    assert_eq!(open(2), []);
+}
+
+#[test]
+fn a_shipped_sale_without_a_date_consumes_no_forecast() {
+    let mut b = PlantBuilder::new(60);
+    let p = b.item("P");
+    b.catalog.buy(&p, 1);
+    b.catalog.forecast(&p, 8, 5);
+    let plant = b.build(Opening {
+        stock: vec![(p.clone(), units(5))],
+        sales: vec![sale("1", &p, 5, 0)],
+        ..Opening::default()
+    });
+    let options = Options {
+        days: 3,
+        ..Options::default()
+    };
+    let ordered = |undated: bool| {
+        let mut prepared = plant.prepare(&options);
+        if undated {
+            let demand = prepared.inputs.sales[0].demand.clone();
+            prepared.inputs.undated.insert(demand);
+        }
+        let run = plant.run_prepared(&prepared, &options);
+        assert_eq!(run.shipped(0), Some(hour(0, 0)));
+        [0, 1, 2].map(|day| run.plan_of(day).ordered(&p))
+    };
+    // The sale of the first day takes five of the eight units of the forecast.
+    assert_eq!(ordered(false), [units(3); 3]);
+    assert_eq!(ordered(true), [units(3), units(8), units(8)]);
+}
+
+/// The text of the error that ends a run of this plant.
+fn failure(plant: &Plant, days: u32) -> Option<String> {
+    let options = Options {
+        days,
+        ..Options::default()
+    };
+    let prepared = plant.prepare(&options);
+    let mut planner = prepared.planner(NoWatch);
+    let result = plant.run_with(&options, &mut planner, &mut NoObserver);
+    let error = result.err()?;
+    assert!(error.is_invalid_plan(), "{error}");
+    Some(error.to_string())
+}
+
+#[test]
+fn a_lot_that_works_longer_than_a_schedule_can_store_is_an_error() {
+    let limit = u64::try_from(i32::MAX).unwrap();
+    for (seconds, reason) in [
+        (limit, "2147483647 seconds of run, but no shift"),
+        (limit + 1, "2147483648 seconds, and 2147483647 is the limit"),
+    ] {
+        let mut b = PlantBuilder::new(60);
+        let a = b.item("A");
+        b.station("M1", &a.site_location_id, ALL_DAY, &[]);
+        b.make(&a, 0, vec![step(10, "M1", 0, seconds)], &[]);
+        let plant = b.build(Opening {
+            sales: vec![sale("1", &a, 1, 0)],
+            ..Opening::default()
+        });
+        let text = failure(&plant, 1).unwrap();
+        assert!(text.contains(reason), "{text}");
+    }
+}
+
+#[test]
+fn work_that_must_not_pause_and_is_longer_than_every_shift_is_an_error() {
+    // The shifts have 21,600 seconds. Five units need 18,750 and six need 22,500.
+    for (quantity, interruptible, fails) in [(5, false, false), (6, false, true), (6, true, false)]
+    {
+        let mut b = PlantBuilder::new(60);
+        let a = b.item("A");
+        b.station("M1", &a.site_location_id, &[(6 * HOUR, 12 * HOUR)], &[]);
+        b.station("M2", &a.site_location_id, ALL_DAY, &[]);
+        let mut long = step(20, "M1", 1_800, 0);
+        long.run_duration = RunDuration::RatePerHour(decimal("0.96"));
+        long.run_interruptible = interruptible;
+        b.make(&a, 1, vec![step(10, "M2", 0, 60), long], &[]);
+        let plant = b.build(Opening {
+            sales: vec![sale("1", &a, quantity, 3)],
+            ..Opening::default()
+        });
+        let text = failure(&plant, 4);
+        assert_eq!(text.is_some(), fails, "{quantity} units: {text:?}");
+        if let Some(text) = text {
+            // The order, the operation and the time of its work.
+            for part in [
+                "number A",
+                "operation op 20",
+                "1800 seconds",
+                "22500 seconds",
+            ] {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_job_whose_station_never_opens_again_is_an_error() {
+    let mut b = PlantBuilder::new(60);
+    let a = b.item("A");
+    b.station("M1", &a.site_location_id, ALL_DAY, &[]);
+    let closed: Vec<_> = (3..60).collect();
+    b.station("M2", &a.site_location_id, ALL_DAY, &closed);
+    // The first operation takes three days, so the second one comes too late.
+    let steps = vec![step(10, "M1", 0, 72 * 3_600), step(20, "M2", 0, 3_600)];
+    b.make(&a, 1, steps, &[]);
+    let plant = b.build(Opening {
+        sales: vec![sale("1", &a, 1, 1)],
+        ..Opening::default()
+    });
+    assert_eq!(failure(&plant, 3), None);
+    let text = failure(&plant, 6).unwrap();
+    for part in ["work:WO-000000000001", "operation op 20", "3600 seconds"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
+#[test]
+fn a_running_operation_closes_its_station_and_bounds_the_next_one() {
+    let (plant, [a, _]) = one_job(10);
+    let events = random(&Events {
+        run_time_factor: Some(fixed("3")),
+        ..Events::default()
+    });
+    let run = plant.run(&Options {
+        days: 3,
+        events: Some(&events),
+        ..Options::default()
+    });
+    assert_eq!(run.work(&a)[0], (0, hour(1, 0), hour(2, 12)));
+    let input = &run.plan_of(2).sched_input;
+    // The scheduler gets only the second operation, not before the end of the first.
+    assert_eq!(input.orders.len(), 1);
+    assert_eq!(input.orders[0].operations.len(), 1);
+    assert_eq!(input.orders[0].earliest_start_at, Some(hour(0, 12)));
+    let resource = &input.resources[0];
+    let calendar = input
+        .calendars
+        .iter()
+        .find(|row| row.calendar_id == resource.calendar_id);
+    assert_eq!(calendar.unwrap().intervals[0].start_at, hour(0, 12));
+    let job = run.world.jobs().values().next().unwrap();
+    assert!(matches!(
+        job.operations[1].status,
+        OperationStatus::Running(_)
+    ));
+}
+
+fn demand(
+    demand: DemandRef,
+    node: &PoolNodeKey,
+    quantity: i64,
+    fulfilled: i64,
+) -> DemandOccurrence {
+    DemandOccurrence {
+        durable_key: format!("{demand:?}"),
+        demand,
+        node: node.clone(),
+        need_date: date(3),
+        quantity: units(quantity),
+        fulfilled_qty: units(fulfilled),
+        priority: 0,
+        enables_supply: None,
+        parent: None,
+        bom_operation_line_id: None,
+    }
+}
+
+#[test]
+fn the_start_splits_master_data_and_the_state_of_the_factory() {
+    let mut b = PlantBuilder::new(10);
+    let p = b.item("P");
+    b.catalog.buy(&p, 1);
+    b.catalog.free_stock(&p, 7);
+    b.catalog.po_release(&p, 4, 2);
+    let key = |text: &str| ExtKey(text.to_owned());
+    let mut snapshot = b.catalog.build();
+    snapshot.demands = vec![
+        demand(DemandRef::SalesOrderLine(key("line 1")), &p, 5, 2),
+        demand(DemandRef::SalesOrderLineRelease(key("release 1")), &p, 6, 0),
+        demand(DemandRef::SalesOrderLine(key("line 3")), &p, 0, 9),
+        demand(DemandRef::Forecast(key("bucket")), &p, 8, 0),
+    ];
+    let details = SalesDetails {
+        release_lines: BTreeMap::from([(key("release 1"), key("line 2"))]),
+        undated: BTreeSet::new(),
+    };
+    let new = |snapshot, details| PlanningInputs::new(snapshot, details, BTreeMap::new(), vec![]);
+    let inputs = new(snapshot.clone(), &details).unwrap();
+    assert_eq!((inputs.sales.len(), inputs.forecasts.len()), (3, 1));
+    let empty = &inputs.snapshot;
+    assert!(
+        empty.demands.is_empty() && empty.supplies.is_empty() && empty.opening_stock.is_empty()
+    );
+    let opening = &inputs.opening;
+    assert_eq!(opening.stock, [(p.clone(), units(7))]);
+    assert_eq!(opening.purchases[0].promised_date, date(2));
+    // The shipped line only consumes its forecast.
+    let lines: Vec<_> = opening
+        .sales
+        .iter()
+        .map(|s| (&*s.line.0, s.quantity))
+        .collect();
+    assert_eq!(lines, [("line 1", units(5)), ("line 2", units(6))]);
+
+    // Everything that the loop cannot treat is an error.
+    let refused = |change: &dyn Fn(&mut mrp_core::PlanningSnapshot)| {
+        let mut snapshot = snapshot.clone();
+        change(&mut snapshot);
+        let error = new(snapshot, &details).unwrap_err();
+        assert!(error.is_invalid_start(), "{error}");
+    };
+    refused(&|s| s.supplies[0].fixed_receipt_date = None);
+    refused(&|s| s.snapshot_date = date(3));
+    refused(&|s| s.supplies[0].supply_type = SupplyType::WorkOrder);
+    refused(&|s| {
+        s.opening_stock[0]
+            .hard_inventory
+            .insert(key("box"), units(1));
+    });
+    refused(&|s| {
+        let lot = ExpiringStock {
+            last_usable_date: date(9),
+            free_qty: units(1),
+        };
+        s.opening_stock[0].expiring.insert(key("lot"), lot);
+    });
+    refused(&|s| s.demands[1].demand = DemandRef::SalesOrderLineRelease(key("unknown")));
+}

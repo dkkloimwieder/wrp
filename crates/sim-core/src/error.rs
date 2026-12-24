@@ -29,6 +29,10 @@ enum ErrorType {
     InvalidPlan(String),
     #[error("decimal overflow of a {0}")]
     ArithmeticOverflow(&'static str),
+    #[error("the run was stopped")]
+    Stopped,
+    #[error("{0}: {1}")]
+    Trial(String, Box<SimError>),
     #[error("MRP failed: {0}")]
     Planning(Box<PlanError>),
     #[error("scheduling failed: {0}")]
@@ -77,6 +81,16 @@ pub(crate) fn arithmetic_overflow(name: &'static str) -> SimError {
     capture(ErrorType::ArithmeticOverflow(name))
 }
 
+/// Reports a trial that ended early because nobody needs its result.
+pub(crate) fn stopped() -> SimError {
+    capture(ErrorType::Stopped)
+}
+
+/// Names the policy, the trial and the date of a failure.
+pub(crate) fn in_trial(place: String, source: SimError) -> SimError {
+    capture(ErrorType::Trial(place, Box::new(source)))
+}
+
 impl From<PlanError> for SimError {
     fn from(error: PlanError) -> Self {
         capture(ErrorType::Planning(Box::new(error)))
@@ -90,49 +104,62 @@ impl From<SchedError> for SimError {
 }
 
 impl SimError {
+    // The failure behind the name of its trial.
+    fn first(&self) -> &ErrorType {
+        match &self.error_type {
+            ErrorType::Trial(_, source) => source.first(),
+            other => other,
+        }
+    }
+
     /// Whether the settings of the run are invalid.
     pub fn is_invalid_settings(&self) -> bool {
-        matches!(self.error_type, ErrorType::InvalidSettings(_))
+        matches!(self.first(), ErrorType::InvalidSettings(_))
     }
 
     /// Whether the day table of the clock is invalid.
     pub fn is_invalid_clock(&self) -> bool {
-        matches!(self.error_type, ErrorType::InvalidClock(_))
+        matches!(self.first(), ErrorType::InvalidClock(_))
     }
 
     /// Whether a date or an instant lies outside the clock.
     pub fn is_outside_clock(&self) -> bool {
-        matches!(self.error_type, ErrorType::OutsideClock(_))
+        matches!(self.first(), ErrorType::OutsideClock(_))
     }
 
     /// Whether the start data is invalid.
     pub fn is_invalid_start(&self) -> bool {
-        matches!(self.error_type, ErrorType::InvalidStart(_))
+        matches!(self.first(), ErrorType::InvalidStart(_))
     }
 
     /// Whether a plan does not fit the state of the factory.
     pub fn is_invalid_plan(&self) -> bool {
-        matches!(self.error_type, ErrorType::InvalidPlan(_))
+        matches!(self.first(), ErrorType::InvalidPlan(_))
     }
 
     /// Whether a quantity or value exceeds the range of Decimal.
     pub fn is_arithmetic_overflow(&self) -> bool {
-        matches!(self.error_type, ErrorType::ArithmeticOverflow(_))
+        matches!(self.first(), ErrorType::ArithmeticOverflow(_))
+    }
+
+    /// Whether the run was stopped from outside.
+    pub fn is_stopped(&self) -> bool {
+        matches!(self.first(), ErrorType::Stopped)
     }
 
     /// Whether MRP rejected its input or failed.
     pub fn is_planning(&self) -> bool {
-        matches!(self.error_type, ErrorType::Planning(_))
+        matches!(self.first(), ErrorType::Planning(_))
     }
 
     /// Whether the scheduler rejected its input or failed.
     pub fn is_scheduling(&self) -> bool {
-        matches!(self.error_type, ErrorType::Scheduling(_))
+        matches!(self.first(), ErrorType::Scheduling(_))
     }
 
     /// Returns each fault of invalid settings, otherwise nothing.
     pub fn setting_faults(&self) -> &[SettingFault] {
-        match &self.error_type {
+        match self.first() {
             ErrorType::InvalidSettings(faults) => faults,
             _ => &[],
         }
@@ -159,6 +186,7 @@ impl std::error::Error for SimError {
         match &self.error_type {
             ErrorType::Planning(error) => Some(&**error),
             ErrorType::Scheduling(error) => Some(&**error),
+            ErrorType::Trial(_, error) => Some(&**error),
             _ => None,
         }
     }

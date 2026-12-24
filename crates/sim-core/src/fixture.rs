@@ -171,6 +171,7 @@ pub fn part(
         node: row.node.clone(),
         operation,
         path: vec![node.item_id.0.as_str().into()],
+        need_date: lot.release_date,
         quantity,
     });
     row

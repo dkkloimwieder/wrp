@@ -159,6 +159,8 @@ pub struct Job {
     pub start_qty: Decimal,
     /// Good units planned.
     pub quantity: Decimal,
+    /// Planned release date, which never changes.
+    pub release_date: NaiveDate,
     /// Planned receipt date, which never changes.
     pub receipt_date: NaiveDate,
     /// Due time in the scheduler, which never changes.
@@ -233,6 +235,8 @@ pub struct JobLine {
     pub operation: usize,
     /// BOM line keys from the job to the part, one for each level.
     pub path: Vec<Arc<str>>,
+    /// Date on which MRP needed the part when it planned the job, which never changes.
+    pub need_date: NaiveDate,
     /// Planned units with allowance.
     pub planned: Decimal,
     /// Units that the job really needs.
@@ -931,6 +935,7 @@ impl World {
                 node: line.node,
                 operation: line.operation,
                 path: line.path,
+                need_date: line.need_date,
                 planned: line.quantity,
                 needed: line.quantity,
                 taken: false,
@@ -956,6 +961,7 @@ impl World {
                 bom_revision_id: found(row.bom_revision_id, "BOM revision of", lot),
                 start_qty: row.start_qty,
                 quantity: row.quantity,
+                release_date: row.release_date,
                 receipt_date: row.receipt_date,
                 due_at: found(row.due_at, "due time of", lot),
                 operations,

@@ -488,6 +488,8 @@ pub struct LotLine {
     pub operation: usize,
     /// BOM line keys from the lot to the part, one for each level.
     pub path: Vec<Arc<str>>,
+    /// Date on which the lot needs the part.
+    pub need_date: NaiveDate,
     /// Planned units with allowance.
     pub quantity: Decimal,
 }
@@ -695,6 +697,7 @@ fn lot_line(
         node,
         operation,
         path,
+        need_date: leaf.need_date,
         quantity: leaf.required_qty,
     })
 }

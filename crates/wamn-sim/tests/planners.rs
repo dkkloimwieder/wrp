@@ -1,0 +1,839 @@
+//! The planner of the simulation against MRP and scheduling runs on the same database.
+
+#![expect(clippy::expect_used, reason = "a failed step stops the test")]
+
+#[path = "common/factory.rs"]
+mod factory;
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+use chrono::NaiveDate;
+use factory::{Factory, TestResult, midnight, settings};
+use mrp_core::fixture::day;
+use mrp_core::{CompactPlanningResult, OrderType, PlanningSnapshot};
+use rust_decimal::Decimal;
+use sched_core::material::MaterialScope;
+use sched_core::{
+    CapacityMode, Direction, LoadTarget, MaterialConstraintMode, PriorityPolicy, SchedTime,
+    SchedulingResult, SchedulingSnapshot,
+};
+use sim_core::assign::NewPlan;
+use sim_core::engine::Planner;
+use sim_core::fixture;
+use sim_core::ids::{NeedKey, PegSupply, PurchaseId, SupplyKey, WorkRef};
+use sim_core::input::StartData;
+use sim_core::planner::{PlanWatch, PolicyPlanner, Stage};
+use sim_core::settings::{CombineDays, Policy, RunSettings};
+use sim_core::world::{QueuedOperation, World};
+use sqlx::PgPool;
+use uuid::Uuid;
+use wamn_sim::{Simulation, start_data};
+
+/// Rows of a plan and of its schedule as text, without identifiers of a run.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Rows {
+    orders: Vec<String>,
+    needs: Vec<String>,
+    pegs: Vec<String>,
+    operations: Vec<String>,
+    bookings: Vec<String>,
+    transfers: Vec<String>,
+    messages: Vec<String>,
+}
+
+fn optional<T: ToString>(value: Option<T>) -> String {
+    value.map_or_else(|| "-".to_owned(), |value| value.to_string())
+}
+
+fn number(value: Decimal) -> String {
+    value.normalize().to_string()
+}
+
+/// Writes the name of an enum variant in lower case with underscores.
+fn code(value: &impl std::fmt::Debug) -> String {
+    let mut text = String::new();
+    for (index, letter) in format!("{value:?}").chars().enumerate() {
+        if letter.is_uppercase() && index > 0 {
+            text.push('_');
+        }
+        text.extend(letter.to_lowercase());
+    }
+    text
+}
+
+fn seconds(at: Option<SchedTime>) -> String {
+    optional(at.map(|at| at.0))
+}
+
+/// Collects the rows of one plan of the simulation.
+struct Collector {
+    purchases: Vec<String>,
+    rows: RefCell<Rows>,
+    schedule: RefCell<Option<SchedulingSnapshot>>,
+}
+
+impl Collector {
+    fn new(data: &StartData, policy: usize) -> Self {
+        let mut purchases: Vec<_> = data.policies[policy]
+            .opening
+            .purchases
+            .iter()
+            .map(|row| row.durable_key.clone())
+            .collect();
+        purchases.sort();
+        Self {
+            purchases,
+            rows: RefCell::default(),
+            schedule: RefCell::default(),
+        }
+    }
+
+    fn plan(&self, result: &CompactPlanningResult<'_>) {
+        let mut rows = self.rows.borrow_mut();
+        for order in result.planned_orders() {
+            let order_type = code(&order.order_type);
+            rows.orders.push(format!(
+                "{} {} {} {} {} {order_type} {} {} {} {} {} {} {}",
+                order.id.0,
+                order.node.item_id.0,
+                order.node.site_location_id.0,
+                order.node.demand_pool_id.0,
+                order.item_source_id.0,
+                number(order.start_qty),
+                number(order.quantity),
+                order.split_index,
+                order.release_date,
+                order.receipt_date,
+                order.available_date,
+                optional(order.projected_available_date),
+            ));
+        }
+        for need in result.requirements() {
+            rows.needs.push(format!(
+                "{} {} {} {} {} {} {} {}",
+                need.id.0,
+                need.node.item_id.0,
+                need.node.site_location_id.0,
+                need.need_date,
+                number(need.required_qty),
+                number(need.uncovered_qty),
+                optional(need.projected_coverage_date),
+                optional(need.parent_requirement_id.map(|id| id.0)),
+            ));
+        }
+        for peg in result.peggings() {
+            let supply = match PegSupply::from_ref(&peg.supply).expect("a known supply") {
+                PegSupply::Stock => "inventory".to_owned(),
+                PegSupply::Order(SupplyKey::Planned(id)) => format!("planned {}", id.0),
+                PegSupply::Order(SupplyKey::Purchase(id)) => {
+                    let index = usize::try_from(id.0).expect("a small number") - 1;
+                    self.purchases[index].clone()
+                }
+                PegSupply::Order(other) => unreachable!("{other:?} at the start"),
+            };
+            rows.pegs.push(format!(
+                "{} {supply} {} {} {}",
+                peg.requirement_id.0,
+                number(peg.pegged_qty),
+                optional(peg.effective_avail_date),
+                peg.supply_uncertain,
+            ));
+        }
+    }
+
+    fn schedule(&self, result: &SchedulingResult) {
+        let snapshot = self.schedule.borrow();
+        let snapshot = snapshot.as_ref().expect("the input comes first");
+        let mut rows = self.rows.borrow_mut();
+        let mut lines = BTreeMap::new();
+        for order in &snapshot.orders {
+            for step in &order.operations {
+                let key = (order.order_ref.clone(), step.op_id.clone());
+                lines.insert(key, (order.durable_key.clone(), step.line_number));
+            }
+        }
+        let place = |key: &sched_core::OpKey| {
+            let (order, line) = &lines[&(key.order_ref.clone(), key.op_id.clone())];
+            format!("{order} {line}")
+        };
+        for row in &result.operations {
+            rows.operations.push(format!(
+                "{} {} {} {} {} {} {} {}",
+                place(&row.op_key),
+                seconds(row.scheduled_start_at),
+                seconds(row.scheduled_end_at),
+                row.setup_s,
+                row.run_s,
+                row.late_s,
+                code(&row.status),
+                optional(row.status_reason.as_ref().map(code)),
+            ));
+        }
+        for row in &result.bookings {
+            let LoadTarget::Resource(station) = &row.target else {
+                unreachable!("finite schedules book stations")
+            };
+            rows.bookings.push(format!(
+                "{} {} {} {} {}",
+                place(&row.op_key),
+                station.0,
+                code(&row.phase),
+                row.start_at.0,
+                row.end_at.0,
+            ));
+        }
+        let transfers = snapshot.transfers.iter();
+        let transfers: BTreeMap<_, _> = transfers
+            .map(|row| (row.transfer_ref.clone(), row.durable_key.clone()))
+            .collect();
+        for row in &result.transfers {
+            rows.transfers.push(format!(
+                "{} {} {} {} {} {}",
+                transfers[&row.transfer_ref],
+                seconds(row.dispatch_at),
+                seconds(row.arrival_at),
+                row.late_s,
+                code(&row.status),
+                optional(row.status_reason.as_ref().map(code)),
+            ));
+        }
+        for row in &result.exceptions {
+            let place = match (&row.op_key, &row.transfer_ref) {
+                (Some(key), _) => place(key),
+                (None, Some(id)) => transfers[id].clone(),
+                (None, None) => "-".to_owned(),
+            };
+            rows.messages
+                .push(format!("{} {place}", code(&row.exception_type)));
+        }
+    }
+
+    fn rows(&self) -> Rows {
+        let mut rows = self.rows.take();
+        for list in [
+            &mut rows.orders,
+            &mut rows.needs,
+            &mut rows.pegs,
+            &mut rows.operations,
+            &mut rows.bookings,
+            &mut rows.transfers,
+            &mut rows.messages,
+        ] {
+            list.sort();
+        }
+        rows
+    }
+}
+
+impl PlanWatch for &Collector {
+    fn stage(&self, _: NaiveDate, stage: Stage<'_>) {
+        match stage {
+            Stage::MrpInput | Stage::Mrp(_) => {}
+            Stage::ScheduleInput(result) => self.plan(result),
+            Stage::Schedule(input) => *self.schedule.borrow_mut() = Some(input.clone()),
+            Stage::Factory(result) => self.schedule(result),
+        }
+    }
+}
+
+fn mrp_options(policy: &Policy, at: chrono::DateTime<chrono::Utc>) -> wamn_mrp::RunOptions {
+    wamn_mrp::RunOptions {
+        extract: wamn_mrp::ExtractOptions {
+            display_horizon_days: policy.display_horizon_days,
+            plan_capacity: policy.plan_capacity,
+            capacity_buffer_days: policy.capacity_buffer_days,
+            combine_days: policy.combine_days.map(|combine| match combine {
+                CombineDays::Item => wamn_mrp::CombineDays::Item,
+                CombineDays::Days(days) => wamn_mrp::CombineDays::Days(days),
+            }),
+            ..wamn_mrp::ExtractOptions::new(at)
+        },
+        run_type: wamn_mrp::RunType::Authoritative,
+        snapshot_uri: None,
+    }
+}
+
+fn schedule_options(
+    policy: &Policy,
+    at: chrono::DateTime<chrono::Utc>,
+    mrp_run: Uuid,
+) -> wamn_sched::ExtractOptions {
+    wamn_sched::ExtractOptions {
+        snapshot_at: at,
+        horizon_end_at: at + chrono::Duration::days(policy.display_horizon_days.into()),
+        capacity_mode: CapacityMode::Finite,
+        direction: Direction::Forward,
+        material_mode: MaterialConstraintMode::On,
+        material_scope: policy.material_scope,
+        max_days_early: policy.max_days_early,
+        priority_policy: PriorityPolicy::from(policy.priority_policy),
+        fail_fast: true,
+        mrp_run_id: Some(mrp_run),
+    }
+}
+
+async fn texts(pool: &PgPool, sql: &'static str, run: Uuid) -> sqlx::Result<Vec<String>> {
+    let mut rows: Vec<String> = sqlx::query_scalar(sql).bind(run).fetch_all(pool).await?;
+    rows.sort();
+    Ok(rows)
+}
+
+/// Runs MRP and the scheduler on the database and reads the stored rows.
+async fn stored(pool: &PgPool, policy: &Policy, date: NaiveDate) -> TestResult<Rows> {
+    let at = midnight(pool, date).await?;
+    let mrp = wamn_mrp::run(pool, &mrp_options(policy, at)).await?.run_id;
+    let options = wamn_sched::RunOptions {
+        extract: schedule_options(policy, at, mrp),
+        run_type: wamn_sched::RunType::Simulation,
+    };
+    let schedule = wamn_sched::run(pool, &options).await?.run_id;
+    Ok(Rows {
+        orders: texts(
+            pool,
+            "SELECT concat_ws(' ', row_number() OVER (ORDER BY id), item_id, site_location_id,
+                    demand_pool_id, item_source_id, order_type, trim_scale(start_qty), trim_scale(quantity),
+                    split_index, release_date, receipt_date, available_date,
+                    coalesce(projected_available_date::text, '-'))
+             FROM mrp_planned_order WHERE mrp_run_id = $1",
+            mrp,
+        )
+        .await?,
+        needs: texts(
+            pool,
+            "WITH needs AS (
+                 SELECT row_number() OVER (ORDER BY id) AS n, * FROM mrp_requirement WHERE mrp_run_id = $1
+             )
+             SELECT concat_ws(' ', r.n, r.item_id, r.site_location_id, r.need_date, trim_scale(r.required_qty),
+                    trim_scale(r.uncovered_qty), coalesce(r.projected_coverage_date::text, '-'),
+                    coalesce(p.n::text, '-'))
+             FROM needs r LEFT JOIN needs p ON p.id = r.parent_requirement_id",
+            mrp,
+        )
+        .await?,
+        pegs: texts(
+            pool,
+            "WITH needs AS (
+                 SELECT row_number() OVER (ORDER BY id) AS n, id FROM mrp_requirement WHERE mrp_run_id = $1
+             ), orders AS (
+                 SELECT row_number() OVER (ORDER BY id) AS n, id FROM mrp_planned_order WHERE mrp_run_id = $1
+             )
+             SELECT concat_ws(' ', r.n,
+                    CASE WHEN o.id IS NOT NULL THEN 'planned ' || o.n
+                         WHEN l.id IS NOT NULL
+                         THEN 'order:' || l.purchase_order_id || '/' || lpad(l.line_number::text, 10, '0')
+                         ELSE s.supply_type END,
+                    trim_scale(p.pegged_qty), coalesce(p.effective_avail_date::text, '-'), p.supply_uncertain)
+             FROM mrp_pegging p JOIN needs r ON r.id = p.requirement_id
+             JOIN mrp_supply s ON s.id = p.supply_id
+             LEFT JOIN orders o ON o.id = s.planned_order_id
+             LEFT JOIN purchase_order_line l ON l.id = s.purchase_order_line_id
+             WHERE p.mrp_run_id = $1",
+            mrp,
+        )
+        .await?
+        .into_iter()
+        .map(|row| row.replace(" t", " true").replace(" f", " false"))
+        .collect(),
+        operations: texts(
+            pool,
+            "SELECT concat_ws(' ', o.durable_key, s.line_number,
+                    coalesce(extract(epoch FROM s.scheduled_start_at - r.snapshot_at)::bigint::text, '-'),
+                    coalesce(extract(epoch FROM s.scheduled_end_at - r.snapshot_at)::bigint::text, '-'),
+                    s.setup_s, s.run_s, s.late_s, s.status, coalesce(s.status_reason, '-'))
+             FROM sched_operation_schedule s JOIN sched_order o ON o.id = s.sched_order_id
+             JOIN sched_run r ON r.id = s.sched_run_id WHERE s.sched_run_id = $1",
+            schedule,
+        )
+        .await?,
+        bookings: texts(
+            pool,
+            "SELECT concat_ws(' ', o.durable_key, s.line_number, b.resource_id, b.phase,
+                    extract(epoch FROM b.segment_start_at - r.snapshot_at)::bigint,
+                    extract(epoch FROM b.segment_end_at - r.snapshot_at)::bigint)
+             FROM sched_resource_booking b JOIN sched_operation_schedule s ON s.id = b.operation_schedule_id
+             JOIN sched_order o ON o.id = s.sched_order_id
+             JOIN sched_run r ON r.id = s.sched_run_id WHERE s.sched_run_id = $1",
+            schedule,
+        )
+        .await?,
+        transfers: texts(
+            pool,
+            "SELECT concat_ws(' ', t.durable_key,
+                    coalesce(extract(epoch FROM t.dispatch_at - r.snapshot_at)::bigint::text, '-'),
+                    coalesce(extract(epoch FROM t.arrival_at - r.snapshot_at)::bigint::text, '-'),
+                    t.late_s, t.status, coalesce(t.status_reason, '-'))
+             FROM sched_transfer t JOIN sched_run r ON r.id = t.sched_run_id WHERE t.sched_run_id = $1",
+            schedule,
+        )
+        .await?,
+        messages: texts(
+            pool,
+            "SELECT concat_ws(' ', m.exception_type,
+                    coalesce(o.durable_key || ' ' || s.line_number, t.durable_key, '-'))
+             FROM sched_exception_message m
+             LEFT JOIN sched_operation_schedule s ON s.id = m.operation_schedule_id
+             LEFT JOIN sched_order o ON o.id = s.sched_order_id
+             LEFT JOIN sched_transfer t ON t.id = m.sched_transfer_id
+             WHERE m.sched_run_id = $1",
+            schedule,
+        )
+        .await?,
+    })
+}
+
+/// Compares the first plan of every policy with the runs on the database.
+async fn compare(pool: &PgPool, settings: RunSettings) -> TestResult<Rows> {
+    let simulation = Simulation::prepare(pool, settings).await?;
+    let data = start_data(pool, &simulation).await?;
+    let start = data.settings.start_date;
+    let mut seen = Rows::default();
+    for (index, policy) in data.settings.policies.iter().enumerate() {
+        let expected = stored(pool, policy, start).await?;
+        let collector = Collector::new(&data, index);
+        let inputs = &data.policies[index];
+        let mut planner = PolicyPlanner::new(&data.factory, inputs, policy, &collector)?;
+        let world = World::new(inputs.opening.clone())?;
+        planner.plan(start, SchedTime(0), &world)?;
+        let rows = collector.rows();
+        let name = &policy.name;
+        assert_eq!(rows.orders, expected.orders, "{name}");
+        assert_eq!(rows.needs, expected.needs, "{name}");
+        assert_eq!(rows.pegs, expected.pegs, "{name}");
+        assert_eq!(rows.operations, expected.operations, "{name}");
+        assert_eq!(rows.bookings, expected.bookings, "{name}");
+        assert_eq!(rows.transfers, expected.transfers, "{name}");
+        assert_eq!(rows.messages, expected.messages, "{name}");
+        assert!(!rows.messages.is_empty(), "{name}");
+        seen.orders.extend(rows.orders);
+        seen.pegs.extend(rows.pegs);
+        seen.operations.extend(rows.operations);
+        seen.transfers.extend(rows.transfers);
+    }
+    Ok(seen)
+}
+
+fn has(rows: &[String], text: &str) -> bool {
+    rows.iter().any(|row| row.contains(text))
+}
+
+// Row 23 of the order.
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_23_the_first_plan_equals_the_runs_on_the_database(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "America/New_York").await?;
+    f.demand().await?;
+    let names = [
+        "operation",
+        "operation early",
+        "order",
+        "order early",
+        "capacity",
+        "capacity early",
+    ];
+    let mut settings = settings(20, &names);
+    for (index, policy) in settings.policies.iter_mut().enumerate() {
+        policy.max_days_early = if index % 2 == 0 { 0 } else { -1 };
+        if index / 2 == 1 {
+            policy.material_scope = MaterialScope::Order;
+        }
+        policy.plan_capacity = Some(index >= 4);
+        policy.capacity_buffer_days = Some(2);
+        if index == 5 {
+            policy.combine_days = Some(CombineDays::Days(9));
+        }
+    }
+    let seen = compare(&pool, settings).await?;
+    // The factory must have every case that the comparison is for.
+    for order_type in [OrderType::Purchase, OrderType::Work, OrderType::Transfer] {
+        assert!(has(&seen.orders, &format!(" {} ", code(&order_type))));
+    }
+    assert!(has(&seen.pegs, " order:") && has(&seen.pegs, " inventory "));
+    assert!(has(&seen.operations, "#2") && has(&seen.operations, " unscheduled "));
+    assert!(has(&seen.transfers, "#2") && has(&seen.transfers, " scheduled "));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_23_a_clock_change_moves_no_operation(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "America/New_York").await?;
+    f.demand().await?;
+    sqlx::raw_sql("DELETE FROM purchase_order_line; DELETE FROM purchase_order")
+        .execute(&pool)
+        .await?;
+    // The clock goes forward on March 8 and back on November 1. All sales are overdue.
+    for (year, month, date) in [(2026, 3, 4), (2026, 10, 28)] {
+        let mut settings = settings(20, &["base", "order"]);
+        settings.start_date = NaiveDate::from_ymd_opt(year, month, date).ok_or("date")?;
+        settings.policies[1].material_scope = MaterialScope::Order;
+        settings.policies[1].plan_capacity = Some(true);
+        let seen = compare(&pool, settings).await?;
+        assert!(has(&seen.transfers, " scheduled ") && has(&seen.operations, " scheduled "));
+    }
+    Ok(())
+}
+
+/// Keeps the inputs of one plan.
+#[derive(Default)]
+struct Snapshots {
+    mrp: RefCell<Option<PlanningSnapshot>>,
+    schedule: RefCell<Option<SchedulingSnapshot>>,
+}
+
+impl PlanWatch for &Snapshots {
+    fn stage(&self, _: NaiveDate, stage: Stage<'_>) {
+        match stage {
+            Stage::Mrp(input) => *self.mrp.borrow_mut() = Some(input.clone()),
+            Stage::Schedule(input) => *self.schedule.borrow_mut() = Some(input.clone()),
+            _ => {}
+        }
+    }
+}
+
+/// Replaces identifiers by names and removes zeros at the end of decimals.
+fn renamed(text: &str, names: &[(String, String)]) -> String {
+    let mut text = text.to_owned();
+    for (id, name) in names {
+        text = text.replace(id, name);
+    }
+    let digits = |letter: char| letter.is_ascii_digit() || letter == '.';
+    let mut result = String::new();
+    while let Some(start) = text.find(digits) {
+        let rest = &text[start..];
+        let end = rest.find(|letter| !digits(letter)).unwrap_or(rest.len());
+        let word = &rest[..end];
+        result.push_str(&text[..start]);
+        match word.split_once('.') {
+            Some((whole, _)) if !whole.is_empty() => {
+                result.push_str(word.trim_end_matches('0').trim_end_matches('.'));
+            }
+            _ => result.push_str(word),
+        }
+        text = rest[end..].to_owned();
+    }
+    result + &text
+}
+
+fn sorted<T: std::fmt::Debug>(rows: &[T], names: &[(String, String)]) -> Vec<String> {
+    let mut rows: Vec<_> = rows
+        .iter()
+        .map(|row| renamed(&format!("{row:?}"), names))
+        .collect();
+    rows.sort();
+    rows
+}
+
+// Row 24 of the order.
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "America/New_York").await?;
+    let purchase_line = f.demand().await?;
+    sqlx::query("UPDATE purchase_order_line SET promised_at = '2026-01-10T17:00Z'")
+        .execute(&pool)
+        .await?;
+    let mut settings = settings(20, &["base", "order"]);
+    settings.policies[1].material_scope = MaterialScope::Order;
+    for policy in &mut settings.policies {
+        policy.plan_capacity = Some(true);
+    }
+    let simulation = Simulation::prepare(&pool, settings).await?;
+    let data = start_data(&pool, &simulation).await?;
+
+    // On day 1, a job of five pumps has finished its first operation, and four motors left.
+    let inputs = &data.policies[0];
+    let key = |id: Uuid| mrp_core::ExtKey(id.to_string());
+    let source = |item: Uuid, site: Uuid| {
+        let sources = &inputs.snapshot.sources;
+        let mut sources = sources.iter();
+        let found = sources.find(|s| s.item_id == key(item) && s.site_location_id == key(site));
+        found.expect("a source").clone()
+    };
+    let node = |item: Uuid, site: Uuid| mrp_core::PoolNodeKey {
+        item_id: key(item),
+        site_location_id: key(site),
+        demand_pool_id: inputs.snapshot.common_pool_id.clone(),
+    };
+    let (west, east) = (f.west.site.id, f.east.site.id);
+    let pump = source(f.pump, west);
+    let mut job = fixture::lot(1, OrderType::Work, &node(f.pump, west), Decimal::new(45, 1));
+    job.item_source_id = pump.id.clone();
+    job.bom_revision_id = pump.bom_revision_id.clone();
+    job.start_qty = 5.into();
+    job.release_date = day(0);
+    job.receipt_date = day(4);
+    let zone = |date| data.factory.clock.day(date).map(|day| day.local.start_at);
+    job.due_at = Some(zone(day(4))?);
+    let mut trip = fixture::lot(2, OrderType::Transfer, &node(f.motor, west), 4);
+    trip.item_source_id = source(f.motor, west).id;
+    trip.receipt_date = day(3);
+    let mut needs = Vec::new();
+    // As in a conversion, the parts of the kit belong to the first operation.
+    for (rank, (operation, item, quantity)) in [
+        (0, f.shell, Decimal::new(51, 1)),
+        (0, f.bolt, 20.into()),
+        (1, f.motor, 5.into()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rank = u64::try_from(rank)? + 1;
+        needs.push(fixture::part(
+            &mut job,
+            rank,
+            operation,
+            &node(item, west),
+            quantity,
+        ));
+    }
+    job.lines[2].path = vec!["test-pump-test-site-A-10-next-2".into()];
+    job.operations = 2;
+    let sent = NeedKey::PlannedTransfer(trip.id, 0);
+    needs.push(fixture::need(sent, 4, &node(f.motor, east), 4));
+    // The factory needs a bit more stock for this job and this transfer.
+    let mut opening = inputs.opening.clone();
+    opening.stock.push((node(f.motor, east), 4.into()));
+    opening
+        .stock
+        .push((node(f.shell, west), Decimal::new(1, 1)));
+    let mut world = World::new(opening)?;
+    let (job_lot, trip_lot) = (job.id, trip.id);
+    world.apply_plan(NewPlan {
+        lots: vec![job, trip],
+        needs,
+        pegs: Vec::new(),
+    })?;
+    let hour = |hours: i64| SchedTime(hours * 3_600);
+    let station = |key: &str| {
+        let mut resources = data.factory.schedule.resources.iter();
+        let found = resources.find(|row| row.durable_key == key);
+        found.expect("a station").id.clone()
+    };
+    let machine = station("test-site/test-site-center");
+    let press = station("test-site/test-press");
+    let queued = |operation, from, to| QueuedOperation {
+        work: WorkRef::Planned(job_lot),
+        operation,
+        start_at: hour(from),
+        end_at: hour(to),
+    };
+    world.set_queues(
+        BTreeMap::from([
+            (machine.clone(), vec![queued(0, 6, 9)]),
+            (press, vec![queued(1, 30, 33)]),
+        ]),
+        Vec::new(),
+    );
+    let none = |_: &mrp_core::PoolNodeKey, _: Decimal| Ok(Decimal::ZERO);
+    let id = world.create_job(job_lot);
+    world.take_parts(id, 0, MaterialScope::Operation, none)?;
+    let run = fixture::run(Some(&machine.0), hour(6), hour(9));
+    world.start_operation(id, 0, run);
+    world.end_operation(id, 0);
+    let arrival = SchedTime(zone(day(3))?.0 + 10 * 3_600);
+    let trip = sched_core::Trip {
+        dispatch_at: hour(10),
+        arrival_at: arrival,
+    };
+    let transfer = world.dispatch(trip_lot, trip, none)?;
+    world.check();
+
+    // The same state in the database.
+    let west_f = &f.west;
+    let order = west_f.transfer_order("motors", east, 0, 3).await?;
+    let transfer_line = west_f.transfer_line(order, 1, f.motor, 4, 4, 0).await?;
+    sqlx::query("UPDATE transfer_order SET dispatch_at = $1, delivery_at = $2")
+        .bind(midnight(&pool, day(0)).await? + chrono::Duration::hours(10))
+        .bind(midnight(&pool, day(3)).await? + chrono::Duration::hours(10))
+        .execute(&pool)
+        .await?;
+    let start = midnight(&pool, day(0)).await?;
+    let number = format!("WO-{id}");
+    let work_order: Uuid = sqlx::query_scalar(
+        "INSERT INTO work_order (number, subsidiary_id, site_location_id, item_id, demand_pool_id,
+             uom_id, bom_id, bom_revision_id, quantity, start_qty, built_quantity,
+             planned_start_at, planned_end_at, required_completion_at, issued_at, type_id, status_id)
+         SELECT $1, l.subsidiary_id, l.id, $2, default_demand_pool_id(), $3, $4, $5, 4.5, 5, 0,
+                $6, $7, $7, $6, (SELECT id FROM work_order_type WHERE code = 'standard'),
+                (SELECT id FROM work_order_status WHERE code = 'open')
+         FROM location l WHERE l.id = $8 RETURNING id",
+    )
+    .bind(&number)
+    .bind(f.pump)
+    .bind(west_f.uom)
+    .bind(f.pump_bom.id)
+    .bind(f.pump_bom.revision)
+    .bind(start)
+    .bind(midnight(&pool, day(4)).await?)
+    .bind(west)
+    .fetch_one(&pool)
+    .await?;
+    // The number of an operation is its sort key, so it equals the one of the BOM.
+    let operations: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "INSERT INTO work_order_operation (work_order_id, line_number, number, work_center_id,
+             setup_time, run_rate, bom_operation_id, planned_start_at, type_id, status_id)
+         SELECT $1, o.line_number, o.number, o.work_center_id, o.setup_time, o.run_rate, o.id,
+                $3,
+                (SELECT id FROM work_order_operation_type WHERE code = 'standard'),
+                (SELECT id FROM work_order_operation_status
+                 WHERE code = CASE o.line_number WHEN 10 THEN 'closed' ELSE 'open' END)
+         FROM bom_operation o WHERE o.bom_revision_id = $2 ORDER BY o.line_number
+         RETURNING id, bom_operation_id",
+    )
+    .bind(work_order)
+    .bind(f.pump_bom.revision)
+    // As in a conversion, the operation has the need date of its parts. In the
+    // simulation, the second operation is scheduled for the next day.
+    .bind(start)
+    .fetch_all(&pool)
+    .await?;
+    let mut lines = Vec::new();
+    for (operation, line, item, quantity, consumed, bom_line) in [
+        (0, 1, f.shell, "5.1", "5.1", f.pump_lines[0]),
+        (0, 2, f.bolt, "20", "20", f.pump_lines[1]),
+        (1, 3, f.motor, "5", "0", f.pump_lines[2]),
+    ] {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO work_order_operation_line (work_order_operation_id, line_number, number,
+                 item_id, uom_id, expected_quantity, consumed_quantity, bom_operation_line_id,
+                 type_id, status_id, requirement_id)
+             VALUES ($1, $2, $3, $4, $5, $6::text::numeric, $7::text::numeric, $8,
+                     (SELECT id FROM work_order_operation_line_type WHERE code = 'input'),
+                     (SELECT id FROM work_order_operation_line_status WHERE code = 'open'),
+                     (SELECT id FROM operation_requirement WHERE code = 'material')) RETURNING id",
+        )
+        .bind(operations[operation].0)
+        .bind(line)
+        .bind(format!("{number}-{line}"))
+        .bind(item)
+        .bind(west_f.uom)
+        .bind(quantity)
+        .bind(consumed)
+        .bind(bom_line)
+        .fetch_one(&pool)
+        .await?;
+        lines.push(id);
+    }
+    // The shells are gone, and five bolts are left.
+    sqlx::raw_sql(
+        "DELETE FROM inventory WHERE id = 'test-shells';
+         UPDATE inventory SET quantity = 5 WHERE id = 'test-bolts'",
+    )
+    .execute(&pool)
+    .await?;
+
+    let purchase_order: Uuid =
+        sqlx::query_scalar("SELECT purchase_order_id FROM purchase_order_line WHERE id = $1")
+            .bind(purchase_line)
+            .fetch_one(&pool)
+            .await?;
+    let stored_names = [
+        (work_order.to_string(), "JOB".to_owned()),
+        (id.to_string(), "JOB".into()),
+        (lines[2].to_string(), "JOB/2".into()),
+        (purchase_line.to_string(), "PURCHASE".into()),
+        (purchase_order.to_string(), "PURCHASE".into()),
+        (transfer_line.to_string(), "TRANSFER".into()),
+        (order.to_string(), "TRANSFER".into()),
+        (operations[1].0.to_string(), operations[1].1.to_string()),
+    ];
+    let simulated_names = [
+        (id.to_string(), "JOB".to_owned()),
+        (transfer.to_string(), "TRANSFER".into()),
+        (PurchaseId(1).to_string(), "PURCHASE".into()),
+    ];
+
+    let today = day(1);
+    let now = zone(today)?;
+    let at = midnight(&pool, today).await?;
+    for policy in &data.settings.policies {
+        let watch = Snapshots::default();
+        let mut planner = PolicyPlanner::new(&data.factory, inputs, policy, &watch)?;
+        planner.plan_by_date(today, now, &world)?;
+        let mrp = watch.mrp.take().ok_or("no input of MRP")?;
+        let schedule = watch.schedule.take().ok_or("no input of the scheduler")?;
+
+        let options = mrp_options(policy, at);
+        let extracted = wamn_mrp::extract(&pool, &options.extract).await?.snapshot;
+        assert_eq!(mrp.snapshot_date, extracted.snapshot_date);
+        assert_eq!(mrp.calc_horizon_date, extracted.calc_horizon_date);
+        assert_eq!(mrp.retained_orders, extracted.retained_orders);
+        let [simulated, stored] = [
+            (&mrp, &simulated_names[..]),
+            (&extracted, &stored_names[..]),
+        ]
+        .map(|(data, names)| {
+            let capacity = data.capacity.as_ref().expect("capacity is on");
+            assert!(capacity.stored_operations.is_empty());
+            [
+                sorted(&data.supplies, names),
+                sorted(&data.demands, names),
+                sorted(&capacity.existing_orders, names),
+                sorted(&data.opening_stock, names),
+            ]
+        });
+        assert_eq!(simulated, stored);
+        assert_eq!(simulated[0].len(), 3);
+
+        let run = wamn_mrp::run(&pool, &options).await?.run_id;
+        let options = schedule_options(policy, at, run);
+        let mut stored = wamn_sched::extract(&pool, &options).await?.snapshot;
+        // Only a message about an overdue start uses this date.
+        for order in &mut stored.orders {
+            for step in &mut order.operations {
+                step.prior_planned_start_at = None;
+            }
+        }
+        let planned: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1 ORDER BY id",
+        )
+        .bind(run)
+        .fetch_all(&pool)
+        .await?;
+        let mut names = stored_names.to_vec();
+        // The scheduler sorts by keys, so the identifiers can differ.
+        let ids = planned.iter().zip(1..);
+        names.extend(ids.map(|(id, n)| (id.to_string(), format!("PLAN {n}"))));
+        let ids = 1..=planned.len();
+        let mut own = simulated_names.to_vec();
+        own.extend(ids.map(|n| {
+            (
+                format!("PlannedOrder(ExtKey(\"{n:012}\"))"),
+                format!("PlannedOrder(ExtKey(\"PLAN {n}\"))"),
+            )
+        }));
+        own.rotate_left(simulated_names.len());
+        assert!(schedule.precedence_edges.len() > 3);
+        for (simulated, stored) in [
+            (
+                sorted(&schedule.orders, &own),
+                sorted(&stored.orders, &names),
+            ),
+            (
+                sorted(&schedule.transfers, &own),
+                sorted(&stored.transfers, &names),
+            ),
+            (
+                sorted(&schedule.precedence_edges, &own),
+                sorted(&stored.precedence_edges, &names),
+            ),
+            (
+                sorted(&schedule.calendars, &own),
+                sorted(&stored.calendars, &names),
+            ),
+            (
+                sorted(&schedule.site_day_tables, &own),
+                sorted(&stored.site_day_tables, &names),
+            ),
+            (
+                sorted(&schedule.resources, &own),
+                sorted(&stored.resources, &names),
+            ),
+        ] {
+            assert_eq!(simulated.len(), stored.len());
+            for (simulated, stored) in simulated.iter().zip(&stored) {
+                assert_eq!(simulated, stored, "{}", policy.name);
+            }
+        }
+        assert_eq!(schedule.local_days, stored.local_days);
+    }
+    Ok(())
+}

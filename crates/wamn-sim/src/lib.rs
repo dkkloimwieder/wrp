@@ -5,14 +5,18 @@
 mod control;
 mod error;
 mod run;
+mod simulation;
+mod start;
 mod store;
 mod table;
 
 pub use control::{Counters, NewRun, RunHandle, admit, fail_lost_runs};
-pub use error::Error;
+pub use error::{Error, StartFault};
 pub use run::{Progress, execute};
 #[doc(inline)]
 pub use sim_core::settings::SettingFault;
+pub use simulation::{SimulatedRun, Simulation, simulate};
+pub use start::start_data;
 pub use store::{ListOptions, RunList, RunRecord, RunStatus, StoredRun, list_runs, read_run};
 pub use table::format_run;
 

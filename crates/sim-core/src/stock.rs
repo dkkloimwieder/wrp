@@ -22,6 +22,12 @@ pub(crate) fn subtract(a: Decimal, b: Decimal) -> Result<Decimal, SimError> {
     qty::checked_sub(a, b).map_err(|_| error::arithmetic_overflow("quantity or value"))
 }
 
+/// Multiplies two quantities. Digits after the 28th are rounded.
+pub(crate) fn multiply(a: Decimal, b: Decimal) -> Result<Decimal, SimError> {
+    a.checked_mul(b)
+        .ok_or_else(|| error::arithmetic_overflow("quantity or value"))
+}
+
 /// Where received goods come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Receipt {

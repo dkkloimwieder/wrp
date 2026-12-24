@@ -381,6 +381,28 @@ pub(crate) fn receipt_by(
     destination.sub_working_days(deadline, gr_days)
 }
 
+/// Counts the working days of a run that ends on the given date.
+///
+/// Propagation starts on the first working day and adds the run duration
+/// strictly after that day. This count uses the same starting point. An end
+/// before it gives zero.
+///
+/// # Errors
+///
+/// Returns a scheduling conflict if the calendar has no working day after the start.
+pub fn working_days(
+    calendar: &Calendar<'_>,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Result<u32, PlanError> {
+    let start = calendar.next_working_day(start)?;
+    let days = std::iter::successors(start.succ_opt(), NaiveDate::succ_opt)
+        .take_while(|date| *date <= end)
+        .filter(|date| calendar.is_working_day(*date))
+        .count();
+    u32::try_from(days).map_err(|_| error::horizon_out_of_range())
+}
+
 /// Returns usable stock availability after destination working days of processing.
 pub fn add_gr_days(
     destination: &Calendar<'_>,

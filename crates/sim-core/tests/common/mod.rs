@@ -1,46 +1,43 @@
-//! A small plant with a planner of its own, for tests of the main loop.
-//!
-//! The planner calls the real MRP and the real scheduler. It gives them the
-//! state of the factory in the simplest correct form. The planner input for
-//! data from the database is another part of the crate.
+//! A small plant with the planner of a simulation, for tests of the main loop.
 
 #![expect(dead_code, reason = "each test file uses another part of the plant")]
 #![expect(clippy::unwrap_used, reason = "a failed step stops the test")]
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
-use chrono::{Days, NaiveDate};
+use chrono::NaiveDate;
+use cost_core::{CostInput, Rate, RawOperation, standard_costs};
 use mrp_core::fixture::SnapshotBuilder;
-use mrp_core::schedule::add_gr_days;
 use mrp_core::{
-    Calendar, DemandOccurrence, DemandRef, EnabledSupply, ExtKey, NodeKey, OpeningStock, OrderType,
-    PlannedOrderId, PlanningSnapshot, PoolNodeKey, SupplyOccurrence, SupplyRef, SupplyType,
-    plan_compact,
+    DemandOccurrence, ExtKey, NodeKey, PlannedOrderId, PlanningSnapshot, PoolNodeKey, SourceType,
 };
 use rust_decimal::Decimal;
-use sched_core::keys::{PlannedKey, number_duplicates, planned_key, quantity_text};
-use sched_core::material::{
-    Consumer, MaterialContext, MaterialRow, MaterialScope, Supply, add_edges, resolve,
-};
+use sched_core::material::MaterialScope;
 use sched_core::{
-    CapacityMode, Direction, EdgeLag, LocalDay, MaterialConstraintMode, MaterialStatus, OrderRef,
-    PreExpandedCalendar, PriorityPolicy, Resource, ResourceSelector, ResourceType, RunDuration,
-    SchedOperation, SchedOrder, SchedTime, SchedTransfer, ScheduleConfig, SchedulingSnapshot,
-    SiteDayTable, SiteWorkingDay, StaticSchedule, TimeInterval, TransferRef, Trip, ready_after,
-    schedule, verify_schedule,
+    LocalDay, PreExpandedCalendar, Resource, ResourceSelector, ResourceType, RunDuration,
+    SchedOperation, SchedTime, SchedulingSnapshot, SiteDayTable, SiteWorkingDay, StaticSchedule,
+    TimeInterval, Trip,
 };
 use sim_core::SimError;
-use sim_core::assign::{NewPlan, RouteLine, Routes, read_plan};
-use sim_core::calendar::{ClockDay, Horizon, SimClock};
+use sim_core::assign::{NewPlan, RouteLine, Routes};
+use sim_core::basis::{CostBasis, Period, StationCalendar};
+use sim_core::calendar::{ClockDay, SimClock};
 use sim_core::engine::{
     Factory, Names, NoObserver, Observer, Planner, RandomEvents, TrialPlan, simulate,
 };
 use sim_core::fixture::{DAY_S, date};
-use sim_core::ids::{JobId, PegSupply, PurchaseId, SaleId, SupplyKey, TransferId, WorkRef};
+use sim_core::ids::{JobId, PurchaseId, SaleId, SupplyKey, TransferId};
+use sim_core::input::{FactoryData, PlanningInputs, StartData};
+use sim_core::planner::{PlanWatch, PolicyPlanner, Stage};
+use sim_core::settings::{Policy, RunSettings};
 use sim_core::stations::Schedule;
 use sim_core::world::{
     Job, JobLine, Opening, OperationRun, OperationStatus, ProcessingLot, Purchase, Transfer, World,
 };
+
+pub mod random_plant;
 
 pub const HOUR: i64 = 3_600;
 
@@ -193,7 +190,7 @@ impl PlantBuilder {
             let row = RouteLine {
                 bom_revision_id: revision.clone(),
                 operation: *operation,
-                durable_key: format!("{}/{}", node.item_id.0, part.item_id.0).into(),
+                durable_key: format!("{}/{}", revision.0, part.item_id.0).into(),
             };
             self.lines.insert(line, row);
         }
@@ -347,54 +344,211 @@ impl Plant {
         )
     }
 
-    /// Runs the plant with its own planner and keeps all plans and events.
+    /// Returns the inputs of the planner for these options.
+    pub fn prepare(&self, options: &Options<'_>) -> Prepared {
+        let mut snapshot = self.catalog.clone();
+        let sales = self.opening.sales.iter().map(|row| DemandOccurrence {
+            durable_key: row.durable_key.clone(),
+            demand: row.demand.clone(),
+            node: row.node.clone(),
+            need_date: row.need_date,
+            quantity: row.quantity,
+            fulfilled_qty: row.fulfilled_qty,
+            priority: row.priority,
+            enables_supply: None,
+            parent: None,
+            bom_operation_line_id: None,
+        });
+        let days = options.days;
+        let horizons = (0..days).map(|day| (date(day), date(day + CALC_DAYS)));
+        Prepared {
+            inputs: PlanningInputs {
+                sales: sales.collect(),
+                forecasts: std::mem::take(&mut snapshot.demands),
+                snapshot,
+                undated: BTreeSet::new(),
+                horizons: horizons.collect(),
+                vendor_calendars: BTreeMap::new(),
+                opening: self.opening.clone(),
+            },
+            factory: FactoryData {
+                clock: self.clock.clone(),
+                schedule: self.schedule.clone(),
+                routes: self.routes.clone(),
+                processing_days: self.processing_days.clone(),
+                names: self.names.clone(),
+                pools: BTreeMap::from([(ExtKey("common".into()), "COMMON".into())]),
+            },
+            policy: Policy {
+                display_horizon_days: DISPLAY_DAYS,
+                replan_days: options.replan_days,
+                material_scope: options.scope,
+                max_days_early: options.max_days_early,
+                ..Policy::new("base")
+            },
+        }
+    }
+
+    /// Runs the plant with the planner of a simulation and keeps all plans and events.
     pub fn run(&self, options: &Options<'_>) -> Run {
-        let mut planner = SmallPlanner::new(self, *options);
+        self.run_prepared(&self.prepare(options), options)
+    }
+
+    /// Runs the plant with changed inputs of the planner.
+    pub fn run_prepared(&self, prepared: &Prepared, options: &Options<'_>) -> Run {
+        let inputs = Inputs::default();
+        let mut planner = Keeper {
+            planner: prepared.planner(&inputs),
+            inputs: &inputs,
+            plans: Vec::new(),
+        };
         let mut log = Log::default();
         let world = self.run_with(options, &mut planner, &mut log).unwrap();
         world.check();
-        Run {
-            world,
-            plans: planner.plans,
-            log,
+        let plans = planner.plans;
+        Run { world, plans, log }
+    }
+}
+
+impl Plant {
+    /// Invented costs for every source, operation and station.
+    pub fn costs(&self, settings: &RunSettings) -> CostBasis {
+        let mut input = CostInput::default();
+        for policy in &self.catalog.policies {
+            input.unit_costs.insert(policy.item_id.clone(), units(3));
+        }
+        let rate = Rate {
+            labor: Some(units(30)),
+            overhead: Some(Decimal::new(475, 1)),
+        };
+        for calendar in &self.schedule.calendars {
+            let work_center_id = ExtKey(calendar.calendar_id.0.clone());
+            input.rates.insert(work_center_id, rate);
+        }
+        let makes = self.catalog.sources.iter();
+        for source in makes.filter(|s| s.source_type == SourceType::Make) {
+            input.standard_lots.insert(source.id.clone(), units(7));
+        }
+        self.costs_from(settings, input)
+    }
+
+    /// Costs from these prices, rates and standard lots. Each station is a work center.
+    pub fn costs_from(&self, settings: &RunSettings, mut input: CostInput) -> CostBasis {
+        let calendars = self.schedule.calendars.iter();
+        let stations: Vec<_> = calendars
+            .map(|calendar| StationCalendar {
+                station: calendar.calendar_id.clone(),
+                work_center_id: ExtKey(calendar.calendar_id.0.clone()),
+                open: calendar.intervals.clone(),
+            })
+            .collect();
+        for (revision, route) in &self.schedule.operations {
+            let rows = route.iter().map(|step| RawOperation {
+                id: ExtKey(format!("{} {}", revision.0, step.line_number)),
+                number: step.line_number.to_string(),
+                work_center_id: match &step.requirements[0].selector {
+                    ResourceSelector::Specific(id) => ExtKey(id.0.clone()),
+                    ResourceSelector::Group { .. } => stations[0].work_center_id.clone(),
+                },
+                setup_s: Some(step.base_setup_s.into()),
+                run_rate: Some(match step.run_duration {
+                    RunDuration::RatePerHour(rate) => rate,
+                    RunDuration::FixedSeconds(_) => units(1_000),
+                }),
+            });
+            input
+                .operations
+                .insert(ExtKey(revision.0.clone()), rows.collect());
+        }
+        let costs = standard_costs(&self.catalog, &input).unwrap();
+        let period = Period::new(&self.clock, settings).unwrap();
+        CostBasis::new(&self.catalog, &input.unit_costs, &costs, &stations, period).unwrap()
+    }
+
+    /// Start data of a complete run in which every policy has the same inputs.
+    pub fn start(&self, mut settings: RunSettings, basis: CostBasis) -> StartData {
+        for policy in &mut settings.policies {
+            policy.display_horizon_days = DISPLAY_DAYS;
+        }
+        let days = u32::try_from(settings.simulated_days()).unwrap();
+        let mut prepared = self.prepare(&Options {
+            days,
+            ..Options::default()
+        });
+        let resources = self.schedule.resources.iter();
+        prepared.inputs.opening.stations = resources.map(|row| row.id.clone()).collect();
+        let inputs = Arc::new(prepared.inputs);
+        StartData {
+            policies: settings.policies.iter().map(|_| inputs.clone()).collect(),
+            settings,
+            factory: prepared.factory,
+            basis,
+            warnings: Vec::new(),
         }
     }
+}
 
-    fn days_of(&self, site: &ExtKey) -> &[SiteWorkingDay] {
-        let table = |table: &&SiteDayTable| table.id.0 == site.0;
-        let found = self.schedule.site_day_tables.iter().find(table);
-        &found.unwrap().working_days
+/// Calendar days of each plan and of its calculation horizon.
+const DISPLAY_DAYS: u32 = 30;
+const CALC_DAYS: u32 = 40;
+
+/// What one policy needs for its planner.
+pub struct Prepared {
+    pub factory: FactoryData,
+    pub inputs: PlanningInputs,
+    pub policy: Policy,
+}
+
+impl Prepared {
+    pub fn planner<W: PlanWatch>(&self, watch: W) -> PolicyPlanner<'_, W> {
+        PolicyPlanner::new(&self.factory, &self.inputs, &self.policy, watch).unwrap()
     }
+}
 
-    fn lag(&self, node: &PoolNodeKey) -> EdgeLag {
-        let days = self.processing_days.get(&item_site(node));
-        EdgeLag::WorkingDays {
-            site_day_table_id: sched_key(&node.site_location_id),
-            days: days.copied().unwrap_or(0),
+/// Keeps the inputs of the last plan.
+#[derive(Default)]
+struct Inputs {
+    mrp: RefCell<Option<PlanningSnapshot>>,
+    schedule: RefCell<Option<SchedulingSnapshot>>,
+}
+
+impl PlanWatch for &Inputs {
+    fn stage(&self, _: NaiveDate, stage: Stage<'_>) {
+        match stage {
+            Stage::Mrp(input) => *self.mrp.borrow_mut() = Some(input.clone()),
+            Stage::Schedule(input) => *self.schedule.borrow_mut() = Some(input.clone()),
+            _ => {}
         }
     }
+}
 
-    /// Time at which made or transferred goods are usable, at most the end of the clock.
-    pub fn usable_after(&self, node: &PoolNodeKey, finish: SchedTime) -> SchedTime {
-        let days = self.days_of(&node.site_location_id);
-        let end_at = self.clock.end_at();
-        ready_after(finish, &self.lag(node), days, end_at).unwrap_or(end_at)
+/// The planner of a simulation that keeps every plan.
+struct Keeper<'a> {
+    planner: PolicyPlanner<'a, &'a Inputs>,
+    inputs: &'a Inputs,
+    plans: Vec<Planned>,
+}
+
+impl Planner for Keeper<'_> {
+    fn plan(
+        &mut self,
+        date: NaiveDate,
+        now: SchedTime,
+        world: &World,
+    ) -> Result<(NewPlan, Schedule), SimError> {
+        let (plan, schedule) = self.planner.plan(date, now, world)?;
+        self.plans.push(Planned {
+            at: now,
+            input: self.inputs.mrp.take().unwrap(),
+            sched_input: self.inputs.schedule.take().unwrap(),
+            plan: plan.clone(),
+            schedule: schedule.clone(),
+        });
+        Ok((plan, schedule))
     }
 
-    /// Date of a time, or the first date after the clock.
-    fn date_at(&self, at: SchedTime) -> NaiveDate {
-        let days = u64::try_from(self.clock.days().len()).unwrap();
-        let after = self.clock.start_date() + Days::new(days);
-        self.clock.date_at(at).unwrap_or(after)
-    }
-
-    fn available(&self, node: &PoolNodeKey, receipt: NaiveDate) -> NaiveDate {
-        let site = |row: &&mrp_core::SiteDef| row.site_location_id == node.site_location_id;
-        let calendar = &self.catalog.sites.iter().find(site).unwrap().calendar_id;
-        let calendar = self.catalog.calendars.iter().find(|c| c.id == *calendar);
-        let days = self.processing_days.get(&item_site(node));
-        let calendar = Calendar::new(calendar.unwrap());
-        add_gr_days(&calendar, receipt, days.copied().unwrap_or(0)).unwrap()
+    fn part_use(&self, job: &Job, line: &JobLine) -> Result<(Decimal, Decimal), SimError> {
+        self.planner.part_use(job, line)
     }
 }
 
@@ -412,588 +566,6 @@ impl Planned {
     pub fn ordered(&self, node: &PoolNodeKey) -> Decimal {
         let lots = self.plan.lots.iter().filter(|lot| *lot.node == *node);
         lots.map(|lot| lot.quantity).sum()
-    }
-}
-
-/// Plans with the real MRP and the real scheduler.
-pub struct SmallPlanner<'a> {
-    plant: &'a Plant,
-    options: Options<'a>,
-    pub plans: Vec<Planned>,
-}
-
-fn supply_row(
-    supply_type: SupplyType,
-    id: ExtKey,
-    durable_key: String,
-    node: &PoolNodeKey,
-    quantity: Decimal,
-    receipt: NaiveDate,
-    available: NaiveDate,
-) -> SupplyOccurrence {
-    SupplyOccurrence {
-        durable_key,
-        supply_type,
-        id,
-        node: node.clone(),
-        remaining_qty: quantity,
-        received_qty: Decimal::ZERO,
-        withheld_qty: Decimal::ZERO,
-        start_qty: None,
-        started: false,
-        fixed_receipt_date: Some(receipt),
-        revised_eta_date: None,
-        available_date: Some(available),
-        start_date: None,
-        remaining_run_days: None,
-        gr_processing_days: 0,
-        firm_planned_order_type: None,
-        src_site_location_id: None,
-        item_source_id: None,
-        vendor_id: Some(ExtKey("vendor".into())),
-        bom_id: None,
-        vendor_calendar_id: None,
-    }
-}
-
-// The operation that runs or comes next, and whether it runs.
-fn progress(job: &Job) -> (usize, Option<&OperationRun>) {
-    let open =
-        |row: &sim_core::world::JobOperation| !matches!(row.status, OperationStatus::Done(_));
-    let next = job.operations.iter().position(open).unwrap();
-    match &job.operations[next].status {
-        OperationStatus::Running(run) => (next, Some(run)),
-        _ => (next, None),
-    }
-}
-
-impl<'a> SmallPlanner<'a> {
-    pub fn new(plant: &'a Plant, options: Options<'a>) -> Self {
-        Self {
-            plant,
-            options,
-            plans: Vec::new(),
-        }
-    }
-
-    fn route(&self, revision: &ExtKey) -> &'a [SchedOperation] {
-        &self.plant.schedule.operations[&sched_key(revision)]
-    }
-
-    /// The dates and units that MRP knows today.
-    fn mrp_input(&self, today: NaiveDate, world: &World) -> PlanningSnapshot {
-        let plant = self.plant;
-        let mut input = plant.catalog.clone();
-        input.snapshot_date = today;
-        input.display_horizon_date = today + Days::new(30);
-        input.calc_horizon_date = today + Days::new(40);
-        let last = input.calc_horizon_date;
-        for (node, balance) in world.stock().iter() {
-            input.opening_stock.push(OpeningStock {
-                node: node.clone(),
-                free_qty: balance.usable(),
-                expiring: BTreeMap::new(),
-                hard_inventory: BTreeMap::new(),
-            });
-        }
-        for (id, row) in world.purchases() {
-            input.supplies.push(supply_row(
-                SupplyType::PurchaseOrderLine,
-                id.key(),
-                id.durable_key(),
-                &row.node,
-                row.quantity,
-                row.promised_date,
-                plant.available(&row.node, row.promised_date),
-            ));
-        }
-        for (id, row) in world.transfers() {
-            let arrival = plant.date_at(row.promised_arrival_at);
-            let usable = plant.usable_after(&row.node, row.promised_arrival_at);
-            let mut supply = supply_row(
-                SupplyType::TransferInTransit,
-                id.key(),
-                id.durable_key(),
-                &row.node,
-                row.quantity,
-                arrival,
-                plant.date_at(usable),
-            );
-            supply.src_site_location_id = Some(row.origin_site_location_id.clone());
-            input.supplies.push(supply);
-        }
-        for (key, row) in world.processing() {
-            let usable = plant.clock.date_at(row.usable_at).unwrap();
-            let SupplyRef::External { supply_type, id } = SupplyRef::from(*key) else {
-                unreachable!("goods in processing belong to a real order")
-            };
-            let mut supply = supply_row(
-                supply_type,
-                id.clone(),
-                format!("order:{}", id.0),
-                &row.node,
-                row.quantity,
-                usable,
-                usable,
-            );
-            if supply_type == SupplyType::WorkOrder {
-                supply.start_date = Some(today);
-                supply.remaining_run_days = Some(0);
-            }
-            if supply_type == SupplyType::TransferInTransit {
-                supply.src_site_location_id = Some(row.node.site_location_id.clone());
-            }
-            input.supplies.push(supply);
-        }
-        for (id, job) in world.jobs() {
-            // A job that is late must not look like a job that never comes.
-            let receipt = job.receipt_date.max(today);
-            let mut supply = supply_row(
-                SupplyType::WorkOrder,
-                id.key(),
-                id.durable_key(),
-                &job.node,
-                job.quantity,
-                receipt,
-                plant.available(&job.node, receipt),
-            );
-            supply.start_qty = Some(job.start_qty).filter(|start| *start != job.quantity);
-            supply.start_date = Some(today);
-            supply.remaining_run_days = Some(0);
-            input.supplies.push(supply);
-            for (index, line) in job.lines.iter().enumerate().filter(|(_, line)| !line.taken) {
-                let start = job.operations[line.operation].scheduled_start_at;
-                let need = start.map(|at| plant.clock.date_at(at).unwrap());
-                input.demands.push(DemandOccurrence {
-                    durable_key: id.line_durable_key(10, index),
-                    demand: DemandRef::WorkOrderOperationLine(id.line_key(index)),
-                    node: PoolNodeKey::clone(&line.node),
-                    need_date: need.unwrap_or(today).max(today),
-                    quantity: line.needed,
-                    fulfilled_qty: Decimal::ZERO,
-                    priority: 0,
-                    enables_supply: Some(EnabledSupply::WorkOrder(id.key())),
-                    parent: None,
-                    bom_operation_line_id: None,
-                });
-            }
-        }
-        for sale in world.sales() {
-            let row = &sale.order;
-            // A shipped sale still uses up its forecast.
-            let (open, shipped) = match sale.shipped_at {
-                Some(_) => (Decimal::ZERO, row.quantity),
-                None => (row.quantity, Decimal::ZERO),
-            };
-            if row.need_date <= last {
-                input.demands.push(DemandOccurrence {
-                    durable_key: row.durable_key.clone(),
-                    demand: row.demand.clone(),
-                    node: row.node.clone(),
-                    need_date: row.need_date,
-                    quantity: open,
-                    fulfilled_qty: row.fulfilled_qty + shipped,
-                    priority: row.priority,
-                    enables_supply: None,
-                    parent: None,
-                    bom_operation_line_id: None,
-                });
-            }
-        }
-        input
-    }
-
-    /// Orders of the scheduler: open jobs first, then planned lots.
-    fn orders(&self, world: &World, horizon: Horizon, plan: &NewPlan) -> Vec<SchedOrder> {
-        let relative = |at| horizon.relative(at).unwrap();
-        let mut orders = Vec::new();
-        for (id, job) in world.jobs() {
-            let (next, running) = progress(job);
-            let first = if running.is_some() { next + 1 } else { next };
-            let route = self.route(&job.bom_revision_id);
-            if first == route.len() {
-                continue;
-            }
-            let end = first
-                .checked_sub(1)
-                .map(|before| match &job.operations[before].status {
-                    OperationStatus::Running(run) | OperationStatus::Done(run) => {
-                        let step = &route[before];
-                        let lag = step.move_s + step.wait_s + route[first].queue_s;
-                        SchedTime(run.end_at.0.checked_add_unsigned(lag).unwrap())
-                    }
-                    OperationStatus::Waiting => unreachable!("operations run in order"),
-                });
-            orders.push(self.order(
-                WorkRef::Job(*id),
-                id.work_key(),
-                &job.node,
-                job.start_qty,
-                end.filter(|at| *at > horizon.now()).map(relative),
-                relative(job.due_at),
-                &route[first..],
-            ));
-        }
-        for (lot, key) in planned(plan, OrderType::Work, None) {
-            let earliest = u64::try_from(self.options.max_days_early).ok().map(|days| {
-                let start = self.plant.clock.start_date();
-                let date = (lot.release_date - Days::new(days)).max(start);
-                relative(self.plant.midnight(date))
-            });
-            orders.push(self.order(
-                WorkRef::Planned(lot.id),
-                key,
-                &lot.node,
-                lot.start_qty,
-                earliest,
-                relative(lot.due_at.unwrap()),
-                self.route(lot.bom_revision_id.as_ref().unwrap()),
-            ));
-        }
-        orders
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "one argument for each field")]
-    fn order(
-        &self,
-        work: WorkRef,
-        durable_key: String,
-        node: &PoolNodeKey,
-        quantity: Decimal,
-        earliest_start_at: Option<SchedTime>,
-        due_at: SchedTime,
-        route: &[SchedOperation],
-    ) -> SchedOrder {
-        let mut operations = route.to_vec();
-        for step in &mut operations {
-            step.remaining_qty = quantity;
-        }
-        SchedOrder {
-            order_ref: work.order_ref(),
-            durable_key,
-            site_location_id: sched_key(&node.site_location_id),
-            item_id: sched_key(&node.item_id),
-            quantity,
-            priority: 0,
-            earliest_start_at,
-            due_at,
-            operations,
-        }
-    }
-
-    fn sched_input(
-        &self,
-        world: &World,
-        horizon: Horizon,
-        plan: &NewPlan,
-        rows: Vec<MaterialRow>,
-    ) -> SchedulingSnapshot {
-        let plant = self.plant;
-        let relative = |at| horizon.relative(at).unwrap();
-        let mut calendars = Vec::new();
-        let mut resources = plant.schedule.resources.clone();
-        for resource in &mut resources {
-            let station = &world.stations()[&resource.id];
-            let end = station.running.map(|(id, _)| {
-                let (_, run) = progress(&world.jobs()[&id]);
-                run.unwrap().end_at
-            });
-            let calendar = plant
-                .schedule
-                .calendars
-                .iter()
-                .find(|row| row.calendar_id == resource.calendar_id);
-            let closed = end.max(station.down_until);
-            let mut calendar = horizon.calendar(calendar.unwrap(), closed).unwrap();
-            calendar.calendar_id = resource.id.clone();
-            resource.calendar_id = resource.id.clone();
-            calendars.push(calendar);
-        }
-        let source = |id: &ExtKey| {
-            let sources = &plant.catalog.sources;
-            sources.iter().find(|source| source.id == *id).unwrap()
-        };
-        let transfers: Vec<_> = planned(plan, OrderType::Transfer, Some(&plant.catalog))
-            .into_iter()
-            .map(|(lot, durable_key)| SchedTransfer {
-                transfer_ref: transfer_ref(lot.id),
-                durable_key,
-                item_id: sched_key(&lot.node.item_id),
-                quantity: lot.quantity,
-                src_site_location_id: sched_key(
-                    source(&lot.item_source_id)
-                        .src_site_location_id
-                        .as_ref()
-                        .unwrap(),
-                ),
-                dst_site_location_id: sched_key(&lot.node.site_location_id),
-                planned_dispatch_at: Some(relative(plant.midnight(lot.release_date))),
-                transit_days: source(&lot.item_source_id).lead_time_days,
-                due_at: relative(plant.midnight(lot.receipt_date)),
-                material_status: MaterialStatus::NotRequired,
-            })
-            .collect();
-        let days = |table| horizon.site_days(table).unwrap();
-        let mut snapshot = SchedulingSnapshot {
-            config: ScheduleConfig {
-                capacity_mode: CapacityMode::Finite,
-                direction: Direction::Forward,
-                material_mode: MaterialConstraintMode::On,
-                priority_policy: PriorityPolicy::DueDate,
-                horizon_end_at: relative(horizon.end_at()),
-            },
-            calendars,
-            site_day_tables: plant.schedule.site_day_tables.iter().map(days).collect(),
-            load_buckets: Vec::new(),
-            capabilities: Vec::new(),
-            resources,
-            resource_groups: Vec::new(),
-            capability_windows: Vec::new(),
-            setup_matrix: Vec::new(),
-            initial_setup_families: BTreeMap::new(),
-            orders: self.orders(world, horizon, plan),
-            precedence_edges: Vec::new(),
-            local_days: if transfers.is_empty() {
-                Vec::new()
-            } else {
-                horizon.local_days(&plant.clock).unwrap()
-            },
-            transfers,
-        };
-        let started: BTreeSet<_> = world
-            .jobs()
-            .iter()
-            .filter(|(_, job)| job.operations[0].status != OperationStatus::Waiting)
-            .map(|(id, _)| WorkRef::Job(*id).order_ref())
-            .collect();
-        let context = MaterialContext {
-            scope: self.options.scope,
-            started: &started,
-            ejected: &BTreeMap::new(),
-        };
-        let links = resolve(&mut snapshot, rows, &context);
-        assert!(links.issues.is_empty(), "{:?}", links.issues);
-        let nodes: BTreeMap<_, _> = plan.lots.iter().map(|lot| (lot.id, &lot.node)).collect();
-        add_edges(&mut snapshot, links.edges, |supplier| {
-            let node = match supplier {
-                sched_core::NodeKey::Operation(key) => {
-                    match WorkRef::from_order_ref(&key.order_ref).unwrap() {
-                        WorkRef::Job(id) => &world.jobs()[&id].node,
-                        WorkRef::Planned(id) => nodes[&id],
-                    }
-                }
-                sched_core::NodeKey::Transfer(id) => {
-                    let lot = |lot: &&sim_core::assign::PlannedLot| transfer_ref(lot.id) == *id;
-                    &plan.lots.iter().find(lot).unwrap().node
-                }
-            };
-            plant.lag(node)
-        });
-        snapshot
-    }
-
-    /// One row for each peg, with the exact times that the factory knows.
-    fn material_rows(
-        &self,
-        world: &World,
-        horizon: Horizon,
-        result: &mrp_core::CompactPlanningResult<'_>,
-        plan: &NewPlan,
-    ) -> Vec<MaterialRow> {
-        let plant = self.plant;
-        let types: BTreeMap<_, _> = plan.lots.iter().map(|l| (l.id, l.order_type)).collect();
-        let mut pegs = BTreeMap::<_, Vec<_>>::new();
-        for peg in result.peggings() {
-            pegs.entry(peg.requirement_id).or_default().push(peg);
-        }
-        let parents: BTreeSet<_> = result
-            .requirements()
-            .filter_map(|row| row.parent_requirement_id)
-            .collect();
-        let mut rows = Vec::new();
-        for need in result.requirements() {
-            if parents.contains(&need.id) {
-                continue;
-            }
-            let consumer = match &*need.demand {
-                DemandRef::PlannedWorkOrder(id) => {
-                    let lot = plan.lots.iter().find(|lot| lot.id == *id).unwrap();
-                    let route = self.route(lot.bom_revision_id.as_ref().unwrap());
-                    let line = lot.lines.iter().find(|line| line.requirement == need.id);
-                    let step = &route[line.unwrap().operation];
-                    Consumer::Order(WorkRef::Planned(*id).order_ref(), Some(step.op_id.clone()))
-                }
-                DemandRef::WorkOrderOperationLine(key) => {
-                    let (id, line) = JobId::from_line_key(key).unwrap();
-                    let job = &world.jobs()[&id];
-                    let step = &self.route(&job.bom_revision_id)[job.lines[line].operation];
-                    Consumer::Order(WorkRef::Job(id).order_ref(), Some(step.op_id.clone()))
-                }
-                DemandRef::PlannedTransferOrder(id) => Consumer::Transfer(transfer_ref(*id)),
-                _ => continue,
-            };
-            let mut row = MaterialRow {
-                consumer,
-                line: String::new(),
-                part: None,
-                growth: None,
-                lot: None,
-                lot_operation: None,
-                has_unassigned: Some(false),
-                supply: Supply::External,
-                uncertain: false,
-                ready_at: None,
-            };
-            let pegs = pegs.remove(&need.id).unwrap_or_default();
-            let pegged: Decimal = pegs.iter().map(|peg| peg.pegged_qty).sum();
-            row.has_unassigned = Some(need.required_qty > pegged);
-            if pegs.is_empty() {
-                rows.push(row);
-                continue;
-            }
-            for peg in pegs {
-                let mut row = row.clone();
-                row.uncertain = peg.supply_uncertain;
-                let at_cutoff = peg.effective_avail_date.map(|date| {
-                    let site = &need.node.site_location_id;
-                    plant.clock.cutoff(site, date).unwrap()
-                });
-                let mut exact = at_cutoff;
-                match PegSupply::from_ref(&peg.supply).unwrap() {
-                    PegSupply::Stock => row.supply = Supply::Inventory,
-                    PegSupply::Order(key) => {
-                        if let Some(lot) = world.processing().get(&key) {
-                            exact = Some(lot.usable_at);
-                        } else {
-                            match key {
-                                SupplyKey::Planned(id) => match types[&id] {
-                                    OrderType::Purchase => {}
-                                    OrderType::Work => {
-                                        let order = WorkRef::Planned(id).order_ref();
-                                        row.supply = Supply::Order(order);
-                                    }
-                                    OrderType::Transfer => {
-                                        row.supply = Supply::Transfer(transfer_ref(id));
-                                    }
-                                },
-                                SupplyKey::Purchase(_) => {}
-                                SupplyKey::Job(id) => {
-                                    let job = &world.jobs()[&id];
-                                    let (next, running) = progress(job);
-                                    if next + 1 == job.operations.len()
-                                        && let Some(run) = running
-                                    {
-                                        let end = run.end_at;
-                                        exact = Some(plant.usable_after(&job.node, end));
-                                    } else {
-                                        row.supply = Supply::Order(WorkRef::Job(id).order_ref());
-                                    }
-                                }
-                                SupplyKey::Transfer(id) => {
-                                    let transfer = &world.transfers()[&id];
-                                    let arrival = transfer.promised_arrival_at;
-                                    exact = Some(plant.usable_after(&transfer.node, arrival));
-                                }
-                            }
-                        }
-                    }
-                }
-                row.ready_at = exact.map(|at| horizon.relative(at).unwrap());
-                rows.push(row);
-            }
-        }
-        rows
-    }
-}
-
-fn transfer_ref(id: PlannedOrderId) -> TransferRef {
-    match WorkRef::Planned(id).order_ref() {
-        OrderRef::PlannedOrder(key) => TransferRef::PlannedOrder(key),
-        other => unreachable!("{other:?} is not planned"),
-    }
-}
-
-/// Planned orders of one type with their keys, in the order of the plan.
-fn planned<'p>(
-    plan: &'p NewPlan,
-    order_type: OrderType,
-    origins: Option<&PlanningSnapshot>,
-) -> Vec<(&'p sim_core::assign::PlannedLot, String)> {
-    let mut lots: Vec<_> = plan
-        .lots
-        .iter()
-        .filter(|lot| lot.order_type == order_type)
-        .collect();
-    lots.sort_by_key(|lot| lot.id);
-    let keys = lots.iter().map(|lot| {
-        let origin = origins.and_then(|catalog| {
-            let source = catalog.sources.iter().find(|s| s.id == lot.item_source_id);
-            source.unwrap().src_site_location_id.as_ref()
-        });
-        let key = planned_key(&PlannedKey {
-            firm: false,
-            item: &lot.node.item_id.0,
-            origin: origin.map(|site| site.0.as_str()),
-            site: &lot.node.site_location_id.0,
-            pool: &lot.node.demand_pool_id.0,
-            release_date: &lot.release_date.to_string(),
-            receipt_date: &lot.receipt_date.to_string(),
-            quantity: &quantity_text(lot.quantity),
-        });
-        (lot.id, key)
-    });
-    let keys = number_duplicates(keys);
-    lots.into_iter().zip(keys).collect()
-}
-
-impl Planner for SmallPlanner<'_> {
-    fn plan(
-        &mut self,
-        date: NaiveDate,
-        now: SchedTime,
-        world: &World,
-    ) -> Result<(NewPlan, Schedule), SimError> {
-        let plant = self.plant;
-        let input = self.mrp_input(date, world);
-        let result = plan_compact(&input)?;
-        let plan = read_plan(&result, world, &plant.routes, |order| {
-            Ok(plant.midnight(order.receipt_date))
-        })?;
-        let horizon = Horizon::new(now, 30 * 86_400)?;
-        let rows = self.material_rows(world, horizon, &result, &plan);
-        let sched_input = self.sched_input(world, horizon, &plan, rows);
-        let answer = schedule(&sched_input)?;
-        verify_schedule(&sched_input, &answer)?;
-        let schedule = Schedule::read(
-            &sched_input,
-            &answer,
-            horizon,
-            &plan,
-            world,
-            &plant.schedule.operations,
-        )?;
-        drop(result);
-        self.plans.push(Planned {
-            at: now,
-            input,
-            sched_input,
-            plan: plan.clone(),
-            schedule: schedule.clone(),
-        });
-        Ok((plan, schedule))
-    }
-
-    fn part_use(&self, job: &Job, line: &JobLine) -> Result<(Decimal, Decimal), SimError> {
-        // The plants of the tests have no phantoms, so the path has one line.
-        let boms = &self.plant.catalog.boms;
-        let bom = boms.iter().find(|bom| bom.id == job.bom_revision_id);
-        let part = bom.unwrap().components.iter();
-        let part = part
-            .filter(|part| part.component_item_id == line.node.item_id)
-            .find(|part| {
-                *self.plant.routes.lines[&part.bom_operation_line_id].durable_key == *line.path[0]
-            });
-        Ok((part.unwrap().quantity_per_unit, Decimal::ONE))
     }
 }
 

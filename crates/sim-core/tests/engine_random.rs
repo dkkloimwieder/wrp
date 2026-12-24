@@ -6,164 +6,21 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use common::{HOUR, Options, Plant, PlantBuilder, Run, SmallPlanner, step, units};
-use cost_core::{CostInput, Rate, RawOperation, standard_costs};
-use mrp_core::{ExtKey, OrderType, PlannedOrderId, PoolNodeKey, SourceType};
+use common::random_plant::{DAYS, all_events, plant};
+use common::{Options, Plant, Run, units};
+use mrp_core::{OrderType, PlannedOrderId, PoolNodeKey, SourceType};
 use proptest::test_runner::Config;
 use proptest::{prelude::any, proptest};
 use rust_decimal::Decimal;
-use sched_core::material::MaterialScope;
-use sched_core::{RunDuration, SchedTime};
-use sim_core::basis::{CostBasis, Period, StationCalendar};
+use sched_core::SchedTime;
 use sim_core::engine::RandomEvents;
-use sim_core::fixture::{DAY_S, purchase, sale, settings as run_settings};
+use sim_core::fixture::settings as run_settings;
 use sim_core::ids::WorkRef;
 use sim_core::ledger::{Ledger, Totals};
-use sim_core::random::{Generator, Trial};
-use sim_core::settings::{EventRange, Events, LateEvents, StationStopEvents};
-use sim_core::world::{Job, Opening, OperationStatus, WorkSegment};
-
-const DAYS: u32 = 12;
-
-struct Choices(Generator);
-
-impl Choices {
-    fn below(&mut self, limit: u32) -> u32 {
-        u32::try_from(self.0.next_u64() % u64::from(limit)).unwrap()
-    }
-
-    fn one_in(&mut self, limit: u32) -> bool {
-        self.below(limit) == 0
-    }
-
-    fn some_days(&mut self) -> Vec<u32> {
-        (0..70).filter(|_| self.one_in(5)).collect()
-    }
-
-    fn hours(&mut self, limit: u32) -> i64 {
-        i64::from(self.below(limit)) * HOUR
-    }
-}
-
-/// Two sites, three stations and three levels. Everything else is random.
-fn plant(seed: u64) -> (Plant, Options<'static>) {
-    let mut c = Choices(Generator::new(seed));
-    // The clock moves on some day in half of the cases.
-    let change = [None, None, Some(1), Some(-1)][c.below(4) as usize];
-    let change = change.map(|step| (1 + c.below(8), step));
-    let mut b = PlantBuilder::with_clock_change(80, change);
-    let (closed, cutoff) = (c.some_days(), c.hours(20));
-    b.first_site(&closed, cutoff);
-    let west = b.item("A").site_location_id;
-    let (closed, cutoff) = (c.some_days(), c.hours(20));
-    let east = b.site(&closed, cutoff);
-    let shifts: [&[(i64, i64)]; 4] = [
-        &[(0, DAY_S)],
-        &[(6 * HOUR, 14 * HOUR)],
-        &[(7 * HOUR, 11 * HOUR), (12 * HOUR, 18 * HOUR)],
-        // A night shift touches the next day without a gap.
-        &[(0, 5 * HOUR), (20 * HOUR, 26 * HOUR)],
-    ];
-    for name in ["M1", "M2", "M3"] {
-        let shift = shifts[c.below(4) as usize];
-        let closed = if c.one_in(2) {
-            c.some_days()
-        } else {
-            Vec::new()
-        };
-        b.station(name, &west, shift, &closed);
-    }
-
-    let mut parts = Vec::new();
-    for name in ["P", "Q"] {
-        let here = b.item(name);
-        let there = b.catalog.item_at(name, &east);
-        if c.one_in(2) {
-            b.catalog.transfer(&here, &east, c.below(4));
-        } else {
-            b.catalog.buy(&here, c.below(5));
-        }
-        b.catalog.buy(&there, c.below(4));
-        parts.push(here);
-    }
-    let mut made = parts.clone();
-    let mut goods = Vec::new();
-    for name in ["A", "B", "C", "D"] {
-        let node = if name == "A" {
-            sim_core::fixture::node("A", "site")
-        } else {
-            b.item(name)
-        };
-        let count = 1 + c.below(3);
-        let steps = (0..count)
-            .map(|index| {
-                let station = ["M1", "M2", "M3"][c.below(3) as usize];
-                let mut row = step(10 * (1 + i32::try_from(index).unwrap()), station, 0, 0);
-                // Some operations have no work and some have odd seconds.
-                if !c.one_in(5) {
-                    row.base_setup_s = u64::from(c.below(3)) * 1_801;
-                    row.run_duration =
-                        RunDuration::RatePerHour(Decimal::new(i64::from(3 + c.below(60)), 1));
-                }
-                row.queue_s = u64::from(c.below(3)) * 1_800;
-                row.move_s = u64::from(c.below(3)) * 1_800;
-                row.wait_s = u64::from(c.below(2)) * 7_200;
-                row.setup_interruptible = c.one_in(2);
-                row.run_interruptible = !c.one_in(4);
-                row
-            })
-            .collect();
-        let mut lines = Vec::new();
-        for part in &made {
-            if c.one_in(2) {
-                let quantity = Decimal::new(i64::from(5 + c.below(30)), 1);
-                lines.push((part, quantity, c.below(count) as usize));
-            }
-        }
-        b.make(&node, c.below(3), steps, &lines);
-        made.push(node.clone());
-        goods.push(node);
-    }
-    // One finished item goes to the other site.
-    let far = b.catalog.item_at("D", &east);
-    b.catalog.transfer(&far, &west, c.below(3));
-    goods.push(far);
-    for node in goods.iter().chain(&parts) {
-        b.processing(node, c.below(3));
-    }
-
-    let mut opening = Opening::default();
-    for (index, node) in goods.iter().chain(&parts).enumerate() {
-        if c.one_in(2) {
-            opening
-                .stock
-                .push((node.clone(), units(i64::from(c.below(12)))));
-        }
-        for number in 0..c.below(4) {
-            let key = format!("{index}{number}");
-            let day = c.below(DAYS + 6);
-            let mut row = sale(&key, node, units(i64::from(1 + c.below(6))), day);
-            row.priority = i32::try_from(c.below(2)).unwrap();
-            opening.sales.push(row);
-        }
-    }
-    for (number, node) in parts.iter().enumerate() {
-        if c.one_in(2) {
-            let quantity = units(i64::from(1 + c.below(9)));
-            opening
-                .purchases
-                .push(purchase(&number.to_string(), node, quantity, c.below(5)));
-        }
-    }
-    let options = Options {
-        days: DAYS,
-        replan_days: 1 + c.below(4),
-        scope: [MaterialScope::Operation, MaterialScope::Order][c.below(2) as usize],
-        max_days_early: [0, 2, -1][c.below(3) as usize],
-        events: None,
-    };
-    (b.build(opening), options)
-}
+use sim_core::planner::NoWatch;
+use sim_core::random::Trial;
+use sim_core::settings::{EventRange, Events, LateEvents};
+use sim_core::world::{Job, OperationStatus, WorkSegment};
 
 /// Compares each period with its schedule and returns the number of operations and transfers.
 fn check_schedule(run: &Run) -> (usize, usize) {
@@ -341,31 +198,7 @@ fn check_work(run: &Run) {
 }
 
 fn events(seed: u64) -> RandomEvents {
-    RandomEvents::new(Trial { seed, number: 1 }, &settings()).unwrap()
-}
-
-fn settings() -> Events {
-    let range = |low, likely, high| EventRange {
-        low: Decimal::new(low, 2),
-        likely: Decimal::new(likely, 2),
-        high: Decimal::new(high, 2),
-    };
-    let late = |percent| LateEvents {
-        percent: units(percent),
-        days: range(100, 200, 500),
-    };
-    Events {
-        station_stops: Some(StationStopEvents {
-            mean_open_hours: units(12),
-            repair_hours: range(50, 300, 2_000),
-        }),
-        setup_time_factor: Some(range(50, 100, 200)),
-        run_time_factor: Some(range(50, 100, 150)),
-        late_purchases: Some(late(30)),
-        late_transfers: Some(late(30)),
-        part_use_factor: Some(range(90, 100, 120)),
-        assembly_scrap_pct: Some(range(0, 200, 4_000)),
-    }
+    RandomEvents::new(Trial { seed, number: 1 }, &all_events()).unwrap()
 }
 
 #[test]
@@ -411,50 +244,6 @@ proptest! {
     }
 }
 
-/// Invented costs for every source, operation and station of a plant.
-fn costs(plant: &Plant) -> CostBasis {
-    let mut input = CostInput::default();
-    for policy in &plant.catalog.policies {
-        input.unit_costs.insert(policy.item_id.clone(), units(3));
-    }
-    let rate = Rate {
-        labor: Some(units(30)),
-        overhead: Some(Decimal::new(475, 1)),
-    };
-    let mut stations = Vec::new();
-    for calendar in &plant.schedule.calendars {
-        let work_center_id = ExtKey(calendar.calendar_id.0.clone());
-        input.rates.insert(work_center_id.clone(), rate);
-        stations.push(StationCalendar {
-            station: calendar.calendar_id.clone(),
-            work_center_id,
-            open: calendar.intervals.clone(),
-        });
-    }
-    for (revision, route) in &plant.schedule.operations {
-        let rows = route.iter().map(|step| RawOperation {
-            id: ExtKey(format!("{} {}", revision.0, step.line_number)),
-            number: step.line_number.to_string(),
-            work_center_id: stations[0].work_center_id.clone(),
-            setup_s: Some(step.base_setup_s.into()),
-            run_rate: Some(match step.run_duration {
-                RunDuration::RatePerHour(rate) => rate,
-                RunDuration::FixedSeconds(_) => units(1_000),
-            }),
-        });
-        input
-            .operations
-            .insert(ExtKey(revision.0.clone()), rows.collect());
-    }
-    let makes = plant.catalog.sources.iter();
-    for source in makes.filter(|s| s.source_type == SourceType::Make) {
-        input.standard_lots.insert(source.id.clone(), units(7));
-    }
-    let costs = standard_costs(&plant.catalog, &input).unwrap();
-    let period = Period::new(&plant.clock, &run_settings(DAYS, &["base"])).unwrap();
-    CostBasis::new(&plant.catalog, &input.unit_costs, &costs, &stations, period).unwrap()
-}
-
 #[test]
 fn the_ledger_books_every_event_of_the_engine_without_a_loss_of_money() {
     let mut sums = Totals::default();
@@ -472,9 +261,10 @@ fn the_ledger_books_every_event_of_the_engine_without_a_loss_of_money() {
         options.events = (seed % 3 > 0).then_some(&events);
         let run = plant.run(&options);
 
-        let basis = costs(&plant);
+        let basis = plant.costs(&run_settings(DAYS, &["base"]));
         let mut ledger = Ledger::new(&basis, &plant.world()).unwrap();
-        let mut planner = SmallPlanner::new(&plant, options);
+        let prepared = plant.prepare(&options);
+        let mut planner = prepared.planner(NoWatch);
         let world = plant.run_with(&options, &mut planner, &mut ledger).unwrap();
         world.check();
         ledger.check(&world).unwrap();
@@ -521,7 +311,7 @@ fn delays_past_the_clock_do_not_stop_a_run() {
     // The clock has 80 days. The second case has the limits of the settings.
     let mut endless = 0;
     for (days, hours) in [(150, 4_000), (100_000, 100_000)] {
-        let mut settings = settings();
+        let mut settings = all_events();
         for late in [&mut settings.late_purchases, &mut settings.late_transfers] {
             late.as_mut().unwrap().days = up_to(days);
         }

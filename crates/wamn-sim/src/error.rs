@@ -3,6 +3,7 @@
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
 
+use sim_core::SimError;
 use sim_core::result::ResultError;
 use sim_core::settings::SettingFault;
 use sqlx::postgres::{PgDatabaseError, PgSeverity};
@@ -37,6 +38,41 @@ enum ErrorType {
     InvalidId(&'static str, String),
     #[error("the result has {0}")]
     OtherExtent(String),
+    #[error("the start data is not ready for a simulation. {}", .0.iter().map(|fault| fault.message.as_str()).collect::<Vec<_>>().join(" "))]
+    InvalidStart(Vec<StartFault>),
+    #[error("the planning time zone changed from {0} to {1} since the start of the run")]
+    TimezoneChanged(String, String),
+    #[error("{0} is outside the supported dates")]
+    OutOfRange(&'static str),
+    #[error("the start data could not be read for MRP: {0}")]
+    Planning(Box<wamn_mrp::Error>),
+    #[error("the start data could not be read for the scheduler: {0}")]
+    Scheduling(Box<wamn_sched::Error>),
+    #[error("{0}")]
+    Simulation(Box<SimError>),
+    #[error("a calculation could not run: {0}")]
+    Task(String),
+}
+
+/// Something in the database that prevents a simulation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartFault {
+    /// What is wrong, for example `open work orders`.
+    pub subject: &'static str,
+    /// Number of records with this fault.
+    pub count: u64,
+    /// Complete sentence for a person.
+    pub message: String,
+}
+
+impl StartFault {
+    pub(crate) fn new(subject: &'static str, count: u64, message: String) -> Self {
+        Self {
+            subject,
+            count,
+            message,
+        }
+    }
 }
 
 fn capture(error_type: ErrorType) -> Error {
@@ -97,6 +133,30 @@ pub(crate) fn other_extent(difference: String) -> Error {
     capture(ErrorType::OtherExtent(difference))
 }
 
+/// Reports all faults of the start data together.
+pub(crate) fn invalid_start(faults: Vec<StartFault>) -> Error {
+    capture(ErrorType::InvalidStart(faults))
+}
+
+/// Reports a run without a policy, which valid settings never have.
+pub(crate) fn no_policy() -> Error {
+    let message = "The run has no policy.".to_owned();
+    invalid_start(vec![StartFault::new("policy", 0, message)])
+}
+
+pub(crate) fn timezone_changed(expected: &str, found: &str) -> Error {
+    capture(ErrorType::TimezoneChanged(expected.into(), found.into()))
+}
+
+pub(crate) fn out_of_range(name: &'static str) -> Error {
+    capture(ErrorType::OutOfRange(name))
+}
+
+/// Reports a calculation that did not run or whose answer cannot be written.
+pub(crate) fn task(source: &dyn std::error::Error) -> Error {
+    capture(ErrorType::Task(source.to_string()))
+}
+
 impl Error {
     /// Returns whether the database driver reported a failure that is not a lost run.
     ///
@@ -134,6 +194,38 @@ impl Error {
         }
     }
 
+    /// Returns whether the database has data that a simulation does not support.
+    pub fn is_invalid_start(&self) -> bool {
+        matches!(self.error_type, ErrorType::InvalidStart(_))
+    }
+
+    /// Returns each fault of the start data, otherwise nothing.
+    pub fn start_faults(&self) -> &[StartFault] {
+        match &self.error_type {
+            ErrorType::InvalidStart(faults) => faults,
+            _ => &[],
+        }
+    }
+
+    /// Returns whether the planning time zone differs from the one of the settings.
+    pub fn is_timezone_changed(&self) -> bool {
+        matches!(self.error_type, ErrorType::TimezoneChanged(..))
+    }
+
+    /// Returns whether MRP cannot use the catalog.
+    pub fn is_planning(&self) -> bool {
+        match &self.error_type {
+            ErrorType::Planning(_) => true,
+            ErrorType::Simulation(error) => error.is_planning(),
+            _ => false,
+        }
+    }
+
+    /// Returns whether the scheduler cannot use the catalog.
+    pub fn is_scheduling(&self) -> bool {
+        matches!(self.error_type, ErrorType::Scheduling(_))
+    }
+
     /// Returns whether the run does not exist.
     pub fn is_unknown_run(&self) -> bool {
         matches!(self.error_type, ErrorType::UnknownRun(_))
@@ -169,6 +261,27 @@ impl From<sqlx::Error> for Error {
     }
 }
 
+impl From<wamn_mrp::Error> for Error {
+    fn from(source: wamn_mrp::Error) -> Self {
+        capture(ErrorType::Planning(Box::new(source)))
+    }
+}
+
+impl From<wamn_sched::Error> for Error {
+    fn from(source: wamn_sched::Error) -> Self {
+        capture(ErrorType::Scheduling(Box::new(source)))
+    }
+}
+
+impl From<SimError> for Error {
+    fn from(source: SimError) -> Self {
+        if source.is_invalid_settings() {
+            return invalid_settings(source.setting_faults().to_vec());
+        }
+        capture(ErrorType::Simulation(Box::new(source)))
+    }
+}
+
 impl From<ResultError> for Error {
     fn from(source: ResultError) -> Self {
         capture(ErrorType::InvalidResult(Box::new(source)))
@@ -190,6 +303,9 @@ impl std::error::Error for Error {
         match &self.error_type {
             ErrorType::Database(source) | ErrorType::SessionLost(_, source) => Some(source),
             ErrorType::InvalidResult(source) => Some(source.as_ref()),
+            ErrorType::Planning(source) => Some(source.as_ref()),
+            ErrorType::Scheduling(source) => Some(source.as_ref()),
+            ErrorType::Simulation(source) => Some(source.as_ref()),
             _ => None,
         }
     }

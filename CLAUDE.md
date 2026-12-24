@@ -113,6 +113,8 @@ The repository separates planning, database access, and migrations.
   To make a catalog record editable, add it to `src/import/records.rs` and rebuild the document.
   `extract::catalog_faults` in `wamn-mrp` and `wamn-sched` collects the errors that refuse such an edit. Reuse the rules of a run there.
 - `crates/cost-core/`, `crates/sim-core/` and `crates/wamn-sim/` are for standard costs and the factory simulation. The first two have no database.
+- `crates/wamn-sim/src/start.rs` reads and checks the start data of a simulation. `crates/sim-core/src/planner.rs` gives both planners the state of the simulated factory.
+  Do not repeat a rule of `wamn-mrp` or `wamn-sched` there. Move such a rule to `mrp-core` or `sched-core`. The `row_23` and `row_24` tests compare both paths.
 - `migrations/0001_wamn_base_standin.sql` creates the base catalog stand-ins and lookup rows for MRP, the shift calendars, `work_center_shift_calendar` and `system_setting`.
 - `migrations/0002_wamn_mrp.sql` creates the MRP tables and protects the output of finished runs.
 - `migrations/0003_sched_base_standin.sql` adds the base catalog stand-ins for employees, equipment and production executions.

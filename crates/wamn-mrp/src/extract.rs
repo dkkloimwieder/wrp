@@ -207,17 +207,8 @@ impl<'a> Occurrences<'a> {
     }
 }
 
-// Propagation starts on the first working day and adds the run duration
-// strictly after that day. Count from the same starting point here.
 fn working_days(calendar: &Calendar<'_>, start: NaiveDate, end: NaiveDate) -> Result<u32, Error> {
-    let start = calendar
-        .next_working_day(start)
-        .map_err(error::receipt_schedule)?;
-    let days = std::iter::successors(start.succ_opt(), NaiveDate::succ_opt)
-        .take_while(|date| *date <= end)
-        .filter(|date| calendar.is_working_day(*date))
-        .count();
-    u32::try_from(days).map_err(|_| error::horizon())
+    schedule::working_days(calendar, start, end).map_err(error::receipt_schedule)
 }
 
 fn elapsed_days(start: NaiveDate, end: NaiveDate) -> Option<u32> {

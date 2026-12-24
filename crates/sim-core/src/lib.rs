@@ -11,13 +11,15 @@ mod error;
 #[cfg(feature = "test-util")]
 pub mod fixture;
 pub mod ids;
-mod input;
+pub mod input;
 pub mod ledger;
 mod pegs;
 mod plan_input;
-mod runner;
+pub mod planner;
+pub mod runner;
 mod sched_input;
 pub mod settings;
+mod shop;
 pub mod stations;
 mod stats;
 pub mod stock;
