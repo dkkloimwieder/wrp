@@ -335,10 +335,11 @@ fn check_lots(source: &ItemSource, policy: Option<&ItemPlanningPolicy>) -> Resul
             )
     }) {
         // A min/max reorder is smallest exactly at the reorder point.
-        let quantity = policy.reorder_target(policy.reorder_point_qty.unwrap_or_default())?;
-        let total = bounds.split_total(quantity)?;
+        let target = policy.reorder_target(policy.reorder_point_qty.unwrap_or_default())?;
+        let total = bounds.split_total(target.starts(&bounds)?)?;
         if bounds.upper().is_none() {
-            check_quantity("uncapped lot", total)?;
+            check_quantity("uncapped lot", total.start)?;
+            check_quantity("uncapped lot", total.good)?;
         }
     }
     Ok(())

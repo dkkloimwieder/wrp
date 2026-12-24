@@ -273,11 +273,11 @@ fn check_supplies(
         }
     }
     for (i, (order, pegged)) in result.planned_orders.iter().zip(planned).enumerate() {
-        if pegged > order.quantity {
+        let available = order.quantity();
+        if pegged > available {
             return Err(error::internal_invariant(format!(
-                "supply {:?} has {pegged} pegged but only {} available",
-                SupplyRef::Planned(crate::PlannedOrderId::from_slot(i)),
-                order.quantity
+                "supply {:?} has {pegged} pegged but only {available} available",
+                SupplyRef::Planned(crate::PlannedOrderId::from_slot(i))
             )));
         }
     }

@@ -510,16 +510,68 @@ fn add_plan_digests(
     let capacity = snapshot.capacity.take();
     for (digest, mode) in digests.iter_mut().zip([None, capacity]) {
         snapshot.capacity = mode;
-        let json = serde_json::to_vec(&plan(&snapshot)?)?;
+        let result = plan(&snapshot)?;
+        let json = serde_json::to_string(&result)?;
         assert_eq!(
-            serde_json::to_vec(&mrp_core::plan_compact(&snapshot)?)?,
+            serde_json::to_string(&mrp_core::plan_compact(&snapshot)?)?,
             json
         );
-        for byte in json {
+        for byte in json_without_start_qty(&result, &json).bytes() {
             *digest = (*digest ^ u64::from(byte)).wrapping_mul(0x100000001b3);
         }
     }
     Ok(())
+}
+
+#[test]
+fn yields_reach_every_order_and_booking() {
+    for seed in 0..200 {
+        let mut s = loaded(seed);
+        for (source, yield_pct) in s
+            .sources
+            .iter_mut()
+            .filter(|s| s.source_type == mrp_core::SourceType::Make)
+            .zip([950, 333, 1000, 805].into_iter().cycle())
+        {
+            source.yield_pct = Decimal::new(yield_pct, 1);
+        }
+        let capacity = s.capacity.take();
+        for mode in [None, capacity] {
+            s.capacity = mode;
+            let result = plan(&s).unwrap();
+            assert_eq!(result, mrp_core::plan_compact(&s).unwrap().into_owned());
+            for order in &result.planned_orders {
+                let source = s.sources.iter().find(|x| x.id == order.item_source_id);
+                let source = source.unwrap();
+                assert_eq!(order.quantity, source.good_units(order.start_qty).unwrap());
+                assert!(
+                    source
+                        .max_order_qty
+                        .is_none_or(|max| order.start_qty <= max)
+                );
+                let Some(input) = s.capacity.as_ref().filter(|_| {
+                    result
+                        .planned_order_loads
+                        .iter()
+                        .any(|l| l.planned_order_id == order.id)
+                }) else {
+                    continue;
+                };
+                for step in &input.routes[order.bom_revision_id.as_ref().unwrap()] {
+                    let booked: i64 = result
+                        .planned_order_loads
+                        .iter()
+                        .filter(|l| {
+                            l.planned_order_id == order.id
+                                && l.bom_operation_id == step.bom_operation_id
+                        })
+                        .map(|l| l.load_s)
+                        .sum();
+                    assert_eq!(booked, step.required_s(order.start_qty).unwrap());
+                }
+            }
+        }
+    }
 }
 
 // Recorded on f3948a6. Cover paths absent from the random shop in both modes.

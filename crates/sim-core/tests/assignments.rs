@@ -62,6 +62,7 @@ fn supply_row(
         id,
         node: node.clone(),
         remaining_qty: quantity,
+        start_qty: None,
         received_qty: Decimal::ZERO,
         withheld_qty: Decimal::ZERO,
         started: false,

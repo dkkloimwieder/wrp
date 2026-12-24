@@ -560,10 +560,10 @@ async fn firm_planned_order(f: &Fixture, source: Uuid, status: &str) -> sqlx::Re
         "INSERT INTO mrp_firm_planned_order
              (id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
               item_source_id, order_type, vendor_id, src_site_location_id, bom_id, bom_revision_id,
-              quantity, release_date, receipt_date, available_date, status, converted_work_order_id)
+              quantity, start_qty, release_date, receipt_date, available_date, status, converted_work_order_id)
          SELECT uuidv7(), uuidv7(), uuidv7(), item_id, site_location_id, $2, id,
                 CASE source_type WHEN 'buy' THEN 'purchase' WHEN 'make' THEN 'work' ELSE 'transfer' END,
-                vendor_id, src_site_location_id, bom_id, bom_revision_id, 10, $3, $4, $5, $6, $7
+                vendor_id, src_site_location_id, bom_id, bom_revision_id, 10, 10, $3, $4, $5, $6, $7
          FROM item_source WHERE id = $1 RETURNING id",
     )
     .bind(source)

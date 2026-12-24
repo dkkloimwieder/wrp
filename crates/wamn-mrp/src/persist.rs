@@ -110,6 +110,7 @@ ledger!(Order, "mrp_planned_order", {
     bom_revision_id: Option<Uuid>,
     split_index: i32,
     quantity: Decimal,
+    start_qty: Decimal,
     required_release_date: NaiveDate,
     release_date: NaiveDate,
     receipt_date: NaiveDate,
@@ -562,6 +563,7 @@ fn validate_result(
     };
     for order in result.planned_orders() {
         check_quantity("mrp_planned_order.quantity", order.quantity)?;
+        check_quantity("mrp_planned_order.start_qty", order.start_qty)?;
     }
     if let Some(input) = capacity {
         let center = |id: &ExtKey| {
@@ -578,7 +580,7 @@ fn validate_result(
                 for op in route {
                     remaining.insert(
                         (order.id, &op.bom_operation_id, &op.work_center_id),
-                        op.required_s(order.quantity)?,
+                        op.required_s(order.start_qty)?,
                     );
                 }
             }
@@ -793,6 +795,7 @@ fn order(r: PlannedOrderView<'_>, orders: &Index<Uuid>) -> Result<Order, Error> 
         split_index: i32::try_from(r.split_index)
             .map_err(|_| error::invalid_result("split index exceeds PostgreSQL integer range"))?,
         quantity: r.quantity,
+        start_qty: r.start_qty,
         required_release_date: r.required_release_date,
         release_date: r.release_date,
         receipt_date: r.receipt_date,

@@ -190,6 +190,7 @@ async fn first_firming_freezes_the_make_lot_and_retry_changes_nothing(pool: PgPo
             bom_id: Some(a.bom.id),
             bom_revision_id: Some(a.bom.revision),
             quantity: 10.into(),
+            start_qty: 10.into(),
             release_date: day(6),
             receipt_date: day(9),
             available_date: day(10),
@@ -232,10 +233,11 @@ async fn published_purchase_cannot_be_reopened_and_rewritten_before_firming(
         .bind(run_id)
         .execute(&pool)
         .await;
-    let rewrite = sqlx::query("UPDATE mrp_planned_order SET quantity = 20 WHERE id = $1")
-        .bind(id)
-        .execute(&pool)
-        .await;
+    let rewrite =
+        sqlx::query("UPDATE mrp_planned_order SET quantity = 20, start_qty = 20 WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
     sqlx::query("UPDATE mrp_run SET status = 'published' WHERE id = $1 AND status = 'running'")
         .bind(run_id)
         .execute(&pool)
@@ -549,10 +551,10 @@ async fn retry_after_run_retention_preserves_the_firm_planned_order_and_lines(
     let (id, run_id, planned_order_id): (Uuid, Uuid, Uuid) = sqlx::query_as(
         "INSERT INTO mrp_firm_planned_order (
              id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
-             item_source_id, order_type, bom_id, bom_revision_id, quantity,
+             item_source_id, order_type, bom_id, bom_revision_id, quantity, start_qty,
              release_date, receipt_date, available_date)
          SELECT uuidv7(), uuidv7(), uuidv7(), item_id, site_location_id, $2,
-                id, 'work', bom_id, bom_revision_id, 10, $3, $4, $4
+                id, 'work', bom_id, bom_revision_id, 10, 10, $3, $4, $4
          FROM item_source WHERE id = $1
          RETURNING id, origin_run_id, origin_planned_order_id",
     )

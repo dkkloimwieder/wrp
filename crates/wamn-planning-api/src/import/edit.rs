@@ -257,12 +257,18 @@ fn validation_error(name: &str, deleting: bool, error: wamn_mrp::Error) -> Error
     if deleting && plan.is_some_and(|p| p.is_missing_policy() || p.is_missing_route()) {
         return source_conflict();
     }
-    let fields = if plan.is_some_and(mrp_core::PlanError::is_missing_calendar) {
+    let fields = if plan.is_some_and(mrp_core::PlanError::is_phantom_yield) {
+        if name == POLICY {
+            "phantom"
+        } else {
+            "yield_pct"
+        }
+    } else if plan.is_some_and(mrp_core::PlanError::is_missing_calendar) {
         "site_location_id, src_site_location_id"
     } else if error.is_invalid_result()
         || plan.is_some_and(mrp_core::PlanError::is_lot_limit_exceeded)
     {
-        "fixed_order_qty, max_stock_qty, reorder_point_qty, min_order_qty, max_order_qty, order_multiple"
+        "fixed_order_qty, max_stock_qty, reorder_point_qty, min_order_qty, max_order_qty, order_multiple, yield_pct"
     } else if plan.is_some_and(mrp_core::PlanError::is_infeasible_lot) {
         "min_order_qty, max_order_qty, order_multiple"
     } else if name == POLICY {
@@ -285,6 +291,9 @@ async fn write_error(
     let Some(check) = info.constraint() else {
         return Ok(error.into());
     };
+    if let Some(reason) = write::yield_reason(check) {
+        return Ok(invalid(format!("yield_pct: {reason}.")));
+    }
     let fields = write::constraint_columns(db, name, check).await?.join(", ");
     if info.is_foreign_key_violation() {
         return Ok(

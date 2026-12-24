@@ -21,6 +21,7 @@ struct FirmPlannedOrder {
     order_type: String,
     src_site_location_id: Option<Uuid>,
     quantity: Decimal,
+    start_qty: Decimal,
     release_date: NaiveDate,
     receipt_date: NaiveDate,
     available_date: NaiveDate,
@@ -42,7 +43,7 @@ struct Line {
 pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Result<(), Error> {
     let rows = sqlx::query_as::<_, FirmPlannedOrder>(
         "SELECT id, item_id, site_location_id, demand_pool_id, item_source_id, order_type, src_site_location_id,
-                quantity, release_date, receipt_date, available_date
+                quantity, start_qty, release_date, receipt_date, available_date
          FROM mrp_firm_planned_order WHERE status = 'firmed' ORDER BY id",
     )
     .fetch_all(&mut *db)
@@ -76,6 +77,7 @@ pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Re
             remaining_qty: row.quantity,
             received_qty: Decimal::ZERO,
             withheld_qty: Decimal::ZERO,
+            start_qty: Some(row.start_qty).filter(|&start| start != row.quantity),
             started: false,
             fixed_receipt_date: Some(row.receipt_date),
             revised_eta_date: None,

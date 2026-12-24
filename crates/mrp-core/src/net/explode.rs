@@ -39,7 +39,7 @@ pub(super) fn run<'a>(
                     ComponentParent {
                         origin: Parent::Order(order.id),
                         node: &order.node,
-                        basis: order.quantity.into(),
+                        basis: order.start_qty.into(),
                         need_date: order.release_date,
                         priority,
                     },

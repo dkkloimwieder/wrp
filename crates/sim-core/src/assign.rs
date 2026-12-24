@@ -526,14 +526,6 @@ pub struct RouteLine {
     pub durable_key: Arc<str>,
 }
 
-/// Returns the units that a planned order starts.
-///
-/// This is the only place that reads them. The planned yield replaces the body
-/// with the start quantity of the order.
-fn units_started(order: &PlannedOrderView<'_>) -> Decimal {
-    order.quantity
-}
-
 fn slot(id: u64) -> Result<usize, SimError> {
     id.checked_sub(1)
         .and_then(|slot| usize::try_from(slot).ok())
@@ -573,7 +565,7 @@ pub fn read_plan(
             order_type: order.order_type,
             vendor_id: order.vendor_id.cloned(),
             bom_revision_id: order.bom_revision_id.cloned(),
-            start_qty: units_started(&order),
+            start_qty: order.start_qty,
             quantity: order.quantity,
             release_date: order.release_date,
             receipt_date: order.receipt_date,

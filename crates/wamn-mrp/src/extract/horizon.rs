@@ -352,8 +352,9 @@ pub(super) fn warnings(
         // Report the earliest required start once, even for overlapping sources.
         let mut earliest = NaiveDate::MAX;
         for &(source, processing) in routes {
-            let order = calendars
-                .for_quantity(source, demand.quantity)
+            let order = source
+                .starts_for(demand.quantity)
+                .and_then(|starts| calendars.for_quantity(source, starts.units()))
                 .and_then(|route| route.schedule(demand.need_date, processing))
                 .map_err(error::scheduling)?;
             earliest = earliest.min(order.required_release_date);

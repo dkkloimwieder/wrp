@@ -265,7 +265,7 @@ pub struct SchedOperation {
     pub durable_key: String,
     /// Unique position in the order's routing.
     pub line_number: i32,
-    /// Quantity still to produce.
+    /// Units still to process, including later scrap.
     pub remaining_qty: Decimal,
     /// Fixed time or nominal rate.
     pub run_duration: RunDuration,

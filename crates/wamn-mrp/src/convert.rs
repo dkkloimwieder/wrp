@@ -286,10 +286,10 @@ async fn work(
     let job: Uuid = sqlx::query_scalar(
         "INSERT INTO work_order
              (number, subsidiary_id, site_location_id, item_id, demand_pool_id, uom_id,
-              bom_id, bom_revision_id, quantity, planned_start_at, planned_end_at,
+              bom_id, bom_revision_id, quantity, start_qty, planned_start_at, planned_end_at,
               required_completion_at, issued_at, type_id, status_id)
          SELECT 'WO-' || c.id, s.subsidiary_id, s.id, c.item_id, c.demand_pool_id, $2,
-                c.bom_id, c.bom_revision_id, c.quantity, c.release_date, c.receipt_date,
+                c.bom_id, c.bom_revision_id, c.quantity, c.start_qty, c.release_date, c.receipt_date,
                 c.receipt_date, c.release_date,
                 (SELECT id FROM work_order_type WHERE code = 'standard'),
                 (SELECT id FROM work_order_status WHERE code = 'open')
@@ -334,7 +334,7 @@ async fn copy_operations(
                   work_center_id, location_id, setup_time, run_rate, quantity, uom_id,
                   planned_start_at, planned_end_at, type_id, status_id)
              SELECT w.id, r.line_number, w.number || '-' || r.line_number, r.id, r.optional,
-                    r.work_center_id, r.location_id, r.setup_time, r.run_rate, w.quantity, w.uom_id,
+                    r.work_center_id, r.location_id, r.setup_time, r.run_rate, w.start_qty, w.uom_id,
                     coalesce((SELECT DISTINCT need_date::timestamptz FROM inputs
                               WHERE operation_id = r.id), w.planned_start_at),
                     w.planned_end_at,

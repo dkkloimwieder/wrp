@@ -205,6 +205,80 @@ async fn source_checks_references_dates_quantities_and_coverage(pool: PgPool) ->
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn yields_belong_to_make_sources_of_planned_items(pool: PgPool) -> Result<()> {
+    let (_, transfer, buy) = inputs(&pool).await?;
+    let only_make = "yield_pct: must be 100, because only a make source";
+    for row in [buy, transfer] {
+        assert_eq!(row["yield_pct"], "100");
+        let url = source(&row)?;
+        let mut bad = row.clone();
+        bad["yield_pct"] = json!("90");
+        let error = put(&pool, &url, &bad, 422).await?;
+        let reason = error["message"].as_str().context("reason")?;
+        assert!(reason.starts_with(only_make), "{reason}");
+        bad.as_object_mut().context("source")?.remove("id");
+        let error = post(&pool, SOURCES, bad, 422).await?;
+        assert_eq!(error["code"], "invalid_data");
+    }
+
+    let catalog = get(&pool, "/api/catalog").await?;
+    let sources = rows(&catalog, "item_source")?;
+    let mut make = sources
+        .iter()
+        .find(|s| s["source_type"] == "make")
+        .context("make")?
+        .clone();
+    let url = source(&make)?;
+    for value in [
+        "0",
+        "-1",
+        "100.5",
+        "95.1234567",
+        "95.1234567890123456789012345",
+    ] {
+        make["yield_pct"] = json!(value);
+        let reason = "yield_pct: must be above 0 and at most 100, with up to six decimal places";
+        invalid(&pool, &url, &make, reason).await?;
+    }
+    make["yield_pct"] = json!("95.123456");
+    let saved = put(&pool, &url, &make, 200).await?;
+    assert_eq!(saved["yield_pct"], "95.123456");
+    make["yield_pct"] = json!("90.500000");
+    let saved = put(&pool, &url, &make, 200).await?;
+    assert_eq!(saved["yield_pct"], "90.5");
+
+    // MRP makes no order for a phantom, so nothing could count the scrap.
+    let mut policy_row = rows(&catalog, "item_planning_policy")?
+        .iter()
+        .find(|p| {
+            p["item_id"] == make["item_id"] && p["site_location_id"] == make["site_location_id"]
+        })
+        .context("policy")?
+        .clone();
+    policy_row["phantom"] = json!(true);
+    let path = policy(&policy_row["item_id"], &policy_row["site_location_id"])?;
+    invalid(
+        &pool,
+        &path,
+        &policy_row,
+        "phantom: planning failed: phantom item",
+    )
+    .await?;
+    make["yield_pct"] = json!("100");
+    put(&pool, &url, &make, 200).await?;
+    put(&pool, &path, &policy_row, 200).await?;
+    make["yield_pct"] = json!("90");
+    invalid(
+        &pool,
+        &url,
+        &make,
+        "yield_pct: planning failed: phantom item",
+    )
+    .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn overlaps_are_ranked_but_cycles_and_unresolved_boms_fail(pool: PgPool) -> Result<()> {
     let (_, mut transfer, buy) = inputs(&pool).await?;
     transfer.as_object_mut().context("row")?.remove("id");

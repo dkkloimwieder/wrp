@@ -36,10 +36,10 @@ async fn check_fields(
             "INSERT INTO mrp_planned_order
                  (id, mrp_run_id, item_id, site_location_id, demand_pool_id, item_source_id,
                   order_type, vendor_id, src_site_location_id, bom_id, bom_revision_id, intercompany,
-                  quantity, required_release_date, release_date, receipt_date, available_date,
+                  quantity, start_qty, required_release_date, release_date, receipt_date, available_date,
                   trigger_type)
              SELECT uuidv7(), (SELECT id FROM mrp_run), item_id, site_location_id, default_demand_pool_id(), id,
-                    $2, $3, $4, $5, $6, $7, 1, '2026-01-05', '2026-01-05', '2026-01-06', '2026-01-06', 'mrp_shortage'
+                    $2, $3, $4, $5, $6, $7, 1, 1, '2026-01-05', '2026-01-05', '2026-01-06', '2026-01-06', 'mrp_shortage'
              FROM item_source WHERE id = $1",
         ),
         (
@@ -47,10 +47,10 @@ async fn check_fields(
             "INSERT INTO mrp_firm_planned_order
                  (id, origin_run_id, origin_planned_order_id, item_id, site_location_id,
                   demand_pool_id, item_source_id, order_type, vendor_id, src_site_location_id,
-                  bom_id, bom_revision_id, intercompany, quantity,
+                  bom_id, bom_revision_id, intercompany, quantity, start_qty,
                   release_date, receipt_date, available_date)
              SELECT uuidv7(), (SELECT id FROM mrp_run), uuidv7(), item_id, site_location_id, default_demand_pool_id(), id,
-                    $2, $3, $4, $5, $6, $7, 1, '2026-01-05', '2026-01-06', '2026-01-06'
+                    $2, $3, $4, $5, $6, $7, 1, 1, '2026-01-05', '2026-01-06', '2026-01-06'
              FROM item_source WHERE id = $1",
         ),
     ] {

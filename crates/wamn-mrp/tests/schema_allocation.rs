@@ -125,10 +125,10 @@ async fn transfer_locks(pool: &PgPool) -> Result<(), sqlx::Error> {
          VALUES ((SELECT id FROM location WHERE number = 'A'), 'WC', 'Assembly',
                  (SELECT id FROM work_center_type WHERE code = 'standard'),
                  (SELECT id FROM work_center_status WHERE code = 'active'));
-         INSERT INTO work_order (number, subsidiary_id, type_id, status_id, site_location_id, item_id, quantity, uom_id)
+         INSERT INTO work_order (number, subsidiary_id, type_id, status_id, site_location_id, item_id, quantity, start_qty, uom_id)
          SELECT 'WO', (SELECT id FROM subsidiary), (SELECT id FROM work_order_type WHERE code = 'standard'),
                 (SELECT id FROM work_order_status WHERE code = 'open'),
-                (SELECT site_location_id FROM work_center), id, 10, stock_uom_id FROM item WHERE number = 'PRODUCT';
+                (SELECT site_location_id FROM work_center), id, 10, 10, stock_uom_id FROM item WHERE number = 'PRODUCT';
          INSERT INTO work_order_operation (work_order_id, line_number, number, type_id, status_id, work_center_id)
          VALUES ((SELECT id FROM work_order), 10, 'WO-10',
                  (SELECT id FROM work_order_operation_type WHERE code = 'standard'),

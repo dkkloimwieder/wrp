@@ -5,7 +5,7 @@
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{DemandRef, EnabledSupply, ExtKey, PlannedOrderId, PoolNodeKey, ReqId, SupplyRef};
 
@@ -174,6 +174,7 @@ pub struct PlanningResult {
 
 /// One planned lot with ideal, attainable and projected dates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct PlannedOrder {
     /// Run-local key referenced by pegs, derived requirements and actions.
     pub id: PlannedOrderId,
@@ -195,8 +196,11 @@ pub struct PlannedOrder {
     pub bom_revision_id: Option<ExtKey>,
     /// One-based position within a split replenishment.
     pub split_index: u32,
-    /// Lot quantity in family base units.
+    /// Expected good units of this lot in family base units.
     pub quantity: Decimal,
+    /// Units started, at least the good units and equal to them without a yield loss.
+    #[serde(default)]
+    pub start_qty: Decimal,
     /// Ideal release computed backward from need.
     pub required_release_date: NaiveDate,
     /// Attainable release on or after day zero.
@@ -211,6 +215,23 @@ pub struct PlannedOrder {
     pub past_due: bool,
     /// Replenishment trigger.
     pub trigger_type: TriggerType,
+}
+
+impl Serialize for PlannedOrder {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+// Results written before planned yields have no start quantity.
+impl<'de> Deserialize<'de> for PlannedOrder {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut order = Self::deserialize(deserializer)?;
+        if order.start_qty.is_zero() {
+            order.start_qty = order.quantity;
+        }
+        Ok(order)
+    }
 }
 
 /// One need and its coverage after dependency reconciliation.

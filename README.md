@@ -610,6 +610,7 @@ curl -fsS --json '{"status":["scheduled","unscheduled"],"columns":["order.number
 
 Start with a row from `GET /api/catalog`. Send every editable field, including `null` for empty optional values.
 On PUT you can omit the keys or send their existing UUIDs. There is no version check. The last write wins, so sending a stale row can overwrite another editor's changes.
+`yield_pct` is required like every other field of a source. It is above 0 and at most 100, with up to six decimal places. Send 100 for buy, transfer and phantom items.
 Send quantities as decimal strings in the item's family base unit. Up to six fractional places are allowed, including trailing zeros such as `"12.250000"`.
 Each call returns HTTP 200 and the stored or deleted row. A missing or invalid field gives 422 with the field name and reason.
 An unknown path key gives 404. A required row gives 409 on deletion. If orders reference a source, provide another usable source if needed and set `active` to `false`.
@@ -740,6 +741,8 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0008](migrations/0008_max_days_early.sql) adds `max_days_early` to `sched_run`.
 - [0009](migrations/0009_material_scope.sql) adds `material_scope` to `sched_run`.
 - [0010](migrations/0010_sched_transfer.sql) creates `sched_transfer` and adds `sched_transfer_id` to `sched_exception_message`.
+- [0011](migrations/0011_planned_yield.sql) adds `yield_pct` to `item_source` and `start_qty` to work orders and to planned and firm planned orders.
+  It rewrites all stored planned orders once, so it can take minutes on a database with millions of them.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.
@@ -796,6 +799,15 @@ The timezone command requests the same advisory lock in shared mode. Simulations
   With capacity on, the planner uses daily hours for make lots with rates on every active operation.
   It schedules other lots with their own lead times and calendars.
   The last lot to become available sets the source's available date.
+- Planned yield. `item_source.yield_pct` gives the good units per 100 units started of a make source.
+  MRP assumes that the last operation finds the scrap, so all inputs and all operations process the units started.
+  `quantity` counts good units and `start_qty` counts units started. Purchases and transfers have equal quantities.
+  The minimum, maximum, multiple and fixed order quantity limit the units started.
+  For example, a need of 100 at a yield of 95 with a multiple of 1 starts 106 units and supplies 100.7.
+  Good units round up at six decimal places, so the lots always cover the need.
+  If a maximum splits the need, the last lots start a few millionths less. Together the lots then exceed the need by at most one millionth.
+  A minimum or a multiple can add more. Fixed batches keep their size.
+  An order keeps both quantities after an edit of its source. A phantom item needs a yield of 100.
 - Source priority. With capacity on, a make source qualifies as on time if all lots finish goods processing by the need or refill day.
   For other sources and runs, every required release must fall on or after the first day the time fence allows.
   For safety stock refills, every lot must also finish processing by the original refill day.
@@ -888,7 +900,7 @@ The timezone command requests the same advisory lock in shared mode. Simulations
   Each sale consumes the nearest buckets on or before its date first, then later ones.
   An undated line counts fulfilled units on Day 0 only if the header and line are open and no release exists.
 - Forecast boundaries. Older buckets and sales beyond the calculation cutoff can affect matching. Extraction withholds reserved supply for those later sales, and the planner creates no requirements for them.
-- Fixed order quantity (FOQ). The engine repeats the legal split of one fixed quantity until supply covers the shortage. Later demand can use the surplus.
+- Fixed order quantity (FOQ). The engine repeats the legal split of one fixed quantity until supply covers the shortage. The fixed quantity counts units started, so a yield of 80 turns a batch of 10 into 8 good units. Later demand can use the surplus.
 - Period order quantity (POQ). The first need or refill triggers the period.
   The engine first sizes each candidate for the largest cumulative deficit in its window. Each eligible receipt counts once.
   Each source's window stops before the first need whose source list excludes it
@@ -933,8 +945,8 @@ The timezone command requests the same advisory lock in shared mode. Simulations
 - Later receipts. The destination calendar and receiving time determine when a delayed receipt
   can support the protected stock level again.
 - Dampeners. A dampener suppresses small date changes. Only shifts beyond the directional threshold in calendar days trigger advice, at most once per eligible receipt or release.
-- Protected stock. Both safety stock policies protect the reserve from excess and `reschedule_out` advice. For ROP, protect the higher of safety stock and the reorder level. The level is maximum stock for min/max or the reorder point plus one fixed lot for FOQ.
-- Excess. The planner checks for displaced receipts first. For eligible receipts, it recommends `cancel` for the full balance or `decrease_qty` for a smaller legal balance. It changes no orders or assignments. One receipt can have both a date change and a decrease.
+- Protected stock. Both safety stock policies protect the reserve from excess and `reschedule_out` advice. For ROP, protect the higher of safety stock and the reorder level. The level is maximum stock for min/max or the reorder point plus the good units of one fixed lot for FOQ. If several sources share the best priority on Day 0, use the largest of their fixed lots.
+- Excess. The planner checks for displaced receipts first. For eligible receipts, it recommends `cancel` for the full balance or `decrease_qty` for a smaller legal balance. It changes no orders or assignments. For a work order with a yield loss, it applies the minimum and multiple to units started and suggests good units. For such an order it ignores the last millionth, which can come from rounding. One receipt can have both a date change and a decrease.
 
 If you build a snapshot directly for `mrp_core::plan`, supply complete group and POQ windows and full forecast history.
 Include matching sales and buckets through the calculation cutoff plus each policy's lookback. See the [snapshot requirements](docs/wamn-adaptation.md#direct-snapshots).
@@ -949,6 +961,7 @@ These groups cover the first external review and the final corrections.
   safety stock until the new availability date and displaced receipts through conversion.
 - Extraction. `extract_horizon` and `extract_orders` cover nested POQ windows and forecast history. `extract_work_orders` covers exhausted inputs and rejection of initial requirements that round to zero.
 - Posting and allocation. `ops` covers reservation transfers, undated demand, exact conversion and totals independent of allocation ID order. `extract_allocations` covers unit conversion and the difference between transfers awaiting dispatch and goods in transit.
+- Planned yield. `planned_yield` in both crates covers lot sizes, inputs, hours, firming, conversion, progress and advice. `extract_advisory` covers the operation time in the scheduler.
 - Production. `extract_work_orders` covers manual jobs before and after progress. `regression_db`
   covers unstarted orders, firm planned orders without inputs and supply for future jobs. `convert`
   and `cli` cover fallback assignments and changes to availability.

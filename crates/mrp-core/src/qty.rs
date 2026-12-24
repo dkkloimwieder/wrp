@@ -243,6 +243,54 @@ pub fn ceil_to_multiple(qty: Decimal, multiple: Decimal) -> Result<Decimal, Plan
     checked_add(qty, checked_sub(multiple, remainder)?)
 }
 
+/// Returns `qty * numerator / denominator`, rounded up once to six places.
+///
+/// Uses whole numbers, so the product of two long quantities stays exact.
+///
+/// # Errors
+///
+/// Returns an error for a negative number, a zero denominator or a result out of range.
+pub fn ceil_ratio(
+    qty: Decimal,
+    numerator: Decimal,
+    denominator: Decimal,
+) -> Result<Decimal, PlanError> {
+    if qty < Decimal::ZERO {
+        return Err(error::invalid_quantity("quantity to convert", qty));
+    }
+    if denominator.is_zero() {
+        return Err(error::division_by_zero("quantity ratio"));
+    }
+    if numerator < Decimal::ZERO || denominator < Decimal::ZERO {
+        return Err(error::invalid_quantity(
+            "quantity ratio",
+            numerator.min(denominator),
+        ));
+    }
+    let overflow = || error::arithmetic_overflow("quantity ratio");
+    let (qty, numerator) = (qty.normalize(), numerator.normalize());
+    let denominator = denominator.normalize();
+    let up = REQUIREMENT_SCALE + denominator.scale();
+    let down = qty.scale() + numerator.scale();
+    let power = |places: u32| 10_u128.checked_pow(places).ok_or_else(overflow);
+    let product = qty
+        .mantissa()
+        .unsigned_abs()
+        .checked_mul(numerator.mantissa().unsigned_abs())
+        .and_then(|n| n.checked_mul(power(up.saturating_sub(down)).ok()?))
+        .ok_or_else(overflow)?;
+    let divisor = denominator
+        .mantissa()
+        .unsigned_abs()
+        .checked_mul(power(down.saturating_sub(up))?)
+        .ok_or_else(overflow)?;
+    i128::try_from(product.div_ceil(divisor))
+        .ok()
+        .and_then(|units| Decimal::try_from_i128_with_scale(units, REQUIREMENT_SCALE).ok())
+        .map(|rounded| rounded.normalize())
+        .ok_or_else(overflow)
+}
+
 /// Rounds a nonnegative quantity down to a positive lot multiple.
 pub fn floor_to_multiple(qty: Decimal, multiple: Decimal) -> Result<Decimal, PlanError> {
     checked_sub(qty, lot_remainder(qty, multiple)?)
@@ -279,6 +327,7 @@ mod tests {
 
     const ONE: Decimal = Decimal::ONE;
     const ZERO: Decimal = Decimal::ZERO;
+    const ONE_HUNDRED: Decimal = Decimal::ONE_HUNDRED;
 
     #[test]
     fn component_rounds_half_up_at_six_places() -> Result<(), PlanError> {
@@ -476,6 +525,37 @@ mod tests {
         assert_eq!(checked_sub(ZERO, fraction)?, -fraction);
         assert_eq!(min(fraction, -fraction), -fraction);
         assert_eq!(max(-fraction, fraction), fraction);
+        Ok(())
+    }
+
+    #[test]
+    fn ratios_round_up_without_losing_a_long_product() -> Result<(), PlanError> {
+        let big: Decimal = "999999999999.999999".parse().unwrap();
+        assert_eq!(ceil_ratio(big, big, big)?, big);
+        assert_eq!(
+            ceil_ratio(Decimal::TEN, ONE_HUNDRED, 95.into())?,
+            Decimal::new(10_526_316, 6)
+        );
+        assert_eq!(
+            ceil_ratio(Decimal::new(1, 9), ONE, ONE)?,
+            Decimal::new(1, 6)
+        );
+        assert_eq!(ceil_ratio(ZERO, ONE, 3.into())?, ZERO);
+        assert!(
+            ceil_ratio(-ONE, ONE, ONE)
+                .unwrap_err()
+                .is_invalid_quantity()
+        );
+        assert!(
+            ceil_ratio(ONE, ONE, ZERO)
+                .unwrap_err()
+                .is_division_by_zero()
+        );
+        assert!(
+            ceil_ratio(Decimal::MAX, Decimal::MAX, ONE)
+                .unwrap_err()
+                .is_arithmetic_overflow()
+        );
         Ok(())
     }
 

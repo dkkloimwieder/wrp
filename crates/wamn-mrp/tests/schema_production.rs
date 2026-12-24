@@ -256,10 +256,10 @@ async fn work_order_keeps_its_plan_and_optional_lineage(pool: PgPool) -> Result<
     manufacturing_definition(&pool).await?;
     sqlx::raw_sql(
         "INSERT INTO work_order (number, subsidiary_id, type_id, status_id, site_location_id,
-                                 item_id, bom_id, bom_revision_id, quantity, uom_id, planned_start_at)
+                                 item_id, bom_id, bom_revision_id, quantity, start_qty, uom_id, planned_start_at)
          SELECT 'WO', (SELECT id FROM subsidiary), (SELECT id FROM work_order_type WHERE code = 'standard'),
                 (SELECT id FROM work_order_status WHERE code = 'open'), site_location_id,
-                (SELECT id FROM item WHERE number = 'PRODUCT'), bom_id, id, 5,
+                (SELECT id FROM item WHERE number = 'PRODUCT'), bom_id, id, 5, 5,
                 (SELECT id FROM unit_of_measure WHERE code = 'EA'), '2026-12-20 00:00Z'
          FROM bom_revision WHERE number = 'M-A-1';
 
@@ -339,8 +339,8 @@ async fn work_order_keeps_its_plan_and_optional_lineage(pool: PgPool) -> Result<
     }
     for (constraint, sql) in [
         ("work_order_number_key",
-         "INSERT INTO work_order (number, subsidiary_id, type_id, status_id, site_location_id, item_id, quantity, uom_id)
-          SELECT number, subsidiary_id, type_id, status_id, site_location_id, item_id, quantity, uom_id FROM work_order"),
+         "INSERT INTO work_order (number, subsidiary_id, type_id, status_id, site_location_id, item_id, quantity, start_qty, uom_id)
+          SELECT number, subsidiary_id, type_id, status_id, site_location_id, item_id, quantity, quantity, uom_id FROM work_order"),
         ("work_order_operation_number_key", "UPDATE work_order_operation SET number = 'WO-10' WHERE line_number = 20"),
         ("work_order_operation_work_order_id_line_number_key", "UPDATE work_order_operation SET line_number = 10 WHERE line_number = 20"),
         ("work_order_operation_line_number_key", "UPDATE work_order_operation_line SET number = 'WO-10-1' WHERE line_number = 2"),
@@ -387,8 +387,8 @@ async fn work_order_keeps_its_plan_and_optional_lineage(pool: PgPool) -> Result<
 
     // Manual work can reuse local numbers without a BOM or operation lineage.
     sqlx::raw_sql(
-        "INSERT INTO work_order (number, subsidiary_id, type_id, status_id, site_location_id, item_id, quantity, uom_id)
-         SELECT 'MANUAL', subsidiary_id, type_id, status_id, site_location_id, item_id, quantity, uom_id FROM work_order;
+        "INSERT INTO work_order (number, subsidiary_id, type_id, status_id, site_location_id, item_id, quantity, start_qty, uom_id)
+         SELECT 'MANUAL', subsidiary_id, type_id, status_id, site_location_id, item_id, quantity, quantity, uom_id FROM work_order;
          INSERT INTO work_order_operation (work_order_id, line_number, number, type_id, status_id, work_center_id)
          SELECT (SELECT id FROM work_order WHERE number = 'MANUAL'), 10, 'MANUAL-10',
                 type_id, status_id, work_center_id FROM work_order_operation WHERE number = 'WO-10';

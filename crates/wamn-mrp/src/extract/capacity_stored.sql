@@ -13,17 +13,18 @@ WITH firms AS (
     WHERE f.status = 'firmed' OR (
         ws.open AND f.links = 1 AND w.item_id = f.item_id AND w.site_location_id = f.site_location_id
         AND w.bom_revision_id = f.bom_revision_id AND w.quantity * u.conversion_rate = f.quantity
+        AND w.start_qty * u.conversion_rate = f.start_qty
         AND (w.planned_start_at AT TIME ZONE $1)::date = f.release_date
         AND (w.planned_end_at AT TIME ZONE $1)::date = f.receipt_date
         AND ARRAY(
             SELECT (o.bom_operation_id, o.work_center_id,
                     (o.planned_start_at AT TIME ZONE $1)::date, (o.planned_end_at AT TIME ZONE $1)::date,
-                    coalesce(o.quantity * ou.conversion_rate, w.quantity * u.conversion_rate))
+                    coalesce(o.quantity * ou.conversion_rate, w.start_qty * u.conversion_rate))
             FROM work_order_operation o
             JOIN unit_of_measure ou ON ou.id = coalesce(o.uom_id, w.uom_id)
             WHERE o.work_order_id = w.id ORDER BY o.bom_operation_id
         ) = ARRAY(
-            SELECT (h.bom_operation_id, h.work_center_id, f.release_date, f.receipt_date, f.quantity)
+            SELECT (h.bom_operation_id, h.work_center_id, f.release_date, f.receipt_date, f.start_qty)
             FROM mrp_firm_planned_order_load h
             WHERE h.firm_planned_order_id = f.id
             GROUP BY h.bom_operation_id, h.work_center_id ORDER BY h.bom_operation_id

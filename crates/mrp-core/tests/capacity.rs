@@ -68,6 +68,20 @@ fn cap(s: &mut PlanningSnapshot) -> &mut CapacityInput {
         .unwrap_or_else(|| unreachable!("shop must have capacity"))
 }
 
+// The recorded checksums are older than planned yields. Both quantities must be
+// equal at a whole yield, and all other text must be as before.
+fn json_without_start_qty(result: &PlanningResult, json: &str) -> String {
+    for order in &result.planned_orders {
+        assert_eq!(order.start_qty.to_string(), order.quantity.to_string());
+    }
+    let mut parts = json.split(",\"start_qty\":\"");
+    let mut old = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        old += part.split_once('"').map_or("", |(_, rest)| rest);
+    }
+    old
+}
+
 #[test]
 fn capacity_01_old_snapshots_and_disabled_plans() {
     let mut checksum = 0u64;
@@ -78,7 +92,7 @@ fn capacity_01_old_snapshots_and_disabled_plans() {
         assert!(!old.contains("\"capacity\""));
         let r = plan(&s).unwrap();
         assert_eq!(r, plan(&serde_json::from_str(&old).unwrap()).unwrap());
-        let json = serde_json::to_string(&r).unwrap();
+        let json = json_without_start_qty(&r, &serde_json::to_string(&r).unwrap());
         assert!(!json.contains("load_s"));
         for byte in json.bytes() {
             checksum = checksum.wrapping_mul(31).wrapping_add(u64::from(byte));

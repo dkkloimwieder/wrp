@@ -481,10 +481,10 @@ async fn work_orders_and_firm_planned_orders_keep_their_inputs_and_external_pegs
     let firm_planned_order: Uuid = sqlx::query_scalar(
         "INSERT INTO mrp_firm_planned_order
             (id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
-             item_source_id, order_type, bom_id, bom_revision_id, quantity, release_date,
+             item_source_id, order_type, bom_id, bom_revision_id, quantity, start_qty, release_date,
              receipt_date, available_date)
          SELECT uuidv7(), uuidv7(), uuidv7(), item_id, site_location_id, $2,
-                id, 'work', bom_id, bom_revision_id, 6, $3, $4, $4
+                id, 'work', bom_id, bom_revision_id, 6, 6, $3, $4, $4
          FROM item_source WHERE id = $1 RETURNING id",
     )
     .bind(source)

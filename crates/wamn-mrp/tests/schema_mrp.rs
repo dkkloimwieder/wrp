@@ -293,10 +293,10 @@ async fn subsidiary_scope_requires_simulation(pool: PgPool) -> Result<(), sqlx::
 // so the supply key does not duplicate the planned order supply.
 const INSERT_PLAN: &str =
     "INSERT INTO mrp_planned_order (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
-                                    item_source_id, order_type, vendor_id, quantity, required_release_date,
+                                    item_source_id, order_type, vendor_id, quantity, start_qty, required_release_date,
                                     release_date, receipt_date, available_date, trigger_type)
      SELECT uuidv7(), runs.run_id, item_id, site_location_id, default_demand_pool_id(),
-            id, 'purchase', vendor_id, 5, '2026-12-18', '2026-12-18', '2026-12-20', '2026-12-20', 'mrp_shortage'
+            id, 'purchase', vendor_id, 5, 5, '2026-12-18', '2026-12-18', '2026-12-20', '2026-12-20', 'mrp_shortage'
      FROM item_source CROSS JOIN (SELECT id AS run_id FROM mrp_run) runs";
 
 async fn check_source_changes(
@@ -353,10 +353,10 @@ async fn firm_planned_order_alone_keeps_the_source_item_and_site(pool: PgPool) -
         &pool,
         "INSERT INTO mrp_firm_planned_order (
              id, origin_run_id, origin_planned_order_id, item_id, site_location_id,
-             demand_pool_id, item_source_id, order_type, vendor_id, quantity,
+             demand_pool_id, item_source_id, order_type, vendor_id, quantity, start_qty,
              release_date, receipt_date, available_date)
          SELECT uuidv7(), uuidv7(), uuidv7(), item_id, site_location_id, default_demand_pool_id(),
-                id, 'purchase', vendor_id, 5, '2026-12-18', '2026-12-20', '2026-12-20'
+                id, 'purchase', vendor_id, 5, 5, '2026-12-18', '2026-12-20', '2026-12-20'
          FROM item_source",
         "mrp_firm_planned_order_source_fk",
     )
@@ -537,10 +537,10 @@ async fn firm_planned_order_claims_a_planned_order_once_and_records_conversion(
         .await?;
     let claim = "INSERT INTO mrp_firm_planned_order (
                      id, origin_run_id, origin_planned_order_id, item_id, site_location_id,
-                     demand_pool_id, item_source_id, order_type, vendor_id, quantity,
+                     demand_pool_id, item_source_id, order_type, vendor_id, quantity, start_qty,
                      release_date, receipt_date, available_date)
                  SELECT uuidv7(), mrp_run_id, id, item_id, site_location_id, demand_pool_id,
-                        item_source_id, order_type, vendor_id, quantity, release_date,
+                        item_source_id, order_type, vendor_id, quantity, quantity, release_date,
                         receipt_date, available_date
                  FROM mrp_planned_order";
     sqlx::query(claim).execute(&pool).await?;
@@ -678,10 +678,10 @@ async fn missing_run_fails_the_foreign_key_at_insert(pool: PgPool) -> Result<(),
     running_outputs(&pool).await?;
     for sql in [
         "INSERT INTO mrp_planned_order (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
-                                        item_source_id, order_type, vendor_id, quantity, required_release_date,
+                                        item_source_id, order_type, vendor_id, quantity, start_qty, required_release_date,
                                         release_date, receipt_date, available_date, trigger_type)
          SELECT uuidv7(), uuidv7(), item_id, site_location_id, demand_pool_id, item_source_id,
-                order_type, vendor_id, quantity, required_release_date, release_date, receipt_date,
+                order_type, vendor_id, quantity, quantity, required_release_date, release_date, receipt_date,
                 available_date, trigger_type FROM mrp_planned_order",
         "INSERT INTO mrp_supply (id, mrp_run_id, supply_type, item_id, site_location_id, demand_pool_id)
          SELECT uuidv7(), uuidv7(), 'inventory', item_id, site_location_id, demand_pool_id FROM mrp_planned_order",

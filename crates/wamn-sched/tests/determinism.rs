@@ -73,9 +73,9 @@ async fn seed(pool: &PgPool) -> Result<Uuid> {
                 (SELECT id FROM item_status WHERE code = 'active')
          FROM (VALUES (30, 'Kit'), (31, 'Part')) i(n, code) ORDER BY 1;
          INSERT INTO work_order (id, number, subsidiary_id, site_location_id, item_id, uom_id,
-                                 quantity, required_completion_at, type_id, status_id)
+                                 quantity, start_qty, required_completion_at, type_id, status_id)
          SELECT fixture_id(n), code, fixture_id(1), fixture_id(2), fixture_id(31), fixture_id(5),
-                1, '2026-01-07 00:00Z', (SELECT id FROM work_order_type WHERE code = 'standard'),
+                1, 1, '2026-01-07 00:00Z', (SELECT id FROM work_order_type WHERE code = 'standard'),
                 (SELECT id FROM work_order_status WHERE code = 'open')
          FROM (VALUES (32, 'WO-A'), (33, 'WO-B'), (55, 'WO-C'), (56, 'WO-D')) w(n, code) ORDER BY 1;
          INSERT INTO work_order_operation
@@ -126,10 +126,10 @@ async fn seed(pool: &PgPool) -> Result<Uuid> {
          FROM (VALUES (49, 30, 41, 43), (50, 31, 42, 44)) s(n, i, b, rev) ORDER BY 1;
          INSERT INTO mrp_planned_order
             (id, mrp_run_id, item_id, site_location_id, demand_pool_id, item_source_id,
-             order_type, bom_id, bom_revision_id, quantity, required_release_date,
+             order_type, bom_id, bom_revision_id, quantity, start_qty, required_release_date,
              release_date, receipt_date, available_date, trigger_type)
          SELECT fixture_id(n), fixture_id(40), s.item_id, s.site_location_id, default_demand_pool_id(),
-                s.id, 'work', s.bom_id, s.bom_revision_id, 1, '2026-01-05', '2026-01-05',
+                s.id, 'work', s.bom_id, s.bom_revision_id, 1, 1, '2026-01-05', '2026-01-05',
                 '2026-01-07', '2026-01-07', 'mrp_shortage'
          FROM (VALUES (51, 49), (52, 50)) p(n, source) JOIN item_source s ON s.id = fixture_id(source)
          ORDER BY 1;

@@ -55,7 +55,8 @@ pub(super) async fn display(pool: &PgPool, requested: Option<Uuid>) -> Result<()
 
     let planned_orders = sqlx::query(
         "SELECT p.id::text, i.number, concat_ws(' ', s.number, s.name), p.order_type,
-                trim_scale(p.quantity)::text, p.release_date::text, p.receipt_date::text,
+                trim_scale(p.quantity)::text,
+                CASE WHEN p.order_type = 'work' THEN trim_scale(p.start_qty)::text END, p.release_date::text, p.receipt_date::text,
                 p.available_date::text, coalesce(p.projected_available_date::text, 'unknown')
          FROM mrp_planned_order p JOIN item i ON i.id = p.item_id
          JOIN location s ON s.id = p.site_location_id
@@ -139,6 +140,7 @@ pub(super) async fn display(pool: &PgPool, requested: Option<Uuid>) -> Result<()
             "Site",
             "Type",
             "Qty",
+            "Start qty",
             "Release",
             "Receipt",
             "Available",

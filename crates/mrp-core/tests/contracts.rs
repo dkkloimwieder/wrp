@@ -90,7 +90,8 @@ fn result_preserves_local_references_and_unknown_coverage() -> serde_json::Resul
             "id": 5, "node": {"item_id": "pump", "site_location_id": "mill", "demand_pool_id": "common"},
             "item_source_id": "route", "order_type": "work", "intercompany": false, "vendor_id": null,
             "src_site_location_id": null, "bom_id": "kit", "bom_revision_id": "rev", "split_index": 1,
-            "quantity": "10", "required_release_date": "2026-01-01", "release_date": "2026-01-02",
+            "quantity": "10", "start_qty": "12.5",
+            "required_release_date": "2026-01-01", "release_date": "2026-01-02",
             "receipt_date": "2026-01-08", "available_date": "2026-01-09",
             "projected_available_date": null, "past_due": true, "trigger_type": "mrp_shortage"
         }],

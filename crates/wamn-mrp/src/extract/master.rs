@@ -193,7 +193,7 @@ async fn sources(db: &mut PgConnection, timezone: &str) -> Result<Vec<ItemSource
                      ELSE stock.conversion_rate END AS parent_stock_rate,
                 (s.effective_at AT TIME ZONE $1::text)::date AS effective_date,
                 (s.expiration_at AT TIME ZONE $1::text)::date AS expiration_date,
-                s.lead_time_days, s.min_order_qty, s.max_order_qty, s.order_multiple
+                s.lead_time_days, s.yield_pct, s.min_order_qty, s.max_order_qty, s.order_multiple
          FROM item_source s JOIN item i ON i.id = s.item_id
          LEFT JOIN unit_of_measure stock ON s.source_type = 'make' AND stock.id = i.stock_uom_id
          LEFT JOIN vendor_calendar vc ON vc.vendor_id = s.vendor_id AND s.active
@@ -234,6 +234,7 @@ async fn sources(db: &mut PgConnection, timezone: &str) -> Result<Vec<ItemSource
                 lead_time_days: days("lead_time_days", row.try_get("lead_time_days")?)?,
                 lead_time_fixed_days: None,
                 lead_time_per_unit_days: None,
+                yield_pct: row.try_get("yield_pct")?,
                 min_order_qty: row.try_get("min_order_qty")?,
                 max_order_qty: row.try_get("max_order_qty")?,
                 order_multiple: row.try_get("order_multiple")?,

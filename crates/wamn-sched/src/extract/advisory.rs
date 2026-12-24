@@ -29,9 +29,12 @@ struct Advisory {
     earliest_start_at: Option<DateTime<Utc>>,
     due_at: Option<DateTime<Utc>>,
     quantity: Option<Decimal>,
+    // Fail fast reports the first bad column, so keep this field after quantity.
+    start_qty: Option<Decimal>,
     raw_release_date: String,
     raw_receipt_date: String,
     raw_quantity: String,
+    raw_start_qty: String,
     /// Order of splits with equal keys.
     rank: i64,
     bom_revision_id: Uuid,
@@ -73,13 +76,13 @@ pub(super) async fn load(
     let rows = sqlx::query_as::<_, Advisory>(
         "WITH advisory AS (
              SELECT 'firm_planned_order' AS order_type, id, item_id, site_location_id, demand_pool_id,
-                    release_date, receipt_date, quantity, bom_revision_id, origin_run_id, origin_planned_order_id,
+                    release_date, receipt_date, quantity, start_qty, bom_revision_id, origin_run_id, origin_planned_order_id,
                     (SELECT p.split_index FROM mrp_planned_order p
                      WHERE p.mrp_run_id = f.origin_run_id AND p.id = f.origin_planned_order_id) AS split_index
              FROM mrp_firm_planned_order f WHERE status = 'firmed' AND order_type = 'work'
              UNION ALL
              SELECT 'planned', id, item_id, site_location_id, demand_pool_id,
-                    release_date, receipt_date, quantity, bom_revision_id, mrp_run_id, id, split_index
+                    release_date, receipt_date, quantity, start_qty, bom_revision_id, mrp_run_id, id, split_index
              FROM mrp_planned_order p
              WHERE mrp_run_id = $1 AND order_type = 'work'
                AND NOT EXISTS (SELECT 1 FROM mrp_firm_planned_order c
@@ -90,8 +93,9 @@ pub(super) async fn load(
                     CASE WHEN $3 OR isfinite(release_date) THEN release_date END AS release_date,
                     CASE WHEN $3 OR isfinite(receipt_date) THEN receipt_date END AS receipt_date,
                     CASE WHEN $3 OR abs(quantity) < 'Infinity' THEN quantity END AS quantity,
+                    CASE WHEN $3 OR abs(start_qty) < 'Infinity' THEN start_qty END AS start_qty,
                     release_date::text AS raw_release_date, receipt_date::text AS raw_receipt_date,
-                    quantity::text AS raw_quantity
+                    quantity::text AS raw_quantity, start_qty::text AS raw_start_qty
              FROM advisory
          )
          SELECT a.*, i.number AS item_number, l.number AS site_number, p.number AS pool_number,
@@ -151,6 +155,10 @@ pub(super) async fn load(
         if row.quantity.is_none() {
             invalid("quantity", &row.raw_quantity, "quantity");
         }
+        // A bad quantity already reports this order.
+        if row.quantity.is_some() && row.start_qty.is_none() {
+            invalid("start_qty", &row.raw_start_qty, "quantity");
+        }
         let mut faults = Faults {
             fail_fast: options.fail_fast,
             header: messages,
@@ -165,10 +173,12 @@ pub(super) async fn load(
             faults.report_header(error::missing_bom_operation(&durable_key, &reason), reason)?;
         }
         let quantity = row.quantity.unwrap_or_default();
+        // Operations process every unit started, including the later scrap.
+        let start_qty = row.start_qty.unwrap_or_default();
         let mut operations = Vec::new();
         for step in steps {
             faults.line_number = step.try_get("line_number")?;
-            operations.push(routes.operation(step, &durable_key, quantity, None, &mut faults)?);
+            operations.push(routes.operation(step, &durable_key, start_qty, None, &mut faults)?);
         }
         let order = SchedOrder {
             order_ref,

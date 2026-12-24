@@ -513,9 +513,9 @@ async fn firm_hours_need_capacity_only_when_reconstructed(pool: PgPool) -> Resul
         "UPDATE item_planning_policy SET planning_method='none';
          INSERT INTO mrp_firm_planned_order
              (id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
-              item_source_id, order_type, bom_id, bom_revision_id, quantity, release_date, receipt_date, available_date)
+              item_source_id, order_type, bom_id, bom_revision_id, quantity, start_qty, release_date, receipt_date, available_date)
          SELECT uuidv7(),uuidv7(),uuidv7(),item_id,site_location_id,default_demand_pool_id(),
-                id,'work',bom_id,bom_revision_id,2,'2026-01-06','2026-01-07','2026-01-07' FROM item_source;
+                id,'work',bom_id,bom_revision_id,2, 2,'2026-01-06','2026-01-07','2026-01-07' FROM item_source;
          UPDATE item_source SET active=false;"
     ).execute(&pool).await?;
     let error = extract(&pool, &options())
@@ -1115,9 +1115,9 @@ async fn row_21_edits_reconstruct_the_converted_job(pool: PgPool) -> Result<()> 
     let firms = firm_lots(&pool, 10, 10, 0).await?;
     wamn_mrp::convert_firm_planned_order(&pool, firms[0]).await?;
     for (sql, date, seconds) in [
-        ("UPDATE work_order SET quantity=11", 2, 36000),
+        ("UPDATE work_order SET quantity=11, start_qty=11", 2, 36000),
         (
-            "UPDATE work_order SET quantity=10, planned_end_at=planned_end_at + interval '1 day'",
+            "UPDATE work_order SET quantity=10, start_qty=10, planned_end_at=planned_end_at + interval '1 day'",
             3,
             36000,
         ),

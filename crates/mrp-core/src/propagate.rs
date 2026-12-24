@@ -490,7 +490,7 @@ impl Timing<'_> {
     ) -> Result<ActionMessage, PlanError> {
         let (target, quantity) = match self {
             Self::Existing(receipt) => (net::receipt_target(receipt)?, receipt.remaining_qty),
-            Self::Planned { order, id, .. } => (ActionTarget::PlannedOrder(*id), order.quantity),
+            Self::Planned { order, id, .. } => (ActionTarget::PlannedOrder(*id), order.quantity()),
         };
         Ok(ActionMessage {
             node: self.node().clone(),
@@ -521,7 +521,7 @@ impl Timing<'_> {
                     return Ok(Projected::On(order.available_date));
                 };
                 let schedule = calendars
-                    .for_quantity(order.source, order.quantity)?
+                    .for_quantity(order.source, order.start_qty)?
                     .forward(start, *gr_days)?;
                 Ok(Projected::On(
                     order.available_date.max(schedule.available_date),

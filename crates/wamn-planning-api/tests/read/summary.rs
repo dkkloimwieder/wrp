@@ -37,8 +37,8 @@ async fn new_schedule_does_not_compare_every_order_with_every_finish(pool: PgPoo
     let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO work_order
-         (number,subsidiary_id,site_location_id,item_id,uom_id,quantity,type_id,status_id)
-         SELECT n::text,subsidiary_id,site_location_id,item_id,uom_id,1,type_id,status_id
+         (number,subsidiary_id,site_location_id,item_id,uom_id,quantity, start_qty,type_id,status_id)
+         SELECT n::text,subsidiary_id,site_location_id,item_id,uom_id,1, 1,type_id,status_id
          FROM work_order CROSS JOIN generate_series(1,499) n",
     )
     .execute(&mut *tx)

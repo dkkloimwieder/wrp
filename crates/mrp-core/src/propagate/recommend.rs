@@ -341,21 +341,67 @@ fn eligible_date(
     Some(scheduled)
 }
 
+// The yield of an order is fixed when it is created. The yield of its source
+// can change later, but the order still needs its units started.
+struct OrderYield {
+    start: Decimal,
+    good: Decimal,
+}
+
+impl OrderYield {
+    fn new(receipt: &SupplyOccurrence) -> Result<Option<Self>, PlanError> {
+        let Some(start) = receipt.start_qty.filter(|qty| *qty > Decimal::ZERO) else {
+            return Ok(None);
+        };
+        let good = order_total(receipt, Decimal::ZERO)?;
+        Ok((good > Decimal::ZERO && good != start).then_some(Self { start, good }))
+    }
+
+    fn starts(&self, good: Decimal) -> Result<Decimal, PlanError> {
+        qty::ceil_ratio(good, self.start, self.good)
+    }
+
+    fn good_units(&self, start: Decimal) -> Result<Decimal, PlanError> {
+        qty::ceil_ratio(start, self.good, self.start)
+    }
+}
+
+fn order_total(receipt: &SupplyOccurrence, excess: Decimal) -> Result<Decimal, PlanError> {
+    let in_horizon = qty::checked_sub(receipt.remaining_qty, excess)?;
+    let needed = qty::checked_add(in_horizon, receipt.withheld_qty)?;
+    qty::checked_add(receipt.received_qty, needed)
+}
+
 fn decreased_quantity(
     receipt: &SupplyOccurrence,
     excess: Decimal,
     source: Option<&ItemSource>,
 ) -> Result<Decimal, PlanError> {
-    let in_horizon = qty::checked_sub(receipt.remaining_qty, excess)?;
-    let needed = qty::checked_add(in_horizon, receipt.withheld_qty)?;
-    let mut total = qty::checked_add(receipt.received_qty, needed)?;
+    let order = OrderYield::new(receipt)?;
+    let mut total = order_total(receipt, excess)?;
+    if let Some(order) = &order {
+        total = order.starts(total)?;
+    }
     if let Some(source) = source {
         total = total.max(source.min_order_qty);
         if let Some(multiple) = source.order_multiple {
             total = qty::ceil_to_multiple(total, multiple)?;
         }
     }
+    if let Some(order) = &order {
+        total = order.good_units(total)?;
+    }
     qty::checked_sub(total, receipt.received_qty)
+}
+
+// The good units of a lot round up, so a lot can exceed its need by one millionth.
+// Starting less would then not produce less than the whole order.
+fn only_rounding(receipt: &SupplyOccurrence, unused: Decimal) -> Result<bool, PlanError> {
+    let Some(order) = OrderYield::new(receipt)? else {
+        return Ok(false);
+    };
+    let needed = order_total(receipt, unused)?;
+    Ok(order.good_units(order.starts(needed)?)? >= order.good)
 }
 
 // Keep the documented pool order even though the decision waits for projection.
@@ -388,6 +434,11 @@ fn classify(
         let mut reviews = Vec::new();
         for (balance, (amount, excess)) in group.iter().zip(quantities) {
             let receipt = balance.receipt;
+            if only_rounding(receipt, balance.quantity)?
+                || (!excess.is_zero() && only_rounding(receipt, excess)?)
+            {
+                continue;
+            }
             let item = &receipt.node.item_id.0;
             let (action_type, quantity, suggested_qty, reason) = if !amount.is_zero() {
                 (
@@ -492,6 +543,9 @@ fn find_alternatives(
     let late = &mut pool.late_pegs;
     let mut candidates = Vec::new();
     for (index, balance) in group.iter().enumerate() {
+        if only_rounding(balance.receipt, balance.quantity)? {
+            continue;
+        }
         if let Some((key, date)) = dated_receipt(balance, dates) {
             candidates.push((date, &balance.receipt.durable_key, index, key));
         }

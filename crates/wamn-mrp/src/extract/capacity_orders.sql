@@ -19,7 +19,7 @@
     -- source no longer selects that revision for new lots.
     SELECT true, f.id, f.receipt_date, l.subsidiary_id, o.id, o.work_center_id,
            o.line_number, coalesce(o.number, f.id::text), o.setup_time, o.run_rate, 1, false,
-           f.quantity, f.quantity, true
+           f.start_qty, f.start_qty, true
     FROM mrp_firm_planned_order f JOIN location l ON l.id = f.site_location_id
     LEFT JOIN (bom_operation o JOIN bom_operation_status os ON os.id = o.status_id AND os.code = 'active')
            ON o.bom_revision_id = f.bom_revision_id

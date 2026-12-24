@@ -218,6 +218,8 @@ fn import_key(table: &catalog::Table, key: &catalog::Unique) -> Value {
     choice
 }
 
+const YIELD: &str = "Good units per 100 units started, as a decimal string above 0 and at most 100. Up to six decimal places. Only a make source can differ from 100. Use 100 for phantom items.";
+
 fn import_row(name: &str, tables: &BTreeMap<String, catalog::Table>, read: &Value) -> Value {
     let table = &tables[name];
     let mut fields = Properties::new();
@@ -242,7 +244,15 @@ fn import_row(name: &str, tables: &BTreeMap<String, catalog::Table>, read: &Valu
             ("location" | "sched_resource_group_member", "site_location")
                 | ("demand_forecast", "scenario")
         );
-        if col.required && !implied {
+        if (name, field) == ("work_order", "start_qty") {
+            schema["description"] = json!(
+                "Units started, including planned scrap. Use a decimal string to preserve precision. A new row without this field starts quantity units. For an existing row, it follows a new quantity while the two are equal."
+            );
+        } else if (name, field) == ("item_source", "yield_pct") {
+            schema["description"] = json!(format!(
+                "{YIELD} Use a decimal string to preserve precision. A new row without this field gets 100. An existing row keeps its value."
+            ));
+        } else if col.required && !implied {
             if table.keys.iter().all(|key| key.columns.contains(column)) {
                 required.push(field);
             } else if col.default.is_none() {

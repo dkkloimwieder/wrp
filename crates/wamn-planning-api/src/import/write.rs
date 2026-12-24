@@ -27,8 +27,16 @@ fn statement(name: &str, table: &Table) -> String {
             changes.push(format!(
                 "({present} AND t.{column} IS DISTINCT FROM s.{column})"
             ));
+            // Old documents name only the good units of a work order. Units started
+            // follow them until the two differ, because then the lot has its own yield.
+            let kept = if name == "work_order" && column == "start_qty" {
+                "CASE WHEN s.fields ? 'quantity' AND t.start_qty=t.quantity THEN s.quantity ELSE t.start_qty END"
+                    .to_owned()
+            } else {
+                format!("t.{column}")
+            };
             updates.push(format!(
-                "{column}=CASE WHEN {present} THEN s.{column} ELSE t.{column} END"
+                "{column}=CASE WHEN {present} THEN s.{column} ELSE {kept} END"
             ));
         }
     }
@@ -101,6 +109,19 @@ async fn execute(
         updated,
         deleted: None,
     })
+}
+
+/// Returns the reason for a failed check that has only the field `yield_pct` at fault.
+pub(super) fn yield_reason(check: &str) -> Option<&'static str> {
+    match check {
+        "item_source_yield_pct_check" => {
+            Some("must be above 0 and at most 100, with up to six decimal places")
+        }
+        "item_source_yield_type_check" => {
+            Some("must be 100, because only a make source can have a yield below 100")
+        }
+        _ => None,
+    }
 }
 
 pub(super) async fn merge(
@@ -209,8 +230,11 @@ pub(super) async fn merge(
             }
         }
         let row = &rows[low];
+        let yield_reason = constraint.and_then(yield_reason);
         let field = if let Some(column) = column {
             table.field(column).to_string()
+        } else if yield_reason.is_some() {
+            "yield_pct".into()
         } else if oversized {
             table
                 .keys
@@ -239,7 +263,12 @@ pub(super) async fn merge(
                 }
                 .into()
             },
-            |c| format!("Constraint {c} failed."),
+            |c| {
+                yield_reason.map_or_else(
+                    || format!("Constraint {c} failed."),
+                    |reason| format!("The yield {reason}."),
+                )
+            },
         );
         errors.push(RowError::new(name, start + low, &field, message));
     }

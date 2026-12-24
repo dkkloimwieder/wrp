@@ -55,7 +55,7 @@ impl Production<'_> {
     // None asks the caller to retry the entire split with a smaller buffer.
     pub fn place(
         &self,
-        quantity: Decimal,
+        start_qty: Decimal,
         booked: &Bookings,
         trial: &mut Bookings,
         fallback: impl FnOnce() -> Result<NaiveDate, PlanError>,
@@ -81,7 +81,7 @@ impl Production<'_> {
             .map(|op| {
                 Ok(RemainingOperation {
                     work_center_id: op.work_center_id.clone(),
-                    remaining_s: op.required_s(quantity)?,
+                    remaining_s: op.required_s(start_qty)?,
                 })
             })
             .collect::<Result<Vec<_>, PlanError>>()?;

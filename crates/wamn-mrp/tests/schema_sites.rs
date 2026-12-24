@@ -98,10 +98,10 @@ async fn planned_order(pool: &PgPool, destination: Uuid, origin: Uuid) -> sqlx::
     sqlx::query_scalar(
         "INSERT INTO mrp_planned_order
              (id, mrp_run_id, item_id, site_location_id, demand_pool_id, item_source_id,
-              order_type, src_site_location_id, quantity, required_release_date, release_date,
+              order_type, src_site_location_id, quantity, start_qty, required_release_date, release_date,
               receipt_date, available_date, trigger_type)
          SELECT uuidv7(), (SELECT id FROM mrp_run), item_id, $1, default_demand_pool_id(), id,
-                'transfer', $2, 1, '2026-01-05', '2026-01-05', '2026-01-06', '2026-01-06', 'mrp_shortage'
+                'transfer', $2, 1, 1, '2026-01-05', '2026-01-05', '2026-01-06', '2026-01-06', 'mrp_shortage'
          FROM item_source RETURNING id",
     )
     .bind(destination)
@@ -134,9 +134,9 @@ async fn firm_planned_order(pool: &PgPool, destination: Uuid, origin: Uuid) -> s
     sqlx::query_scalar(
         "INSERT INTO mrp_firm_planned_order
              (id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
-              item_source_id, order_type, src_site_location_id, quantity, release_date, receipt_date, available_date)
+              item_source_id, order_type, src_site_location_id, quantity, start_qty, release_date, receipt_date, available_date)
          SELECT uuidv7(), mrp_run_id, id, item_id, $1, demand_pool_id, item_source_id,
-                order_type, $2, quantity, release_date, receipt_date, available_date
+                order_type, $2, quantity, quantity, release_date, receipt_date, available_date
          FROM mrp_planned_order RETURNING id",
     )
     .bind(destination)

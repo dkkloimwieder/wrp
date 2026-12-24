@@ -1,7 +1,7 @@
 -- Keep running operations in the MRP load. Multiple executions of one
 -- operation contribute progress to the same target.
 WITH steps AS (
-    SELECT w.id AS work_order_id, w.quantity, w.built_quantity,
+    SELECT w.id AS work_order_id, w.quantity, w.start_qty, w.built_quantity,
            w.uom_id AS order_unit, i.uom_type_id, w.subsidiary_id,
            (coalesce(w.planned_end_at, w.required_completion_at) AT TIME ZONE $1)::date AS receipt_date,
            o.id AS work_operation_id, o.bom_operation_id, o.work_center_id,

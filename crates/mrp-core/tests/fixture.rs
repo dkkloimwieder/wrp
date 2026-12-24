@@ -263,6 +263,7 @@ fn result([sale, input]: [ReqId; 2], [job, purchase]: [PlannedOrderId; 2]) -> Pl
         bom_revision_id: Some(ExtKey("revision".into())),
         split_index: 1,
         quantity: Decimal::ONE,
+        start_qty: Decimal::ONE,
         required_release_date: day(1),
         release_date: day(1),
         receipt_date: day(3),

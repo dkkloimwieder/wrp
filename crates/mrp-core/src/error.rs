@@ -48,6 +48,14 @@ enum ErrorType {
     },
     #[error("missing effective route for {0:?} on {1} with sources {2:?}")]
     MissingRoute(NodeKey, NaiveDate, Box<[ExtKey]>),
+    #[error(
+        "phantom item {} has a yield below 100 at source {source_id:?}, but MRP makes no order for it",
+        node.item_id.0
+    )]
+    PhantomYield {
+        node: Box<NodeKey>,
+        source_id: ExtKey,
+    },
     #[error("missing planning policy for {0:?}")]
     MissingPolicy(NodeKey),
     #[error("invalid {field} for {key}")]
@@ -136,6 +144,13 @@ pub(crate) fn missing_route(node: NodeKey, day: NaiveDate, sources: Box<[ExtKey]
 
 pub(crate) fn missing_policy(node: NodeKey) -> PlanError {
     capture(ErrorType::MissingPolicy(node))
+}
+
+pub(crate) fn phantom_yield(node: NodeKey, source_id: ExtKey) -> PlanError {
+    capture(ErrorType::PhantomYield {
+        node: Box::new(node),
+        source_id,
+    })
 }
 
 pub(crate) fn invalid_snapshot(field: &'static str, key: impl fmt::Debug) -> PlanError {
@@ -234,10 +249,17 @@ impl PlanError {
         matches!(self.error_type, ErrorType::LotLimitExceeded { .. })
     }
 
-    /// Source whose lot constraints failed, when applicable.
+    /// Whether a phantom item has a make source with a yield below 100.
+    pub fn is_phantom_yield(&self) -> bool {
+        matches!(self.error_type, ErrorType::PhantomYield { .. })
+    }
+
+    /// Source whose lot constraints or yield failed, when applicable.
     pub fn item_source_id(&self) -> Option<&ExtKey> {
         match &self.error_type {
-            ErrorType::InfeasibleLot(id) => Some(id),
+            ErrorType::InfeasibleLot(id) | ErrorType::PhantomYield { source_id: id, .. } => {
+                Some(id)
+            }
             _ => None,
         }
     }
@@ -320,10 +342,11 @@ impl PlanError {
         }
     }
 
-    /// Item and site with a policy, route selection or lot sizing error.
+    /// Item and site with a policy, route selection, lot sizing or phantom yield error.
     pub fn node(&self) -> Option<&NodeKey> {
         match &self.error_type {
             ErrorType::MissingRoute(node, ..) | ErrorType::MissingPolicy(node) => Some(node),
+            ErrorType::PhantomYield { node, .. } => Some(node),
             ErrorType::LotLimitExceeded { node, .. } => node.as_ref(),
             _ => None,
         }

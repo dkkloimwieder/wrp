@@ -42,8 +42,10 @@ pub struct FirmPlannedOrder {
     pub bom_id: Option<Uuid>,
     /// BOM revision selected by the planning run.
     pub bom_revision_id: Option<Uuid>,
-    /// Lot quantity in the item's family base unit.
+    /// Expected good units in the item's family base unit.
     pub quantity: Decimal,
+    /// Units started, equal to the good units for purchases and transfers.
+    pub start_qty: Decimal,
     /// Attainable release date.
     pub release_date: NaiveDate,
     /// Nominal receipt date.
@@ -115,10 +117,10 @@ pub async fn firm_planned_order(
         "INSERT INTO mrp_firm_planned_order (
              id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
              item_source_id, order_type, intercompany, vendor_id, src_site_location_id,
-             bom_id, bom_revision_id, quantity, release_date, receipt_date, available_date)
+             bom_id, bom_revision_id, quantity, start_qty, release_date, receipt_date, available_date)
          SELECT uuidv7(), mrp_run_id, id, item_id, site_location_id, demand_pool_id,
                 item_source_id, order_type, intercompany, vendor_id, src_site_location_id,
-                bom_id, bom_revision_id, quantity, release_date, receipt_date, available_date
+                bom_id, bom_revision_id, quantity, start_qty, release_date, receipt_date, available_date
          FROM mrp_planned_order WHERE id = $1 AND mrp_run_id = $2
          RETURNING *, (SELECT snapshot_at FROM mrp_run WHERE id = $2) AS origin_snapshot_at,
                    true AS created",

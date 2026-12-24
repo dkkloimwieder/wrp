@@ -354,10 +354,9 @@ fn shorter_cutoff_limit(
     if lost.is_zero() {
         return Ok(lost);
     }
-    Ok(mrp_core::lot_sizing::validate(&before.sources[0])?
-        .split(lost)?
-        .into_iter()
-        .sum())
+    let bounds = mrp_core::lot_sizing::validate(&before.sources[0])?;
+    let lots = bounds.split(bounds.starts_for(lost)?)?;
+    Ok(lots.iter().map(|lot| lot.good).sum())
 }
 
 fn total(result: &PlanningResult) -> Decimal {

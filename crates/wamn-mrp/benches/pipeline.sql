@@ -99,10 +99,10 @@ INSERT INTO purchase_order_line (purchase_order_id, line_number, number, status_
 SELECT po, 1, 'PO' || n, (SELECT id FROM purchase_order_line_status WHERE code = 'open'),
        material, 20, unit, day0 + 3 FROM family;
 INSERT INTO work_order (number, subsidiary_id, type_id, status_id, site_location_id, item_id, bom_id,
-                        bom_revision_id, quantity, uom_id, planned_start_at, planned_end_at)
+                        bom_revision_id, quantity, start_qty, uom_id, planned_start_at, planned_end_at)
 SELECT 'WO' || n, (SELECT id FROM subsidiary), (SELECT id FROM work_order_type WHERE code = 'standard'),
        (SELECT id FROM work_order_status WHERE code = 'open'), plant, part, recipe,
-       revision, 4, unit, day0 + 2, day0 + 4 FROM assembly WHERE output_item = part;
+       revision, 4, 4, unit, day0 + 2, day0 + 4 FROM assembly WHERE output_item = part;
 INSERT INTO work_order_operation (work_order_id, line_number, number, type_id, status_id, work_center_id,
                                   planned_start_at, planned_end_at, bom_operation_id)
 SELECT w.id, 1, w.number, (SELECT id FROM work_order_operation_type WHERE code = 'standard'),

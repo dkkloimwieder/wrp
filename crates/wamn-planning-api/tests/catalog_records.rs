@@ -1273,8 +1273,8 @@ async fn a_finished_job_needs_shifts_only_for_inputs_of_the_plan(pool: PgPool) -
     sqlx::raw_sql(
         "INSERT INTO work_center_shift_calendar SELECT w.id,s.id FROM work_center w, shift_calendar s
          WHERE w.number='IDLE' AND s.code='NIGHT';
-         INSERT INTO work_order(number,subsidiary_id,type_id,status_id,site_location_id,item_id,quantity,built_quantity,uom_id)
-         SELECT 'WO-1',l.subsidiary_id,1,s.id,l.id,i.id,5,5,i.stock_uom_id
+         INSERT INTO work_order(number,subsidiary_id,type_id,status_id,site_location_id,item_id,quantity, start_qty,built_quantity,uom_id)
+         SELECT 'WO-1',l.subsidiary_id,1,s.id,l.id,i.id,5, 5,5,i.stock_uom_id
          FROM location l, item i, work_order_status s
          WHERE l.number='PLANT' AND i.number='PUMP' AND s.code='open';
          INSERT INTO work_order_operation(work_order_id,line_number,number,type_id,status_id,work_center_id,run_rate)
@@ -1368,8 +1368,8 @@ async fn an_open_job_without_dates_keeps_its_shifts(pool: PgPool) -> Result<()> 
     sqlx::raw_sql(
         "INSERT INTO work_center_shift_calendar SELECT w.id,s.id FROM work_center w, shift_calendar s
          WHERE w.number='IDLE' AND s.code='NIGHT';
-         INSERT INTO work_order(number,subsidiary_id,type_id,status_id,site_location_id,item_id,quantity,uom_id)
-         SELECT 'WO-1',l.subsidiary_id,1,s.id,l.id,i.id,5,i.stock_uom_id
+         INSERT INTO work_order(number,subsidiary_id,type_id,status_id,site_location_id,item_id,quantity, start_qty,uom_id)
+         SELECT 'WO-1',l.subsidiary_id,1,s.id,l.id,i.id,5, 5,i.stock_uom_id
          FROM location l, item i, work_order_status s
          WHERE l.number='PLANT' AND i.number='PUMP' AND s.code='open';
          INSERT INTO work_order_operation(work_order_id,line_number,number,type_id,status_id,work_center_id,run_rate)

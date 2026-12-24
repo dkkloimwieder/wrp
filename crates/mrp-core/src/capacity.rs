@@ -84,14 +84,14 @@ pub struct CapacityOperation {
 }
 
 impl CapacityOperation {
-    /// Returns setup and processing time rounded up once to whole seconds.
+    /// Returns setup and processing time for the units started, rounded up once to whole seconds.
     ///
     /// # Errors
     ///
     /// Rejects negative inputs, a nonpositive rate or arithmetic overflow.
-    pub fn required_s(&self, quantity: Decimal) -> Result<i64, PlanError> {
-        if quantity < Decimal::ZERO {
-            return Err(error::invalid_quantity("quantity", quantity));
+    pub fn required_s(&self, start_qty: Decimal) -> Result<i64, PlanError> {
+        if start_qty < Decimal::ZERO {
+            return Err(error::invalid_quantity("quantity", start_qty));
         }
         if self.setup_s < Decimal::ZERO {
             return Err(error::invalid_quantity("setup_s", self.setup_s));
@@ -103,7 +103,7 @@ impl CapacityOperation {
         // would round a value just above an integer down to that integer.
         let total = qty::checked_add(
             qty::checked_mul(self.setup_s, self.run_rate)?,
-            qty::checked_mul(quantity, Decimal::from(3600))?,
+            qty::checked_mul(start_qty, Decimal::from(3600))?,
         )?;
         qty::ceil_to_multiple(total, self.run_rate)?
             .checked_div(self.run_rate)

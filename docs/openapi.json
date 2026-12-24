@@ -1818,6 +1818,10 @@
               "null"
             ]
           },
+          "start_qty": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
           "trigger_type": {
             "enum": [
               "mrp_shortage",
@@ -1862,6 +1866,7 @@
           "site_location_id",
           "split_index",
           "src_site_location_id",
+          "start_qty",
           "trigger_type",
           "vendor_id"
         ],
@@ -4194,6 +4199,13 @@
               "string",
               "null"
             ]
+          },
+          "yield_pct": {
+            "description": "Good units per 100 units started, as a decimal string above 0 and at most 100. Up to six decimal places. Only a make source can differ from 100. Use 100 for phantom items. Use a decimal string to preserve precision. A new row without this field gets 100. An existing row keeps its value.",
+            "type": [
+              "string",
+              "number"
+            ]
           }
         },
         "required": [
@@ -6337,6 +6349,13 @@
             "description": "Site number. Required for a new row.",
             "type": "string"
           },
+          "start_qty": {
+            "description": "Units started, including planned scrap. Use a decimal string to preserve precision. A new row without this field starts quantity units. For an existing row, it follows a new quantity while the two are equal.",
+            "type": [
+              "string",
+              "number"
+            ]
+          },
           "status": {
             "description": "Use work_order_status.code. Required for a new row.",
             "type": "string"
@@ -7060,6 +7079,10 @@
               "string",
               "null"
             ]
+          },
+          "yield_pct": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
           }
         },
         "required": [
@@ -7078,7 +7101,8 @@
           "site_location_id",
           "source_type",
           "src_site_location_id",
-          "vendor_id"
+          "vendor_id",
+          "yield_pct"
         ],
         "type": "object"
       },
@@ -7551,6 +7575,10 @@
               "null"
             ]
           },
+          "start_qty": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
           "status": {
             "enum": [
               "firmed",
@@ -7587,6 +7615,7 @@
           "release_date",
           "site_location_id",
           "src_site_location_id",
+          "start_qty",
           "status",
           "vendor_id"
         ],
@@ -7852,6 +7881,10 @@
               "null"
             ]
           },
+          "start_qty": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
           "trigger_type": {
             "enum": [
               "mrp_shortage",
@@ -7888,6 +7921,7 @@
           "site_location_id",
           "split_index",
           "src_site_location_id",
+          "start_qty",
           "trigger_type",
           "vendor_id"
         ],
@@ -11499,6 +11533,10 @@
             "format": "uuid",
             "type": "string"
           },
+          "start_qty": {
+            "description": "Decimal without trailing fractional zeros.",
+            "type": "string"
+          },
           "status_id": {
             "type": "integer"
           },
@@ -11529,6 +11567,7 @@
           "reference_number",
           "required_completion_at",
           "site_location_id",
+          "start_qty",
           "status_id",
           "subsidiary_id",
           "type_id",
@@ -13140,7 +13179,7 @@
     },
     "/api/catalog/item-source": {
       "post": {
-        "description": "Send all editable fields, including nulls. Use base-unit decimal strings with up to six fractional places. Validation uses the current planning date and default MRP horizon without expanding daily capacity. For active sources in that horizon, fixed batches and the smallest reorder under min_max must fit the split limit and individual lots must fit storage. Affected make operations must have valid timing. Changes take effect on the next extraction. Use vendor_id for buy, bom_id and optionally bom_revision_id for make, or a different src_site_location_id for transfer. Set other references to null. Active lots must satisfy the minimum, maximum and multiple together. Priority ties and overlapping dates are allowed. The import key must stay unique.",
+        "description": "Send all editable fields, including nulls. Use base-unit decimal strings with up to six fractional places. Validation uses the current planning date and default MRP horizon without expanding daily capacity. For active sources in that horizon, fixed batches and the smallest reorder under min_max must fit the split limit and individual lots must fit storage. Affected make operations must have valid timing. Changes take effect on the next extraction. Use vendor_id for buy, bom_id and optionally bom_revision_id for make, or a different src_site_location_id for transfer. Set other references to null. Active lots must satisfy the minimum, maximum and multiple together. These limits count units started. Priority ties and overlapping dates are allowed. The import key must stay unique.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -13231,6 +13270,10 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "yield_pct": {
+                    "description": "Good units per 100 units started, as a decimal string above 0 and at most 100. Up to six decimal places. Only a make source can differ from 100. Use 100 for phantom items.",
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -13248,7 +13291,8 @@
                   "site_location_id",
                   "source_type",
                   "src_site_location_id",
-                  "vendor_id"
+                  "vendor_id",
+                  "yield_pct"
                 ],
                 "type": "object"
               }
@@ -13410,7 +13454,7 @@
         }
       ],
       "put": {
-        "description": "Send all editable fields, including nulls. Use base-unit decimal strings with up to six fractional places. Validation uses the current planning date and default MRP horizon without expanding daily capacity. For active sources in that horizon, fixed batches and the smallest reorder under min_max must fit the split limit and individual lots must fit storage. Affected make operations must have valid timing. Changes take effect on the next extraction. Omit keys or send their existing values. There is no version check. The last write wins, so a stale row can overwrite another edit. Use vendor_id for buy, bom_id and optionally bom_revision_id for make, or a different src_site_location_id for transfer. Set other references to null. Active lots must satisfy the minimum, maximum and multiple together. Priority ties and overlapping dates are allowed. The import key must stay unique.",
+        "description": "Send all editable fields, including nulls. Use base-unit decimal strings with up to six fractional places. Validation uses the current planning date and default MRP horizon without expanding daily capacity. For active sources in that horizon, fixed batches and the smallest reorder under min_max must fit the split limit and individual lots must fit storage. Affected make operations must have valid timing. Changes take effect on the next extraction. Omit keys or send their existing values. There is no version check. The last write wins, so a stale row can overwrite another edit. Use vendor_id for buy, bom_id and optionally bom_revision_id for make, or a different src_site_location_id for transfer. Set other references to null. Active lots must satisfy the minimum, maximum and multiple together. These limits count units started. Priority ties and overlapping dates are allowed. The import key must stay unique.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -13505,6 +13549,10 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "yield_pct": {
+                    "description": "Good units per 100 units started, as a decimal string above 0 and at most 100. Up to six decimal places. Only a make source can differ from 100. Use 100 for phantom items.",
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -13520,7 +13568,8 @@
                   "priority",
                   "source_type",
                   "src_site_location_id",
-                  "vendor_id"
+                  "vendor_id",
+                  "yield_pct"
                 ],
                 "type": "object"
               }
@@ -18351,6 +18400,21 @@
                           "src_site_location_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
+                          "start_qty": {
+                            "$ref": "#/components/schemas/OrderNumberFilter"
+                          },
+                          "start_qty_from": {
+                            "type": [
+                              "string",
+                              "number"
+                            ]
+                          },
+                          "start_qty_to": {
+                            "type": [
+                              "string",
+                              "number"
+                            ]
+                          },
                           "status": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
@@ -19010,6 +19074,21 @@
                           "src_site_location_id": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
+                          "start_qty": {
+                            "$ref": "#/components/schemas/OrderNumberFilter"
+                          },
+                          "start_qty_from": {
+                            "type": [
+                              "string",
+                              "number"
+                            ]
+                          },
+                          "start_qty_to": {
+                            "type": [
+                              "string",
+                              "number"
+                            ]
+                          },
                           "trigger_type": {
                             "$ref": "#/components/schemas/OrderStringFilter"
                           },
@@ -19334,6 +19413,10 @@
                         "null"
                       ]
                     },
+                    "start_qty": {
+                      "description": "Decimal without trailing fractional zeros.",
+                      "type": "string"
+                    },
                     "status": {
                       "enum": [
                         "firmed",
@@ -19372,6 +19455,7 @@
                     "release_date",
                     "site_location_id",
                     "src_site_location_id",
+                    "start_qty",
                     "status",
                     "vendor_id"
                   ],

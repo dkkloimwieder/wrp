@@ -9,7 +9,7 @@ use chrono::NaiveDate;
 use mrp_core::{
     CapacityInput, CapacityOperation, DemandOccurrence, DemandRef, EnabledSupply, ExistingOrder,
     ExtKey, PlanningSnapshot, PoolNodeKey, RemainingOperation, StoredOperation, SupplyOccurrence,
-    SupplyType,
+    SupplyType, qty,
 };
 use rust_decimal::{Decimal, RoundingStrategy};
 use sqlx::{FromRow, PgConnection, Row};
@@ -45,6 +45,8 @@ struct Output {
     bom_id: Option<Uuid>,
     remaining: Decimal,
     built_quantity: Decimal,
+    quantity: Decimal,
+    start_qty: Decimal,
     uom_id: Uuid,
     conversion_rate: Option<Decimal>,
     unstarted: bool,
@@ -62,7 +64,8 @@ pub(super) async fn load(
     let jobs_with_inputs = load_inputs(db, timezone, out, &mut pending).await?;
     let rows = sqlx::query_as::<_, Output>(
         "SELECT w.id, w.number, w.item_id, w.site_location_id, w.demand_pool_id, w.uom_id, w.bom_id,
-                greatest(0, w.quantity - w.built_quantity) AS remaining, w.built_quantity, u.conversion_rate,
+                greatest(0, w.quantity - w.built_quantity) AS remaining, w.built_quantity,
+                w.quantity, w.start_qty, u.conversion_rate,
                 w.built_quantity = 0 AND NOT EXISTS (
                     SELECT 1 FROM work_order_operation o
                     JOIN work_order_operation_line l ON l.work_order_operation_id = o.id
@@ -102,6 +105,16 @@ pub(super) async fn load(
         )?;
         supply.bom_id = row.bom_id.map(key);
         supply.received_qty = base_quantity(row.built_quantity, rate)?;
+        // Built units are good units. The rest of the units started is still to be processed.
+        let mut unprocessed = supply.remaining_qty;
+        if row.start_qty != row.quantity {
+            let start_qty = base_quantity(row.start_qty, rate)?;
+            supply.start_qty = Some(start_qty);
+            if !unprocessed.is_zero() {
+                let good = base_quantity(row.quantity, rate)?;
+                unprocessed = qty::ceil_ratio(unprocessed, start_qty, good)?;
+            }
+        }
         supply.started = !row.unstarted;
         supply.start_date = row.planned_start_date;
         if let Some((start, end)) = row.planned_start_date.zip(row.planned_end_date) {
@@ -118,7 +131,7 @@ pub(super) async fn load(
             };
             supply.remaining_run_days = Some(working_days(&calendar, run_start, end)?);
         } else {
-            undated.insert(row.id, out.supplies.len());
+            undated.insert(row.id, (out.supplies.len(), unprocessed));
         }
         out.supplies.push(supply);
     }
@@ -216,7 +229,7 @@ pub(super) async fn undated_faults(
 
 async fn estimate_durations(
     db: &mut PgConnection,
-    undated: &BTreeMap<Uuid, usize>,
+    undated: &BTreeMap<Uuid, (usize, Decimal)>,
     supplies: &mut [SupplyOccurrence],
     plan_capacity: bool,
 ) -> Result<(), Error> {
@@ -238,7 +251,7 @@ async fn estimate_durations(
             continue;
         }
         let first = &operations[0];
-        let index = undated[&first.work_order_id];
+        let (index, unprocessed) = undated[&first.work_order_id];
         let supply = &mut supplies[index];
         let mut total = Decimal::ZERO;
         for op in operations {
@@ -248,8 +261,7 @@ async fn estimate_durations(
                 .ok_or_else(|| op.duration.invalid("incompatible operation unit"))?;
             // Divide by base units per operation unit and units per hour together
             // so a fractional operation quantity is never rounded separately.
-            total = supply
-                .remaining_qty
+            total = unprocessed
                 .checked_mul(Decimal::from(3600))
                 .and_then(|n| n.checked_div(conversion.checked_mul(timing.rate)?))
                 .and_then(|n| n.checked_add(timing.setup))

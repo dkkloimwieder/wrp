@@ -34,9 +34,9 @@ async fn limits_and_run_output_guards(pool: PgPool) -> Result<()> {
         "INSERT INTO mrp_run (id, admission_seq, base_firming_seq, status, engine_version, snapshot_at, calc_horizon_date)
          VALUES (uuidv7(),1,0,'running','test',now(),current_date);
          INSERT INTO mrp_planned_order (id,mrp_run_id,item_id,site_location_id,demand_pool_id,item_source_id,
-                order_type,bom_id,bom_revision_id,quantity,required_release_date,release_date,receipt_date,available_date,trigger_type)
+                order_type,bom_id,bom_revision_id,quantity, start_qty,required_release_date,release_date,receipt_date,available_date,trigger_type)
          SELECT uuidv7(),r.id,s.item_id,s.site_location_id,default_demand_pool_id(),s.id,
-                'work',s.bom_id,s.bom_revision_id,1,current_date,current_date,current_date,current_date,'mrp_shortage'
+                'work',s.bom_id,s.bom_revision_id,1, 1,current_date,current_date,current_date,current_date,'mrp_shortage'
          FROM item_source s CROSS JOIN mrp_run r;
          INSERT INTO mrp_planned_order_load SELECT p.mrp_run_id,p.id,o.id,o.work_center_id,current_date,10
          FROM mrp_planned_order p CROSS JOIN bom_operation o;

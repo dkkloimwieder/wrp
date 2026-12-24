@@ -160,9 +160,9 @@ impl Job {
             .await?;
         sqlx::query_scalar(
             "INSERT INTO mrp_planned_order (id, mrp_run_id, item_id, site_location_id, demand_pool_id,
-                 item_source_id, order_type, bom_id, bom_revision_id, quantity, required_release_date,
+                 item_source_id, order_type, bom_id, bom_revision_id, quantity, start_qty, required_release_date,
                  release_date, receipt_date, available_date, trigger_type)
-             VALUES (uuidv7(), $1, $2, $3, $4, $5, 'work', $6, $7, 2, '2026-01-05',
+             VALUES (uuidv7(), $1, $2, $3, $4, $5, 'work', $6, $7, 2, 2, '2026-01-05',
                      '2026-01-05', '2026-01-09', '2026-01-13', 'mrp_shortage') RETURNING id",
         )
         .bind(self.run)

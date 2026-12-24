@@ -1,11 +1,14 @@
 -- Both schedulers supply one row per operation in steps. Aggregate all
 -- completion quantities in base units before subtracting progress.
+-- Operations process the units started, including scrap. Built units are good
+-- units, so convert them first. Truncate, because the rest must not be too small.
 , amounts AS (
     SELECT s.work_operation_id, a.quantity_type, a.qty, a.source
     FROM steps s CROSS JOIN LATERAL (VALUES
-        ('target', coalesce(s.target, s.quantity),
+        ('target', coalesce(s.target, s.start_qty),
          CASE WHEN s.target IS NULL THEN s.order_unit ELSE s.unit END),
-        ('built', s.built_quantity, s.order_unit)
+        ('built', coalesce(trunc(s.built_quantity * s.start_qty / nullif(s.quantity, 0), 6),
+                           s.built_quantity), s.order_unit)
     ) AS a(quantity_type, qty, source)
     UNION ALL
     SELECT s.work_operation_id, 'completed', e.completed_quantity, e.uom_id

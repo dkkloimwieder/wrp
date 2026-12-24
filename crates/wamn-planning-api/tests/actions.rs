@@ -103,6 +103,8 @@ async fn converted_work_order_and_its_operations_appear_in_the_schedule(
     assert_eq!(claim["origin_snapshot_at"], "2026-01-05T00:00:00.000000Z");
     assert_eq!(claim["origin_planned_order_id"], order["id"]);
     assert_eq!(claim["quantity"], order["quantity"]);
+    assert_eq!(claim["start_qty"], order["start_qty"]);
+    assert_eq!(claim["start_qty"], claim["quantity"]);
     assert_eq!(claim["available_date"], order["available_date"]);
     let result = post(
         &pool,

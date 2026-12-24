@@ -443,6 +443,11 @@ pub(super) fn rows(
             None
         };
         if existing.is_none() {
+            // Documents from before planned yields have no units started.
+            if name == "work_order" && !row.contains_key("start_qty") {
+                let good = row.get("quantity").cloned().unwrap_or_default();
+                row.insert("start_qty".into(), good);
+            }
             for (c, col) in &table.columns {
                 if col.required && col.default.is_none() && !row.contains_key(c) {
                     errors.push(RowError::new(

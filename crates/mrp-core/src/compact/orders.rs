@@ -17,7 +17,7 @@ pub(crate) struct Order<'a> {
     order_type: OrderType,
     intercompany: bool,
     split_index: u32,
-    pub(crate) quantity: Decimal,
+    pub(crate) start_qty: Decimal,
     required_release_date: NaiveDate,
     pub(crate) release_date: NaiveDate,
     receipt_date: NaiveDate,
@@ -43,7 +43,7 @@ impl<'a> Order<'a> {
             order_type: r.order_type,
             intercompany: r.intercompany,
             split_index: r.split_index,
-            quantity: r.quantity,
+            start_qty: r.start_qty,
             required_release_date: r.required_release_date,
             release_date: r.release_date,
             receipt_date: r.receipt_date,
@@ -52,6 +52,17 @@ impl<'a> Order<'a> {
             past_due: r.past_due,
             trigger_type: r.trigger_type,
         }
+    }
+
+    /// Returns the good units, which the row omits to stay within its size limit.
+    #[expect(
+        clippy::expect_used,
+        reason = "lot sizing already converted this quantity"
+    )]
+    pub(crate) fn quantity(&self) -> Decimal {
+        self.source
+            .good_units(self.start_qty)
+            .expect("the good units of a planned lot must stay in range")
     }
 
     pub(crate) fn view(&self, position: usize) -> PlannedOrderView<'_> {
@@ -66,7 +77,8 @@ impl<'a> Order<'a> {
             bom_id: self.source.bom_id.as_ref(),
             bom_revision_id: self.source.bom_revision_id.as_ref(),
             split_index: self.split_index,
-            quantity: self.quantity,
+            quantity: self.quantity(),
+            start_qty: self.start_qty,
             required_release_date: self.required_release_date,
             release_date: self.release_date,
             receipt_date: self.receipt_date,
@@ -101,8 +113,10 @@ pub struct PlannedOrderView<'a> {
     pub bom_revision_id: Option<&'a ExtKey>,
     /// One-based position within a split replenishment.
     pub split_index: u32,
-    /// Lot quantity in family base units.
+    /// Expected good units of this lot in family base units.
     pub quantity: Decimal,
+    /// Units started, at least the good units and equal to them without a yield loss.
+    pub start_qty: Decimal,
     /// Ideal release computed backward from need.
     pub required_release_date: NaiveDate,
     /// Attainable release on or after day zero.
@@ -133,6 +147,7 @@ impl<'a> From<&'a PlannedOrder> for PlannedOrderView<'a> {
             bom_revision_id: r.bom_revision_id.as_ref(),
             split_index: r.split_index,
             quantity: r.quantity,
+            start_qty: r.start_qty,
             required_release_date: r.required_release_date,
             release_date: r.release_date,
             receipt_date: r.receipt_date,
@@ -158,6 +173,7 @@ impl From<PlannedOrderView<'_>> for PlannedOrder {
             bom_revision_id: r.bom_revision_id.cloned(),
             split_index: r.split_index,
             quantity: r.quantity,
+            start_qty: r.start_qty,
             required_release_date: r.required_release_date,
             release_date: r.release_date,
             receipt_date: r.receipt_date,

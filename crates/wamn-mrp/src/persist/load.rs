@@ -38,6 +38,7 @@ impl LocalIds {
             split_index: u32::try_from(r.split_index)
                 .map_err(|_| error::invalid_result("negative split index"))?,
             quantity: r.quantity,
+            start_qty: r.start_qty,
             required_release_date: r.required_release_date,
             release_date: r.release_date,
             receipt_date: r.receipt_date,

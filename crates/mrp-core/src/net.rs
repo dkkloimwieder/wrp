@@ -166,7 +166,11 @@ pub(crate) struct SafetyFloor {
 }
 
 // Receipt advice protects the order level even when no reorder was triggered.
-fn protected_qty(policy: &ItemPlanningPolicy) -> Result<Decimal, PlanError> {
+fn protected_qty(
+    policy: &ItemPlanningPolicy,
+    sources: &[&ItemSource],
+    snapshot: &PlanningSnapshot,
+) -> Result<Decimal, PlanError> {
     if policy.planning_method != PlanningMethod::Rop {
         return Ok(policy.safety_stock_qty);
     }
@@ -176,11 +180,29 @@ fn protected_qty(policy: &ItemPlanningPolicy) -> Result<Decimal, PlanError> {
         policy.fixed_order_qty,
         policy.max_stock_qty,
     ) {
-        (LotSizingRule::Foq, Some(point), Some(fixed), _) => qty::checked_add(point, fixed)?,
+        (LotSizingRule::Foq, Some(point), Some(fixed), _) => {
+            qty::checked_add(point, fixed_batch(fixed, sources, snapshot)?)?
+        }
         (LotSizingRule::MinMax, _, _, Some(max)) => max,
         _ => return Err(error::invalid_snapshot("reorder level", &policy.item_id)),
     };
     Ok(level.max(policy.safety_stock_qty))
+}
+
+// Dates decide between sources of equal priority, so protect the largest batch.
+// An item on engineering hold can have no source at all.
+fn fixed_batch(
+    fixed: Decimal,
+    sources: &[&ItemSource],
+    snapshot: &PlanningSnapshot,
+) -> Result<Decimal, PlanError> {
+    let (_, sources) = sources_for(sources, snapshot.snapshot_date, snapshot);
+    let preferred = sources.iter().map(|source| source.priority).min();
+    let mut largest = None;
+    for source in sources.iter().filter(|s| Some(s.priority) == preferred) {
+        largest = largest.max(Some(source.good_units(fixed)?));
+    }
+    Ok(largest.unwrap_or(fixed))
 }
 
 /// Nets a validated snapshot in graph order, then pool order within each node.
@@ -308,7 +330,7 @@ fn net_pools<'a>(
                     node,
                     policy: policy.safety_stock_policy,
                     safety_stock_qty: policy.safety_stock_qty,
-                    protected_qty: protected_qty(policy)?,
+                    protected_qty: protected_qty(policy, sources, snapshot)?,
                     requirements: plan.completed.len()..plan.requirement_keys.len(),
                     unassigned: pool
                         .queue

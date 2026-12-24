@@ -126,7 +126,7 @@ impl<'a> CalendarIndex<'a> {
         })
     }
 
-    /// Resolve the lead time for a legal lot or a demand quantity for a horizon warning.
+    /// Resolve the lead time for the units started in a lot or needed by a demand.
     ///
     /// # Errors
     ///
@@ -134,14 +134,14 @@ impl<'a> CalendarIndex<'a> {
     pub fn for_quantity(
         &self,
         source: &ItemSource,
-        quantity: Decimal,
+        start_qty: Decimal,
     ) -> Result<Route<'a>, PlanError> {
         let mut route = self.for_source(source)?;
         if let (Some(fixed), Some(per_unit)) =
             (source.lead_time_fixed_days, source.lead_time_per_unit_days)
         {
             route.lead = per_unit
-                .checked_mul(quantity)
+                .checked_mul(start_qty)
                 .and_then(|run| fixed.checked_add(run))
                 .map(|days| days.round_dp_with_strategy(9, RoundingStrategy::MidpointAwayFromZero))
                 .and_then(|days| u32::try_from(days.ceil()).ok())

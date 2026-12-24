@@ -109,7 +109,7 @@ An earlier release moves component needs earlier. The scheduler assigns specific
      Check sales lines, sales releases and forecast buckets, including those that only affect forecast matching.
      Also check work order inputs with a known open quantity, transfer dispatch requirements and firm planned order lines.
      Skip any demand whose `enables_supply` identifies an order in `snapshot.retained_orders`.
-     Estimate the required release for the demand quantity with each source's calendar and goods processing days.
+     Estimate the required release for the units to start with each source's yield, calendar and goods processing days.
      If the earliest release falls on or before `display_horizon_date`, issue one warning for that demand.
      Name the demand type and ID, item, site and estimated release date.
 
@@ -236,12 +236,16 @@ CREATE TABLE item_source (
     expiration_at        timestamptz,
 
     lead_time_days       integer NOT NULL DEFAULT 0 CHECK (lead_time_days >= 0),
+    -- Good units per 100 units started. Only a make source can lose units.
+    yield_pct            numeric NOT NULL DEFAULT 100 CHECK (yield_pct > 0 AND yield_pct <= 100 AND scale(yield_pct) <= 6),
+    -- The lot limits count units started.
     min_order_qty        numeric(18, 6) NOT NULL DEFAULT 0 CHECK (min_order_qty >= 0),
     max_order_qty        numeric(18, 6) CHECK (max_order_qty IS NULL OR (max_order_qty > 0 AND max_order_qty >= min_order_qty)),
     order_multiple       numeric(18, 6) CHECK (order_multiple IS NULL OR order_multiple > 0),
     active               boolean NOT NULL DEFAULT true,
 
     UNIQUE (id, item_id, site_location_id),
+    CHECK (source_type = 'make' OR yield_pct = 100),
     CHECK (expiration_at IS NULL OR effective_at IS NULL OR expiration_at >= effective_at),
     CHECK (source_type <> 'buy'      OR (vendor_id IS NOT NULL AND src_site_location_id IS NULL AND bom_id IS NULL AND bom_revision_id IS NULL)),
     CHECK (source_type <> 'transfer' OR (src_site_location_id IS NOT NULL AND src_site_location_id <> site_location_id AND vendor_id IS NULL AND bom_id IS NULL AND bom_revision_id IS NULL)),
@@ -296,7 +300,9 @@ CREATE TABLE mrp_firm_planned_order (
     src_site_location_id    uuid,
     bom_id                  uuid REFERENCES bom(id),
     bom_revision_id         uuid REFERENCES bom_revision(id),
-    quantity                numeric(18, 6) NOT NULL CHECK (quantity > 0), -- UOM family base unit
+    quantity                numeric(18, 6) NOT NULL CHECK (quantity > 0), -- good units in the UOM family base unit
+    start_qty               numeric(18, 6) NOT NULL, -- units started
+    CHECK (start_qty >= quantity AND (order_type = 'work' OR start_qty = quantity)),
     release_date            date NOT NULL,
     receipt_date            date NOT NULL,
     available_date          date NOT NULL,
@@ -418,7 +424,9 @@ CREATE TABLE mrp_planned_order (
     bom_id                   uuid REFERENCES bom(id),
     bom_revision_id          uuid REFERENCES bom_revision(id),
     split_index              integer NOT NULL DEFAULT 1 CHECK (split_index >= 1),
-    quantity                 numeric(18, 6) NOT NULL CHECK (quantity > 0),
+    quantity                 numeric(18, 6) NOT NULL CHECK (quantity > 0), -- good units
+    start_qty                numeric(18, 6) NOT NULL, -- units started
+    CHECK (start_qty >= quantity AND (order_type = 'work' OR start_qty = quantity)),
     required_release_date    date NOT NULL, -- backward-scheduled ideal release (may be < Day 0)
     release_date             date NOT NULL, -- attainable forward-scheduled release (>= Day 0)
     receipt_date             date NOT NULL,
@@ -687,6 +695,27 @@ For make lots with bookings, use the daily placement rules below.
   * For a nonstock parent without a stock UOM, use the family base unit as its production unit with `parent_stock_rate = 1`.
   * Multiply before dividing in checked `Decimal` arithmetic (`(parent_qty * qty_per_unit * comp_rate) / parent_stock_rate * (1 + scrap_allowance_rate)`), rounding half-up to 6 decimal places once at the final requirement; reject ambiguous rounding and initially positive requirements that round to `0`. Exhaustion of a previously representable gross requirement at six-place base-unit precision leaves zero remaining demand.
 
+#### Planned yield
+
+`item_source.yield_pct` is the share of good units that a make source delivers.
+MRP plans the loss at the end of the last operation, so all operations and all inputs process the units started.
+Demand, supply, pegs, coverage and `built_quantity` stay in good units.
+`quantity` holds the good units of an order and `start_qty` holds its units started.
+The two are equal for purchases and transfers and for a yield of 100.
+
+* Convert a need once for each candidate source: $S = \lceil \text{need} \cdot 100 / \text{yield} \rceil$ at six decimal places.
+  Then split $S$ with the lot rules above. The minimum, maximum, multiple, fixed quantity and lot count limit apply to units started.
+* The good units of a lot are $\lceil \text{start} \cdot \text{yield} / 100 \rceil$ at six decimal places. All lots together always cover the need.
+  If a need without a multiple becomes several lots, reduce the last lots by the added rounding.
+  All lots together then give the good units of one lot that starts $S$ units. Keep the minimum. Do not reduce fixed batches.
+* A fixed order quantity is a number of units started. A reorder point adds one such batch. Do not divide the batch by the yield.
+  The maximum stock of `min_max` is in good units, so convert the gap.
+* Use units started for component needs, lead time by quantity, hours and the operation quantity of a work order.
+* Firming and conversion keep both quantities. A later edit of the source yield does not change an existing order.
+* A phantom item with an active make source below 100 is an error, because MRP makes no order for it.
+
+For example, a need of 100 at a yield of 95 with a multiple of 1 starts 106 units and supplies 100.7.
+
 #### Daily placement of make lots
 
 A route lists the active operations of the selected bill of materials (BOM) revision in line order.
@@ -696,7 +725,7 @@ Keep the lead time rule above for a route without active operations or with a mi
 A **station** represents one resource. A **station day** equals the longest open time of any one station at the center that day.
 The **bucket** sets the daily limit at one center. Multiply the sum of open seconds by `capacity_limit_pct / 100`.
 Round the bucket down once to whole seconds. For example, two stations open for 16 hours each provide 28.8 hours at 90%.
-For each operation, compute `setup_time + quantity * 3600 / run_rate`. Round up once to whole seconds.
+For each operation, compute `setup_time + start_qty * 3600 / run_rate`. Round up once to whole seconds.
 Use checked arithmetic without floating point.
 
 With capacity on, `system_setting.capacity_buffer_days` sets the preferred number of extra site working days between work and receipt.
@@ -794,7 +823,8 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
      quantity and no material consumption, keep the full planned interval. After progress,
      count working days from the later of planned start and Day 0 to planned end.
    * If either planned date is missing, use only open `work_order_operation` rows.
-     Convert the order's remaining output to each operation's unit. An empty operation unit
+     Convert the order's remaining output to units to process: `remaining * start_qty / quantity`, rounded up at six decimal places.
+     If `start_qty` equals `quantity`, use the remaining output itself. Then convert it to each operation's unit. An empty operation unit
      means the work order unit. Use that quantity as `q` and the rate in that unit per hour.
      Check all supplied rates and setup times on every open operation under section 4.1.
      With no open operation or any missing rate, leave the duration unknown.
@@ -898,14 +928,16 @@ Keep the calendars and stored hours of included orders at every selected center 
 The extra centers do not bring in unrelated orders.
 
 1. Use stored hours for a firm planned order. After conversion, require exactly one firm order linked to the open work order.
-   Match the item, site, BOM revision, quantity and planned start and end dates.
+   Match the item, site, BOM revision, both quantities and planned start and end dates.
    Match each work order operation, including closed operations, to its bookings by BOM operation ID and work center.
-   Check target quantity and planned dates. Ignore the current BOM sequence.
+   Check the target quantity against the units started. Check the planned dates. Ignore the current BOM sequence.
    Check the stored days in work order line number order. Each operation's last booked day must fall on or before the next operation's first booked day.
    For each outstanding operation, compare its full duration before progress with its stored total in seconds.
    If any check fails, reconstruct the whole order. Otherwise reuse the stored hours and adjust for progress.
-2. For each open operation, convert progress to base units. Use the order quantity if the operation has no target.
-   Subtract the larger of built output and total completed quantity from the target. Treat a negative remainder as zero.
+2. For each open operation, convert progress to base units. Use the order's `start_qty` if the operation has no target.
+   A completed quantity counts processed units, including scrap. Built output counts good units.
+   Convert built output with `built_quantity * start_qty / quantity`, truncated at six decimal places. If `quantity` is 0, keep built output unchanged.
+   Subtract the larger of converted built output and total completed quantity from the target. Treat a negative remainder as zero.
    Count a running operation once. Include setup only when the operation has no progress and does not run.
    For a started order, fill each operation's stored days from last to first with its remaining seconds.
    Drop unused hours. If any operation lacks enough stored time, reconstruct the whole order.
@@ -1257,7 +1289,7 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
    * Use each order's own source. A make lot uses its source's BOM and a transfer lot uses
      its source's origin. Other sources in the graph add no demand for this lot.
    * Before explosion, each split lot serving regular demand inherits the priority and rank of its first actual regular peg. Pure reserve lots rank last at equal date and priority.
-   * **`make` planned orders:** Explode child requirements from the final lot-sized quantity at
+   * **`make` planned orders:** Explode child requirements from the final units started at
      **`release_date`** with `EnabledSupply::PlannedOrder(planned_order.id)` (dropping
      `demand_pool_id` to `'common'` when `child.pool_isolated = false`).
    * **`transfer` planned orders:** Emit one origin dispatch requirement (`planned_transfer_order`)
@@ -1317,6 +1349,8 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
    * For both lot and aggregate stock, count soft-pegged units as free from `snapshot_date`
      until the need date. Add unused lot units to free stock on `snapshot_date`.
      Remove them on the day after the last usable day, before any refill that day.
+   * The protected quantity of a fixed batch is the reorder point plus the good units of one batch.
+     Use the yield of the active source with the lowest priority number on Day 0. If several share that number, use the largest result.
    * The margin is the day's closing free stock minus the protected quantity.
      Keep earlier receipts to protect that quantity. Count only the surplus that remains
      after later needs and proposed date changes as excess. When the reorder level exceeds
@@ -1377,9 +1411,13 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
      2. Otherwise set `total = received_qty + needed`. Apply the limits from step 5.
         Raise `total` to at least `min_order_qty`. If the source sets `order_multiple`,
         round the total up to a multiple of that value.
+        If the order has more units started than good units, convert `total` with the yield of the order itself first.
+        Apply the limits to units started, then convert back to good units.
      3. Set `suggested_qty = total - received_qty`. If `suggested_qty >= whole`,
         issue no message for this balance. Otherwise recommend `decrease_qty` with
         `scheduled_qty = whole`. Both quantities include the withheld units.
+   * Good units round up, so a lot can exceed its need by one millionth. For an order with a yield loss,
+     convert the good units still needed to units started and back. If the result reaches the whole order, issue no quantity message.
    * Only `cancel` and `decrease_qty` use the whole outstanding receipt. Leave
      `suggested_date` empty. A receipt can have one date message (`reschedule_in` or
      `reschedule_out`) and one `decrease_qty`. Date dampeners do not limit decreases.

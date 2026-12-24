@@ -42,7 +42,7 @@ async fn open_steps(db: &mut PgConnection, clock: Clock) -> sqlx::Result<Vec<PgR
     // even a tiny remainder rounds up without rounding each completion.
     sqlx::query(concat!(
         "WITH steps AS (
-             SELECT w.id AS work_order_id, w.number, w.item_id, w.site_location_id, w.quantity,
+             SELECT w.id AS work_order_id, w.number, w.item_id, w.site_location_id, w.quantity, w.start_qty,
                     w.required_completion_at AS due_at, w.required_completion_at::text AS raw_due,
                     CASE WHEN wu.uom_type_id <> i.uom_type_id THEN wu.code END AS bad_order_unit,
                     CASE WHEN ou.uom_type_id <> i.uom_type_id THEN ou.code END AS bad_op_unit,

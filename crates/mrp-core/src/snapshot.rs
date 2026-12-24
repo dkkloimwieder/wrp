@@ -157,7 +157,7 @@ pub struct ItemPlanningPolicy {
     pub gr_processing_days: u32,
     /// Rule for sizing replenishment lots.
     pub lot_sizing_rule: LotSizingRule,
-    /// Quantity per fixed lot for FOQ.
+    /// Units started per fixed lot for FOQ.
     pub fixed_order_qty: Option<Decimal>,
     /// Number of days grouped into one POQ window.
     pub period_order_days: Option<u32>,
@@ -235,6 +235,14 @@ fn is_default_priority(priority: &u32) -> bool {
     *priority == default_priority()
 }
 
+fn whole_yield() -> Decimal {
+    Decimal::ONE_HUNDRED
+}
+
+fn is_whole_yield(yield_pct: &Decimal) -> bool {
+    *yield_pct == whole_yield()
+}
+
 /// Sourcing route with lot constraints and the selected production unit basis.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemSource {
@@ -276,14 +284,17 @@ pub struct ItemSource {
     /// Setup time for a make order in producing site working days.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_time_fixed_days: Option<Decimal>,
-    /// Run time per base unit in producing site working days.
+    /// Run time per base unit started in producing site working days.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_time_per_unit_days: Option<Decimal>,
-    /// Minimum quantity per order.
+    /// Good units per 100 units started, above 0 and at most 100.
+    #[serde(default = "whole_yield", skip_serializing_if = "is_whole_yield")]
+    pub yield_pct: Decimal,
+    /// Minimum units started per order.
     pub min_order_qty: Decimal,
-    /// Maximum quantity per order, if capped.
+    /// Maximum units started per order, if capped.
     pub max_order_qty: Option<Decimal>,
-    /// Required lot increment, if any.
+    /// Required increment of the units started, if any.
     pub order_multiple: Option<Decimal>,
     /// Whether the route is enabled.
     pub active: bool,
@@ -379,6 +390,9 @@ pub struct SupplyOccurrence {
     /// Base units reserved for demand beyond the calculation horizon.
     #[serde(default, skip_serializing_if = "Decimal::is_zero")]
     pub withheld_qty: Decimal,
+    /// Units started for the whole order, if they differ from its good units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_qty: Option<Decimal>,
     /// True only for a work order with built output or consumed input.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub started: bool,

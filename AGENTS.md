@@ -192,6 +192,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0008_max_days_early.sql` adds `max_days_early` to `sched_run`.
 - `migrations/0009_material_scope.sql` adds `material_scope` to `sched_run`.
 - `migrations/0010_sched_transfer.sql` creates `sched_transfer` and adds `sched_transfer_id` to `sched_exception_message`.
+- `migrations/0011_planned_yield.sql` adds `yield_pct` to `item_source` and `start_qty` (units started) to work orders and to planned and firm planned orders.
 - `migrations/0014_simulation.sql` creates `sim_run`, `sim_result` and `sim_item_cost` for the runs and results of the factory simulation.
 
 ### Scheduling milestone 3

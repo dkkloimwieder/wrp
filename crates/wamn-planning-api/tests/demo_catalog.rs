@@ -705,9 +705,9 @@ async fn time_existing_work(pool: PgPool) -> Result<()> {
              WHERE s.source_type='make'
          )
          INSERT INTO work_order (number, subsidiary_id, site_location_id, item_id, uom_id,
-             bom_id,bom_revision_id,quantity,planned_start_at,planned_end_at,type_id,status_id)
+             bom_id,bom_revision_id,quantity, start_qty,planned_start_at,planned_end_at,type_id,status_id)
          SELECT 'test-'||j,subsidiary_id,site_location_id,item_id,stock_uom_id,bom_id,bom_revision_id,
-                10,'2026-01-05',date '2026-01-06' + (j%120),
+                10, 10,'2026-01-05',date '2026-01-06' + (j%120),
                 (SELECT id FROM work_order_type WHERE code='standard'),
                 (SELECT id FROM work_order_status WHERE code='open')
          FROM routes CROSS JOIN LATERAL generate_series(n::int,25000,total::int) j;

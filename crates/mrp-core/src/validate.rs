@@ -269,10 +269,22 @@ fn validate_master_data(
         .collect();
     let mut checked_revisions = BTreeSet::new();
     for (key, policy) in &policies {
-        if !affected(key) || foreign.contains(&key.site_location_id) || !policy.requires_route() {
+        if !affected(key) || foreign.contains(&key.site_location_id) {
             continue;
         }
         let candidates = routes.get(key).map(Vec::as_slice).unwrap_or_default();
+        if policy.phantom {
+            for source in candidates
+                .iter()
+                .filter(|s| s.source_type == SourceType::Make && s.yield_pct < Decimal::ONE_HUNDRED)
+            {
+                let error = error::phantom_yield(key.clone(), source.id.clone());
+                report(key, Some(&source.id), error)?;
+            }
+        }
+        if !policy.requires_route() {
+            continue;
+        }
         if let Err(error) = validate_coverage(snapshot, key, policy.phantom, candidates) {
             report(key, None, error)?;
         }
@@ -401,6 +413,12 @@ fn validate_policy(key: &NodeKey, p: &ItemPlanningPolicy) -> Result<(), PlanErro
 fn validate_source(s: &ItemSource, calendars: &CalendarIndex<'_>) -> Result<(), PlanError> {
     if s.priority == 0 {
         return Err(error::invalid_snapshot("priority", &s.id));
+    }
+    if s.yield_pct <= Decimal::ZERO
+        || s.yield_pct > Decimal::ONE_HUNDRED
+        || (s.source_type != SourceType::Make && s.yield_pct != Decimal::ONE_HUNDRED)
+    {
+        return Err(error::invalid_snapshot("yield_pct", &s.id));
     }
     let valid_estimate = match (s.lead_time_fixed_days, s.lead_time_per_unit_days) {
         (None, None) => true,

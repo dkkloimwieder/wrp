@@ -13,6 +13,7 @@ Keep the `sched_run.max_days_early` column and both constraints from [migration 
 Keep `sched_run.material_scope` and both checks from [migration 0009](../migrations/0009_material_scope.sql).
 The default is `operation`. The value `order` requires `material_mode = 'on'`.
 Keep `sched_transfer`, its triggers and `sched_exception_message.sched_transfer_id` from [migration 0010](../migrations/0010_sched_transfer.sql).
+Keep the columns and checks from [migration 0011](../migrations/0011_planned_yield.sql). See [planned yield](#planned-yield).
 
 The Planning API in `wamn-planning-api` is a stand-in.
 In WAMN, generated operations replace the read calls and the import.
@@ -69,6 +70,27 @@ For a make source, supply `bom_operation.setup_time` in seconds and `run_rate` i
 An empty setup time means zero. With capacity off, each work center on a fully rated route needs positive weekly working time.
 MRP estimates lead time for each lot from its quantity. With no active operations or any missing rate, it uses `lead_time_days`.
 
+### Planned yield
+
+The base catalog has no planned yield. Add these columns to the WAMN mapping.
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `item_source.yield_pct` | `numeric NOT NULL DEFAULT 100` | Good units per 100 units started. Above 0 and at most 100, with up to six decimal places. Only a make source can differ from 100. |
+| `work_order.start_qty` | `numeric(18, 6) NOT NULL` | Units started in the unit of the order. `quantity` holds the good units. |
+| `mrp_planned_order.start_qty`, `mrp_firm_planned_order.start_qty` | `numeric(18, 6) NOT NULL` | Units started in base units. Equal to `quantity` for purchases and transfers. |
+
+For existing rows, copy `quantity` to `start_qty`.
+The migration rewrites `mrp_planned_order` once. It turns off the write guard of finished runs for this update only.
+Give `start_qty` no default in the database. A default hides the missing scrap of a new work order.
+
+Post accepted units to `work_order.built_quantity` and processed units, including scrap, to `production_execution_operation.completed_quantity`.
+An operation with an empty `quantity` processes the `start_qty` of its order.
+MRP and the scheduler convert built units to processed units before they compare the two.
+
+The import accepts older documents without `start_qty`. A new work order then starts `quantity` units.
+For an existing order with equal quantities, `start_qty` follows a new `quantity`. Otherwise it stays, because the lot has its own yield.
+
 ## Adapt work center capacity
 
 Keep [migration 0006](../migrations/0006_plan_capacity.sql) when replacing the stand-ins.
@@ -115,7 +137,7 @@ If MRP must reconstruct an order, include all its outstanding operations and the
 Keep stored hours of included orders at both selected centers and extra centers used for reconstruction.
 The extra calendars do not expand the order selection.
 
-For all open work orders, include `work_order_operation` targets, units, setup and rates.
+For all open work orders, include `start_qty` and `work_order_operation` targets, units, setup and rates.
 Read `production_execution_operation` for progress even when the work order already has planned dates.
 Join `production_execution_operation.production_execution_id` to `production_execution.id`.
 Count an operation as running when its execution step starts by the snapshot and neither row has an `ended_at` value.
@@ -211,6 +233,9 @@ The planner cannot recover rows that the caller omits.
   interval, including backups. Supply each transfer origin and each make source's
   BOM revision and components. The graph combines their links even when the sources
   never share a day. The planner skips the revision check for nonphantom nodes with method `none`.
+- Yield. Copy `item_source.yield_pct` to `ItemSource.yield_pct`. Serde reads a missing value as 100 and omits 100 on write.
+  For an existing order with a yield loss, set `SupplyOccurrence.start_qty` to the units started for the whole order in base units.
+  All other supply quantities are good units.
 - Priority. Copy `item_source.priority` to `ItemSource.priority` as a `u32`.
   Validation rejects zero. Serde reads a missing value as 1 and omits 1 on write.
 - Dates. Use the shortage need date, the first need date for a group or POQ, Day 0 for a reorder

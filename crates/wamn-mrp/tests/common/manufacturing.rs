@@ -122,9 +122,9 @@ impl Fixture {
         let id = sqlx::query_scalar(
             "INSERT INTO work_order
                  (number, subsidiary_id, site_location_id, item_id, demand_pool_id, uom_id,
-                  quantity, built_quantity, planned_start_at, planned_end_at,
+                  quantity, start_qty, built_quantity, planned_start_at, planned_end_at,
                   required_completion_at, issued_at, type_id, status_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11,
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9, $10, $10, $11,
                      (SELECT id FROM work_order_type WHERE code = 'standard'),
                      (SELECT id FROM work_order_status WHERE code = $12)) RETURNING id",
         )

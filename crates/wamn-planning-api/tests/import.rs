@@ -449,6 +449,101 @@ async fn each_set_keeps_unchanged_rows_and_can_be_cleared(pool: PgPool) -> Resul
     Ok(())
 }
 
+async fn job(pool: &PgPool, fields: Value) -> Result<(String, String)> {
+    let mut row = json!({"number":"JOB"});
+    row.as_object_mut()
+        .context("row")?
+        .extend(fields.as_object().context("fields")?.clone());
+    send(pool, json!({"work_order":[row]}), 200).await?;
+    Ok(sqlx::query_as(
+        "SELECT trim_scale(quantity)::text,trim_scale(start_qty)::text FROM work_order WHERE number='JOB'",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn old_work_order_documents_need_no_units_started(pool: PgPool) -> Result<()> {
+    send(&pool, demo()?, 200).await?;
+    let pair = |good: &str, start: &str| (good.to_owned(), start.to_owned());
+    let new = json!({"subsidiary":"DEMO","site_location":"PLANT","item":"PUMP","uom":"DEMO-EA",
+        "type":"standard","status":"open","quantity":"100"});
+    assert_eq!(job(&pool, new).await?, pair("100", "100"));
+    // Equal quantities stay equal.
+    for value in ["50", "120", "100"] {
+        let saved = job(&pool, json!({"quantity":value})).await?;
+        assert_eq!(saved, pair(value, value));
+    }
+    // A lot with its own yield keeps the units started.
+    let both = json!({"quantity":"100.7","start_qty":"106"});
+    assert_eq!(job(&pool, both).await?, pair("100.7", "106"));
+    for value in ["100.7", "90"] {
+        let saved = job(&pool, json!({"quantity":value})).await?;
+        assert_eq!(saved, pair(value, "106"));
+    }
+    assert_eq!(
+        job(&pool, json!({"start_qty":"95"})).await?,
+        pair("90", "95")
+    );
+    let error = send(
+        &pool,
+        json!({"work_order":[{"number":"JOB","quantity":"96"}]}),
+        422,
+    )
+    .await?;
+    let message = error["errors"][0]["message"].as_str().context("message")?;
+    assert!(message.contains("work_order_start_qty_check"), "{message}");
+
+    let error = send(
+        &pool,
+        json!({"work_order":[{"number":"NEW","subsidiary":"DEMO","site_location":"PLANT","item":"PUMP",
+            "uom":"DEMO-EA","type":"standard","status":"open"}]}),
+        422,
+    )
+    .await?;
+    assert_eq!(error["errors"].as_array().map(Vec::len), Some(1), "{error}");
+    assert_eq!(error["errors"][0]["field"], "quantity");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn import_names_the_yield_field_and_its_limits(pool: PgPool) -> Result<()> {
+    let doc = demo()?;
+    send(&pool, doc.clone(), 200).await?;
+    let source = |reason: &str| {
+        let rows = doc["item_source"].as_array().context("sources")?;
+        let row = rows.iter().find(|r| r["source_type"] == reason);
+        row.cloned().context("source")
+    };
+    let limits = "The yield must be above 0 and at most 100, with up to six decimal places.";
+    let only_make = "The yield must be 100, because only a make source can have a yield below 100.";
+    for (source_type, value, message) in [
+        ("buy", "90", only_make),
+        ("transfer", "90", only_make),
+        ("make", "0", limits),
+        ("make", "100.000001", limits),
+        ("make", "95.1234567", limits),
+        ("make", "95.12345678901234567890123456789012345", limits),
+    ] {
+        let mut row = source(source_type)?;
+        row["yield_pct"] = json!(value);
+        let error = send(&pool, json!({"item_source":[row]}), 422).await?;
+        assert_eq!(
+            error["errors"],
+            json!([{"table":"item_source","row":0,"field":"yield_pct","message":message}])
+        );
+    }
+    let mut row = source("make")?;
+    row["yield_pct"] = json!("95.123456");
+    send(&pool, json!({"item_source":[row]}), 200).await?;
+    let stored: Vec<String> =
+        sqlx::query_scalar("SELECT yield_pct::text FROM item_source WHERE yield_pct<>100")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(stored, ["95.123456"]);
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_failed_check_names_the_row_and_rolls_back_earlier_tables(pool: PgPool) -> Result<()> {
     let mut doc = demo()?;

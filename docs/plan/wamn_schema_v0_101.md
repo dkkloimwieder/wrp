@@ -1122,7 +1122,8 @@ Production order with primary product, quantity, and selected BOM.
 | `demand_pool_id` | uuid FK → demand_pool.id | Ownership pool (defaults to `'common'`) |
 | `bom_id?` | uuid FK → bom.id | Selected reusable BOM, if planned from one |
 | `bom_revision_id?` | uuid FK → bom_revision.id | Selected site-specific BOM revision, if used |
-| `quantity` | numeric | Planned production quantity |
+| `quantity` | numeric | Planned good units |
+| `start_qty` | numeric NOT NULL | Units started, at least `quantity`. The difference is the planned scrap. All operations process this quantity |
 | `built_quantity` | numeric NOT NULL DEFAULT 0 | Cumulative posted `build.completed_quantity`, converted to the work-order UOM; excludes inactive output |
 | `uom_id` | uuid FK → unit_of_measure.id | Production quantity UOM; defaults from item stock UOM |
 | `reference_number?` | text | Business reference |

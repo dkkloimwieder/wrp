@@ -113,9 +113,9 @@ async fn firmed_and_unclaimed_work_use_their_frozen_routes(pool: PgPool) -> Test
         sqlx::query(
             "INSERT INTO mrp_planned_order
             (id, mrp_run_id, item_id, site_location_id, demand_pool_id, item_source_id,
-             order_type, bom_id, bom_revision_id, quantity, required_release_date,
+             order_type, bom_id, bom_revision_id, quantity, start_qty, required_release_date,
              release_date, receipt_date, available_date, trigger_type)
-            VALUES ($1, $2, $3, $4, $5, $6, 'work', $7, $8, 2.500,
+            VALUES ($1, $2, $3, $4, $5, $6, 'work', $7, $8, 2.500, 2.500,
                     '2026-01-04', '2026-01-05', '2026-01-06', '2026-01-07', 'mrp_shortage')",
         )
         .bind(id)
@@ -132,10 +132,10 @@ async fn firmed_and_unclaimed_work_use_their_frozen_routes(pool: PgPool) -> Test
     sqlx::query(
         "INSERT INTO mrp_planned_order
         (id, mrp_run_id, item_id, site_location_id, demand_pool_id, item_source_id,
-         order_type, vendor_id, quantity, required_release_date, release_date, receipt_date,
+         order_type, vendor_id, quantity, start_qty, required_release_date, release_date, receipt_date,
          available_date, trigger_type)
         SELECT uuidv7(), mrp_run_id, item_id, site_location_id, demand_pool_id, item_source_id,
-               'purchase', $1, quantity, required_release_date, release_date, receipt_date,
+               'purchase', $1, quantity, quantity, required_release_date, release_date, receipt_date,
                available_date, trigger_type FROM mrp_planned_order WHERE id = $2 ORDER BY id",
     )
     .bind(f.vendor)
@@ -150,9 +150,9 @@ async fn firmed_and_unclaimed_work_use_their_frozen_routes(pool: PgPool) -> Test
     .await?;
     let firm_planned_order: Uuid = sqlx::query_scalar("INSERT INTO mrp_firm_planned_order
         (id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
-         item_source_id, order_type, bom_id, bom_revision_id, quantity, release_date, receipt_date, available_date)
+         item_source_id, order_type, bom_id, bom_revision_id, quantity, start_qty, release_date, receipt_date, available_date)
         SELECT uuidv7(), mrp_run_id, id, item_id, site_location_id, demand_pool_id, item_source_id,
-               order_type, bom_id, bom_revision_id, quantity, release_date, receipt_date, available_date
+               order_type, bom_id, bom_revision_id, quantity, quantity, release_date, receipt_date, available_date
         FROM mrp_planned_order WHERE id = $1 ORDER BY id RETURNING id")
         .bind(claimed).fetch_one(&pool).await?;
 
@@ -213,10 +213,10 @@ async fn splits(f: &Fixture) -> sqlx::Result<Uuid> {
     sqlx::query(
         "INSERT INTO mrp_planned_order
             (id, mrp_run_id, item_id, site_location_id, demand_pool_id, item_source_id,
-             order_type, bom_id, bom_revision_id, split_index, quantity, required_release_date,
+             order_type, bom_id, bom_revision_id, split_index, quantity, start_qty, required_release_date,
              release_date, receipt_date, available_date, trigger_type)
          SELECT v.id, $1, s.item_id, s.site_location_id, $2, s.id, 'work', s.bom_id, s.bom_revision_id,
-                v.split_index, 2, '2026-01-05', '2026-01-05', '2026-01-06', '2026-01-07', 'mrp_shortage'
+                v.split_index, 2, 2, '2026-01-05', '2026-01-05', '2026-01-06', '2026-01-07', 'mrp_shortage'
          FROM item_source s CROSS JOIN (VALUES ($4::uuid, 1), ($5::uuid, 2)) v(id, split_index)
          WHERE s.id = $3",
     )
@@ -229,9 +229,9 @@ async fn splits(f: &Fixture) -> sqlx::Result<Uuid> {
 async fn firm_splits(pool: &PgPool, count: i32) -> sqlx::Result<()> {
     sqlx::query("INSERT INTO mrp_firm_planned_order
         (id, origin_run_id, origin_planned_order_id, item_id, site_location_id, demand_pool_id,
-         item_source_id, order_type, bom_id, bom_revision_id, quantity, release_date, receipt_date, available_date)
+         item_source_id, order_type, bom_id, bom_revision_id, quantity, start_qty, release_date, receipt_date, available_date)
         SELECT uuidv7(), mrp_run_id, id, item_id, site_location_id, demand_pool_id, item_source_id,
-               order_type, bom_id, bom_revision_id, quantity, release_date, receipt_date, available_date
+               order_type, bom_id, bom_revision_id, quantity, quantity, release_date, receipt_date, available_date
         FROM mrp_planned_order ORDER BY id LIMIT $1")
         .bind(count).execute(pool).await?;
     Ok(())
@@ -419,7 +419,7 @@ async fn bad_advisory_headers_report_each_column_on_the_order(pool: PgPool) -> T
     options.mrp_run_id = Some(splits(&f).await?);
     sqlx::raw_sql(
         "UPDATE mrp_planned_order SET release_date = '-infinity', receipt_date = 'infinity',
-             available_date = 'infinity', quantity = 'NaN';
+             available_date = 'infinity', quantity = 'NaN', start_qty = 'NaN';
          UPDATE mrp_run SET status = 'published';
          INSERT INTO bom_operation
              (bom_revision_id, line_number, number, type_id, status_id, work_center_id, run_rate)
@@ -471,6 +471,99 @@ async fn bad_advisory_headers_report_each_column_on_the_order(pool: PgPool) -> T
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn operations_process_the_units_started_before_and_after_conversion(
+    pool: PgPool,
+) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let mut options = SchedFixture { base: &f }.options();
+    let run_id = splits(&f).await?;
+    options.mrp_run_id = Some(run_id);
+    sqlx::raw_sql(
+        "UPDATE mrp_planned_order SET quantity = 80, start_qty = 100;
+         UPDATE bom_operation SET run_rate = 10;
+         UPDATE mrp_run SET status = 'published';
+         UPDATE mrp_planning_control
+         SET authoritative_run_id = (SELECT id FROM mrp_run);",
+    )
+    .execute(&pool)
+    .await?;
+    let planned = extract(&pool, &options).await?.snapshot.orders;
+    assert_eq!(planned.len(), 2);
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM mrp_planned_order WHERE split_index = 1")
+        .fetch_one(&pool)
+        .await?;
+    let firm = wamn_mrp::firm_planned_order(&pool, id).await?.id;
+    let firmed = extract(&pool, &options).await?.snapshot.orders;
+    wamn_mrp::convert_firm_planned_order(&pool, firm).await?;
+    let converted = extract(&pool, &options).await?.snapshot.orders;
+    for orders in [&planned, &firmed, &converted] {
+        assert_eq!(orders.len(), 2);
+        for order in orders {
+            // The header and its key keep the good units.
+            assert_eq!(order.quantity, Decimal::from(80));
+            assert_eq!(order.operations[0].remaining_qty, Decimal::from(100));
+        }
+    }
+    let key = "planned:test-part/test-site/COMMON/2026-01-05/2026-01-06/80";
+    assert_eq!(planned[0].durable_key, key);
+
+    // 40 good units are 50 processed units, with and without an operation quantity.
+    for sql in [
+        "UPDATE work_order SET built_quantity = 40",
+        "UPDATE work_order_operation SET quantity = NULL",
+    ] {
+        sqlx::query(sql).execute(&pool).await?;
+        let orders = extract(&pool, &options).await?.snapshot.orders;
+        let job = orders
+            .iter()
+            .find(|o| matches!(o.order_ref, OrderRef::WorkOrder(_)))
+            .ok_or("expected the converted job")?;
+        assert_eq!(job.operations[0].remaining_qty, Decimal::from(50));
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_invalid_start_quantity_ejects_only_its_own_order(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let mut options = SchedFixture { base: &f }.options();
+    options.mrp_run_id = Some(splits(&f).await?);
+    sqlx::query("UPDATE mrp_planned_order SET start_qty = 'NaN' WHERE split_index = 2")
+        .execute(&pool)
+        .await?;
+    let data = extract(&pool, &options).await?;
+    assert_eq!(data.snapshot.orders.len(), 1);
+    let [ejected] = data.ejected_orders.as_slice() else {
+        return Err("expected one ejected order".into());
+    };
+    assert_eq!(ejected.order.quantity, Decimal::TWO);
+    assert_header_error(&pool, &options, "start_qty").await?;
+    sqlx::query("UPDATE mrp_run SET status = 'published'")
+        .execute(&pool)
+        .await?;
+    let outcome = run(
+        &pool,
+        &RunOptions {
+            run_type: RunType::Simulation,
+            extract: options,
+        },
+    )
+    .await?;
+    let reasons: Vec<String> = sqlx::query_scalar(
+        "SELECT reason FROM sched_exception_message
+         WHERE sched_run_id = $1 AND operation_schedule_id IS NULL",
+    )
+    .bind(outcome.run_id)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        reasons,
+        ["mrp_planned_order.start_qty is NaN. It must be a finite quantity."]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn no_active_bom_operation_ejects_firm_and_planned_orders(pool: PgPool) -> TestResult {
     check_missing_operations(pool, false).await
 }
@@ -496,7 +589,7 @@ async fn check_missing_operations(pool: PgPool, bad_quantity: bool) -> TestResul
     let reason = "BOM test-route has no active operation.";
     let mut firm_reasons = vec![reason];
     if bad_quantity {
-        sqlx::query("UPDATE mrp_firm_planned_order SET quantity = 'NaN'")
+        sqlx::query("UPDATE mrp_firm_planned_order SET quantity = 'NaN', start_qty = 'NaN'")
             .execute(&pool)
             .await?;
         assert_header_error(&pool, &options, "quantity").await?;
@@ -602,7 +695,8 @@ async fn fail_fast_decodes_advisory_headers_before_routes(pool: PgPool) -> TestR
     assert_header_error(&pool, &options, "receipt_date").await?;
     sqlx::query(
         "UPDATE mrp_planned_order SET split_index = 3 - split_index,
-                quantity = CASE WHEN split_index = 1 THEN 'NaN' ELSE quantity END",
+                quantity = CASE WHEN split_index = 1 THEN 'NaN' ELSE quantity END,
+                start_qty = CASE WHEN split_index = 1 THEN 'NaN' ELSE start_qty END",
     )
     .execute(&pool)
     .await?;

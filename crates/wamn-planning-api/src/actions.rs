@@ -260,6 +260,7 @@ pub(crate) async fn firm(
         "bom_id": order.bom_id.map(text),
         "bom_revision_id": order.bom_revision_id.map(text),
         "quantity": order.quantity.normalize().to_string(),
+        "start_qty": order.start_qty.normalize().to_string(),
         "release_date": order.release_date,
         "receipt_date": order.receipt_date,
         "available_date": order.available_date,
