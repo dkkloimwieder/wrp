@@ -1,0 +1,469 @@
+//! Standard costs, rates and counted days that all trials of a run share.
+//!
+//! [CostBasis] never changes during the run, so every thread can read it.
+//! Values have at most ten decimal places, so their sums are exact. Costs of
+//! one unit and rates keep all digits.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::NaiveDate;
+use cost_core::{Cost, OperationCost, SourceCost, StandardCosts};
+use mrp_core::{ExtKey, ItemSource, NodeKey, PlanningSnapshot, PoolNodeKey, SourceType};
+use rust_decimal::{Decimal, RoundingStrategy};
+use sched_core::{SchedTime, TimeInterval};
+
+use crate::calendar::SimClock;
+use crate::settings::RunSettings;
+use crate::{SimError, error};
+
+const VALUE_SCALE: u32 = 10;
+const SECONDS_PER_HOUR: Decimal = Decimal::from_parts(3600, 0, 0, false, 0);
+
+fn in_range(value: Option<Decimal>) -> Result<Decimal, SimError> {
+    value.ok_or_else(|| error::arithmetic_overflow("cost or value"))
+}
+
+/// Adds two costs. Digits after the 28th are rounded.
+pub(crate) fn plus(a: Decimal, b: Decimal) -> Result<Decimal, SimError> {
+    in_range(a.checked_add(b))
+}
+
+/// Subtracts two costs. Digits after the 28th are rounded.
+pub(crate) fn minus(a: Decimal, b: Decimal) -> Result<Decimal, SimError> {
+    in_range(a.checked_sub(b))
+}
+
+/// Multiplies a cost. Digits after the 28th are rounded.
+pub(crate) fn times(a: Decimal, b: Decimal) -> Result<Decimal, SimError> {
+    in_range(a.checked_mul(b))
+}
+
+/// Divides a cost by a number that is not zero. Digits after the 28th are rounded.
+pub(crate) fn per(a: Decimal, b: Decimal) -> Result<Decimal, SimError> {
+    in_range(a.checked_div(b))
+}
+
+/// Rounds a new value half-up to ten places.
+pub(crate) fn round_value(value: Decimal) -> Decimal {
+    value.round_dp_with_strategy(VALUE_SCALE, RoundingStrategy::MidpointAwayFromZero)
+}
+
+/// Converts seconds into decimal hours.
+pub(crate) fn hours(seconds: u64) -> Decimal {
+    Decimal::from(seconds) / SECONDS_PER_HOUR
+}
+
+/// The days of a run whose results count.
+///
+/// They start at the first midnight of the first counted day and end at
+/// midnight after the last one. A job that ends exactly at midnight belongs to
+/// the day before, as a shipment does. Goods that arrive exactly at midnight
+/// belong to the new day, because the receiving cutoff can be 00:00. So each
+/// event counts in only one of two periods that meet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Period {
+    counted_from: SchedTime,
+    end_at: SchedTime,
+    first_date: NaiveDate,
+    end_date: NaiveDate,
+}
+
+impl Period {
+    /// Reads the counted days from the settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the clock does not contain the first date after the
+    /// run, or if no day counts.
+    pub fn new(clock: &SimClock, settings: &RunSettings) -> Result<Self, SimError> {
+        let dates = settings.counted_from().zip(settings.end_date());
+        let (first_date, end_date) =
+            dates.ok_or_else(|| error::outside_clock("the end of the run"))?;
+        if end_date <= first_date {
+            return Err(error::invalid_clock("the run needs a counted day"));
+        }
+        Ok(Self {
+            counted_from: clock.day(first_date)?.first_midnight_at,
+            end_at: clock.day(end_date)?.first_midnight_at,
+            first_date,
+            end_date,
+        })
+    }
+
+    /// Returns the end of the warm-up.
+    pub fn counted_from(self) -> SchedTime {
+        self.counted_from
+    }
+
+    /// Returns the end of the run.
+    pub fn end_at(self) -> SchedTime {
+        self.end_at
+    }
+
+    /// Whether a job that ends at this time counts.
+    pub(crate) fn contains_end(self, at: SchedTime) -> bool {
+        // The first second of the run has no day before it.
+        let started = at > self.counted_from || self.counted_from == SchedTime(0);
+        started && at <= self.end_at
+    }
+
+    /// Whether goods that arrive at this time from a vendor or another site count.
+    pub(crate) fn contains_arrival(self, at: SchedTime) -> bool {
+        (self.counted_from..self.end_at).contains(&at)
+    }
+
+    /// Whether a sale with this need date counts.
+    pub(crate) fn contains_date(self, date: NaiveDate) -> bool {
+        (self.first_date..self.end_date).contains(&date)
+    }
+
+    /// Returns the first date after the run.
+    pub(crate) fn end_date(self) -> NaiveDate {
+        self.end_date
+    }
+
+    /// Returns the length of the counted time.
+    pub(crate) fn seconds(self) -> u64 {
+        self.end_at.0.abs_diff(self.counted_from.0)
+    }
+
+    /// Returns the seconds of an interval that count.
+    pub(crate) fn counted_s(self, span: TimeInterval) -> u64 {
+        let start_at = span.start_at.max(self.counted_from);
+        let end_at = span.end_at.min(self.end_at);
+        if start_at < end_at {
+            end_at.0.abs_diff(start_at.0)
+        } else {
+            0
+        }
+    }
+}
+
+/// The open time of a station that works for a work center.
+///
+/// A station of several work centers has one entry for each of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StationCalendar {
+    /// Resource identifier.
+    pub station: sched_core::ExtKey,
+    /// Work center that uses the station.
+    pub work_center_id: ExtKey,
+    /// Sorted open intervals of the whole run, in seconds of the run.
+    pub open: Vec<TimeInterval>,
+}
+
+/// Group of an item in the stock values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StockGroup {
+    Purchased,
+    Assembly,
+    Finished,
+}
+
+/// An item at a site.
+#[derive(Debug)]
+pub(crate) struct Place {
+    pub(crate) node: NodeKey,
+    /// Unrounded standard cost of the preferred source.
+    pub(crate) standard: Decimal,
+    pub(crate) group: StockGroup,
+}
+
+/// Cost of one source and the parts of it that the differences need.
+#[derive(Debug)]
+pub(crate) struct SourceBasis {
+    /// Unrounded cost of one good unit.
+    pub(crate) cost: Decimal,
+    /// Absent for purchases and transfers.
+    pub(crate) make: Option<MakeBasis>,
+}
+
+/// Costs of one started unit and the rates of the route.
+#[derive(Debug)]
+pub(crate) struct MakeBasis {
+    /// Good units for one started unit.
+    pub(crate) yield_rate: Decimal,
+    /// Parts with allowance at standard cost.
+    pub(crate) parts: Decimal,
+    /// Share of the setup in a standard lot.
+    pub(crate) setup: Decimal,
+    pub(crate) run: Decimal,
+    /// One entry for each operation in route order.
+    pub(crate) operations: Vec<OperationRates>,
+}
+
+#[derive(Debug)]
+pub(crate) struct OperationRates {
+    /// Position in [CostBasis::work_centers].
+    pub(crate) work_center: usize,
+    pub(crate) labor: Decimal,
+    pub(crate) overhead: Decimal,
+}
+
+impl MakeBasis {
+    fn new(
+        source: &ItemSource,
+        costed: &SourceCost,
+        work_centers: &WorkCenters,
+    ) -> Result<Self, SimError> {
+        let mut make = Self {
+            yield_rate: per(source.yield_pct, Decimal::ONE_HUNDRED)?,
+            parts: Decimal::ZERO,
+            setup: Decimal::ZERO,
+            run: Decimal::ZERO,
+            operations: Vec::with_capacity(costed.operations.len()),
+        };
+        for part in &costed.parts {
+            make.parts = plus(make.parts, times(part.quantity, total(part.cost)?)?)?;
+        }
+        for operation in &costed.operations {
+            let OperationCost {
+                setup_s,
+                run_rate,
+                standard_lot_qty,
+                labor_rate,
+                overhead_rate,
+                ..
+            } = *operation;
+            let rate = plus(labor_rate, overhead_rate)?;
+            // Without a standard lot there is no setup.
+            if let Some(lot) = standard_lot_qty {
+                let setup = per(times(setup_s, rate)?, times(lot, SECONDS_PER_HOUR)?)?;
+                make.setup = plus(make.setup, setup)?;
+            }
+            make.run = plus(make.run, per(rate, run_rate)?)?;
+            make.operations.push(OperationRates {
+                work_center: work_centers.position(&operation.work_center_id),
+                labor: labor_rate,
+                overhead: overhead_rate,
+            });
+        }
+        Ok(make)
+    }
+}
+
+impl OperationRates {
+    /// Returns the labor and the overhead of some seconds as new values.
+    pub(crate) fn value(&self, seconds: u64) -> Result<(Decimal, Decimal), SimError> {
+        let value = |rate| per(times(rate, seconds.into())?, SECONDS_PER_HOUR).map(round_value);
+        Ok((value(self.labor)?, value(self.overhead)?))
+    }
+}
+
+/// Numbers of the work centers in the order of their identifiers.
+struct WorkCenters(BTreeMap<ExtKey, usize>);
+
+impl WorkCenters {
+    fn new<'a>(ids: impl Iterator<Item = &'a ExtKey>) -> Self {
+        let ids: BTreeSet<_> = ids.collect();
+        Self(ids.into_iter().cloned().zip(0..).collect())
+    }
+
+    fn position(&self, id: &ExtKey) -> usize {
+        self.0[id]
+    }
+}
+
+/// A work center and its open time in the counted days.
+#[derive(Debug)]
+pub(crate) struct WorkCenter {
+    pub(crate) id: ExtKey,
+    pub(crate) open_s: u64,
+}
+
+/// Standard costs, rates and open hours of one run.
+#[derive(Debug)]
+pub struct CostBasis {
+    period: Period,
+    places: Vec<Place>,
+    // Item, then site, so a lookup copies no key.
+    positions: BTreeMap<ExtKey, BTreeMap<ExtKey, usize>>,
+    sources: BTreeMap<ExtKey, SourceBasis>,
+    unit_costs: BTreeMap<ExtKey, Decimal>,
+    work_centers: Vec<WorkCenter>,
+    stations: BTreeMap<sched_core::ExtKey, Vec<usize>>,
+}
+
+fn total(cost: Cost) -> Result<Decimal, SimError> {
+    in_range(cost.total())
+}
+
+fn text(item: &ExtKey, site: &ExtKey) -> String {
+    format!("item {} at site {}", item.0, site.0)
+}
+
+impl CostBasis {
+    /// Prepares the costs of a run.
+    ///
+    /// Give the snapshot and the answer of [cost_core::standard_costs], and
+    /// the purchase cost of one unit by item. If no source is valid on the first
+    /// day, the first later source sets the standard cost.
+    ///
+    /// The stock groups follow the preferred source through transfers to its
+    /// origin. A made item is an assembly if any make source of any site uses
+    /// it, otherwise it is a finished item.
+    ///
+    /// # Errors
+    ///
+    /// Returns invalid start data if the costs name a source that the snapshot
+    /// does not have. Also fails if a cost is out of range.
+    pub fn new(
+        snapshot: &PlanningSnapshot,
+        unit_costs: &BTreeMap<ExtKey, Decimal>,
+        costs: &StandardCosts,
+        stations: &[StationCalendar],
+        period: Period,
+    ) -> Result<Self, SimError> {
+        let known: BTreeMap<_, _> = snapshot.sources.iter().map(|s| (&s.id, s)).collect();
+        let source = |id: &ExtKey| {
+            known
+                .get(id)
+                .copied()
+                .ok_or_else(|| error::invalid_start(format!("no source {} for its cost", id.0)))
+        };
+        let revisions: BTreeSet<_> = known
+            .iter()
+            .filter(|(id, s)| {
+                s.source_type == SourceType::Make && costs.by_source.contains_key(**id)
+            })
+            .filter_map(|(_, s)| s.bom_revision_id.as_ref())
+            .collect();
+        let used: BTreeSet<_> = snapshot
+            .boms
+            .iter()
+            .filter(|bom| revisions.contains(&bom.id))
+            .flat_map(|bom| &bom.components)
+            .map(|line| &line.component_item_id)
+            .collect();
+
+        let mut places = Vec::with_capacity(costs.preferred.len());
+        let mut positions = BTreeMap::<_, BTreeMap<_, _>>::new();
+        for (node, id) in &costs.preferred {
+            let mut origin = source(id)?;
+            // The costs exist, so the transfers have no cycle.
+            while origin.source_type == SourceType::Transfer {
+                let next = origin.src_site_location_id.as_ref().and_then(|site| {
+                    costs.preferred.get(&NodeKey {
+                        item_id: node.item_id.clone(),
+                        site_location_id: site.clone(),
+                    })
+                });
+                origin = source(next.ok_or_else(|| {
+                    let item = text(&node.item_id, &node.site_location_id);
+                    error::invalid_start(format!("the transfer of {item} has no origin"))
+                })?)?;
+            }
+            let group = match origin.source_type {
+                SourceType::Make if used.contains(&node.item_id) => StockGroup::Assembly,
+                SourceType::Make => StockGroup::Finished,
+                SourceType::Buy | SourceType::Transfer => StockGroup::Purchased,
+            };
+            positions
+                .entry(node.item_id.clone())
+                .or_default()
+                .insert(node.site_location_id.clone(), places.len());
+            places.push(Place {
+                node: node.clone(),
+                standard: in_range(costs.standard(node).and_then(Cost::total))?,
+                group,
+            });
+        }
+
+        let operations = costs.by_source.values().flat_map(|cost| &cost.operations);
+        let centers = WorkCenters::new(
+            operations
+                .map(|o| &o.work_center_id)
+                .chain(stations.iter().map(|s| &s.work_center_id)),
+        );
+        let mut sources = BTreeMap::new();
+        for (id, costed) in &costs.by_source {
+            let source = source(id)?;
+            let make = (source.source_type == SourceType::Make)
+                .then(|| MakeBasis::new(source, costed, &centers))
+                .transpose()?;
+            let cost = total(costed.cost)?;
+            sources.insert(id.clone(), SourceBasis { cost, make });
+        }
+
+        let mut open_s = vec![0; centers.0.len()];
+        let mut station_centers = BTreeMap::<_, Vec<_>>::new();
+        for row in stations {
+            let center = centers.position(&row.work_center_id);
+            open_s[center] += row
+                .open
+                .iter()
+                .map(|span| period.counted_s(*span))
+                .sum::<u64>();
+            station_centers
+                .entry(row.station.clone())
+                .or_default()
+                .push(center);
+        }
+        Ok(Self {
+            period,
+            places,
+            positions,
+            sources,
+            unit_costs: unit_costs.clone(),
+            work_centers: centers
+                .0
+                .into_keys()
+                .zip(open_s)
+                .map(|(id, open_s)| WorkCenter { id, open_s })
+                .collect(),
+            stations: station_centers,
+        })
+    }
+
+    /// Returns the days that count.
+    pub fn period(&self) -> Period {
+        self.period
+    }
+
+    pub(crate) fn places(&self) -> &[Place] {
+        &self.places
+    }
+
+    /// Returns the position of an item at a site in [Self::places].
+    pub(crate) fn position(&self, node: &PoolNodeKey) -> Result<usize, SimError> {
+        self.positions
+            .get(&node.item_id)
+            .and_then(|sites| sites.get(&node.site_location_id))
+            .copied()
+            .ok_or_else(|| {
+                let item = text(&node.item_id, &node.site_location_id);
+                error::invalid_start(format!("{item} has no standard cost"))
+            })
+    }
+
+    pub(crate) fn source(&self, id: &ExtKey) -> Result<&SourceBasis, SimError> {
+        self.sources
+            .get(id)
+            .ok_or_else(|| error::invalid_plan(format!("source {} has no standard cost", id.0)))
+    }
+
+    /// Returns the cost and the route of a make source.
+    pub(crate) fn make(&self, id: &ExtKey) -> Result<(&SourceBasis, &MakeBasis), SimError> {
+        let source = self.source(id)?;
+        let make = source.make.as_ref();
+        make.map(|make| (source, make))
+            .ok_or_else(|| error::invalid_plan(format!("a job uses source {}", id.0)))
+    }
+
+    /// Returns the purchase cost of one unit.
+    pub(crate) fn unit_cost(&self, node: &PoolNodeKey) -> Result<Decimal, SimError> {
+        self.unit_costs.get(&node.item_id).copied().ok_or_else(|| {
+            let item = text(&node.item_id, &node.site_location_id);
+            error::invalid_start(format!("the purchase of {item} needs a unit_cost"))
+        })
+    }
+
+    pub(crate) fn work_centers(&self) -> &[WorkCenter] {
+        &self.work_centers
+    }
+
+    /// Returns the positions of the work centers that use a station.
+    pub(crate) fn centers_of(&self, station: &sched_core::ExtKey) -> &[usize] {
+        self.stations.get(station).map_or(&[], Vec::as_slice)
+    }
+}

@@ -1,0 +1,404 @@
+//! Averages, hours and sales lines of small factories, calculated by hand.
+
+#[expect(dead_code, reason = "the tests of the ledger use the other helpers")]
+mod ledger_support;
+
+use ledger_support::{Catalog, Factory, HOUR, Work, d, key, span, station};
+use mrp_core::{DemandRef, ExtKey, PoolNodeKey};
+use rust_decimal::Decimal;
+use sched_core::{SchedTime, TimeInterval};
+use sim_core::basis::{CostBasis, Period};
+use sim_core::calendar::SimClock;
+use sim_core::fixture::{DAY_S, clock, date, sale, settings};
+use sim_core::ids::SupplyKey;
+use sim_core::result::{PolicyTrials, SimulationResult, TrialValues, validate, work_center_hours};
+use sim_core::world::OpenSale;
+
+/// A report accepts these values.
+#[track_caller]
+fn assert_valid(values: &TrialValues) {
+    let result = SimulationResult {
+        policies: vec![PolicyTrials {
+            name: "base".into(),
+            trials: vec![values.clone()],
+        }],
+        item_costs: Vec::new(),
+    };
+    assert_eq!(validate(&result).map_err(|e| e.to_string()), Ok(()));
+}
+
+#[test]
+fn averages_cover_only_the_counted_days() {
+    let mut c = Catalog::new();
+    let p = c.plan.item("P");
+    let source = c.plan.buy(&p, 1);
+    c.price(&p, "10");
+    let calendar = c.plan.calendar(127);
+    let west = c.plan.site(&calendar);
+    let there = c.plan.item_at("P", &west);
+    let send = c.plan.transfer(&there, &c.site.clone(), 1);
+    // Day 0 is the warm-up. Days 1 and 2 count.
+    let (basis, clock) = c.basis(1, 2);
+    let sales = [("1", 40), ("2", 20), ("3", 5), ("4", 100)].map(|(name, n)| sale(name, &p, n, 0));
+    let mut factory = Factory::new(&basis, &[(&p, "100")], Vec::new(), sales.into(), &[]);
+    factory.at(12 * HOUR);
+    // The highest value 1000 lies before the counted days.
+    factory.ship(0);
+    factory.at(DAY_S + 6 * HOUR);
+    // 600 for 6 hours after the warm-up.
+    factory.ship(1);
+    factory.at(DAY_S + 12 * HOUR);
+    // 400 for 6 hours. These goods come and leave in the same second.
+    let goods = factory.buy(&p, &source, "100");
+    factory.release(goods);
+    factory.ship(3);
+    factory.ship(2);
+    let goods = factory.buy(&p, &source, "30");
+    // 350 for 12 hours, and 300 in processing.
+    factory.at(2 * DAY_S);
+    factory.release(goods);
+    // 650 for 12 hours.
+    factory.at(2 * DAY_S + 12 * HOUR);
+    let transfer = factory.send(&p, &there, &send, "24");
+    // 410 until the end, and 240 in transit for 6 hours, then in processing.
+    factory.at(2 * DAY_S + 18 * HOUR);
+    factory.arrive(transfer);
+    // An event at the end of the run changes no average.
+    factory.at(3 * DAY_S);
+    factory.release(SupplyKey::Transfer(transfer));
+    let values = factory.finish(&clock).values;
+    let area = 600 * 6 + 400 * 6 + 350 * 12 + 650 * 12 + 410 * 12;
+    assert_eq!(values.stock_value_avg, Decimal::from(area) / d("48"));
+    assert_eq!(values.stock_value_max, d("650"));
+    assert_eq!(values.purchased_value_avg, values.stock_value_avg);
+    assert_eq!(values.purchased_value_max, d("650"));
+    assert_eq!(
+        values.processing_value_avg,
+        Decimal::from(300 * 12 + 240 * 6) / d("48")
+    );
+    assert_eq!(values.processing_value_max, d("300"));
+    assert_eq!(values.transit_value_avg, d("30"));
+    assert_eq!(values.transit_value_max, d("240"));
+    assert_eq!(values.wip_value_max, Decimal::ZERO);
+    assert_eq!(values.finished_value_max, Decimal::ZERO);
+    assert_valid(&values);
+}
+
+#[test]
+fn stock_groups_follow_the_preferred_source() {
+    let mut c = Catalog::new();
+    c.center("W", "0", "0", Vec::new());
+    let calendar = c.plan.calendar(127);
+    let west = c.plan.site(&calendar);
+    let p = c.bought("P", "1");
+    let [a, b, e, f] = ["A", "B", "E", "F"].map(|name| c.plan.item(name));
+    let route = [("W", "0", "1")];
+    // A is sold and also used in B. F is used only by the second source of B.
+    c.made(&a, &[(&p, "10", "0")], &route, "1", "100", 1);
+    c.made(&f, &[(&p, "100", "0")], &route, "1", "100", 1);
+    c.made(&b, &[(&a, "100", "0")], &route, "1", "100", 1);
+    c.made(&b, &[(&f, "1", "0")], &route, "1", "100", 2);
+    // E can be made, but it is normally bought.
+    c.made(&e, &[(&p, "1", "0")], &route, "1", "100", 2);
+    c.plan.buy(&e, 1);
+    c.price(&e, "10000");
+    let site = c.site.clone();
+    let mut there = |name: &str| {
+        let node = c.plan.item_at(name, &west);
+        c.plan.transfer(&node, &site, 1);
+        node
+    };
+    let (p_west, a_west, b_west) = (there("P"), there("A"), there("B"));
+    let (basis, clock) = c.basis(0, 1);
+    let stock = [
+        (&p, "1"),
+        (&p_west, "2"),
+        (&e, "1"),
+        (&a, "1"),
+        (&a_west, "2"),
+        (&f, "3"),
+        (&b, "1"),
+        (&b_west, "2"),
+    ];
+    let factory = Factory::new(&basis, &stock, Vec::new(), Vec::new(), &[]);
+    factory.check();
+    let values = factory.finish(&clock).values;
+    // 1 + 2 + 10000
+    assert_eq!(values.purchased_value_avg, d("10003"));
+    // A costs 10 and F costs 100.
+    assert_eq!(values.assembly_value_avg, d("330"));
+    // B costs 1000.
+    assert_eq!(values.finished_value_avg, d("3000"));
+    assert_eq!(values.stock_value_avg, d("13333"));
+    assert_eq!(values.stock_value_max, d("13333"));
+}
+
+/// Two orders for 2 units of A, on day 1 and on day 5, from stock of 4 P.
+struct TwoOrders {
+    basis: CostBasis,
+    clock: SimClock,
+    p: PoolNodeKey,
+    a: PoolNodeKey,
+    source: ExtKey,
+}
+
+impl TwoOrders {
+    fn new() -> Self {
+        let mut c = Catalog::new();
+        let open = (0..6).map(|day| span(day * DAY_S + 8 * HOUR, day * DAY_S + 16 * HOUR));
+        c.center("W", "30", "50", open.collect());
+        let p = c.bought("P", "4");
+        let a = c.plan.item("A");
+        // 1 P for 4, half a setup for 40 and an hour of run for 80 make 124.
+        let source = c.made(&a, &[(&p, "1", "0")], &[("W", "1", "1")], "2", "100", 1);
+        let (basis, clock) = c.basis(0, 6);
+        Self {
+            basis,
+            clock,
+            p,
+            a,
+            source,
+        }
+    }
+
+    /// Makes one lot at 8 o'clock of each day, and ships both orders at midnight.
+    fn run(&self, lots: &[(i64, u32)]) -> TrialValues {
+        let sales = vec![sale("1", &self.a, 2, 1), sale("2", &self.a, 2, 5)];
+        let mut factory = Factory::new(&self.basis, &[(&self.p, "4")], Vec::new(), sales, &["W"]);
+        let mut lots = lots.iter().peekable();
+        for (order, day) in [1, 5].into_iter().enumerate() {
+            while let Some((start, size)) = lots.next_if(|(start, _)| *start < day) {
+                factory.at(start * DAY_S + 8 * HOUR);
+                let size_text = size.to_string();
+                let work = Work {
+                    item: &self.a,
+                    source: &self.source,
+                    started: &size_text,
+                    parts: &[(&self.p, &size_text, &size_text)],
+                    operations: &[("W", 3600, u64::from(*size) * 3600)],
+                };
+                factory.make(&work, &size_text);
+            }
+            factory.at(day * DAY_S);
+            factory.ship(order);
+        }
+        factory.finish(&self.clock).values
+    }
+}
+
+#[test]
+fn row_33_a_pooled_lot_saves_a_setup_and_costs_stock() {
+    let orders = TwoOrders::new();
+    let hours = Decimal::from(6 * 24);
+
+    let separate = orders.run(&[(0, 2), (4, 2)]);
+    // 4 P for 8 hours, then 2 P until 8 o'clock of day 4.
+    let parts = Decimal::from(16 * 8 + 8 * 96);
+    // Each lot of 2 A waits from 11 o'clock until midnight.
+    let goods = Decimal::from(2 * 248 * 13);
+    assert_eq!((separate.setup_hours, separate.run_hours), (d("2"), d("4")));
+    assert_eq!(separate.purchased_value_avg, parts / hours);
+    assert_eq!(separate.finished_value_avg, goods / hours);
+    assert_eq!(separate.stock_value_avg, d("51"));
+    assert_eq!(separate.stock_value_max, d("256"));
+    // Parts for 8 lie 3 hours at the station. The work joins only at its end.
+    assert_eq!(separate.wip_value_avg, Decimal::from(2 * 8 * 3) / hours);
+    assert_eq!(separate.wip_value_max, d("8"));
+    assert_eq!(separate.cause_lot_size, Decimal::ZERO);
+
+    let pooled = orders.run(&[(0, 4)]);
+    let parts = Decimal::from(16 * 8);
+    // 4 A from 13 o'clock until midnight, then 2 A for four days.
+    let goods = Decimal::from(496 * 11 + 248 * 96);
+    assert_eq!((pooled.setup_hours, pooled.run_hours), (d("1"), d("4")));
+    assert_eq!(pooled.stock_value_avg, (parts + goods) / hours);
+    assert_eq!(pooled.stock_value_max, d("496"));
+    // One setup less than two standard lots have.
+    assert_eq!(pooled.cause_lot_size, d("-80"));
+    assert_eq!(
+        pooled.job_cost_at_standard,
+        separate.job_cost_at_standard - d("80")
+    );
+
+    assert!(pooled.setup_hours < separate.setup_hours);
+    assert!(pooled.stock_value_avg > separate.stock_value_avg);
+    for values in [separate, pooled] {
+        assert_eq!((values.lines_due, values.lines_on_time), (2, 2));
+        assert_eq!(values.work_centers[0].open_hours, d("48"));
+        assert_valid(&values);
+    }
+}
+
+#[test]
+fn hours_and_load_stop_at_both_ends() {
+    let mut c = Catalog::new();
+    let shifts = |from: i64, to: i64| -> Vec<TimeInterval> {
+        (0..4)
+            .map(|day| span(day * DAY_S + from * HOUR, day * DAY_S + to * HOUR))
+            .collect()
+    };
+    c.center("Cut", "30", "50", shifts(8, 16));
+    c.center("Weld", "30", "50", shifts(0, 24));
+    c.center("Idle", "30", "50", Vec::new());
+    // A second station for cutting. It also works for welding.
+    let mut second = c.stations[0].clone();
+    second.station = station("Cut 2");
+    c.stations.push(second.clone());
+    second.work_center_id = key("Weld");
+    c.stations.push(second);
+    let p = c.bought("P", "4");
+    let a = c.plan.item("A");
+    let route = [("Cut", "1", "1"), ("Weld", "1", "1")];
+    let source = c.made(&a, &[(&p, "1", "0")], &route, "1", "100", 1);
+    // Days 1 and 2 count.
+    let (basis, clock) = c.basis(1, 2);
+    let stations = ["Cut", "Cut 2", "Weld", "Idle"];
+    let mut factory = Factory::new(&basis, &[(&p, "9")], Vec::new(), Vec::new(), &stations);
+    let work = |setup: u64, run: u64| [("Cut", setup, run), ("Weld", 0, 48 * 3600)];
+    // Setup from 21 to 25 o'clock and run until 30 o'clock.
+    factory.at(21 * HOUR);
+    let first = work(4 * 3600, 5 * 3600);
+    let job = Work {
+        item: &a,
+        source: &source,
+        started: "1",
+        parts: &[(&p, "1", "1")],
+        operations: &first,
+    };
+    let id = factory.open_job(&job, "1");
+    let end = factory.start(id, 0, first[0]);
+    factory.at(end);
+    factory.end(id, 0);
+    // The second operation still runs at the end.
+    factory.at(DAY_S + 12 * HOUR);
+    factory.start(id, 1, first[1]);
+    // The repair ends after the run.
+    factory.at(2 * DAY_S + 22 * HOUR);
+    let until = SchedTime(3 * DAY_S + HOUR);
+    factory
+        .ledger
+        .stop_station(&mut factory.world, &station("Cut 2"), until);
+    let down = factory.world.stations()[&station("Cut 2")].down_until;
+    assert_eq!(down, Some(until));
+    let values = factory.finish(&clock).values;
+    assert_eq!((values.setup_hours, values.run_hours), (d("1"), d("41")));
+    // Both work centers of the station lose the time, but it stops only once.
+    assert_eq!(values.stop_hours, d("2"));
+    let expected = [
+        work_center_hours(key("Cut"), d("1"), d("5"), d("2"), d("32")),
+        work_center_hours(key("Idle"), d("0"), d("0"), d("0"), d("0")),
+        work_center_hours(key("Weld"), d("0"), d("36"), d("2"), d("64")),
+    ];
+    assert_eq!(values.work_centers, expected);
+    assert_eq!(values.work_centers[0].load_pct, Some(d("18.75")));
+    assert_eq!(values.work_centers[1].load_pct, None);
+    // Parts for 4 since the warm-up, and 9 hours of cutting from 30 o'clock.
+    assert_eq!(
+        values.wip_value_avg,
+        Decimal::from(4 * 48 + 720 * 42) / d("48")
+    );
+    assert_eq!(values.wip_value_max, d("724"));
+    assert_valid(&values);
+}
+
+#[test]
+fn a_repair_before_the_counted_days_counts_only_its_rest() {
+    let mut c = Catalog::new();
+    c.center("W", "30", "50", Vec::new());
+    let (basis, clock) = c.basis(1, 1);
+    let mut factory = Factory::new(&basis, &[], Vec::new(), Vec::new(), &["W"]);
+    for (start, end) in [(1, 5), (22, 27)] {
+        factory.at(start * HOUR);
+        let until = SchedTime(end * HOUR);
+        factory
+            .ledger
+            .stop_station(&mut factory.world, &station("W"), until);
+        factory.at(end * HOUR);
+        factory.world.set_down(&station("W"), None);
+    }
+    let values = factory.finish(&clock).values;
+    assert_eq!(values.stop_hours, d("3"));
+    assert_eq!(values.work_centers[0].stop_hours, d("3"));
+}
+
+/// A release of a line, or the line itself. The time of the shipment is a day with a fraction.
+fn row(name: &str, line: &str, item: &PoolNodeKey, need_day: u32) -> OpenSale {
+    let mut row = sale(name, item, 1, need_day);
+    row.line = key(line);
+    if name != line {
+        row.demand = DemandRef::SalesOrderLineRelease(key(name));
+    }
+    row
+}
+
+#[test]
+fn a_line_is_on_time_when_every_counted_release_is() {
+    let mut c = Catalog::new();
+    let p = c.bought("P", "1");
+    // Days 2 to 6 count. The run ends at midnight before day 7.
+    let (basis, clock) = c.basis(2, 5);
+    let midnight = |day: i64| Some(day * DAY_S);
+    let noon = |day: i64| Some(day * DAY_S + 12 * HOUR);
+    let rows = [
+        ("on the day", "01", 2, midnight(2)),
+        ("at the last second", "02", 3, midnight(4)),
+        ("one second too late", "03", 3, Some(4 * DAY_S + 1)),
+        ("four days late", "04", 2, noon(6)),
+        ("open for three days", "05", 3, None),
+        ("open since today", "06", 6, None),
+        ("due in the warm-up", "07", 1, noon(5)),
+        ("releases, first", "08", 2, noon(2)),
+        ("releases, two days late", "08", 3, noon(5)),
+        ("releases, late", "09", 2, noon(4)),
+        ("releases, open for a day", "09", 5, None),
+        ("releases, late in the warm-up", "10", 1, noon(3)),
+        ("releases, on time later", "10", 4, noon(4)),
+        ("releases, on time", "11", 4, noon(4)),
+        ("releases, due after the run", "11", 8, None),
+        ("due after the run", "12", 7, None),
+        ("at the end of the run", "13", 6, midnight(7)),
+    ];
+    let mut sales = Vec::new();
+    let mut shipments = Vec::new();
+    // Rows sort by name, so the number is the place in the world.
+    for (number, (_, line, need_day, shipped_at)) in rows.into_iter().enumerate() {
+        sales.push(row(&format!("{number:02}"), line, &p, need_day));
+        shipments.extend(shipped_at.map(|at| (at, number)));
+    }
+    shipments.sort_unstable();
+    let mut factory = Factory::new(&basis, &[(&p, "99")], Vec::new(), sales, &[]);
+    for (at, number) in shipments {
+        factory.at(at);
+        factory.ship(number);
+    }
+    let values = factory.finish(&clock).values;
+    assert_eq!(values.lines_due, 11);
+    assert_eq!(values.lines_on_time, 5);
+    assert_eq!((values.lines_late, values.max_days_late), (3, Some(4)));
+    assert_eq!(
+        values.average_days_late,
+        Some(Decimal::from(1 + 4 + 2) / d("3"))
+    );
+    assert_eq!(values.lines_not_shipped, 3);
+    assert_eq!(
+        values.average_age_not_shipped,
+        Some(Decimal::from(3 + 1) / d("3"))
+    );
+    assert_valid(&values);
+}
+
+#[test]
+fn a_period_needs_a_counted_day_inside_the_clock() {
+    let mut run = settings(3, &["base"]);
+    run.warm_up_days = 2;
+    let period = Period::new(&clock(6, &[]), &run);
+    let bounds = period.map(|p| (p.counted_from().0, p.end_at().0)).ok();
+    assert_eq!(bounds, Some((2 * DAY_S, 5 * DAY_S)));
+    assert_eq!(run.end_date(), Some(date(5)));
+    // The clock ends before the first date after the run.
+    let error = Period::new(&clock(5, &[]), &run).err();
+    assert!(error.is_some_and(|e| e.is_outside_clock()));
+    run.days = 0;
+    let error = Period::new(&clock(6, &[]), &run).err();
+    assert!(error.is_some_and(|e| e.is_invalid_clock()));
+}
