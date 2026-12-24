@@ -104,11 +104,13 @@ async fn operation_preserves_the_snapshot_for_random_receipts_and_suppliers(
                         predecessor: OpKey {
                             order_ref: OrderRef::WorkOrder(ExtKey(supply.id.to_string())),
                             op_id: ExtKey(supply.operation.to_string()),
-                        },
+                        }
+                        .into(),
                         successor: OpKey {
                             order_ref: assembly.order_ref.clone(),
                             op_id: op.op_id.clone(),
-                        },
+                        }
+                        .into(),
                         lag: EdgeLag::WorkingDays {
                             site_day_table_id: ExtKey(job.f.site.id.to_string()),
                             days: 0,

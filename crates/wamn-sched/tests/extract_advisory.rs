@@ -354,7 +354,7 @@ async fn swapping_firm_ids_keeps_each_assembly_and_its_component_on_schedule(
                 result
                     .operations
                     .iter()
-                    .find(|op| &op.op_key == key)
+                    .find(|op| Some(&op.op_key) == key.as_operation())
                     .and_then(|op| op.scheduled_start_at.zip(op.scheduled_end_at))
             });
             assert!(pair.iter().all(Option::is_some));

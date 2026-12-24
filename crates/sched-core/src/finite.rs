@@ -7,11 +7,14 @@ use crate::crp::{Placement, Projection, Window};
 use crate::validate::{Validated, op_sort_key};
 use crate::{
     BookingPhase, Direction, ExceptionType, ExtKey, LoadTarget, MaterialConstraintMode,
-    MaterialStatus, OpKey, PriorityPolicy, ResourceBooking, RunDuration, SchedError,
+    MaterialStatus, NodeKey, PriorityPolicy, ResourceBooking, RunDuration, SchedError,
     ScheduleConfig, SchedulingResult, SchedulingSnapshot, TimeInterval, crp,
 };
 
 /// Places ready work in priority order.
+///
+/// A ready transfer precedes every pick, because it uses no resource. Its
+/// receiving work then takes part in the next pick.
 ///
 /// # Errors
 ///
@@ -78,14 +81,18 @@ pub(crate) fn schedule(
 
 // Assign each operation a unique rank once. Zero work outranks every pick,
 // including when a zero-length chain becomes ready during placement.
+// Transfers come first in graph order and never affect each other's trip.
 fn pick_order<'v>(
     view: &'v Validated<'_>,
     policy: PriorityPolicy,
-) -> Result<Vec<&'v OpKey>, SchedError> {
+) -> Result<Vec<&'v NodeKey>, SchedError> {
     let mut totals = BTreeMap::new();
     let mut ranked = Vec::new();
     // Routing edges guarantee reverse line order within each order.
-    for key in view.topological_order.iter().rev() {
+    for node in view.topological_order.iter().rev() {
+        let NodeKey::Operation(key) = node else {
+            continue;
+        };
         let op = view.operations[key];
         let mut work = 0;
         if policy == PriorityPolicy::CriticalRatio {
@@ -99,9 +106,9 @@ fn pick_order<'v>(
                 RunDuration::FixedSeconds(s) => s > 0,
                 RunDuration::RatePerHour(_) => !op.remaining_qty.is_zero(),
             };
-        ranked.push((key, has_work, work));
+        ranked.push((node, key, has_work, work));
     }
-    ranked.sort_unstable_by(|&(a, active_a, work_a), &(b, active_b, work_b)| {
+    ranked.sort_unstable_by(|&(_, a, active_a, work_a), &(_, b, active_b, work_b)| {
         let left = view.orders[&a.order_ref];
         let right = view.orders[&b.order_ref];
         active_a
@@ -122,7 +129,13 @@ fn pick_order<'v>(
             .then_with(|| left.due_at.cmp(&right.due_at))
             .then_with(|| op_sort_key(view, a).cmp(&op_sort_key(view, b)))
     });
-    Ok(ranked.into_iter().map(|(key, _, _)| key).collect())
+    let transfers = view
+        .topological_order
+        .iter()
+        .filter(|key| matches!(key, NodeKey::Transfer(_)));
+    Ok(transfers
+        .chain(ranked.into_iter().map(|(node, ..)| node))
+        .collect())
 }
 
 // Sorted, disjoint intervals covering whole operation windows at or after zero.
@@ -130,43 +143,63 @@ type Occupancy = BTreeMap<ExtKey, Vec<TimeInterval>>;
 
 fn unscheduled(
     view: &Validated<'_>,
-    key: &OpKey,
+    key: &NodeKey,
     reason: ExceptionType,
 ) -> Result<Placement, SchedError> {
     Ok(Placement {
         window: Err(reason),
-        run_s: crp::unscheduled_run_s(view, key)?,
+        run_s: match key {
+            NodeKey::Operation(op) => crp::unscheduled_run_s(view, op)?,
+            NodeKey::Transfer(_) => 0,
+        },
         bookings: Vec::new(),
         waited: false,
+        delayed_by: None,
     })
 }
 
 fn place(
     view: &Validated<'_>,
     config: &ScheduleConfig,
-    key: &OpKey,
-    placements: &BTreeMap<&OpKey, Placement>,
+    node: &NodeKey,
+    placements: &BTreeMap<&NodeKey, Placement>,
     occupied: &mut Occupancy,
 ) -> Result<Placement, SchedError> {
-    let op = view.operations[key];
-    let finish = |pred: &OpKey| placements[pred].window.ok().map(|(_, end)| end);
+    let finish = |pred: &NodeKey| placements[pred].window.ok().map(|(_, end)| end);
     let material = config.material_mode == MaterialConstraintMode::On;
+    let horizon = config.horizon_end_at;
+    let key = match node {
+        NodeKey::Operation(key) => key,
+        NodeKey::Transfer(id) => {
+            let input = view.transfers[id];
+            return match crp::place_transfer(view, node, input, horizon, material, finish) {
+                Ok((trip, delayed_by)) => Ok(Placement {
+                    window: Ok((trip.dispatch_at, trip.arrival_at)),
+                    run_s: 0,
+                    bookings: Vec::new(),
+                    waited: false,
+                    delayed_by,
+                }),
+                Err(reason) => unscheduled(view, node, reason),
+            };
+        }
+    };
+    let op = view.operations[key];
     if material && op.material_status == MaterialStatus::UnknownBlocked {
-        return unscheduled(view, key, ExceptionType::MaterialUnavailable);
+        return unscheduled(view, node, ExceptionType::MaterialUnavailable);
     }
     let candidates = crp::projections(view, key)?;
     if candidates.is_empty() {
-        return unscheduled(view, key, ExceptionType::NoQualifiedResource);
+        return unscheduled(view, node, ExceptionType::NoQualifiedResource);
     }
-    let horizon = config.horizon_end_at;
-    let Some(mut start) = crp::earliest_without_material(view, key, horizon, finish) else {
-        return unscheduled(view, key, ExceptionType::NoFitInHorizon);
+    let Some(mut start) = crp::earliest_without_material(view, node, horizon, finish) else {
+        return unscheduled(view, node, ExceptionType::NoFitInHorizon);
     };
     if material && let MaterialStatus::ReadyAt(ready) = op.material_status {
         start = start.max(ready);
     }
     if start > horizon {
-        return unscheduled(view, key, ExceptionType::NoFitInHorizon);
+        return unscheduled(view, node, ExceptionType::NoFitInHorizon);
     }
 
     let mut free = None;
@@ -192,7 +225,7 @@ fn place(
         }
     }
     let Some((winner, w)) = best else {
-        return unscheduled(view, key, ExceptionType::NoFitInHorizon);
+        return unscheduled(view, node, ExceptionType::NoFitInHorizon);
     };
     if w.start_at < w.end_at {
         let busy = occupied.entry(winner.resource_id.clone()).or_default();
@@ -226,6 +259,7 @@ fn place(
         run_s: winner.run_s,
         bookings,
         waited: free != Some((w.end_at, w.start_at)),
+        delayed_by: None,
     })
 }
 

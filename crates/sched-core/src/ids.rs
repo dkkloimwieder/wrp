@@ -54,6 +54,67 @@ pub struct OpKey {
     pub op_id: ExtKey,
 }
 
+/// A transfer identity qualified by its source.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum TransferRef {
+    /// An advisory planned transfer.
+    PlannedOrder(
+        /// Planned order identifier.
+        ExtKey,
+    ),
+    /// An advisory firm planned transfer.
+    FirmPlannedOrder(
+        /// Firm planned order identifier.
+        ExtKey,
+    ),
+    /// The part of a transfer order line that awaits dispatch.
+    TransferOrderLine(
+        /// Transfer order line identifier.
+        ExtKey,
+    ),
+}
+
+/// One end of a precedence edge.
+///
+/// The serialized form has no tag, so an edge between two operations keeps
+/// the form that it had before transfers existed.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum NodeKey {
+    /// An operation of a scheduled order.
+    Operation(
+        /// Operation identity.
+        OpKey,
+    ),
+    /// A transfer between two sites.
+    Transfer(
+        /// Transfer identity.
+        TransferRef,
+    ),
+}
+
+impl NodeKey {
+    /// Returns the operation at this end, if it is not a transfer.
+    pub fn as_operation(&self) -> Option<&OpKey> {
+        match self {
+            Self::Operation(key) => Some(key),
+            Self::Transfer(_) => None,
+        }
+    }
+}
+
+impl From<OpKey> for NodeKey {
+    fn from(key: OpKey) -> Self {
+        Self::Operation(key)
+    }
+}
+
+impl From<TransferRef> for NodeKey {
+    fn from(key: TransferRef) -> Self {
+        Self::Transfer(key)
+    }
+}
+
 /// The business classification of a resource.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ResourceType {

@@ -6,8 +6,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AssignmentPolicy, ExtKey, OpKey, OrderRef, RequirementPhase, ResourceType, SchedTime,
-    SetupFrom, TimeInterval,
+    AssignmentPolicy, ExtKey, NodeKey, OrderRef, RequirementPhase, ResourceType, SchedTime,
+    SetupFrom, TimeInterval, TransferRef,
 };
 
 /// How scheduling treats resource contention.
@@ -95,6 +95,22 @@ pub struct SiteDayTable {
     pub id: ExtKey,
     /// Non-overlapping days ordered by start time.
     pub working_days: Vec<SiteWorkingDay>,
+}
+
+/// One date of the planning time zone, open or closed.
+///
+/// These days let a transfer keep its local time across a clock change. The
+/// length of the day gives the size of the change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalDay {
+    /// Local midnight, or the first instant of the date if midnight does not exist.
+    pub start_at: SchedTime,
+    /// Start of the next date.
+    pub end_at: SchedTime,
+    /// First instant with the new clock, absent on a day of exactly 24 hours.
+    ///
+    /// The change can fall on either boundary of the day.
+    pub clock_change_at: Option<SchedTime>,
 }
 
 /// A reporting interval for load and capacity.
@@ -298,6 +314,36 @@ pub struct SchedOrder {
     pub operations: Vec<SchedOperation>,
 }
 
+/// A quantity of one item to move between two sites.
+///
+/// The transfer dispatches at the latest of the origin of the snapshot, the
+/// planned dispatch, the bound of every incoming edge and its external parts.
+/// It uses no resource. Goods processing at either site belongs to the lag of
+/// an edge and never to the transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchedTransfer {
+    /// Source-qualified transfer identifier.
+    pub transfer_ref: TransferRef,
+    /// Business key for sorting, unique among transfers.
+    pub durable_key: String,
+    /// Item to move.
+    pub item_id: ExtKey,
+    /// Positive quantity to dispatch.
+    pub quantity: Decimal,
+    /// Origin site, which is also the identifier of its [SiteDayTable].
+    pub src_site_location_id: ExtKey,
+    /// Destination site, which is also the identifier of its [SiteDayTable].
+    pub dst_site_location_id: ExtKey,
+    /// Lower bound on the dispatch, absent if the goods can leave at once.
+    pub planned_dispatch_at: Option<SchedTime>,
+    /// Calendar days in transit at the same local time.
+    pub transit_days: u32,
+    /// Latest arrival that is on time.
+    pub due_at: SchedTime,
+    /// External parts that must be ready before the dispatch.
+    pub material_status: MaterialStatus,
+}
+
 /// Minimum delay from predecessor finish to successor start.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EdgeLag {
@@ -315,13 +361,15 @@ pub enum EdgeLag {
     },
 }
 
-/// A directed dependency between two operations.
+/// A directed dependency between operations and transfers.
+///
+/// A transfer finishes when it arrives and starts when it dispatches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrecedenceEdge {
-    /// Operation that must finish first.
-    pub predecessor: OpKey,
-    /// Operation constrained by the finish.
-    pub successor: OpKey,
+    /// Operation or transfer that must finish first.
+    pub predecessor: NodeKey,
+    /// Operation or transfer constrained by the finish.
+    pub successor: NodeKey,
     /// Delay after the predecessor finishes.
     pub lag: EdgeLag,
 }
@@ -351,8 +399,17 @@ pub struct SchedulingSnapshot {
     pub initial_setup_families: BTreeMap<ExtKey, ExtKey>,
     /// Orders and their routing steps.
     pub orders: Vec<SchedOrder>,
-    /// Explicit dependencies within and between orders.
+    /// Explicit dependencies within and between orders and transfers.
     ///
     /// These edges supplement the routing chains. Each edge keeps its own lag.
     pub precedence_edges: Vec<PrecedenceEdge>,
+    /// Transfers that await dispatch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transfers: Vec<SchedTransfer>,
+    /// Every date from the origin past the horizon, needed only with transfers.
+    ///
+    /// The days are in order without a gap. Each working day of a site that
+    /// takes part in a transfer has the bounds of one of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_days: Vec<LocalDay>,
 }

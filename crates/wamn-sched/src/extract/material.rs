@@ -353,8 +353,8 @@ pub(super) async fn load(
         for (predecessor, successor) in edges {
             data.snapshot.precedence_edges.push(PrecedenceEdge {
                 lag: lags[&predecessor.order_ref].clone(),
-                predecessor,
-                successor,
+                predecessor: predecessor.into(),
+                successor: successor.into(),
             });
         }
     }

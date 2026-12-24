@@ -2,8 +2,8 @@
 
 use super::{checked, shuffle};
 use sched_core::{
-    EdgeLag, ExtKey, LoadTarget, OpKey, OrderRef, ResourceSelector, SchedError, SchedulingResult,
-    SchedulingSnapshot, SetupFrom,
+    EdgeLag, ExtKey, LoadTarget, NodeKey, OpKey, OrderRef, ResourceSelector, SchedError,
+    SchedulingResult, SchedulingSnapshot, SetupFrom, TransferRef,
 };
 use std::collections::BTreeMap;
 
@@ -16,6 +16,21 @@ fn source_key(order: &mut OrderRef) -> &mut ExtKey {
 fn visit_op(op: &mut OpKey, visit: &mut impl FnMut(&mut ExtKey)) {
     visit(source_key(&mut op.order_ref));
     visit(&mut op.op_id);
+}
+
+fn transfer_key(transfer: &mut TransferRef) -> &mut ExtKey {
+    match transfer {
+        TransferRef::PlannedOrder(id)
+        | TransferRef::FirmPlannedOrder(id)
+        | TransferRef::TransferOrderLine(id) => id,
+    }
+}
+
+fn visit_node(node: &mut NodeKey, visit: &mut impl FnMut(&mut ExtKey)) {
+    match node {
+        NodeKey::Operation(op) => visit_op(op, visit),
+        NodeKey::Transfer(id) => visit(transfer_key(id)),
+    }
 }
 
 // Visit only typed keys. Durable names and exception text must be untouched.
@@ -83,14 +98,20 @@ fn visit_input(s: &mut SchedulingSnapshot, mut visit: impl FnMut(&mut ExtKey)) {
         }
     }
     for edge in &mut s.precedence_edges {
-        visit_op(&mut edge.predecessor, &mut visit);
-        visit_op(&mut edge.successor, &mut visit);
+        visit_node(&mut edge.predecessor, &mut visit);
+        visit_node(&mut edge.successor, &mut visit);
         if let EdgeLag::WorkingDays {
             site_day_table_id, ..
         } = &mut edge.lag
         {
             visit(site_day_table_id);
         }
+    }
+    for transfer in &mut s.transfers {
+        visit(transfer_key(&mut transfer.transfer_ref));
+        visit(&mut transfer.item_id);
+        visit(&mut transfer.src_site_location_id);
+        visit(&mut transfer.dst_site_location_id);
     }
 }
 
@@ -109,6 +130,9 @@ fn restore(result: &mut SchedulingResult, original: &BTreeMap<ExtKey, ExtKey>) {
     for op in &mut result.operations {
         visit_op(&mut op.op_key, &mut id);
     }
+    for t in &mut result.transfers {
+        id(transfer_key(&mut t.transfer_ref));
+    }
     for b in &mut result.bookings {
         visit_op(&mut b.op_key, &mut id);
         target(&mut b.target);
@@ -123,6 +147,9 @@ fn restore(result: &mut SchedulingResult, original: &BTreeMap<ExtKey, ExtKey>) {
         }
         if let Some(op) = &mut e.op_key {
             visit_op(op, &mut id);
+        }
+        if let Some(transfer) = &mut e.transfer_ref {
+            id(transfer_key(transfer));
         }
         if let Some(t) = &mut e.target {
             target(t);

@@ -2,9 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BookingPhase, ExtKey, LoadTarget, OpKey, OrderRef, SchedTime};
+use crate::{BookingPhase, ExtKey, LoadTarget, OpKey, OrderRef, SchedTime, TransferRef};
 
-/// Outcome of placing one operation.
+/// Outcome of placing one operation or transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum OperationScheduleStatus {
     /// Placed by the scheduler.
@@ -36,7 +36,7 @@ pub enum ExceptionType {
     NoFitInHorizon,
     /// Booked load exceeds bucket capacity.
     CapacityOverload,
-    /// The final operation finishes after its order is due.
+    /// The final operation finishes, or a transfer arrives, after the due time.
     LateFinish,
 }
 
@@ -58,6 +58,26 @@ pub struct ScheduledOperation {
     /// Placement outcome.
     pub status: OperationScheduleStatus,
     /// Cause of lateness or failure to place, if any.
+    pub status_reason: Option<ExceptionType>,
+}
+
+/// Dispatch and arrival of one transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledTransfer {
+    /// Transfer being reported.
+    pub transfer_ref: TransferRef,
+    /// Departure from the origin, absent if unscheduled.
+    pub dispatch_at: Option<SchedTime>,
+    /// Arrival before goods processing, absent if unscheduled.
+    pub arrival_at: Option<SchedTime>,
+    /// Seconds from the due time to a later arrival, otherwise zero.
+    pub late_s: u64,
+    /// Placement outcome.
+    pub status: OperationScheduleStatus,
+    /// Why the transfer is late, delayed or not placed, if any.
+    ///
+    /// A transfer that misses its planned dispatch but arrives on time has a
+    /// reason with zero in `late_s`.
     pub status_reason: Option<ExceptionType>,
 }
 
@@ -106,6 +126,9 @@ pub struct SchedExceptionMessage {
     pub order_ref: Option<OrderRef>,
     /// Affected operation, when applicable.
     pub op_key: Option<OpKey>,
+    /// Affected transfer, set only without an order, operation and target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_ref: Option<TransferRef>,
     /// Affected resource or group, when applicable.
     pub target: Option<LoadTarget>,
     /// Instant associated with the condition, when applicable.
@@ -119,6 +142,9 @@ pub struct SchedExceptionMessage {
 pub struct SchedulingResult {
     /// One outcome per operation.
     pub operations: Vec<ScheduledOperation>,
+    /// One outcome per transfer, ordered by durable key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transfers: Vec<ScheduledTransfer>,
     /// Segments of booked setup and production work.
     pub bookings: Vec<ResourceBooking>,
     /// Load and capacity by target and interval.

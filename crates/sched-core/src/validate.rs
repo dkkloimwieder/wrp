@@ -2,16 +2,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rust_decimal::Decimal;
+
 use crate::{
     AssignmentPolicy, Capability, CapacityMode, Direction, EdgeLag, ExtKey, LoadBucketDef,
-    LoadTarget, OpKey, OrderRef, PreExpandedCalendar, PrecedenceEdge, PriorityPolicy,
-    RequirementPhase, Resource, ResourceGroup, ResourceSelector, SchedError, SchedOperation,
-    SchedOrder, SchedTime, SchedulingSnapshot, SiteDayTable, duration, error,
+    LoadTarget, LocalDay, NodeKey, OpKey, OrderRef, PreExpandedCalendar, PrecedenceEdge,
+    PriorityPolicy, RequirementPhase, Resource, ResourceGroup, ResourceSelector, SchedError,
+    SchedOperation, SchedOrder, SchedTime, SchedTransfer, SchedulingSnapshot, SiteDayTable,
+    TransferRef, duration, error,
 };
 
 /// Borrowed snapshot rows and the complete directed graph for CRP (C8, C14).
 ///
-/// Both adjacency maps include every operation, even isolated vertices.
+/// Both adjacency maps include every operation and transfer, even isolated vertices.
 /// Retain each dependency with its own lag. Map order is for lookup only.
 #[derive(Debug)]
 pub(crate) struct Validated<'a> {
@@ -31,12 +34,16 @@ pub(crate) struct Validated<'a> {
     pub(crate) orders: BTreeMap<OrderRef, &'a SchedOrder>,
     /// Operations by order and operation identity.
     pub(crate) operations: BTreeMap<OpKey, &'a SchedOperation>,
+    /// Transfers by source-qualified identity.
+    pub(crate) transfers: BTreeMap<TransferRef, &'a SchedTransfer>,
+    /// Dates of the planning time zone, checked only if there are transfers.
+    pub(crate) local_days: &'a [LocalDay],
     /// Incoming edges as predecessor and lag, ordered by predecessor sort key.
-    pub(crate) predecessors: BTreeMap<OpKey, Vec<(OpKey, EdgeLag)>>,
+    pub(crate) predecessors: BTreeMap<NodeKey, Vec<(NodeKey, EdgeLag)>>,
     /// Outgoing edges as successor and lag, ordered by successor sort key.
-    pub(crate) successors: BTreeMap<OpKey, Vec<(OpKey, EdgeLag)>>,
-    /// Kahn traversal with the smallest ready operation sort key first.
-    pub(crate) topological_order: Vec<OpKey>,
+    pub(crate) successors: BTreeMap<NodeKey, Vec<(NodeKey, EdgeLag)>>,
+    /// Kahn traversal with the smallest ready sort key first.
+    pub(crate) topological_order: Vec<NodeKey>,
 }
 
 /// Checks supported inputs and builds the view used by both modes (C1, C8, C10, C14).
@@ -48,7 +55,8 @@ pub(crate) struct Validated<'a> {
 /// Compile adjacent lines in increasing order with wall lag equal to the
 /// predecessor's wait plus move plus the successor's queue. Add explicit
 /// edges within and between orders, keeping each edge's own lag.
-/// Break topological ties with [op_sort_key].
+/// Break topological ties with [node_sort_key].
+/// Check the sites, quantities and local days of transfers.
 ///
 /// Check mode and horizon first, then identities, time ranges and resources.
 /// Check routing lines before individual operations in canonical order.
@@ -79,6 +87,12 @@ pub(crate) fn validate(snapshot: &SchedulingSnapshot) -> Result<Validated<'_>, S
         resource_groups: index(&snapshot.resource_groups, |g| &g.id, "group id")?,
         orders: index(&snapshot.orders, |o| &o.order_ref, "order reference")?,
         operations: BTreeMap::new(),
+        transfers: index(
+            &snapshot.transfers,
+            |t| &t.transfer_ref,
+            "transfer reference",
+        )?,
+        local_days: &snapshot.local_days,
         predecessors: BTreeMap::new(),
         successors: BTreeMap::new(),
         topological_order: Vec::new(),
@@ -98,11 +112,13 @@ pub(crate) fn validate(snapshot: &SchedulingSnapshot) -> Result<Validated<'_>, S
     for order in &snapshot.orders {
         check_durable_keys(&order.operations, |op| &op.durable_key)?;
     }
+    check_durable_keys(&snapshot.transfers, |t| &t.durable_key)?;
     check_durable_keys(&snapshot.resources, |r| &r.durable_key)?;
     check_durable_keys(&snapshot.resource_groups, |g| &g.durable_key)?;
     check_durable_keys(&snapshot.capabilities, |c| &c.durable_key)?;
     check_times(&view, snapshot.config.horizon_end_at)?;
     check_resources(snapshot, &view)?;
+    check_transfers(&view, snapshot.config.horizon_end_at)?;
     compile_graph(&mut view, &snapshot.precedence_edges)?;
     view.topological_order = topological_order(&view)?;
     Ok(view)
@@ -125,6 +141,34 @@ pub(crate) fn op_sort_key<'a>(view: &Validated<'a>, op_key: &OpKey) -> (&'a str,
         op.line_number,
         &op.durable_key,
     )
+}
+
+/// Business order of graph vertices, with every operation before the transfers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum NodeSortKey<'a> {
+    /// The key from [op_sort_key].
+    Operation((&'a str, i32, &'a str)),
+    /// The durable key of a transfer.
+    Transfer(&'a str),
+}
+
+impl std::fmt::Display for NodeSortKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Operation((order, line, op)) => write!(f, "{order}/{line}/{op}"),
+            Self::Transfer(key) => write!(f, "transfer {key}"),
+        }
+    }
+}
+
+/// Returns the business sort key of a known operation or transfer.
+///
+/// Infallible for keys in the view. An unknown key is a caller bug.
+pub(crate) fn node_sort_key<'a>(view: &Validated<'a>, key: &NodeKey) -> NodeSortKey<'a> {
+    match key {
+        NodeKey::Operation(op) => NodeSortKey::Operation(op_sort_key(view, op)),
+        NodeKey::Transfer(id) => NodeSortKey::Transfer(&view.transfers[id].durable_key),
+    }
 }
 
 /// Returns the canonical resource or group projection (section 3.4, C14).
@@ -280,6 +324,88 @@ fn check_resources(snapshot: &SchedulingSnapshot, view: &Validated<'_>) -> Resul
     Ok(())
 }
 
+fn check_transfers(view: &Validated<'_>, horizon: SchedTime) -> Result<(), SchedError> {
+    if view.transfers.is_empty() {
+        return Ok(());
+    }
+    check_local_days(view.local_days, horizon)?;
+    let bounds: BTreeSet<_> = view
+        .local_days
+        .iter()
+        .map(|day| (day.start_at, day.end_at))
+        .collect();
+    let mut transfers: Vec<_> = view.transfers.values().collect();
+    transfers.sort_unstable_by_key(|t| &t.durable_key);
+    let mut checked = BTreeSet::new();
+    for t in transfers {
+        let name = &t.durable_key;
+        if t.quantity <= Decimal::ZERO {
+            return Err(error::invalid_snapshot(format!(
+                "transfer {name} needs a positive quantity"
+            )));
+        }
+        if t.src_site_location_id == t.dst_site_location_id {
+            return Err(error::invalid_snapshot(format!(
+                "transfer {name} needs two different sites"
+            )));
+        }
+        for site in [&t.src_site_location_id, &t.dst_site_location_id] {
+            let Some(table) = view.site_day_tables.get(site) else {
+                return Err(error::missing_reference(format!(
+                    "site day table for transfer {name}"
+                )));
+            };
+            if !checked.insert(site) {
+                continue;
+            }
+            if table
+                .working_days
+                .iter()
+                .any(|day| !bounds.contains(&(day.day_start_at, day.day_end_at)))
+            {
+                return Err(error::invalid_snapshot(format!(
+                    "a working day for transfer {name} is not a local day"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_local_days(days: &[LocalDay], horizon: SchedTime) -> Result<(), SchedError> {
+    let whole = days.iter().all(|day| {
+        let Some(length) = day.end_at.0.checked_sub(day.start_at.0) else {
+            return false;
+        };
+        match day.clock_change_at {
+            None => length == 86_400,
+            // A change moves the clock by less than one day.
+            Some(change) => {
+                (1..172_800).contains(&length)
+                    && length != 86_400
+                    && (day.start_at..=day.end_at).contains(&change)
+            }
+        }
+    });
+    if !whole
+        || days
+            .array_windows()
+            .any(|[day, next]| day.end_at != next.start_at)
+    {
+        return Err(error::invalid_snapshot(
+            "local days must be consecutive and name the clock change of a day without 24 hours",
+        ));
+    }
+    if days.first().is_none_or(|day| day.start_at.0 > 0)
+        || days.last().is_none_or(|day| day.end_at <= horizon)
+    {
+        return Err(error::invalid_snapshot(
+            "local days must cover the origin and the horizon",
+        ));
+    }
+    Ok(())
+}
+
 fn check_finite(snapshot: &SchedulingSnapshot) -> Result<(), SchedError> {
     if snapshot.config.direction == Direction::Backward {
         return Err(error::unsupported_feature(
@@ -390,10 +516,14 @@ fn compile_graph(view: &mut Validated<'_>, explicit: &[PrecedenceEdge]) -> Resul
     for key in &routing {
         check_operation(view, key)?;
     }
-    if explicit.iter().any(|edge| {
-        !view.operations.contains_key(&edge.predecessor)
-            || !view.operations.contains_key(&edge.successor)
-    }) {
+    let known = |key: &NodeKey| match key {
+        NodeKey::Operation(op) => view.operations.contains_key(op),
+        NodeKey::Transfer(id) => view.transfers.contains_key(id),
+    };
+    if explicit
+        .iter()
+        .any(|edge| !known(&edge.predecessor) || !known(&edge.successor))
+    {
         return Err(error::missing_reference("precedence edge endpoint"));
     }
     if explicit.iter().any(|edge| match &edge.lag {
@@ -419,46 +549,53 @@ fn compile_graph(view: &mut Validated<'_>, explicit: &[PrecedenceEdge]) -> Resul
                     from.durable_key, to.durable_key
                 ))
             })?;
-        edges.push((pred, succ, EdgeLag::WallSeconds(seconds)));
+        edges.push((
+            NodeKey::from(pred.clone()),
+            NodeKey::from(succ.clone()),
+            EdgeLag::WallSeconds(seconds),
+        ));
     }
     // Keep every constraint, including repeated and same-order edges.
     edges.extend(
         explicit
             .iter()
-            .map(|e| (&e.predecessor, &e.successor, e.lag.clone())),
+            .map(|e| (e.predecessor.clone(), e.successor.clone(), e.lag.clone())),
     );
     // Sorting once by both endpoints orders both adjacency lists.
     edges.sort_unstable_by(|(p, s, l), (q, t, m)| {
-        op_sort_key(view, p)
-            .cmp(&op_sort_key(view, q))
-            .then_with(|| op_sort_key(view, s).cmp(&op_sort_key(view, t)))
+        node_sort_key(view, p)
+            .cmp(&node_sort_key(view, q))
+            .then_with(|| node_sort_key(view, s).cmp(&node_sort_key(view, t)))
             .then_with(|| lag_key(l).cmp(&lag_key(m)))
     });
-    for key in routing {
+    let nodes: Vec<_> = (routing.into_iter().cloned().map(NodeKey::from))
+        .chain(view.transfers.keys().cloned().map(NodeKey::from))
+        .collect();
+    for key in nodes {
         view.predecessors.insert(key.clone(), Vec::new());
-        view.successors.insert(key.clone(), Vec::new());
+        view.successors.insert(key, Vec::new());
     }
     for (pred, succ, lag) in edges {
-        let Some(incoming) = view.predecessors.get_mut(succ) else {
+        let Some(incoming) = view.predecessors.get_mut(&succ) else {
             unreachable!("every validated successor has an incoming list")
         };
-        let Some(outgoing) = view.successors.get_mut(pred) else {
+        let Some(outgoing) = view.successors.get_mut(&pred) else {
             unreachable!("every validated predecessor has an outgoing list")
         };
-        incoming.push((pred.clone(), lag.clone()));
-        outgoing.push((succ.clone(), lag));
+        incoming.push((pred, lag.clone()));
+        outgoing.push((succ, lag));
     }
     Ok(())
 }
 
-fn topological_order(view: &Validated<'_>) -> Result<Vec<OpKey>, SchedError> {
-    let mut order = Vec::with_capacity(view.operations.len());
+fn topological_order(view: &Validated<'_>) -> Result<Vec<NodeKey>, SchedError> {
+    let mut order = Vec::with_capacity(view.predecessors.len());
     let mut ready = BTreeMap::new();
     let mut remaining = BTreeMap::new();
     for (key, incoming) in &view.predecessors {
         remaining.insert(key, incoming.len());
         if incoming.is_empty() {
-            ready.insert(op_sort_key(view, key), key);
+            ready.insert(node_sort_key(view, key), key);
         }
     }
     while let Some((_, key)) = ready.pop_first() {
@@ -472,14 +609,14 @@ fn topological_order(view: &Validated<'_>) -> Result<Vec<OpKey>, SchedError> {
             };
             *count = next;
             if next == 0 {
-                ready.insert(op_sort_key(view, succ), succ);
+                ready.insert(node_sort_key(view, succ), succ);
             }
         }
     }
     if let Some(start) = remaining
         .iter()
         .filter_map(|(&key, &count)| (count > 0).then_some(key))
-        .min_by_key(|key| op_sort_key(view, key))
+        .min_by_key(|key| node_sort_key(view, key))
     {
         return Err(cycle_error(view, &remaining, start));
     }
@@ -491,8 +628,8 @@ fn topological_order(view: &Validated<'_>) -> Result<Vec<OpKey>, SchedError> {
 // This also handles a long acyclic tail without recursion.
 fn cycle_error<'a>(
     view: &'a Validated<'_>,
-    remaining: &BTreeMap<&OpKey, usize>,
-    mut key: &'a OpKey,
+    remaining: &BTreeMap<&NodeKey, usize>,
+    mut key: &'a NodeKey,
 ) -> SchedError {
     let mut path = Vec::new();
     let mut seen = BTreeMap::new();
@@ -502,10 +639,7 @@ fn cycle_error<'a>(
             let labels: Vec<_> = path[start..]
                 .iter()
                 .rev()
-                .map(|k| {
-                    let (order, line, op) = op_sort_key(view, k);
-                    format!("{order}/{line}/{op}")
-                })
+                .map(|k| node_sort_key(view, k).to_string())
                 .collect();
             return error::precedence_cycle(labels.join(" -> "));
         }
@@ -536,6 +670,10 @@ mod tests {
 
     fn key(order: &str, op: &str) -> OpKey {
         op_key(&OrderRef::WorkOrder(id(order)), op)
+    }
+
+    fn node(order: &str, op: &str) -> NodeKey {
+        key(order, op).into()
     }
 
     // A/cut feeds both A/pack and B/coat. C/ship needs both, D/tag is isolated.
@@ -1048,14 +1186,15 @@ mod tests {
     #[test]
     fn edge_predecessor() {
         assert!(
-            reject(|s| s.precedence_edges[0].predecessor = key("A", "coat")).is_missing_reference()
+            reject(|s| s.precedence_edges[0].predecessor = node("A", "coat"))
+                .is_missing_reference()
         );
     }
 
     #[test]
     fn edge_successor() {
         assert!(
-            reject(|s| s.precedence_edges[0].successor = key("missing", "coat"))
+            reject(|s| s.precedence_edges[0].successor = node("missing", "coat"))
                 .is_missing_reference()
         );
     }
@@ -1164,18 +1303,18 @@ mod tests {
         s.orders[0].operations.reverse();
         let view = validate(&s)?;
         assert_eq!(
-            view.successors[&key("A", "cut")],
+            view.successors[&node("A", "cut")],
             [
-                (key("A", "pack"), EdgeLag::WallSeconds(9)),
-                (key("B", "coat"), EdgeLag::WallSeconds(1)),
+                (node("A", "pack"), EdgeLag::WallSeconds(9)),
+                (node("B", "coat"), EdgeLag::WallSeconds(1)),
             ]
         );
         assert_eq!(
-            view.predecessors[&key("C", "ship")],
+            view.predecessors[&node("C", "ship")],
             [
-                (key("A", "pack"), EdgeLag::WallSeconds(0)),
+                (node("A", "pack"), EdgeLag::WallSeconds(0)),
                 (
-                    key("B", "coat"),
+                    node("B", "coat"),
                     EdgeLag::WorkingDays {
                         site_day_table_id: id("days"),
                         days: 1
@@ -1183,15 +1322,15 @@ mod tests {
                 ),
             ]
         );
-        assert!(view.predecessors[&key("D", "tag")].is_empty());
-        assert!(view.successors[&key("D", "tag")].is_empty());
+        assert!(view.predecessors[&node("D", "tag")].is_empty());
+        assert!(view.successors[&node("D", "tag")].is_empty());
         Ok(())
     }
 
     fn link(s: &mut SchedulingSnapshot, predecessor: OpKey, successor: OpKey, seconds: u64) {
         s.precedence_edges.push(PrecedenceEdge {
-            predecessor,
-            successor,
+            predecessor: predecessor.into(),
+            successor: successor.into(),
             lag: EdgeLag::WallSeconds(seconds),
         });
     }
@@ -1202,16 +1341,16 @@ mod tests {
         s.precedence_edges.push(s.precedence_edges[0].clone());
         link(&mut s, key("A", "cut"), key("A", "pack"), 2);
         let view = validate(&s)?;
-        let cut = key("A", "cut");
+        let cut = node("A", "cut");
         assert_eq!(
-            view.predecessors[&key("B", "coat")],
+            view.predecessors[&node("B", "coat")],
             [
                 (cut.clone(), EdgeLag::WallSeconds(1)),
                 (cut.clone(), EdgeLag::WallSeconds(1)),
             ]
         );
         assert_eq!(
-            view.predecessors[&key("A", "pack")],
+            view.predecessors[&node("A", "pack")],
             [
                 (cut.clone(), EdgeLag::WallSeconds(2)),
                 (cut, EdgeLag::WallSeconds(9)),
@@ -1284,6 +1423,7 @@ mod tests {
         let view = validate(s).expect("valid graph");
         view.topological_order
             .iter()
+            .filter_map(NodeKey::as_operation)
             .map(|k| view.operations[k].durable_key.as_str())
             .collect()
     }
@@ -1314,6 +1454,9 @@ mod tests {
         }
         for edge in &mut s.precedence_edges {
             for k in [&mut edge.predecessor, &mut edge.successor] {
+                let NodeKey::Operation(k) = k else {
+                    unreachable!("fixture links only operations")
+                };
                 remap(&mut k.order_ref);
                 k.op_id.0.insert(0, 'x');
             }

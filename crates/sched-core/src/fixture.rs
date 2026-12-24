@@ -7,11 +7,12 @@
 use rust_decimal::Decimal;
 
 use crate::{
-    AssignmentPolicy, CapacityMode, Direction, EdgeLag, ExtKey, LoadBucketDef,
-    MaterialConstraintMode, MaterialStatus, OpKey, OrderRef, PreExpandedCalendar, PrecedenceEdge,
-    PriorityPolicy, RequirementPhase, Resource, ResourceGroup, ResourceRequirement,
+    AssignmentPolicy, CapacityMode, Direction, EdgeLag, ExtKey, LoadBucketDef, LocalDay,
+    MaterialConstraintMode, MaterialStatus, NodeKey, OpKey, OrderRef, PreExpandedCalendar,
+    PrecedenceEdge, PriorityPolicy, RequirementPhase, Resource, ResourceGroup, ResourceRequirement,
     ResourceSelector, ResourceType, RunDuration, SchedError, SchedOperation, SchedOrder, SchedTime,
-    ScheduleConfig, SchedulingSnapshot, SiteDayTable, SiteWorkingDay, TimeInterval, error,
+    SchedTransfer, ScheduleConfig, SchedulingSnapshot, SiteDayTable, SiteWorkingDay, TimeInterval,
+    TransferRef, error,
 };
 
 fn key(name: &str) -> ExtKey {
@@ -90,6 +91,8 @@ impl Default for SnapshotBuilder {
                 initial_setup_families: Default::default(),
                 orders: vec![],
                 precedence_edges: vec![],
+                transfers: vec![],
+                local_days: vec![],
             },
         }
     }
@@ -232,13 +235,55 @@ impl SnapshotBuilder {
         order_ref
     }
 
-    /// Adds a dependency between operations in the same order or different orders.
+    /// Adds local days of 24 hours, the first of which starts at the origin.
+    pub fn local_days(&mut self, count: u32) {
+        self.snapshot
+            .local_days
+            .extend((0..i64::from(count)).map(|day| LocalDay {
+                start_at: SchedTime(day * 86_400),
+                end_at: SchedTime((day + 1) * 86_400),
+                clock_change_at: None,
+            }));
+    }
+
+    /// Adds a planned transfer of one unit without external parts.
+    pub fn transfer(
+        &mut self,
+        name: &str,
+        sites: [&ExtKey; 2],
+        planned_dispatch_at: i64,
+        transit_days: u32,
+        due_at: i64,
+    ) -> TransferRef {
+        let transfer_ref = TransferRef::PlannedOrder(key(name));
+        let [src, dst] = sites;
+        self.snapshot.transfers.push(SchedTransfer {
+            transfer_ref: transfer_ref.clone(),
+            durable_key: name.to_owned(),
+            item_id: key("item"),
+            quantity: Decimal::ONE,
+            src_site_location_id: src.clone(),
+            dst_site_location_id: dst.clone(),
+            planned_dispatch_at: Some(SchedTime(planned_dispatch_at)),
+            transit_days,
+            due_at: SchedTime(due_at),
+            material_status: MaterialStatus::NotRequired,
+        });
+        transfer_ref
+    }
+
+    /// Adds a dependency between two operations or transfers.
     ///
     /// The edge adds to the routing chain and keeps its own lag.
-    pub fn edge(&mut self, predecessor: OpKey, successor: OpKey, lag: EdgeLag) {
+    pub fn edge(
+        &mut self,
+        predecessor: impl Into<NodeKey>,
+        successor: impl Into<NodeKey>,
+        lag: EdgeLag,
+    ) {
         self.snapshot.precedence_edges.push(PrecedenceEdge {
-            predecessor,
-            successor,
+            predecessor: predecessor.into(),
+            successor: successor.into(),
             lag,
         });
     }

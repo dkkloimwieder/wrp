@@ -263,6 +263,8 @@ pub(crate) async fn extract_for_run(
         initial_setup_families: BTreeMap::new(),
         orders: Vec::new(),
         precedence_edges: Vec::new(),
+        transfers: Vec::new(),
+        local_days: Vec::new(),
     };
     let mut data = Extracted {
         snapshot,

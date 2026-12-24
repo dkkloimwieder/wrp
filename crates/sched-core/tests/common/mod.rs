@@ -50,4 +50,5 @@ pub fn shuffle(snapshot: &mut SchedulingSnapshot, seed: [u8; 32]) {
         }
     }
     permute(&mut snapshot.precedence_edges, &mut rng);
+    permute(&mut snapshot.transfers, &mut rng);
 }

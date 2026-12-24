@@ -5,6 +5,9 @@
 //! All times are elapsed seconds from the caller's origin. The caller handles
 //! calendar expansion and database access.
 //!
+//! A transfer between two sites uses no resource. It waits for its supplies
+//! and gives the receiving work its arrival time.
+//!
 //! Milestone 2 covers infinite capacity in both directions and finite forward
 //! placement with a single primary requirement.
 
@@ -21,6 +24,7 @@ mod ids;
 mod intervals;
 mod result;
 mod snapshot;
+mod transfer;
 mod validate;
 mod verify;
 
@@ -30,22 +34,25 @@ pub use duration::run_s;
 pub use error::SchedError;
 #[doc(inline)]
 pub use ids::{
-    AssignmentPolicy, BookingPhase, ExtKey, LoadTarget, OpKey, OrderRef, RequirementPhase,
-    ResourceType, SchedTime, SetupFrom, TimeInterval,
+    AssignmentPolicy, BookingPhase, ExtKey, LoadTarget, NodeKey, OpKey, OrderRef, RequirementPhase,
+    ResourceType, SchedTime, SetupFrom, TimeInterval, TransferRef,
 };
 #[doc(inline)]
 pub use result::{
     ExceptionType, OperationScheduleStatus, ResourceBooking, ResourceLoadBucket,
-    SchedExceptionMessage, ScheduledOperation, SchedulingResult,
+    SchedExceptionMessage, ScheduledOperation, ScheduledTransfer, SchedulingResult,
 };
 #[doc(inline)]
 pub use snapshot::{
-    Capability, CapacityMode, Direction, EdgeLag, LoadBucketDef, MaterialConstraintMode,
+    Capability, CapacityMode, Direction, EdgeLag, LoadBucketDef, LocalDay, MaterialConstraintMode,
     MaterialStatus, PreExpandedCalendar, PrecedenceEdge, PriorityPolicy, Resource,
     ResourceCapabilityWindow, ResourceGroup, ResourceRequirement, ResourceSelector, RunDuration,
-    SchedOperation, SchedOrder, ScheduleConfig, SchedulingSnapshot, SetupMatrixEntry, SiteDayTable,
-    SiteWorkingDay,
+    SchedOperation, SchedOrder, SchedTransfer, ScheduleConfig, SchedulingSnapshot,
+    SetupMatrixEntry, SiteDayTable, SiteWorkingDay,
 };
+
+#[doc(inline)]
+pub use transfer::{TransferRoute, Trip, add_local_days, first_common_open, first_open};
 
 /// Validates a snapshot and computes its canonical schedule in either mode.
 ///

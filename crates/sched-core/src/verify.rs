@@ -1,12 +1,15 @@
 //! Independent checks against raw inputs in both capacity modes (section 4.5).
 //!
-//! Checks run in order.
+//! Checks run in order. Transfers follow the operations in each step.
 //! 1. Check snapshot inputs before result coverage.
 //! 2. In finite mode, check resource occupancy from each operation's start to its end.
 //! 3. For each operation, check the order's earliest start (at
 //!    least zero) before status, `late_s` and reason agreement, bookings,
 //!    calendar coverage, assignment policy, phase order and envelope.
-//! 4. Check precedence, material, group availability and durations.
+//!    For each transfer, check status, planned dispatch, open days, transit,
+//!    `late_s` and reason.
+//! 4. Check precedence and material. Then check that each transfer has the
+//!    first trip after its limits. Check group availability and durations.
 //! 5. Check sparse load rows and the full multiset of exceptions.
 //!
 //! The verifier does not recompute latest finishes. Each latest finish
@@ -18,17 +21,20 @@
 //! (table and count). Check predecessor status after all lags. Result vector
 //! order never determines which check fails.
 
+mod transfers;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use rust_decimal::Decimal;
 
 use crate::{
     AssignmentPolicy, BookingPhase, CapacityMode, Direction, EdgeLag, ExceptionType, ExtKey,
-    LoadBucketDef, LoadTarget, MaterialConstraintMode, MaterialStatus, OpKey,
+    LoadBucketDef, LoadTarget, LocalDay, MaterialConstraintMode, MaterialStatus, NodeKey, OpKey,
     OperationScheduleStatus, PrecedenceEdge, PriorityPolicy, RequirementPhase, ResourceBooking,
     ResourceSelector, SchedError, SchedOperation, SchedTime, ScheduledOperation, SchedulingResult,
     SchedulingSnapshot, SiteWorkingDay, TimeInterval, duration, error, intervals,
 };
+use transfers::Transfers;
 
 /// Checks the proposed result without calling validation or either scheduling pass.
 ///
@@ -38,9 +44,12 @@ use crate::{
 /// A finite group booking must name the same member throughout. Infinite
 /// group bookings need one member that satisfies every placement check.
 /// Check `late_s` against the due-time lower bound and match all exceptions
-/// by type, order, operation, target, timestamp and count. Ignore reason text.
-/// Do not search for placements or infer selection order, waiting, latest
-/// finishes, the exact value of `late_s` or root causes.
+/// by type, order, operation, transfer, target, timestamp and count. Ignore
+/// reason text. Compute the exact arrival and `late_s` of each transfer from
+/// its reported dispatch.
+/// The limits of a transfer allow exactly one dispatch, which this check requires.
+/// Do not search for placements of operations or infer selection order, waiting, latest
+/// finishes, the exact value of an operation's `late_s` or root causes.
 ///
 /// # Errors
 ///
@@ -76,6 +85,7 @@ pub(crate) fn verify_schedule(
     }
     let targets = projections(snapshot)?;
     let (mut ops, edges) = routing(snapshot, result, &targets)?;
+    let mut transfers = transfers::index(snapshot, result)?;
     for booking in &result.bookings {
         let op = ops
             .get_mut(&booking.op_key)
@@ -89,7 +99,8 @@ pub(crate) fn verify_schedule(
         check_order_start(op)?;
         op.check_placement(config.horizon_end_at, finite)?;
     }
-    check_precedence(config.horizon_end_at, &ops, edges)?;
+    transfers::check_trips(snapshot, &transfers)?;
+    check_precedence(config.horizon_end_at, &ops, &mut transfers, edges)?;
     for op in ops.values() {
         if config.material_mode == MaterialConstraintMode::On {
             op.check_material()?;
@@ -100,11 +111,15 @@ pub(crate) fn verify_schedule(
             )));
         }
     }
+    for transfer in transfers.values() {
+        transfer.check_material(config.material_mode)?;
+    }
+    transfers::check_first_trips(snapshot, &transfers)?;
     for op in ops.values() {
         op.check_work()?;
     }
     check_buckets(buckets, result, &targets)?;
-    check_exceptions(&ops, result)
+    check_exceptions(&ops, &transfers, &snapshot.local_days, result)
 }
 
 fn index<'a, T, K: Ord>(
@@ -281,8 +296,8 @@ fn routing<'a>(
                     .ok_or_else(|| error::invalid_duration("routing lag exceeds u64"))?;
                 edges.push((
                     PrecedenceEdge {
-                        predecessor,
-                        successor: key.clone(),
+                        predecessor: predecessor.into(),
+                        successor: key.clone().into(),
                         lag: EdgeLag::WallSeconds(lag),
                     },
                     &[],
@@ -294,9 +309,14 @@ fn routing<'a>(
         }
     }
     let tables = index(&snapshot.site_day_tables, |t| &t.id, "site day table")?;
+    let transfers = index(&snapshot.transfers, |t| &t.transfer_ref, "transfer")?;
+    let known = |key: &NodeKey| match key {
+        NodeKey::Operation(op) => inputs.contains_key(op),
+        NodeKey::Transfer(id) => transfers.contains_key(id),
+    };
     for edge in &snapshot.precedence_edges {
-        if !inputs.contains_key(&edge.predecessor) || !inputs.contains_key(&edge.successor) {
-            return Err(error::missing_reference("precedence operation"));
+        if !known(&edge.predecessor) || !known(&edge.successor) {
+            return Err(error::missing_reference("precedence operation or transfer"));
         }
         let days = match &edge.lag {
             EdgeLag::WallSeconds(_) => &[][..],
@@ -666,7 +686,7 @@ impl Operation<'_> {
     }
 }
 
-fn edge_key(edge: &PrecedenceEdge) -> (&OpKey, &OpKey, Option<&ExtKey>, u64) {
+fn edge_key(edge: &PrecedenceEdge) -> (&NodeKey, &NodeKey, Option<&ExtKey>, u64) {
     let (table, delay) = match &edge.lag {
         EdgeLag::WallSeconds(seconds) => (None, *seconds),
         EdgeLag::WorkingDays {
@@ -694,19 +714,37 @@ fn check_order_start(op: &Operation<'_>) -> Result<(), SchedError> {
 fn check_precedence(
     horizon: SchedTime,
     ops: &Operations<'_>,
+    transfers: &mut Transfers<'_>,
     mut edges: Vec<Edge<'_>>,
 ) -> Result<(), SchedError> {
     edges.sort_unstable_by(|(a, _), (b, _)| edge_key(a).cmp(&edge_key(b)));
     let mut blocked = BTreeSet::new();
+    let mut blocked_transfers = BTreeSet::new();
     for (edge, days) in edges {
-        let pred = &ops[&edge.predecessor];
-        let succ = &ops[&edge.successor];
-        let Some(end) = pred.row.scheduled_end_at else {
-            blocked.insert(&succ.row.op_key);
+        let end = match &edge.predecessor {
+            NodeKey::Operation(op) => ops[op].row.scheduled_end_at,
+            NodeKey::Transfer(id) => transfers[id].row.arrival_at,
+        };
+        let Some(end) = end else {
+            match &edge.successor {
+                NodeKey::Operation(op) => blocked.insert(&ops[op].row.op_key),
+                NodeKey::Transfer(id) => blocked_transfers.insert(&transfers[id].row.transfer_ref),
+            };
             continue;
         };
-        if let Some(start) = succ.row.scheduled_start_at
-            && duration::apply_lag(end, &edge.lag, days, horizon).is_none_or(|bound| start < bound)
+        let bound = duration::apply_lag(end, &edge.lag, days, horizon);
+        let start = match &edge.successor {
+            NodeKey::Operation(op) => ops[op].row.scheduled_start_at,
+            NodeKey::Transfer(id) => {
+                let Some(transfer) = transfers.get_mut(id) else {
+                    unreachable!("routing checked every edge")
+                };
+                transfer.wait_for(bound);
+                transfer.row.dispatch_at
+            }
+        };
+        if let Some(start) = start
+            && bound.is_none_or(|bound| start < bound)
         {
             return Err(error::precedence_violation(format!(
                 "lag from {:?} to {:?}",
@@ -718,6 +756,15 @@ fn check_precedence(
         if blocked.contains(key) != op.blocked_by(ExceptionType::PredecessorUnscheduled) {
             return Err(error::precedence_violation(format!(
                 "predecessor status for {key:?}"
+            )));
+        }
+    }
+    for (&id, transfer) in &*transfers {
+        if blocked_transfers.contains(id)
+            != transfer.blocked_by(ExceptionType::PredecessorUnscheduled)
+        {
+            return Err(error::precedence_violation(format!(
+                "predecessor status for {id:?}"
             )));
         }
     }
@@ -774,7 +821,12 @@ fn check_buckets(
     Ok(())
 }
 
-fn check_exceptions(ops: &Operations<'_>, result: &SchedulingResult) -> Result<(), SchedError> {
+fn check_exceptions(
+    ops: &Operations<'_>,
+    transfers: &Transfers<'_>,
+    local_days: &[LocalDay],
+    result: &SchedulingResult,
+) -> Result<(), SchedError> {
     use ExceptionType::{CapacityOverload, LateFinish, NoQualifiedResource, PastDueStart};
 
     let mut expected = Vec::new();
@@ -784,6 +836,7 @@ fn check_exceptions(ops: &Operations<'_>, result: &SchedulingResult) -> Result<(
                 exception_type,
                 Some(&key.order_ref),
                 Some(key),
+                None,
                 target,
                 time,
             ));
@@ -802,10 +855,16 @@ fn check_exceptions(ops: &Operations<'_>, result: &SchedulingResult) -> Result<(
             report(reason, target, op.row.scheduled_end_at);
         }
     }
+    for (&id, transfer) in transfers {
+        for (exception_type, time) in transfer.exceptions(local_days) {
+            expected.push((exception_type, None, None, Some(id), None, time));
+        }
+    }
     for row in &result.load_buckets {
         if row.load_s > row.capacity_s {
             expected.push((
                 CapacityOverload,
+                None,
                 None,
                 None,
                 Some(&row.target),
@@ -821,6 +880,7 @@ fn check_exceptions(ops: &Operations<'_>, result: &SchedulingResult) -> Result<(
                 e.exception_type,
                 e.order_ref.as_ref(),
                 e.op_key.as_ref(),
+                e.transfer_ref.as_ref(),
                 e.target.as_ref(),
                 e.occur_at,
             )
@@ -914,6 +974,7 @@ mod tests {
             exception_type: ExceptionType::CapacityOverload,
             order_ref: None,
             op_key: None,
+            transfer_ref: None,
             target: Some(target.clone()),
             occur_at: Some(SchedTime(1)),
             reason: String::new(),
@@ -925,6 +986,7 @@ mod tests {
             exception_type,
             order_ref: Some(key.order_ref.clone()),
             op_key: Some(key.clone()),
+            transfer_ref: None,
             target: None,
             occur_at: None,
             reason: String::new(),
@@ -1010,6 +1072,7 @@ mod tests {
                 held(&hold, MaterialUnavailable),
                 held(&wait, PredecessorUnscheduled),
             ],
+            transfers: vec![],
             bookings: vec![
                 booking(&cut, &machine, Setup, 0, 2),
                 booking(&cut, &machine, Run, 2, 4),
@@ -1057,6 +1120,7 @@ mod tests {
         let run = booking(&key, &LoadTarget::Resource(id), BookingPhase::Run, 0, 1);
         let result = SchedulingResult {
             operations: vec![scheduled(&key, 0, 1, 0, 1)],
+            transfers: vec![],
             bookings: vec![run.clone(), run],
             load_buckets: vec![],
             exceptions: vec![],
@@ -1116,6 +1180,7 @@ mod tests {
         };
         let result = SchedulingResult {
             operations: vec![scheduled(&key, 0, 6, 0, 6)],
+            transfers: vec![],
             bookings: vec![booking(&key, &target, BookingPhase::Run, 0, 6)],
             load_buckets: vec![],
             exceptions: vec![],
@@ -1401,6 +1466,7 @@ mod tests {
         // [2,3) is closed, but the run skips the open second [3,4).
         let result = SchedulingResult {
             operations: vec![scheduled(&key, 0, 5, 2, 1)],
+            transfers: vec![],
             bookings: vec![
                 booking(&key, &target, BookingPhase::Setup, 0, 2),
                 booking(&key, &target, BookingPhase::Run, 4, 5),
@@ -1468,6 +1534,7 @@ mod tests {
         let target = LoadTarget::Resource(s.resources[0].id.clone());
         let result = SchedulingResult {
             operations: vec![scheduled(&key, start, end, 0, seconds)],
+            transfers: vec![],
             bookings: if seconds == 0 {
                 vec![]
             } else {
@@ -1575,8 +1642,8 @@ mod tests {
     fn scheduled_successor_of_unscheduled_predecessor() {
         let (mut snapshot, result) = baseline();
         snapshot.precedence_edges.push(PrecedenceEdge {
-            predecessor: result.operations[4].op_key.clone(),
-            successor: result.operations[2].op_key.clone(),
+            predecessor: result.operations[4].op_key.clone().into(),
+            successor: result.operations[2].op_key.clone().into(),
             lag: EdgeLag::WallSeconds(0),
         });
         assert!(verify_schedule(&snapshot, &result).is_err_and(|e| e.is_precedence_violation()));
@@ -2095,8 +2162,8 @@ mod tests {
         s.orders[1].operations[0].material_status = MaterialStatus::ReadyAt(SchedTime(4));
         assert!(verify_schedule(&s, &r).is_err_and(|e| e.is_material_violation()));
         s.precedence_edges.push(PrecedenceEdge {
-            predecessor: r.operations[0].op_key.clone(),
-            successor: r.operations[1].op_key.clone(),
+            predecessor: r.operations[0].op_key.clone().into(),
+            successor: r.operations[1].op_key.clone().into(),
             lag: EdgeLag::WallSeconds(1),
         });
         assert!(verify_schedule(&s, &r).is_err_and(|e| e.is_precedence_violation()));

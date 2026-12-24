@@ -7,8 +7,8 @@ use common::mrp::planning::Policy;
 use common::{Fixture, SchedFixture, at, snapshot_at};
 use rust_decimal::Decimal;
 use sched_core::{
-    EdgeLag, ExceptionType, ExtKey, MaterialConstraintMode, MaterialStatus, OrderRef, SchedTime,
-    schedule,
+    EdgeLag, ExceptionType, ExtKey, MaterialConstraintMode, MaterialStatus, NodeKey, OpKey,
+    OrderRef, SchedTime, schedule,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -16,6 +16,11 @@ use wamn_mrp::{convert_firm_planned_order, firm_planned_order};
 use wamn_sched::{ExtractOptions, Extracted, RunOptions, RunType, extract, run};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn linked_op(node: &NodeKey) -> &OpKey {
+    node.as_operation()
+        .unwrap_or_else(|| unreachable!("the edge joins two operations"))
+}
 
 struct Job {
     f: Fixture,
@@ -551,18 +556,24 @@ async fn overdue_reserved_work_order_precedes_assembly(pool: PgPool) -> TestResu
     let snap = extract(&pool, &options).await?.snapshot;
     assert_eq!(snap.precedence_edges.len(), 1);
     let edge = &snap.precedence_edges[0];
-    assert_eq!(edge.predecessor.op_id.0, supply.operation.to_string());
-    assert_eq!(edge.successor.op_id.0, assembly.operation.to_string());
+    assert_eq!(
+        linked_op(&edge.predecessor).op_id.0,
+        supply.operation.to_string()
+    );
+    assert_eq!(
+        linked_op(&edge.successor).op_id.0,
+        assembly.operation.to_string()
+    );
     let result = schedule(&snap)?;
     let supplier = result
         .operations
         .iter()
-        .find(|op| op.op_key == edge.predecessor)
+        .find(|op| op.op_key == *linked_op(&edge.predecessor))
         .ok_or("missing supplier")?;
     let consumer = result
         .operations
         .iter()
-        .find(|op| op.op_key == edge.successor)
+        .find(|op| op.op_key == *linked_op(&edge.successor))
         .ok_or("missing assembly")?;
     assert_eq!(supplier.scheduled_end_at, Some(SchedTime(3600)));
     assert_eq!(consumer.scheduled_start_at, supplier.scheduled_end_at);
@@ -980,8 +991,11 @@ async fn two_pegs_become_one_edge_even_with_material_off(pool: PgPool) -> TestRe
         let snap = extract(&pool, &opts).await?.snapshot;
         assert_eq!(snap.precedence_edges.len(), 1);
         let edge = &snap.precedence_edges[0];
-        assert_eq!(edge.predecessor.op_id.0, supply.operation.to_string());
-        assert_eq!(edge.successor.op_id.0, job.op.to_string());
+        assert_eq!(
+            linked_op(&edge.predecessor).op_id.0,
+            supply.operation.to_string()
+        );
+        assert_eq!(linked_op(&edge.successor).op_id.0, job.op.to_string());
         assert_eq!(
             edge.lag,
             EdgeLag::WorkingDays {
@@ -998,12 +1012,12 @@ async fn two_pegs_become_one_edge_even_with_material_off(pool: PgPool) -> TestRe
         let pred = result
             .operations
             .iter()
-            .find(|o| o.op_key == edge.predecessor)
+            .find(|o| o.op_key == *linked_op(&edge.predecessor))
             .ok_or("missing supply")?;
         let succ = result
             .operations
             .iter()
-            .find(|o| o.op_key == edge.successor)
+            .find(|o| o.op_key == *linked_op(&edge.successor))
             .ok_or("missing assembly")?;
         // Supply finishes Monday at 01:00. One working day gives Tuesday at 06:00.
         assert_eq!(pred.scheduled_end_at, Some(SchedTime(3600)));
@@ -1088,14 +1102,14 @@ async fn planned_order_follows_firming_and_conversion_on_both_sides(pool: PgPool
     let data = job.read().await?;
     assert_eq!(data.snapshot.precedence_edges.len(), 1);
     assert_eq!(
-        data.snapshot.precedence_edges[0].predecessor.order_ref,
+        linked_op(&data.snapshot.precedence_edges[0].predecessor).order_ref,
         planned
     );
     let firm_planned_order = job.firm(planned_order).await?;
     let firmed = OrderRef::FirmPlannedOrder(ExtKey(firm_planned_order.to_string()));
     let data = job.read().await?;
     let edge = &data.snapshot.precedence_edges[0];
-    assert_eq!(edge.predecessor.order_ref, firmed);
+    assert_eq!(linked_op(&edge.predecessor).order_ref, firmed);
     // Friday receipt to Tuesday availability spans Monday and Tuesday.
     assert_eq!(
         edge.lag,
@@ -1109,7 +1123,7 @@ async fn planned_order_follows_firming_and_conversion_on_both_sides(pool: PgPool
     let data = job.read().await?;
     assert_eq!(data.snapshot.orders.len(), 2);
     assert_eq!(
-        data.snapshot.precedence_edges[0].predecessor.order_ref,
+        linked_op(&data.snapshot.precedence_edges[0].predecessor).order_ref,
         converted
     );
     assert!(data.warnings.is_empty());
@@ -1221,7 +1235,7 @@ async fn firm_planned_order_line_follows_its_bom_operation_into_the_work_order(
         );
         assert_eq!(data.snapshot.precedence_edges.len(), 1);
         assert_eq!(
-            data.snapshot.precedence_edges[0].predecessor.op_id,
+            linked_op(&data.snapshot.precedence_edges[0].predecessor).op_id,
             supply.operations[1].op_id
         );
     }

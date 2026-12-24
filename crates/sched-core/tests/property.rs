@@ -247,8 +247,8 @@ fn snapshots() -> impl Strategy<Value = SchedulingSnapshot> {
                     if !previous.is_empty() {
                         for (from, to, lag) in incoming {
                             snapshot.precedence_edges.push(PrecedenceEdge {
-                                predecessor: from.get(&previous).clone(),
-                                successor: to.get(&current).clone(),
+                                predecessor: from.get(&previous).clone().into(),
+                                successor: to.get(&current).clone().into(),
                                 lag,
                             });
                         }

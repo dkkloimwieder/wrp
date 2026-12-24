@@ -7,10 +7,11 @@ use rust_decimal::Decimal;
 use crate::validate::{Validated, op_sort_key, order_sort_key, target_sort_key};
 use crate::{
     BookingPhase, Direction, EdgeLag, ExceptionType, ExtKey, LoadTarget, MaterialConstraintMode,
-    MaterialStatus, OpKey, OperationScheduleStatus, ResourceBooking, ResourceLoadBucket,
-    ResourceSelector, SchedError, SchedExceptionMessage, SchedOperation, SchedTime, ScheduleConfig,
-    ScheduledOperation, SchedulingResult, SchedulingSnapshot, SiteWorkingDay, TimeInterval,
-    duration, error, intervals,
+    MaterialStatus, NodeKey, OpKey, OperationScheduleStatus, ResourceBooking, ResourceLoadBucket,
+    ResourceSelector, SchedError, SchedExceptionMessage, SchedOperation, SchedTime, SchedTransfer,
+    ScheduleConfig, ScheduledOperation, ScheduledTransfer, SchedulingResult, SchedulingSnapshot,
+    SiteWorkingDay, TimeInterval, TransferRef, duration, error, intervals,
+    transfer::{self, TransferRoute, Trip},
 };
 
 /// Projects the snapshot using the view validated for that same snapshot.
@@ -20,6 +21,7 @@ use crate::{
 /// and retain forward windows when targets cannot be met (C1–C7). Clamp
 /// missing inverse lags to zero. Emit canonical outcomes, phase bookings,
 /// sparse load rows and exceptions with stable reasons (C3–C14).
+/// A transfer keeps its forward trip in backward runs.
 ///
 /// # Errors
 ///
@@ -36,11 +38,19 @@ pub(crate) fn schedule(
         backward_pass(view, &mut plans, &deadlines, config.horizon_end_at);
     }
     let mut placements = BTreeMap::new();
-    for (key, plan) in plans {
-        let op = view.operations[key];
+    for (node, plan) in plans {
         let mut bookings = Vec::new();
+        let mut delayed_by = None;
         let (window, run_s) = match plan.choice {
-            Ok((winner, w)) => {
+            Ok(Choice::Transit(trip, delay)) => {
+                delayed_by = delay;
+                (Ok((trip.dispatch_at, trip.arrival_at)), 0)
+            }
+            Ok(Choice::Work(winner, w)) => {
+                let NodeKey::Operation(key) = node else {
+                    unreachable!("only an operation books work")
+                };
+                let op = winner.op;
                 let target = primary_target(op);
                 for (phase, segments) in
                     [(BookingPhase::Setup, w.setup), (BookingPhase::Run, w.run)]
@@ -60,12 +70,13 @@ pub(crate) fn schedule(
             Err((reason, seconds)) => (Err(reason), seconds),
         };
         placements.insert(
-            key,
+            node,
             Placement {
                 window,
                 run_s,
                 bookings,
                 waited: false,
+                delayed_by,
             },
         );
     }
@@ -75,20 +86,24 @@ pub(crate) fn schedule(
 /// Placement outcome in either mode, before lateness is known.
 #[derive(Debug)]
 pub(crate) struct Placement {
-    /// Start and end, or the reason why the operation is unscheduled (C5, K8).
+    /// Start and end, or the reason why it is unscheduled (C5, K8).
+    ///
+    /// A transfer starts at its dispatch and ends at its arrival.
     pub(crate) window: Result<(SchedTime, SchedTime), ExceptionType>,
-    /// Reported production work (C5).
+    /// Reported production work, zero for a transfer (C5).
     pub(crate) run_s: u64,
     /// Phase bookings, empty for zero work and for unscheduled operations.
     pub(crate) bookings: Vec<ResourceBooking>,
     /// Whether busy resources delayed the window, always false in infinite mode (K20).
     pub(crate) waited: bool,
+    /// Why a transfer misses its planned dispatch, always absent for an operation.
+    pub(crate) delayed_by: Option<ExceptionType>,
 }
 
-/// Deadline and infinite-capacity cause of one operation (K20).
+/// Deadline and infinite-capacity cause of one operation or transfer (K20).
 #[derive(Debug)]
 pub(crate) struct Baseline {
-    /// Latest finish from section 4.3 step 3.
+    /// Latest finish from section 4.3 step 3, or the due time of a transfer.
     latest_finish_at: SchedTime,
     /// Cause if the material-constrained infinite finish is late.
     cause: Option<ExceptionType>,
@@ -96,7 +111,7 @@ pub(crate) struct Baseline {
 
 /// Computes the Tier 1 deadlines and causes that finite mode also uses (K20).
 ///
-/// Cover every operation placed by the forward infinite pass.
+/// Cover every operation and transfer placed by the forward infinite pass.
 ///
 /// # Errors
 ///
@@ -104,33 +119,42 @@ pub(crate) struct Baseline {
 pub(crate) fn baselines<'v>(
     view: &'v Validated<'_>,
     config: &ScheduleConfig,
-) -> Result<BTreeMap<&'v OpKey, Baseline>, SchedError> {
+) -> Result<BTreeMap<&'v NodeKey, Baseline>, SchedError> {
     let plans = forward_pass(view, config)?;
     Ok(baseline(view, config, &plans))
 }
 
 /// Builds the canonical result of either mode from its placements.
 ///
-/// Add status, lateness, operation exceptions, load rows and overloads.
-/// A late operation takes the cause of its baseline. If that baseline
-/// has no cause, report a capacity delay when the operation waited
-/// and a predecessor delay otherwise.
+/// Add status, lateness, exceptions, load rows and overloads.
+/// Late work takes the reason of its baseline. If that baseline has no
+/// reason, report a capacity delay when an operation waited and a
+/// predecessor delay otherwise.
 ///
 /// # Errors
 ///
 /// Return an error for unrepresentable arithmetic.
 pub(crate) fn report(
     view: &Validated<'_>,
-    placements: BTreeMap<&OpKey, Placement>,
-    baselines: &BTreeMap<&OpKey, Baseline>,
+    placements: BTreeMap<&NodeKey, Placement>,
+    baselines: &BTreeMap<&NodeKey, Baseline>,
 ) -> Result<SchedulingResult, SchedError> {
     let mut result = SchedulingResult {
-        operations: Vec::with_capacity(placements.len()),
+        operations: Vec::with_capacity(view.operations.len()),
+        transfers: Vec::with_capacity(view.transfers.len()),
         bookings: Vec::new(),
         load_buckets: Vec::new(),
         exceptions: Vec::new(),
     };
-    for (key, placement) in placements {
+    for (node, placement) in placements {
+        let baseline = baselines.get(node);
+        let key = match node {
+            NodeKey::Operation(key) => key,
+            NodeKey::Transfer(id) => {
+                report_transfer(view, id, &placement, baseline, &mut result);
+                continue;
+            }
+        };
         let op = view.operations[key];
         let mut outcome = ScheduledOperation {
             op_key: key.clone(),
@@ -154,10 +178,13 @@ pub(crate) fn report(
             outcome.status = OperationScheduleStatus::Scheduled;
             outcome.scheduled_start_at = Some(start);
             outcome.scheduled_end_at = Some(end);
-            let baseline = &baselines[key];
-            if end > baseline.latest_finish_at {
-                outcome.late_s = end.0.abs_diff(baseline.latest_finish_at.0);
-                outcome.status_reason = Some(if let Some(cause) = baseline.cause {
+            let due_at = view.orders[&key.order_ref].due_at;
+            // After a clock change a later dispatch can arrive earlier. Work
+            // can then fit here although its infinite baseline did not.
+            let latest_finish_at = baseline.map_or(due_at, |b| b.latest_finish_at);
+            if end > latest_finish_at {
+                outcome.late_s = end.0.abs_diff(latest_finish_at.0);
+                outcome.status_reason = Some(if let Some(cause) = baseline.and_then(|b| b.cause) {
                     cause
                 } else if placement.waited {
                     ExceptionType::CapacityConstrained
@@ -166,10 +193,11 @@ pub(crate) fn report(
                 });
             }
             // Validation chains every adjacent pair of routing lines.
-            if end > view.orders[&key.order_ref].due_at
-                && !view.successors[key]
-                    .iter()
-                    .any(|(succ, _)| succ.order_ref == key.order_ref)
+            if end > due_at
+                && !view.successors[node].iter().any(|(succ, _)| {
+                    succ.as_operation()
+                        .is_some_and(|succ| succ.order_ref == key.order_ref)
+                })
             {
                 result.exceptions.push(op_exception(
                     key,
@@ -191,6 +219,54 @@ pub(crate) fn report(
     aggregate_load(view, &mut result)?;
     canonicalize(view, &mut result);
     Ok(result)
+}
+
+// Unlike an operation, a transfer counts its lateness from its own due time.
+fn report_transfer(
+    view: &Validated<'_>,
+    id: &TransferRef,
+    placement: &Placement,
+    baseline: Option<&Baseline>,
+    result: &mut SchedulingResult,
+) {
+    let transfer = view.transfers[id];
+    let mut outcome = ScheduledTransfer {
+        transfer_ref: id.clone(),
+        dispatch_at: None,
+        arrival_at: None,
+        late_s: 0,
+        status: OperationScheduleStatus::Unscheduled,
+        status_reason: placement.window.err(),
+    };
+    let mut report = |exception_type, occur_at| {
+        result
+            .exceptions
+            .push(transfer_exception(id, exception_type, occur_at));
+    };
+    // MRP plans in days. A transfer planned for the date of the run is not overdue.
+    let today = view.local_days.iter().find(|day| day.end_at.0 > 0);
+    if let Some(planned) = transfer.planned_dispatch_at
+        && today.is_some_and(|day| planned < day.start_at)
+    {
+        report(ExceptionType::PastDueStart, Some(planned));
+    }
+    if let Ok((dispatch_at, arrival_at)) = placement.window {
+        outcome.status = OperationScheduleStatus::Scheduled;
+        outcome.dispatch_at = Some(dispatch_at);
+        outcome.arrival_at = Some(arrival_at);
+        outcome.status_reason = placement.delayed_by;
+        if arrival_at > transfer.due_at {
+            outcome.late_s = arrival_at.0.abs_diff(transfer.due_at.0);
+            outcome.status_reason = baseline
+                .and_then(|b| b.cause)
+                .or(Some(ExceptionType::PredecessorDelayed));
+            report(ExceptionType::LateFinish, Some(arrival_at));
+        }
+    }
+    if let Some(reason) = outcome.status_reason {
+        report(reason, outcome.arrival_at);
+    }
+    result.transfers.push(outcome);
 }
 
 fn primary_target(op: &SchedOperation) -> LoadTarget {
@@ -345,11 +421,33 @@ impl Projection<'_> {
     }
 }
 
-// Pass 2 keeps the forward winner.
+// Pass 2 keeps the forward winner. A transfer has no candidates.
 struct Plan<'a> {
     candidates: Vec<Projection<'a>>,
     // An unscheduled operation still reports its run seconds (C5).
-    choice: Result<(Projection<'a>, Window), (ExceptionType, u64)>,
+    choice: Result<Choice<'a>, (ExceptionType, u64)>,
+}
+
+enum Choice<'a> {
+    Work(Projection<'a>, Window),
+    // The trip and why it misses the planned dispatch, if it does.
+    Transit(Trip, Option<ExceptionType>),
+}
+
+impl Choice<'_> {
+    fn start_at(&self) -> SchedTime {
+        match self {
+            Self::Work(_, window) => window.start_at,
+            Self::Transit(trip, _) => trip.dispatch_at,
+        }
+    }
+
+    fn end_at(&self) -> SchedTime {
+        match self {
+            Self::Work(_, window) => window.end_at,
+            Self::Transit(trip, _) => trip.arrival_at,
+        }
+    }
 }
 
 /// Resolves the working days used by a validated edge, empty for wall time.
@@ -365,11 +463,14 @@ fn days<'a>(view: &Validated<'a>, lag: &EdgeLag) -> &'a [SiteWorkingDay] {
 fn forward_pass<'a>(
     view: &'a Validated<'_>,
     config: &ScheduleConfig,
-) -> Result<BTreeMap<&'a OpKey, Plan<'a>>, SchedError> {
+) -> Result<BTreeMap<&'a NodeKey, Plan<'a>>, SchedError> {
     let mut plans = BTreeMap::new();
     for key in &view.topological_order {
-        let candidates = projections(view, key)?;
-        let choice = match forward_window(
+        let candidates = match key {
+            NodeKey::Operation(op) => projections(view, op)?,
+            NodeKey::Transfer(_) => Vec::new(),
+        };
+        let choice = match forward_choice(
             view,
             key,
             &candidates,
@@ -378,25 +479,31 @@ fn forward_pass<'a>(
             |pred| finish(&plans, pred),
         ) {
             Ok(placed) => Ok(placed),
-            Err(reason) => Err((reason, unscheduled_run_s(view, key)?)),
+            Err(reason) => Err((
+                reason,
+                match key {
+                    NodeKey::Operation(op) => unscheduled_run_s(view, op)?,
+                    NodeKey::Transfer(_) => 0,
+                },
+            )),
         };
         plans.insert(key, Plan { candidates, choice });
     }
     Ok(plans)
 }
 
-fn finish(plans: &BTreeMap<&OpKey, Plan>, key: &OpKey) -> Option<SchedTime> {
-    plans[key].choice.as_ref().ok().map(|(_, w)| w.end_at)
+fn finish(plans: &BTreeMap<&NodeKey, Plan>, key: &NodeKey) -> Option<SchedTime> {
+    plans[key].choice.as_ref().ok().map(Choice::end_at)
 }
 
-fn forward_window<'a>(
+fn forward_choice<'a>(
     view: &Validated<'_>,
-    key: &OpKey,
+    key: &NodeKey,
     candidates: &[Projection<'a>],
     horizon: SchedTime,
     material: bool,
-    finish: impl Fn(&OpKey) -> Option<SchedTime>,
-) -> Result<(Projection<'a>, Window), ExceptionType> {
+    finish: impl Fn(&NodeKey) -> Option<SchedTime>,
+) -> Result<Choice<'a>, ExceptionType> {
     // Check every predecessor before testing any lag or local constraint.
     if view.predecessors[key]
         .iter()
@@ -404,7 +511,13 @@ fn forward_window<'a>(
     {
         return Err(ExceptionType::PredecessorUnscheduled);
     }
-    let op = view.operations[key];
+    let op = match key {
+        NodeKey::Operation(op) => view.operations[op],
+        NodeKey::Transfer(id) => {
+            return place_transfer(view, key, view.transfers[id], horizon, material, finish)
+                .map(|(trip, delay)| Choice::Transit(trip, delay));
+        }
+    };
     if material && op.material_status == MaterialStatus::UnknownBlocked {
         return Err(ExceptionType::MaterialUnavailable);
     }
@@ -429,19 +542,74 @@ fn forward_window<'a>(
                 &view.resources[p.resource_id].durable_key,
             )
         })
+        .map(|(p, w)| Choice::Work(p, w))
         .ok_or(ExceptionType::NoFitInHorizon)
 }
 
-/// Combines zero, order release and incoming lags, returning None for a missing finish or lag.
+/// Places a transfer after its scheduled supplies in either mode.
+///
+/// Return the trip and the limit that keeps it from its planned dispatch, if any.
+/// Closed days alone do not count as such a limit. Every direct predecessor
+/// must have a finish.
+///
+/// # Errors
+///
+/// Return the reason why the transfer cannot be scheduled.
+pub(crate) fn place_transfer(
+    view: &Validated<'_>,
+    key: &NodeKey,
+    input: &SchedTransfer,
+    horizon: SchedTime,
+    material: bool,
+    finish: impl Fn(&NodeKey) -> Option<SchedTime>,
+) -> Result<(Trip, Option<ExceptionType>), ExceptionType> {
+    if material && input.material_status == MaterialStatus::UnknownBlocked {
+        return Err(ExceptionType::MaterialUnavailable);
+    }
+    let supplied = earliest_without_material(view, key, horizon, finish)
+        .ok_or(ExceptionType::NoFitInHorizon)?;
+    let ready = match input.material_status {
+        MaterialStatus::ReadyAt(ready) if material => supplied.max(ready),
+        _ => supplied,
+    };
+    let route = transfer::route(view, input);
+    let trip = route
+        .first_trip(ready)
+        .filter(|trip| trip.arrival_at <= horizon)
+        .ok_or(ExceptionType::NoFitInHorizon)?;
+    let delayed = input.planned_dispatch_at.is_some_and(|planned| {
+        route
+            .first_trip(planned.max(SchedTime(0)))
+            .is_some_and(|plan| trip.dispatch_at > plan.dispatch_at)
+    });
+    let delay = delayed.then_some(if parts_hold(&route, supplied, ready) {
+        ExceptionType::MaterialDelayed
+    } else {
+        ExceptionType::PredecessorDelayed
+    });
+    Ok((trip, delay))
+}
+
+// Parts that arrive on a day that is closed anyway do not hold the dispatch.
+fn parts_hold(route: &TransferRoute<'_>, supplied: SchedTime, ready: SchedTime) -> bool {
+    let dispatch = |at| route.first_trip(at).map(|trip| trip.dispatch_at);
+    ready > supplied && dispatch(ready) > dispatch(supplied)
+}
+
+/// Combines zero, the release and incoming lags, returning None for a missing finish or lag.
+///
+/// The release is the earliest start of the order or the planned dispatch.
 pub(crate) fn earliest_without_material(
     view: &Validated<'_>,
-    key: &OpKey,
+    key: &NodeKey,
     horizon: SchedTime,
-    finish: impl Fn(&OpKey) -> Option<SchedTime>,
+    finish: impl Fn(&NodeKey) -> Option<SchedTime>,
 ) -> Option<SchedTime> {
-    let release = view.orders[&key.order_ref]
-        .earliest_start_at
-        .unwrap_or(SchedTime(0));
+    let release = match key {
+        NodeKey::Operation(op) => view.orders[&op.order_ref].earliest_start_at,
+        NodeKey::Transfer(id) => view.transfers[id].planned_dispatch_at,
+    }
+    .unwrap_or(SchedTime(0));
     let mut start = release.max(SchedTime(0));
     for (pred, lag) in &view.predecessors[key] {
         start = start.max(duration::apply_lag(
@@ -457,9 +625,9 @@ pub(crate) fn earliest_without_material(
 // The baseline uses latest successor starts. Pass 2 uses actual starts.
 fn target_end(
     view: &Validated<'_>,
-    key: &OpKey,
+    key: &NodeKey,
     mut end: SchedTime,
-    start: impl Fn(&OpKey) -> Option<SchedTime>,
+    start: impl Fn(&NodeKey) -> Option<SchedTime>,
 ) -> SchedTime {
     for (succ, lag) in &view.successors[key] {
         if let Some(t) = start(succ) {
@@ -472,24 +640,36 @@ fn target_end(
 fn baseline<'a>(
     view: &'a Validated<'_>,
     config: &ScheduleConfig,
-    plans: &BTreeMap<&OpKey, Plan>,
-) -> BTreeMap<&'a OpKey, Baseline> {
+    plans: &BTreeMap<&NodeKey, Plan>,
+) -> BTreeMap<&'a NodeKey, Baseline> {
     let mut starts = BTreeMap::new();
     let mut baselines = BTreeMap::new();
     for key in view.topological_order.iter().rev() {
         if plans[key].choice.is_err() {
             continue;
         }
-        let due = view.orders[&key.order_ref].due_at;
-        let latest_finish_at = target_end(view, key, due, |succ| starts.get(succ).copied());
-        let start = plans[key]
-            .candidates
-            .iter()
-            .filter_map(|p| p.place(Direction::Backward, latest_finish_at))
-            .map(|w| w.start_at)
-            .max()
-            .unwrap_or(SchedTime(0));
-        starts.insert(key, start);
+        let latest = |due| target_end(view, key, due, |succ| starts.get(succ).copied());
+        let (latest_finish_at, start) = match key {
+            NodeKey::Operation(op) => {
+                let latest_finish_at = latest(view.orders[&op.order_ref].due_at);
+                let start = plans[key]
+                    .candidates
+                    .iter()
+                    .filter_map(|p| p.place(Direction::Backward, latest_finish_at))
+                    .map(|w| w.start_at)
+                    .max();
+                (latest_finish_at, start)
+            }
+            // Receiving work limits the supplies of a transfer, not its lateness.
+            NodeKey::Transfer(id) => {
+                let input = view.transfers[id];
+                let start = transfer::route(view, input)
+                    .latest_dispatch(latest(input.due_at))
+                    .filter(|start| start.0 >= 0);
+                (input.due_at, start)
+            }
+        };
+        starts.insert(key, start.unwrap_or(SchedTime(0)));
         baselines.insert(
             key,
             Baseline {
@@ -505,11 +685,11 @@ fn baseline<'a>(
     for key in &view.topological_order {
         let actual = finish(plans, key);
         let free = if material {
-            let end = forward_window(view, key, &plans[key].candidates, horizon, false, |pred| {
+            let end = forward_choice(view, key, &plans[key].candidates, horizon, false, |pred| {
                 unconstrained.get(pred).copied()
             })
             .ok()
-            .map(|(_, w)| w.end_at);
+            .map(|choice| choice.end_at());
             if let Some(t) = end {
                 unconstrained.insert(key, t);
             }
@@ -521,13 +701,22 @@ fn baseline<'a>(
             continue;
         };
         let deadline = baseline.latest_finish_at;
+        let material_status = match key {
+            NodeKey::Operation(op) => view.operations[op].material_status,
+            NodeKey::Transfer(id) => view.transfers[id].material_status,
+        };
         if actual.is_some_and(|end| end > deadline) {
             baseline.cause = Some(if free.is_some_and(|end| end > deadline) {
                 ExceptionType::InsufficientLeadTime
             } else if material
-                && let MaterialStatus::ReadyAt(ready) = view.operations[key].material_status
+                && let MaterialStatus::ReadyAt(ready) = material_status
                 && earliest_without_material(view, key, horizon, |pred| finish(plans, pred))
-                    .is_some_and(|t| ready > t)
+                    .is_some_and(|t| match key {
+                        NodeKey::Operation(_) => ready > t,
+                        NodeKey::Transfer(id) => {
+                            parts_hold(&transfer::route(view, view.transfers[id]), t, ready)
+                        }
+                    })
             {
                 ExceptionType::MaterialDelayed
             } else {
@@ -540,17 +729,18 @@ fn baseline<'a>(
 
 fn backward_pass(
     view: &Validated<'_>,
-    plans: &mut BTreeMap<&OpKey, Plan>,
-    latest: &BTreeMap<&OpKey, Baseline>,
+    plans: &mut BTreeMap<&NodeKey, Plan>,
+    latest: &BTreeMap<&NodeKey, Baseline>,
     horizon: SchedTime,
 ) {
     for key in view.topological_order.iter().rev() {
         let plan = &plans[key];
-        let Ok((projection, forward)) = &plan.choice else {
+        // A transfer keeps its forward trip, and earlier work ends in time for it.
+        let Ok(Choice::Work(projection, forward)) = &plan.choice else {
             continue;
         };
         let successor_start =
-            |succ: &OpKey| plans[succ].choice.as_ref().ok().map(|(_, w)| w.start_at);
+            |succ: &NodeKey| plans[succ].choice.as_ref().ok().map(Choice::start_at);
         // A late successor cannot extend the predecessor's baseline deadline.
         let bound = latest[key].latest_finish_at.min(horizon);
         let target = target_end(view, key, bound, successor_start);
@@ -580,7 +770,7 @@ fn backward_pass(
         let Some(plan) = plans.get_mut(key) else {
             unreachable!("forward pass visits every operation")
         };
-        plan.choice = Ok((winner, candidate));
+        plan.choice = Ok(Choice::Work(winner, candidate));
     }
 }
 
@@ -614,7 +804,40 @@ fn op_exception(
         exception_type,
         order_ref: Some(key.order_ref.clone()),
         op_key: Some(key.clone()),
+        transfer_ref: None,
         target,
+        occur_at,
+        reason: reason.to_owned(),
+    }
+}
+
+/// Builds a transfer exception with its stable, identifier-independent reason.
+fn transfer_exception(
+    id: &TransferRef,
+    exception_type: ExceptionType,
+    occur_at: Option<SchedTime>,
+) -> SchedExceptionMessage {
+    let reason = match exception_type {
+        ExceptionType::PastDueStart => "The planned dispatch is before the day of the run.",
+        ExceptionType::InsufficientLeadTime => {
+            "The transfer would arrive late even without material constraints."
+        }
+        ExceptionType::MaterialDelayed => "Material readiness delayed the dispatch.",
+        ExceptionType::MaterialUnavailable => "Required material has no known arrival.",
+        ExceptionType::PredecessorDelayed => "A late supply delayed the dispatch.",
+        ExceptionType::PredecessorUnscheduled => "A predecessor could not be scheduled.",
+        ExceptionType::NoFitInHorizon => {
+            "The transfer cannot arrive within the scheduling horizon."
+        }
+        ExceptionType::LateFinish => "The transfer arrives after it is due.",
+        _ => unreachable!("unexpected transfer exception {exception_type:?}"),
+    };
+    SchedExceptionMessage {
+        exception_type,
+        order_ref: None,
+        op_key: None,
+        transfer_ref: Some(id.clone()),
+        target: None,
         occur_at,
         reason: reason.to_owned(),
     }
@@ -659,6 +882,7 @@ fn aggregate_load(view: &Validated<'_>, result: &mut SchedulingResult) -> Result
                     exception_type: ExceptionType::CapacityOverload,
                     order_ref: None,
                     op_key: None,
+                    transfer_ref: None,
                     target: Some(target.clone()),
                     occur_at: Some(bucket.start_at),
                     reason: format!(
@@ -697,6 +921,9 @@ fn canonicalize(view: &Validated<'_>, result: &mut SchedulingResult) {
     result
         .operations
         .sort_by_cached_key(|op| op_sort_key(view, &op.op_key));
+    result
+        .transfers
+        .sort_by_key(|t| &view.transfers[&t.transfer_ref].durable_key);
     result.bookings.sort_by_cached_key(|b| {
         (
             op_sort_key(view, &b.op_key),
@@ -719,6 +946,9 @@ fn canonicalize(view: &Validated<'_>, result: &mut SchedulingResult) {
             e.exception_type,
             e.op_key.as_ref().map(|k| op_sort_key(view, k)),
             e.order_ref.as_ref().map(|r| order_sort_key(view, r)),
+            e.transfer_ref
+                .as_ref()
+                .map(|r| &view.transfers[r].durable_key),
             e.target.as_ref().map(|t| target_sort_key(view, t)),
             e.occur_at,
             e.reason.clone(),
@@ -1525,6 +1755,7 @@ mod tests {
                 status: OperationScheduleStatus::Scheduled,
                 status_reason: None,
             }],
+            transfers: vec![],
             bookings: vec![],
             load_buckets: vec![],
             exceptions: vec![],
@@ -1804,8 +2035,9 @@ mod tests {
                     window: Ok((SchedTime(start), SchedTime(end))),
                     run_s: 2,
                     waited,
+                    delayed_by: None,
                     bookings: vec![ResourceBooking {
-                        op_key: key.clone(),
+                        op_key: key.as_operation().unwrap().clone(),
                         req_line_number: 1,
                         target: LoadTarget::Resource(ExtKey("machine".into())),
                         phase: Run,
