@@ -23,6 +23,21 @@ pub struct PolicyReport {
     pub work_centers: Vec<WorkCenterReport>,
     /// Absent for the first policy and for a run with one trial.
     pub compared_with_first: Option<Comparison>,
+    /// Absent for a run from before the extra days.
+    pub extra_days: Option<ExtraDays>,
+}
+
+/// The extra days of all trials of a policy, and the lines that were still open after them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ExtraDays {
+    /// Mean number of extra days, rounded to six places.
+    pub mean: Decimal,
+    /// Highest number of extra days of a trial.
+    pub max: u32,
+    /// Mean number of lines that were not shipped, rounded to six places.
+    pub open_lines_mean: Decimal,
+    /// Highest number of lines that were not shipped in a trial.
+    pub open_lines_max: u32,
 }
 
 /// The statistics of one work center under one policy.
@@ -121,9 +136,56 @@ pub fn report(policies: &[PolicyTrials]) -> Vec<PolicyReport> {
                 work_centers: work_centers(&policy.trials),
                 compared_with_first: (index > 0 && count > 1)
                     .then(|| compare(&first.trials, &policy.trials)),
+                extra_days: extra_days(&policy.trials),
             }
         })
         .collect()
+}
+
+fn extra_days(trials: &[TrialValues]) -> Option<ExtraDays> {
+    let days: Vec<u32> = trials
+        .iter()
+        .map(|trial| trial.extra_days)
+        .collect::<Option<_>>()?;
+    let open: Vec<u32> = trials.iter().map(|trial| trial.lines_not_shipped).collect();
+    let average =
+        |counts: &[u32]| summary(counts.iter().copied().map(Decimal::from).collect()).mean;
+    Some(ExtraDays {
+        mean: average(&days)?,
+        max: days.iter().copied().max()?,
+        open_lines_mean: average(&open)?,
+        open_lines_max: open.iter().copied().max()?,
+    })
+}
+
+/// Describes the lines that were still open after the last extra day, one text for each policy.
+///
+/// A run without extra days has no such text.
+#[must_use]
+pub fn open_line_warnings(policies: &[PolicyTrials]) -> Vec<String> {
+    let policies = policies.iter().filter_map(|policy| {
+        let open = policy
+            .trials
+            .iter()
+            .filter(|trial| trial.lines_not_shipped > 0 && trial.extra_days > Some(0));
+        let trials = open.clone().count();
+        let lines = open.clone().map(|trial| trial.lines_not_shipped).max()?;
+        let days = open.filter_map(|trial| trial.extra_days).max()?;
+        let lines = match lines {
+            1 => "1 sales line was".to_owned(),
+            _ => format!("{lines} sales lines were"),
+        };
+        let ending = if days == 1 { "" } else { "s" };
+        let place = match policy.trials.len() {
+            1 => String::new(),
+            all => format!(" in the worst trial. {trials} of {all} trials had an open line"),
+        };
+        Some(format!(
+            "Policy {}: {lines} still not shipped after {days} extra day{ending}{place}.",
+            policy.name
+        ))
+    });
+    policies.collect()
 }
 
 fn work_centers(trials: &[TrialValues]) -> Vec<WorkCenterReport> {

@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use sim_core::charts::Charts;
+use sim_core::report::open_line_warnings;
 use sim_core::result::{
     ItemCost, PolicyTrials, SimulationResult, TrialValues, WorkCenterHours, round_stored, validate,
     validate_trials,
@@ -71,9 +72,11 @@ pub struct RunRecord {
     pub trials_total: u32,
     /// Number of finished pairs.
     pub trials_done: u32,
-    /// Number of replans of all pairs.
+    /// Number of replans of all pairs, if each trial uses all extra days.
     pub replans_total: u32,
-    /// Number of finished replans.
+    /// Number of finished replans, and of those that a finished trial did not need.
+    ///
+    /// It never falls. It reaches the total at the end of the last trial.
     pub replans_done: u32,
     /// The start of the run.
     pub started_at: DateTime<Utc>,
@@ -89,7 +92,9 @@ pub struct RunRecord {
     pub error_message: Option<String>,
     /// Facts about the start data that did not prevent the run.
     ///
-    /// Absent until the run has read its start data without a problem.
+    /// Absent until the run has read its start data without a problem. The end of a
+    /// completed run adds a text for each policy with open lines after the extra days, and for
+    /// each policy whose extra days an error ended.
     pub warnings: Option<Vec<String>>,
 }
 
@@ -332,7 +337,7 @@ async fn read_policies(db: &mut PgConnection, id: Uuid) -> Result<Vec<PolicyTria
 
 // Every value of a trial without its work centers, which can be much larger.
 const TRIAL_COLUMNS: &str = "trial, lines_due, lines_on_time, lines_late, lines_not_shipped,
-    average_days_late, max_days_late, average_age_not_shipped,
+    average_days_late, max_days_late, average_age_not_shipped, extra_days,
     purchased_value_avg, purchased_value_max, assembly_value_avg, assembly_value_max,
     finished_value_avg, finished_value_max, stock_value_avg, stock_value_max,
     wip_value_avg, wip_value_max, transit_value_avg, transit_value_max,
@@ -405,6 +410,11 @@ fn trial_values(row: &PgRow) -> sqlx::Result<TrialValues> {
             .transpose()
             .map_err(decode)?,
         average_age_not_shipped: row.try_get("average_age_not_shipped")?,
+        extra_days: row
+            .try_get::<Option<i32>, _>("extra_days")?
+            .map(u32::try_from)
+            .transpose()
+            .map_err(decode)?,
         purchased_value_avg: value("purchased_value_avg")?,
         purchased_value_max: value("purchased_value_max")?,
         assembly_value_avg: value("assembly_value_avg")?,
@@ -452,6 +462,8 @@ pub(crate) struct Rows<'a> {
     trials: Vec<String>,
     item_costs: Vec<String>,
     charts: &'a Charts,
+    /// Texts about the results that the warnings of the run get.
+    warnings: Vec<String>,
 }
 
 /// Number of the only condition that a run has today.
@@ -538,6 +550,11 @@ pub(crate) fn rows(run_id: Uuid, result: &SimulationResult) -> Result<Rows<'_>, 
         charts: &result.charts,
         trials: documents(&trials, TRIALS_PER_INSERT)?,
         item_costs: documents(&item_costs, ITEMS_PER_INSERT)?,
+        warnings: [
+            result.warnings.clone(),
+            open_line_warnings(&result.policies),
+        ]
+        .concat(),
     })
 }
 
@@ -556,7 +573,9 @@ fn documents(rows: &[impl Serialize], limit: usize) -> Result<Vec<String>, Error
 }
 
 impl Rows<'_> {
-    /// Inserts all rows. A numeric column rounds half-up to six places.
+    /// Inserts all rows and adds the warnings about them to the run.
+    ///
+    /// A numeric column rounds half-up to six places.
     pub(crate) async fn insert(&self, db: &mut PgConnection) -> sqlx::Result<()> {
         for (sql, documents) in [
             (
@@ -580,6 +599,16 @@ impl Rows<'_> {
             for document in documents {
                 sqlx::query(sql).bind(document).execute(&mut *db).await?;
             }
+        }
+        if !self.warnings.is_empty() {
+            sqlx::query(
+                "UPDATE sim_run SET warnings = coalesce(warnings, '[]') || $2::text::jsonb
+                 WHERE id = $1",
+            )
+            .bind(self.run_id)
+            .bind(json!(self.warnings).to_string())
+            .execute(&mut *db)
+            .await?;
         }
         charts::insert(db, self.run_id, self.charts).await
     }

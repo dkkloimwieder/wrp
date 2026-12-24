@@ -134,6 +134,27 @@ pub fn format_run(run: &StoredRun) -> String {
             &rows.collect::<Vec<_>>(),
         );
     }
+    let extra_days: Vec<_> = reports
+        .iter()
+        .filter_map(|policy| {
+            let days = policy.extra_days?;
+            let cells = [
+                whole_number(days.mean),
+                days.max.to_string(),
+                whole_number(days.open_lines_mean),
+                days.open_lines_max.to_string(),
+            ];
+            Some((policy.name.clone(), cells.to_vec()))
+        })
+        .collect();
+    if !extra_days.is_empty() {
+        write_table(
+            &mut text,
+            "Extra days after the counted days",
+            &["mean", "highest", "mean open lines", "highest open lines"],
+            &extra_days,
+        );
+    }
     let compared: Vec<_> = reports
         .iter()
         .filter_map(|policy| {
@@ -160,6 +181,12 @@ pub fn format_run(run: &StoredRun) -> String {
         );
     }
     text
+}
+
+// A mean of whole numbers can have decimal places.
+fn whole_number(value: Decimal) -> String {
+    let value = value.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
+    value.normalize().to_string()
 }
 
 fn cell(policy: &PolicyReport, name: &str) -> String {

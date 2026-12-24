@@ -315,6 +315,37 @@ fn replans_match_the_numbers_of_the_measurement() {
 }
 
 #[test]
+fn extra_days_follow_the_counted_days_and_have_a_limit() {
+    let mut run = settings(120, &["daily", "weekly"]);
+    run.warm_up_days = 180;
+    run.policies[1].replan_days = 7;
+    run.max_extra_days = 14;
+    // The dates of the counted days stay.
+    assert_eq!(run.simulated_days(), 300);
+    assert_eq!(run.end_date(), Some(date(300)));
+    assert_eq!(run.last_date(), Some(date(314)));
+    // 43 weekly plans until day 294, and two more on the days 301 and 308.
+    assert_eq!(run.replans(), Some(314 + 45));
+    let last = run.replan_dates(&run.policies[1]).last();
+    assert_eq!(last, Some(date(308)));
+
+    // The longest run can have all extra days.
+    let limit = |extra| {
+        faults(|s| {
+            s.days = 3650;
+            s.max_extra_days = extra;
+        })
+    };
+    assert_eq!(limit(366), Vec::<String>::new());
+    assert_eq!(limit(367), ["max_extra_days: must be at most 366"]);
+
+    let mut document = serde_json::to_value(&run).unwrap();
+    document.as_object_mut().unwrap().remove("max_extra_days");
+    let read: RunSettings = serde_json::from_value(document).unwrap();
+    assert_eq!(read.max_extra_days, 180);
+}
+
+#[test]
 fn events_need_ordered_ranges_inside_their_limits() {
     let events = |events: Events| faults(|s| s.events = Some(events));
     assert_eq!(events(Events::default()), Vec::<String>::new());

@@ -336,13 +336,16 @@ impl Plant {
             &TrialPlan {
                 scope: options.scope,
                 replan_dates: &replan_dates,
+                counted_from: date(0),
                 end_date: date(options.days),
+                last_date: date(options.days),
                 events: options.events,
             },
             self.world(),
             planner,
             observer,
         )
+        .map(|ended| ended.world)
     }
 
     /// Returns the inputs of the planner for these options.
@@ -369,6 +372,7 @@ impl Plant {
                 snapshot,
                 undated: BTreeSet::new(),
                 horizons: horizons.collect(),
+                later_horizons: false,
                 vendor_calendars: BTreeMap::new(),
                 opening: self.opening.clone(),
             },
@@ -471,7 +475,7 @@ impl Plant {
         for policy in &mut settings.policies {
             policy.display_horizon_days = DISPLAY_DAYS;
         }
-        let days = u32::try_from(settings.simulated_days()).unwrap();
+        let days = u32::try_from(settings.simulated_days()).unwrap() + settings.max_extra_days;
         let mut prepared = self.prepare(&Options {
             days,
             ..Options::default()

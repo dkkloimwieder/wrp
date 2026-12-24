@@ -15,7 +15,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use sim_core::report::{PolicyReport, Statistic, report};
+use sim_core::report::{ExtraDays, PolicyReport, Statistic, report};
 use sqlx::PgPool;
 use uuid::Uuid;
 use wamn_sim::{ListOptions, MAX_DELETED_RUNS, RunRecord, RunSort, RunStatus};
@@ -303,6 +303,7 @@ fn summary(record: &RunRecord) -> Map<String, Value> {
         ("timezone", settings["timezone"].clone()),
         ("warm_up_days", settings["warm_up_days"].clone()),
         ("days", settings["days"].clone()),
+        ("max_extra_days", settings["max_extra_days"].clone()),
         ("trials", settings["trials"].clone()),
         ("seed", settings["seed"].clone()),
     ]
@@ -402,6 +403,7 @@ fn answer(
                 "number":index + 1, "name":name, "settings":own, "changes":changes,
                 "values":result.map(|result| statistics(&result.values)),
                 "work_centers":result.map(|result| hours(result, centers)),
+                "extra_days":result.and_then(|result| result.extra_days).map(extra_days),
                 "compared_with_first":result.and_then(|result| result.compared_with_first)
             })
         })
@@ -419,6 +421,15 @@ fn statistics(values: &BTreeMap<&'static str, Statistic>) -> Map<String, Value> 
         .iter()
         .map(|(name, value)| ((*name).to_owned(), statistic(value)))
         .collect()
+}
+
+// A run from before the extra days has none.
+fn extra_days(days: ExtraDays) -> Value {
+    json!({
+        "mean":days.mean.normalize().to_string(), "max":days.max,
+        "open_lines_mean":days.open_lines_mean.normalize().to_string(),
+        "open_lines_max":days.open_lines_max
+    })
 }
 
 // All numbers of a statistic are decimal strings, as in the table reads.

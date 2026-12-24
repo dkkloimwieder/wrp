@@ -4,7 +4,7 @@
 //! areas of its days, and the counters of the sales lines come from the same
 //! results as the charts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -320,20 +320,28 @@ fn days_after(date: NaiveDate, need_date: NaiveDate) -> u32 {
     u32::try_from(days).unwrap_or_default()
 }
 
-/// Counts the sales lines with a need date in the counted days.
+/// Counts the sales lines with a need date in the counted days, and the extra days.
 ///
 /// Only the releases with such a need date decide about their line. Goods
-/// that leave exactly at midnight leave at the end of the day before. The
-/// answer has one entry for each line in the order of the keys.
+/// that leave exactly at midnight leave at the end of the day before. A line that is
+/// not shipped stayed open until the last extra day of the period. The answer has one
+/// entry for each line in the order of the keys.
+///
+/// The books closed with some sales still open. Their positions decide about the late
+/// lines of the last counted day, also if such a sale ships later.
 pub(crate) fn count_sales(
     sales: &[Sale],
     clock: &SimClock,
     period: Period,
+    open_at_end: &BTreeSet<usize>,
     values: &mut TrialValues,
 ) -> Result<Vec<LineEnd>, SimError> {
-    let last_day = period.end_date().pred_opt().unwrap_or(period.end_date());
+    let day_before = |date: NaiveDate| date.pred_opt().unwrap_or(date);
+    let last_counted_day = day_before(period.end_date());
+    let last_day = day_before(period.last_date());
+    let mut extra_days = 0;
     let mut lines = BTreeMap::<_, LineEnd>::new();
-    for sale in sales {
+    for (position, sale) in sales.iter().enumerate() {
         let need_date = sale.order.need_date;
         if !period.contains_date(need_date) {
             continue;
@@ -342,14 +350,18 @@ pub(crate) fn count_sales(
         match sale.shipped_at {
             Some(at) if at > clock.day(need_date)?.first_midnight_at => {
                 let shipped_on = clock.date_at(SchedTime(at.0 - 1))?;
+                extra_days = extra_days.max(days_after(shipped_on, last_counted_day));
                 let days_late = days_after(shipped_on, need_date);
-                if days_late > 0 {
+                if open_at_end.contains(&position) {
+                    line.open_late.push((need_date, period.end_date()));
+                } else if days_late > 0 {
                     line.open_late.push((need_date, shipped_on));
                 }
                 line.days_late = line.days_late.max(days_late);
             }
             Some(_) => {}
             None => {
+                extra_days = extra_days.max(days_after(last_day, last_counted_day));
                 line.age = line.age.max(Some(days_after(last_day, need_date)));
                 line.open_late.push((need_date, period.end_date()));
             }
@@ -379,5 +391,6 @@ pub(crate) fn count_sales(
     values.average_days_late = average(&late);
     values.max_days_late = late.iter().max().copied();
     values.average_age_not_shipped = average(&ages);
+    values.extra_days = Some(extra_days);
     Ok(lines)
 }

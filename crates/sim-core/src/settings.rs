@@ -18,11 +18,16 @@ use crate::{SimError, error};
 const MAX_TRIALS: u32 = 1_000;
 /// Most policies of a run.
 pub const MAX_POLICIES: usize = 50;
-/// Most simulated days, warm-up included.
+/// Most simulated days, warm-up included, without the extra days.
 ///
-/// With the other limits a run has at most 182,500,000 replans, so every
+/// With the other limits a run has at most 200,800,000 replans, so every
 /// counter fits a 32-bit integer.
 const MAX_DAYS: u32 = 3_650;
+/// Highest number of extra days, one complete year.
+///
+/// Each yearly closure is then in the extra days. A line that is still open after a
+/// year waits for something that does not come.
+const MAX_EXTRA_DAYS: u32 = 366;
 /// Highest seed. A web page reads a JSON number exactly up to this value.
 const MAX_SEED: u64 = (1 << 53) - 1;
 /// Most items whose stock history a user can ask for.
@@ -45,6 +50,12 @@ pub struct RunSettings {
     pub warm_up_days: u32,
     /// Counted days after the warm-up.
     pub days: u32,
+    /// Most calendar days after the counted days in which a trial waits for its open lines.
+    ///
+    /// A trial ends as soon as every counted line is shipped. Zero ends each trial with
+    /// the last counted day.
+    #[serde(default = "default_extra_days")]
+    pub max_extra_days: u32,
     /// Repetitions of each policy with other random events.
     #[serde(default = "one")]
     pub trials: u32,
@@ -112,6 +123,10 @@ pub struct Policy {
 
 fn one() -> u32 {
     1
+}
+
+fn default_extra_days() -> u32 {
+    180
 }
 
 // The default of a normal MRP run.
@@ -317,6 +332,11 @@ impl RunSettings {
             format!("must be at most {MAX_DAYS} together with {other}"),
         );
         faults.check(
+            self.max_extra_days <= MAX_EXTRA_DAYS,
+            "max_extra_days",
+            format!("must be at most {MAX_EXTRA_DAYS}"),
+        );
+        faults.check(
             (1..=MAX_TRIALS).contains(&self.trials),
             "trials",
             format!("must be from 1 to {MAX_TRIALS}"),
@@ -352,6 +372,7 @@ impl RunSettings {
         }
         // Too many days are a fault already, so the date checks use the limit.
         let days = self.simulated_days().min(MAX_DAYS.into());
+        let days = days + u64::from(self.max_extra_days.min(MAX_EXTRA_DAYS));
         let end_date = self.start_date.checked_add_days(Days::new(days));
         faults.check(
             end_date.is_some(),
@@ -392,7 +413,7 @@ impl RunSettings {
         }
     }
 
-    /// Returns the number of simulated days, warm-up included.
+    /// Returns the number of simulated days, warm-up included and extra days not included.
     pub fn simulated_days(&self) -> u64 {
         u64::from(self.warm_up_days) + u64::from(self.days)
     }
@@ -405,7 +426,7 @@ impl RunSettings {
             .checked_add_days(Days::new(self.warm_up_days.into()))
     }
 
-    /// Returns the first date after the run.
+    /// Returns the first date after the counted days.
     ///
     /// Returns `None` past the last supported date. Valid settings always have a date.
     pub fn end_date(&self) -> Option<NaiveDate> {
@@ -413,22 +434,34 @@ impl RunSettings {
             .checked_add_days(Days::new(self.simulated_days()))
     }
 
-    /// Iterates over the dates on which a policy makes a plan.
+    /// Returns the first date after the last possible extra day.
+    ///
+    /// Returns `None` past the last supported date. Valid settings always have a date.
+    pub fn last_date(&self) -> Option<NaiveDate> {
+        self.start_date
+            .checked_add_days(Days::new(self.most_days()))
+    }
+
+    fn most_days(&self) -> u64 {
+        self.simulated_days() + u64::from(self.max_extra_days)
+    }
+
+    /// Iterates over the dates on which a policy can make a plan, extra days included.
     ///
     /// A valid policy replans at least every day of the run, so the step is positive.
     pub fn replan_dates(&self, policy: &Policy) -> impl Iterator<Item = NaiveDate> + use<> {
-        let (start, days) = (self.start_date, self.simulated_days());
+        let (start, days) = (self.start_date, self.most_days());
         (0..)
             .step_by(usize::try_from(policy.replan_days.max(1)).unwrap_or(usize::MAX))
             .take_while(move |day| *day < days)
             .map_while(move |day| start.checked_add_days(Days::new(day)))
     }
 
-    /// Returns the replans of all policies and trials.
+    /// Returns the replans of all policies and trials if each trial uses all extra days.
     ///
     /// Returns `None` if the number is too large. Valid settings always have a number.
     pub fn replans(&self) -> Option<u64> {
-        let days = self.simulated_days();
+        let days = self.most_days();
         self.policies
             .iter()
             .try_fold(0_u64, |sum, policy| {

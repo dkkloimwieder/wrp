@@ -73,12 +73,13 @@ pub fn clock(days: u32, sites: &[(&str, i64)]) -> SimClock {
     SimClock::new(date(0), table, cutoffs).expect("the fixture clock must be valid")
 }
 
-/// Builds settings with one default policy for each name and no events.
+/// Builds settings with one default policy for each name, no events and no extra days.
 pub fn settings(days: u32, policies: &[&str]) -> RunSettings {
     RunSettings {
         start_date: date(0),
         warm_up_days: 0,
         days,
+        max_extra_days: 0,
         trials: 1,
         seed: 0,
         threads: None,

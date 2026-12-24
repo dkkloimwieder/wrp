@@ -8,8 +8,9 @@
 //! Every carried value has at most ten decimal places. Then all sums are
 //! exact, and nothing is lost between the opening stock and the end.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::NaiveDate;
 use mrp_core::{PlannedOrderId, PoolNodeKey};
 use rust_decimal::Decimal;
 use sched_core::{SchedTime, Trip, material::MaterialScope};
@@ -211,6 +212,11 @@ pub struct Ledger<'a> {
     jobs: Jobs,
     source_received: Decimal,
     recorder: Option<Recorder<'a>>,
+    closed: bool,
+    // Positions of the sales that were not shipped when the books closed.
+    open_sales: BTreeSet<usize>,
+    // First date after the extra days, if an error ended them.
+    ended_early_on: Option<NaiveDate>,
 }
 
 impl<'a> Ledger<'a> {
@@ -255,6 +261,9 @@ impl<'a> Ledger<'a> {
             jobs: Jobs::default(),
             source_received: Decimal::ZERO,
             recorder: charts.map(Recorder::new),
+            closed: false,
+            open_sales: BTreeSet::new(),
+            ended_early_on: None,
         };
         let mut opening = BTreeMap::<_, Decimal>::new();
         for (node, balance) in world.stock().iter() {
@@ -764,22 +773,19 @@ impl<'a> Ledger<'a> {
         Ok(())
     }
 
-    /// Closes the trial and returns its values.
+    /// Closes the books after the last events at the end of the counted days.
     ///
-    /// Call it after the last events at the end of the run. The hours of
-    /// running operations count until then.
+    /// The hours of running operations count until then. Book nothing after this call.
     ///
     /// # Errors
     ///
-    /// Returns an error if the clock does not contain a shipment or if a sum
-    /// is too large.
+    /// Returns an error if a source has no cost or a sum is too large.
     ///
     /// # Panics
     ///
-    /// Panics if the time is past the end of the run.
-    pub fn finish(mut self, world: &World, clock: &SimClock) -> Result<TrialResult, SimError> {
-        let period = self.basis.period();
-        self.advance(period.end_at())?;
+    /// Panics if the time is past the end of the counted days.
+    pub fn close(&mut self, world: &World) -> Result<(), SimError> {
+        self.advance(self.basis.period().end_at())?;
         for job in world.jobs().values() {
             let (_, make) = self.basis.make(&job.item_source_id)?;
             for (operation, rates) in job.operations.iter().zip(&make.operations) {
@@ -788,6 +794,39 @@ impl<'a> Ledger<'a> {
                 }
             }
         }
+        let sales = world.sales().iter().enumerate();
+        let open = sales.filter(|(_, sale)| sale.shipped_at.is_none());
+        self.open_sales = open.map(|(position, _)| position).collect();
+        self.closed = true;
+        Ok(())
+    }
+
+    /// Ends the extra days before this date. The open lines get no older.
+    pub fn end_early(&mut self, date: NaiveDate) {
+        self.ended_early_on = Some(date);
+    }
+
+    /// Returns the values of the trial.
+    ///
+    /// Only the sales lines see what the factory did after [Self::close]. This method
+    /// closes the books if they are still open.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the clock does not contain a shipment or if a sum
+    /// is too large.
+    ///
+    /// # Panics
+    ///
+    /// Panics if open books are past the end of the counted days.
+    pub fn finish(mut self, world: &World, clock: &SimClock) -> Result<TrialResult, SimError> {
+        if !self.closed {
+            self.close(world)?;
+        }
+        let period = self.basis.period();
+        let period = self
+            .ended_early_on
+            .map_or(period, |date| period.ending(date));
         let Jobs {
             output,
             at_standard,
@@ -807,7 +846,8 @@ impl<'a> Ledger<'a> {
             ..TrialValues::default()
         };
         self.stats.fill(self.basis, &mut values)?;
-        let lines = stats::count_sales(world.sales(), clock, period, &mut values)?;
+        let lines =
+            stats::count_sales(world.sales(), clock, period, &self.open_sales, &mut values)?;
         let charts = match self.recorder {
             Some(recorder) => {
                 let units = |place: usize| self.books[place].units;
@@ -829,6 +869,10 @@ impl<'a> Ledger<'a> {
 impl Observer for Ledger<'_> {
     fn advance(&mut self, now: SchedTime) -> Result<(), SimError> {
         Ledger::advance(self, now)
+    }
+
+    fn close(&mut self, world: &World) -> Result<(), SimError> {
+        Ledger::close(self, world)
     }
 
     fn check(&self, world: &World) -> Result<(), SimError> {

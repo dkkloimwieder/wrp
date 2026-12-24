@@ -31,6 +31,8 @@ fn short(days: u32) -> Result<File> {
     let mut settings: Value = serde_json::from_str(&std::fs::read_to_string(example)?)?;
     settings["warm_up_days"] = json!(3);
     settings["days"] = json!(days);
+    // Two lines never ship, so the extra days would take most of the time.
+    settings["max_extra_days"] = json!(0);
     for policy in settings["policies"].as_array_mut().context("policies")? {
         policy["display_horizon_days"] = json!(DISPLAY);
     }

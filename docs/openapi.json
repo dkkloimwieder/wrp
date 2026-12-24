@@ -3470,6 +3470,15 @@
               "null"
             ]
           },
+          "max_extra_days": {
+            "description": "Most calendar days after the counted days in which a trial waits for its open lines. The factory works on with the same plans, events and later sales. A trial ends as soon as each due line is shipped. 0 ends each trial with the last counted day. One value for all policies. Default 180.",
+            "maximum": 366,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "note": {
             "description": "Free text for the list.",
             "maxLength": 500,
@@ -26349,7 +26358,7 @@
                             ]
                           },
                           "end_date": {
-                            "description": "First date after the run.",
+                            "description": "First date after the counted days. The extra days start here.",
                             "format": "date",
                             "type": [
                               "string",
@@ -26375,6 +26384,13 @@
                             "format": "uuid",
                             "type": "string"
                           },
+                          "max_extra_days": {
+                            "description": "Null for a run from before the extra days. Such a run ended with its counted days.",
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
                           "note": {
                             "type": [
                               "string",
@@ -26389,12 +26405,12 @@
                             "type": "array"
                           },
                           "replans_done": {
-                            "description": "Finished replans.",
+                            "description": "Finished replans, and the replans of extra days that a finished trial did not need or could not make. It never falls. It jumps at the end of a trial and reaches the total with the last trial.",
                             "minimum": 0,
                             "type": "integer"
                           },
                           "replans_total": {
-                            "description": "Replans of all pairs. Use replans_done / replans_total for a progress bar.",
+                            "description": "Replans of all pairs if each trial uses all extra days. It never changes. Use replans_done / replans_total for a progress bar.",
                             "minimum": 0,
                             "type": "integer"
                           },
@@ -26467,6 +26483,7 @@
                           "error_message",
                           "heartbeat_at",
                           "id",
+                          "max_extra_days",
                           "note",
                           "policies",
                           "replans_done",
@@ -27173,7 +27190,7 @@
                       ]
                     },
                     "end_date": {
-                      "description": "First date after the run.",
+                      "description": "First date after the counted days. The extra days start here.",
                       "format": "date",
                       "type": [
                         "string",
@@ -27198,6 +27215,13 @@
                     "id": {
                       "format": "uuid",
                       "type": "string"
+                    },
+                    "max_extra_days": {
+                      "description": "Null for a run from before the extra days. Such a run ended with its counted days.",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
                     },
                     "note": {
                       "type": [
@@ -27337,6 +27361,44 @@
                               }
                             ]
                           },
+                          "extra_days": {
+                            "description": "Extra days after the counted days until each due line was shipped. Null until the status is completed, and for a run from before the extra days.",
+                            "oneOf": [
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "max": {
+                                    "description": "Highest number of extra days of a trial.",
+                                    "minimum": 0,
+                                    "type": "integer"
+                                  },
+                                  "mean": {
+                                    "description": "Mean number of extra days of a trial. Decimal string with at most six decimal places.",
+                                    "type": "string"
+                                  },
+                                  "open_lines_max": {
+                                    "description": "Highest number of due lines that were still open at the end of a trial.",
+                                    "minimum": 0,
+                                    "type": "integer"
+                                  },
+                                  "open_lines_mean": {
+                                    "description": "Mean number of due lines that were still open at the end of a trial. Decimal string with at most six decimal places.",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "max",
+                                  "mean",
+                                  "open_lines_max",
+                                  "open_lines_mean"
+                                ],
+                                "type": "object"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
                           "name": {
                             "type": "string"
                           },
@@ -27460,7 +27522,7 @@
                                   },
                                   "average_age_not_shipped": {
                                     "$ref": "#/components/schemas/SimulationStatistic",
-                                    "description": "Average days past the need date of the lines not shipped. Null without such a line. A decimal number, in days."
+                                    "description": "Average days past the need date of the lines not shipped, until the last extra day of the trial. Null without such a line. A decimal number, in days."
                                   },
                                   "average_days_late": {
                                     "$ref": "#/components/schemas/SimulationStatistic",
@@ -27512,7 +27574,7 @@
                                   },
                                   "lines_not_shipped": {
                                     "$ref": "#/components/schemas/SimulationStatistic",
-                                    "description": "Lines that are open at the end. A whole number in each trial, in sales lines."
+                                    "description": "Lines that are still open after the last extra day of the trial. Without extra days, lines that are open after the last counted day. A whole number in each trial, in sales lines."
                                   },
                                   "lines_on_time": {
                                     "$ref": "#/components/schemas/SimulationStatistic",
@@ -27713,6 +27775,7 @@
                         "required": [
                           "changes",
                           "compared_with_first",
+                          "extra_days",
                           "name",
                           "number",
                           "settings",
@@ -27724,12 +27787,12 @@
                       "type": "array"
                     },
                     "replans_done": {
-                      "description": "Finished replans.",
+                      "description": "Finished replans, and the replans of extra days that a finished trial did not need or could not make. It never falls. It jumps at the end of a trial and reaches the total with the last trial.",
                       "minimum": 0,
                       "type": "integer"
                     },
                     "replans_total": {
-                      "description": "Replans of all pairs. Use replans_done / replans_total for a progress bar.",
+                      "description": "Replans of all pairs if each trial uses all extra days. It never changes. Use replans_done / replans_total for a progress bar.",
                       "minimum": 0,
                       "type": "integer"
                     },
@@ -27802,7 +27865,7 @@
                       ]
                     },
                     "warnings": {
-                      "description": "Facts about the start data that did not prevent the run, for example a last source that ends after the last plan, but within its horizon. Null until the run has read its start data, and for a run whose start data has a problem.",
+                      "description": "Facts about the start data that did not prevent the run, for example a last source that ends after the last plan, but within its horizon, or extra days for which no plan is possible. A completed run also has a text for each policy with lines that are still open after the last extra day, and for each policy whose extra days an error ended. Null until the run has read its start data, and for a run whose start data has a problem.",
                       "items": {
                         "type": "string"
                       },
@@ -27822,6 +27885,7 @@
                     "error_message",
                     "heartbeat_at",
                     "id",
+                    "max_extra_days",
                     "note",
                     "policies",
                     "replans_done",

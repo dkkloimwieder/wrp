@@ -103,6 +103,7 @@ fn settings() -> Value {
             "start_date":{"type":"string","format":"date","description":"First simulated date in the planning time zone."},
             "warm_up_days":whole(0, 3649, "Simulated days before the results count. Together with days at most 3650. Default 0."),
             "days":{"type":"integer","minimum":1,"maximum":3650,"description":"Counted days after the warm-up."},
+            "max_extra_days":whole(0, 366, "Most calendar days after the counted days in which a trial waits for its open lines. The factory works on with the same plans, events and later sales. A trial ends as soon as each due line is shipped. 0 ends each trial with the last counted day. One value for all policies. Default 180."),
             "trials":whole(1, 1000, "Repetitions of each policy with other random events. Default 1."),
             "seed":whole(0, (1 << 53) - 1, "Start value of the random events. Default 0."),
             "threads":nullable(json!({"type":"integer","minimum":1,"description":"Threads of the calculation. At most and by default the number of processors of the service. The results do not depend on it."})),
@@ -124,12 +125,14 @@ fn meaning(name: &str) -> &'static str {
         "lines_due" => "Sales lines with a need date in the counted days.",
         "lines_on_time" => "Lines with the full quantity shipped by the end of the need date.",
         "lines_late" => "Lines shipped after the need date.",
-        "lines_not_shipped" => "Lines that are open at the end.",
+        "lines_not_shipped" => {
+            "Lines that are still open after the last extra day of the trial. Without extra days, lines that are open after the last counted day."
+        }
         "missed_lines" => "lines_due minus lines_on_time. The comparison uses this value.",
         "average_days_late" => "Average of the lines shipped late. Null without such a line.",
         "max_days_late" => "Highest value of the lines shipped late. Null without such a line.",
         "average_age_not_shipped" => {
-            "Average days past the need date of the lines not shipped. Null without such a line."
+            "Average days past the need date of the lines not shipped, until the last extra day of the trial. Null without such a line."
         }
         "purchased_value_avg" => "Average stock of purchased items.",
         "purchased_value_max" => "Highest stock of purchased items.",
@@ -258,13 +261,15 @@ fn summary() -> Value {
         "engine_version":{"type":"string"},
         "trials_total":count("Policies multiplied by trials."),
         "trials_done":count("Finished pairs of policy and trial."),
-        "replans_total":count("Replans of all pairs. Use replans_done / replans_total for a progress bar."),
-        "replans_done":count("Finished replans."),
+        "replans_total":count("Replans of all pairs if each trial uses all extra days. It never changes. Use replans_done / replans_total for a progress bar."),
+        "replans_done":count("Finished replans, and the replans of extra days that a finished trial did not need or could not make. It never falls. It jumps at the end of a trial and reaches the total with the last trial."),
         "start_date":date("First simulated date."),
         "counted_from":date("First date whose results count."),
-        "end_date":date("First date after the run."),
+        "end_date":date("First date after the counted days. The extra days start here."),
         "timezone":{"type":["string","null"],"description":"Planning time zone of the run."},
-        "warm_up_days":setting,"days":setting,"trials":setting,"seed":setting
+        "warm_up_days":setting,"days":setting,
+        "max_extra_days":{"type":["integer","null"],"description":"Null for a run from before the extra days. Such a run ended with its counted days."},
+        "trials":setting,"seed":setting
     })
 }
 
@@ -289,6 +294,12 @@ fn detail() -> Value {
         "changes":with_note(object(policy(), &[]), "Only the settings that differ from the first policy."),
         "values":or_null(complete(statistics(TRIAL_VALUES))),
         "work_centers":or_null(array(complete(centers))),
+        "extra_days":with_note(or_null(complete(json!({
+            "mean":decimal("Mean number of extra days of a trial."),
+            "max":{"type":"integer","minimum":0,"description":"Highest number of extra days of a trial."},
+            "open_lines_mean":decimal("Mean number of due lines that were still open at the end of a trial."),
+            "open_lines_max":{"type":"integer","minimum":0,"description":"Highest number of due lines that were still open at the end of a trial."}
+        }))), "Extra days after the counted days until each due line was shipped. Null until the status is completed, and for a run from before the extra days."),
         "compared_with_first":or_null(complete(json!({
             "missed_lines":outcomes,"stock_value":outcomes,"setup_hours":outcomes
         })))
@@ -296,7 +307,7 @@ fn detail() -> Value {
     let mut fields = summary();
     fields["warnings"] = nullable(array(json!({"type":"string"})));
     fields["warnings"]["description"] = json!(
-        "Facts about the start data that did not prevent the run, for example a last source that ends after the last plan, but within its horizon. Null until the run has read its start data, and for a run whose start data has a problem."
+        "Facts about the start data that did not prevent the run, for example a last source that ends after the last plan, but within its horizon, or extra days for which no plan is possible. A completed run also has a text for each policy with lines that are still open after the last extra day, and for each policy whose extra days an error ended. Null until the run has read its start data, and for a run whose start data has a problem."
     );
     fields["varied"] = with_note(
         array(json!({"type":"string"})),

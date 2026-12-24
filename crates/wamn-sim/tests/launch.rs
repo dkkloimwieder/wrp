@@ -56,8 +56,9 @@ async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> Tes
         .await?;
     let record = read_record(&pool, id).await?;
     let expected = json!({
-        "note": "invented", "start_date": day(0), "warm_up_days": 5, "days": 10, "trials": 2,
-        "seed": 0, "threads": processors(), "stock_items": [],
+        "note": "invented", "start_date": day(0), "warm_up_days": 5, "days": 10,
+        "max_extra_days": 180, "trials": 2, "seed": 0, "threads": processors(),
+        "stock_items": [],
         "policies": [{
             "name": "system", "replan_days": 1, "display_horizon_days": 180, "combine_days": 14,
             "plan_capacity": true, "capacity_limit_pct": "92.5", "capacity_buffer_days": 3,
@@ -82,8 +83,8 @@ async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> Tes
     stored["counted_from"] = json!(day(5));
     stored["end_date"] = json!(day(15));
     assert_eq!(record.settings, stored);
-    // Two policies with two trials. 15 days give 15 and 3 replans.
-    assert_eq!((record.trials_total, record.replans_total), (4, 36));
+    // Two policies with two trials. 15 days and 180 extra days give 195 and 28 replans.
+    assert_eq!((record.trials_total, record.replans_total), (4, 446));
 
     // The settings of a run start the same run again.
     let again = parse_settings(&record.start_settings())?;
@@ -283,7 +284,8 @@ async fn a_run_of_an_empty_factory_completes(pool: PgPool) -> TestResult {
         .await?;
     let record = read_record(&pool, id).await?;
     assert_eq!(record.status, RunStatus::Completed);
-    assert_eq!((record.trials_done, record.replans_done), (4, 36));
+    // The counter has also the replans of the extra days that nobody needs.
+    assert_eq!((record.trials_done, record.replans_done), (4, 446));
     assert_eq!(record.warnings, Some(Vec::new()));
     Ok(())
 }

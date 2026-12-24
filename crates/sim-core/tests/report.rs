@@ -6,7 +6,7 @@ use mrp_core::ExtKey;
 use rust_decimal::Decimal;
 use serde_json::json;
 use sim_core::charts::Charts;
-use sim_core::report::{Outcomes, Statistic, nearest_rank, report};
+use sim_core::report::{ExtraDays, Outcomes, Statistic, nearest_rank, open_line_warnings, report};
 use sim_core::result::{
     ItemCost, PolicyTrials, SimulationResult, TRIAL_VALUES, TrialValues, Unit, ValueType, run_cost,
     validate, work_center_hours,
@@ -54,6 +54,7 @@ fn result(policies: Vec<PolicyTrials>, item_costs: Vec<ItemCost>) -> SimulationR
         policies,
         item_costs,
         charts: Charts::default(),
+        warnings: Vec::new(),
     }
 }
 
@@ -258,6 +259,8 @@ fn each_name_reads_its_own_field() {
     let mut fields = serde_json::to_value(lines(1, 1, 1)).unwrap();
     let fields = fields.as_object_mut().unwrap();
     assert!(fields.remove("work_centers").is_some());
+    // The report of the extra days is not a statistic.
+    assert!(fields.remove("extra_days").is_some());
     let mut expected = BTreeMap::new();
     for (index, (name, value)) in fields.iter_mut().enumerate() {
         let number = 100 - index;
@@ -279,6 +282,41 @@ fn each_name_reads_its_own_field() {
         .collect();
     assert_eq!(read, expected);
     assert_eq!(TRIAL_VALUES.len(), expected.len());
+}
+
+#[test]
+fn extra_days_have_a_mean_and_a_maximum_for_each_policy() {
+    let trial = |days, open| TrialValues {
+        extra_days: days,
+        ..lines(5, 0, open)
+    };
+    let mixed = [trial(Some(180), 3), trial(Some(180), 1), trial(Some(7), 0)];
+    let old = [trial(None, 3), trial(None, 0), trial(None, 0)];
+    let stopped = [trial(Some(0), 2), trial(Some(0), 0), trial(Some(0), 0)];
+    let policies = [
+        policy("mixed", mixed.to_vec()),
+        policy("old", old.to_vec()),
+        policy("stopped", stopped.to_vec()),
+    ];
+    let reports = report(&policies);
+    let expected = ExtraDays {
+        mean: d("122.333333"),
+        max: 180,
+        open_lines_mean: d("1.333333"),
+        open_lines_max: 3,
+    };
+    assert_eq!(reports[0].extra_days, Some(expected));
+    // A run from before the extra days has no number.
+    assert_eq!(reports[1].extra_days, None);
+    assert_eq!(reports[2].extra_days.unwrap().max, 0);
+    // Only a line that waited for all extra days is worth a warning.
+    assert_eq!(
+        open_line_warnings(&policies),
+        [
+            "Policy mixed: 3 sales lines were still not shipped after 180 extra days \
+          in the worst trial. 2 of 3 trials had an open line."
+        ]
+    );
 }
 
 #[test]

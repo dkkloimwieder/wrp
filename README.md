@@ -386,10 +386,18 @@ A simulation needs a catalog with [costs and rates](#calculate-the-standard-cost
 The run does not start if the database has open work orders, firm planned orders, open transfer orders, reservations or usable stock with an expiration date.
 It also refuses running production executions and a setup matrix. The message gives the number of each.
 Other problems need the complete data, for example a missing price or an open purchase without a receipt date. They end the run as `failed` before its first trial. The message names at most ten records for each type of problem and gives the number of the others.
-Each item that MRP plans needs a valid source for every plan of the run, even without demand. If its last source ends before the last plan, the run fails in the same way.
+Each item that MRP plans needs a valid source for every plan of the counted days, even without demand. If its last source ends before the last of these plans, the run fails in the same way.
 Warnings do not stop the run. For example, the last source of an item can end after the last plan, but within its horizon. `run` prints them at once, and `show` prints them with the results.
 Use a fresh database with the [demo catalog](#plan-and-schedule-10000-items) and sales for the counted days.
 Give the sales enough time after the warm-up, and choose a warm-up that is longer than the longest chain of lead times.
+
+If a line of the counted days is still open after the last one, the factory works on in extra days.
+A trial ends as soon as each due line is shipped, or after `max_extra_days`. The default is 180 and the highest value is 366. With 0 each trial stops after the last counted day.
+Only the shipment dates of the due lines use the extra days. Stock, hours and cost come from the counted days.
+A line that is still open at the maximum counts as not shipped. It shows a real fault or a real overload, and the run has a warning.
+Add sales with need dates after the counted days. Without them the factory gets no new work in the extra days, so open lines ship earlier.
+If the data does not allow a plan on an extra day, the run has fewer extra days and a warning. For example, the last source of an item can end before that day.
+If a trial reaches an extra day on which the factory cannot work on, for example because its stations close for good, only this trial ends there. All values of the counted days stay, and the run has a warning.
 
 Only one simulation runs in a database at a time.
 Press Ctrl-C to cancel the run of the command. A canceled run keeps its progress numbers and has no results.
@@ -825,9 +833,10 @@ curl -fsS "$api/simulation?status=completed&limit=10" | jq '.simulations'
 - Data that a simulation cannot start with also gives HTTP 422, with a code and the number of rows. The service finds other problems of the data later, because they need the complete data. The run then ends as `failed`, and `error_message` is one line of text. It names at most ten records for each type of problem and gives the number of the others. Some problems appear only after you correct the first ones, for example a station that never opens or an error of MRP or the scheduler.
 - `warnings` in the detail lists facts about the data that do not stop the run. For example, the last source of an item can end after the last plan, but within its horizon. The list is null until the run has read its data. The service also writes the warnings to its log.
 - If another simulation runs in the database, the answer is HTTP 409 with its `run_id`.
+- `replans_total` has the plans of all extra days. If a trial ends earlier, `replans_done` also counts the plans that it did not need. So the quotient never falls, and it reaches 1 only with the last trial.
 - `heartbeat_at` changes about every two seconds. If it is much older, the service of the run stopped. The next start of the service or of a simulation marks such a run as `failed`. A cancel ends it at once.
 
-When the status is `completed`, the detail has the report of each policy and the comparison with the first one.
+When the status is `completed`, the detail has the report of each policy and the comparison with the first one. `policies[].extra_days` has the mean and the highest number of extra days and of open lines. It is null for a run from before the extra days.
 Read single trials and the cost of each item with the [table read](#read-one-table). The parameter `run` is required here.
 
 ```bash

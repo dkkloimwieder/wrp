@@ -18,10 +18,11 @@ use wamn_sim::{RunStatus, cancel_run, read_record};
 use client::{RUN, call, get, post, service, stop, wait_for_end};
 use factory::{DISPLAY, Factory, TestResult};
 
-/// Two policies that differ in the days of combined needs.
+/// Two policies that differ in the days of combined needs, without extra days.
 fn settings(days: u32, trials: u32) -> Value {
     json!({
         "start_date": "2026-01-05", "warm_up_days": 3, "days": days, "trials": trials,
+        "max_extra_days": 0,
         "policies": [
             {"name": "base", "display_horizon_days": DISPLAY},
             {"name": "combine 20", "display_horizon_days": DISPLAY, "combine_days": 20}

@@ -1,4 +1,4 @@
-//! The main loop: events of the factory from the first plan to the end of the run.
+//! The main loop: events of the factory from the first plan to the end of the trial.
 //!
 //! [simulate] keeps the time and decides what happens at each second. The
 //! [World] moves the units, a [Planner] makes the plans and an [Observer]
@@ -18,6 +18,9 @@
 //! Steps 3 to 5 happen once. The others repeat until nothing changes,
 //! because work of zero length and transfers without transit days end in the
 //! second in which they start.
+//!
+//! After the counted days the factory works on until every counted sale is
+//! shipped. The [Observer] does not see these extra days.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -89,12 +92,21 @@ pub trait Planner {
     reason = "the names of the arguments explain the empty defaults"
 )]
 pub trait Observer {
-    /// Opens a new second. This is the first call at each time and at the end of the run.
+    /// Opens a new second. This is the first call at each time and at the end of the counted days.
     ///
     /// # Errors
     ///
     /// Any error ends the trial.
     fn advance(&mut self, now: SchedTime) -> Result<(), SimError> {
+        Ok(())
+    }
+
+    /// Looks at the factory at the end of the counted days. This is the last call.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    fn close(&mut self, world: &World) -> Result<(), SimError> {
         Ok(())
     }
 
@@ -288,7 +300,7 @@ impl Observer for NoObserver {}
 #[derive(Debug, Clone, Copy)]
 pub struct Factory<'a> {
     /// Dates of the run. They end after the horizon of the last plan, and after
-    /// the end of the run with the longest transit and goods processing.
+    /// the last extra day with the longest transit and goods processing.
     /// Random delays can go past them.
     pub clock: &'a SimClock,
     /// Calendars, stations and routes in seconds of the run.
@@ -313,10 +325,14 @@ pub struct Names {
 pub struct TrialPlan<'a> {
     /// Parts that a job needs before it starts.
     pub scope: MaterialScope,
-    /// Dates of the plans in ascending order.
+    /// Dates of the plans in ascending order, also those of the extra days.
     pub replan_dates: &'a [NaiveDate],
-    /// First date after the run.
+    /// First counted date. The trial waits for the sales with a need date from here on.
+    pub counted_from: NaiveDate,
+    /// First date after the counted days.
     pub end_date: NaiveDate,
+    /// First date after the last possible extra day. Without extra days it is the end date.
+    pub last_date: NaiveDate,
     /// Random events. Absent means none.
     pub events: Option<&'a RandomEvents>,
 }
@@ -389,12 +405,18 @@ fn fault(path: &str, error: &EventError) -> SimError {
 
 /// Runs the factory from the first plan to the end and returns its last state.
 ///
-/// The last second is the midnight after the run. Work ends, goods arrive and
-/// sales ship at that second, but nothing starts.
+/// The last counted second is the midnight after the counted days. Work ends, goods
+/// arrive and sales ship at that second, but nothing starts. Then the observer closes.
+///
+/// If a counted sale is still open, the factory works on with its plans and events. It
+/// stops as soon as all of them are shipped, or at the last possible midnight. Goods
+/// that move in this time have a value of zero. An error in this time ends only the
+/// extra days, because the values of the counted days are complete.
 ///
 /// # Errors
 ///
-/// Returns every error of the planner and the observer. Returns an invalid
+/// Returns [stopped](SimError::is_stopped) at any time, and every other error of the
+/// planner and the observer in the counted days. Returns an invalid
 /// plan, invalid start data or a date outside the clock if the inputs do not
 /// fit together.
 pub fn simulate(
@@ -403,13 +425,64 @@ pub fn simulate(
     world: World,
     planner: &mut impl Planner,
     observer: &mut impl Observer,
-) -> Result<World, SimError> {
+) -> Result<Ended, SimError> {
+    let mut nobody = NoObserver;
     let mut engine = Engine::new(factory, trial, world, planner, observer)?;
-    while let Some(now) = engine.next_time().filter(|now| *now < engine.end_at) {
+    let counted_end = engine.counted_end;
+    while let Some(now) = engine.next_time().filter(|now| *now < counted_end) {
         engine.second(now)?;
     }
-    engine.last_second()?;
-    Ok(engine.world)
+    engine.last_second(counted_end)?;
+    engine.observer.close(&engine.world)?;
+
+    let mut ended_early = None;
+    if engine.open_sales > 0 && counted_end < engine.end_at {
+        engine.observer = &mut nobody;
+        let mut now = counted_end;
+        let end = loop {
+            let done = engine.second(now);
+            if done.is_err() || engine.open_sales == 0 {
+                break done;
+            }
+            if let Some(next) = engine.next_time().filter(|next| *next < engine.end_at) {
+                now = next;
+            } else {
+                now = engine.end_at;
+                break engine.last_second(now);
+            }
+        };
+        if let Err(reason) = end {
+            if reason.is_stopped() {
+                return Err(reason);
+            }
+            ended_early = Some(EarlyEnd {
+                date: engine.clock.date_at(now)?,
+                reason,
+            });
+        }
+    }
+    Ok(Ended {
+        world: engine.world,
+        ended_early,
+    })
+}
+
+/// The end of a trial.
+#[derive(Debug)]
+pub struct Ended {
+    /// The last state of the factory. After an early end only its shipments are complete.
+    pub world: World,
+    /// Absent if the trial shipped every counted sale or used all extra days.
+    pub ended_early: Option<EarlyEnd>,
+}
+
+/// An error that ended the extra days of a trial.
+#[derive(Debug)]
+pub struct EarlyEnd {
+    /// The extra days end before this date.
+    pub date: NaiveDate,
+    /// Why the factory could not work on.
+    pub reason: SimError,
 }
 
 /// Physical events. They can happen several times in one second, in this order.
@@ -482,7 +555,7 @@ struct StationData<'a> {
     stop: Option<TimeInterval>,
 }
 
-struct Engine<'a, P, O> {
+struct Engine<'a, P> {
     clock: &'a SimClock,
     schedule: &'a StaticSchedule,
     processing_days: &'a BTreeMap<NodeKey, u32>,
@@ -495,13 +568,19 @@ struct Engine<'a, P, O> {
     station_numbers: BTreeMap<&'a sched_core::ExtKey, usize>,
     // Sales in the order of need date, priority and key.
     sales: Vec<SaleId>,
+    // Need dates of the sales that the trial waits for.
+    counted: std::ops::Range<NaiveDate>,
+    // Counted sales that are not shipped.
+    open_sales: usize,
+    counted_end: SchedTime,
+    // The last possible end, after all extra days.
     end_date: NaiveDate,
     end_at: SchedTime,
     replans: Vec<(SchedTime, NaiveDate)>,
 
     world: World,
     planner: &'a mut P,
-    observer: &'a mut O,
+    observer: &'a mut dyn Observer,
     events: BTreeSet<(SchedTime, Event)>,
     plan_events: BTreeSet<(SchedTime, PlanEvent)>,
     // Times at which a check can have another answer.
@@ -518,13 +597,13 @@ struct Engine<'a, P, O> {
     dispatches: BTreeMap<PlannedOrderId, ScheduledDispatch>,
 }
 
-impl<'a, P: Planner, O: Observer> Engine<'a, P, O> {
+impl<'a, P: Planner> Engine<'a, P> {
     fn new(
         factory: &Factory<'a>,
         trial: &TrialPlan<'a>,
         world: World,
         planner: &'a mut P,
-        observer: &'a mut O,
+        observer: &'a mut dyn Observer,
     ) -> Result<Self, SimError> {
         let Factory {
             clock,
@@ -534,8 +613,14 @@ impl<'a, P: Planner, O: Observer> Engine<'a, P, O> {
         } = *factory;
         // PostgreSQL uses the later of two midnights, so the plans do too.
         let midnight = |date| Ok::<_, SimError>(clock.day(date)?.local.start_at);
-        // The counted days end at the first midnight, as the dates of the clock do.
-        let end_at = clock.day(trial.end_date)?.first_midnight_at;
+        // Results end at the first one, as in [crate::basis::Period].
+        let counted_end = clock.day(trial.end_date)?.first_midnight_at;
+        let end_at = clock.day(trial.last_date)?.first_midnight_at;
+        if counted_end > end_at {
+            return Err(error::invalid_start(
+                "the extra days must follow the counted days",
+            ));
+        }
         let mut replans = Vec::with_capacity(trial.replan_dates.len());
         for &date in trial.replan_dates {
             replans.push((midnight(date)?, date));
@@ -553,6 +638,12 @@ impl<'a, P: Planner, O: Observer> Engine<'a, P, O> {
             let order = &world.sales()[id.0].order;
             (order.need_date, order.priority, *id)
         });
+        let counted = trial.counted_from..trial.end_date;
+        let open = world
+            .sales()
+            .iter()
+            .filter(|sale| sale.shipped_at.is_none() && counted.contains(&sale.order.need_date));
+        let open_sales = open.count();
         let stations = stations(schedule, &world, trial.events)?;
         let mut engine = Self {
             clock,
@@ -574,7 +665,10 @@ impl<'a, P: Planner, O: Observer> Engine<'a, P, O> {
             station_numbers: stations.iter().map(|s| s.id).zip(0..).collect(),
             stations,
             sales,
-            end_date: trial.end_date,
+            counted,
+            open_sales,
+            counted_end,
+            end_date: trial.last_date,
             end_at,
             plan_events: replans
                 .iter()
@@ -589,7 +683,7 @@ impl<'a, P: Planner, O: Observer> Engine<'a, P, O> {
             checks: Checks::default(),
             waiting: BTreeMap::new(),
             overdue: BTreeSet::new(),
-            until: (end_at, trial.end_date),
+            until: (end_at, trial.last_date),
             places: BTreeMap::new(),
             earliest_starts: BTreeMap::new(),
             dispatches: BTreeMap::new(),
@@ -656,9 +750,9 @@ impl<'a, P: Planner, O: Observer> Engine<'a, P, O> {
         }
     }
 
-    // Work ends, goods arrive and sales ship at the end of the run. Nothing starts.
-    fn last_second(&mut self) -> Result<(), SimError> {
-        let now = self.end_at;
+    // Work ends, goods arrive and sales ship at the end of the counted days and of the
+    // trial. Nothing starts.
+    fn last_second(&mut self, now: SchedTime) -> Result<(), SimError> {
         self.observer.advance(now)?;
         self.physical_events(now)?;
         while let Some((_, check)) = pop_at(&mut self.wakes, now) {
@@ -886,7 +980,7 @@ impl<'a, P: Planner, O: Observer> Engine<'a, P, O> {
             let promised = if known { arrival } else { promised };
             self.world.set_purchase_dates(id, promised, arrival);
         }
-        // A later arrival is after the run and can be after the clock.
+        // A later arrival is after the last extra day and can be after the clock.
         if arrival <= self.end_date {
             let site = &self.purchase(id).node.site_location_id;
             let at = self.clock.cutoff(site, arrival)?.max(passed);
@@ -1025,6 +1119,8 @@ impl<'a, P: Planner, O: Observer> Engine<'a, P, O> {
             let id = self.sales[rank];
             if self.world.can_ship(id)? {
                 self.observer.ship(&mut self.world, id, now)?;
+                let need_date = self.world.sales()[id.0].order.need_date;
+                self.open_sales -= usize::from(self.counted.contains(&need_date));
             } else {
                 let needs = self.world.assignments().of_sale(id);
                 self.wait_for_units(&needs, Check::Sale(rank));

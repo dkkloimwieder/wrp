@@ -262,6 +262,7 @@ fn row_31_the_plant_total_leaves_out_the_cost_of_lower_levels() {
         }],
         item_costs,
         charts: Charts::default(),
+        warnings: Vec::new(),
     };
     // 18 A, then 9 B and 7 B.
     let units = result.item_costs.iter().map(|row| row.units);

@@ -134,6 +134,7 @@ const RUN: &[Field] = &[
     required("start_date", Shape::Date),
     optional("warm_up_days", Shape::Whole(0, DAYS)),
     required("days", Shape::Whole(1, DAYS)),
+    optional("max_extra_days", Shape::Whole(0, DAYS)),
     optional("trials", Shape::Whole(1, DAYS)),
     optional("seed", Shape::Whole(0, EXACT)),
     optional("threads", Shape::Whole(1, DAYS)),

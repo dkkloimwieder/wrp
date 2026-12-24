@@ -3,6 +3,9 @@
 //! Policies with the same planning settings share one long extraction. It
 //! covers every planning day of the run. Everything that the simulation does
 //! not support is found here, before the first trial.
+//!
+//! Data that is wrong only in the extra days does not prevent a run. The run then has
+//! fewer extra days and a warning.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
@@ -23,20 +26,20 @@ use sim_core::calendar::{ClockDay, SimClock};
 use sim_core::charts::SalesLineOwner;
 use sim_core::engine::Names;
 use sim_core::input::{FactoryData, PlanningInputs, SalesDetails, StartData};
-use sim_core::settings::{CombineDays, Policy};
+use sim_core::settings::{CombineDays, Policy, RunSettings};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 use wamn_mrp::extract::{cost_input, cost_snapshot};
-use wamn_mrp::{ExtractOptions, extract_on};
+use wamn_mrp::{ExtractOptions, Extracted, extract_on};
 use wamn_sched::static_on;
 
 use crate::{
     CompleteSettings, DataProblem, DataProblemCode, Error, Progress, error, problems, processors,
 };
 
-/// Days after the run in which every site must have a working day.
+/// Days after the last extra day in which every site must have a working day.
 const CLOSED_DAYS: u32 = 366;
-/// Longest time after the run that the calendars cover.
+/// Longest time after the last extra day that the calendars cover.
 const MAX_MARGIN_DAYS: u32 = 3_660;
 /// Active stations of each work center. As in the scheduler, a group replaces
 /// the own resource of a work center.
@@ -52,6 +55,9 @@ const STATIONS: &str =
 /// Opens one read-only transaction, so all policies see the same data. Reads
 /// again with a longer range until it covers the calculation horizon of the
 /// last plan.
+///
+/// The settings of the answer have fewer extra days if the data does not allow a plan on
+/// each of them. A warning then gives the reason.
 ///
 /// # Errors
 ///
@@ -74,9 +80,38 @@ pub(crate) async fn start_data_of_run(
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
-    let data = read(&mut tx, settings, progress).await?;
+    let data = match read(&mut tx, settings, progress).await {
+        // Another read takes long with many items, so this is only for the errors that need it.
+        Err(error) if settings.run.max_extra_days > 0 && error.can_need_a_shorter_range() => {
+            let mut settings = settings.clone();
+            settings.run.max_extra_days = 0;
+            let mut data = read(&mut tx, &settings, progress).await?;
+            data.warnings.insert(0, fewer_days(0, &error.to_string()));
+            data
+        }
+        data => data?,
+    };
     tx.commit().await?;
+    // The total of the run has the plans of all extra days.
+    let count = |run: &RunSettings, policy| run.replan_dates(policy).count();
+    let impossible = settings.run.policies.iter().map(|policy| {
+        let plans = count(&settings.run, policy).saturating_sub(count(&data.settings, policy));
+        u32::try_from(plans).unwrap_or(u32::MAX)
+    });
+    progress.set_impossible(impossible.collect());
     Ok(data)
+}
+
+/// Tells why a run has fewer extra days than its settings.
+fn fewer_days(days: u32, reason: &str) -> String {
+    let days = match days {
+        0 => "no extra days".to_owned(),
+        1 => "at most 1 extra day".to_owned(),
+        _ => format!("at most {days} extra days"),
+    };
+    // A backtrace can follow in the next lines.
+    let reason = reason.lines().next().unwrap_or_default();
+    format!("The run has {days} after the counted days. {reason}")
 }
 
 /// Planning settings that change the extraction.
@@ -122,6 +157,8 @@ impl PlanningSettings {
 struct Group {
     settings: PlanningSettings,
     days: BTreeSet<NaiveDate>,
+    /// First date after the counted days.
+    end_date: NaiveDate,
 }
 
 /// A long snapshot with the calculation horizon of each planning day.
@@ -141,7 +178,7 @@ async fn read(
     complete: &CompleteSettings,
     progress: &Arc<Progress>,
 ) -> Result<StartData, Error> {
-    let settings = &complete.run;
+    let mut settings = complete.run.clone();
     settings.validate(processors())?;
     let timezone: String =
         sqlx::query_scalar("SELECT timezone FROM system_setting WHERE singleton_key")
@@ -163,6 +200,7 @@ async fn read(
             groups.push(Group {
                 settings: planning,
                 days: BTreeSet::new(),
+                end_date: settings.end_date().unwrap_or(settings.start_date),
             });
         }
         groups[index].days.extend(settings.replan_dates(policy));
@@ -178,11 +216,17 @@ async fn read(
         }
     }
     assert!(!longs.is_empty(), "valid settings have a policy");
+    let late = shorten_extra_days(&mut longs, &mut settings);
     let first = &longs[0];
     problems.extend(undated_purchases(db, &first.snapshot).await?);
 
-    let last = longs.iter().map(|long| long.snapshot.calc_horizon_date);
-    let last = last.max().unwrap_or(settings.start_date);
+    // The costs belong to the counted days, so the extra days must not change them.
+    let end_date = settings.end_date().unwrap_or(settings.start_date);
+    let horizons = longs
+        .iter()
+        .flat_map(|long| long.horizons.range(..end_date));
+    let last = horizons.map(|(_, date)| *date).max();
+    let last = last.unwrap_or(settings.start_date);
     let costed = cost_snapshot(db, &timezone, settings.start_date, last).await?;
     let costs = cost_input(db, &costed).await?;
     let (costed, costs, standard) = progress
@@ -192,7 +236,8 @@ async fn read(
         })
         .await?;
     let revisions = made_revisions(&longs);
-    problems.extend(missing_sources(&longs, &costs.names));
+    let uncovered = longs.iter().flat_map(|long| &long.uncovered);
+    problems.extend(missing_sources(uncovered, &costs.names));
     if let Err(errors) = &standard {
         problems.extend(revision_problem(db, errors, (settings.start_date, last)).await?);
     }
@@ -210,7 +255,18 @@ async fn read(
         return Err(error::plan_refused(day, error));
     }
 
-    let end = settings.end_date().unwrap_or(settings.start_date);
+    let mut facts = Vec::new();
+    if let Some(LatePlans { uncovered, refused }) = late {
+        let sources = missing_sources(&uncovered, &costs.names).map(|problem| problem.message);
+        let refused = refused.map(|(day, error)| error::plan_refused(day, error).to_string());
+        let reason = sources.or(refused).unwrap_or_default();
+        facts.push(fewer_days(settings.max_extra_days, &reason));
+    }
+    facts.extend(no_later_need(&longs, &settings));
+
+    let last = longs.iter().map(|long| long.snapshot.calc_horizon_date);
+    let last = last.max().unwrap_or(settings.start_date);
+    let end = settings.last_date().unwrap_or(settings.start_date);
     let end = end.checked_add_days(Days::new(margin.into()));
     let end = end.map_or(last, |end| end.max(last)).succ_opt();
     let end = end.ok_or_else(|| error::out_of_range("the last date of the simulation"))?;
@@ -226,7 +282,6 @@ async fn read(
     let pools = pools(db).await?;
     let lines = route_lines(db, &longs, &schedule).await?;
 
-    let settings = settings.clone();
     let complete = move |_: &Progress| -> Result<(StartData, Vec<ExtKey>), Error> {
         let ids: Vec<_> = schedule
             .resources
@@ -250,12 +305,9 @@ async fn read(
                 processing_days.insert(node, policy.gr_processing_days);
             }
             warnings.extend(long.warnings);
-            inputs.push(Arc::new(PlanningInputs::new(
-                long.snapshot,
-                &details,
-                long.horizons,
-                ids.clone(),
-            )?));
+            let mut own = PlanningInputs::new(long.snapshot, &details, long.horizons, ids.clone())?;
+            own.later_horizons = settings.max_extra_days > 0;
+            inputs.push(Arc::new(own));
         }
         let period = Period::new(&clock, &settings)?;
         let basis = CostBasis::new(&costed, &costs.unit_costs, &standard, &stations, period)?;
@@ -290,7 +342,7 @@ async fn read(
             },
             basis,
             owners,
-            warnings: warnings.into_iter().collect(),
+            warnings: facts.into_iter().chain(warnings).collect(),
         };
         // The run makes the same plan again. The user learns now what it leaves out.
         let charts = data.chart_plan()?;
@@ -333,48 +385,103 @@ async fn read_long(
         ));
     }
     let days = Arc::new(days);
+    let end_date = group.end_date;
     let mut options = group.settings.options(start_at);
     options.read_through = days.last().map(|(_, shown)| *shown);
     loop {
         let read = extract_on(db, &options).await?;
-        let covered = read.snapshot.calc_horizon_date;
         let shared = days.clone();
-        let (mut snapshot, horizons) = progress
-            .blocking(move |progress| {
-                // The last days need the longest range in most catalogs.
-                let probe = &shared[shared.len().saturating_sub(7)..];
-                let mut horizons = calculate(&read.snapshot, probe, progress);
-                if horizons
-                    .as_ref()
-                    .is_ok_and(|h| h.iter().all(|date| *date <= covered))
-                {
-                    horizons = calculate(&read.snapshot, &shared, progress);
-                }
-                (read, horizons)
-            })
-            .await?;
-        let horizons = horizons?;
-        let needed = horizons.iter().copied().max().unwrap_or(covered);
-        if needed > covered {
-            options.read_through = Some(needed);
-            continue;
+        let step = move |progress: &Progress| check_range(read, &shared, end_date, progress);
+        match progress.blocking(step).await?? {
+            Range::Covered(long) => return Ok(*long),
+            Range::TooShort(needed) => options.read_through = Some(needed),
         }
-        let warnings = std::mem::take(&mut snapshot.warnings);
-        let mut long = Long {
-            snapshot: snapshot.snapshot,
-            horizons: days.iter().map(|(day, _)| *day).zip(horizons).collect(),
-            warnings,
-            uncovered: BTreeMap::new(),
-            refused: None,
-        };
-        let days = days.clone();
-        return progress
-            .blocking(move |progress| {
-                check_plans(&mut long, &days, progress);
-                long
-            })
-            .await;
     }
+}
+
+enum Range {
+    Covered(Box<Long>),
+    /// The snapshot must cover this date.
+    TooShort(NaiveDate),
+}
+
+/// Calculates the horizons that the start needs and validates their plans.
+fn check_range(
+    read: Extracted,
+    days: &[(NaiveDate, NaiveDate)],
+    end_date: NaiveDate,
+    progress: &Progress,
+) -> Result<Range, SimError> {
+    let mut long = Long {
+        snapshot: read.snapshot,
+        horizons: BTreeMap::new(),
+        warnings: read.warnings,
+        uncovered: BTreeMap::new(),
+        refused: None,
+    };
+    let covered = long.snapshot.calc_horizon_date;
+    let needed = |horizons: &[NaiveDate]| {
+        let last = horizons.iter().copied().max();
+        last.filter(|date| *date > covered)
+    };
+    // The last days need the longest range in most catalogs.
+    let last = &days[days.len().saturating_sub(7)..];
+    if let Some(date) = needed(&calculate(&long.snapshot, last, progress)?) {
+        return Ok(Range::TooShort(date));
+    }
+    let some = days_at_start(&long.snapshot, days, end_date);
+    for part in [&some, days] {
+        let horizons = calculate(&long.snapshot, part, progress)?;
+        if let Some(date) = needed(&horizons) {
+            return Ok(Range::TooShort(date));
+        }
+        long.horizons = part.iter().map(|(day, _)| *day).zip(horizons).collect();
+        long.refused = None;
+        check_plans(&mut long, part, progress);
+        if !skips_a_refused_plan(&long, days) {
+            break;
+        }
+    }
+    Ok(Range::Covered(Box::new(long)))
+}
+
+/// Returns the planning days whose horizon the start needs.
+///
+/// These are the counted days and the first and the last extra day. A source that ends in
+/// the extra days adds its last day and the day after it. Between two such ends, a later
+/// day has all sources of an earlier one, so it never has an earlier horizon. The last
+/// day then shows that the snapshot covers all of them. The planner calculates the others
+/// only for a trial that uses them.
+fn days_at_start(
+    snapshot: &PlanningSnapshot,
+    days: &[(NaiveDate, NaiveDate)],
+    end_date: NaiveDate,
+) -> Vec<(NaiveDate, NaiveDate)> {
+    let counted = days.partition_point(|(day, _)| *day < end_date);
+    let mut places: BTreeSet<usize> = (0..=counted).chain(days.len().checked_sub(1)).collect();
+    for source in snapshot.sources.iter().filter(|source| source.active) {
+        if let Some(end) = source.expiration_date.filter(|end| *end >= end_date) {
+            let next = days.partition_point(|(day, _)| *day <= end);
+            places.extend([next.saturating_sub(1), next]);
+        }
+    }
+    let places = places.into_iter().filter_map(|place| days.get(place));
+    places.copied().collect()
+}
+
+/// Whether the plan before the first refused one was not checked.
+///
+/// A source that starts in the extra days can be wrong. The first plan with this source is
+/// then between two checked days.
+fn skips_a_refused_plan(long: &Long, days: &[(NaiveDate, NaiveDate)]) -> bool {
+    let refused = long.refused.iter().map(|(day, _)| *day);
+    let first = refused
+        .chain(long.uncovered.values().map(|(day, _)| *day))
+        .min();
+    let before = |first| days[..days.partition_point(|(day, _)| *day < first)].last();
+    first
+        .and_then(before)
+        .is_some_and(|(day, _)| !long.horizons.contains_key(day))
 }
 
 /// Validates the data with the dates of every plan, as each plan does.
@@ -425,6 +532,63 @@ fn check_plans(long: &mut Long, days: &[(NaiveDate, NaiveDate)], progress: &Prog
     }
     data.calc_horizon_date = through;
     long.uncovered = nearest_sources(data, uncovered);
+}
+
+/// Plans of the extra days that MRP refuses.
+struct LatePlans {
+    uncovered: BTreeMap<NodeKey, (NaiveDate, String)>,
+    refused: Option<(NaiveDate, PlanError)>,
+}
+
+/// Ends the extra days before the first plan that MRP refuses.
+///
+/// Only the plans of the counted days can prevent the run.
+fn shorten_extra_days(longs: &mut [Long], settings: &mut RunSettings) -> Option<LatePlans> {
+    let end_date = settings.end_date()?;
+    let mut late = LatePlans {
+        uncovered: BTreeMap::new(),
+        refused: None,
+    };
+    for long in longs {
+        let uncovered = &mut long.uncovered;
+        let rows = uncovered.extract_if(.., |_, (day, _)| *day >= end_date);
+        for (node, row) in rows {
+            let first = late.uncovered.entry(node).or_insert_with(|| row.clone());
+            *first = row.min(first.clone());
+        }
+        let refused = long.refused.take_if(|(day, _)| *day >= end_date);
+        let days = refused.into_iter().chain(late.refused.take());
+        late.refused = days.min_by_key(|(day, _)| *day);
+    }
+    let days = late.uncovered.values().map(|(day, _)| *day);
+    let first = days.chain(late.refused.iter().map(|(day, _)| *day)).min()?;
+    // The last extra day is the day before this plan.
+    let days = first.signed_duration_since(end_date).num_days();
+    let days = u32::try_from(days).unwrap_or(0);
+    settings.max_extra_days = settings.max_extra_days.min(days);
+    Some(late)
+}
+
+/// Warns if the extra days have no new work, because then the open lines ship too easily.
+///
+/// Without a sale in the counted days no trial needs extra days.
+fn no_later_need(longs: &[Long], settings: &RunSettings) -> Option<String> {
+    let (counted_from, end_date) = settings.counted_from().zip(settings.end_date())?;
+    // A need after this date is not read, because it changes no plan.
+    let read = longs.iter().map(|long| long.snapshot.calc_horizon_date);
+    let read = read.min()?;
+    let needs = longs.iter().flat_map(|long| &long.snapshot.demands);
+    let needs = needs.filter(|row| row.quantity > Decimal::ZERO);
+    let later = needs.clone().any(|row| row.need_date >= end_date);
+    let counted = needs.map(|row| row.need_date);
+    let counted = counted.filter(|date| (counted_from..end_date).contains(date));
+    let used = settings.max_extra_days > 0 && counted.count() > 0;
+    (used && !later).then(|| {
+        format!(
+            "No sale and no forecast is due from {end_date} through {read}. The factory gets no \
+             new work in the extra days, so open lines can ship earlier than with later sales."
+        )
+    })
 }
 
 /// Describes the last source before and the first one after a plan without a source.
@@ -544,9 +708,12 @@ async fn undated_purchases(
 /// Names the items that MRP plans, but without a valid source for one of the plans.
 ///
 /// Such a plan fails, also if nobody needs the item.
-fn missing_sources(longs: &[Long], names: &cost_core::Names) -> Option<DataProblem> {
+fn missing_sources<'a>(
+    uncovered: impl IntoIterator<Item = (&'a NodeKey, &'a (NaiveDate, String))>,
+    names: &cost_core::Names,
+) -> Option<DataProblem> {
     let mut found = BTreeMap::new();
-    for (node, plan) in longs.iter().flat_map(|long| &long.uncovered) {
+    for (node, plan) in uncovered {
         let first = found.entry(node).or_insert(plan);
         *first = plan.min(*first);
     }
@@ -751,7 +918,7 @@ fn made_revisions(longs: &[Long]) -> Vec<Uuid> {
     revisions.into_iter().collect()
 }
 
-/// Days after the run in which a transfer can arrive and leave processing.
+/// Days after the last extra day in which a transfer can arrive and leave processing.
 fn margin_days(snapshot: &PlanningSnapshot) -> u32 {
     let transit = snapshot
         .sources

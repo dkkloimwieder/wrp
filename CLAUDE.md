@@ -121,6 +121,9 @@ The repository separates planning, database access, and migrations.
   Add a new simulation setting to `sim-core/src/settings.rs`, to the field list in `wamn-sim/src/settings.rs` and to the OpenAPI example.
 - `crates/sim-core/src/charts.rs` records the values of days, sites, sales lines and items for charts, one value for each trial. Never store a statistic over trials there. Only the counted days change these values, also if the factory works on after them.
   `crates/wamn-sim/src/metric.rs` is the registry of the metrics. A new metric is one entry there. Do not add an endpoint for a chart. Rebuild `docs/openapi.json` after a change.
+- After the counted days, a trial of the simulation works on in extra days until each due line is shipped. `Ledger::close` ends the books at the last counted day.
+  Only the shipments of the due lines can use the extra days. A test in `sim-core/tests/extra_days.rs` compares all other values, so add each new value of a trial there.
+  Data that is wrong only in the extra days shortens them and gives a warning. It must not prevent the run.
 - `crates/wamn-sim/src/start.rs` reads and checks the start data of a simulation. `crates/sim-core/src/planner.rs` gives both planners the state of the simulated factory.
   Do not repeat a rule of `wamn-mrp` or `wamn-sched` there. Move such a rule to `mrp-core` or `sched-core`. The `row_23` and `row_24` tests compare both paths.
   `crates/wamn-sim/src/problems.rs` has the texts for data that prevents a run. Keep each message on one line, because the API shows only the first line of `error_message`.

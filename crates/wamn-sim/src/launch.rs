@@ -104,7 +104,7 @@ pub async fn start_run(pool: &PgPool, settings: SimulationSettings) -> Result<St
     })
 }
 
-// Valid settings have at most 182,500,000 replans. Admission refuses a larger number.
+// Valid settings have at most 200,800,000 replans. Admission refuses a larger number.
 fn new_run(settings: &CompleteSettings, document: Value) -> NewRun {
     let run = &settings.run;
     let policies = u32::try_from(run.policies.len()).unwrap_or(u32::MAX);

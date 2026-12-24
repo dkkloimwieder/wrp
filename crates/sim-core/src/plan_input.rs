@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Days, NaiveDate};
+use mrp_core::horizon::calculation_horizon;
 use mrp_core::schedule::{CalendarIndex, add_gr_days, working_days};
 use mrp_core::{
     DemandOccurrence, DemandRef, EnabledSupply, ExistingOrder, ExtKey, ItemSource, OpeningStock,
@@ -100,13 +101,21 @@ impl<'a> PlanInput<'a> {
         now: SchedTime,
         world: &World,
     ) -> Result<(), SimError> {
-        let horizon = self.inputs.horizons.get(&today);
-        let horizon = *horizon
-            .ok_or_else(|| error::invalid_start(format!("{today} has no calculation horizon")))?;
         let display = today.checked_add_days(Days::new(self.display_days));
+        let display = display.ok_or_else(|| error::outside_clock("the display horizon"))?;
+        let horizon = match self.inputs.horizons.get(&today) {
+            Some(date) => Some(*date),
+            None if self.inputs.later_horizons => {
+                let data = &self.inputs.snapshot;
+                let date = calculation_horizon(data, today, display)?;
+                Some(date).filter(|date| *date <= data.calc_horizon_date)
+            }
+            None => None,
+        };
+        let horizon = horizon
+            .ok_or_else(|| error::invalid_start(format!("{today} has no calculation horizon")))?;
         self.snapshot.snapshot_date = today;
-        self.snapshot.display_horizon_date =
-            display.ok_or_else(|| error::outside_clock("the display horizon"))?;
+        self.snapshot.display_horizon_date = display;
         self.snapshot.calc_horizon_date = horizon;
 
         let stock = world.stock().iter();

@@ -86,6 +86,7 @@ async fn the_report_of_stored_rows_equals_the_report_of_the_result(pool: PgPool)
         policies: policies.to_vec(),
         item_costs: vec![],
         charts: Charts::default(),
+        warnings: vec![],
     };
     let mut run = admit(&pool, &new_run()).await?;
     run.finish(&result, DONE).await?;

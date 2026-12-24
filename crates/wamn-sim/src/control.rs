@@ -38,7 +38,7 @@ pub struct NewRun {
     pub settings: Value,
     /// Number of policies multiplied by the number of trials.
     pub trials_total: u32,
-    /// Number of replans of all policies and trials.
+    /// Number of replans of all policies and trials, if each trial uses all extra days.
     pub replans_total: u32,
 }
 
@@ -67,7 +67,7 @@ enum End<'a> {
 pub struct Counters {
     /// Finished pairs of policy and trial.
     pub trials: u32,
-    /// Finished replans of all threads.
+    /// Finished replans of all threads, and those that a finished trial did not need.
     pub replans: u32,
 }
 

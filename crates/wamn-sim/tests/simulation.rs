@@ -170,22 +170,14 @@ async fn by_trial(
     Ok(values)
 }
 
-#[sqlx::test(migrations = "../../migrations")]
-async fn the_charts_of_a_real_run_agree_with_its_report(pool: PgPool) -> TestResult {
-    let f = Factory::new(&pool, "UTC").await?;
-    f.demand().await?;
-    let mut settings = two_policies();
-    settings.events = Some(events());
-    settings.stock_items = vec!["test-wire".into()];
-    let (run, warnings) = simulate(&pool, settings).await?;
-    assert_eq!(warnings, [] as [String; 0]);
-
+/// Compares every metric from the tables for charts with the values of the report.
+async fn charts_agree(pool: &PgPool, run: Uuid) -> TestResult {
     // The first date is before the run, so the filter leaves every day. But it
     // makes the read use the days and the lines, not the values of the report.
     let mut every_day = MetricFilters::default();
-    let report = by_trial(&pool, run, &every_day).await?;
+    let report = by_trial(pool, run, &every_day).await?;
     every_day.day.from = Some(day(-30));
-    let charts = by_trial(&pool, run, &every_day).await?;
+    let charts = by_trial(pool, run, &every_day).await?;
     assert_eq!(report.len(), charts.len());
     let mut present = 0;
     for (one, other) in report.iter().zip(&charts) {
@@ -201,10 +193,39 @@ async fn the_charts_of_a_real_run_agree_with_its_report(pool: PgPool) -> TestRes
         }
     }
     assert!(present > 40, "{present}");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_charts_of_a_real_run_agree_with_its_report(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let mut settings = two_policies();
+    settings.events = Some(events());
+    settings.stock_items = vec!["test-wire".into()];
+    let (run, warnings) = simulate(&pool, settings.clone()).await?;
+    assert_eq!(warnings, [] as [String; 0]);
+    charts_agree(&pool, run).await?;
+
+    // Some lines ship in the extra days, with their real days late.
+    settings.days = 12;
+    settings.max_extra_days = 40;
+    let (extra, _) = simulate(&pool, settings).await?;
+    charts_agree(&pool, extra).await?;
+    let late: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sim_line_result, unnest(days_late) d
+         WHERE sim_run_id = $1 AND need_date + d >= date '2026-01-20'",
+    )
+    .bind(extra)
+    .fetch_one(&pool)
+    .await?;
+    assert!(late > 0);
 
     let items: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT number FROM sim_item_stock JOIN item ON item.id = item_id ORDER BY 1",
+        "SELECT DISTINCT number FROM sim_item_stock JOIN item ON item.id = item_id
+         WHERE sim_run_id = $1 ORDER BY 1",
     )
+    .bind(run)
     .fetch_all(&pool)
     .await?;
     // The five items with sales, and the one from the settings.

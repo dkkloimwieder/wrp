@@ -14,7 +14,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use chrono::NaiveDate;
 
 use crate::charts::{ChartPlan, Charts};
-use crate::engine::{RandomEvents, TrialPlan, simulate};
+use crate::engine::{EarlyEnd, RandomEvents, TrialPlan, simulate};
 use crate::input::StartData;
 use crate::ledger::{ItemSums, Ledger, TrialResult};
 use crate::planner::{PlanWatch, PolicyPlanner, Stage};
@@ -45,6 +45,12 @@ pub trait RunWatch: Sync {
     /// Sees the begin of each step of a replan.
     #[expect(unused_variables, reason = "the names explain the empty default")]
     fn stage(&self, trial: TrialId, date: NaiveDate, stage: Stage<'_>) {}
+
+    /// Sees how many plans a trial left out, because it did not need or reach all extra days.
+    ///
+    /// The call comes directly before the end of the trial.
+    #[expect(unused_variables, reason = "the names explain the empty default")]
+    fn plans_left_out(&self, trial: TrialId, plans: u32) {}
 
     /// Sees the end of a trial.
     #[expect(unused_variables, reason = "the names explain the empty default")]
@@ -125,9 +131,36 @@ struct Results {
     waiting: BTreeMap<usize, ItemSums>,
     // Has a place for each trial from the start.
     charts: Charts,
+    // Number of trials with an early end, and the earliest one.
+    ended_early: usize,
+    earliest: Option<(usize, EarlyEnd)>,
 }
 
 impl Results {
+    fn add_early_end(&mut self, trial: usize, end: EarlyEnd) {
+        self.ended_early += 1;
+        let ends = self.earliest.take().into_iter().chain([(trial, end)]);
+        self.earliest = ends.min_by_key(|(trial, end)| (end.date, *trial));
+    }
+
+    fn early_end_warning(&self, policy: &str) -> Option<String> {
+        let (trial, EarlyEnd { date, reason }) = self.earliest.as_ref()?;
+        // A backtrace can follow in the next lines.
+        let reason = reason.to_string();
+        let reason = reason.lines().next().unwrap_or_default();
+        let place = match self.values.len() {
+            1 => "the extra days end".to_owned(),
+            all => format!(
+                "the extra days end early in {} of {all} trials. In trial {} they end",
+                self.ended_early,
+                trial + 1
+            ),
+        };
+        Some(format!(
+            "Policy {policy}: {place} before {date}, because {reason}."
+        ))
+    }
+
     fn add(&mut self, trial: usize, result: TrialResult) -> Result<(), SimError> {
         self.charts.record(trial, result.charts);
         self.values.insert(trial, result.values);
@@ -197,12 +230,23 @@ impl Run<'_> {
                 pair,
                 id,
                 date: Cell::new(None),
+                plans: Cell::new(0),
             };
             // The panic of a scoped thread loses its text, so catch it here. The
             // run then fails, and nobody reads what the trial left behind.
             let result = catch_unwind(AssertUnwindSafe(|| {
-                let result = run_trial(self.data, self.charts, id, &watch)?;
-                lock(&self.policies[id.policy]).add(trial, result)?;
+                let (result, end) = run_trial(self.data, self.charts, id, &watch)?;
+                let mut results = lock(&self.policies[id.policy]);
+                results.add(trial, result)?;
+                if let Some(end) = end {
+                    results.add_early_end(trial, end);
+                }
+                drop(results);
+                let settings = &self.data.settings;
+                let dates = settings.replan_dates(&settings.policies[id.policy]);
+                let left_out = dates.count().saturating_sub(watch.plans.get());
+                let left_out = u32::try_from(left_out).unwrap_or(u32::MAX);
+                watch.outer.plans_left_out(id, left_out);
                 watch.outer.trial_done(id);
                 Ok(())
             }));
@@ -245,9 +289,13 @@ impl Run<'_> {
             policies: Vec::with_capacity(self.policies.len()),
             item_costs: Vec::new(),
             charts: Charts::default(),
+            warnings: Vec::new(),
         };
         for ((policy, results), number) in settings.policies.iter().zip(self.policies).zip(1..) {
             let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+            result
+                .warnings
+                .extend(results.early_end_warning(&policy.name));
             result.policies.push(PolicyTrials {
                 name: policy.name.clone(),
                 trials: results.values.into_values().collect(),
@@ -274,6 +322,8 @@ struct PairWatch<'a, W> {
     pair: usize,
     id: TrialId,
     date: Cell<Option<NaiveDate>>,
+    // Finished plans.
+    plans: Cell<usize>,
 }
 
 impl<W: RunWatch> PlanWatch for &PairWatch<'_, W> {
@@ -283,6 +333,9 @@ impl<W: RunWatch> PlanWatch for &PairWatch<'_, W> {
 
     fn stage(&self, date: NaiveDate, stage: Stage<'_>) {
         self.date.set(Some(date));
+        if matches!(stage, Stage::Factory(_)) {
+            self.plans.set(self.plans.get() + 1);
+        }
         self.outer.stage(self.id, date, stage);
     }
 }
@@ -292,7 +345,7 @@ fn run_trial(
     charts: &ChartPlan,
     id: TrialId,
     watch: &PairWatch<'_, impl RunWatch>,
-) -> Result<TrialResult, SimError> {
+) -> Result<(TrialResult, Option<EarlyEnd>), SimError> {
     let settings = &data.settings;
     let policy = &settings.policies[id.policy];
     let inputs = &data.policies[id.policy];
@@ -308,14 +361,20 @@ fn run_trial(
     let events = events
         .map(|events| RandomEvents::new(trial, events))
         .transpose()?;
-    let end_date = settings.end_date();
+    let outside = || error::outside_clock("the end of the run");
     let plan = TrialPlan {
         scope: policy.material_scope,
         replan_dates: &dates,
-        end_date: end_date.ok_or_else(|| error::outside_clock("the end of the run"))?,
+        counted_from: settings.counted_from().ok_or_else(outside)?,
+        end_date: settings.end_date().ok_or_else(outside)?,
+        last_date: settings.last_date().ok_or_else(outside)?,
         events: events.as_ref(),
     };
     let factory = data.factory.factory();
-    let world = simulate(&factory, &plan, world, &mut planner, &mut ledger)?;
-    ledger.finish(&world, &data.factory.clock)
+    let ended = simulate(&factory, &plan, world, &mut planner, &mut ledger)?;
+    if let Some(end) = &ended.ended_early {
+        ledger.end_early(end.date);
+    }
+    let result = ledger.finish(&ended.world, &data.factory.clock)?;
+    Ok((result, ended.ended_early))
 }

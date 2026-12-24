@@ -149,7 +149,7 @@ pub enum LineResult {
         /// Calendar days late of the latest release, zero if the line was on time.
         days_late: u16,
     },
-    /// At least one counted release was not shipped at the end of the run.
+    /// At least one counted release was not shipped at the end of the last extra day.
     NotShipped {
         /// Calendar days from the need date to the last counted day, the most of these releases.
         open_days: u16,

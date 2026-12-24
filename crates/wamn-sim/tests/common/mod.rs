@@ -57,6 +57,7 @@ pub fn trial(keys: Keys, missed: u32) -> TrialValues {
         average_days_late: (missed > 1).then(|| millionths(2_500_000)),
         max_days_late: (missed > 1).then_some(4),
         average_age_not_shipped: Some(millionths(7_250_000)),
+        extra_days: Some(0),
         purchased_value_avg: millionths(1_000_001),
         purchased_value_max: millionths(1_000_002),
         assembly_value_avg: millionths(1_000_003),
@@ -117,6 +118,7 @@ pub fn result(keys: Keys) -> SimulationResult {
         policies: vec![policy("base", [10, 1]), policy("combine 30", [5, 1])],
         item_costs: vec![cost(1, 4), cost(2, 0)],
         charts: Charts::default(),
+        warnings: vec![],
     }
 }
 

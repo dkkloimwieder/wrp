@@ -58,7 +58,7 @@ fn null_and_an_omitted_value_mean_the_default() {
     let omitted = parse_settings(&small()).unwrap();
     let explicit = json!({
         "note": null, "start_date": "2026-01-05", "warm_up_days": null, "days": 10,
-        "trials": null, "seed": null, "threads": null, "events": null,
+        "max_extra_days": null, "trials": null, "seed": null, "threads": null, "events": null,
         "policies": [{
             "name": "base", "replan_days": null, "display_horizon_days": null,
             "combine_days": null, "plan_capacity": null, "capacity_limit_pct": null,
@@ -69,6 +69,7 @@ fn null_and_an_omitted_value_mean_the_default() {
     assert_eq!(parse_settings(&explicit).unwrap(), omitted);
     let run = omitted.run;
     assert_eq!((run.warm_up_days, run.trials, run.seed), (0, 1, 0));
+    assert_eq!(run.max_extra_days, 180);
     assert_eq!(run.policies[0].display_horizon_days, 180);
     let events = json!({"late_purchases": null});
     let mut document = small();
@@ -121,6 +122,7 @@ fn wrong_types_and_wrong_values_are_reported_together() {
         "note": 5,
         "start_date": "05.01.2026",
         "days": 0,
+        "max_extra_days": -1,
         "trials": 1.5,
         "seed": -1,
         "colour": "red",
@@ -146,6 +148,7 @@ fn wrong_types_and_wrong_values_are_reported_together() {
             "note must be text",
             "start_date must be a date such as 2026-01-05",
             "days must be at least 1",
+            "max_extra_days must be at least 0",
             "trials must be a whole number",
             "seed must be at least 0",
             "policies[0].replan_days must be at least 1",

@@ -33,7 +33,8 @@ Contents
 | Lot | A planned order. The next replan can change it. |
 | Warm-up | The first days of the run. The factory runs, but the results do not count. |
 | Counted days | The days after the warm-up |
-| T | The end of the run, the midnight after the last counted day |
+| T | The end of the counted days, the midnight after the last one |
+| Extra days | The days after T in which a trial waits for its open lines |
 
 - `mrp-core` plans and `sched-core` schedules. The simulation calls both without a change of their decisions.
 - `cost-core` calculates the standard cost. It has no database.
@@ -56,6 +57,7 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 | `start_date` | date as YYYY-MM-DD, year 0001 to 9999 | required |
 | `warm_up_days` | from 0. Together with `days` at most 3650. | 0 |
 | `days` | from 1 | required |
+| `max_extra_days` | 0 to 366. 0 ends each trial at T. | 180 |
 | `trials` | 1 to 1000 | 1 |
 | `seed` | 0 to 9007199254740991 | 0 |
 | `threads` | from 1 to the number of processors | number of processors |
@@ -77,6 +79,7 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 | `priority_policy` | `due_date`, `priority_due_date`, `critical_ratio` | `due_date` |
 | `forecast_scenario` | text | `baseline` |
 
+- `max_extra_days` is one value for all policies. It is not part of the 3650 days. The highest value is one complete year, so each yearly closure is in it. A line that is still open after a year waits for something that does not come.
 - A limit on a work center wins over `capacity_limit_pct` of the policy.
 - The first policy is the base of the comparison.
 - Each number in `stock_items` must be the number of an item.
@@ -90,7 +93,13 @@ If the list has more than 50 policies, the answer covers only the first 51 of th
 The start is local midnight of `start_date` in the planning time zone.
 `wamn-sim` reads everything in one `REPEATABLE READ READ ONLY` transaction.
 It extracts one planning snapshot for each group of policies with the same planning settings. It also extracts calendars, stations and routes.
-The range covers the calculation horizon of the last replan.
+The range covers the calculation horizon of the last possible replan, extra days included. The standard costs belong only to the range of the counted replans.
+
+Data that is wrong only for the extra days does not prevent a run. The run then has a warning with the reason, and:
+
+- If MRP refuses the plan of an extra day, the extra days of all policies end before this day. For example, the last source of an item can end before it.
+- If the longer range itself is not possible, the run has no extra days. For example, a make source can get a second BOM revision after the counted range.
+- If an error appears only when a trial reaches an extra day, the extra days of this trial end before this day. For example, all stations of an operation can close. Section 10 has the rules.
 
 The simulation accepts stock, open purchases, open sales, forecasts and the catalog.
 If the database has one of these rows, the run does not start. The message gives the number of rows.
@@ -333,13 +342,41 @@ A job starts 20 units and gives 18. It uses 41 P, 0.55 h of setup and 1.1 h of r
 - Sales lines with a need date in the counted days count. For a line with releases, only the releases with a need date in the counted days decide.
 - On time: the full quantity shipped by the end of the need date. A shipment exactly at midnight belongs to the day before.
 - The lines on time, shipped late and not shipped add up to the due lines. Missed lines are the due lines without the lines on time.
-- The days late of a line are those of its latest release. The age of an open line is counted from its need date to the last day of the run.
+- The days late of a line are those of its latest release. The age of an open line is counted from its need date to the last extra day of the trial.
 - Jobs that end after the warm-up and at T at the latest count. The complete cost of such a job counts, but only its hours in the counted days.
 - Purchases and transfers that arrive from the end of the warm-up on and before T count.
 - An average of a value is weighted by time. The highest value is taken between two seconds with events.
 - Stock, transit and processing are at standard cost. Work in progress is parts at standard cost plus hours * rates.
 - An item that any make source uses is an assembly. This includes an item that is also sold. A purchased item stays a purchased item. All others are finished items. A transfer follows the item to its origin.
 - Load of a work center = (setup hours + run hours) / open hours. Stop hours are not load.
+
+### Extra days
+
+A trial does not stop at T if a due line is still open. The factory works on with the same replans, events and later sales, so its load does not end suddenly.
+The trial ends as soon as each due line is shipped. It ends after `max_extra_days` at the latest. A line that is open then counts as not shipped. It shows a real fault or a real overload.
+
+The books of the simulation close at T. Nothing after T can change them.
+
+| Value | Days that it uses |
+| --- | --- |
+| Lines due | Need date in the counted days |
+| Lines on time, missed lines | Counted days and the second T. The first plan after the counted days can give a line its units at T, and T belongs to the day before. |
+| Lines late, average and highest days late | Counted days and extra days |
+| Lines not shipped and their age | Until the last extra day of the trial |
+| Extra days of the trial | From T to the shipment of the last due line. If a line stays open, all of them, or those before an error |
+| Average and highest stock, work in progress, transit and processing | Counted days |
+| Setup, run and stop hours, open hours and load of the work centers | Counted days. An operation that runs at T gives only its hours before T. |
+| Output, job cost, the five differences, source difference of received units, losses | Jobs and receipts of the counted days. A job that ends after T does not count. |
+| Item costs | The same jobs and receipts |
+| Comparison with the first policy | The days of its three values: missed lines, average stock and setup hours |
+
+A run with more extra days therefore changes no other value. A plan of a counted day is also the same, because each plan covers its own horizon.
+
+- `sim_result.extra_days` has the number for each trial. It is null for a run from before the extra days. Such a run stopped at T.
+- The report has the mean and the highest number of extra days for each policy. It has the same two numbers for the lines that stayed open.
+- A run with open lines after the last extra day gets one warning for each such policy.
+- An error in the extra days ends them before its day, but only for its trial. The values of the counted days stay. The run has one warning for each such policy, with the number of trials and the first error.
+- If no sale and no forecast is due from T to the end of the last horizon, the factory gets no new work in the extra days. Open lines then ship earlier than with later sales, and the run has a warning.
 
 ### Values for charts
 
@@ -352,7 +389,8 @@ So a reader can calculate a percentile of a day, a week, an item or a customer. 
   The last day has the lines that are still open at T.
 - A day of a site has the average stock value of the site and four sums. These are the output and the cost of the completed jobs, their cost difference from the scrap, and the shipped goods at standard cost.
   A job counts completely at its site on the day of its end. An end exactly at midnight belongs to the day before. A shipment has the date of its time, so a shipment at midnight belongs to the new day. The midnight after the last counted day does not count. The costs of all sites and days together are the costs of the run.
-- The result of a shipped line is its days late. Zero means on time. The result of an open line is its days past the need date at T.
+- All values of days, sites and items end at T. Only the result of a sales line also uses its shipment in the extra days.
+- The result of a shipped line is its days late. Zero means on time. The result of an open line is its days past the need date on the last extra day.
   The line also has the standard cost of one unit. An item without a source at the site has none, and the run then has a warning that names the lines.
 - A week starts on Monday. The stock of an item in a week is the average of the usable units in all pools over the counted seconds. The run also counts the seconds without a usable unit.
 - An item has a stock history at all its sites or at none. First come the items of `stock_items`. The items with counted sales follow, the highest value at standard cost first.
@@ -393,7 +431,7 @@ Example: 95 lines on time and 5 late is better than 90 on time and 10 not shippe
 
 | Table | Rows |
 | --- | --- |
-| `sim_run` | One for each run: settings, state, counters, last sign of life, request to cancel, error message, warnings about the start data |
+| `sim_run` | One for each run: settings, state, counters, last sign of life, request to cancel, error message, warnings |
 | `sim_result` | One for each policy, condition and trial |
 | `sim_item_cost` | One for each policy, item and site over all trials: units, standard cost, run cost for one unit and the six differences |
 | `sim_daily` | One for each policy and counted day: length of the day, average values and open late lines. Each value is an array of the trials |
@@ -412,6 +450,10 @@ All result tables are empty until the run is completed. Then nobody can change t
 - One simulation runs in a database at a time. Its database session holds the advisory lock `WAMN-SIM` from the start to the end.
   A second start gets an error with the ID of the running run. The API answers HTTP 409.
 - The same session writes the counters and the time about every two seconds. If this fails, the run stops and stores nothing.
+- The number of extra days is not known before the end of a trial. So `replans_total` has the replans of all extra days, and it never changes.
+  If a trial ends earlier, `replans_done` also gets the replans that this trial did not need.
+  The quotient of both never falls, and it reaches 1 only with the last trial. It jumps at the end of a trial. An estimate of the remaining time from this quotient is too high until the first trials end.
+- A cancel also works in the extra days.
 - The session stores all results and the state `completed` in one transaction. A failed run has no results.
 - If the program stops, the run stays `running` without its lock. The next start marks it as `failed`. Each start of the API service does the same.
 - If only the session ends, the program marks the run as `failed` itself. The API service writes the reason of each background run with an error to its log.
@@ -449,6 +491,7 @@ Ctrl-C during `run` cancels the run. After a cancel, also from another process, 
 - With `replan_days` above 1, a sale cannot take units that the plan assigned to a forecast before the next replan.
 - Unfinished work at T has no labor for its running operation yet.
 - The stock history covers items with sales and up to 100 chosen items, not all items.
+- In the extra days, sales that a user enters later are missing. The order book of a real factory is thinner far in the future, so its open lines can ship earlier than in reality.
 - A warm-up that is shorter than the longest chain of lead times gives results that depend on the start.
 
 ## 13. Decisions
@@ -463,7 +506,7 @@ The order of the owner did not settle these points.
 4. The planner runs at the later of two midnights. Sales ship from the first one.
 5. Jobs, purchases and transfers share one sequence of numbers, so ties follow the order of creation.
 6. A sales line without a date gets the start date as its need date.
-7. An error of a planner fails the whole run. The message names the policy, the trial and the date.
+7. An error of a planner in the counted days fails the whole run. The message names the policy, the trial and the date. Decision 50 has the rule for the extra days.
 
 ### Factory
 
@@ -472,7 +515,7 @@ The order of the owner did not settle these points.
 10. A late transfer keeps its local arrival time. If the destination is closed on that date, the goods arrive at the start of the next working day.
 11. A late purchase arrives at the cutoff of its new date, also on a closed day.
 12. An order of zero transit days or zero lead time shows its real date at once, because its promised date is already over.
-13. If a delay goes past the calendars of the run, the goods arrive after the run. This is not an error.
+13. If a delay goes past the calendars of the run, the goods arrive after the run and its extra days. This is not an error.
 
 ### Events
 
@@ -501,11 +544,11 @@ The order of the owner did not settle these points.
 ### Start data and calculation
 
 29. A part of an open job keeps the need date of the plan that made the job. A new schedule never moves it, as after a conversion.
-30. Work that fits no shift until the end of the calendars is an error of the run. The message names the order and the operation.
-31. The calendars cover the last horizon. After T they also cover the longest transit time, seven days for each day of goods processing and 366 days, but at most 3660 days.
+30. Work that fits no shift until the end of the calendars is an error of the planner. The message names the order and the operation.
+31. The calendars cover the last horizon. After the last possible extra day they also cover the longest transit time, seven days for each day of goods processing and 366 days, but at most 3660 days.
 32. The start data has one text for each problem. A source without a single BOM revision is also a fault of `cost-core`, but only the text with the known revisions appears.
 33. The warnings have their own column. They are not settings, and a new start must accept the stored settings.
-34. An item without a valid source for one plan ends the run before the first trial, even without demand. MRP refuses such a plan, so the run cannot complete.
+34. An item without a valid source for one plan of the counted days ends the run before the first trial, even without demand. MRP refuses such a plan, so the run cannot complete.
 35. A source has no business number. Messages name its item, its site and its vendor, BOM or origin site.
 
 ### Cancel and delete
@@ -523,3 +566,14 @@ The order of the owner did not settle these points.
 43. The run ends at the first midnight after the last counted day, also if the clock shows midnight twice on that date. If the start date has two midnights, the run starts at the second one, and the counted time does too.
 44. A read of metrics needs a completed run. An empty chart looks like a result.
 45. A stored request to cancel cannot disappear or change, because it decides the end of the run.
+
+### Extra days
+
+46. The start of a run gives all policies the same extra days, also if only one policy cannot plan a day. Otherwise the policies have different chances to ship a line.
+47. The start of a run calculates the horizons of the counted days and of the first and the last extra day. The planner calculates the others only in a trial that uses them. If a source ends in the extra days, the start adds its last day and the day after it. A source that starts in the extra days can be wrong. Only then the start calculates all days, to find the first plan with this source.
+48. The goods have no value in the extra days, because no value of the report needs it. So an item without a standard cost for these days is not a fault.
+49. A shipment exactly at T needs no extra day.
+50. An error in the extra days ends only this trial, because its counted values are complete. Another trial or policy can have more extra days, so the run has a warning. The missed lines of the comparison do not change, because a line that ships after T is late.
+    A cancel and a program error still end the run.
+51. A run with `max_extra_days` 0 has no warning about open lines, because the user asked for a stop at T.
+52. The end date of a run in the settings and in the API stays the first date after the counted days.

@@ -260,13 +260,17 @@ async fn nobody_can_change_a_finished_run(pool: PgPool) -> TestResult {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_run_that_ends_with_its_counted_days_has_no_extra_days(pool: PgPool) -> TestResult {
+async fn extra_days_are_a_number_or_absent(pool: PgPool) -> TestResult {
+    let mut result = result(keys(&pool).await?);
+    // The other trials have 0, as a run that ends with its counted days.
+    result.policies[1].trials[0].extra_days = None;
     let mut run = admit(&pool, &new_run()).await?;
-    run.finish(&result(keys(&pool).await?), DONE).await?;
-    let days: Vec<Option<i32>> = sqlx::query_scalar("SELECT extra_days FROM sim_result")
-        .fetch_all(&pool)
-        .await?;
-    assert_eq!(days, [None; 4]);
+    run.finish(&result, DONE).await?;
+    let days: Vec<Option<i32>> =
+        sqlx::query_scalar("SELECT extra_days FROM sim_result ORDER BY policy_number, trial")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(days, [Some(0), Some(0), None, Some(0)]);
     sqlx::raw_sql("ALTER TABLE sim_result DISABLE TRIGGER USER")
         .execute(&pool)
         .await?;

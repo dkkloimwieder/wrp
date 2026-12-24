@@ -12,7 +12,7 @@ use sqlx::postgres::{PgDatabaseError, PgSeverity};
 use uuid::Uuid;
 
 use crate::metric::{MetricFault, status_text};
-use crate::{DataProblem, MAX_DELETED_RUNS, RunStatus};
+use crate::{DataProblem, DataProblemCode, MAX_DELETED_RUNS, RunStatus};
 
 /// An operation failure with a capture-site backtrace.
 #[derive(Debug)]
@@ -250,6 +250,25 @@ impl Error {
         matches!(self.error_type, ErrorType::TimezoneChanged(..))
     }
 
+    /// Returns whether the start data can be free of this error in a shorter range.
+    ///
+    /// The database reads nothing more after its own error. All data problems but the
+    /// closed work centers belong to the counted days in each range.
+    pub(crate) fn can_need_a_shorter_range(&self) -> bool {
+        match &self.error_type {
+            ErrorType::Planning(error) => !error.is_database(),
+            ErrorType::Scheduling(error) => !error.is_database(),
+            ErrorType::UnsupportedData(problems) => {
+                let mut codes = problems.iter().map(|problem| problem.code);
+                codes.all(|code| code == DataProblemCode::ClosedWorkCenters)
+            }
+            ErrorType::PlanRefused(..) | ErrorType::Simulation(_) | ErrorType::OutOfRange(_) => {
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Returns whether MRP cannot use the catalog.
     pub fn is_planning(&self) -> bool {
         match &self.error_type {
@@ -414,5 +433,37 @@ impl std::error::Error for Error {
             ErrorType::Simulation(source) => Some(source.as_ref()),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, unsupported_data};
+    use crate::{DataProblem, DataProblemCode};
+
+    #[test]
+    fn only_a_reason_in_the_extra_days_needs_another_read() {
+        let again = |codes: &[DataProblemCode]| {
+            let problems = codes.iter().map(|code| DataProblem {
+                code: *code,
+                count: 1,
+                message: String::new(),
+            });
+            unsupported_data(problems.collect()).can_need_a_shorter_range()
+        };
+        // A work center can belong only to a source that starts in the extra days.
+        assert!(again(&[DataProblemCode::ClosedWorkCenters]));
+        assert!(!again(&[DataProblemCode::Cost]));
+        assert!(!again(&[
+            DataProblemCode::ClosedWorkCenters,
+            DataProblemCode::Cost
+        ]));
+        let database = || sqlx::Error::RowNotFound;
+        let errors: [Error; 3] = [
+            database().into(),
+            wamn_mrp::Error::from(database()).into(),
+            wamn_sched::Error::from(database()).into(),
+        ];
+        assert!(errors.iter().all(|error| !error.can_need_a_shorter_range()));
     }
 }

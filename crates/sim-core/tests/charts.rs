@@ -120,8 +120,13 @@ fn check_days(days: &[&DayRow], trial: usize, values: &TrialValues) {
             day.purchased_value[trial] + day.assembly_value[trial] + day.finished_value[trial];
         assert_close(groups, day.stock_value[trial], limit + limit, "groups");
     }
+    // A line that is open at the end of the last counted day can ship in the extra days.
     let last = days.last().unwrap().open_late_lines[trial];
-    assert_eq!(last, values.lines_not_shipped);
+    if values.extra_days == Some(0) {
+        assert_eq!(last, values.lines_not_shipped);
+    } else {
+        assert!(last >= values.lines_not_shipped);
+    }
 }
 
 /// The sites explain the stock of each day and the costs of the completed jobs.
@@ -327,6 +332,46 @@ fn the_shipped_value_of_a_day_has_the_shipments_with_its_date() {
         assert_close(total, lines + early - late, decimal("0.00001"), "total");
     }
     assert!(before > 0 && at_midnight > 0, "{before} {at_midnight}");
+}
+
+#[test]
+fn extra_days_change_only_the_results_of_the_lines() {
+    let mut late = 0;
+    for seed in 0..12 {
+        let mut data = start(&plant(seed).0);
+        let without = checked(&data);
+        data.settings.max_extra_days = 20;
+        let plant = plant(seed).0;
+        let mut data = plant.start(data.settings.clone(), plant.costs(&data.settings));
+        let with = checked(&data);
+        check(&with);
+        data.settings.threads = Some(1);
+        assert_eq!(checked(&data), with, "plant {seed}");
+        // No day, site or stock value sees a shipment after the counted days.
+        assert_eq!(with.charts.days, without.charts.days, "plant {seed}");
+        assert_eq!(with.charts.site_days, without.charts.site_days);
+        assert_eq!(with.charts.item_stock, without.charts.item_stock);
+
+        assert_eq!(with.charts.lines.len(), without.charts.lines.len());
+        for (after, before) in with.charts.lines.iter().zip(&without.charts.lines) {
+            assert_eq!(after.sales_order_line_id, before.sales_order_line_id);
+            for pair in after.results.iter().zip(&before.results) {
+                match pair {
+                    (LineResult::Shipped { days_late }, LineResult::NotShipped { open_days }) => {
+                        // The real date is after the counted days, or the midnight after them.
+                        assert!(days_late >= open_days);
+                        late += u32::from(days_late > open_days);
+                    }
+                    (
+                        LineResult::NotShipped { open_days: after },
+                        LineResult::NotShipped { open_days: before },
+                    ) => assert_eq!(*after, before + 20),
+                    (after, before) => assert_eq!(after, before),
+                }
+            }
+        }
+    }
+    assert!(late > 20, "{late} lines shipped in the extra days");
 }
 
 /// Moves the first midnight of a date one hour back, as if its clock showed midnight twice.

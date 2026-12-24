@@ -211,6 +211,7 @@ pub async fn store(pool: &PgPool, with_charts: bool) -> TestResult<ChartRun> {
         trials: (first..first + 5).map(trial).collect(),
     };
     let result = SimulationResult {
+        warnings: Vec::new(),
         policies: vec![policy("base", 1), policy("combine 30", 11)],
         item_costs: Vec::new(),
         charts: if with_charts {

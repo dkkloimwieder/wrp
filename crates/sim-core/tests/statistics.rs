@@ -28,6 +28,7 @@ fn assert_valid(values: &TrialValues) {
         }],
         item_costs: Vec::new(),
         charts: Charts::default(),
+        warnings: Vec::new(),
     };
     assert_eq!(validate(&result).map_err(|e| e.to_string()), Ok(()));
 }

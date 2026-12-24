@@ -183,7 +183,7 @@ pub enum LateClass {
     UpTo30,
     /// More than 30 days late.
     Over30,
-    /// Not shipped at the end of the run.
+    /// Not shipped at the end of the last extra day.
     NotShipped,
 }
 
@@ -872,7 +872,7 @@ pub const METRICS: &[Metric] = &[
         LOWER,
         |v| Some(v.lines_not_shipped.into()),
         |t| Some((t.due - t.on_time - t.late).into()),
-        "Sales lines that did not ship before the end of the run.",
+        "Sales lines that did not ship before the end of the last extra day.",
     ),
     lines(
         "missed_lines",
@@ -901,7 +901,7 @@ pub const METRICS: &[Metric] = &[
         "Days past the need date",
         None,
         |t| ratio(t.past_days, t.due),
-        "Average over all lines. A line on time has 0 days. A line that did not ship has the days until the end of the run.",
+        "Average over all lines. A line on time has 0 days. A line that did not ship has the days until the end of the last extra day.",
     ),
     hours(
         "setup_hours",

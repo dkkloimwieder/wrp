@@ -23,7 +23,7 @@ use crate::{SimError, error};
 /// Data of the factory that every policy shares.
 #[derive(Debug, Clone)]
 pub struct FactoryData {
-    /// Dates of the run, past the horizon of the last plan.
+    /// Dates of the run and its extra days, past the horizon of the last plan.
     pub clock: SimClock,
     /// Calendars, stations and routes in seconds of the run.
     pub schedule: StaticSchedule,
@@ -65,6 +65,11 @@ pub struct PlanningInputs {
     pub undated: BTreeSet<DemandRef>,
     /// Calculation horizon of each planning day.
     pub horizons: BTreeMap<NaiveDate, NaiveDate>,
+    /// Whether the planner calculates the horizon of a day without an entry.
+    ///
+    /// So a run that needs no extra days does not wait for their horizons. The snapshot
+    /// must cover all of them.
+    pub later_horizons: bool,
     /// Calendar of each vendor that has one.
     pub vendor_calendars: BTreeMap<ExtKey, ExtKey>,
     /// Stock, purchases, sales and stations of the factory on the start date.
@@ -190,6 +195,7 @@ impl PlanningInputs {
             forecasts,
             undated: details.undated.clone(),
             horizons,
+            later_horizons: false,
             vendor_calendars,
             opening,
         })

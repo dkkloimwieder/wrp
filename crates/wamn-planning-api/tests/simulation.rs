@@ -92,7 +92,8 @@ async fn row_45_one_of_two_starts_runs_and_the_other_gets_409(pool: PgPool) -> T
     assert_eq!(run["status"], "running");
     assert_eq!(run["policies"][0]["settings"]["combine_days"], 7);
     assert_eq!(run["policies"][1]["settings"]["combine_days"], "item");
-    assert_eq!(run["replans_total"], 4);
+    // Three days and 180 possible extra days: 183 daily plans and 27 weekly ones.
+    assert_eq!(run["replans_total"], 210);
 
     barrier.close().await?;
     wait_for_end(&pool, id.parse()?).await?;
@@ -308,14 +309,23 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
         json!([
             {"number": 1, "name": "base", "changes": {},
              "settings": {"combine_days": 7, "capacity_limit_pct": "90"},
-             "values": null, "work_centers": null, "compared_with_first": null},
+             "values": null, "work_centers": null, "extra_days": null,
+             "compared_with_first": null},
             {"number": 2, "name": "combine 30", "changes": {"combine_days": 30},
              "settings": {"combine_days": 30, "capacity_limit_pct": "90"},
-             "values": null, "work_centers": null, "compared_with_first": null}
+             "values": null, "work_centers": null, "extra_days": null,
+             "compared_with_first": null}
         ])
     );
 
-    run.finish(&result(keys), done).await?;
+    // Each trial has one open line. The first trial used 20 extra days. The second policy
+    // has the values of a run from before the extra days.
+    let mut found = result(keys);
+    found.policies[0].trials[0].extra_days = Some(20);
+    for trial in &mut found.policies[1].trials {
+        trial.extra_days = None;
+    }
+    run.finish(&found, done).await?;
     let router = wamn_planning_api::router(pool.clone());
     let read = async || {
         let reply = common::request_with_router(router.clone(), "GET", &path, "", b"").await?;
@@ -346,6 +356,20 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
         first["values"]["average_days_late"],
         json!({"mean": "2.5", "p10": "2.5", "p50": "2.5", "p90": "2.5", "trials_with_value": 1})
     );
+    assert_eq!(
+        first["extra_days"],
+        json!({"mean": "10", "max": 20, "open_lines_mean": "1", "open_lines_max": 1})
+    );
+    assert_eq!(second["extra_days"], Value::Null);
+    assert_eq!(
+        complete["warnings"],
+        json!([
+            "Policy base: 1 sales line was still not shipped after 20 extra days \
+                in the worst trial. 1 of 2 trials had an open line."
+        ])
+    );
+    // The stored settings are from before the extra days.
+    assert_eq!(complete["max_extra_days"], Value::Null);
     assert_eq!(first["compared_with_first"], Value::Null);
     assert_eq!(
         second["compared_with_first"]["missed_lines"],

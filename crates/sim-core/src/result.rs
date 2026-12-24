@@ -161,6 +161,8 @@ pub struct SimulationResult {
     pub item_costs: Vec<ItemCost>,
     /// Values of the days, sales lines and weeks for charts.
     pub charts: Charts,
+    /// One text for each policy whose extra days an error ended.
+    pub warnings: Vec<String>,
 }
 
 /// The values of all trials of one policy.
@@ -174,6 +176,9 @@ pub struct PolicyTrials {
 
 /// The values of one policy in one trial, counted after the warm-up.
 ///
+/// Only the shipments of the due lines use the extra days after the counted days. All
+/// other values end with the last counted day.
+///
 /// A name that ends in `_avg` is a time-weighted average. A name that ends in
 /// `_max` is the highest value. Stock values are at standard cost.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -184,14 +189,21 @@ pub struct TrialValues {
     pub lines_on_time: u32,
     /// Lines shipped after the need date.
     pub lines_late: u32,
-    /// Lines not shipped at the end.
+    /// Lines not shipped at the end of the last extra day.
     pub lines_not_shipped: u32,
     /// Average days late of the lines shipped late, absent if there are none.
     pub average_days_late: Option<Decimal>,
     /// Highest number of days late of the lines shipped late, absent if there are none.
     pub max_days_late: Option<u32>,
     /// Average days past the need date of the lines not shipped, absent if there are none.
+    ///
+    /// The days count until the last extra day of the trial.
     pub average_age_not_shipped: Option<Decimal>,
+    /// Extra days until the last due line was shipped. If a line is open, all possible ones,
+    /// or those before the error that ended them.
+    ///
+    /// Absent for a run from before the extra days. Such a run ended with its counted days.
+    pub extra_days: Option<u32>,
     /// Average stock value of purchased items.
     pub purchased_value_avg: Decimal,
     /// Highest stock value of purchased items.
@@ -443,6 +455,7 @@ fn validate_trial(trial: &TrialValues) -> Result<(), String> {
     for (name, count) in [
         ("lines_due", trial.lines_due),
         ("max_days_late", trial.max_days_late.unwrap_or_default()),
+        ("extra_days", trial.extra_days.unwrap_or_default()),
     ] {
         if i32::try_from(count).is_err() {
             return Err(format!("{name} {count} is too large"));

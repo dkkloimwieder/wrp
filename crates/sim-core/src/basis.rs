@@ -66,6 +66,7 @@ pub struct Period {
     end_at: SchedTime,
     first_date: NaiveDate,
     end_date: NaiveDate,
+    last_date: NaiveDate,
 }
 
 impl Period {
@@ -88,7 +89,13 @@ impl Period {
             end_at: clock.day(end_date)?.first_midnight_at,
             first_date,
             end_date,
+            last_date: settings.last_date().unwrap_or(end_date),
         })
+    }
+
+    /// Ends the extra days before this date.
+    pub(crate) fn ending(self, last_date: NaiveDate) -> Self {
+        Self { last_date, ..self }
     }
 
     /// Returns the end of the warm-up.
@@ -96,7 +103,7 @@ impl Period {
         self.counted_from
     }
 
-    /// Returns the end of the run.
+    /// Returns the end of the counted days.
     pub fn end_at(self) -> SchedTime {
         self.end_at
     }
@@ -123,9 +130,14 @@ impl Period {
         self.first_date
     }
 
-    /// Returns the first date after the run.
+    /// Returns the first date after the counted days.
     pub(crate) fn end_date(self) -> NaiveDate {
         self.end_date
+    }
+
+    /// Returns the first date after the last possible extra day.
+    pub(crate) fn last_date(self) -> NaiveDate {
+        self.last_date
     }
 
     /// Returns the length of the counted time.

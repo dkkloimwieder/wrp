@@ -5,8 +5,8 @@ use std::fmt::Display;
 use std::future::{Future, poll_fn};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -25,6 +25,8 @@ pub struct Progress {
     trials: AtomicU32,
     replans: AtomicU32,
     stopped: AtomicBool,
+    // Replans of one trial of each policy that the start data does not allow.
+    impossible: OnceLock<Vec<u32>>,
     // Each step of the start data holds it for reading.
     steps: Arc<RwLock<()>>,
 }
@@ -32,7 +34,24 @@ pub struct Progress {
 impl Progress {
     /// Counts one finished replan.
     pub fn add_replan(&self) {
-        self.replans.fetch_add(1, Ordering::Relaxed);
+        self.add_replans(1);
+    }
+
+    /// Counts replans that are finished or that no trial needs any more.
+    pub fn add_replans(&self, count: u32) {
+        self.replans.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Sets the number of replans of each policy that no trial can make.
+    pub(crate) fn set_impossible(&self, replans: Vec<u32>) {
+        // The start data comes once in a run.
+        self.impossible.get_or_init(|| replans);
+    }
+
+    /// Returns the replans that no trial of a policy can make.
+    pub(crate) fn impossible(&self, policy: usize) -> u32 {
+        let replans = self.impossible.get().and_then(|all| all.get(policy));
+        replans.copied().unwrap_or(0)
     }
 
     /// Counts one finished pair of policy and trial.
@@ -198,11 +217,16 @@ where
     };
 
     let (message, error) = match result {
-        Ok(result) => match run.finish(&result, progress.counters()).await {
-            Ok(()) => return Ok(()),
-            Err(error) if error.is_run_canceled() => return Err(error),
-            Err(error) => (run.readable(&error.to_string()).await, error),
-        },
+        Ok(mut result) => {
+            for warning in &mut result.warnings {
+                *warning = run.readable(warning).await;
+            }
+            match run.finish(&result, progress.counters()).await {
+                Ok(()) => return Ok(()),
+                Err(error) if error.is_run_canceled() => return Err(error),
+                Err(error) => (run.readable(&error.to_string()).await, error),
+            }
+        }
         Err(message) => {
             let message = run.readable(&message).await;
             (message.clone(), error::run_failed(run.run_id(), message))
