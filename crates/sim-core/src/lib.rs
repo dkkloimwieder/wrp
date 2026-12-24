@@ -7,12 +7,15 @@ pub mod basis;
 pub mod calendar;
 pub mod causes;
 pub mod charts;
+pub mod conditions;
+pub mod demand;
 pub mod engine;
 mod error;
 #[cfg(feature = "test-util")]
 pub mod fixture;
 pub mod ids;
 pub mod input;
+pub mod item_settings;
 pub mod ledger;
 pub mod matrix;
 mod pegs;
@@ -27,6 +30,7 @@ mod shop;
 pub mod stations;
 mod stats;
 pub mod stock;
+pub mod warm_up;
 pub mod world;
 
 pub mod events;

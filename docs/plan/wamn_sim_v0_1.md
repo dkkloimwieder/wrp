@@ -460,19 +460,31 @@ Example: 95 lines on time and 5 late is better than 90 on time and 10 not shippe
 
 | Table | Rows |
 | --- | --- |
-| `sim_run` | One for each run: settings, state, counters, last sign of life, request to cancel, error message, warnings |
+| `sim_run` | One for each run: settings, state, counters, last sign of life, request to cancel, error message, warnings, checksums of the start data, speed |
+| `sim_case` | One for each policy and condition: status, error message and the numbers of changed items |
 | `sim_result` | One for each policy, condition and trial |
-| `sim_item_cost` | One for each policy, item and site over all trials: units, standard cost, run cost for one unit and the six differences |
-| `sim_daily` | One for each policy and counted day: length of the day, average values and open late lines. Each value is an array of the trials |
-| `sim_site_daily` | One for each policy, site and counted day: average stock value, costs of the completed jobs and shipped value as arrays of the trials |
-| `sim_line_result` | One for each policy and counted sales line: standard cost of one unit, arrays of the days late and of the days past the need date of an open line |
-| `sim_item_stock` | One for each policy, recorded item, site and week: average units and seconds without a unit as arrays of the trials |
+| `sim_item_cost` | One for each policy, condition, item and site over all trials: units, standard cost, run cost for one unit and the six differences |
+| `sim_daily` | One for each policy, condition and counted day: length of the day, average values and open late lines. Each value is an array of the trials |
+| `sim_site_daily` | One for each policy, condition, site and counted day: average stock value, costs of the completed jobs and shipped value as arrays of the trials |
+| `sim_line_result` | One for each policy, condition and counted sales line: standard cost of one unit, arrays of the days late and of the days past the need date of an open line |
+| `sim_item_stock` | One for each policy, condition, recorded item, site and week: average units and seconds without a unit as arrays of the trials |
 
 The run cost of an item is its total cost, including the jobs without good units, divided by its good, bought and transferred units.
 Storage rounds each value half-up to six places. The sum of rounded values can differ in the last place.
-A condition is one entry of the world outside of a policy, for example a slower supplier. Each row of the six result tables has the number of its condition. Every run has one condition today, with the number 1 and the name `stored data`.
+A condition is one entry of the world outside of a policy, for example a slower supplier. Each row of the seven result tables has the number of its condition. A run without conditions and without several variants of an event has one condition, with the number 1 and the name `stored data`.
 All result tables are empty until the run is completed. Then nobody can change their rows or the row of the run. The delete of the run also deletes them.
 `sim_line_result` has the IDs of the sales line, the order and the customer without a foreign key. So a planner can delete sales data after the run.
+A failed case has a row only in `sim_case`.
+A completed run without rows in `sim_case` is older than this table. It has one condition with the stored data, and all its cases are completed.
+
+`sim_run.settings` has the complete settings. `conditions` has the entries of the user. The start adds these fields, and a new start does not accept them:
+
+- `condition_matrix` has every combination of the conditions with the event variants. Each entry has its name, the number of its condition and the number of each variant. The conditions of the results have the order of this list.
+- `generated_from` has what the user wrote before `vary` made more entries. It is null without `vary`.
+- `timezone`, `counted_from` and `end_date` are results of the start.
+
+`sim_run.start_data` has one checksum for each of four parts of the data: `catalog`, `stock`, `purchases` and `sales`. Two runs with equal checksums started with the same data. Any change of a row counts, also of a name.
+`sim_run.calculation_started_at` is the time after the read of the start data. `sim_run.seconds_per_replan` is the time from there to the end of the calculation, divided by the replans that the run made. Only a completed run has it.
 
 ## 11. One run in the database
 
@@ -607,3 +619,10 @@ The order of the owner did not settle these points.
     A cancel and a program error still end the run.
 51. A run with `max_extra_days` 0 has no warning about open lines, because the user asked for a stop at T.
 52. The end date of a run in the settings and in the API stays the first date after the counted days.
+
+### Storage of conditions
+
+53. The checksums do not contain the system settings, because the settings of the run already have them. They also leave out tables that must be empty for a start and tables with results.
+54. The checksum of the catalog also contains statuses, types and names. A new name then looks like other data, but no change stays hidden.
+55. The API estimates the rest of the calculation from its speed until now. It gives no number after a request to cancel or before each thread made one plan. The last sign of life must also be at most one minute old.
+56. A problem that only the changed data of a case has fails this case and not the run.

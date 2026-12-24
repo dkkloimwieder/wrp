@@ -327,6 +327,7 @@ impl Run<'_> {
                 policy: policy.clone(),
                 condition: condition.clone(),
                 outcome: Ok(results.values.into_values().collect()),
+                item_changes: start.item_changes.clone(),
             });
             let costs = results.sums.costs(&self.data.basis, case);
             result.item_costs.extend(costs);
@@ -383,11 +384,16 @@ fn run_trial(
 ) -> Result<(TrialResult, Option<EarlyEnd>), SimError> {
     let settings = &data.settings;
     let policy = &settings.policies[id.case.policy];
+    if let Some(fault) = &start.fault {
+        return Err(error::invalid_start(fault));
+    }
     let factory = &data.conditions[id.case.condition].factory;
+    let known_days = settings.conditions[id.case.condition].known_days();
     let inputs = &data.inputs(start)?;
     let world = World::new(inputs.opening.clone())?;
     let mut ledger = Ledger::recording(&data.basis, &world, charts)?;
-    let mut planner = PolicyPlanner::new(factory, inputs, &start.horizons, policy, watch)?;
+    let mut planner =
+        PolicyPlanner::new(factory, inputs, &start.horizons, known_days, policy, watch)?;
     let dates: Vec<_> = settings.replan_dates(policy).collect();
     let trial = Trial {
         seed: settings.seed,

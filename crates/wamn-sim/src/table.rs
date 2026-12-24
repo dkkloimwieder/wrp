@@ -3,8 +3,9 @@
 use std::fmt::Write as _;
 
 use rust_decimal::{Decimal, RoundingStrategy};
+use sim_core::registry::{self, Place};
 use sim_core::report::{CaseStatistics, Outcomes, Statistic, report};
-use sim_core::result::{TRIAL_VALUES, ValueType};
+use sim_core::result::{CaseTrials, TRIAL_VALUES, ValueType};
 
 use crate::StoredRun;
 
@@ -111,12 +112,30 @@ pub fn format_run(run: &StoredRun) -> String {
     let Some(results) = &run.results else {
         return text;
     };
-    // The store has only completed cases, one for each policy.
+    let several = results.iter().any(|row| row.case.condition > 0);
+    let label = |policy: &str, condition: &str| {
+        if several {
+            format!("{policy} / {condition}")
+        } else {
+            policy.to_owned()
+        }
+    };
+    write_changes(&mut text, results, label);
     let reports = report(results).into_iter();
-    let reports: Vec<_> = reports
-        .filter_map(|case| Some((case.policy, case.outcome.ok()?)))
-        .collect();
-    let trials = results.first().map_or(0, |case| case.trials().len());
+    let mut completed = Vec::new();
+    for case in reports {
+        let name = label(&case.policy, &case.condition);
+        match case.outcome {
+            Ok(statistics) => completed.push((name, statistics)),
+            Err(message) => {
+                let message = message.lines().next().unwrap_or_default();
+                let _ = writeln!(text, "Failed: {name}: {message}");
+            }
+        }
+    }
+    let reports = completed;
+    let trials = results.iter().map(|case| case.trials().len()).max();
+    let trials = trials.unwrap_or(0);
     if trials > 1 {
         let _ = writeln!(
             text,
@@ -173,7 +192,15 @@ pub fn format_run(run: &StoredRun) -> String {
         })
         .collect();
     if !compared.is_empty() {
-        let title = format!("Trials better / equal / worse than policy {}", reports[0].0);
+        let place = if several {
+            " in the same condition"
+        } else {
+            ""
+        };
+        let title = format!(
+            "Trials better / equal / worse than policy {}{place}",
+            results[0].policy
+        );
         write_table(
             &mut text,
             &title,
@@ -188,6 +215,43 @@ pub fn format_run(run: &StoredRun) -> String {
 fn whole_number(value: Decimal) -> String {
     let value = value.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
     value.normalize().to_string()
+}
+
+/// Writes what the item settings changed, if a policy has any.
+fn write_changes(text: &mut String, results: &[CaseTrials], label: impl Fn(&str, &str) -> String) {
+    let average = |value: Option<Decimal>| {
+        value.map_or_else(|| "-".to_owned(), |value| value.normalize().to_string())
+    };
+    let mut rows = Vec::new();
+    for case in results {
+        for change in &case.item_changes {
+            let setting = registry::setting(Place::ItemSettings, change.setting);
+            let cells = vec![
+                setting.map_or(change.setting, |row| row.label).to_owned(),
+                change.group.plural().to_owned(),
+                change.items.to_string(),
+                change.changed.to_string(),
+                change.not_possible.to_string(),
+                average(change.average_before),
+                average(change.average_after),
+            ];
+            rows.push((label(&case.policy, &case.condition), cells));
+        }
+    }
+    if rows.is_empty() {
+        return;
+    }
+    let headings = [
+        "setting",
+        "group",
+        "items",
+        "changed",
+        "not possible",
+        "average before",
+        "average after",
+    ];
+    write_table(text, "Changed item settings", &headings, &rows);
+    text.push('\n');
 }
 
 fn cell(statistics: &CaseStatistics, name: &str) -> String {

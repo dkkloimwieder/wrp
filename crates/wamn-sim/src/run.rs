@@ -15,7 +15,7 @@ use tokio::sync::RwLock;
 use tokio::task::spawn_blocking;
 use tokio::time::sleep;
 
-use crate::{Counters, Error, RunHandle, error};
+use crate::{Counters, Error, RunHandle, StartFacts, error};
 
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -54,7 +54,7 @@ impl Progress {
         replans.copied().unwrap_or(0)
     }
 
-    /// Counts one finished pair of policy and trial.
+    /// Counts one finished pair of case and trial.
     pub fn add_trial(&self) {
         self.trials.fetch_add(1, Ordering::Relaxed);
     }
@@ -125,8 +125,8 @@ impl Drop for StopOnDrop {
 
 /// Reads the start data, calculates the results and stores them.
 ///
-/// `start` reads the start data and checks it. Its second value has the warnings
-/// about this data, which the run stores at once. `calculate` then runs on a
+/// `start` reads the start data and checks it. Its second value has the [StartFacts]
+/// about this data, or only its warnings. The run stores them at once. `calculate` then runs on a
 /// blocking thread. It counts its work in [Progress] and returns early if
 /// [Progress::is_stopped] is true. The session of the run writes the counters
 /// every two seconds. If this fails, the run is lost and the calculation stops.
@@ -147,7 +147,7 @@ impl Drop for StopOnDrop {
 /// Returns [a failed run](Error::is_run_failed) if `start` or `calculate`
 /// fails, [a canceled run](Error::is_run_canceled), [a lost run](Error::is_run_lost),
 /// or an error of [RunHandle::finish].
-pub async fn execute<T, E, S>(
+pub async fn execute<T, F, E, S>(
     run: RunHandle,
     start: impl FnOnce(Arc<Progress>) -> S,
     calculate: impl FnOnce(T, &Progress) -> Result<SimulationResult, E> + Send + 'static,
@@ -155,7 +155,8 @@ pub async fn execute<T, E, S>(
 where
     T: Send + 'static,
     E: Display + Send + 'static,
-    S: Future<Output = Result<(T, Vec<String>), E>>,
+    F: Into<StartFacts>,
+    S: Future<Output = Result<(T, F), E>>,
 {
     execute_every(PROGRESS_INTERVAL, run, start, calculate).await
 }
@@ -165,7 +166,7 @@ where
 /// # Errors
 ///
 /// Returns the errors of [execute].
-pub async fn execute_every<T, E, S>(
+pub async fn execute_every<T, F, E, S>(
     interval: Duration,
     mut run: RunHandle,
     start: impl FnOnce(Arc<Progress>) -> S,
@@ -174,7 +175,8 @@ pub async fn execute_every<T, E, S>(
 where
     T: Send + 'static,
     E: Display + Send + 'static,
-    S: Future<Output = Result<(T, Vec<String>), E>>,
+    F: Into<StartFacts>,
+    S: Future<Output = Result<(T, F), E>>,
 {
     let progress = Arc::new(Progress::default());
     let _stop = StopOnDrop(Arc::clone(&progress));
@@ -191,8 +193,8 @@ where
         return Err(run.cancel(progress.counters()).await);
     };
     let result = match start {
-        Ok((data, warnings)) => {
-            if run.save_warnings(&warnings).await? {
+        Ok((data, facts)) => {
+            if run.start_calculation(&facts.into()).await? {
                 return Err(run.cancel(progress.counters()).await);
             }
             let shared = Arc::clone(&progress);

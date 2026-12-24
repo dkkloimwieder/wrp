@@ -677,3 +677,38 @@ fn every_distribution_has_a_label_and_the_first_one_is_the_default() {
                "min": "0", "max": "100000", "decimal_places": 6})
     );
 }
+
+#[test]
+fn a_percent_of_days_rounds_half_up_and_stays_above_zero() {
+    let percent = |text: &str, days: u32| Change::<u32>::Percent(number(text)).days(days);
+    assert_eq!(Change::Set(7).days(30), 7);
+    assert_eq!((percent("0", 13), percent("20", 10)), (13, 12));
+    // 5 days plus 10 percent are 5.5 days.
+    assert_eq!((percent("10", 5), percent("-10", 5)), (6, 5));
+    assert_eq!((percent("-100", 5), percent("1000", 0)), (0, 0));
+}
+
+#[test]
+fn only_changes_of_the_data_need_other_inputs() {
+    let plain = Condition::new("a");
+    assert!(!plain.changes_data() && plain.has_same_data(&Condition::new("b")));
+    let known = Condition {
+        sales_known_days: Some(Change::Set(3)),
+        ..Condition::new("a")
+    };
+    assert!(!known.changes_data());
+    assert_eq!((known.known_days(), plain.known_days()), (Some(3), None));
+    let changes = [
+        json!({"supplier_lead_time_days": {"set": 1}}),
+        json!({"transfer_days": {"set": 1}}),
+        json!({"setup_time": {"percent": "1"}}),
+        json!({"sales_qty": {"percent": "1"}}),
+    ];
+    for change in changes {
+        let mut entry = change.clone();
+        entry["name"] = json!("b");
+        let condition: Condition = serde_json::from_value(entry).unwrap();
+        assert!(condition.changes_data(), "{change}");
+        assert!(!condition.has_same_data(&plain), "{change}");
+    }
+}

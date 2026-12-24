@@ -8,7 +8,8 @@ use mrp_core::fixture::day;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use wamn_sim::{
-    DataProblemCode, Error, RunStatus, parse_settings, processors, read_record, start_run,
+    DataProblemCode, Error, RunStatus, complete_settings, parse_settings, processors, read_record,
+    start_run,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -63,13 +64,14 @@ async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> Tes
             "name": "system", "replan_days": 1, "display_horizon_days": 180, "combine_days": 14,
             "plan_capacity": true, "capacity_limit_pct": "92.5", "capacity_buffer_days": 3,
             "max_days_early": 0, "material_scope": "operation", "priority_policy": "due_date",
-            "forecast_scenario": "baseline"
+            "forecast_scenario": "baseline", "item_settings": {}
         }, {
             "name": "own", "replan_days": 7, "display_horizon_days": 60, "combine_days": "item",
             "plan_capacity": false, "capacity_limit_pct": "85.50", "capacity_buffer_days": 0,
             "max_days_early": -1, "material_scope": "order", "priority_policy": "critical_ratio",
-            "forecast_scenario": "baseline"
+            "forecast_scenario": "baseline", "item_settings": {}
         }],
+        "conditions": [{"name": "stored data"}],
         "event_variants": {
             "setup_time_pct": [], "run_time_pct": [],
             "part_use_pct": [{"low": "0", "high": "5", "distribution": "normal"}],
@@ -82,13 +84,21 @@ async fn stored_settings_have_every_value_that_the_run_uses(pool: PgPool) -> Tes
     stored["timezone"] = json!("America/New_York");
     stored["counted_from"] = json!(day(5));
     stored["end_date"] = json!(day(15));
+    stored["generated_from"] = json!(null);
+    stored["condition_matrix"] = json!([
+        {"name": "stored data", "condition": 1, "event_variants": {"part_use_pct": 1}}
+    ]);
     assert_eq!(record.settings, stored);
     // Two policies with two trials. 15 days and 180 extra days give 195 and 28 replans.
     assert_eq!((record.trials_total, record.replans_total), (4, 446));
 
     // The settings of a run start the same run again.
     let again = parse_settings(&record.start_settings())?;
-    assert_eq!(json!(again.run.policies), expected["policies"]);
+    let again = complete_settings(&pool, again).await?;
+    let stored = read_record(&pool, id).await?;
+    assert_eq!(json!(again.entries), expected["conditions"]);
+    assert_eq!(json!(again.run.event_variants), expected["event_variants"]);
+    assert_eq!(again.run.conditions[0].name, stored.conditions()[0].name);
     Ok(())
 }
 

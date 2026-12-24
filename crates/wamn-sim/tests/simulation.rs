@@ -102,10 +102,15 @@ async fn one_call_runs_and_stores_a_complete_simulation(pool: PgPool) -> TestRes
         "name": "base", "replan_days": 1, "display_horizon_days": factory::DISPLAY,
         "combine_days": "item", "plan_capacity": true, "capacity_limit_pct": "85",
         "capacity_buffer_days": 0, "max_days_early": 0, "material_scope": "operation",
-        "priority_policy": "due_date", "forecast_scenario": "baseline"
+        "priority_policy": "due_date", "forecast_scenario": "baseline", "item_settings": {}
     });
     assert_eq!(policy, &expected);
-    assert_eq!(record.varied(), ["combine_days", "replan_days"].into());
+    let varied = ["combine_days", "replan_days"].map(String::from);
+    assert_eq!(record.varied(), varied.into());
+    assert!(record.calculation_started_at > Some(record.started_at));
+    assert!(record.seconds_per_replan > Some(Decimal::ZERO));
+    let parts = record.start_data.as_ref().and_then(|data| data.as_object());
+    assert_eq!(parts.map(serde_json::Map::len), Some(4));
     assert_eq!(record.settings["timezone"], "America/New_York");
     assert_eq!(record.settings["counted_from"], "2026-01-08");
     assert_eq!(record.settings["end_date"], "2026-02-04");

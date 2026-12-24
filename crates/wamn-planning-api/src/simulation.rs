@@ -15,7 +15,6 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use sim_core::input::Case;
 use sim_core::report::{CaseReport, CaseStatistics, ExtraDays, Statistic, report};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -130,9 +129,10 @@ pub(crate) async fn run(
 ) -> Result<(StatusCode, Json<Value>), Error> {
     let settings = wamn_sim::parse_settings(&document)?;
     // A client that disconnects must not stop the run between its admission and its work.
-    let id = action(async move {
+    let answer = action(async move {
         let run = wamn_sim::start_run(&pool, settings).await?;
         let id = run.run_id();
+        let answer = started(&run);
         let report = move |event: RunEvent<'_>| {
             if let Some(Extension(observe)) = observer {
                 observe(id, event);
@@ -150,13 +150,24 @@ pub(crate) async fn run(
                 Err(error) => report(RunEvent::Failure(&error)),
             }
         });
-        Ok::<_, wamn_sim::Error>(id)
+        Ok::<_, wamn_sim::Error>(answer)
     })
     .await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({"run_id":id.to_string(),"status":"running"})),
-    ))
+    Ok((StatusCode::ACCEPTED, Json(answer)))
+}
+
+// The size of the run, because the start can make more entries than the request has.
+fn started(run: &wamn_sim::StartedRun) -> Value {
+    let settings = run.settings();
+    let left_out = settings.generated_from.as_ref();
+    let left_out = left_out.and_then(|from| from["left_out"].as_u64());
+    json!({
+        "run_id":run.run_id().to_string(),"status":"running",
+        "policies":settings.run.policies.len(),
+        "conditions":settings.run.conditions.len(),
+        "left_out":left_out.unwrap_or(0),
+        "days":settings.run.days,"warm_up_days":settings.run.warm_up_days
+    })
 }
 
 fn run_id(path: Result<Path<String>, PathRejection>) -> Result<Uuid, Error> {
@@ -261,6 +272,9 @@ pub(crate) async fn list(State(pool): State<PgPool>, uri: Uri) -> Result<Json<Va
         .map(|record| {
             let mut run = summary(record);
             run.insert("policies".into(), json!(record.policy_names()));
+            let conditions = record.conditions().into_iter();
+            let conditions: Vec<_> = conditions.map(|condition| condition.name).collect();
+            run.insert("conditions".into(), json!(conditions));
             run
         })
         .collect();
@@ -296,6 +310,11 @@ fn summary(record: &RunRecord) -> Map<String, Value> {
         ("trials_done", json!(record.trials_done)),
         ("replans_total", json!(record.replans_total)),
         ("replans_done", json!(record.replans_done)),
+        (
+            "remaining_seconds",
+            json!(record.remaining_seconds(Utc::now())),
+        ),
+        ("failed_cases", json!(record.failed_cases)),
         ("start_date", settings["start_date"].clone()),
         ("counted_from", settings["counted_from"].clone()),
         ("end_date", settings["end_date"].clone()),
@@ -397,28 +416,56 @@ fn answer(
             if let Some(fields) = own.as_object_mut() {
                 fields.remove("name");
             }
-            // Every stored run has one condition.
-            let case = Case {
-                policy: index,
-                condition: 0,
-            };
-            let report = reports.into_iter().flatten().find(|row| row.case == case);
-            let result = report.and_then(|report| report.outcome.as_ref().ok());
+            let results = reports.into_iter().flatten();
+            let results = results.filter(|row| row.case.policy == index);
+            let results: Vec<_> = results.map(|report| result(report, centers)).collect();
             json!({
                 "number":index + 1, "name":name, "settings":own, "changes":changes,
-                "values":result.map(|result| statistics(&result.values)),
-                "work_centers":result.map(|result| hours(result, centers)),
-                "extra_days":result.and_then(|result| result.extra_days).map(extra_days),
-                "compared_with_first":result.and_then(|result| result.compared_with_first)
+                "results":results
+            })
+        })
+        .collect();
+    let conditions = record.conditions().into_iter();
+    let conditions = conditions.zip(record.condition_changes()).zip(1..);
+    let conditions: Vec<_> = conditions
+        .map(|((condition, changes), number)| {
+            json!({
+                "number":number, "name":condition.name, "settings":condition.settings,
+                "changes":changes, "event_variants":condition.event_variants
             })
         })
         .collect();
     let mut run = summary(record);
     run.insert("warnings".into(), json!(record.warnings));
+    run.insert("left_out".into(), json!(record.left_out()));
     run.insert("varied".into(), json!(record.varied()));
+    run.insert(
+        "varied_conditions".into(),
+        json!(record.varied_conditions()),
+    );
+    run.insert("generated_from".into(), record.generated_from().clone());
     run.insert("settings".into(), settings);
+    run.insert("conditions".into(), json!(conditions));
     run.insert("policies".into(), json!(policies));
     Value::Object(run)
+}
+
+/// The result of one policy in one condition.
+fn result(report: &CaseReport, centers: &BTreeMap<String, WorkCenter>) -> Value {
+    let completed = report.outcome.as_ref().ok();
+    let failure = report.outcome.as_ref().err();
+    // Errors of the libraries can append a backtrace after the first line.
+    let message = failure.map(|text| text.lines().next().unwrap_or_default());
+    json!({
+        "condition_number":report.case.condition + 1,
+        "status":if completed.is_some() { "completed" } else { "failed" },
+        "error_message":message,
+        "item_changes":report.item_changes,
+        "values":completed.map(|result| statistics(&result.values)),
+        "work_centers":completed.map(|result| hours(result, centers)),
+        "extra_days":completed.and_then(|result| result.extra_days).map(extra_days),
+        "compared_with_first":completed.and_then(|result| result.compared_with_first)
+    })
 }
 
 fn statistics(values: &BTreeMap<&'static str, Statistic>) -> Map<String, Value> {

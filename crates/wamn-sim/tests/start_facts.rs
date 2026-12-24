@@ -1,0 +1,148 @@
+//! Checksums of the start data, and conditions that change it.
+
+#[path = "common/factory.rs"]
+mod factory;
+
+use std::collections::BTreeSet;
+
+use factory::{Factory, TestResult, prepare, settings};
+use serde_json::Value;
+use sim_core::settings::{Change, Condition};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{AssertSqlSafe, PgPool};
+use wamn_sim::test_util::{fingerprint_tables, start_data_unrestricted};
+use wamn_sim::{SimulationSettings, StartedRun, read_record, start_data, start_run};
+
+/// Tables that do not change a simulation or that must be empty for a start.
+const LEFT_OUT: [&str; 14] = [
+    // Results and the settings of a run.
+    "_sqlx_migrations",
+    "item_standard_cost",
+    "mrp_",
+    "sched_capacity_load",
+    "sched_exception_message",
+    "sched_operation_schedule",
+    "sched_order",
+    "sched_planning_control",
+    "sched_resource_booking",
+    "sched_run",
+    "sim_",
+    "system_setting",
+    // Open orders prevent a start.
+    "production_execution",
+    "transfer_order",
+];
+/// Work orders have a second name in the tables of the scheduler.
+const WORK: [&str; 3] = ["work_order", "sched_work_order", "sched_transfer"];
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_table_is_in_a_checksum_or_left_out_on_purpose(pool: PgPool) -> TestResult {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT relname::text FROM pg_class
+         WHERE relkind IN ('r', 'p') AND relnamespace = 'public'::regnamespace",
+    )
+    .fetch_all(&pool)
+    .await?;
+    let listed: Vec<_> = fingerprint_tables().collect();
+    let parts: BTreeSet<_> = listed.iter().copied().collect();
+    assert_eq!(parts.len(), listed.len(), "a table is in two parts");
+    let forgotten: Vec<_> = tables
+        .iter()
+        .filter(|table| {
+            let left_out = LEFT_OUT.iter().chain(&WORK);
+            let left_out = left_out.filter(|start| table.starts_with(**start)).count();
+            left_out + usize::from(parts.contains(table.as_str())) != 1
+        })
+        .collect();
+    assert!(forgotten.is_empty(), "{forgotten:?}");
+    Ok(())
+}
+
+/// Runs a small simulation and returns the checksums that it stored.
+async fn checksums(pool: &PgPool) -> TestResult<Value> {
+    let run: StartedRun = loop {
+        let settings = SimulationSettings::from(settings(2, &["a"]));
+        match start_run(pool, settings).await {
+            // PostgreSQL frees the lock of the last run a moment later.
+            Err(error) if error.is_run_in_progress() => {}
+            run => break run?,
+        }
+    };
+    let id = run.run_id();
+    run.complete(|_| ()).await?;
+    let record = read_record(pool, id).await?;
+    Ok(record.start_data.ok_or("checksums")?)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_change_of_the_data_changes_only_the_checksum_of_its_part(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let mut last = checksums(&pool).await?;
+    // The results of a run are not a part of the next start.
+    assert_eq!(checksums(&pool).await?, last);
+
+    // Another session writes times in another way.
+    let options = pool.connect_options().as_ref().clone();
+    let options = options.options([("TimeZone", "Asia/Tokyo"), ("DateStyle", "German")]);
+    let other = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(options)
+        .await?;
+    assert_eq!(checksums(&other).await?, last);
+    other.close().await;
+
+    for (sql, part) in [
+        (
+            "UPDATE item SET name = name || ' 2' WHERE number = 'test-bolt'",
+            "catalog",
+        ),
+        ("UPDATE inventory SET quantity = quantity + 1", "stock"),
+        (
+            "UPDATE purchase_order_line SET ordered_quantity = ordered_quantity + 1",
+            "purchases",
+        ),
+        (
+            "UPDATE sales_order_line SET ordered_quantity = ordered_quantity + 1",
+            "sales",
+        ),
+    ] {
+        let changed = sqlx::query(AssertSqlSafe(sql)).execute(&pool).await?;
+        assert!(changed.rows_affected() > 0, "{sql}");
+        let next = checksums(&pool).await?;
+        for name in ["catalog", "stock", "purchases", "sales"] {
+            assert_eq!(next[name] != last[name], name == part, "{sql}: {name}");
+        }
+        last = next;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_changed_condition_leaves_the_case_of_the_stored_data_alone(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let plain = prepare(&pool, settings(5, &["a"])).await?;
+    let expected = start_data(&pool, &plain).await?;
+    let mut changed = plain.clone();
+    let slow = Condition {
+        transfer_days: Some(Change::Set(9)),
+        sales_known_days: Some(Change::Set(3)),
+        ..Condition::new("slow")
+    };
+    changed.run.conditions.push(slow);
+    // The public function refuses what has no effect yet.
+    let error = start_data(&pool, &changed).await.err().ok_or("refused")?;
+    assert!(error.to_string().contains("not built yet"), "{error}");
+    let data = start_data_unrestricted(&pool, &changed).await?;
+    assert_eq!((data.cases.len(), data.conditions.len()), (2, 2));
+    assert_eq!(data.bases.len(), 1);
+    let (stored, only) = (&data.cases[0], &expected.cases[0]);
+    assert_eq!(stored.horizons, only.horizons);
+    assert!(stored.item_changes.is_empty() && stored.fault.is_none());
+    assert_eq!(
+        data.bases[0].snapshot.calc_horizon_date,
+        expected.bases[0].snapshot.calc_horizon_date
+    );
+    Ok(())
+}

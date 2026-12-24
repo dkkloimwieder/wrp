@@ -412,7 +412,8 @@ async fn compare(pool: &PgPool, settings: RunSettings, winter_due: bool) -> Test
         let case = &data.cases[index];
         let inputs = &data.inputs(case)?;
         let factory = &data.conditions[0].factory;
-        let mut planner = PolicyPlanner::new(factory, inputs, &case.horizons, policy, &collector)?;
+        let mut planner =
+            PolicyPlanner::new(factory, inputs, &case.horizons, None, policy, &collector)?;
         let world = World::new(inputs.opening.clone())?;
         planner.plan(start, SchedTime(0), &world)?;
         let rows = collector.rows();
@@ -787,7 +788,7 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
     for policy in &data.settings.policies {
         let watch = Snapshots::default();
         let horizons = &data.cases[0].horizons;
-        let mut planner = PolicyPlanner::new(factory, inputs, horizons, policy, &watch)?;
+        let mut planner = PolicyPlanner::new(factory, inputs, horizons, None, policy, &watch)?;
         planner.plan_by_date(today, now, &world)?;
         let mrp = watch.mrp.take().ok_or("no input of MRP")?;
         let schedule = watch.schedule.take().ok_or("no input of the scheduler")?;
@@ -900,7 +901,8 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
             // One condition, so the cases have the positions of the policies.
             let factory = &data.conditions[0].factory;
             let horizons = &data.cases[index].horizons;
-            let mut planner = PolicyPlanner::new(factory, inputs, horizons, policy, &collector)?;
+            let mut planner =
+                PolicyPlanner::new(factory, inputs, horizons, None, policy, &collector)?;
             planner.plan_by_date(today, zone(today)?, &world)?;
             let rows = collector.rows();
             let name = format!("{}, started {started}", policy.name);

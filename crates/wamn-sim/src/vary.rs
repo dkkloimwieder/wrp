@@ -4,10 +4,11 @@ use std::collections::BTreeSet;
 
 use serde_json::{Map, Value};
 use sim_core::registry::{self, Mode, Place, Setting, ValueType};
-use sim_core::settings::{FaultCode, ItemGroup, SettingFault};
+use sim_core::settings::{FaultCode, ItemGroup, RunSettings, SettingFault};
 
 use crate::change::{decimal, read_change};
 use crate::settings::read_policy_value;
+use crate::{Error, error};
 
 /// Most entries of the list.
 const MAX_ENTRIES: usize = 20;
@@ -248,4 +249,36 @@ fn read_plain(
         return None;
     }
     Some(read)
+}
+
+/// The settings with one more entry for each value of `vary`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Expanded {
+    pub(crate) settings: RunSettings,
+    /// What the user wrote, for the stored settings. Absent without `vary`.
+    pub(crate) generated_from: Option<Value>,
+}
+
+/// Adds a policy or a condition for each value of `vary`.
+///
+/// The system settings are already in the settings.
+///
+/// # Errors
+///
+/// Returns [invalid settings](Error::is_invalid_settings) for each value that the
+/// rules of the complete run refuse.
+#[expect(unused_variables, reason = "the combinations are not built yet")]
+pub(crate) fn expand(
+    settings: RunSettings,
+    vary: &[Vary],
+    combinations: bool,
+) -> Result<Expanded, Error> {
+    if !vary.is_empty() {
+        let fault = SettingFault::new("vary", "is not built yet");
+        return Err(error::invalid_settings(vec![fault]));
+    }
+    Ok(Expanded {
+        settings,
+        generated_from: None,
+    })
 }

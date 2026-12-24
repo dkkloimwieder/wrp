@@ -5,6 +5,8 @@ mod client;
 mod common;
 #[path = "../../wamn-sim/tests/common/mod.rs"]
 mod fake;
+#[path = "../../wamn-sim/tests/common/matrix.rs"]
+mod matrix;
 
 use std::io::{BufRead, BufReader};
 use std::process::Child;
@@ -13,6 +15,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use client::{RUN, call, get, post, service, stop, wait_for_end};
 use fake::{TestResult, keys, new_run, result, result_rows};
+use matrix::{matrix_result, matrix_run};
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, PgPool};
 use tokio::task::spawn_blocking;
@@ -80,7 +83,11 @@ async fn row_45_one_of_two_starts_runs_and_the_other_gets_409(pool: PgPool) -> T
     assert_eq!((winner.status, loser.status), (202, 409), "{}", loser.body);
     let started: Value = serde_json::from_str(&winner.body)?;
     let id = started["run_id"].as_str().context("run_id")?;
-    assert_eq!(started, json!({"run_id": id, "status": "running"}));
+    assert_eq!(
+        started,
+        json!({"run_id": id, "status": "running", "policies": 2, "conditions": 1, "left_out": 0,
+               "days": 3, "warm_up_days": 0})
+    );
     let refused: Value = serde_json::from_str(&loser.body)?;
     assert_eq!(
         refused,
@@ -319,14 +326,24 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
         json!([
             {"number": 1, "name": "base", "changes": {},
              "settings": {"combine_days": 7, "capacity_limit_pct": "90"},
-             "values": null, "work_centers": null, "extra_days": null,
-             "compared_with_first": null},
+             "results": []},
             {"number": 2, "name": "combine 30", "changes": {"combine_days": 30},
              "settings": {"combine_days": 30, "capacity_limit_pct": "90"},
-             "values": null, "work_centers": null, "extra_days": null,
-             "compared_with_first": null}
+             "results": []}
         ])
     );
+    // A run from before the conditions has one with the stored data.
+    assert_eq!(
+        during["conditions"],
+        json!([{"number": 1, "name": "stored data", "settings": {}, "changes": {},
+                "event_variants": {}}])
+    );
+    assert_eq!(during["varied_conditions"], json!([]));
+    assert_eq!(
+        (&during["left_out"], &during["failed_cases"]),
+        (&json!(0), &json!(0))
+    );
+    assert_eq!(during["generated_from"], Value::Null);
 
     // Each trial has one open line. The first trial used 20 extra days. The second policy
     // has the values of a run from before the extra days.
@@ -353,6 +370,12 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
     else {
         return Err("two policies".into());
     };
+    let (first, second) = (&first["results"][0], &second["results"][0]);
+    assert_eq!(first["condition_number"], 1);
+    assert_eq!(
+        (&first["status"], &first["error_message"]),
+        (&json!("completed"), &Value::Null)
+    );
     assert_eq!(
         first["values"].as_object().map(serde_json::Map::len),
         Some(34)
@@ -409,7 +432,7 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
     // The names come from the present catalog, also for a run that was read before.
     let center = async || {
         let answer: Value = serde_json::from_str(&read().await?.1)?;
-        let center = &answer["policies"][0]["work_centers"][0];
+        let center = &answer["policies"][0]["results"][0]["work_centers"][0];
         assert_eq!(center["load_pct"]["mean"], "62.5");
         anyhow::Ok((center["number"].clone(), center["site"].clone()))
     };
@@ -439,7 +462,7 @@ async fn one_trial_gives_single_values_and_a_failure_gives_its_message(pool: PgP
     let mut run = admit(&pool, &new).await?;
     run.finish(&single, Counters::default()).await?;
     let answer = get(&pool, &format!("/api/simulation/{}", run.run_id())).await?;
-    let policy = &answer["policies"][1];
+    let policy = &answer["policies"][1]["results"][0];
     assert_eq!(policy["values"]["missed_lines"], json!({"value": "5"}));
     assert_eq!(policy["compared_with_first"], Value::Null);
 
@@ -449,7 +472,7 @@ async fn one_trial_gives_single_values_and_a_failure_gives_its_message(pool: PgP
     let answer = get(&pool, &format!("/api/simulation/{}", run.run_id())).await?;
     assert_eq!(answer["status"], "failed");
     assert_eq!(answer["error_message"], "no route for item gear");
-    assert_eq!(answer["policies"][0]["values"], Value::Null);
+    assert_eq!(answer["policies"][0]["results"], json!([]));
 
     for (path, status) in [
         (format!("/api/simulation/{}", Uuid::now_v7()), 404),
@@ -577,5 +600,58 @@ async fn both_result_tables_need_a_run_and_have_readable_columns(pool: PgPool) -
     let groups = read("sim_result", "&group_by=policy_name").await?;
     assert_eq!(groups["rows"][0]["count"], 2);
     assert_eq!(groups["rows"][0]["sum_lines_due"], "200");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_detail_has_a_result_for_each_condition(pool: PgPool) -> TestResult {
+    let keys = keys(&pool).await?;
+    let mut run = admit(&pool, &matrix_run()).await?;
+    run.finish(&matrix_result(result(keys)), Counters::default())
+        .await?;
+    let answer = get(&pool, &format!("/api/simulation/{}", run.run_id())).await?;
+    assert_eq!(answer["failed_cases"], 1);
+    assert_eq!(
+        answer["conditions"],
+        json!([
+            {"number": 1, "name": "today", "settings": {}, "changes": {},
+             "event_variants": {"run_time_pct": 1}},
+            {"number": 2, "name": "slow",
+             "settings": {"supplier_lead_time_days": {"percent": "20"}},
+             "changes": {"supplier_lead_time_days": {"percent": "20"}},
+             "event_variants": {"run_time_pct": 1}}
+        ])
+    );
+    assert_eq!(
+        answer["varied_conditions"],
+        json!(["supplier_lead_time_days"])
+    );
+    let path = "item_settings.safety_stock_days";
+    assert_eq!(answer["varied"], json!([path]));
+    let second = &answer["policies"][1];
+    assert_eq!(second["changes"], json!({path: {"set": 5}}));
+    let [today, slow] = [0, 1].map(|index| &second["results"][index]);
+    assert_eq!(
+        today["item_changes"],
+        json!([{"setting": "safety_stock_days", "group": "purchased", "items": 3, "changed": 2,
+                "not_possible": 0, "average_before": "0", "average_after": "18.4"}])
+    );
+    // The first policy misses 10 and 1 lines today, and the second one 5 and 1.
+    assert_eq!(
+        today["compared_with_first"]["missed_lines"],
+        json!({"better": 1, "equal": 1, "worse": 0})
+    );
+    assert_eq!(
+        slow,
+        &json!({
+            "condition_number": 2, "status": "failed",
+            "error_message": "trial 3, plan of 2026-01-06: no lot for test-gear",
+            "item_changes": [], "extra_days": null, "values": null, "work_centers": null, "compared_with_first": null
+        })
+    );
+    let list = get(&pool, "/api/simulation").await?;
+    let row = &list["simulations"][0];
+    assert_eq!(row["conditions"], json!(["today", "slow"]));
+    assert_eq!(row["failed_cases"], 1);
     Ok(())
 }

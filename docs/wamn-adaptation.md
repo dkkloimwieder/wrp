@@ -200,6 +200,7 @@ Keep these tables. Only `wamn-sim` writes them. Exclude them from the generated 
 | [0015](../migrations/0015_simulation_warnings.sql) | `sim_run.warnings` |
 | [0016](../migrations/0016_simulation_cancel.sql) | `sim_run.cancel_requested_at` and the status `canceled` |
 | [0017](../migrations/0017_simulation_charts.sql) | `sim_daily`, `sim_site_daily`, `sim_line_result`, `sim_item_stock`, `condition_number` and `condition_name` in `sim_result` and `sim_item_cost`, `sim_result.extra_days` |
+| [0018](../migrations/0018_simulation_cases.sql) | `sim_case` and its triggers, `sim_run.calculation_started_at`, `sim_run.seconds_per_replan`, `sim_run.start_data` |
 
 Also keep the triggers of migration 0017. They refuse each change of a finished run and of its results. Only the delete of the run removes them.
 The [simulation document](plan/wamn_sim_v0_1.md) defines the loop and the results.

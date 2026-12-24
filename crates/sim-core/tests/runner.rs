@@ -25,7 +25,9 @@ use sim_core::matrix::matrix;
 use sim_core::planner::Stage;
 use sim_core::result::{SimulationResult, TrialValues, round_stored, validate};
 use sim_core::runner::{NoRunWatch, RunWatch, TrialId, run};
-use sim_core::settings::{Condition, EventVariants, Policy, Range, RunSettings};
+use sim_core::settings::{
+    ByGroup, Change, Condition, EventVariants, ItemSettings, Policy, Range, RunSettings,
+};
 use sim_core::world::Opening;
 
 fn decimal(text: &str) -> Decimal {
@@ -582,4 +584,34 @@ fn a_sum_that_overflows_names_its_trial_for_every_number_of_threads() {
     data.settings.threads = Some(8);
     let text = run(&data, &FirstIsLast::default()).unwrap_err().to_string();
     assert!(text.starts_with(expected), "{text}");
+}
+
+#[test]
+fn a_fault_of_changed_data_fails_its_case_before_the_first_plan() {
+    let mut data = with_conditions(&plant(1).0, &["today", "later"], all_variants());
+    data.cases[1].fault = Some("the maximum is below the reorder point".into());
+    let text = run(&data, &NoRunWatch).unwrap_err().to_string();
+    let expected = "policy \"daily\", condition \"later\", trial 1, plan of 2026-01-05: \
+                    invalid start data: the maximum is below the reorder point";
+    assert!(text.starts_with(expected), "{text}");
+}
+
+#[test]
+fn cases_without_a_change_share_the_stored_inputs() {
+    let mut data = with_conditions(&plant(1).0, &["today", "later"], EventVariants::default());
+    let shared = |data: &StartData, case: usize| {
+        let inputs = data.inputs(&data.cases[case]).unwrap();
+        Arc::ptr_eq(&inputs, &data.bases[0])
+    };
+    // Events and the notice of sales change no data.
+    data.settings.conditions[1].sales_known_days = Some(Change::Set(5));
+    assert!((0..6).all(|case| shared(&data, case)));
+    data.settings.conditions[1].transfer_days = Some(Change::Set(5));
+    let own: Vec<_> = (0..6).map(|case| !shared(&data, case)).collect();
+    assert_eq!(own, [false, true, false, true, false, true]);
+    data.settings.policies[0].item_settings = ItemSettings {
+        safety_stock_days: Some(ByGroup::All(Change::Set(5))),
+        ..ItemSettings::default()
+    };
+    assert!(!shared(&data, 0));
 }

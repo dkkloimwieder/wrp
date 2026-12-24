@@ -1,6 +1,6 @@
 //! Result rows of a simulation and the reads of stored runs.
 
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -17,7 +17,7 @@ use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
-use crate::{Error, charts, error, settings};
+use crate::{Error, cases, charts, error, settings};
 
 // These limit the size of one JSON parameter. A trial has an entry for each
 // work center. A run can have more than 100,000 item costs.
@@ -28,7 +28,10 @@ pub(crate) const READ_ONLY: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ 
 
 const RUN_COLUMNS: &str = "id, engine_version, settings::text AS settings, status, trials_total,
     trials_done, replans_total, replans_done, started_at, heartbeat_at, completed_at, error_message,
-    cancel_requested_at, warnings::text AS warnings";
+    cancel_requested_at, warnings::text AS warnings, calculation_started_at, seconds_per_replan,
+    start_data::text AS start_data,
+    (SELECT count(*)::integer FROM sim_case
+     WHERE sim_run_id = sim_run.id AND sim_case.status = 'failed') AS failed_cases";
 
 /// The state of a stored run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, sqlx::Type)]
@@ -97,6 +100,14 @@ pub struct RunRecord {
     /// completed run adds a text for each policy with open lines after the extra days, and for
     /// each policy whose extra days an error ended.
     pub warnings: Option<Vec<String>>,
+    /// The end of the read of the start data. Absent before it, and for an old run.
+    pub calculation_started_at: Option<DateTime<Utc>>,
+    /// Wall time of the calculation divided by the replans, only for a completed run.
+    pub seconds_per_replan: Option<Decimal>,
+    /// Checksums of the start data by part. Absent for an old run.
+    pub start_data: Option<Value>,
+    /// Number of failed cases of a completed run.
+    pub failed_cases: u32,
 }
 
 /// A stored run with the values of each policy and trial.
@@ -137,36 +148,59 @@ impl RunRecord {
 
     /// Returns for each policy the settings that differ from the first policy.
     ///
+    /// A key is the path of the setting, for example `item_settings.safety_stock_days`.
     /// The name is not a difference, and "90.0" and "90" are the same decimal. The entry of the first policy is empty.
     /// The stored settings must have all values, because a default that is not
     /// stored has the value null here.
     #[must_use]
-    pub fn policy_changes(&self) -> Vec<BTreeMap<&str, &Value>> {
-        let Some(first) = policies(&self.settings).next() else {
-            return Vec::new();
-        };
-        policies(&self.settings)
-            .map(|policy| {
-                let names = first.keys().chain(policy.keys()).map(String::as_str);
-                names
-                    .filter(|name| {
-                        *name != "name" && !same_value(policy.get(*name), first.get(*name))
-                    })
-                    .map(|name| (name, policy.get(name).unwrap_or(&Value::Null)))
-                    .collect()
-            })
-            .collect()
+    pub fn policy_changes(&self) -> Vec<BTreeMap<String, &Value>> {
+        let policies: Vec<_> = policies(&self.settings).map(paths).collect();
+        differences(&policies)
     }
 
-    /// Returns the names of the settings that are not the same in all policies.
+    /// Returns the paths of the settings that are not the same in all policies.
     #[must_use]
-    pub fn varied(&self) -> BTreeSet<&str> {
-        let changes = self.policy_changes();
-        changes
-            .iter()
-            .flat_map(|policy| policy.keys().copied())
-            .collect()
+    pub fn varied(&self) -> BTreeSet<String> {
+        let changes = self.policy_changes().into_iter();
+        changes.flat_map(BTreeMap::into_keys).collect()
     }
+}
+
+/// Returns what differs from the first entry. The entry of the first one is empty.
+pub(crate) fn differences<'a>(
+    entries: &[BTreeMap<String, &'a Value>],
+) -> Vec<BTreeMap<String, &'a Value>> {
+    let Some(first) = entries.first() else {
+        return Vec::new();
+    };
+    let of = |entry: &BTreeMap<String, &'a Value>| {
+        let names = first.keys().chain(entry.keys());
+        names
+            .filter(|name| !same_value(entry.get(*name).copied(), first.get(*name).copied()))
+            .map(|name| {
+                let value = entry.get(name).copied();
+                (name.clone(), value.unwrap_or(&Value::Null))
+            })
+            .collect()
+    };
+    entries.iter().map(of).collect()
+}
+
+// Every setting except the name. Each item setting is one path with its complete value.
+fn paths(policy: &Map<String, Value>) -> BTreeMap<String, &Value> {
+    let mut paths = BTreeMap::new();
+    for (name, value) in policy.iter().filter(|(name, _)| *name != "name") {
+        match value.as_object().filter(|_| name == "item_settings") {
+            Some(items) => {
+                let items = items.iter();
+                paths.extend(items.map(|(item, value)| (format!("{name}.{item}"), value)));
+            }
+            None => {
+                paths.insert(name.clone(), value);
+            }
+        }
+    }
+    paths
 }
 
 pub(crate) fn policy_names(settings: &Value) -> Vec<&str> {
@@ -182,6 +216,10 @@ fn policies(settings: &Value) -> impl Iterator<Item = &Map<String, Value>> {
 
 // A decimal is stored as a text that keeps its decimal places.
 fn same_value(one: Option<&Value>, other: Option<&Value>) -> bool {
+    if let (Some(Value::Object(one)), Some(Value::Object(other))) = (one, other) {
+        let mut names = one.keys().chain(other.keys());
+        return names.all(|name| same_value(one.get(name), other.get(name)));
+    }
     let decimal = |value: Option<&Value>| value?.as_str()?.parse::<Decimal>().ok();
     match (decimal(one), decimal(other)) {
         (Some(one), Some(other)) => one == other,
@@ -293,57 +331,20 @@ pub async fn read_run(pool: &PgPool, id: Uuid) -> Result<StoredRun, Error> {
     let mut tx = pool.begin_with(READ_ONLY).await?;
     let record = record(&mut tx, id).await?;
     let results = if record.status == RunStatus::Completed {
-        Some(read_cases(&mut tx, id).await?)
+        let ends = cases::read(&mut tx, id).await?;
+        let rows = sqlx::query(
+            "SELECT *, work_centers::text AS work_center_text FROM sim_result
+             WHERE sim_run_id = $1 ORDER BY policy_number, condition_number, trial",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        Some(case_trials(&record, ends, &rows)?)
     } else {
         None
     };
     tx.commit().await?;
     Ok(StoredRun { record, results })
-}
-
-// The rows of the report have only one condition yet.
-async fn read_cases(db: &mut PgConnection, id: Uuid) -> Result<Vec<CaseTrials>, Error> {
-    let rows = sqlx::query(
-        "SELECT *, work_centers::text AS work_center_text FROM sim_result
-         WHERE sim_run_id = $1 ORDER BY policy_number, condition_number, trial",
-    )
-    .bind(id)
-    .fetch_all(db)
-    .await?;
-    let mut cases = BTreeMap::new();
-    for row in &rows {
-        let position = |name| Ok::<_, sqlx::Error>(position(count(row, name)?));
-        let case = Case {
-            policy: position("policy_number")?,
-            condition: position("condition_number")?,
-        };
-        let (_, trials) = match cases.entry(case) {
-            Entry::Occupied(case) => case.into_mut(),
-            Entry::Vacant(place) => {
-                let policy: String = row.try_get("policy_name")?;
-                let condition: String = row.try_get("condition_name")?;
-                place.insert(((policy, condition), Vec::new()))
-            }
-        };
-        trials.push(trial_values(row)?);
-    }
-    let cases = cases
-        .into_iter()
-        .map(|(case, ((policy, condition), trials))| CaseTrials {
-            case,
-            policy,
-            condition,
-            outcome: Ok(trials),
-        });
-    let cases: Vec<_> = cases.collect();
-    // The report depends on the rules that the stored result had.
-    validate_cases(&cases)?;
-    Ok(cases)
-}
-
-/// Returns the position of a stored number, which starts at 1.
-fn position(number: u32) -> usize {
-    usize::try_from(number).map_or(0, |number| number.saturating_sub(1))
 }
 
 /// The numbers of a case in the result tables, both from 1.
@@ -394,6 +395,9 @@ fn run_record(row: &PgRow) -> sqlx::Result<RunRecord> {
     let settings: String = row.try_get("settings")?;
     let warnings: Option<String> = row.try_get("warnings")?;
     let warnings = warnings.map(|text| serde_json::from_str(&text)).transpose();
+    let start_data: Option<String> = row.try_get("start_data")?;
+    let start_data = start_data.map(|text| serde_json::from_str(&text));
+    let start_data = start_data.transpose();
     Ok(RunRecord {
         id: row.try_get("id")?,
         engine_version: row.try_get("engine_version")?,
@@ -409,7 +413,55 @@ fn run_record(row: &PgRow) -> sqlx::Result<RunRecord> {
         completed_at: row.try_get("completed_at")?,
         error_message: row.try_get("error_message")?,
         warnings: warnings.map_err(decode)?,
+        calculation_started_at: row.try_get("calculation_started_at")?,
+        seconds_per_replan: row.try_get("seconds_per_replan")?,
+        start_data: start_data.map_err(decode)?,
+        failed_cases: count(row, "failed_cases")?,
     })
+}
+
+fn case_trials(
+    record: &RunRecord,
+    ends: Vec<cases::CaseEnd>,
+    rows: &[PgRow],
+) -> Result<Vec<CaseTrials>, Error> {
+    let mut trials: BTreeMap<Case, Vec<TrialValues>> = BTreeMap::new();
+    for row in rows {
+        let position = |name| Ok::<_, sqlx::Error>(count(row, name)?.saturating_sub(1));
+        let case = Case {
+            policy: usize::try_from(position("policy_number")?).map_err(decode)?,
+            condition: usize::try_from(position("condition_number")?).map_err(decode)?,
+        };
+        trials.entry(case).or_default().push(trial_values(row)?);
+    }
+    // A run from before the table of the cases has only completed ones.
+    let ends = if ends.is_empty() {
+        let known = trials.keys().map(|case| cases::CaseEnd {
+            case: *case,
+            failure: None,
+            item_changes: Vec::new(),
+        });
+        known.collect()
+    } else {
+        ends
+    };
+    // A failed case has no rows, so the names come from the settings.
+    let (policies, conditions) = (record.policy_names(), record.conditions());
+    let name = |found: Option<&str>| found.unwrap_or_default().to_owned();
+    let cases = ends.into_iter().map(|end| CaseTrials {
+        case: end.case,
+        policy: name(policies.get(end.case.policy).copied()),
+        condition: name(conditions.get(end.case.condition).map(|row| &*row.name)),
+        outcome: match end.failure {
+            Some(message) => Err(message),
+            None => Ok(trials.remove(&end.case).unwrap_or_default()),
+        },
+        item_changes: end.item_changes,
+    });
+    let cases: Vec<_> = cases.collect();
+    // The report depends on the rules that the stored result had.
+    validate_cases(&cases)?;
+    Ok(cases)
 }
 
 fn trial_values(row: &PgRow) -> sqlx::Result<TrialValues> {
@@ -467,7 +519,7 @@ fn count(row: &PgRow, name: &str) -> sqlx::Result<u32> {
     u32::try_from(row.try_get::<i32, _>(name)?).map_err(decode)
 }
 
-fn decode(source: impl std::error::Error + Send + Sync + 'static) -> sqlx::Error {
+pub(crate) fn decode(source: impl std::error::Error + Send + Sync + 'static) -> sqlx::Error {
     sqlx::Error::Decode(Box::new(source))
 }
 
@@ -477,6 +529,7 @@ fn decode(source: impl std::error::Error + Send + Sync + 'static) -> sqlx::Error
 /// one document at a time.
 pub(crate) struct Rows<'a> {
     run_id: Uuid,
+    cases: Vec<String>,
     trials: Vec<String>,
     item_costs: Vec<String>,
     charts: &'a Charts,
@@ -520,18 +573,17 @@ struct ItemRow<'a> {
     cost: &'a ItemCost,
 }
 
-pub(crate) fn rows(run_id: Uuid, result: &SimulationResult) -> Result<Rows<'_>, Error> {
+/// Makes the rows of a result. `messages` has the readable text of each failed case.
+pub(crate) fn rows<'a>(
+    run_id: Uuid,
+    result: &'a SimulationResult,
+    messages: &BTreeMap<Case, String>,
+) -> Result<Rows<'a>, Error> {
     validate(result)?;
     charts::check_ids(&result.charts)?;
     let sim_run_id = &run_id.to_string();
     let mut trials = Vec::new();
     for case in &result.cases {
-        if case.outcome.is_err() {
-            return Err(error::other_extent(format!(
-                "no values for policy {:?}",
-                case.policy
-            )));
-        }
         let (policy_number, condition_number) = case.case.numbers();
         for (trial, values) in case.trials().iter().enumerate() {
             for hours in &values.work_centers {
@@ -565,9 +617,14 @@ pub(crate) fn rows(run_id: Uuid, result: &SimulationResult) -> Result<Rows<'_>, 
             cost,
         });
     }
+    let ends = result.cases.iter();
+    let ends: Vec<_> = ends
+        .map(|case| cases::row(sim_run_id, case, messages))
+        .collect();
     Ok(Rows {
         run_id,
         charts: &result.charts,
+        cases: documents(&ends, TRIALS_PER_INSERT)?,
         trials: documents(&trials, TRIALS_PER_INSERT)?,
         item_costs: documents(&item_costs, ITEMS_PER_INSERT)?,
         warnings: [result.warnings.clone(), open_line_warnings(&result.cases)].concat(),
@@ -595,6 +652,11 @@ impl Rows<'_> {
     pub(crate) async fn insert(&self, db: &mut PgConnection) -> sqlx::Result<()> {
         for (sql, documents) in [
             (
+                "INSERT INTO sim_case
+                 SELECT * FROM jsonb_populate_recordset(NULL::sim_case, $1::text::jsonb)",
+                &self.cases,
+            ),
+            (
                 "INSERT INTO sim_result
                  SELECT * FROM jsonb_populate_recordset(NULL::sim_result, $1::text::jsonb)",
                 &self.trials,
@@ -602,10 +664,12 @@ impl Rows<'_> {
             (
                 // cost_difference is a generated column and takes no value.
                 "INSERT INTO sim_item_cost
-                     (sim_run_id, condition_number, condition_name, policy_number, policy_name, item_id, site_location_id, units,
+                     (sim_run_id, policy_number, policy_name, condition_number, condition_name,
+                      item_id, site_location_id, units,
                       standard_cost, run_cost, cause_lot_size, cause_run_time, cause_material,
                       cause_scrap, cause_source, cause_parts_cost)
-                 SELECT sim_run_id, condition_number, condition_name, policy_number, policy_name, item_id, site_location_id, units,
+                 SELECT sim_run_id, policy_number, policy_name, condition_number, condition_name,
+                        item_id, site_location_id, units,
                         standard_cost, run_cost, cause_lot_size, cause_run_time, cause_material,
                         cause_scrap, cause_source, cause_parts_cost
                  FROM jsonb_populate_recordset(NULL::sim_item_cost, $1::text::jsonb)",

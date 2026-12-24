@@ -84,8 +84,9 @@ async fn a_started_simulation_completes_with_real_numbers(pool: PgPool) -> TestR
     let warning = warnings[0].as_str().context("text")?;
     assert!(warning.starts_with("Last source for item"), "{warning}");
 
-    let values =
-        |policy: usize, name: &str| run["policies"][policy]["values"][name]["mean"].clone();
+    let values = |policy: usize, name: &str| {
+        run["policies"][policy]["results"][0]["values"][name]["mean"].clone()
+    };
     for policy in 0..2 {
         // Eleven lines with one before the counted days. A part of the valve takes
         // 60 days, and nobody orders the gasket of the cap.
@@ -95,7 +96,7 @@ async fn a_started_simulation_completes_with_real_numbers(pool: PgPool) -> TestR
             number(&values(policy, "lines_on_time"))? + number(&values(policy, "lines_late"))?;
         assert!((shipped - 8.0).abs() < 1e-9, "{shipped}");
         assert!(number(&values(policy, "run_hours"))? > 0.0);
-        let centers = run["policies"][policy]["work_centers"].as_array();
+        let centers = run["policies"][policy]["results"][0]["work_centers"].as_array();
         assert_eq!(centers.context("work centers")?.len(), 3);
     }
     assert!(number(&values(1, "setup_hours"))? < number(&values(0, "setup_hours"))?);
@@ -156,7 +157,7 @@ async fn faults_of_the_start_data_end_the_run_with_a_readable_text(pool: PgPool)
     );
     assert!(run["completed_at"].is_string());
     assert_eq!(run["warnings"], Value::Null);
-    assert_eq!(run["policies"][0]["values"], Value::Null);
+    assert_eq!(run["policies"][0]["results"], json!([]));
     let id = run["id"].as_str().context("id")?;
     for table in ["sim_result", "sim_item_cost"] {
         let rows = get(&pool, &format!("/api/simulation/table/{table}?run={id}")).await?;
@@ -290,7 +291,7 @@ async fn a_cancel_ends_a_long_run_without_results(pool: PgPool) -> TestResult {
     assert_eq!(run["error_message"], Value::Null);
     assert!(run["completed_at"].is_string() && run["cancel_requested_at"].is_string());
     assert!(run["replans_done"].as_u64() > Some(0));
-    assert_eq!(run["policies"][0]["values"], Value::Null);
+    assert_eq!(run["policies"][0]["results"], json!([]));
     let list = get(&pool, "/api/simulation?status=canceled").await?;
     assert_eq!(list["total"], 1);
     assert_eq!(list["simulations"][0]["status"], "canceled");

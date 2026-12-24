@@ -1,6 +1,6 @@
 //! Changes of the item settings in a policy.
 
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
@@ -16,6 +16,26 @@ pub enum Change<T> {
     Set(T),
     /// The stored value plus or minus this percent.
     Percent(Decimal),
+}
+
+impl Change<u32> {
+    /// Returns the changed number of days, rounded half up and not below zero.
+    #[must_use]
+    pub fn days(self, stored: u32) -> u32 {
+        match self {
+            Self::Set(days) => days,
+            Self::Percent(percent) => {
+                let factor = (Decimal::ONE_HUNDRED + percent).max(Decimal::ZERO);
+                let days = Decimal::from(stored).checked_mul(factor);
+                let days = days.map(|days| days / Decimal::ONE_HUNDRED);
+                let days = days.map(|days| {
+                    days.round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero)
+                });
+                days.and_then(|days| u32::try_from(days).ok())
+                    .unwrap_or(u32::MAX)
+            }
+        }
+    }
 }
 
 /// One value for all items, or one value for each item group.

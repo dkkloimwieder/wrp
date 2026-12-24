@@ -8,7 +8,7 @@ use sim_core::runner::{self, RunWatch, TrialId};
 use sqlx::PgPool;
 
 use crate::start::start_data_of_run;
-use crate::{CompleteSettings, Error, Progress, RunHandle, execute};
+use crate::{CompleteSettings, Error, Progress, RunHandle, StartFacts, execute};
 
 /// Reads the start data, calculates all trials and stores the end of the run.
 ///
@@ -20,12 +20,15 @@ pub(crate) async fn simulate(
     warned: impl FnOnce(&[String]),
 ) -> Result<(), Error> {
     let start = async |progress: Arc<Progress>| {
-        let data = start_data_of_run(pool, settings, &progress)
+        let (data, checksums) = start_data_of_run(pool, settings, &progress)
             .await
             .map_err(|error| error.to_string())?;
         warned(&data.warnings);
-        let warnings = data.warnings.clone();
-        Ok((data, warnings))
+        let facts = StartFacts {
+            warnings: data.warnings.clone(),
+            start_data: Some(checksums),
+        };
+        Ok((data, facts))
     };
     execute(run, start, |data, progress| {
         runner::run(&data, progress).map_err(|error| error.to_string())

@@ -54,6 +54,35 @@ impl Condition {
         }
     }
 
+    /// Returns whether the planning inputs or the factory differ from the stored data.
+    ///
+    /// The events and the notice of sales change only the trials.
+    #[must_use]
+    pub fn changes_data(&self) -> bool {
+        !self.has_same_data(&Self::new(STORED_DATA))
+    }
+
+    /// Returns whether two conditions have the same planning inputs and the same factory.
+    #[must_use]
+    pub fn has_same_data(&self, other: &Self) -> bool {
+        self.supplier_lead_time_days == other.supplier_lead_time_days
+            && self.transfer_days == other.transfer_days
+            && self.setup_time == other.setup_time
+            && self.sales_qty == other.sales_qty
+    }
+
+    /// Returns the days before its need date on which a plan sees a sale.
+    ///
+    /// Absent means that a plan sees every sale from the start on.
+    #[must_use]
+    pub fn known_days(&self) -> Option<u32> {
+        match self.sales_known_days {
+            Some(Change::Set(days)) => Some(days),
+            // The rules refuse a percent.
+            Some(Change::Percent(_)) | None => None,
+        }
+    }
+
     /// Checks every change.
     pub(super) fn validate(&self, path: &str, faults: &mut Faults) {
         // A new field does not compile until it is here.

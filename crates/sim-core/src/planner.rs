@@ -74,7 +74,8 @@ pub struct PolicyPlanner<'a, W> {
 impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
     /// Prepares the planner for a trial that starts with the opening of the inputs.
     ///
-    /// `horizons` has the calculation horizon of each planning day.
+    /// `horizons` has the calculation horizon of each planning day. A plan sees a
+    /// sale `sales_known_days` before its need date, or always without a value.
     ///
     /// # Errors
     ///
@@ -83,6 +84,7 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
         factory: &'a FactoryData,
         inputs: &'a PlanningInputs,
         horizons: &'a BTreeMap<NaiveDate, NaiveDate>,
+        sales_known_days: Option<u32>,
         policy: &'a Policy,
         watch: W,
     ) -> Result<Self, SimError> {
@@ -90,7 +92,7 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
             factory,
             policy,
             shop: Shop::new(factory, inputs)?,
-            input: PlanInput::new(factory, inputs, horizons, policy)?,
+            input: PlanInput::new(factory, inputs, horizons, sales_known_days, policy)?,
             watch,
         })
     }

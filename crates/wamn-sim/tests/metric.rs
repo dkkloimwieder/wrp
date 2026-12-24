@@ -923,7 +923,7 @@ async fn add_conditions(pool: &PgPool, run: Uuid) -> TestResult {
         .bind(table)
         .fetch_one(&mut *db)
         .await?;
-        // No run can do this yet, so the test turns the guard off.
+        // The run has ended, so the test turns the guard off.
         let sql = format!(
             "ALTER TABLE {table} DISABLE TRIGGER USER;
              INSERT INTO {table} (condition_number, {columns})
@@ -934,17 +934,31 @@ async fn add_conditions(pool: &PgPool, run: Uuid) -> TestResult {
             .execute(&mut *db)
             .await?;
     }
-    sqlx::raw_sql("ALTER TABLE sim_run DISABLE TRIGGER USER")
-        .execute(&mut *db)
-        .await?;
+    sqlx::raw_sql(
+        "ALTER TABLE sim_case DISABLE TRIGGER USER;
+         INSERT INTO sim_case
+             SELECT id, 1, 2, 'completed', NULL, '[]'::jsonb FROM sim_run
+             UNION ALL SELECT id, 2, 2, 'failed', E'trial 1: no lot\\n   0: frame', '[]' FROM sim_run;
+         ALTER TABLE sim_case ENABLE TRIGGER USER;
+         ALTER TABLE sim_run DISABLE TRIGGER USER",
+    )
+    .execute(&mut *db)
+    .await?;
     sqlx::query(
         "UPDATE sim_run SET trials_total = 20, settings = settings || $2::text::jsonb WHERE id = $1",
     )
     .bind(run)
     .bind(
-        json!({"conditions": [
-            {"name": "today"}, {"name": "slow supplier", "supplier_lead_time_days": {"set": 9}}
-        ]})
+        json!({
+            "conditions": [
+                {"name": "today"},
+                {"name": "slow supplier", "supplier_lead_time_days": {"set": 9}}
+            ],
+            "condition_matrix": [
+                {"name": "today", "condition": 1, "event_variants": {"run_time_pct": 1}},
+                {"name": "slow supplier", "condition": 2, "event_variants": {"run_time_pct": 1}}
+            ]
+        })
         .to_string(),
     )
     .execute(&mut *db)
@@ -963,9 +977,9 @@ async fn a_run_of_today_has_one_condition(pool: PgPool) -> TestResult {
     .await?;
     assert_eq!(names, [(1, "stored data".to_owned())]);
     let answer = read(&pool, run, &request("stock_value", "policy,condition", "")).await?;
-    // The condition has the events of the run, which has none here.
-    let entry =
-        json!({"value": 1, "label": "stored data", "name": null, "details": {"events": null}});
+    // A run without a matrix has the stored data and no variant of an event.
+    let entry = json!({"value": 1, "label": "stored data", "name": null,
+                       "details": {"event_variants": {}}});
     assert_eq!(answer["dimensions"][1]["members"], json!([entry]));
     assert_eq!(
         (&answer["total"], &answer["failed"]),
@@ -1006,14 +1020,25 @@ async fn an_answer_never_mixes_two_conditions(pool: PgPool) -> TestResult {
             |(policy, condition)| json!([{"policy": policy, "condition": condition}, {"count": 5}]),
         );
         assert_eq!(values(&answer, metric), rows, "{metric} {dated}");
+        // The answer says that this is no zero.
+        assert_eq!(
+            answer["failed"],
+            json!([{"policy": 2, "condition": 2, "error_message": "trial 1: no lot"}])
+        );
     }
     let mut second = request("lines_due,stock_value", "policy,week", "");
     second.filters.condition = Some([2].into());
     let answer = read(&pool, run, &second).await?;
     assert_eq!(answer["total"], 2);
     let slow = json!({"value": 2, "label": "slow supplier", "name": null,
-                      "details": {"supplier_lead_time_days": {"set": 9}}});
+                      "details": {"supplier_lead_time_days": {"set": 9},
+                                  "event_variants": {"run_time_pct": 1}}});
     assert_eq!(answer["filters"][0]["members"], json!([slow]));
+    assert_eq!(answer["failed"].as_array().map(Vec::len), Some(1));
+    second.filters.policy = Some([1].into());
+    let answer = read(&pool, run, &second).await?;
+    assert_eq!(answer["failed"], json!([]));
+    second.filters.policy = None;
     // The facts of a line come from a case that has results.
     let mut line = request("lines_due", "line,policy", "");
     line.filters = second.filters.clone();
@@ -1022,5 +1047,11 @@ async fn an_answer_never_mixes_two_conditions(pool: PgPool) -> TestResult {
         answer["dimensions"][0]["members"][0]["details"]["quantity"],
         "4"
     );
+
+    let results = wamn_sim::read_run(&pool, run).await?.results;
+    let results = results.ok_or("results")?;
+    let trials = results.iter().map(|case| case.trials().len());
+    assert_eq!(trials.collect::<Vec<_>>(), [5, 5, 5, 0]);
+    assert!(results[3].outcome.is_err());
     Ok(())
 }

@@ -30,6 +30,11 @@ impl StartedRun {
         self.run.run_id()
     }
 
+    /// Returns the settings that the run uses.
+    pub fn settings(&self) -> &CompleteSettings {
+        &self.settings
+    }
+
     /// Calculates the run and stores its results or its failure.
     ///
     /// `warned` gets the warnings of the start data as soon as they are known. The

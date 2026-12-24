@@ -272,8 +272,8 @@ async fn the_table_has_one_line_for_each_policy(pool: PgPool) -> TestResult {
             run.run_id()
         )
     );
-    run.save_warnings(&["The source ends".to_owned(), "No hours booked".to_owned()])
-        .await?;
+    let warnings = vec!["The source ends".to_owned(), "No hours booked".to_owned()];
+    run.start_calculation(&warnings.into()).await?;
     run.finish(&result(keys), DONE).await?;
     let stored = read_run(&pool, run.run_id()).await?;
     let text = format_run(&stored);
@@ -357,30 +357,5 @@ async fn the_schema_refuses_contradictory_rows(pool: PgPool) -> TestResult {
     // A run takes its results with it.
     sqlx::query("DELETE FROM sim_run").execute(&pool).await?;
     assert_eq!(result_rows(&pool).await?, (0, 0));
-    Ok(())
-}
-
-// Until the tables have a column for the condition, no result may lose it.
-#[sqlx::test(migrations = "../../migrations")]
-async fn results_without_a_place_in_the_tables_are_refused(pool: PgPool) -> TestResult {
-    let good = result(keys(&pool).await?);
-    let mut failed = good.clone();
-    failed.cases[1].outcome = Err("too many lots".into());
-    failed.item_costs.truncate(1);
-    let mut conditions = good.clone();
-    conditions.cases[1].case = sim_core::input::Case {
-        policy: 0,
-        condition: 1,
-    };
-    conditions.cases[1].policy = conditions.cases[0].policy.clone();
-    conditions.cases[1].condition = "slow".into();
-    conditions.item_costs.truncate(1);
-    let mut run = admit(&pool, &new_run()).await?;
-    for (result, text) in [(failed, "no values"), (conditions, "several conditions")] {
-        let error = run.finish(&result, DONE).await.expect_err("no place");
-        assert!(error.is_invalid_result(), "{error}");
-        assert!(error.to_string().contains(text), "{error}");
-    }
-    run.finish(&good, DONE).await?;
     Ok(())
 }

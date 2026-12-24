@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::charts::{Charts, LineResult};
 use crate::input::Case;
+use crate::item_settings::ItemChange;
 
 // Decimal columns have the type numeric(24,6).
 const STORED_SCALE: u32 = 6;
@@ -179,6 +180,8 @@ pub struct CaseTrials {
     ///
     /// The first set is trial 1.
     pub outcome: Result<Vec<TrialValues>, String>,
+    /// What the item settings of the policy changed.
+    pub item_changes: Vec<ItemChange>,
 }
 
 impl CaseTrials {

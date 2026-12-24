@@ -32,6 +32,8 @@ pub(crate) struct PlanInput<'a> {
     factory: &'a FactoryData,
     inputs: &'a PlanningInputs,
     horizons: &'a BTreeMap<NaiveDate, NaiveDate>,
+    #[expect(dead_code, reason = "sales that become known later are not built yet")]
+    sales_known_days: Option<u32>,
     display_days: u64,
     calendars: CalendarIndex<'a>,
     sources: HashMap<&'a str, &'a ItemSource>,
@@ -48,6 +50,7 @@ impl<'a> PlanInput<'a> {
         factory: &'a FactoryData,
         inputs: &'a PlanningInputs,
         horizons: &'a BTreeMap<NaiveDate, NaiveDate>,
+        sales_known_days: Option<u32>,
         policy: &Policy,
     ) -> Result<Self, SimError> {
         let days = factory.processing_days.iter();
@@ -55,6 +58,7 @@ impl<'a> PlanInput<'a> {
             factory,
             inputs,
             horizons,
+            sales_known_days,
             display_days: policy.display_horizon_days.into(),
             calendars: CalendarIndex::new(&inputs.snapshot)?,
             sources: inputs

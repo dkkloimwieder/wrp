@@ -9,6 +9,7 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 
 use crate::input::Case;
+use crate::item_settings::ItemChange;
 use crate::result::{
     CaseTrials, TRIAL_VALUES, TrialValues, ValueInfo, WORK_CENTER_VALUES, WorkCenterHours,
     round_stored,
@@ -26,6 +27,8 @@ pub struct CaseReport {
     pub condition: String,
     /// The statistics, or the message of a failed case.
     pub outcome: Result<CaseStatistics, String>,
+    /// What the item settings of the policy changed.
+    pub item_changes: Vec<ItemChange>,
 }
 
 /// The statistics of one completed case.
@@ -165,6 +168,7 @@ pub fn report(cases: &[CaseTrials]) -> Vec<CaseReport> {
             case: row.case,
             policy: row.policy.clone(),
             condition: row.condition.clone(),
+            item_changes: row.item_changes.clone(),
             outcome: match &row.outcome {
                 Ok(trials) => Ok(calculate(row, trials)),
                 Err(message) => Err(message.clone()),

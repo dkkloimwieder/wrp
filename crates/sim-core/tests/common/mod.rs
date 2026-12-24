@@ -25,12 +25,14 @@ use sim_core::assign::{NewPlan, RouteLine, Routes};
 use sim_core::basis::{CostBasis, Period, StationCalendar};
 use sim_core::calendar::{ClockDay, SimClock};
 use sim_core::charts::SalesLineOwner;
+use sim_core::demand::AverageDemand;
 use sim_core::engine::{
     Factory, Names, NoObserver, Observer, Planner, RandomEvents, TrialPlan, simulate,
 };
 use sim_core::fixture::{DAY_S, date};
 use sim_core::ids::{JobId, PurchaseId, SaleId, SupplyKey, TransferId};
 use sim_core::input::{Case, CaseStart, ConditionStart, FactoryData, PlanningInputs, StartData};
+use sim_core::item_settings::ItemContext;
 use sim_core::planner::{PlanWatch, PolicyPlanner, Stage};
 use sim_core::settings::{Policy, RunSettings};
 use sim_core::stations::Schedule;
@@ -499,6 +501,8 @@ impl Plant {
                 case: Case { policy, condition },
                 base: 0,
                 horizons: horizons.clone(),
+                item_changes: Vec::new(),
+                fault: None,
             });
         StartData {
             owners,
@@ -507,10 +511,12 @@ impl Plant {
             conditions: conditions
                 .map(|_| ConditionStart {
                     factory: factory.clone(),
+                    demand: AverageDemand::default(),
                 })
                 .collect(),
             settings,
             basis,
+            context: ItemContext::default(),
             warnings: Vec::new(),
         }
     }
@@ -536,7 +542,7 @@ impl Prepared {
             horizons,
             policy,
         } = self;
-        PolicyPlanner::new(factory, inputs, horizons, policy, watch).unwrap()
+        PolicyPlanner::new(factory, inputs, horizons, None, policy, watch).unwrap()
     }
 }
 

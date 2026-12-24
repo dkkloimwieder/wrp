@@ -14,7 +14,6 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sim_core::result::{TrialValues, WorkCenterHours};
-use sim_core::settings::STORED_DATA;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -22,8 +21,8 @@ pub use read::{
     AnswerDimension, AnswerMetric, Cell, FailedCase, KeyValue, Member, MetricAnswer, MetricRow,
 };
 
-use crate::store::{READ_ONLY, record};
-use crate::{Error, RunStatus};
+use crate::store::{READ_ONLY, record as read_record};
+use crate::{Error, RunStatus, record};
 
 /// Most metrics of one request.
 pub const MAX_METRICS: usize = 4;
@@ -1030,17 +1029,17 @@ pub const METRICS: &[Metric] = &[
 
 /// Returns the name and the settings of each condition of a run.
 ///
-/// A run without a list has one condition with the stored data and the events of the run.
+/// The settings also have the number of the variant of each event, so an event can be
+/// an axis of a chart.
 fn conditions(settings: &Value) -> Vec<(String, Map<String, Value>)> {
-    let entries = settings.get("conditions").and_then(Value::as_array);
-    let entries = entries.into_iter().flatten().filter_map(Value::as_object);
-    let mut conditions: Vec<_> = entries.map(named).collect();
-    if conditions.is_empty() {
-        let events = settings.get("events").cloned().unwrap_or_default();
-        let details = Map::from_iter([("events".to_owned(), events)]);
-        conditions.push((STORED_DATA.to_owned(), details));
-    }
+    let conditions = record::conditions(settings).into_iter();
     conditions
+        .map(|condition| {
+            let mut details = condition.settings;
+            details.insert("event_variants".into(), condition.event_variants.into());
+            (condition.name, details)
+        })
+        .collect()
 }
 
 /// Separates the name of a policy or a condition from its other settings.
@@ -1164,7 +1163,7 @@ pub async fn list_metrics(pool: &PgPool, run: Option<Uuid>) -> Result<MetricList
     let mut several = false;
     if let Some(id) = run {
         let mut tx = pool.begin_with(READ_ONLY).await?;
-        let record = record(&mut tx, id).await?;
+        let record = read_record(&mut tx, id).await?;
         let status = record.status;
         several = conditions(&record.settings).len() > 1;
         state = Some(if status == RunStatus::Completed {
@@ -1649,7 +1648,7 @@ pub async fn read_metrics(
 ) -> Result<MetricAnswer, Error> {
     // All reads must see the same state of the catalog.
     let mut tx = pool.begin_with(READ_ONLY).await?;
-    let record = record(&mut tx, run).await?;
+    let record = read_record(&mut tx, run).await?;
     if record.status != RunStatus::Completed {
         return Err(crate::error::run_without_results(run, record.status));
     }

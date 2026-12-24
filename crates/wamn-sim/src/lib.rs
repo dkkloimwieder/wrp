@@ -2,16 +2,21 @@
 
 #![warn(missing_docs)]
 
+mod cases;
 mod change;
 mod charts;
+mod check;
 mod control;
 mod engine;
 mod error;
+mod estimate;
+mod fingerprint;
 mod launch;
 mod manage;
 mod message;
 pub mod metric;
 mod problems;
+mod record;
 mod run;
 mod settings;
 mod start;
@@ -20,11 +25,14 @@ mod table;
 mod unbuilt;
 mod vary;
 
-pub use control::{Counters, NewRun, RunHandle, admit, fail_lost_runs};
+pub use check::{CheckAnswer, CheckedCase, Estimate, check_settings};
+pub use control::{Counters, NewRun, RunHandle, StartFacts, admit, fail_lost_runs};
 pub use error::Error;
+pub use estimate::{Speed, last_speed};
 pub use launch::{StartedRun, start_run};
 pub use manage::{MAX_DELETED_RUNS, cancel_run, delete_runs};
 pub use problems::{DataProblem, DataProblemCode};
+pub use record::StoredCondition;
 pub use run::{Progress, execute};
 pub use settings::{
     CompleteSettings, SimulationSettings, complete_settings, parse_settings, processors,
@@ -42,5 +50,7 @@ pub use vary::Vary;
 /// A run with a short time between two progress updates, for integration tests.
 #[cfg(feature = "test-util")]
 pub mod test_util {
+    pub use crate::fingerprint::tables as fingerprint_tables;
     pub use crate::run::execute_every;
+    pub use crate::start::start_data_unrestricted;
 }

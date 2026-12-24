@@ -1,10 +1,13 @@
 mod common;
 #[path = "../../wamn-sim/tests/common/mod.rs"]
 mod fake;
+#[path = "../../wamn-sim/tests/common/matrix.rs"]
+mod matrix;
 #[path = "../examples/openapi/mod.rs"]
 mod openapi;
 
 use anyhow::{Context, Result, ensure};
+use matrix::{matrix_result, matrix_run};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
@@ -786,12 +789,12 @@ async fn simulation_answers_match_the_document(pool: PgPool) -> fake::TestResult
     api.call("POST", start, &settings.to_string(), 409).await?;
     let path = format!("/api/simulation/{}", run.run_id());
     let running = api.get(&path).await?;
-    assert_eq!(running["policies"][0]["values"], Value::Null);
+    assert_eq!(running["policies"][0]["results"], json!([]));
     run.finish(&fake::result(fake), wamn_sim::Counters::default())
         .await?;
     let complete = api.get(&path).await?;
     assert_eq!(
-        complete["policies"][1]["values"]["lines_due"]["mean"],
+        complete["policies"][1]["results"][0]["values"]["lines_due"]["mean"],
         "100"
     );
     let list = api.get("/api/simulation").await?;
@@ -930,5 +933,26 @@ async fn the_detail_of_an_old_run_matches_the_document(pool: PgPool) -> fake::Te
         api.call("POST", "/api/simulation/run", &settings, 422)
             .await?;
     }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_detail_of_several_conditions_matches_the_document(pool: PgPool) -> fake::TestResult {
+    let api = Api {
+        pool,
+        doc: serde_json::from_str(&std::fs::read_to_string(FILE)?)?,
+    };
+    let keys = fake::keys(&api.pool).await?;
+    let mut run = wamn_sim::admit(&api.pool, &matrix_run()).await?;
+    let path = format!("/api/simulation/{}", run.run_id());
+    api.get(&path).await?;
+    run.finish(
+        &matrix_result(fake::result(keys)),
+        wamn_sim::Counters::default(),
+    )
+    .await?;
+    let answer = api.get(&path).await?;
+    assert_eq!(answer["policies"][1]["results"][1]["status"], "failed");
+    api.get("/api/simulation").await?;
     Ok(())
 }

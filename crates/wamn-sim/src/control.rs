@@ -3,8 +3,10 @@
 //! One database session owns the run. It holds the lock, writes the progress
 //! and writes the results. No other connection writes a result.
 
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use sim_core::result::SimulationResult;
 use sim_core::settings::SettingFault;
@@ -14,7 +16,7 @@ use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
 use tokio::time::sleep;
 use uuid::Uuid;
 
-use crate::{Error, RunStatus, error, message, store};
+use crate::{Error, RunStatus, error, message, record, store};
 
 // Database-wide advisory lock key, ASCII "WAMN-SIM".
 const SIMULATION_LOCK: i64 = i64::from_be_bytes(*b"WAMN-SIM");
@@ -33,12 +35,13 @@ pub(crate) const READ_COMMITTED: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 pub struct NewRun {
     /// The complete settings as a JSON object, with all defaults filled in.
     ///
-    /// The result must have the policies of the list `policies`, in its order
-    /// and with the same values of `name`.
+    /// The result must have the policies of the list `policies` in the conditions of
+    /// the list `condition_matrix`, in their order and with the same values of
+    /// `name`. Without a matrix, the only condition is the stored data.
     pub settings: Value,
-    /// Number of policies multiplied by the number of trials.
+    /// Number of policies multiplied by the conditions and the trials.
     pub trials_total: u32,
-    /// Number of replans of all policies and trials, if each trial uses all extra days.
+    /// Number of replans of all cases and trials, if each trial uses all extra days.
     pub replans_total: u32,
 }
 
@@ -52,12 +55,32 @@ pub struct RunHandle {
     run_id: Uuid,
     session: PgConnection,
     policies: Vec<String>,
+    conditions: Vec<String>,
     trials_total: u32,
+    calculation_started: Option<Instant>,
+}
+
+/// What a run knows about its start data before the first trial.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StartFacts {
+    /// Facts about the data that do not prevent the run.
+    pub warnings: Vec<String>,
+    /// Checksums of the data by part.
+    pub start_data: Option<Value>,
+}
+
+impl From<Vec<String>> for StartFacts {
+    fn from(warnings: Vec<String>) -> Self {
+        Self {
+            warnings,
+            start_data: None,
+        }
+    }
 }
 
 /// The end of a run that its own session stores.
 enum End<'a> {
-    Completed(&'a store::Rows<'a>),
+    Completed(&'a store::Rows<'a>, Option<Decimal>),
     Failed(&'a str),
     Canceled,
 }
@@ -65,7 +88,7 @@ enum End<'a> {
 /// Numbers of finished trials and replans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Counters {
-    /// Finished pairs of policy and trial.
+    /// Finished pairs of case and trial.
     pub trials: u32,
     /// Finished replans of all threads, and those that a finished trial did not need.
     pub replans: u32,
@@ -99,21 +122,24 @@ impl RunHandle {
         self.update(update).await
     }
 
-    /// Stores the warnings about the start data, also if there are none.
+    /// Stores the facts about the start data and the begin of the calculation.
     ///
     /// Returns whether somebody asked to cancel the run, as [Self::save_progress].
     ///
     /// # Errors
     ///
     /// Each failure is a [lost run](Error::is_run_lost). The run must stop.
-    pub async fn save_warnings(&mut self, warnings: &[String]) -> Result<bool, Error> {
+    pub async fn start_calculation(&mut self, facts: &StartFacts) -> Result<bool, Error> {
+        self.calculation_started = Some(Instant::now());
         let update = sqlx::query_scalar(
-            "UPDATE sim_run SET warnings = $2::text::jsonb, heartbeat_at = now()
+            "UPDATE sim_run SET warnings = $2::text::jsonb, start_data = $3::text::jsonb,
+                    calculation_started_at = now(), heartbeat_at = now()
              WHERE id = $1 AND status = 'running'
              RETURNING cancel_requested_at IS NOT NULL",
         )
         .bind(self.run_id)
-        .bind(json!(warnings).to_string());
+        .bind(json!(facts.warnings).to_string())
+        .bind(facts.start_data.as_ref().map(Value::to_string));
         self.update(update).await
     }
 
@@ -139,15 +165,32 @@ impl RunHandle {
     /// the run before this call. The run then has the status canceled and no
     /// results, and the lock is free.
     /// Rejects an [invalid result](Error::is_invalid_result) and a
-    /// [lost run](Error::is_run_lost). A result is also invalid if its policy
-    /// names or its number of trials differ from the start of the run.
+    /// [lost run](Error::is_run_lost). A result is also invalid if the names of its
+    /// policies and conditions or its number of trials differ from the start of the
+    /// run. A failed case has only its message, which gets business numbers here.
     /// Database errors roll back all rows. After a lost connection during the
     /// commit, the error is a [database error](Error::is_database) and the
     /// stored status decides whether the run is completed.
     pub async fn finish(&mut self, result: &SimulationResult, done: Counters) -> Result<(), Error> {
-        let rows = store::rows(self.run_id, result)?;
+        let seconds = self.seconds_per_replan(done);
         self.check_extent(result)?;
-        self.end(End::Completed(&rows), done).await
+        let mut messages = BTreeMap::new();
+        for case in &result.cases {
+            if let Err(message) = &case.outcome {
+                messages.insert(case.case, self.readable(message).await);
+            }
+        }
+        let rows = store::rows(self.run_id, result, &messages)?;
+        self.end(End::Completed(&rows, seconds), done).await
+    }
+
+    // The threads work at the same time, so this is not the time of one replan.
+    fn seconds_per_replan(&self, done: Counters) -> Option<Decimal> {
+        let micros = self.calculation_started?.elapsed().as_micros();
+        let seconds = Decimal::from_i128_with_scale(i128::try_from(micros).ok()?, 6);
+        let each = seconds.checked_div(done.replans.into())?;
+        // The column needs a number above zero.
+        Some(each.round_dp(9).max(Decimal::new(1, 9)))
     }
 
     /// Replaces the keys in the text of a failure by business numbers.
@@ -182,17 +225,17 @@ impl RunHandle {
         let (mut tx, cancel_requested) = lock_running(&mut self.session, run_id).await?;
         // Somebody already has the answer that the run is canceled.
         let end = if cancel_requested { End::Canceled } else { end };
-        let (status, message) = match end {
-            End::Completed(rows) => {
+        let (status, message, seconds) = match end {
+            End::Completed(rows, seconds) => {
                 rows.insert(&mut tx).await.map_err(write_failed)?;
-                (RunStatus::Completed, None)
+                (RunStatus::Completed, None, seconds)
             }
-            End::Failed(message) => (RunStatus::Failed, Some(message)),
-            End::Canceled => (RunStatus::Canceled, None),
+            End::Failed(message) => (RunStatus::Failed, Some(message), None),
+            End::Canceled => (RunStatus::Canceled, None, None),
         };
         sqlx::query(
             "UPDATE sim_run SET status = $4, error_message = $5, completed_at = now(),
-                    heartbeat_at = now(),
+                    heartbeat_at = now(), seconds_per_replan = $6,
                     trials_done = least($2, trials_total),
                     replans_done = least($3, replans_total)
              WHERE id = $1 RETURNING id",
@@ -202,6 +245,7 @@ impl RunHandle {
         .bind(i64::from(done.replans))
         .bind(status)
         .bind(message)
+        .bind(seconds)
         .fetch_one(&mut *tx)
         .await
         .map_err(write_failed)?;
@@ -213,23 +257,32 @@ impl RunHandle {
         Ok(())
     }
 
-    // The policies of a stored run come from the settings and from the results.
+    // The names of a stored run come from the settings and from the results.
     fn check_extent(&self, result: &SimulationResult) -> Result<(), Error> {
-        // The rows have only one condition, so each case is another policy.
-        let names = result.cases.iter().map(|case| &case.policy);
-        if !names.clone().eq(&self.policies) {
+        let found = result
+            .cases
+            .iter()
+            .map(|case| (&case.policy, &case.condition));
+        let policies = self.policies.iter();
+        let expected = policies.flat_map(|policy| self.conditions.iter().map(move |c| (policy, c)));
+        if !found.clone().eq(expected.clone()) {
             return Err(error::other_extent(format!(
-                "policies {:?}, but the run has {:?}",
-                names.collect::<Vec<_>>(),
-                self.policies
+                "policies and conditions {:?}, but the run has {:?}",
+                found.collect::<Vec<_>>(),
+                expected.collect::<Vec<_>>()
             )));
         }
-        let trials: usize = result.cases.iter().map(|case| case.trials().len()).sum();
-        if u32::try_from(trials) != Ok(self.trials_total) {
-            return Err(error::other_extent(format!(
-                "{trials} trials of all policies, but the run has {}",
-                self.trials_total
-            )));
+        let total = usize::try_from(self.trials_total).unwrap_or(usize::MAX);
+        let cases = result.cases.iter().filter(|case| case.outcome.is_ok());
+        for case in cases {
+            let trials = case.trials().len();
+            if trials.checked_mul(result.cases.len()) != Some(total) {
+                return Err(error::other_extent(format!(
+                    "{trials} trials for policy {:?}, but the run has {total} for {} cases",
+                    case.policy,
+                    result.cases.len()
+                )));
+            }
         }
         Ok(())
     }
@@ -311,7 +364,12 @@ pub async fn admit(pool: &PgPool, new: &NewRun) -> Result<RunHandle, Error> {
             .into_iter()
             .map(Into::into)
             .collect(),
+        conditions: record::conditions(&new.settings)
+            .into_iter()
+            .map(|condition| condition.name)
+            .collect(),
         trials_total: new.trials_total,
+        calculation_started: None,
     })
 }
 

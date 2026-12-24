@@ -30,6 +30,7 @@ fn case(policy: &str, condition: &str, outcome: Result<Vec<TrialValues>, String>
         policy: policy.into(),
         condition: condition.into(),
         outcome,
+        item_changes: Vec::new(),
     }
 }
 

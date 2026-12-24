@@ -834,14 +834,17 @@ curl -fsS "$api/simulation?status=completed&limit=10" | jq '.simulations'
 - `warnings` in the detail lists facts about the data that do not stop the run. For example, the last source of an item can end after the last plan, but within its horizon. The list is null until the run has read its data. The service also writes the warnings to its log.
 - If another simulation runs in the database, the answer is HTTP 409 with its `run_id`.
 - `replans_total` has the plans of all extra days. If a trial ends earlier, `replans_done` also counts the plans that it did not need. So the quotient never falls, and it reaches 1 only with the last trial.
+- `remaining_seconds` estimates the rest of the calculation. It is null until each thread has made one plan.
 - `heartbeat_at` changes about every two seconds. If it is much older, the service of the run stopped. The next start of the service or of a simulation marks such a run as `failed`. A cancel ends it at once.
 
-When the status is `completed`, the detail has the report of each policy and the comparison with the first one. `policies[].extra_days` has the mean and the highest number of extra days and of open lines. It is null for a run from before the extra days.
+When the status is `completed`, `policies[].results` has the report of the policy for each of the `conditions` and the comparison with the first policy.
+`results[].extra_days` has the mean and the highest number of extra days and of open lines. It is null for a run from before the extra days.
+A result can have the status `failed` with a message. The other results of the run stay valid.
 Read single trials and the cost of each item with the [table read](#read-one-table). The parameter `run` is required here.
 
 ```bash
 curl -fsS "$api/simulation/$run_id" |
-  jq '.policies[] | {name, missed: .values.missed_lines, stock: .values.stock_value_avg}'
+  jq '.policies[] | {name, results: [.results[] | {condition_number, missed: .values.missed_lines, stock: .values.stock_value_avg}]}'
 curl -fsS "$api/simulation/table/sim_result?run=$run_id&sort=policy_number,trial" | jq '.total'
 curl -fsS "$api/simulation/table/sim_item_cost?run=$run_id&sort=-cost_difference&limit=5" | jq '.rows'
 ```
@@ -975,6 +978,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0015](migrations/0015_simulation_warnings.sql) adds `warnings` to `sim_run`.
 - [0016](migrations/0016_simulation_cancel.sql) adds the state `canceled` and `cancel_requested_at` to `sim_run`.
 - [0017](migrations/0017_simulation_charts.sql) creates `sim_daily`, `sim_site_daily`, `sim_line_result` and `sim_item_stock` with the values for charts. It adds `condition_number` and `condition_name` to `sim_result` and `sim_item_cost`, adds the nullable `extra_days` to `sim_result` and refuses later changes of finished simulations and their results.
+- [0018](migrations/0018_simulation_cases.sql) creates `sim_case` and adds the start of the calculation, its speed and the checksums of the start data to `sim_run`.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.

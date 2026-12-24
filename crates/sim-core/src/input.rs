@@ -15,10 +15,12 @@ use crate::assign::Routes;
 use crate::basis::CostBasis;
 use crate::calendar::SimClock;
 use crate::charts::{ChartInput, ChartPlan, SalesLineOwner};
+use crate::demand::AverageDemand;
 use crate::engine::{Factory, Names};
-use crate::settings::RunSettings;
+use crate::item_settings::{ItemChange, ItemContext};
+use crate::settings::{Condition, Policy, RunSettings};
 use crate::world::{OpenPurchase, OpenSale, Opening};
-use crate::{SimError, error};
+use crate::{SimError, conditions, error, item_settings};
 
 /// Data of the factory that every policy shares.
 #[derive(Debug, Clone)]
@@ -229,6 +231,10 @@ pub struct CaseStart {
     pub base: usize,
     /// Calculation horizon of each planning day.
     pub horizons: Arc<BTreeMap<NaiveDate, NaiveDate>>,
+    /// What the item settings of the policy changed.
+    pub item_changes: Vec<ItemChange>,
+    /// Why MRP refuses the changed data of this case. The stored data is valid.
+    pub fault: Option<String>,
 }
 
 /// Start data of one condition.
@@ -236,6 +242,8 @@ pub struct CaseStart {
 pub struct ConditionStart {
     /// The factory that all policies share in this condition.
     pub factory: Arc<FactoryData>,
+    /// Average demand of the items. It is empty if no policy has item settings.
+    pub demand: AverageDemand,
 }
 
 /// Everything that a run needs after the last read of the database.
@@ -245,6 +253,8 @@ pub struct StartData {
     pub settings: RunSettings,
     /// Standard costs, rates and counted days.
     pub basis: CostBasis,
+    /// Facts about the stored items. It is empty if no policy has item settings.
+    pub context: ItemContext,
     /// Planning inputs with the stored data, one for each set of planning settings.
     pub bases: Vec<Arc<PlanningInputs>>,
     /// Data of each condition in the order of the settings.
@@ -271,6 +281,19 @@ impl StartData {
         let factory = &self.conditions.first().ok_or_else(missing)?.factory;
         // A policy changes no sale, so each condition has one list.
         let base = self.bases.first().ok_or_else(missing)?;
+        let mut sales = Vec::with_capacity(self.settings.conditions.len());
+        for condition in &self.settings.conditions {
+            let mut inputs = Arc::clone(base);
+            if condition.changes_data() {
+                conditions::apply(Arc::make_mut(&mut inputs), condition, self.settings.seed)?;
+            }
+            sales.push(inputs);
+        }
+        let mut cases = Vec::with_capacity(self.cases.len());
+        for start in &self.cases {
+            let inputs = sales.get(start.case.condition).ok_or_else(missing)?;
+            cases.push((start.case, inputs.opening.sales.as_slice()));
+        }
         let names = factory.names.items.iter();
         let ids: BTreeMap<_, _> = names.map(|(id, number)| (number, id)).collect();
         let listed = self.settings.stock_items.iter();
@@ -278,11 +301,7 @@ impl StartData {
             clock: &factory.clock,
             basis: &self.basis,
             trials: self.settings.trials,
-            cases: self
-                .cases
-                .iter()
-                .map(|start| (start.case, base.opening.sales.as_slice()))
-                .collect(),
+            cases,
             owners: &self.owners,
             stock_items: listed
                 .clone()
@@ -303,16 +322,56 @@ impl StartData {
         Ok(plan)
     }
 
-    /// Returns the planning inputs of a case.
+    /// Returns the planning inputs of a case with the changes of its condition and policy.
     ///
-    /// Cases without a change of the stored data share them.
+    /// Cases without a change of the stored data share them. A copy with changes
+    /// can be large, so nobody keeps it after the trial.
     ///
     /// # Errors
     ///
-    /// Returns invalid start data if the case names inputs that do not exist.
-    pub fn inputs(&self, case: &CaseStart) -> Result<Arc<PlanningInputs>, SimError> {
-        let base = self.bases.get(case.base);
-        base.cloned()
-            .ok_or_else(|| error::invalid_start("each case needs its planning inputs"))
+    /// Returns invalid start data if the case names data that does not exist, and
+    /// the errors of [changed_inputs].
+    pub fn inputs(&self, start: &CaseStart) -> Result<Arc<PlanningInputs>, SimError> {
+        let missing = || error::invalid_start("each case needs its planning inputs");
+        let base = self.bases.get(start.base).ok_or_else(missing)?;
+        let Case { policy, condition } = start.case;
+        let data = self.conditions.get(condition).ok_or_else(missing)?;
+        let policy = self.settings.policies.get(policy).ok_or_else(missing)?;
+        let condition = self.settings.conditions.get(condition);
+        let condition = condition.ok_or_else(missing)?;
+        if !changes_inputs(policy, condition) {
+            return Ok(Arc::clone(base));
+        }
+        let seed = self.settings.seed;
+        let (inputs, _) =
+            changed_inputs(base, policy, condition, seed, &self.context, &data.demand)?;
+        Ok(Arc::new(inputs))
     }
+}
+
+/// Returns whether a case has other planning inputs than the stored data.
+#[must_use]
+pub fn changes_inputs(policy: &Policy, condition: &Condition) -> bool {
+    condition.changes_data() || !policy.item_settings.is_empty()
+}
+
+/// Copies the stored inputs and applies first the condition and then the policy.
+///
+/// The second value has what the item settings changed.
+///
+/// # Errors
+///
+/// Returns an error if a changed value is outside the numbers of MRP.
+pub fn changed_inputs(
+    base: &PlanningInputs,
+    policy: &Policy,
+    condition: &Condition,
+    seed: u64,
+    context: &ItemContext,
+    demand: &AverageDemand,
+) -> Result<(PlanningInputs, Vec<ItemChange>), SimError> {
+    let mut inputs = base.clone();
+    conditions::apply(&mut inputs, condition, seed)?;
+    let changes = item_settings::apply(&mut inputs, policy, context, demand)?;
+    Ok((inputs, changes))
 }

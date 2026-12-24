@@ -28,6 +28,7 @@ fn assert_valid(values: &TrialValues) {
             policy: "base".into(),
             condition: "stored data".into(),
             outcome: Ok(vec![values.clone()]),
+            item_changes: Vec::new(),
         }],
         item_costs: Vec::new(),
         charts: Charts::default(),

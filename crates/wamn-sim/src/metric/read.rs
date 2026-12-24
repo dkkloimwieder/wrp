@@ -23,7 +23,7 @@ use super::{
     TRIALS, Tally, conditions, named, statistic_names,
 };
 use crate::store::{CaseNumbers as Case, read_trials};
-use crate::{Error, RunRecord, error};
+use crate::{Error, RunRecord, cases, error};
 
 /// The answer of a request.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -189,6 +189,8 @@ struct Plan {
     cases: Vec<Case>,
     /// Records of each dimension of the rows with an ID.
     records: BTreeMap<Dimension, Records>,
+    /// Selected cases without results.
+    failed: Vec<FailedCase>,
 }
 
 fn week(date: NaiveDate) -> NaiveDate {
@@ -399,6 +401,17 @@ pub(super) async fn answer(
         })
     });
     let cases: Vec<_> = cases.collect();
+    let mut messages = failed_cases(db, run.id).await?;
+    // A failed case has no rows. It must not look like a case with zero lines.
+    let (cases, without): (Vec<_>, Vec<_>) = cases
+        .into_iter()
+        .partition(|case| !messages.contains_key(case));
+    let failed = without.into_iter().map(|case| FailedCase {
+        policy: case.policy,
+        condition: case.condition,
+        error_message: messages.remove(&case).unwrap_or_default(),
+    });
+    let failed: Vec<_> = failed.collect();
 
     let mut records = BTreeMap::new();
     for dimension in &query.by {
@@ -413,6 +426,7 @@ pub(super) async fn answer(
         trials,
         cases,
         records,
+        failed,
     });
 
     let mut tables = Vec::with_capacity(places.len());
@@ -454,6 +468,19 @@ pub(super) async fn answer(
     }
     let sorted = blocking(move || Sorted::new(tables)).await?;
     page(db, run, &plan, &sorted).await
+}
+
+/// Reads the message of each failed case. An old run has none.
+async fn failed_cases(db: &mut PgConnection, run: Uuid) -> sqlx::Result<BTreeMap<Case, String>> {
+    let ends = cases::read(db, run).await?.into_iter();
+    let failed = ends.filter_map(|end| {
+        let (policy, condition) = end.case.numbers();
+        // A library can append its stack after the first line.
+        let message = end.failure?;
+        let message = message.lines().next().unwrap_or_default().to_owned();
+        Some((Case { policy, condition }, message))
+    });
+    Ok(failed.collect())
 }
 
 /// Runs a calculation outside the threads of the database sessions.
@@ -1435,8 +1462,7 @@ async fn page(
         statistics: names,
         dimensions,
         filters,
-        // Today one failed case ends the whole run, so a completed run has all results.
-        failed: Vec::new(),
+        failed: plan.failed.clone(),
         rows,
         total: sorted.groups.len(),
     })

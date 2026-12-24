@@ -262,6 +262,7 @@ fn row_31_the_plant_total_leaves_out_the_cost_of_lower_levels() {
             policy: "base".into(),
             condition: "stored data".into(),
             outcome: Ok(vec![v.clone()]),
+            item_changes: Vec::new(),
         }],
         item_costs,
         charts: Charts::default(),

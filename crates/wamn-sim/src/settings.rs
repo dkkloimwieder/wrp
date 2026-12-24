@@ -14,8 +14,8 @@ use serde_json::{Map, Value, json};
 use sim_core::matrix::matrix;
 use sim_core::registry::{self, Place, SETTINGS};
 use sim_core::settings::{
-    CombineDays, EQUAL_VARIANT, EventKey, FaultCode, LOW_ABOVE_HIGH, MAX_POLICIES, MAX_STOCK_ITEMS,
-    RunSettings, SettingFault, too_many_cases,
+    CombineDays, Condition, EQUAL_VARIANT, EventKey, FaultCode, LOW_ABOVE_HIGH, MAX_POLICIES,
+    MAX_STOCK_ITEMS, RunSettings, SettingFault, too_many_cases,
 };
 use sqlx::{PgConnection, PgPool};
 
@@ -59,7 +59,13 @@ pub struct CompleteSettings {
     /// A text that tells runs apart.
     pub note: Option<String>,
     /// All other settings. The threads and every value of a policy are present.
+    ///
+    /// The conditions are the matrix of the entries and the event variants.
     pub run: RunSettings,
+    /// The conditions before the matrix. A new start makes the same matrix from them.
+    pub entries: Vec<Condition>,
+    /// What the user wrote before `vary` made more entries. Absent without `vary`.
+    pub generated_from: Option<Value>,
     /// The planning time zone. The start data must have the same one.
     pub timezone: String,
 }
@@ -550,7 +556,12 @@ pub(crate) async fn complete(
     )
     .fetch_one(db)
     .await?;
-    let SimulationSettings { note, mut run, .. } = settings;
+    let SimulationSettings {
+        note,
+        mut run,
+        vary,
+        vary_combinations,
+    } = settings;
     run.threads.get_or_insert_with(processors);
     for policy in &mut run.policies {
         policy.plan_capacity.get_or_insert(plan_capacity);
@@ -565,26 +576,53 @@ pub(crate) async fn complete(
                 CombineDays::Days(days.unsigned_abs())
             }));
     }
-    run.conditions = matrix(&run.conditions, &run.event_variants);
+    // Equal entries are equal only with their system settings.
+    let expanded = vary::expand(run, &vary, vary_combinations)?;
+    let mut run = expanded.settings;
+    let entries = run.conditions;
+    run.conditions = matrix(&entries, &run.event_variants);
     Ok(CompleteSettings {
         note,
+        entries,
+        generated_from: expanded.generated_from,
         run,
         timezone,
     })
 }
 
 // These fields are results of the start. A new start does not accept them.
-const ADDED: [&str; 3] = ["timezone", "counted_from", "end_date"];
+const ADDED: [&str; 5] = [
+    "timezone",
+    "counted_from",
+    "end_date",
+    "condition_matrix",
+    "generated_from",
+];
 
 /// Builds the stored settings. Every field is present, and an event that is off has an empty list.
 pub(crate) fn document(settings: &CompleteSettings) -> Result<Value, Error> {
     let encode = |source| Error::from(sqlx::Error::Encode(Box::new(source)));
     let run = &settings.run;
     let mut document = serde_json::to_value(run).map_err(encode)?;
-    // Every run has only the stored data as its condition, so nobody needs the list yet.
-    if let Some(fields) = document.as_object_mut() {
-        fields.remove("conditions");
+    for policy in document["policies"].as_array_mut().into_iter().flatten() {
+        // Without a change, the types leave the field out.
+        if policy["item_settings"].is_null() {
+            policy["item_settings"] = json!({});
+        }
     }
+    // Each entry of the matrix has the number of its entry in the settings.
+    let combinations = run.event_variants.combinations();
+    let matrix = run.conditions.iter().enumerate();
+    let matrix = matrix.map(|(index, condition)| {
+        json!({
+            "name": condition.name,
+            "condition": index / combinations + 1,
+            "event_variants": condition.event_variants,
+        })
+    });
+    document["condition_matrix"] = matrix.collect();
+    document["conditions"] = serde_json::to_value(&settings.entries).map_err(encode)?;
+    document["generated_from"] = json!(settings.generated_from);
     document["note"] = json!(settings.note);
     document["timezone"] = json!(settings.timezone);
     document["counted_from"] = json!(run.counted_from());

@@ -19,16 +19,20 @@ use mrp_core::{
 };
 use rust_decimal::Decimal;
 use sched_core::{ResourceSelector, SchedTime, StaticSchedule};
+use serde_json::Value;
 use sim_core::SimError;
 use sim_core::assign::{RouteLine, Routes};
 use sim_core::basis::{CostBasis, Period, StationCalendar};
 use sim_core::calendar::{ClockDay, SimClock};
 use sim_core::charts::SalesLineOwner;
+use sim_core::demand::{AverageDemand, average_demand};
 use sim_core::engine::Names;
 use sim_core::input::{
     Case, CaseStart, ConditionStart, FactoryData, PlanningInputs, SalesDetails, StartData,
+    changed_inputs, changes_inputs,
 };
-use sim_core::settings::{CombineDays, Policy, RunSettings};
+use sim_core::item_settings::{self, ItemChange, ItemContext};
+use sim_core::settings::{CombineDays, Condition, Policy, RunSettings};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 use wamn_mrp::extract::{cost_input, cost_snapshot};
@@ -36,7 +40,10 @@ use wamn_mrp::{ExtractOptions, Extracted, extract_on};
 use wamn_sched::static_on;
 
 use crate::settings::check;
-use crate::{CompleteSettings, DataProblem, DataProblemCode, Error, Progress, error, problems};
+use crate::{
+    CompleteSettings, DataProblem, DataProblemCode, Error, Progress, error, fingerprint, problems,
+    processors,
+};
 
 /// Days after the last extra day in which every site must have a working day.
 const CLOSED_DAYS: u32 = 366;
@@ -69,29 +76,39 @@ const STATIONS: &str =
 /// Other invalid catalog data gives the error of MRP or of the scheduler.
 /// Also fails if the planning time zone is not the one of the settings.
 pub async fn start_data(pool: &PgPool, settings: &CompleteSettings) -> Result<StartData, Error> {
-    start_data_of_run(pool, settings, &Arc::default()).await
+    // Not every caller gets its settings from complete_settings.
+    check(&settings.run, &[])?;
+    let (data, _) = start_data_of_run(pool, settings, &Arc::default()).await?;
+    Ok(data)
+}
+
+/// Does the work of [start_data] also for settings that have no effect yet.
+///
+/// # Errors
+///
+/// Returns the errors of [start_data].
+#[cfg(feature = "test-util")]
+pub async fn start_data_unrestricted(
+    pool: &PgPool,
+    settings: &CompleteSettings,
+) -> Result<StartData, Error> {
+    let (data, _) = start_data_of_run(pool, settings, &Arc::default()).await?;
+    Ok(data)
 }
 
 /// Does the work of [start_data] with the threads of a run that somebody can cancel.
+///
+/// The second value has the checksums of the data.
 pub(crate) async fn start_data_of_run(
     pool: &PgPool,
     settings: &CompleteSettings,
     progress: &Arc<Progress>,
-) -> Result<StartData, Error> {
+) -> Result<(StartData, Value), Error> {
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
-    let data = match read(&mut tx, settings, progress).await {
-        // Another read takes long with many items, so this is only for the errors that need it.
-        Err(error) if settings.run.max_extra_days > 0 && error.can_need_a_shorter_range() => {
-            let mut settings = settings.clone();
-            settings.run.max_extra_days = 0;
-            let mut data = read(&mut tx, &settings, progress).await?;
-            data.warnings.insert(0, fewer_days(0, &error.to_string()));
-            data
-        }
-        data => data?,
-    };
+    let data = read_shorter(&mut tx, settings, progress).await?;
+    let checksums = fingerprint::fingerprint(&mut tx).await?;
     tx.commit().await?;
     // The total of the run has the plans of all extra days.
     let count = |run: &RunSettings, policy| run.replan_dates(policy).count();
@@ -100,7 +117,26 @@ pub(crate) async fn start_data_of_run(
         u32::try_from(plans).unwrap_or(u32::MAX)
     });
     progress.set_impossible(impossible.collect());
-    Ok(data)
+    Ok((data, checksums))
+}
+
+/// Reads the data, and reads it again without the extra days if they are the reason of an error.
+async fn read_shorter(
+    db: &mut PgConnection,
+    settings: &CompleteSettings,
+    progress: &Arc<Progress>,
+) -> Result<StartData, Error> {
+    match read(db, settings, progress).await {
+        // Another read takes long with many items, so this is only for the errors that need it.
+        Err(error) if settings.run.max_extra_days > 0 && error.can_need_a_shorter_range() => {
+            let mut settings = settings.clone();
+            settings.run.max_extra_days = 0;
+            let mut data = read(db, &settings, progress).await?;
+            data.warnings.insert(0, fewer_days(0, &error.to_string()));
+            Ok(data)
+        }
+        read => read,
+    }
 }
 
 /// Tells why a run has fewer extra days than its settings.
@@ -165,7 +201,9 @@ struct Group {
 /// A long snapshot with the calculation horizon of each planning day.
 struct Long {
     snapshot: PlanningSnapshot,
-    horizons: BTreeMap<NaiveDate, NaiveDate>,
+    horizons: Arc<BTreeMap<NaiveDate, NaiveDate>>,
+    /// Each planning day with the end of its display horizon.
+    days: Arc<Vec<(NaiveDate, NaiveDate)>>,
     warnings: Vec<String>,
     /// Items without a valid source, with the date of the first such plan and
     /// a text about the nearest sources.
@@ -180,7 +218,7 @@ async fn read(
     progress: &Arc<Progress>,
 ) -> Result<StartData, Error> {
     let mut settings = complete.run.clone();
-    check(&settings, &[])?;
+    settings.validate(processors())?;
     let timezone: String =
         sqlx::query_scalar("SELECT timezone FROM system_setting WHERE singleton_key")
             .fetch_one(&mut *db)
@@ -189,7 +227,8 @@ async fn read(
         return Err(error::timezone_changed(&complete.timezone, &timezone));
     }
     let start_at = midnight(db, &timezone, settings.start_date).await?;
-    let mut problems = problems::counted(db, settings.start_date, &timezone).await?;
+    let counted = problems::counted(db, settings.start_date, &timezone).await?;
+    let details = sales_details(db).await?;
 
     let mut groups: Vec<Group> = Vec::new();
     let mut group_of = Vec::with_capacity(settings.policies.len());
@@ -209,53 +248,53 @@ async fn read(
     }
     let mut longs = Vec::with_capacity(groups.len());
     for group in &groups {
-        match read_long(db, group, start_at, progress).await {
+        match read_long(db, group, start_at, None, progress).await {
             Ok(long) => longs.push(long),
             // An open order can be the reason of this error, so name all of them.
-            Err(_) if !problems.is_empty() => return Err(error::unsupported_data(problems)),
+            Err(_) if !counted.is_empty() => return Err(error::unsupported_data(counted)),
             Err(error) => return Err(error),
         }
     }
     assert!(!longs.is_empty(), "valid settings have a policy");
-    let late = shorten_extra_days(&mut longs, &mut settings);
-    let first = &longs[0];
-    problems.extend(undated_purchases(db, &first.snapshot).await?);
-
-    // The costs belong to the counted days, so the extra days must not change them.
-    let end_date = settings.end_date().unwrap_or(settings.start_date);
-    let horizons = longs
-        .iter()
-        .flat_map(|long| long.horizons.range(..end_date));
-    let last = horizons.map(|(_, date)| *date).max();
-    let last = last.unwrap_or(settings.start_date);
-    let costed = cost_snapshot(db, &timezone, settings.start_date, last).await?;
-    let costs = cost_input(db, &costed).await?;
-    let (costed, costs, standard) = progress
-        .blocking(move |_| {
-            let standard = standard_costs(&costed, &costs);
-            (costed, costs, standard)
-        })
+    // Longer lead times and periods can need a longer range than the stored data.
+    let mut late = None;
+    let mut through = None;
+    let (longs, changes, data) = loop {
+        let found = shorten_extra_days(&mut longs, &mut settings);
+        late = late.or(found);
+        let data = read_costs(
+            db,
+            &settings,
+            &timezone,
+            &mut longs,
+            through,
+            counted.clone(),
+            progress,
+        )
         .await?;
-    let revisions = made_revisions(&longs);
-    let uncovered = longs.iter().flat_map(|long| &long.uncovered);
-    problems.extend(missing_sources(uncovered, &costs.names));
-    if let Err(errors) = &standard {
-        problems.extend(revision_problem(db, errors, (settings.start_date, last)).await?);
-    }
-    problems.extend(missing_stations(db, &revisions).await?);
-    match &standard {
-        Ok(standard) => problems.extend(items_without_cost(&first.snapshot, standard, &costs)),
-        Err(errors) => problems.extend(cost_problem(errors)),
-    }
-    let margin = margin_days(&first.snapshot);
-    if !problems.is_empty() {
-        return Err(error::unsupported_data(problems));
-    }
-    let standard = standard.map_err(wamn_mrp::Error::from)?;
-    if let Some((day, error)) = longs.iter_mut().find_map(|long| long.refused.take()) {
-        return Err(error::plan_refused(day, error));
-    }
-
+        let (own, details, bases) = (settings.clone(), details.clone(), group_of.clone());
+        let work = move |progress: &Progress| {
+            let changes = change_cases(&own, &longs, &bases, &details, &data, progress);
+            (longs, changes, data)
+        };
+        let (mut read, changes, data) = progress.blocking(work).await?;
+        let changes = changes?;
+        through = through.max(changes.through);
+        if changes.longer.is_empty() && through <= Some(data.last) {
+            break (read, changes, data);
+        }
+        for (index, through) in changes.longer {
+            read[index] = read_long(db, &groups[index], start_at, Some(through), progress).await?;
+        }
+        longs = read;
+    };
+    let Costs {
+        costed,
+        costs,
+        standard,
+        revisions,
+        ..
+    } = data;
     let mut facts = Vec::new();
     if let Some(LatePlans { uncovered, refused }) = late {
         let sources = missing_sources(&uncovered, &costs.names).map(|problem| problem.message);
@@ -268,6 +307,7 @@ async fn read(
     let last = longs.iter().map(|long| long.snapshot.calc_horizon_date);
     let last = last.max().unwrap_or(settings.start_date);
     let end = settings.last_date().unwrap_or(settings.start_date);
+    let margin = margin_days(&longs[0].snapshot, &settings.conditions);
     let end = end.checked_add_days(Days::new(margin.into()));
     let end = end.map_or(last, |end| end.max(last)).succ_opt();
     let end = end.ok_or_else(|| error::out_of_range("the last date of the simulation"))?;
@@ -278,7 +318,6 @@ async fn read(
     }
     let clock = clock(db, &timezone, settings.start_date, start_at, &schedule).await?;
     let stations = stations(db, &schedule).await?;
-    let details = sales_details(db).await?;
     let owners = owners(db, &longs, &details).await?;
     let pools = pools(db).await?;
     let lines = route_lines(db, &longs, &schedule).await?;
@@ -307,7 +346,7 @@ async fn read(
                 processing_days.insert(node, policy.gr_processing_days);
             }
             warnings.extend(long.warnings);
-            horizons.push(Arc::new(long.horizons));
+            horizons.push(long.horizons);
             let mut base = PlanningInputs::new(long.snapshot, &details, ids.clone())?;
             base.later_horizons = settings.max_extra_days > 0;
             bases.push(Arc::new(base));
@@ -337,27 +376,41 @@ async fn read(
             },
             pools,
         });
-        let conditions = settings.conditions.iter();
-        let conditions = conditions.map(|_| ConditionStart {
-            factory: factory.clone(),
-        });
+        let mut conditions = Vec::with_capacity(settings.conditions.len());
+        for (condition, demand) in settings.conditions.iter().zip(changes.demands) {
+            conditions.push(ConditionStart {
+                factory: sim_core::conditions::factory(&factory, condition)?,
+                demand,
+            });
+        }
         let mut cases = Vec::with_capacity(settings.cases());
+        let mut changed = changes.cases.into_iter();
         for (policy, base) in group_of.iter().enumerate() {
             for condition in 0..settings.conditions.len() {
+                let changed = changed.next().flatten().unwrap_or_else(|| Changed {
+                    horizons: horizons[*base].clone(),
+                    item_changes: Vec::new(),
+                    fault: None,
+                });
                 cases.push(CaseStart {
                     case: Case { policy, condition },
                     base: *base,
-                    horizons: horizons[*base].clone(),
+                    horizons: changed.horizons,
+                    item_changes: changed.item_changes,
+                    fault: changed.fault,
                 });
             }
         }
+        warnings.extend(item_settings::warnings(&cases, &settings));
+        warnings.extend(sim_core::conditions::warnings(&settings, &bases));
         let mut data = StartData {
             bases,
-            conditions: conditions.collect(),
+            conditions,
             cases,
             settings,
             basis,
             owners,
+            context: changes.context,
             warnings: facts.into_iter().chain(warnings).collect(),
         };
         // The run makes the same plan again. The user learns now what it leaves out.
@@ -369,6 +422,255 @@ async fn read(
     let (mut data, lines) = progress.blocking(complete).await??;
     data.warnings.extend(lines_without_cost(db, &lines).await?);
     Ok(data)
+}
+
+/// Standard costs of the stored data for the range of the counted plans.
+struct Costs {
+    costed: PlanningSnapshot,
+    costs: CostInput,
+    standard: StandardCosts,
+    /// Revisions from which a lot can be made.
+    revisions: Vec<Uuid>,
+    /// Last date of the costs.
+    last: NaiveDate,
+}
+
+/// Reads the costs and collects every problem of the stored data.
+///
+/// The costs cover the counted plans of the stored data, and the date `through`.
+async fn read_costs(
+    db: &mut PgConnection,
+    settings: &RunSettings,
+    timezone: &str,
+    longs: &mut [Long],
+    through: Option<NaiveDate>,
+    mut problems: Vec<DataProblem>,
+    progress: &Arc<Progress>,
+) -> Result<Costs, Error> {
+    let first = &longs[0];
+    problems.extend(undated_purchases(db, &first.snapshot).await?);
+
+    // The costs belong to the counted days, so the extra days must not change them.
+    let end_date = settings.end_date().unwrap_or(settings.start_date);
+    let horizons = longs
+        .iter()
+        .flat_map(|long| long.horizons.range(..end_date));
+    let last = horizons.map(|(_, date)| *date).max();
+    let last = last.max(through).unwrap_or(settings.start_date);
+    let costed = cost_snapshot(db, timezone, settings.start_date, last).await?;
+    let costs = cost_input(db, &costed).await?;
+    let (costed, costs, standard) = progress
+        .blocking(move |_| {
+            let standard = standard_costs(&costed, &costs);
+            (costed, costs, standard)
+        })
+        .await?;
+    let revisions = made_revisions(longs);
+    let uncovered = longs.iter().flat_map(|long| &long.uncovered);
+    problems.extend(missing_sources(uncovered, &costs.names));
+    if let Err(errors) = &standard {
+        problems.extend(revision_problem(db, errors, (settings.start_date, last)).await?);
+    }
+    problems.extend(missing_stations(db, &revisions).await?);
+    match &standard {
+        Ok(standard) => problems.extend(items_without_cost(&first.snapshot, standard, &costs)),
+        Err(errors) => problems.extend(cost_problem(errors)),
+    }
+    if !problems.is_empty() {
+        return Err(error::unsupported_data(problems));
+    }
+    let standard = standard.map_err(wamn_mrp::Error::from)?;
+    if let Some((day, error)) = longs.iter_mut().find_map(|long| long.refused.take()) {
+        return Err(error::plan_refused(day, error));
+    }
+    Ok(Costs {
+        costed,
+        costs,
+        standard,
+        revisions,
+        last,
+    })
+}
+
+/// What a condition or the item settings changed for one case.
+#[derive(Clone)]
+struct Changed {
+    horizons: Arc<BTreeMap<NaiveDate, NaiveDate>>,
+    item_changes: Vec<ItemChange>,
+    fault: Option<String>,
+}
+
+/// The changes of all cases.
+struct Changes {
+    context: ItemContext,
+    /// Average demand of each condition.
+    demands: Vec<AverageDemand>,
+    /// One entry for each case. Absent means the stored data.
+    cases: Vec<Option<Changed>>,
+    /// Groups whose extraction ends too early, with the date that they need.
+    longer: BTreeMap<usize, NaiveDate>,
+    /// Last date that the counted plans of a changed case need.
+    through: Option<NaiveDate>,
+}
+
+/// Applies the changes of every case, calculates its horizons and validates it.
+///
+/// Nobody keeps the changed inputs, because each trial makes them again. A
+/// problem of changed data belongs only to its case.
+fn change_cases(
+    settings: &RunSettings,
+    longs: &[Long],
+    group_of: &[usize],
+    details: &SalesDetails,
+    data: &Costs,
+    progress: &Progress,
+) -> Result<Changes, Error> {
+    let conditions = &settings.conditions;
+    let mut changes = Changes {
+        context: ItemContext::default(),
+        demands: vec![AverageDemand::default(); conditions.len()],
+        cases: Vec::with_capacity(settings.cases()),
+        longer: BTreeMap::new(),
+        through: None,
+    };
+    let changed = |policy| conditions.iter().any(|c| changes_inputs(policy, c));
+    if !settings.policies.iter().any(changed) {
+        changes.cases.resize(settings.cases(), None);
+        return Ok(changes);
+    }
+    let mut bases = BTreeMap::new();
+    for (group, policy) in group_of.iter().zip(&settings.policies) {
+        if changed(policy) && !bases.contains_key(group) {
+            let snapshot = longs[*group].snapshot.clone();
+            // The stations have no effect on the changes.
+            bases.insert(*group, PlanningInputs::new(snapshot, details, Vec::new())?);
+        }
+    }
+    if settings
+        .policies
+        .iter()
+        .any(|policy| !policy.item_settings.is_empty())
+    {
+        changes.context = ItemContext::new(&data.costed, &data.standard)?;
+        // The sales and the sources are the same in every extraction.
+        if let Some(base) = bases.values().next() {
+            changes.demands = demands(base, settings, &changes.context)?;
+        }
+    }
+    let end_date = settings.end_date().unwrap_or(settings.start_date);
+    let last_date = settings.last_date().unwrap_or(end_date);
+    type Done<'a> = (usize, &'a Policy, &'a Condition, Changed);
+    let mut done: Vec<Done<'_>> = Vec::new();
+    for (group, policy) in group_of.iter().zip(&settings.policies) {
+        for (condition, demand) in conditions.iter().zip(&changes.demands) {
+            // Nobody uses the result of a stopped run.
+            if progress.is_stopped() || !changes_inputs(policy, condition) {
+                changes.cases.push(None);
+                continue;
+            }
+            // The entries of the matrix differ only in their events.
+            let same = done.iter().find(|(other, known, data, _)| {
+                other == group
+                    && known.item_settings == policy.item_settings
+                    && known.replan_days == policy.replan_days
+                    && data.has_same_data(condition)
+            });
+            if let Some((.., same)) = same {
+                changes.cases.push(Some(same.clone()));
+                continue;
+            }
+            let (base, long) = (&bases[group], &longs[*group]);
+            let seed = settings.seed;
+            let inputs = changed_inputs(base, policy, condition, seed, &changes.context, demand);
+            let case = match inputs {
+                Ok((inputs, item_changes)) => {
+                    let days = &long.days[..long.days.partition_point(|(day, _)| *day < last_date)];
+                    let days = days_at_start(&inputs.snapshot, days, end_date);
+                    check_case(long, inputs, item_changes, (&days, end_date), progress)
+                }
+                Err(error) => Changed::refused(long, Vec::new(), &error),
+            };
+            let counted = case.horizons.range(..end_date).map(|(_, date)| *date);
+            changes.through = changes.through.max(counted.max());
+            let needed = case.horizons.values().max().copied();
+            if let Some(needed) = needed.filter(|date| *date > long.snapshot.calc_horizon_date) {
+                let longest = changes.longer.entry(*group).or_insert(needed);
+                *longest = needed.max(*longest);
+            }
+            done.push((*group, policy, condition, case.clone()));
+            changes.cases.push(Some(case));
+        }
+    }
+    Ok(changes)
+}
+
+/// Calculates the average demand of each condition once for equal data.
+fn demands(
+    base: &PlanningInputs,
+    settings: &RunSettings,
+    context: &ItemContext,
+) -> Result<Vec<AverageDemand>, SimError> {
+    let mut done: Vec<(&Condition, AverageDemand)> = Vec::new();
+    for condition in &settings.conditions {
+        let same = done
+            .iter()
+            .find(|(known, _)| known.has_same_data(condition));
+        let demand = if let Some((_, demand)) = same {
+            demand.clone()
+        } else {
+            let mut inputs = base.clone();
+            sim_core::conditions::apply(&mut inputs, condition, settings.seed)?;
+            average_demand(&inputs, context, settings)?
+        };
+        done.push((condition, demand));
+    }
+    Ok(done.into_iter().map(|(_, demand)| demand).collect())
+}
+
+impl Changed {
+    fn refused(long: &Long, item_changes: Vec<ItemChange>, error: &dyn std::fmt::Display) -> Self {
+        Self {
+            horizons: Arc::clone(&long.horizons),
+            item_changes,
+            fault: Some(error.to_string()),
+        }
+    }
+}
+
+/// Calculates the horizons of these days for a changed case and validates its counted plans.
+///
+/// A plan of the extra days that MRP refuses ends only the extra days of a trial, so it is
+/// no fault of the case.
+fn check_case(
+    long: &Long,
+    inputs: PlanningInputs,
+    item_changes: Vec<ItemChange>,
+    (days, end_date): (&[(NaiveDate, NaiveDate)], NaiveDate),
+    progress: &Progress,
+) -> Changed {
+    let horizons = match calculate(&inputs.snapshot, days, progress) {
+        Ok(horizons) => horizons,
+        Err(error) => return Changed::refused(long, item_changes, &error),
+    };
+    let counted = days.partition_point(|(day, _)| *day < end_date);
+    let dates = days.iter().map(|(day, _)| *day);
+    let mut case = Long {
+        snapshot: inputs.snapshot,
+        horizons: Arc::new(dates.zip(horizons).collect()),
+        days: Arc::clone(&long.days),
+        warnings: Vec::new(),
+        uncovered: BTreeMap::new(),
+        refused: None,
+    };
+    check_plans(&mut case, &days[..counted], progress);
+    let fault = case
+        .refused
+        .map(|(day, error)| format!("MRP refuses the changed data for the plan of {day}: {error}"));
+    Changed {
+        horizons: case.horizons,
+        item_changes,
+        fault,
+    }
 }
 
 /// Returns the later of two midnights, as the MRP and scheduling runs do.
@@ -389,6 +691,7 @@ async fn read_long(
     db: &mut PgConnection,
     group: &Group,
     start_at: DateTime<Utc>,
+    through: Option<NaiveDate>,
     progress: &Arc<Progress>,
 ) -> Result<Long, Error> {
     let display = u64::from(group.settings.display_horizon_days);
@@ -403,7 +706,7 @@ async fn read_long(
     let days = Arc::new(days);
     let end_date = group.end_date;
     let mut options = group.settings.options(start_at);
-    options.read_through = days.last().map(|(_, shown)| *shown);
+    options.read_through = days.last().map(|(_, shown)| *shown).max(through);
     loop {
         let read = extract_on(db, &options).await?;
         let shared = days.clone();
@@ -424,13 +727,14 @@ enum Range {
 /// Calculates the horizons that the start needs and validates their plans.
 fn check_range(
     read: Extracted,
-    days: &[(NaiveDate, NaiveDate)],
+    days: &Arc<Vec<(NaiveDate, NaiveDate)>>,
     end_date: NaiveDate,
     progress: &Progress,
 ) -> Result<Range, SimError> {
     let mut long = Long {
         snapshot: read.snapshot,
-        horizons: BTreeMap::new(),
+        horizons: Arc::default(),
+        days: Arc::clone(days),
         warnings: read.warnings,
         uncovered: BTreeMap::new(),
         refused: None,
@@ -446,12 +750,13 @@ fn check_range(
         return Ok(Range::TooShort(date));
     }
     let some = days_at_start(&long.snapshot, days, end_date);
-    for part in [&some, days] {
+    for part in [&some, &**days] {
         let horizons = calculate(&long.snapshot, part, progress)?;
         if let Some(date) = needed(&horizons) {
             return Ok(Range::TooShort(date));
         }
-        long.horizons = part.iter().map(|(day, _)| *day).zip(horizons).collect();
+        let dates = part.iter().map(|(day, _)| *day);
+        long.horizons = Arc::new(dates.zip(horizons).collect());
         long.refused = None;
         check_plans(&mut long, part, progress);
         if !skips_a_refused_plan(&long, days) {
@@ -935,12 +1240,18 @@ fn made_revisions(longs: &[Long]) -> Vec<Uuid> {
 }
 
 /// Days after the last extra day in which a transfer can arrive and leave processing.
-fn margin_days(snapshot: &PlanningSnapshot) -> u32 {
-    let transit = snapshot
-        .sources
-        .iter()
-        .filter(|source| source.source_type == SourceType::Transfer)
-        .map(|source| source.lead_time_days);
+fn margin_days(snapshot: &PlanningSnapshot, conditions: &[Condition]) -> u32 {
+    let transfers = snapshot.sources.iter();
+    let transfers = transfers.filter(|source| source.source_type == SourceType::Transfer);
+    // The calendars cover the slowest condition.
+    let transit = transfers.flat_map(|source| {
+        let stored = source.lead_time_days;
+        let days = conditions.iter().map(move |condition| {
+            let change = condition.transfer_days;
+            change.map_or(stored, |change| change.days(stored))
+        });
+        days.chain([stored])
+    });
     let processing = snapshot.policies.iter().map(|p| p.gr_processing_days);
     // One working day in each week, and a year of closed days.
     let processing = processing.max().unwrap_or(0).saturating_mul(7);

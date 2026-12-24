@@ -137,7 +137,10 @@ async fn a_run_that_another_session_ended_stores_no_results(pool: PgPool) -> Tes
         .await?;
     let error = run.save_progress(NONE).await.expect_err("ended run");
     assert!(error.is_run_lost(), "{error}");
-    let error = run.save_warnings(&[]).await.expect_err("ended run");
+    let error = run
+        .start_calculation(&Vec::new().into())
+        .await
+        .expect_err("ended run");
     assert!(error.is_run_lost(), "{error}");
     let error = run.finish(&result, NONE).await.expect_err("ended run");
     assert!(error.is_run_lost(), "{error}");
@@ -360,22 +363,22 @@ async fn a_failure_of_each_stage_is_stored_without_results(pool: PgPool) -> Test
         ),
         (
             Ok(Ok(other_name)),
-            r#"policies ["base", "something else"], but the run has ["base", "combine 30"]"#,
+            r#"policies and conditions [("base", "stored data"), ("something else", "stored data")], but the run has"#,
             wamn_sim::Error::is_invalid_result,
         ),
         (
             Ok(Ok(other_order)),
-            r#"policies ["combine 30", "base"], but the run has ["base", "combine 30"]"#,
+            r#"policies and conditions [("combine 30", "stored data"), ("base", "stored data")], but the run has"#,
             wamn_sim::Error::is_invalid_result,
         ),
         (
             Ok(Ok(one_policy)),
-            r#"policies ["base"], but the run has ["base", "combine 30"]"#,
+            r#"policies and conditions [("base", "stored data")], but the run has"#,
             wamn_sim::Error::is_invalid_result,
         ),
         (
             Ok(Ok(one_trial)),
-            "2 trials of all policies, but the run has 4",
+            "1 trials for policy \"base\", but the run has 4 for 2 cases",
             wamn_sim::Error::is_invalid_result,
         ),
     ];

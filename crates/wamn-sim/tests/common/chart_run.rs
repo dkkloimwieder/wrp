@@ -220,6 +220,7 @@ pub async fn store(pool: &PgPool, with_charts: bool) -> TestResult<ChartRun> {
         policy: name.into(),
         condition: STORED_DATA.into(),
         outcome: Ok((first..first + 5).map(trial).collect()),
+        item_changes: Vec::new(),
     };
     let result = SimulationResult {
         cases: vec![case(0, "base", 1), case(1, "combine 30", 11)],

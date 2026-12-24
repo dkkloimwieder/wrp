@@ -149,6 +149,8 @@ The repository separates planning, database access, and migrations.
 - `migrations/0015_simulation_warnings.sql` adds `warnings` to `sim_run`.
 - `migrations/0016_simulation_cancel.sql` adds the state `canceled` and `cancel_requested_at` to `sim_run`.
 - `migrations/0017_simulation_charts.sql` creates `sim_daily`, `sim_site_daily`, `sim_line_result` and `sim_item_stock` for charts, adds `condition_number` and `condition_name` to the other results, adds the nullable `extra_days` to `sim_result` and protects finished simulations and all their results.
+- `migrations/0018_simulation_cases.sql` creates `sim_case` for the end of each policy in each condition. It adds the speed and `start_data` to `sim_run`.
+  If a migration adds a table with start data, add it to `wamn-sim/src/fingerprint.rs`.
 
 ### Scheduling milestone 3
 

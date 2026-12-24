@@ -106,6 +106,7 @@ pub fn result(keys: Keys) -> SimulationResult {
         policy: name.into(),
         condition: STORED_DATA.into(),
         outcome: Ok(missed.map(|missed| trial(keys, missed)).to_vec()),
+        item_changes: Vec::new(),
     };
     let cost = |policy_number, units: i64| ItemCost {
         policy_number,
