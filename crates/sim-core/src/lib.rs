@@ -22,8 +22,8 @@ mod stats;
 pub mod stock;
 pub mod world;
 
-mod events;
-mod random;
+pub mod events;
+pub mod random;
 
 #[doc(inline)]
 pub use error::SimError;

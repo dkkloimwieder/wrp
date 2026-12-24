@@ -1,0 +1,394 @@
+//! Events have the distribution of the settings and depend only on their key.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "The helpers take literal values. A bad literal must fail the test."
+)]
+
+use mrp_core::qty::component_requirement;
+use rust_decimal::Decimal;
+use sim_core::events::{
+    Factor, LateOrders, MeanHours, OrderKey, Percent, PercentRange, Range, StationStops,
+    TransferKey, part_use_factor, purchase_days_late, run_factor, scrapped_units, setup_factor,
+    station_stop, transfer_days_late,
+};
+use sim_core::random::Trial;
+
+const TRIAL: Trial = Trial {
+    seed: 702,
+    number: 0,
+};
+const DRAWS: u32 = 100_000;
+
+fn number(text: &str) -> Decimal {
+    text.parse().unwrap()
+}
+
+fn range(low: &str, likely: &str, high: &str) -> Range {
+    Range::new(number(low), number(likely), number(high)).unwrap()
+}
+
+fn percents(low: &str, likely: &str, high: &str) -> PercentRange {
+    PercentRange::new(number(low), number(likely), number(high)).unwrap()
+}
+
+fn late(percent: &str, days: Range) -> LateOrders {
+    LateOrders {
+        percent: Percent::new(number(percent)).unwrap(),
+        days,
+    }
+}
+
+fn stops() -> StationStops {
+    StationStops {
+        mean_open: MeanHours::new(number("200")).unwrap(),
+        repair: range("1", "4", "24"),
+    }
+}
+
+fn pump(number: u32) -> OrderKey<'static> {
+    OrderKey {
+        item: "PUMP",
+        site: "EAST",
+        number,
+    }
+}
+
+fn mean(values: impl Iterator<Item = Decimal>) -> Decimal {
+    let (sum, count) = values.fold((Decimal::ZERO, 0_u32), |(sum, n), v| (sum + v, n + 1));
+    sum / Decimal::from(count)
+}
+
+/// Checks a mean against its expected value with a relative tolerance.
+fn assert_near(found: Decimal, expected: Decimal, tolerance: &str) {
+    let error = (found - expected).abs();
+    assert!(
+        error <= expected * number(tolerance),
+        "{found} instead of {expected}"
+    );
+}
+
+// The numbers come from the same Python program as in random.rs.
+#[test]
+fn stored_keys_keep_their_events() {
+    let stop = station_stop(TRIAL, "EAST/M1", 1, stops());
+    assert_eq!((stop.open_s, stop.repair_s), (826_480, 47_715));
+    let days = purchase_days_late(TRIAL, pump(3), late("100", range("1", "3", "15")));
+    assert_eq!(days, 9);
+    let factor = run_factor(TRIAL, pump(2), 10, range("0.9", "1", "1.25"));
+    assert_eq!(factor.to_decimal(), number("1.066412"));
+    let factor = setup_factor(TRIAL, pump(2), 10, range("0.8", "1", "1.5"));
+    assert_eq!(factor.to_decimal(), number("0.963573"));
+    let factor = part_use_factor(TRIAL, pump(2), &["7", "8"], range("1", "1.01", "1.05"));
+    assert_eq!(factor.to_decimal(), number("1.016756"));
+    let transfer = TransferKey {
+        item: "PUMP",
+        source_site: "EAST",
+        destination_site: "WEST",
+        number: 2,
+    };
+    let days = transfer_days_late(TRIAL, transfer, late("100", range("1", "5", "90")));
+    assert_eq!(days, 19);
+    let scrap = scrapped_units(TRIAL, pump(1), number("12.5"), percents("0", "2", "13"));
+    assert_eq!(scrap, Some(number("0.896819")));
+}
+
+#[test]
+fn row_35_station_stops_depend_only_on_trial_and_station() {
+    let list = |trial, station: &str| -> Vec<_> {
+        (1..=50)
+            .map(|n| station_stop(trial, station, n, stops()))
+            .collect()
+    };
+    let before = list(TRIAL, "EAST/M1");
+    // Work of another policy between two calls changes nothing.
+    let _ = run_factor(TRIAL, pump(1), 10, range("0.9", "1", "1.25"));
+    assert_eq!(before, list(TRIAL, "EAST/M1"));
+    // Both sites use the same station code.
+    assert_ne!(before, list(TRIAL, "WEST/M1"));
+    assert_ne!(before, list(Trial { number: 1, ..TRIAL }, "EAST/M1"));
+    assert_ne!(before, list(Trial { seed: 703, ..TRIAL }, "EAST/M1"));
+}
+
+#[test]
+fn station_stops_have_the_means_of_their_settings() {
+    let stops: Vec<_> = (0..DRAWS)
+        .map(|n| station_stop(TRIAL, "EAST/M1", n, stops()))
+        .collect();
+    let open = mean(stops.iter().map(|s| Decimal::from(s.open_s)));
+    assert_near(open, number("720000"), "0.01");
+    let repair = mean(stops.iter().map(|s| Decimal::from(s.repair_s)));
+    assert_near(repair, number("34800"), "0.01");
+    assert!(stops.iter().all(|s| (3600..=86_400).contains(&s.repair_s)));
+}
+
+#[test]
+fn another_mean_does_not_change_the_repairs() {
+    let mut other = stops();
+    other.mean_open = MeanHours::new(number("50")).unwrap();
+    for n in 1..100 {
+        let base = station_stop(TRIAL, "EAST/M1", n, stops());
+        let short = station_stop(TRIAL, "EAST/M1", n, other);
+        assert_eq!(base.repair_s, short.repair_s);
+        assert!(base.open_s.abs_diff(4 * short.open_s) <= 4);
+    }
+}
+
+#[test]
+fn a_stop_takes_at_least_one_second() {
+    let tiny = StationStops {
+        mean_open: MeanHours::new(number("0.000001")).unwrap(),
+        repair: range("0", "0", "0"),
+    };
+    for n in 0..1000 {
+        let stop = station_stop(TRIAL, "EAST/M1", n, tiny);
+        assert_eq!((stop.open_s, stop.repair_s), (1, 1));
+    }
+}
+
+#[test]
+fn row_43_mean_of_each_factor_range() {
+    for (low, likely, high, expected) in [
+        ("0.90", "1.00", "1.25", "1.05"),
+        ("0.80", "1.00", "1.50", "1.1"),
+        ("1.00", "1.01", "1.05", "1.02"),
+        ("2", "2", "2", "2"),
+    ] {
+        let range = range(low, likely, high);
+        let draws = || (0..DRAWS).map(pump);
+        let found = [
+            mean(draws().map(|k| setup_factor(TRIAL, k, 10, range).to_decimal())),
+            mean(draws().map(|k| run_factor(TRIAL, k, 10, range).to_decimal())),
+            mean(draws().map(|k| part_use_factor(TRIAL, k, &["7"], range).to_decimal())),
+        ];
+        for found in found {
+            assert_near(found, number(expected), "0.01");
+        }
+    }
+}
+
+#[test]
+fn factors_depend_on_operation_and_component_path() {
+    let range = range("0.9", "1", "1.25");
+    let run = |operation| run_factor(TRIAL, pump(1), operation, range);
+    assert_eq!(run(10), run(10));
+    assert_ne!(run(10), run(20));
+    assert_ne!(run(10), setup_factor(TRIAL, pump(1), 10, range));
+    let part = |path: &[&str]| part_use_factor(TRIAL, pump(1), path, range);
+    assert_ne!(part(&["7"]), part(&["8"]));
+    assert_ne!(part(&["7"]), part(&["7", "8"]));
+    assert_ne!(part(&["7", "8"]), part(&["78"]));
+}
+
+#[test]
+fn late_orders_match_percent_and_days() {
+    let purchase = late("20", range("1", "3", "15"));
+    let days: Vec<_> = (0..DRAWS)
+        .map(|n| purchase_days_late(TRIAL, pump(n), purchase))
+        .collect();
+    let late_days: Vec<_> = days.iter().copied().filter(|&d| d > 0).collect();
+    // The standard deviation is 126.
+    assert!(
+        late_days.len().abs_diff(20_000) < 500,
+        "{}",
+        late_days.len()
+    );
+    assert!(late_days.iter().all(|d| (1..=15).contains(d)));
+    let found = mean(late_days.iter().map(|&d| Decimal::from(d)));
+    assert_near(found, number("6.333333"), "0.02");
+}
+
+#[test]
+fn late_days_are_whole_and_at_least_one() {
+    let short = late("100", range("0", "0", "0.4"));
+    let exact = late("100", range("2.5", "2.5", "2.5"));
+    let never = late("0", range("1", "3", "15"));
+    let key = |number| TransferKey {
+        item: "PUMP",
+        source_site: "EAST",
+        destination_site: "WEST",
+        number,
+    };
+    for n in 0..1000 {
+        assert_eq!(purchase_days_late(TRIAL, pump(n), short), 1);
+        assert_eq!(transfer_days_late(TRIAL, key(n), exact), 3);
+        assert_eq!(transfer_days_late(TRIAL, key(n), never), 0);
+    }
+}
+
+#[test]
+fn a_higher_late_percent_keeps_every_late_order() {
+    let days = range("1", "3", "15");
+    for n in 0..1000 {
+        let few = purchase_days_late(TRIAL, pump(n), late("20", days));
+        let many = purchase_days_late(TRIAL, pump(n), late("60", days));
+        assert!(few == 0 || few == many);
+    }
+}
+
+#[test]
+fn transfer_delay_depends_on_the_direction() {
+    let days = |source_site, destination_site| -> Vec<_> {
+        (0..20)
+            .map(|number| TransferKey {
+                item: "PUMP",
+                source_site,
+                destination_site,
+                number,
+            })
+            .map(|key| transfer_days_late(TRIAL, key, late("50", range("1", "5", "30"))))
+            .collect()
+    };
+    assert_ne!(days("EAST", "WEST"), days("WEST", "EAST"));
+}
+
+#[test]
+fn row_41_mean_scrap_is_the_same_for_every_lot_size() {
+    let percent = percents("0", "2", "13");
+    // One unit has a standard deviation of 4.4 times its mean, so it needs more lots.
+    for (size, lots) in [(1, 1_000_000), (3, 100_000), (100, 100_000)] {
+        let start = Decimal::from(size);
+        let found = mean((0..lots).map(|n| {
+            let scrapped = scrapped_units(TRIAL, pump(n), start, percent).unwrap();
+            assert!(scrapped.is_integer());
+            assert!((Decimal::ZERO..=start).contains(&scrapped));
+            scrapped
+        }));
+        assert_near(found, start * number("0.05"), "0.02");
+    }
+}
+
+#[test]
+fn whole_lots_scrap_the_whole_part_and_sometimes_one_more() {
+    let five = percents("5", "5", "5");
+    let scrapped = |n, start: &str| scrapped_units(TRIAL, pump(n), number(start), five).unwrap();
+    // 5 % of 110 units is 5.5 units.
+    let more = (0..DRAWS).filter(|&n| {
+        let units = scrapped(n, "110");
+        assert!([5, 6].map(Decimal::from).contains(&units), "{units}");
+        units == Decimal::from(6)
+    });
+    assert!(more.count().abs_diff(50_000) < 700);
+    for n in 0..1000 {
+        assert_eq!(scrapped(n, "100"), number("5"));
+        // Trailing zeros do not make a lot fractional.
+        assert_eq!(scrapped(n, "110.000000"), scrapped(n, "110"));
+        assert_eq!(scrapped(n, "0"), Decimal::ZERO);
+        // Other lots have no rule for whole units. They round half up at six places.
+        assert_eq!(scrapped(n, "10.5"), number("0.525"));
+        assert_eq!(scrapped(n, "0.00001"), number("0.000001"));
+    }
+}
+
+#[test]
+fn a_lot_can_lose_every_unit() {
+    let all = percents("100", "100", "100");
+    for start in ["1", "7", "0.333333", "123456789.5"] {
+        let start = number(start);
+        assert_eq!(scrapped_units(TRIAL, pump(1), start, all), Some(start));
+    }
+}
+
+#[test]
+fn rounding_never_scraps_more_than_the_started_units() {
+    let all = percents("100", "100", "100");
+    // Half up to six places would give more than the started quantity.
+    for start in ["0.0000006", "1.0000005"] {
+        let start = number(start);
+        assert_eq!(scrapped_units(TRIAL, pump(1), start, all), Some(start));
+    }
+}
+
+#[test]
+fn row_42_part_use_equals_an_allowance_of_the_same_size() {
+    let two = number("0.02");
+    let used = |n, range, need: Decimal, stock_rate: Decimal| {
+        let factor = part_use_factor(TRIAL, pump(n), &["7"], range);
+        factor.quantity(need, stock_rate).unwrap()
+    };
+    let fixed = range("1.02", "1.02", "1.02");
+    // With the rates 6 and 12, many of these needs are exactly between two millionths.
+    for stock_rate in ["1", "3", "6", "12", "0.45359237"].map(number) {
+        for started in (1..=5000).map(|n| Decimal::new(n * 5, 5)) {
+            let planned =
+                component_requirement(started, Decimal::ONE, Decimal::ONE, stock_rate, two)
+                    .unwrap();
+            let found = used(1, fixed, started, stock_rate);
+            assert_eq!(found, planned, "{started} / {stock_rate}");
+        }
+    }
+    // This range has the mean 1.02.
+    let example = range("1.00", "1.01", "1.05");
+    let need = number("300");
+    let planned = number("306");
+    let difference = mean((0..DRAWS).map(|n| used(n, example, need, Decimal::ONE) - planned));
+    assert!(
+        difference.abs() < planned * number("0.0002"),
+        "{difference}"
+    );
+}
+
+#[test]
+fn factors_round_seconds_up_and_quantities_half_up() {
+    let factor =
+        |text: &str| -> Factor { setup_factor(TRIAL, pump(1), 10, range(text, text, text)) };
+    assert_eq!(factor("1.5").seconds(3), Some(5));
+    assert_eq!(factor("1").seconds(3), Some(3));
+    assert_eq!(factor("1.000001").seconds(3), Some(4));
+    assert_eq!(factor("0.5").seconds(0), Some(0));
+    assert_eq!(factor("2").seconds(u64::MAX), None);
+
+    for (value, numerator, denominator, expected) in [
+        ("1.1", "10", "1", "11"),
+        ("0.5", "0.000001", "1", "0.000001"),
+        ("0.5", "0.00000099", "1", "0"),
+        // The exact value is 0.8333325.
+        ("0.999999", "5", "6", "0.833333"),
+        // The first value is just below 0.0000005 and the second is exactly there.
+        ("1", "0.0000014999999999999999999999", "3", "0"),
+        ("1", "0.0000015", "3", "0.000001"),
+        ("1", "100000", "0.3333333333333333333333333333", "300000"),
+        ("1.02", "3", "0.45359237", "6.746145"),
+    ] {
+        let found = factor(value).quantity(number(numerator), number(denominator));
+        assert_eq!(found, Some(number(expected)), "{numerator} / {denominator}");
+    }
+    let one = Decimal::ONE;
+    assert_eq!(factor("100000").quantity(Decimal::MAX, one), None);
+    assert_eq!(factor("1").quantity(Decimal::MAX, number("0.000001")), None);
+    assert_eq!(factor("1").quantity(-one, one), None);
+    assert_eq!(factor("1").quantity(one, Decimal::ZERO), None);
+    assert_eq!(factor("1").quantity(one, -one), None);
+}
+
+#[test]
+fn unusable_quantities_have_no_scrap() {
+    let two = percents("2", "2", "2");
+    assert_eq!(scrapped_units(TRIAL, pump(1), number("-1"), two), None);
+    // The largest whole Decimal is still exact.
+    let max = scrapped_units(TRIAL, pump(1), Decimal::MAX, two).unwrap();
+    assert!((max - Decimal::MAX / number("50")).abs() <= Decimal::ONE);
+}
+
+#[test]
+fn settings_outside_the_limits_are_errors() {
+    let new = |low, likely, high| Range::new(number(low), number(likely), number(high));
+    assert!(new("0", "0", "100000").is_ok());
+    assert!(new("1.000000000", "2", "3").is_ok());
+    assert!(new("2", "1", "3").unwrap_err().is_out_of_order());
+    assert!(new("1", "3", "2").unwrap_err().is_out_of_order());
+    assert!(new("-1", "1", "3").unwrap_err().is_out_of_bounds());
+    assert!(new("1", "1", "100000.1").unwrap_err().is_out_of_bounds());
+    assert!(new("1", "1", "1.0000001").unwrap_err().is_too_precise());
+
+    let percent = PercentRange::new(number("0"), number("50"), number("100.5"));
+    assert!(percent.unwrap_err().is_out_of_bounds());
+    assert!(Percent::new(number("101")).unwrap_err().is_out_of_bounds());
+    assert!(MeanHours::new(number("0")).unwrap_err().is_out_of_bounds());
+    // The error names the limit of a percentage, also for a value above every limit.
+    let percent = PercentRange::new(number("0"), number("50"), number("500000"));
+    let text = percent.unwrap_err().to_string();
+    assert!(text.contains("from 0 to 100."), "{text}");
+    let text = MeanHours::new(number("-5")).unwrap_err().to_string();
+    assert!(text.contains("-5"), "{text}");
+}
