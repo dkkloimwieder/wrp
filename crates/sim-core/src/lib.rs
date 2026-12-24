@@ -2,5 +2,28 @@
 
 #![warn(missing_docs)]
 
+pub mod assign;
+pub mod calendar;
+mod causes;
+mod engine;
+mod error;
+#[cfg(feature = "test-util")]
+pub mod fixture;
+pub mod ids;
+mod input;
+mod ledger;
+mod pegs;
+mod plan_input;
+mod runner;
+mod sched_input;
+pub mod settings;
+mod stations;
+mod stats;
+pub mod stock;
+pub mod world;
+
 mod events;
 mod random;
+
+#[doc(inline)]
+pub use error::SimError;

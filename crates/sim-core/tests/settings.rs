@@ -1,0 +1,333 @@
+//! Settings report every fault, and their JSON form is stable.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a failed step stops the test"
+)]
+
+use rust_decimal::Decimal;
+use sched_core::PriorityPolicy;
+use sim_core::fixture::{date, settings};
+use sim_core::settings::{
+    CombineDays, EventRange, Events, LateEvents, MaterialScope, Policy, RunSettings,
+    StationStopEvents,
+};
+
+const MAX_THREADS: u32 = 8;
+
+fn number(text: &str) -> Decimal {
+    text.parse().unwrap()
+}
+
+fn range(low: &str, likely: &str, high: &str) -> EventRange {
+    EventRange {
+        low: number(low),
+        likely: number(likely),
+        high: number(high),
+    }
+}
+
+/// Returns each fault as its path, a colon and its message.
+fn faults(change: impl FnOnce(&mut RunSettings)) -> Vec<String> {
+    let mut settings = settings(10, &["base"]);
+    change(&mut settings);
+    match settings.validate(MAX_THREADS) {
+        Ok(()) => Vec::new(),
+        Err(error) => {
+            assert!(error.is_invalid_settings());
+            assert!(!error.setting_faults().is_empty());
+            let rows = error.setting_faults().iter();
+            rows.map(|fault| format!("{}: {}", fault.path, fault.message))
+                .collect()
+        }
+    }
+}
+
+#[test]
+fn json_of_the_order_is_read_with_its_defaults() -> serde_json::Result<()> {
+    let settings: RunSettings = serde_json::from_str(
+        r#"{
+            "start_date": "2026-01-05", "warm_up_days": 180, "days": 120,
+            "trials": 20, "seed": 7,
+            "policies": [
+                {"name": "base", "combine_days": 7},
+                {"name": "other", "replan_days": 7, "display_horizon_days": 200,
+                 "combine_days": "item", "plan_capacity": true, "capacity_limit_pct": 85.5,
+                 "capacity_buffer_days": 2, "max_days_early": -1, "material_scope": "order",
+                 "priority_policy": "critical_ratio", "forecast_scenario": "high"}
+            ],
+            "events": {
+                "station_stops": {"mean_open_hours": 200, "repair_hours": {"low": 1, "likely": 4, "high": 24}},
+                "run_time_factor": {"low": 0.90, "likely": 1, "high": "1.25"},
+                "late_purchases": {"percent": 20, "days": {"low": 1, "likely": 3, "high": 15}},
+                "assembly_scrap_pct": {"low": 0, "likely": 2, "high": 13}
+            }
+        }"#,
+    )?;
+    assert!(settings.validate(MAX_THREADS).is_ok());
+    let [base, other] = &settings.policies[..] else {
+        panic!("two policies")
+    };
+    assert_eq!((base.replan_days, base.display_horizon_days), (1, 180));
+    assert_eq!(base.combine_days, Some(CombineDays::Days(7)));
+    assert_eq!((base.plan_capacity, base.max_days_early), (None, 0));
+    assert_eq!(base.material_scope, MaterialScope::Operation);
+    assert_eq!(base.forecast_scenario, "baseline");
+    assert_eq!(other.combine_days, Some(CombineDays::Item));
+    assert_eq!(other.capacity_limit_pct, Some(number("85.5")));
+    assert_eq!(other.material_scope, MaterialScope::Order);
+    assert_eq!(
+        PriorityPolicy::from(other.priority_policy),
+        PriorityPolicy::CriticalRatio
+    );
+    let events = settings.events.as_ref().unwrap();
+    assert_eq!(events.run_time_factor, Some(range("0.90", "1", "1.25")));
+    assert_eq!(events.late_transfers, None);
+
+    let text = serde_json::to_string(&settings)?;
+    assert_eq!(serde_json::from_str::<RunSettings>(&text)?, settings);
+    Ok(())
+}
+
+#[test]
+fn unknown_names_and_values_are_errors() {
+    let read = |policy: &str| {
+        serde_json::from_str::<RunSettings>(&format!(
+            r#"{{"start_date": "2026-01-05", "days": 1, "policies": [{{"name": "a", {policy}}}]}}"#
+        ))
+    };
+    assert!(read(r#""combine_days": 0"#).is_ok());
+    for policy in [
+        r#""combine_day": 1"#,
+        r#""combine_days": "items""#,
+        r#""combine_days": -1"#,
+        r#""combine_days": 4294967296"#,
+        r#""combine_days": 1.5"#,
+        r#""priority_policy": "setup_aware_due_date""#,
+        r#""material_scope": "job""#,
+    ] {
+        assert!(read(policy).is_err(), "{policy}");
+    }
+    let text = read(r#""combine_days": "items""#).unwrap_err().to_string();
+    assert!(
+        text.contains(r#"a whole number of days or "item""#),
+        "{text}"
+    );
+}
+
+#[test]
+fn every_fault_is_in_one_error() {
+    assert_eq!(faults(|_| ()), Vec::<String>::new());
+    let found = faults(|s| {
+        s.days = 0;
+        s.trials = 0;
+        s.threads = Some(0);
+        s.policies[0].replan_days = 0;
+        s.policies[0].max_days_early = -2;
+        s.policies[0].capacity_limit_pct = Some(number("100.5"));
+        s.policies[0].forecast_scenario = " ".into();
+        s.policies.push(Policy::new("other"));
+        s.policies[1].capacity_limit_pct = Some(number("0"));
+        s.events = Some(Events {
+            assembly_scrap_pct: Some(range("0", "2", "101")),
+            ..Events::default()
+        });
+    });
+    assert_eq!(
+        found,
+        [
+            "days: must be at least 1",
+            "trials: must be from 1 to 1000",
+            "threads: must be from 1 to 8",
+            "policies[0].replan_days: must be at least 1",
+            "policies[0].capacity_limit_pct: must be from 1 to 100",
+            "policies[0].max_days_early: must be at least -1",
+            "policies[0].forecast_scenario: must not be empty",
+            "policies[1].capacity_limit_pct: must be from 1 to 100",
+            "events.assembly_scrap_pct.high: must be from 0 to 100",
+        ]
+    );
+}
+
+#[test]
+fn a_fault_is_readable_as_text_and_as_json() {
+    let mut run = settings(0, &["base"]);
+    run.trials = 0;
+    let error = run.validate(MAX_THREADS).unwrap_err();
+    let text = error.to_string();
+    assert!(
+        text.starts_with(
+            "invalid settings: days must be at least 1; trials must be from 1 to 1000"
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        serde_json::to_value(&error.setting_faults()[0]).unwrap(),
+        serde_json::json!({"path": "days", "message": "must be at least 1"})
+    );
+}
+
+#[test]
+fn the_size_of_a_run_has_limits() {
+    let none = Vec::<String>::new();
+    let trials = |trials| faults(|s| s.trials = trials);
+    assert_eq!((trials(1), trials(1000)), (none.clone(), none.clone()));
+    assert_eq!(trials(1001), ["trials: must be from 1 to 1000"]);
+
+    let threads = |threads| faults(|s| s.threads = threads);
+    assert_eq!(threads(None), none);
+    assert_eq!(
+        (threads(Some(1)), threads(Some(8))),
+        (none.clone(), none.clone())
+    );
+    assert_eq!(threads(Some(9)), ["threads: must be from 1 to 8"]);
+
+    let policies = |count: u32| {
+        faults(|s| s.policies = (0..count).map(|n| Policy::new(n.to_string())).collect())
+    };
+    assert_eq!((policies(1), policies(50)), (none.clone(), none.clone()));
+    for count in [0, 51] {
+        assert_eq!(
+            policies(count),
+            ["policies: must have from 1 to 50 entries"]
+        );
+    }
+
+    let days = |warm_up_days, days| faults(|s| (s.warm_up_days, s.days) = (warm_up_days, days));
+    assert_eq!((days(0, 3650), days(3649, 1)), (none.clone(), none));
+    for (warm_up_days, counted) in [(0, 3651), (1, 3650), (3649, 2)] {
+        assert_eq!(
+            days(warm_up_days, counted),
+            ["days: must be at most 3650 together with warm_up_days"]
+        );
+    }
+    // No number of counted days can correct a warm-up that is too long.
+    for warm_up_days in [3650, u32::MAX] {
+        assert_eq!(
+            days(warm_up_days, 1),
+            ["warm_up_days: must be at most 3650 together with days"]
+        );
+    }
+}
+
+#[test]
+fn policies_need_different_names_and_a_plan_past_the_next_plan() {
+    let twice = faults(|s| {
+        s.policies = ["a", "b", "a", "a"].map(Policy::new).to_vec();
+    });
+    assert_eq!(
+        twice,
+        [2, 3].map(|n| format!("policies[{n}].name: must differ from every other name"))
+    );
+    assert_eq!(
+        faults(|s| s.policies = vec![Policy::new(" "), Policy::new(" ")]),
+        [0, 1].map(|n| format!("policies[{n}].name: must not be empty"))
+    );
+    let short = |display| {
+        faults(|s| {
+            s.policies[0].replan_days = 7;
+            s.policies[0].display_horizon_days = display;
+        })
+    };
+    assert_eq!(short(7), Vec::<String>::new());
+    assert_eq!(
+        short(6),
+        ["policies[0].display_horizon_days: must be at least replan_days"]
+    );
+}
+
+#[test]
+fn numbers_must_fit_the_calendar_and_the_database() {
+    assert_eq!(
+        faults(|s| {
+            s.policies[0].combine_days = Some(CombineDays::Days(u32::MAX));
+            s.policies[0].capacity_buffer_days = Some(u32::MAX);
+            s.policies[0].display_horizon_days = u32::MAX;
+        }),
+        [
+            "policies[0].combine_days: must be at most 2147483647",
+            "policies[0].capacity_buffer_days: must be at most 2147483647",
+            "policies[0].display_horizon_days: goes past the last supported date",
+        ]
+    );
+    assert_eq!(
+        faults(|s| s.start_date = chrono::NaiveDate::MAX),
+        ["start_date: leaves no room for the days of the run"]
+    );
+}
+
+#[test]
+fn replans_match_the_numbers_of_the_measurement() {
+    // Seven policies replan each day and one each week, for 20 trials.
+    let mut run = settings(120, &["1", "2", "3", "4", "5", "6", "7", "8"]);
+    run.warm_up_days = 180;
+    run.trials = 20;
+    run.policies[7].replan_days = 7;
+    assert_eq!(run.replans(), Some(2_143 * 20));
+    let weekly: Vec<_> = run.replan_dates(&run.policies[7]).collect();
+    assert_eq!(weekly.len(), 43);
+    assert_eq!(
+        (weekly[0], weekly[1], weekly[42]),
+        (date(0), date(7), date(294))
+    );
+    assert_eq!(run.replan_dates(&run.policies[0]).count(), 300);
+    assert_eq!(run.counted_from(), Some(date(180)));
+    assert_eq!(run.end_date(), Some(date(300)));
+}
+
+#[test]
+fn events_need_ordered_ranges_inside_their_limits() {
+    let events = |events: Events| faults(|s| s.events = Some(events));
+    assert_eq!(events(Events::default()), Vec::<String>::new());
+    let late = |percent, days| {
+        events(Events {
+            late_transfers: Some(LateEvents {
+                percent: number(percent),
+                days,
+            }),
+            ..Events::default()
+        })
+    };
+    // The order uses a range with low = likely.
+    assert_eq!(late("10", range("1", "1", "5")), Vec::<String>::new());
+    assert_eq!(
+        late("101", range("1", "1", "5")),
+        ["events.late_transfers.percent: must be from 0 to 100"]
+    );
+    for days in [range("2", "1", "5"), range("1", "6", "5")] {
+        assert_eq!(
+            late("10", days),
+            ["events.late_transfers.days: must have low <= likely <= high"]
+        );
+    }
+    assert_eq!(
+        late("10", range("-1", "1", "5")),
+        ["events.late_transfers.days.low: must be from 0 to 100000"]
+    );
+    assert_eq!(
+        late("10", range("1", "1", "1.0000001")),
+        ["events.late_transfers.days.high: must have at most 6 decimal places"]
+    );
+
+    let stops = |mean, repair_hours| {
+        events(Events {
+            station_stops: Some(StationStopEvents {
+                mean_open_hours: number(mean),
+                repair_hours,
+            }),
+            ..Events::default()
+        })
+    };
+    assert_eq!(stops("200", range("1", "4", "24")), Vec::<String>::new());
+    for mean in ["-1", "0", "100000.1"] {
+        assert_eq!(
+            stops(mean, range("1", "4", "24")),
+            ["events.station_stops.mean_open_hours: must be above 0 and at most 100000"]
+        );
+    }
+    assert_eq!(
+        stops("200", range("1", "4", "100001")),
+        ["events.station_stops.repair_hours.high: must be from 0 to 100000"]
+    );
+}

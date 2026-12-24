@@ -1,0 +1,730 @@
+//! Who may take which units.
+//!
+//! The pegs of the current plan give stock and coming orders to needs. A
+//! need takes the units that are reserved for it and free units, never the
+//! units of another need. The next plan replaces every assignment.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::RangeInclusive;
+use std::sync::Arc;
+
+use chrono::NaiveDate;
+use mrp_core::{
+    CompactPlanningResult, DemandRef, ExtKey, OrderType, PlannedOrderId, PlannedOrderView,
+    PoolNodeKey, ReqId, RequirementView,
+};
+use rust_decimal::Decimal;
+use sched_core::SchedTime;
+
+use crate::ids::{NeedKey, PegSupply, SaleId, SupplyKey, job_line};
+use crate::stock::{Issue, Stock, add, subtract};
+use crate::world::World;
+use crate::{SimError, error};
+
+/// A need of the current plan that is not served yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Need {
+    node: Arc<PoolNodeKey>,
+    rank: ReqId,
+    open: Decimal,
+    reserved: Decimal,
+    suppliers: Vec<SupplyKey>,
+}
+
+impl Need {
+    /// Returns the item, site and pool of the units.
+    pub fn node(&self) -> &PoolNodeKey {
+        &self.node
+    }
+
+    pub(crate) fn shared_node(&self) -> Arc<PoolNodeKey> {
+        self.node.clone()
+    }
+
+    /// Returns the units that this need still has to take.
+    pub fn open(&self) -> Decimal {
+        self.open
+    }
+
+    /// Returns the units in stock that belong to this need.
+    pub fn reserved(&self) -> Decimal {
+        self.reserved
+    }
+
+    /// Returns the orders that will bring units for this need, in key order.
+    pub fn suppliers(&self) -> &[SupplyKey] {
+        &self.suppliers
+    }
+}
+
+/// Units of a coming order that belong to one need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Claim {
+    /// Need that gets the units.
+    pub need: NeedKey,
+    /// Place in the line. MRP orders the needs of a pool by date, priority and key.
+    pub rank: ReqId,
+    /// Units that the plan gave to the need.
+    pub quantity: Decimal,
+}
+
+/// Reservations in stock and claims on coming orders.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Assignments {
+    needs: BTreeMap<NeedKey, Need>,
+    coming: BTreeMap<SupplyKey, Vec<Claim>>,
+}
+
+impl Assignments {
+    /// Returns an open need.
+    pub fn need(&self, key: NeedKey) -> Option<&Need> {
+        self.needs.get(&key)
+    }
+
+    /// Iterates over the open needs in key order.
+    pub fn needs(&self) -> impl ExactSizeIterator<Item = (NeedKey, &Need)> {
+        self.needs.iter().map(|(key, need)| (*key, need))
+    }
+
+    /// Returns the claims on an order. The first claim is served first.
+    pub fn claims(&self, supply: SupplyKey) -> &[Claim] {
+        self.coming.get(&supply).map_or(&[], Vec::as_slice)
+    }
+
+    /// Iterates over the orders with claims in key order.
+    pub fn coming(&self) -> impl ExactSizeIterator<Item = (SupplyKey, &[Claim])> {
+        self.coming
+            .iter()
+            .map(|(key, list)| (*key, list.as_slice()))
+    }
+
+    /// Returns the open needs of a sale with their open units.
+    pub(crate) fn of_sale(&self, sale: SaleId) -> Vec<(NeedKey, Decimal)> {
+        self.open_units(NeedKey::Sale(sale, 0)..=NeedKey::Sale(sale, usize::MAX))
+    }
+
+    /// Returns the open needs of a planned transfer with their open units.
+    pub(crate) fn of_transfer(&self, lot: PlannedOrderId) -> Vec<(NeedKey, Decimal)> {
+        self.open_units(
+            NeedKey::PlannedTransfer(lot, 0)..=NeedKey::PlannedTransfer(lot, usize::MAX),
+        )
+    }
+
+    fn open_units(&self, keys: RangeInclusive<NeedKey>) -> Vec<(NeedKey, Decimal)> {
+        self.needs
+            .range(keys)
+            .map(|(key, need)| (*key, need.open))
+            .collect()
+    }
+
+    /// Replaces every assignment by the pegs of a new plan.
+    ///
+    /// The needs are open, in key order, and each one appears once.
+    pub(crate) fn rebuild(
+        stock: &mut Stock,
+        needs: Vec<NeedRow>,
+        mut pegs: Vec<PegRow>,
+    ) -> Result<Self, SimError> {
+        pegs.sort_unstable_by_key(|row| (row.need, row.supply));
+        let mut open = Vec::with_capacity(needs.len());
+        let mut claims = Vec::with_capacity(pegs.len());
+        let mut pegs = pegs.into_iter().peekable();
+        for row in needs {
+            let mut need = Need {
+                node: row.node,
+                rank: row.rank,
+                open: row.quantity,
+                reserved: Decimal::ZERO,
+                suppliers: Vec::new(),
+            };
+            // The assigned units include coming orders. They end at the open units.
+            let mut assigned = Decimal::ZERO;
+            while let Some(first) = pegs.next_if(|peg| peg.need == row.key) {
+                // Netting can give units of one supply to a need in several passes.
+                let mut quantity = first.quantity;
+                let mut valid = quantity > Decimal::ZERO;
+                while let Some(more) =
+                    pegs.next_if(|peg| (peg.need, peg.supply) == (first.need, first.supply))
+                {
+                    valid &= more.quantity > Decimal::ZERO;
+                    quantity = add(quantity, more.quantity)?;
+                }
+                assigned = add(assigned, quantity)?;
+                if !valid || assigned > need.open {
+                    return Err(error::invalid_plan(format!(
+                        "{:?} needs {} units but gets {assigned}",
+                        row.key, need.open
+                    )));
+                }
+                match first.supply {
+                    PegSupply::Stock => need.reserved = quantity,
+                    PegSupply::Order(supply) => {
+                        need.suppliers.push(supply);
+                        let claim = Claim {
+                            need: row.key,
+                            rank: row.rank,
+                            quantity,
+                        };
+                        claims.push((supply, claim));
+                    }
+                }
+            }
+            open.push((row.key, need));
+        }
+        if let Some(peg) = pegs.next() {
+            return Err(error::invalid_plan(format!("{:?} is not a need", peg.need)));
+        }
+        claims.sort_unstable_by_key(|(supply, claim)| (*supply, claim.rank, claim.need));
+        let result = Self {
+            // Sorted rows fill a map much faster than single inserts.
+            needs: open.into_iter().collect(),
+            coming: claims
+                .chunk_by(|(a, _), (b, _)| a == b)
+                .map(|rows| (rows[0].0, rows.iter().map(|(_, claim)| *claim).collect()))
+                .collect(),
+        };
+        stock.unreserve_all();
+        for need in result
+            .needs
+            .values()
+            .filter(|need| !need.reserved.is_zero())
+        {
+            let free = stock.balance(&need.node).free();
+            if need.reserved > free {
+                return Err(error::invalid_plan(format!(
+                    "{:?} has {free} free units, but the plan uses {}",
+                    need.node, need.reserved
+                )));
+            }
+            stock.reserve(&need.node, need.reserved)?;
+        }
+        Ok(result)
+    }
+
+    /// Whether all of these units can be taken together.
+    ///
+    /// Two needs can share the free units of one node, so check them in one call.
+    pub(crate) fn can_take(
+        &self,
+        stock: &Stock,
+        wanted: &[(NeedKey, Decimal)],
+    ) -> Result<bool, SimError> {
+        let mut from_free = BTreeMap::<&PoolNodeKey, Decimal>::new();
+        for (key, quantity) in wanted {
+            let Some(need) = self.needs.get(key).filter(|need| *quantity <= need.open) else {
+                return Ok(false);
+            };
+            if *quantity > need.reserved {
+                let total = from_free.entry(&need.node).or_default();
+                *total = add(*total, subtract(*quantity, need.reserved)?)?;
+            }
+        }
+        Ok(from_free
+            .iter()
+            .all(|(node, quantity)| *quantity <= stock.balance(node).free()))
+    }
+
+    /// Takes units, first the reserved ones, and closes each need that is served.
+    ///
+    /// The caller has checked all needs of one job, transfer or sale with [Self::can_take].
+    pub(crate) fn take(
+        &mut self,
+        stock: &mut Stock,
+        key: NeedKey,
+        issue: Issue,
+        quantity: Decimal,
+    ) -> Result<(), SimError> {
+        let Some(need) = self.needs.get_mut(&key) else {
+            missing(key);
+        };
+        assert!(
+            quantity <= need.open,
+            "{key:?} needs {} units, not {quantity}",
+            need.open
+        );
+        let reserved = quantity.min(need.reserved);
+        stock.unreserve(&need.node, reserved)?;
+        stock.issue(&need.node, issue, quantity)?;
+        need.reserved = subtract(need.reserved, reserved)?;
+        need.open = subtract(need.open, quantity)?;
+        if need.open.is_zero() {
+            self.close(key);
+        }
+        Ok(())
+    }
+
+    // Units of coming orders that belonged to this need are free when they arrive.
+    fn close(&mut self, key: NeedKey) {
+        let Some(need) = self.needs.remove(&key) else {
+            missing(key);
+        };
+        for supply in need.suppliers {
+            if let Some(claims) = self.coming.get_mut(&supply) {
+                claims.retain(|claim| claim.need != key);
+                if claims.is_empty() {
+                    self.coming.remove(&supply);
+                }
+            }
+        }
+    }
+
+    /// Gives units that just became usable to the claims on their order.
+    ///
+    /// If fewer units arrive than planned, the first claims get them. What is
+    /// left is free. The order has no claims afterward.
+    pub(crate) fn arrive(
+        &mut self,
+        stock: &mut Stock,
+        supply: SupplyKey,
+        node: &Arc<PoolNodeKey>,
+        quantity: Decimal,
+    ) -> Result<(), SimError> {
+        let mut rest = quantity;
+        for claim in self.coming.remove(&supply).unwrap_or_default() {
+            let Some(need) = self.needs.get_mut(&claim.need) else {
+                missing(claim.need);
+            };
+            assert_eq!(need.node, *node, "{supply:?} arrives at another node");
+            let given = claim
+                .quantity
+                .min(subtract(need.open, need.reserved)?)
+                .min(rest);
+            stock.reserve(node, given)?;
+            need.reserved = add(need.reserved, given)?;
+            need.suppliers.retain(|key| *key != supply);
+            rest = subtract(rest, given)?;
+        }
+        Ok(())
+    }
+
+    /// Changes the units of a need. Reserved units above the new number become free.
+    pub(crate) fn resize(
+        &mut self,
+        stock: &mut Stock,
+        key: NeedKey,
+        quantity: Decimal,
+    ) -> Result<(), SimError> {
+        let Some(need) = self.needs.get_mut(&key) else {
+            missing(key);
+        };
+        if need.reserved > quantity {
+            stock.unreserve(&need.node, subtract(need.reserved, quantity)?)?;
+            need.reserved = quantity;
+        }
+        need.open = quantity;
+        if quantity.is_zero() {
+            self.close(key);
+        }
+        Ok(())
+    }
+
+    /// Gives a need its new key when a planned lot becomes a job.
+    pub(crate) fn rename_need(&mut self, old: NeedKey, new: NeedKey) {
+        let Some(need) = self.needs.remove(&old) else {
+            missing(old);
+        };
+        for supply in &need.suppliers {
+            for claim in self.coming.get_mut(supply).into_iter().flatten() {
+                if claim.need == old {
+                    claim.need = new;
+                }
+            }
+        }
+        let previous = self.needs.insert(new, need);
+        assert!(previous.is_none(), "{new:?} exists already");
+    }
+
+    /// Gives a coming order its new key when a planned order becomes real.
+    pub(crate) fn rename_supply(&mut self, old: SupplyKey, new: SupplyKey) {
+        let Some(claims) = self.coming.remove(&old) else {
+            return;
+        };
+        for claim in &claims {
+            let Some(need) = self.needs.get_mut(&claim.need) else {
+                missing(claim.need);
+            };
+            for supplier in &mut need.suppliers {
+                if *supplier == old {
+                    *supplier = new;
+                }
+            }
+            need.suppliers.sort_unstable();
+        }
+        let previous = self.coming.insert(new, claims);
+        assert!(previous.is_none(), "{new:?} exists already");
+    }
+
+    /// Checks that reservations and claims agree with each other and with the stock.
+    ///
+    /// # Panics
+    ///
+    /// Panics at the first difference, because it shows a program error.
+    pub(crate) fn check(&self, stock: &Stock) {
+        let mut reserved = BTreeMap::<&PoolNodeKey, Decimal>::new();
+        let mut pairs = BTreeSet::new();
+        for (key, need) in &self.needs {
+            assert!(
+                Decimal::ZERO <= need.reserved
+                    && need.reserved <= need.open
+                    && need.open > Decimal::ZERO,
+                "{key:?} is impossible: {need:?}"
+            );
+            *reserved.entry(&need.node).or_default() += need.reserved;
+            pairs.extend(need.suppliers.iter().map(|supply| (*supply, *key)));
+        }
+        for (node, balance) in stock.iter() {
+            assert_eq!(
+                reserved.remove(node).unwrap_or_default(),
+                balance.reserved(),
+                "the reservations of {node:?} do not match its stock"
+            );
+        }
+        assert!(
+            reserved.values().all(Decimal::is_zero),
+            "units are reserved in a node without stock: {reserved:?}"
+        );
+        for (supply, claims) in &self.coming {
+            assert!(!claims.is_empty(), "{supply:?} has an empty list of claims");
+            assert!(
+                claims.is_sorted_by_key(|claim| claim.rank),
+                "the claims on {supply:?} are not in order"
+            );
+            for claim in claims {
+                assert!(
+                    pairs.remove(&(*supply, claim.need)),
+                    "{:?} does not know its claim on {supply:?}",
+                    claim.need
+                );
+            }
+        }
+        assert!(
+            pairs.is_empty(),
+            "needs wait for orders without a claim: {pairs:?}"
+        );
+    }
+}
+
+#[expect(clippy::panic, reason = "a wrong key is a program error")]
+#[track_caller]
+fn missing(key: NeedKey) -> ! {
+    panic!("{key:?} is not an open need")
+}
+
+/// One leaf requirement of a plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeedRow {
+    /// Need in the factory.
+    pub key: NeedKey,
+    /// Item, site and pool of the units.
+    pub node: Arc<PoolNodeKey>,
+    /// Requirement in the plan, which also gives the order of the claims.
+    pub rank: ReqId,
+    /// Units needed.
+    pub quantity: Decimal,
+}
+
+/// Units that a plan gives to a need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PegRow {
+    /// Need that gets the units.
+    pub need: NeedKey,
+    /// Stock or order that brings them.
+    pub supply: PegSupply,
+    /// Units assigned.
+    pub quantity: Decimal,
+}
+
+/// A planned order with everything that the factory needs to make it real.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedLot {
+    /// Number in the current plan.
+    pub id: PlannedOrderId,
+    /// Item, receiving site and pool.
+    pub node: Arc<PoolNodeKey>,
+    /// Source of the lot.
+    pub item_source_id: ExtKey,
+    /// Purchase, work or transfer.
+    pub order_type: OrderType,
+    /// Vendor of a purchase.
+    pub vendor_id: Option<ExtKey>,
+    /// BOM revision of a work order.
+    pub bom_revision_id: Option<ExtKey>,
+    /// Units started. Equal to the quantity for purchases and transfers.
+    pub start_qty: Decimal,
+    /// Good units planned.
+    pub quantity: Decimal,
+    /// Date on which a purchase is placed.
+    pub release_date: NaiveDate,
+    /// Planned receipt before goods processing.
+    pub receipt_date: NaiveDate,
+    /// Planned date after goods processing.
+    pub available_date: NaiveDate,
+    /// Due time in the scheduler. Only work orders have one.
+    pub due_at: Option<SchedTime>,
+    /// Number of operations of a work order, otherwise zero.
+    pub operations: usize,
+    /// Parts of a work order in requirement order.
+    pub lines: Vec<LotLine>,
+}
+
+impl PlannedLot {
+    // The factory sorts the lines when it takes over the plan.
+    pub(crate) fn line(&self, requirement: ReqId) -> Option<&LotLine> {
+        self.lines
+            .binary_search_by_key(&requirement, |line| line.requirement)
+            .ok()
+            .map(|index| &self.lines[index])
+    }
+}
+
+/// One part of a planned lot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LotLine {
+    /// Leaf requirement in the current plan.
+    pub requirement: ReqId,
+    /// Item, site and pool of the part.
+    pub node: Arc<PoolNodeKey>,
+    /// Position of the operation that uses the part.
+    pub operation: usize,
+    /// BOM line keys from the lot to the part, one for each level.
+    pub path: Vec<Arc<str>>,
+    /// Planned units with allowance.
+    pub quantity: Decimal,
+}
+
+/// The part of a plan that the factory uses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewPlan {
+    /// Planned orders in any order.
+    pub lots: Vec<PlannedLot>,
+    /// Open needs in any order.
+    pub needs: Vec<NeedRow>,
+    /// Assignments in any order.
+    pub pegs: Vec<PegRow>,
+}
+
+/// Operations and parts of every BOM revision.
+///
+/// Each plan looks up every part, so these maps are hash maps. Nothing
+/// reads them in order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Routes {
+    /// Number of active operations of each revision.
+    pub operations: HashMap<ExtKey, usize>,
+    /// Every BOM line by its identifier.
+    pub lines: HashMap<ExtKey, RouteLine>,
+}
+
+/// Place of a BOM line in its route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteLine {
+    /// Revision that contains the line.
+    pub bom_revision_id: ExtKey,
+    /// Position of the operation that uses the part.
+    pub operation: usize,
+    /// Business key of the line. An empty key falls back to the identifier.
+    pub durable_key: Arc<str>,
+}
+
+/// Returns the units that a planned order starts.
+///
+/// This is the only place that reads them. The planned yield replaces the body
+/// with the start quantity of the order.
+fn units_started(order: &PlannedOrderView<'_>) -> Decimal {
+    order.quantity
+}
+
+fn slot(id: u64) -> Result<usize, SimError> {
+    id.checked_sub(1)
+        .and_then(|slot| usize::try_from(slot).ok())
+        .ok_or_else(|| error::invalid_plan(format!("{id} is not a run number")))
+}
+
+/// Reads the orders, needs and assignments of a plan for this factory.
+///
+/// Every requirement without children is one need, as in firming. The
+/// caller gives the due time of each planned work order, so the rule of the
+/// scheduler stays in one place.
+///
+/// # Errors
+///
+/// Returns an error if the plan names a sale, job, order or BOM line that the
+/// factory does not know, or if the caller cannot find a due time.
+pub fn read_plan(
+    plan: &CompactPlanningResult<'_>,
+    world: &World,
+    routes: &Routes,
+    mut due_at: impl FnMut(&PlannedOrderView<'_>) -> Result<SchedTime, SimError>,
+) -> Result<NewPlan, SimError> {
+    let mut nodes = NodeCache::default();
+    let mut lots = Vec::with_capacity(plan.planned_orders().len());
+    for order in plan.planned_orders() {
+        let work = order.order_type == OrderType::Work;
+        let operations = match order.bom_revision_id.filter(|_| work) {
+            Some(revision) => *routes.operations.get(revision).ok_or_else(|| {
+                error::invalid_plan(format!("BOM revision {} has no route", revision.0))
+            })?,
+            None => 0,
+        };
+        lots.push(PlannedLot {
+            id: order.id,
+            node: nodes.share(order.node),
+            item_source_id: order.item_source_id.clone(),
+            order_type: order.order_type,
+            vendor_id: order.vendor_id.cloned(),
+            bom_revision_id: order.bom_revision_id.cloned(),
+            start_qty: units_started(&order),
+            quantity: order.quantity,
+            release_date: order.release_date,
+            receipt_date: order.receipt_date,
+            available_date: order.available_date,
+            due_at: if work { Some(due_at(&order)?) } else { None },
+            operations,
+            lines: Vec::new(),
+        });
+    }
+
+    let count = plan.requirements().len();
+    let mut parents = vec![false; count];
+    for parent in plan.requirements().filter_map(|r| r.parent_requirement_id) {
+        parents[slot(parent.0)?] = true;
+    }
+    let mut pegged = vec![false; count];
+    for peg in plan.peggings() {
+        pegged[slot(peg.requirement_id.0)?] = true;
+    }
+
+    let mut keys = vec![None; count];
+    // A phantom gives one demand several leaves.
+    let mut sale_items = BTreeMap::<SaleId, usize>::new();
+    let mut transfer_items = BTreeMap::<PlannedOrderId, usize>::new();
+    let mut needs = Vec::new();
+    for (index, row) in plan.requirements().enumerate() {
+        // A phantom without parts has no children, no pegs and nothing uncovered.
+        if parents[index] || !(pegged[index] || row.uncovered_qty > Decimal::ZERO) {
+            continue;
+        }
+        let node = nodes.share(row.node);
+        let unknown = || error::invalid_plan(format!("the factory has no {:?}", row.demand));
+        let key = match &*row.demand {
+            DemandRef::PlannedWorkOrder(id) => {
+                let lot = lots.get_mut(slot(id.0)?).ok_or_else(unknown)?;
+                lot.lines
+                    .push(lot_line(plan, routes, lot, &row, node.clone())?);
+                NeedKey::PlannedLine(*id, row.id)
+            }
+            DemandRef::PlannedTransferOrder(id) => {
+                NeedKey::PlannedTransfer(*id, next_item(&mut transfer_items, *id))
+            }
+            demand @ DemandRef::WorkOrderOperationLine(_) => {
+                let (job, line) = job_line(demand).ok_or_else(unknown)?;
+                NeedKey::JobLine(job, line)
+            }
+            demand @ (DemandRef::SalesOrderLine(_) | DemandRef::SalesOrderLineRelease(_)) => {
+                let sale = world.sale_id(demand).ok_or_else(unknown)?;
+                NeedKey::Sale(sale, next_item(&mut sale_items, sale))
+            }
+            DemandRef::Forecast(_) => NeedKey::Other(row.id),
+            DemandRef::TransferOrderLine(_) | DemandRef::FirmPlannedOrderLine(_) => {
+                return Err(unknown());
+            }
+        };
+        keys[index] = Some(key);
+        needs.push(NeedRow {
+            key,
+            node,
+            rank: row.id,
+            quantity: row.required_qty,
+        });
+    }
+
+    let mut pegs = Vec::with_capacity(plan.peggings().len());
+    for peg in plan.peggings() {
+        let need = keys[slot(peg.requirement_id.0)?].ok_or_else(|| {
+            error::invalid_plan(format!("{:?} has pegs and parts", peg.requirement_id))
+        })?;
+        let supply = PegSupply::from_ref(&peg.supply)
+            .ok_or_else(|| error::invalid_plan(format!("the factory has no {:?}", peg.supply)))?;
+        pegs.push(PegRow {
+            need,
+            supply,
+            quantity: peg.pegged_qty,
+        });
+    }
+    Ok(NewPlan { lots, needs, pegs })
+}
+
+// Returns the zero-based position of the next leaf of a demand.
+fn next_item<K: Ord>(items: &mut BTreeMap<K, usize>, key: K) -> usize {
+    let count = items.entry(key).or_default();
+    *count += 1;
+    *count - 1
+}
+
+// A line of another revision belongs to a phantom. Its parts go to the first
+// operation, as in conversion.
+fn lot_line(
+    plan: &CompactPlanningResult<'_>,
+    routes: &Routes,
+    lot: &PlannedLot,
+    leaf: &RequirementView<'_>,
+    node: Arc<PoolNodeKey>,
+) -> Result<LotLine, SimError> {
+    let route = |id: &ExtKey| {
+        routes
+            .lines
+            .get(id)
+            .ok_or_else(|| error::invalid_plan(format!("BOM line {} has no route", id.0)))
+    };
+    let mut path = Vec::new();
+    let mut operation = 0;
+    let mut line = leaf.bom_operation_line_id;
+    let mut parent = leaf.parent_requirement_id;
+    loop {
+        if let Some(id) = line {
+            let found = route(id)?;
+            if path.is_empty() && Some(&found.bom_revision_id) == lot.bom_revision_id.as_ref() {
+                operation = found.operation;
+            }
+            path.push(if found.durable_key.is_empty() {
+                id.0.as_str().into()
+            } else {
+                found.durable_key.clone()
+            });
+        }
+        let Some(id) = parent else { break };
+        let above = plan.requirement_at(slot(id.0)?);
+        line = above.bom_operation_line_id;
+        parent = above.parent_requirement_id;
+    }
+    path.reverse();
+    Ok(LotLine {
+        requirement: leaf.id,
+        node,
+        operation,
+        path,
+        quantity: leaf.required_qty,
+    })
+}
+
+// Rows of one pool follow each other, so most lookups hit the last node.
+#[derive(Default)]
+struct NodeCache {
+    last: Option<Arc<PoolNodeKey>>,
+    nodes: BTreeSet<Arc<PoolNodeKey>>,
+}
+
+impl NodeCache {
+    fn share(&mut self, node: &PoolNodeKey) -> Arc<PoolNodeKey> {
+        if let Some(last) = self.last.as_ref().filter(|last| ***last == *node) {
+            return last.clone();
+        }
+        let shared = self.nodes.get(node).cloned().unwrap_or_else(|| {
+            let shared = Arc::new(node.clone());
+            self.nodes.insert(shared.clone());
+            shared
+        });
+        self.last = Some(shared.clone());
+        shared
+    }
+}
