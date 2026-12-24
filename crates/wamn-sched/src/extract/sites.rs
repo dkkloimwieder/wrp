@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, NaiveDate, Utc};
-use sched_core::{ExtKey, LoadBucketDef, LocalDay, SiteDayTable, SiteWorkingDay};
+use sched_core::{ExtKey, LoadBucketDef, LocalDay, SchedTime, SiteDayTable, SiteWorkingDay};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
@@ -11,12 +11,14 @@ use super::Clock;
 use crate::{Error, convert::key};
 
 /// Expand site working days and local receiving cutoffs (S1–S3, S25, S27).
+///
+/// Also return the cutoff of every date for each site, open or closed.
 pub(super) async fn day_tables(
     db: &mut PgConnection,
     clock: Clock,
     timezone: &str,
     end: DateTime<Utc>,
-) -> Result<Vec<SiteDayTable>, Error> {
+) -> Result<(Vec<SiteDayTable>, BTreeMap<ExtKey, Vec<SchedTime>>), Error> {
     let rows = sqlx::query(
         "SELECT l.site_location_id,
                 d AT TIME ZONE $3 AS day_start_at,
@@ -40,17 +42,19 @@ pub(super) async fn day_tables(
     .fetch_all(db)
     .await?;
     let mut tables = BTreeMap::new();
+    let mut cutoffs = BTreeMap::<_, Vec<_>>::new();
     for row in rows {
         let site: Uuid = row.try_get("site_location_id")?;
         let table = tables.entry(site).or_insert_with(|| SiteDayTable {
             id: key(site),
             working_days: Vec::new(),
         });
+        let cutoff = clock.to_sched(row.try_get("cutoff_at")?)?;
+        cutoffs.entry(key(site)).or_default().push(cutoff);
         if row.try_get("working")?
             && let Some(day) =
                 clock.interval(row.try_get("day_start_at")?, row.try_get("day_end_at")?)?
         {
-            let cutoff = clock.to_sched(row.try_get("cutoff_at")?)?;
             table.working_days.push(SiteWorkingDay {
                 day_start_at: day.start_at,
                 day_end_at: day.end_at,
@@ -58,7 +62,7 @@ pub(super) async fn day_tables(
             });
         }
     }
-    Ok(tables.into_values().collect())
+    Ok((tables.into_values().collect(), cutoffs))
 }
 
 /// Expand every date of the planning time zone with its clock change, if any.

@@ -15,10 +15,11 @@ mod work_orders;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, TimeDelta, Utc};
+pub use sched_core::material::MaterialScope;
 use sched_core::{
     CapacityMode, Direction, EdgeLag, ExtKey, MaterialConstraintMode, NodeKey, OpKey,
     PriorityPolicy, SchedOrder, SchedTime, SchedTransfer, ScheduleConfig, SchedulingSnapshot,
-    SiteWorkingDay, TransferRef,
+    SiteWorkingDay, StaticSchedule, TransferRef, material::LotUse,
 };
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -29,28 +30,19 @@ use crate::{
     error,
 };
 
-/// Selects which parts must be ready when a job starts.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
-pub enum MaterialScope {
-    /// Each operation waits for its own parts.
-    #[default]
-    Operation,
-    /// The first operation of an unstarted job waits for all parts.
-    Order,
-}
-
-impl MaterialScope {
-    /// Checks the scope before selecting an MRP run.
-    ///
-    /// # Errors
-    ///
-    /// Order scope requires material checks.
-    pub fn validate(self, mode: MaterialConstraintMode) -> Result<(), Error> {
-        if self == Self::Order && mode == MaterialConstraintMode::Off {
-            return Err(error::invalid_material_scope());
-        }
-        Ok(())
+/// Checks the material scope before the caller selects an MRP run.
+///
+/// # Errors
+///
+/// Order scope requires material checks.
+pub fn validate_material_scope(
+    scope: MaterialScope,
+    mode: MaterialConstraintMode,
+) -> Result<(), Error> {
+    if scope == MaterialScope::Order && mode == MaterialConstraintMode::Off {
+        return Err(error::invalid_material_scope());
     }
+    Ok(())
 }
 
 /// Parameters shared by every loader in one extraction.
@@ -112,20 +104,12 @@ pub struct Extracted {
     /// Durable keys of ejected supplies for each waiting operation or transfer.
     pub ejected_supplies: BTreeMap<NodeKey, BTreeSet<String>>,
     pub(crate) unavailable_parts: BTreeMap<NodeKey, BTreeSet<String>>,
-    pub(crate) lots: BTreeMap<OpKey, BTreeSet<Lot>>,
+    pub(crate) lots: BTreeMap<OpKey, BTreeSet<LotUse>>,
     pub(crate) receipts: BTreeMap<TransferRef, Receipt>,
     /// Working days of each destination, also after the horizon.
     pub(crate) receiving_days: BTreeMap<ExtKey, Vec<SiteWorkingDay>>,
     /// Recoverable discrepancies encountered during extraction.
     pub warnings: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Lot {
-    pub id: String,
-    pub item: String,
-    // PostgreSQL text preserves negative infinity, which chrono cannot represent.
-    pub expiration_at: String,
 }
 
 /// Use of a transfer at its destination.
@@ -239,7 +223,7 @@ impl Extracted {
 ///
 /// Returns an error for database failures, invalid options or dates outside the supported range.
 pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracted, Error> {
-    options.material_scope.validate(options.material_mode)?;
+    validate_material_scope(options.material_scope, options.material_mode)?;
     validate_max_days_early(options.max_days_early, options.material_mode)?;
     extract_for_run(pool, options, RunType::Simulation).await
 }
@@ -258,49 +242,39 @@ pub(crate) async fn extract_for_run(
     {
         control::check_mrp_run(&mut tx, id, run_type).await?;
     }
-    let planning_timezone: String = sqlx::query_scalar(
-        "SELECT timezone FROM system_setting
-         WHERE singleton_key ORDER BY singleton_key",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-
     let clock = Clock::new(options.snapshot_at);
-    let horizon_end_at = clock.to_sched(options.horizon_end_at)?;
-    if horizon_end_at <= SchedTime(0) {
-        return Err(error::horizon());
-    }
-    let utc_horizon_end_at = clock.to_utc(horizon_end_at)?;
-    sqlx::query("SELECT $1::timestamptz AT TIME ZONE $2::text")
-        .bind(clock.snapshot_at)
-        .bind(&planning_timezone)
-        .execute(&mut *tx)
-        .await
-        .map_err(
-            |e| match e.as_database_error().and_then(|db| db.code()).as_deref() {
-                Some("22023") => error::timezone(&planning_timezone),
-                _ => Error::from(e),
-            },
-        )?;
-
+    let fixed = read_static(&mut tx, clock, options.horizon_end_at).await?;
+    let StaticSchedule {
+        calendars,
+        site_day_tables,
+        local_days,
+        capabilities,
+        resources,
+        resource_groups,
+        capability_windows,
+        setup_matrix,
+        ..
+    } = fixed.schedule;
+    let routes = fixed.routes;
+    let planning_timezone = fixed.planning_timezone;
+    let horizon_end_at = clock.to_utc(fixed.horizon_end_at)?;
     let snapshot = SchedulingSnapshot {
         config: ScheduleConfig {
             capacity_mode: options.capacity_mode,
             direction: options.direction,
             material_mode: options.material_mode,
             priority_policy: options.priority_policy,
-            horizon_end_at,
+            horizon_end_at: fixed.horizon_end_at,
         },
-        calendars: calendars::load(&mut tx, clock, &planning_timezone, utc_horizon_end_at).await?,
-        site_day_tables: sites::day_tables(&mut tx, clock, &planning_timezone, utc_horizon_end_at)
+        calendars,
+        site_day_tables,
+        load_buckets: sites::load_buckets(&mut tx, clock, &planning_timezone, horizon_end_at)
             .await?,
-        load_buckets: sites::load_buckets(&mut tx, clock, &planning_timezone, utc_horizon_end_at)
-            .await?,
-        capabilities: Vec::new(),
-        resources: Vec::new(),
-        resource_groups: Vec::new(),
-        capability_windows: Vec::new(),
-        setup_matrix: Vec::new(),
+        capabilities,
+        resources,
+        resource_groups,
+        capability_windows,
+        setup_matrix,
         initial_setup_families: BTreeMap::new(),
         orders: Vec::new(),
         precedence_edges: Vec::new(),
@@ -319,16 +293,12 @@ pub(crate) async fn extract_for_run(
         receiving_days: BTreeMap::new(),
         warnings: Vec::new(),
     };
-    let centers = resources::load(&mut tx, clock, &mut data.snapshot, None).await?;
-    let routes = operations::load(&mut tx, centers, &data.snapshot).await?;
     work_orders::load(&mut tx, clock, &routes, options.fail_fast, &mut data).await?;
     if let Some(run) = options.mrp_run_id {
         advisory::load(&mut tx, clock, run, &routes, options, &mut data).await?;
         transfers::load(&mut tx, clock, run, options.fail_fast, &mut data).await?;
         if !data.snapshot.transfers.is_empty() {
-            data.snapshot.local_days =
-                sites::local_days(&mut tx, clock, &data.planning_timezone, utc_horizon_end_at)
-                    .await?;
+            data.snapshot.local_days = local_days;
         }
         material::load(
             &mut tx,
@@ -339,7 +309,7 @@ pub(crate) async fn extract_for_run(
             &mut data,
         )
         .await?;
-        receiving_days(&mut tx, clock, utc_horizon_end_at, &mut data).await?;
+        receiving_days(&mut tx, clock, horizon_end_at, &mut data).await?;
     } else if options.material_mode == MaterialConstraintMode::On {
         data.warnings
             .push("Material was not checked, because the run has no MRP run.".into());
@@ -350,6 +320,86 @@ pub(crate) async fn extract_for_run(
         .sort_by(|a, b| a.transfer.durable_key.cmp(&b.transfer.durable_key));
     tx.commit().await?;
     Ok(data)
+}
+
+/// Inputs of a run that do not depend on its plan.
+struct StaticInputs {
+    planning_timezone: String,
+    horizon_end_at: SchedTime,
+    /// Has no operation templates.
+    schedule: StaticSchedule,
+    routes: operations::Routes,
+}
+
+/// Reads calendars, resources and operation templates through an open connection.
+///
+/// Time zero is `snapshot_at`, cut to whole seconds. The range ends at
+/// `horizon_end_at`. The result has one route for each given BOM revision. For a
+/// consistent result, open a `REPEATABLE READ` transaction first.
+///
+/// # Errors
+///
+/// Returns an error for database failures, an invalid range and any fault in a
+/// resource. Fails on the first fault in a route, on a revision without active
+/// operations and on an unknown revision.
+pub async fn static_on(
+    db: &mut PgConnection,
+    snapshot_at: DateTime<Utc>,
+    horizon_end_at: DateTime<Utc>,
+    revisions: &[Uuid],
+) -> Result<StaticSchedule, Error> {
+    let fixed = read_static(db, Clock::new(snapshot_at), horizon_end_at).await?;
+    let mut schedule = fixed.schedule;
+    schedule.operations = operations::templates(db, &fixed.routes, revisions).await?;
+    Ok(schedule)
+}
+
+async fn read_static(
+    db: &mut PgConnection,
+    clock: Clock,
+    horizon_end_at: DateTime<Utc>,
+) -> Result<StaticInputs, Error> {
+    let planning_timezone: String = sqlx::query_scalar(
+        "SELECT timezone FROM system_setting
+         WHERE singleton_key ORDER BY singleton_key",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    let horizon_end_at = clock.to_sched(horizon_end_at)?;
+    if horizon_end_at <= SchedTime(0) {
+        return Err(error::horizon());
+    }
+    let end = clock.to_utc(horizon_end_at)?;
+    sqlx::query("SELECT $1::timestamptz AT TIME ZONE $2::text")
+        .bind(clock.snapshot_at)
+        .bind(&planning_timezone)
+        .execute(&mut *db)
+        .await
+        .map_err(
+            |e| match e.as_database_error().and_then(|db| db.code()).as_deref() {
+                Some("22023") => error::timezone(&planning_timezone),
+                _ => Error::from(e),
+            },
+        )?;
+
+    let calendars = calendars::load(db, clock, &planning_timezone, end).await?;
+    let (site_day_tables, receiving_cutoffs) =
+        sites::day_tables(db, clock, &planning_timezone, end).await?;
+    let mut schedule = StaticSchedule {
+        calendars,
+        site_day_tables,
+        receiving_cutoffs,
+        local_days: sites::local_days(db, clock, &planning_timezone, end).await?,
+        ..StaticSchedule::default()
+    };
+    let centers = resources::load(db, clock, &mut schedule, None).await?;
+    let routes = operations::load(db, centers, &schedule).await?;
+    Ok(StaticInputs {
+        planning_timezone,
+        horizon_end_at,
+        schedule,
+        routes,
+    })
 }
 
 /// Reads the days that goods processing needs after an arrival near the horizon.
@@ -379,8 +429,8 @@ async fn receiving_days(
         .iter()
         .map(|t| &t.dst_site_location_id)
         .collect();
-    data.receiving_days = sites::day_tables(db, clock, &data.planning_timezone, end)
-        .await?
+    let (tables, _) = sites::day_tables(db, clock, &data.planning_timezone, end).await?;
+    data.receiving_days = tables
         .into_iter()
         .filter(|table| destinations.contains(&table.id))
         .map(|table| (table.id, table.working_days))

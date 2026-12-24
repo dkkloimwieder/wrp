@@ -5,12 +5,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use sched_core::{MaterialStatus, NodeKey, OpKey, SchedulingSnapshot};
-
-use super::{
-    EjectedTransfer,
-    material::{Links, Supply},
+use sched_core::{
+    MaterialStatus, NodeKey, OpKey, SchedulingSnapshot,
+    material::{MaterialLinks, Supply},
 };
+
+use super::EjectedTransfer;
 
 /// The order or the transfer of a node.
 ///
@@ -117,7 +117,7 @@ fn shortest<'a>(
 /// Takes the named transfers out of the schedule and blocks the work that waits for them.
 pub(super) fn eject(
     snapshot: &mut SchedulingSnapshot,
-    links: &mut Links,
+    links: &mut MaterialLinks,
     faults: &BTreeMap<String, String>,
 ) -> Vec<EjectedTransfer> {
     if faults.is_empty() {
@@ -190,7 +190,7 @@ mod tests {
         RunDuration, SchedOperation,
     };
 
-    use super::{Links, eject, find};
+    use super::{MaterialLinks, eject, find};
 
     fn step(name: &str, line_number: i32) -> SchedOperation {
         let machine = ResourceSelector::Specific(ExtKey("machine".into()));
@@ -213,7 +213,7 @@ mod tests {
         let last = NodeKey::from(op_key(&made, "weld"));
         let join = NodeKey::from(op_key(&whole, "join"));
         let supply = (node(&alone), join.clone());
-        let mut links = Links {
+        let mut links = MaterialLinks {
             edges: BTreeSet::from([
                 (node(&before), node(&there)),
                 (node(&there), op_key(&made, "cut").into()),
@@ -227,7 +227,7 @@ mod tests {
                 (back.clone(), BTreeSet::from([op_key(&whole, "join")])),
                 (alone.clone(), BTreeSet::from([op_key(&whole, "join")])),
             ]),
-            ..Links::default()
+            ..MaterialLinks::default()
         };
         let faults = find(&snapshot, &links.edges);
         // An order appears with its own key, without a step.

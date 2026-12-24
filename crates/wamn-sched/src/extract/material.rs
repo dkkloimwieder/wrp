@@ -4,13 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use sched_core::{
-    EdgeLag, ExtKey, MaterialConstraintMode, MaterialStatus, NodeKey, OpKey, OrderRef,
-    PrecedenceEdge, SchedTime, SchedulingSnapshot, TransferRef,
+    EdgeLag, NodeKey, OpKey, OrderRef, SchedulingSnapshot, TransferRef,
+    material::{
+        Consumer, LotUse, MaterialContext, MaterialIssue, MaterialRow, Supply, add_edges, resolve,
+    },
 };
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::{Clock, Extracted, Lot, MaterialScope, Receipt, cycles};
+use super::{Clock, Extracted, MaterialScope, Receipt, cycles};
 use crate::{
     Error,
     convert::{key, uuid},
@@ -280,232 +282,6 @@ fn order_ref(order_type: &str, id: Uuid) -> Option<OrderRef> {
     }
 }
 
-/// The operation or transfer that needs the goods.
-#[derive(Debug, Clone)]
-pub(super) enum Consumer {
-    /// One step of an order. Without a step, use the first one.
-    Order(OrderRef, Option<ExtKey>),
-    /// The dispatch of a transfer.
-    Transfer(TransferRef),
-}
-
-/// The source of the goods.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Supply {
-    /// Stock on hand, ready without a date.
-    Inventory,
-    /// Production. Outside the schedule, only its date counts.
-    Order(OrderRef),
-    /// A transfer that awaits dispatch. Outside the schedule, only its date counts.
-    Transfer(TransferRef),
-    /// A purchase, goods in transit or no supply at all.
-    External,
-}
-
-/// One assigned supply of an input or a dispatch.
-#[derive(Debug, Clone)]
-pub(super) struct MaterialRow {
-    pub(super) consumer: Consumer,
-    /// Input line for warnings, empty for a transfer.
-    pub(super) line: String,
-    /// Item number for messages with order scope.
-    pub(super) part: Option<String>,
-    /// Remaining and planned quantity, if the need has grown since MRP.
-    pub(super) growth: Option<(String, String)>,
-    pub(super) lot: Option<Lot>,
-    /// The step that uses the lot, if it is not the consumer.
-    pub(super) lot_operation: Option<ExtKey>,
-    /// Whether a part of the need has no supply. None if MRP does not know the need.
-    pub(super) has_unassigned: Option<bool>,
-    pub(super) supply: Supply,
-    pub(super) uncertain: bool,
-    /// Date of the supply with goods processing.
-    pub(super) ready_at: Option<SchedTime>,
-}
-
-/// Facts about the run that the rows do not contain.
-#[derive(Debug)]
-pub(super) struct Context<'a> {
-    pub(super) mrp_run_id: Uuid,
-    pub(super) scope: MaterialScope,
-    /// Work orders with progress. They keep operation scope.
-    pub(super) started: &'a BTreeSet<OrderRef>,
-    /// Durable keys of ejected orders and transfers.
-    pub(super) ejected: &'a BTreeMap<Supply, String>,
-}
-
-/// Dependencies and messages that come from the rows.
-#[derive(Debug, Default)]
-pub(super) struct Links {
-    pub(super) edges: BTreeSet<(NodeKey, NodeKey)>,
-    /// Steps that use the goods of each transfer.
-    pub(super) users: BTreeMap<TransferRef, BTreeSet<OpKey>>,
-    pub(super) ejected_supplies: BTreeMap<NodeKey, BTreeSet<String>>,
-    pub(super) unavailable_parts: BTreeMap<NodeKey, BTreeSet<String>>,
-    pub(super) lots: BTreeMap<OpKey, BTreeSet<Lot>>,
-    pub(super) warnings: Vec<String>,
-}
-
-/// What one supply means for the node that waits for it.
-struct Limit<'a> {
-    unavailable: bool,
-    part: Option<&'a String>,
-    rejected: Option<&'a String>,
-    supplier: Option<&'a NodeKey>,
-    ready_at: Option<SchedTime>,
-}
-
-impl Links {
-    fn apply(&mut self, node: &NodeKey, status: &mut MaterialStatus, limit: &Limit<'_>) {
-        if limit.unavailable || limit.rejected.is_some() {
-            *status = MaterialStatus::UnknownBlocked;
-        }
-        if limit.unavailable
-            && let Some(part) = limit.part
-        {
-            let parts = self.unavailable_parts.entry(node.clone()).or_default();
-            parts.insert(part.clone());
-        }
-        if let Some(name) = limit.rejected {
-            let names = self.ejected_supplies.entry(node.clone()).or_default();
-            names.insert(name.clone());
-        } else if let Some(supplier) = limit.supplier {
-            self.edges.insert((supplier.clone(), node.clone()));
-        } else if let Some(ready) = limit.ready_at {
-            *status = match *status {
-                MaterialStatus::NotRequired => MaterialStatus::ReadyAt(ready),
-                MaterialStatus::ReadyAt(old) => MaterialStatus::ReadyAt(old.max(ready)),
-                MaterialStatus::UnknownBlocked => MaterialStatus::UnknownBlocked,
-            };
-        }
-    }
-}
-
-/// Sets the material status of every consumer and returns the dependencies.
-///
-/// This step needs no database, so a caller can pass rows from memory. Skip a row
-/// whose consumer is not in the snapshot.
-pub(super) fn resolve(
-    snapshot: &mut SchedulingSnapshot,
-    rows: impl IntoIterator<Item = MaterialRow>,
-    context: &Context<'_>,
-) -> Links {
-    let mut steps = BTreeMap::new();
-    let mut last = BTreeMap::new();
-    for order in &mut snapshot.orders {
-        if let Some(op) = order.operations.last() {
-            last.insert(order.order_ref.clone(), op.op_id.clone());
-            steps.insert(order.order_ref.clone(), &mut order.operations);
-        }
-    }
-    let mut trips: BTreeMap<_, _> = snapshot
-        .transfers
-        .iter_mut()
-        .map(|t| {
-            (
-                t.transfer_ref.clone(),
-                (&t.durable_key, &mut t.material_status),
-            )
-        })
-        .collect();
-    let material = snapshot.config.material_mode == MaterialConstraintMode::On;
-    let run = context.mrp_run_id;
-    let mut links = Links::default();
-    let mut warned = BTreeSet::new();
-    for row in rows {
-        let rejected = context.ejected.get(&row.supply);
-        let supplier = match &row.supply {
-            Supply::Order(id) => last.get(id).map(|op| {
-                NodeKey::from(OpKey {
-                    order_ref: id.clone(),
-                    op_id: op.clone(),
-                })
-            }),
-            Supply::Transfer(id) => trips.contains_key(id).then(|| id.clone().into()),
-            Supply::Inventory | Supply::External => None,
-        };
-        // A scheduled supplier determines readiness even for an uncertain peg.
-        // Only on-hand stock can be ready without a date or a supplying operation.
-        let external = rejected.is_none() && supplier.is_none();
-        let mut limit = Limit {
-            unavailable: row.growth.is_some()
-                || row.has_unassigned != Some(false)
-                || (external
-                    && (row.uncertain
-                        || (row.ready_at.is_none() && row.supply != Supply::Inventory))),
-            part: None,
-            rejected,
-            supplier: supplier.as_ref(),
-            ready_at: row.ready_at.filter(|_| !row.uncertain),
-        };
-        let (owner, operation) = match row.consumer {
-            Consumer::Order(owner, operation) => (owner, operation),
-            Consumer::Transfer(id) => {
-                let Some((name, status)) = trips.get_mut(&id) else {
-                    continue;
-                };
-                let node = NodeKey::from(id);
-                if (row.growth.is_some() || row.has_unassigned.is_none())
-                    && warned.insert((node.clone(), row.line))
-                {
-                    links.warnings.push(match &row.growth {
-                        Some((remaining, required)) => format!(
-                            "Transfer {name} has {remaining} base units to dispatch. MRP run {run} required {required}. MRP must run again."
-                        ),
-                        None => format!("The dispatch of transfer {name} is missing from MRP run {run}."),
-                    });
-                }
-                links.apply(&node, status, &limit);
-                continue;
-            }
-        };
-        let Some(ops) = steps.get_mut(&owner) else {
-            continue;
-        };
-        let operation_index = |id: ExtKey| ops.iter().position(|op| op.op_id == id).unwrap_or(0);
-        let index = operation.map_or(0, operation_index);
-        let op_key = |target: usize| OpKey {
-            order_ref: owner.clone(),
-            op_id: ops[target].op_id.clone(),
-        };
-        if material && let Some(lot) = row.lot {
-            let consumer = row.lot_operation.map_or(index, operation_index);
-            links.lots.entry(op_key(consumer)).or_default().insert(lot);
-        }
-        let name = &ops[index].durable_key;
-        let line = &row.line;
-        if (row.growth.is_some() || row.has_unassigned.is_none())
-            && warned.insert((op_key(index).into(), line.clone()))
-        {
-            links.warnings.push(match &row.growth {
-                Some((remaining, required)) => format!(
-                    "Input {line} of operation {name} has {remaining} base units remaining. MRP run {run} required {required}. MRP must run again."
-                ),
-                None => format!("Input {line} of operation {name} is missing from MRP run {run}."),
-            });
-        }
-        if let (Supply::Transfer(id), Some(_)) = (&row.supply, &supplier) {
-            let users = links.users.entry(id.clone()).or_default();
-            users.insert(op_key(index));
-        }
-
-        // Only readiness and supply dependencies apply twice. The input,
-        // its warnings and its lot still belong to the consuming operation.
-        let upfront = context.scope == MaterialScope::Order && !context.started.contains(&owner);
-        limit.part = row.part.as_ref().filter(|_| upfront);
-        let first = (upfront && index != 0).then_some(0);
-        for target in std::iter::once(index).chain(first) {
-            let op = &mut ops[target];
-            let node = NodeKey::from(OpKey {
-                order_ref: owner.clone(),
-                op_id: op.op_id.clone(),
-            });
-            links.apply(&node, &mut op.material_status, &limit);
-        }
-    }
-    links
-}
-
 // Read the full route. A finished or running step can be absent from the snapshot.
 async fn started_orders(
     db: &mut PgConnection,
@@ -576,7 +352,7 @@ impl Input {
             line: self.line,
             part: self.part,
             growth: self.growth,
-            lot: self.lot.map(|(id, item, expiration_at)| Lot {
+            lot: self.lot.map(|(id, item, expiration_at)| LotUse {
                 id,
                 item,
                 expiration_at,
@@ -645,8 +421,7 @@ pub(super) async fn load(
         .into_iter()
         .map(|input| input.row(clock, &known))
         .collect::<Result<Vec<_>, _>>()?;
-    let context = Context {
-        mrp_run_id,
+    let context = MaterialContext {
         scope,
         started: &started,
         ejected: &ejected,
@@ -661,17 +436,14 @@ pub(super) async fn load(
     data.ejected_supplies = links.ejected_supplies;
     data.unavailable_parts = links.unavailable_parts;
     data.lots = links.lots;
-    data.warnings.append(&mut links.warnings);
+    data.warnings
+        .extend(links.issues.iter().map(|issue| warning(issue, mrp_run_id)));
 
     let suppliers = links.edges.iter().map(|(supplier, _)| supplier).collect();
     let lags = lags(db, &data.snapshot, &suppliers).await?;
-    for (predecessor, successor) in links.edges {
-        data.snapshot.precedence_edges.push(PrecedenceEdge {
-            lag: lags[&predecessor].clone(),
-            predecessor,
-            successor,
-        });
-    }
+    add_edges(&mut data.snapshot, links.edges, |supplier| {
+        lags[supplier].clone()
+    });
     for (node, lag) in lags {
         if let NodeKey::Transfer(id) = node {
             let users = links.users.remove(&id).unwrap_or_default();
@@ -679,6 +451,33 @@ pub(super) async fn load(
         }
     }
     Ok(())
+}
+
+fn warning(issue: &MaterialIssue, run: Uuid) -> String {
+    match issue {
+        MaterialIssue::Growth {
+            node,
+            name,
+            line,
+            remaining,
+            required,
+        } => match node {
+            NodeKey::Operation(_) => format!(
+                "Input {line} of operation {name} has {remaining} base units remaining. MRP run {run} required {required}. MRP must run again."
+            ),
+            NodeKey::Transfer(_) => format!(
+                "Transfer {name} has {remaining} base units to dispatch. MRP run {run} required {required}. MRP must run again."
+            ),
+        },
+        MaterialIssue::Missing { node, name, line } => match node {
+            NodeKey::Operation(_) => {
+                format!("Input {line} of operation {name} is missing from MRP run {run}.")
+            }
+            NodeKey::Transfer(_) => {
+                format!("The dispatch of transfer {name} is missing from MRP run {run}.")
+            }
+        },
+    }
 }
 
 /// Count working days after the first open day on or after receipt.
@@ -762,134 +561,4 @@ async fn lags(
         );
     }
     Ok(result)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
-
-    use sched_core::fixture::{SnapshotBuilder, op_key, operation};
-    use sched_core::{
-        Direction, ExtKey, MaterialConstraintMode, MaterialStatus, NodeKey, OrderRef,
-        ResourceSelector, RunDuration, SchedOperation, SchedTime, TransferRef,
-    };
-    use uuid::Uuid;
-
-    use super::{Consumer, Context, MaterialRow, Supply, resolve};
-    use crate::MaterialScope;
-
-    fn step(name: &str, line_number: i32) -> SchedOperation {
-        let machine = ResourceSelector::Specific(ExtKey("machine".into()));
-        operation(name, line_number, machine, RunDuration::FixedSeconds(60))
-    }
-
-    fn row(consumer: Consumer, supply: Supply, ready_at: Option<i64>) -> MaterialRow {
-        MaterialRow {
-            consumer,
-            line: String::new(),
-            part: None,
-            growth: None,
-            lot: None,
-            lot_operation: None,
-            has_unassigned: Some(false),
-            supply,
-            uncertain: false,
-            ready_at: ready_at.map(SchedTime),
-        }
-    }
-
-    #[test]
-    fn rows_from_memory_link_production_transfers_and_assembly() {
-        let mut b = SnapshotBuilder::default();
-        b.config(Direction::Forward, MaterialConstraintMode::On, 1000);
-        let made = b.order("made", 900, [step("cut", 1), step("weld", 2)]);
-        let whole = b.order("whole", 900, [step("prepare", 1), step("join", 2)]);
-        let sites = ["west", "hub", "east"].map(|name| ExtKey(name.into()));
-        let first = b.transfer("first", [&sites[0], &sites[1]], 0, 1, 900);
-        let second = b.transfer("second", [&sites[1], &sites[2]], 0, 1, 900);
-        let lost = b.transfer("lost", [&sites[0], &sites[2]], 0, 1, 900);
-        let mut snapshot = b.build();
-
-        let rejected = TransferRef::TransferOrderLine(ExtKey("rejected".into()));
-        let outside = TransferRef::PlannedOrder(ExtKey("outside".into()));
-        let join = || Consumer::Order(whole.clone(), Some(ExtKey("join".into())));
-        let dispatch = |id: &TransferRef| Consumer::Transfer(id.clone());
-        let mut missing = row(dispatch(&lost), Supply::External, None);
-        missing.has_unassigned = None;
-        let mut uncertain = row(join(), Supply::Transfer(second.clone()), Some(900));
-        uncertain.uncertain = true;
-        let rows = [
-            row(dispatch(&first), Supply::Order(made.clone()), Some(700)),
-            row(dispatch(&first), Supply::External, Some(300)),
-            row(
-                dispatch(&second),
-                Supply::Transfer(first.clone()),
-                Some(800),
-            ),
-            row(dispatch(&second), Supply::Inventory, None),
-            uncertain,
-            // A transfer outside the schedule counts with its date.
-            row(join(), Supply::Transfer(outside.clone()), Some(400)),
-            missing,
-            row(dispatch(&lost), Supply::Transfer(rejected.clone()), None),
-            row(Consumer::Transfer(outside), Supply::Inventory, None),
-        ];
-        let ejected = BTreeMap::from([(Supply::Transfer(rejected), "transfer:bad".to_owned())]);
-        let started = BTreeSet::<OrderRef>::new();
-        let context = Context {
-            mrp_run_id: Uuid::nil(),
-            scope: MaterialScope::Order,
-            started: &started,
-            ejected: &ejected,
-        };
-        let links = resolve(&mut snapshot, rows, &context);
-
-        let node = |id: &TransferRef| NodeKey::from(id.clone());
-        assert_eq!(
-            links.edges,
-            BTreeSet::from([
-                (op_key(&made, "weld").into(), node(&first)),
-                (node(&first), node(&second)),
-                (node(&second), op_key(&whole, "prepare").into()),
-                (node(&second), op_key(&whole, "join").into()),
-            ])
-        );
-        // Only the consuming step uses the goods.
-        assert_eq!(
-            links.users,
-            BTreeMap::from([(second, BTreeSet::from([op_key(&whole, "join")]))])
-        );
-        assert_eq!(
-            links.ejected_supplies,
-            BTreeMap::from([(node(&lost), BTreeSet::from(["transfer:bad".to_owned()]))])
-        );
-        assert_eq!(
-            links.warnings,
-            [format!(
-                "The dispatch of transfer lost is missing from MRP run {}.",
-                Uuid::nil()
-            )]
-        );
-        let status: Vec<_> = snapshot
-            .transfers
-            .iter()
-            .map(|t| t.material_status)
-            .chain(
-                snapshot.orders[1]
-                    .operations
-                    .iter()
-                    .map(|op| op.material_status),
-            )
-            .collect();
-        assert_eq!(
-            status,
-            [
-                MaterialStatus::ReadyAt(SchedTime(300)),
-                MaterialStatus::NotRequired,
-                MaterialStatus::UnknownBlocked,
-                MaterialStatus::ReadyAt(SchedTime(400)),
-                MaterialStatus::ReadyAt(SchedTime(400)),
-            ]
-        );
-    }
 }

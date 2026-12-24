@@ -375,7 +375,7 @@ impl Scheduling {
                 _ => return Err(invalid("material_scope must be operation or order.")),
             },
         };
-        material_scope.validate(material_mode)?;
+        wamn_sched::extract::validate_material_scope(material_scope, material_mode)?;
         let max_days_early = match &self.max_days_early {
             None => 0,
             Some(value) => value

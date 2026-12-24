@@ -1,12 +1,9 @@
 //! Collect resource errors that the scheduler would report only during a run.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use sched_core::{
-    CapacityMode, Direction, MaterialConstraintMode, PriorityPolicy, ScheduleConfig,
-    SchedulingSnapshot,
-};
+use sched_core::StaticSchedule;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -70,36 +67,20 @@ async fn collect(
         sqlx::query_scalar("SELECT timezone FROM system_setting WHERE singleton_key")
             .fetch_one(&mut *db)
             .await?;
-    let mut snapshot = SchedulingSnapshot {
-        config: ScheduleConfig {
-            capacity_mode: CapacityMode::Finite,
-            direction: Direction::Forward,
-            material_mode: MaterialConstraintMode::Off,
-            priority_policy: PriorityPolicy::DueDate,
-            horizon_end_at: clock.to_sched(end)?,
-        },
+    // Reject an end outside the range of the scheduler.
+    clock.to_sched(end)?;
+    let mut schedule = StaticSchedule {
         calendars: calendars::load(db, clock, &timezone, end).await?,
-        site_day_tables: Vec::new(),
-        load_buckets: Vec::new(),
-        capabilities: Vec::new(),
-        resources: Vec::new(),
-        resource_groups: Vec::new(),
-        capability_windows: Vec::new(),
-        setup_matrix: Vec::new(),
-        initial_setup_families: BTreeMap::new(),
-        orders: Vec::new(),
-        precedence_edges: Vec::new(),
-        transfers: Vec::new(),
-        local_days: Vec::new(),
+        ..StaticSchedule::default()
     };
-    let closed: BTreeSet<_> = snapshot
+    let closed: BTreeSet<_> = schedule
         .calendars
         .iter()
         .filter(|c| c.intervals.is_empty())
         .map(|c| c.calendar_id.clone())
         .collect();
-    let centers = resources::load(db, clock, &mut snapshot, Some(faults)).await?;
-    for resource in &snapshot.resources {
+    let centers = resources::load(db, clock, &mut schedule, Some(faults)).await?;
+    for resource in &schedule.resources {
         if closed.contains(&resource.calendar_id) {
             faults.push(CatalogFault::new(
                 format!("resource {}", resource.id.0),

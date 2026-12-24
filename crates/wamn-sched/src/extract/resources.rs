@@ -4,22 +4,18 @@ use std::collections::BTreeMap;
 
 use sched_core::{
     Capability, ExtKey, PreExpandedCalendar, Resource, ResourceCapabilityWindow, ResourceGroup,
-    ResourceSelector, ResourceType, SchedulingSnapshot, SetupFrom, SetupMatrixEntry,
+    ResourceSelector, ResourceType, SetupFrom, SetupMatrixEntry, StaticSchedule, keys::joined_key,
 };
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use super::{Clock, catalog::CatalogFault};
-use crate::{
-    Error,
-    convert::{joined_key, key},
-    error,
-};
+use crate::{Error, convert::key, error};
 
 pub(super) async fn load(
     db: &mut PgConnection,
     clock: Clock,
-    snapshot: &mut SchedulingSnapshot,
+    schedule: &mut StaticSchedule,
     mut faults: Option<&mut Vec<CatalogFault>>,
 ) -> Result<BTreeMap<Uuid, ResourceSelector>, Error> {
     let mut centers = BTreeMap::new();
@@ -53,7 +49,7 @@ pub(super) async fn load(
         if let Some(center) = row.try_get("work_center_id")? {
             centers.insert(center, ResourceSelector::Specific(id.clone()));
         }
-        snapshot.resources.push(Resource {
+        schedule.resources.push(Resource {
             id,
             durable_key,
             resource_type: match row.try_get("resource_type")? {
@@ -70,12 +66,12 @@ pub(super) async fn load(
         });
     }
     if inactive
-        && !snapshot
+        && !schedule
             .calendars
             .iter()
             .any(|c| c.calendar_id.0 == "inactive")
     {
-        snapshot.calendars.push(PreExpandedCalendar {
+        schedule.calendars.push(PreExpandedCalendar {
             calendar_id: ExtKey("inactive".into()),
             intervals: Vec::new(),
         });
@@ -103,29 +99,29 @@ pub(super) async fn load(
             );
         }
         let members: Vec<Uuid> = row.try_get("members")?;
-        snapshot.resource_groups.push(ResourceGroup {
+        schedule.resource_groups.push(ResourceGroup {
             id,
             durable_key: joined_key(&[row.try_get("site_number")?, row.try_get("code")?]),
             site_location_id: key(row.try_get("site_location_id")?),
             member_resource_ids: members.into_iter().map(key).collect(),
         });
     }
-    capabilities(db, clock, snapshot).await?;
-    setup_matrix(db, snapshot).await?;
+    capabilities(db, clock, schedule).await?;
+    setup_matrix(db, schedule).await?;
     Ok(centers)
 }
 
 async fn capabilities(
     db: &mut PgConnection,
     clock: Clock,
-    snapshot: &mut SchedulingSnapshot,
+    schedule: &mut StaticSchedule,
 ) -> Result<(), Error> {
     let rows =
         sqlx::query_as::<_, (Uuid, String)>("SELECT id, code FROM sched_capability ORDER BY id")
             .fetch_all(&mut *db)
             .await?;
     for (id, durable_key) in rows {
-        snapshot.capabilities.push(Capability {
+        schedule.capabilities.push(Capability {
             id: key(id),
             durable_key,
         });
@@ -144,7 +140,7 @@ async fn capabilities(
         if effective_at.zip(expiration_at).is_some_and(|(a, b)| a >= b) {
             continue;
         }
-        snapshot.capability_windows.push(ResourceCapabilityWindow {
+        schedule.capability_windows.push(ResourceCapabilityWindow {
             id: key(row.try_get("id")?),
             resource_id: key(row.try_get("resource_id")?),
             capability_id: key(row.try_get("capability_id")?),
@@ -155,10 +151,7 @@ async fn capabilities(
     Ok(())
 }
 
-async fn setup_matrix(
-    db: &mut PgConnection,
-    snapshot: &mut SchedulingSnapshot,
-) -> Result<(), Error> {
+async fn setup_matrix(db: &mut PgConnection, schedule: &mut StaticSchedule) -> Result<(), Error> {
     let rows = sqlx::query(
         "SELECT coalesce(s.resource_id, r.id) AS target, s.from_type, s.from_setup_family_id,
                 s.to_setup_family_id, s.setup_s
@@ -177,7 +170,7 @@ async fn setup_matrix(
     .await?;
     for row in rows {
         let seconds: i32 = row.try_get("setup_s")?;
-        snapshot.setup_matrix.push(SetupMatrixEntry {
+        schedule.setup_matrix.push(SetupMatrixEntry {
             resource_id: key(row.try_get("target")?),
             from: match row.try_get("from_type")? {
                 "family" => SetupFrom::Family(key(row.try_get("from_setup_family_id")?)),

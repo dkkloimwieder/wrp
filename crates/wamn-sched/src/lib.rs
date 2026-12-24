@@ -14,7 +14,7 @@ pub use control::{RunOptions, RunType};
 pub use error::Error;
 pub use extract::{
     EjectedOperation, EjectedOrder, EjectedTransfer, ExtractOptions, Extracted, MaterialScope,
-    extract,
+    extract, static_on,
 };
 pub use persist::PersistSummary;
 pub use run::{RunOutcome, RunStatus, run};

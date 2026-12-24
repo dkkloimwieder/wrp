@@ -22,6 +22,8 @@ mod finite;
 pub mod fixture;
 mod ids;
 mod intervals;
+pub mod keys;
+pub mod material;
 mod result;
 mod snapshot;
 mod transfer;
@@ -29,7 +31,9 @@ mod validate;
 mod verify;
 
 #[doc(inline)]
-pub use duration::{apply_lag, run_s};
+pub use crp::{OperationWindow, project};
+#[doc(inline)]
+pub use duration::{apply_lag, ready_after, run_s};
 #[doc(inline)]
 pub use error::SchedError;
 #[doc(inline)]
@@ -48,7 +52,7 @@ pub use snapshot::{
     MaterialStatus, PreExpandedCalendar, PrecedenceEdge, PriorityPolicy, Resource,
     ResourceCapabilityWindow, ResourceGroup, ResourceRequirement, ResourceSelector, RunDuration,
     SchedOperation, SchedOrder, SchedTransfer, ScheduleConfig, SchedulingSnapshot,
-    SetupMatrixEntry, SiteDayTable, SiteWorkingDay,
+    SetupMatrixEntry, SiteDayTable, SiteWorkingDay, StaticSchedule,
 };
 
 #[doc(inline)]

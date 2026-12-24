@@ -4,16 +4,15 @@ use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
-use sched_core::{ExtKey, MaterialStatus, SchedTime, SchedTransfer, TransferRef};
+use sched_core::{
+    ExtKey, MaterialStatus, SchedTime, SchedTransfer, TransferRef,
+    keys::{PlannedKey, number_duplicates, planned_key},
+};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::{Clock, EjectedTransfer, Extracted};
-use crate::{
-    Error,
-    convert::{joined_key, key},
-    error,
-};
+use crate::{Error, convert::key, error};
 
 /// One transfer with its raw values for messages about faults.
 #[derive(sqlx::FromRow)]
@@ -36,7 +35,8 @@ struct Row {
     quantity: Option<Decimal>,
     raw_quantity: Option<String>,
     bad_unit: Option<String>,
-    occurrence: i64,
+    /// Order of splits with equal keys, unused for a transfer order line.
+    rank: i64,
 }
 
 /// Selects the transfers of the run and the balance to dispatch of each open line.
@@ -77,10 +77,8 @@ async fn rows(
                          THEN a.receipt_date - a.release_date END AS transit_days,
                     a.quantity, NULL::text AS bad_unit,
                     row_number() OVER (
-                        PARTITION BY a.transfer_type, a.item_id, a.src_site_location_id, a.dst_site_location_id,
-                                     a.demand_pool_id, a.release_date, a.receipt_date, a.quantity
                         ORDER BY a.split_index, origin.admission_seq, a.origin_run_id, a.origin_planned_order_id
-                    ) AS occurrence
+                    ) AS rank
              FROM advisory a LEFT JOIN mrp_run origin ON origin.id = a.origin_run_id
              UNION ALL
              SELECT 'transfer', l.id, l.item_id, h.src_site_location_id, h.dst_site_location_id,
@@ -124,7 +122,7 @@ async fn rows(
                 i.number::text AS item_number, src.number::text AS src_number, dst.number::text AS dst_number,
                 p.number::text AS pool_number, t.line, t.dispatch_at, t.delivery_at, t.raw_dispatch, t.raw_delivery,
                 t.transit_days, CASE WHEN abs(t.quantity) < 1e12 THEN t.quantity END AS quantity,
-                trim_scale(t.quantity)::text AS raw_quantity, t.bad_unit, t.occurrence
+                trim_scale(t.quantity)::text AS raw_quantity, t.bad_unit, t.rank
          FROM transfers t CROSS JOIN run
          JOIN item i ON i.id = t.item_id
          JOIN location src ON src.id = t.src_site_location_id
@@ -140,9 +138,29 @@ async fn rows(
     .await
 }
 
+impl Row {
+    /// Business key without a number for splits. An invalid value keeps its raw text.
+    fn durable_key(&self) -> String {
+        if let Some(number) = &self.line {
+            return format!("transfer:{number}");
+        }
+        planned_key(&PlannedKey {
+            firm: self.transfer_type == "firm_planned_transfer",
+            item: &self.item_number,
+            origin: Some(&self.src_number),
+            site: &self.dst_number,
+            pool: &self.pool_number,
+            release_date: self.raw_dispatch.as_deref().unwrap_or_default(),
+            receipt_date: self.raw_delivery.as_deref().unwrap_or_default(),
+            quantity: self.raw_quantity.as_deref().unwrap_or_default(),
+        })
+    }
+}
+
 /// Builds the transfer and lists the faults that keep it out of the schedule.
 fn transfer(
     row: Row,
+    durable_key: String,
     clock: Clock,
     horizon_end_at: SchedTime,
 ) -> Result<(SchedTransfer, Vec<String>), Error> {
@@ -205,25 +223,6 @@ fn transfer(
         ));
     }
 
-    let durable_key = match row.line {
-        Some(number) => format!("transfer:{number}"),
-        None => {
-            let parts = joined_key(&[
-                &row.item_number,
-                &row.src_number,
-                &row.dst_number,
-                &row.pool_number,
-                &raw_dispatch,
-                &raw_delivery,
-                &raw_quantity,
-            ]);
-            let suffix = match row.occurrence {
-                1 => String::new(),
-                n => format!("#{n}"),
-            };
-            format!("{}:{parts}{suffix}", row.transfer_type)
-        }
-    };
     let transfer = SchedTransfer {
         transfer_ref,
         durable_key,
@@ -262,7 +261,9 @@ pub(super) async fn load(
         .iter()
         .map(|table| table.id.clone())
         .collect();
-    for row in rows(db, mrp_run_id, &data.planning_timezone).await? {
+    let rows = rows(db, mrp_run_id, &data.planning_timezone).await?;
+    let durable_keys = number_duplicates(rows.iter().map(|r| (r.rank, r.durable_key())));
+    for (row, durable_key) in rows.into_iter().zip(durable_keys) {
         for (site, number) in [
             (row.src_site_location_id, &row.src_number),
             (row.dst_site_location_id, &row.dst_number),
@@ -271,7 +272,8 @@ pub(super) async fn load(
                 return Err(error::missing_calendar("site", number));
             }
         }
-        let (transfer, faults) = transfer(row, clock, data.snapshot.config.horizon_end_at)?;
+        let (transfer, faults) =
+            transfer(row, durable_key, clock, data.snapshot.config.horizon_end_at)?;
         match faults.first() {
             None => data.snapshot.transfers.push(transfer),
             Some(fault) if fail_fast => {

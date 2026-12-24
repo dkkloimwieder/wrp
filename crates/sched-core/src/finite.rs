@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use crate::crp::{Placement, Projection, Window};
+use crate::crp::{OperationWindow, Placement, Projection};
 use crate::validate::{Validated, op_sort_key};
 use crate::{
     BookingPhase, Direction, ExceptionType, ExtKey, LoadTarget, MaterialConstraintMode,
@@ -203,7 +203,7 @@ fn place(
     }
 
     let mut free = None;
-    let mut best: Option<(Projection<'_>, Window)> = None;
+    let mut best: Option<(Projection<'_>, OperationWindow)> = None;
     // Projections are in durable-key order, so keep the first exact tie.
     for candidate in candidates {
         let Some(window) = candidate.place(Direction::Forward, start) else {
@@ -265,9 +265,9 @@ fn place(
 
 fn avoid_collisions(
     candidate: Projection<'_>,
-    mut window: Window,
+    mut window: OperationWindow,
     busy: &[TimeInterval],
-) -> Option<Window> {
+) -> Option<OperationWindow> {
     if window.start_at == window.end_at {
         return Some(window);
     }

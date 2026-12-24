@@ -33,6 +33,14 @@ enum Policy {
     SetupAwareDueDate,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum MaterialScope {
+    /// Each operation waits for its own parts.
+    Operation,
+    /// The first operation of an unstarted job waits for all parts.
+    Order,
+}
+
 #[derive(Args)]
 struct RunArgs {
     /// Scheduling instant in RFC 3339 format (defaults to now).
@@ -53,7 +61,7 @@ struct RunArgs {
     /// Wait for parts at each operation or for all parts before the job starts.
     /// Order requires --material on.
     #[arg(long, value_enum, default_value = "operation")]
-    material_scope: wamn_sched::MaterialScope,
+    material_scope: MaterialScope,
     /// Allow planned and firm planned orders to start this many calendar days early.
     /// Use -1 for no release date limit. Early starts require --material on.
     #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
@@ -116,7 +124,10 @@ fn options(args: RunArgs) -> Result<RunOptions> {
             } else {
                 MaterialConstraintMode::On
             },
-            material_scope: args.material_scope,
+            material_scope: match args.material_scope {
+                MaterialScope::Operation => wamn_sched::MaterialScope::Operation,
+                MaterialScope::Order => wamn_sched::MaterialScope::Order,
+            },
             max_days_early: args.max_days_early,
             priority_policy,
             fail_fast: args.fail_fast,

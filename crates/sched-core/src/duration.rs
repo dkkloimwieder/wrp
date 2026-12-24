@@ -156,6 +156,20 @@ pub fn apply_lag(
     Some(pred_end_at.max(days.get(target)?.cutoff_at))
 }
 
+/// Returns when goods are usable after the finish of their production or transfer.
+///
+/// Give the goods processing as the lag, with the working days of the site that
+/// receives the goods. The result is the same instant from which [crate::schedule]
+/// lets the next operation start, see [apply_lag].
+pub fn ready_after(
+    finish_at: SchedTime,
+    lag: &EdgeLag,
+    days: &[SiteWorkingDay],
+    horizon_end_at: SchedTime,
+) -> Option<SchedTime> {
+    apply_lag(finish_at, lag, days, horizon_end_at)
+}
+
 /// Returns the latest nonnegative finish allowed by a successor start (C7).
 ///
 /// Subtract wall seconds. For working days find the last cutoff at or

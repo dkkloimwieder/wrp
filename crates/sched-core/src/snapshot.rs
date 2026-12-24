@@ -374,6 +374,38 @@ pub struct PrecedenceEdge {
     pub lag: EdgeLag,
 }
 
+/// Scheduling inputs that do not depend on orders or on a plan.
+///
+/// One caller can read them once for many schedules. All instants count from one
+/// origin, so a schedule with a later origin needs shifted copies.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaticSchedule {
+    /// Pre-expanded resource calendars.
+    pub calendars: Vec<PreExpandedCalendar>,
+    /// Working days of each site that has a calendar.
+    pub site_day_tables: Vec<SiteDayTable>,
+    /// Receiving cutoffs of the same sites, one for each entry of `local_days`.
+    ///
+    /// These include closed days and are not cut to the bounds of the day.
+    pub receiving_cutoffs: BTreeMap<ExtKey, Vec<SchedTime>>,
+    /// Every date from the origin past the end of the range, open or closed.
+    pub local_days: Vec<LocalDay>,
+    /// Qualification catalog.
+    pub capabilities: Vec<Capability>,
+    /// Individual sources of capacity.
+    pub resources: Vec<Resource>,
+    /// Groups of resources.
+    pub resource_groups: Vec<ResourceGroup>,
+    /// Periods of resource qualification.
+    pub capability_windows: Vec<ResourceCapabilityWindow>,
+    /// Changeover rules by resource.
+    pub setup_matrix: Vec<SetupMatrixEntry>,
+    /// Route of each requested BOM revision for one unit, in line number order.
+    ///
+    /// For a lot, change only the remaining quantity of each copy.
+    pub operations: BTreeMap<ExtKey, Vec<SchedOperation>>,
+}
+
 /// All inputs to one deterministic scheduling run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchedulingSnapshot {

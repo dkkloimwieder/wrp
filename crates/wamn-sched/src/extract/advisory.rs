@@ -1,19 +1,19 @@
 //! Firmed work and the selected run's unclaimed planned orders.
 
-use std::collections::BTreeMap;
-
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
-use sched_core::{OrderRef, SchedOrder};
+use sched_core::{
+    OrderRef, SchedOrder,
+    keys::{PlannedKey, number_duplicates, planned_key, quantity_text},
+};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::{Clock, ExtractOptions, Extracted, Faults, operations::Routes};
-use crate::{
-    Error,
-    convert::{joined_key, key},
-    error,
+use super::{
+    Clock, ExtractOptions, Extracted, Faults,
+    operations::{Routes, bom_steps},
 };
+use crate::{Error, convert::key, error};
 
 #[derive(sqlx::FromRow)]
 struct Advisory {
@@ -32,9 +32,31 @@ struct Advisory {
     raw_release_date: String,
     raw_receipt_date: String,
     raw_quantity: String,
-    occurrence: i64,
+    /// Order of splits with equal keys.
+    rank: i64,
     bom_revision_id: Uuid,
     bom_number: String,
+}
+
+impl Advisory {
+    /// Business key without a number for splits. An invalid value keeps its raw text.
+    fn durable_key(&self) -> String {
+        let date = |date: Option<NaiveDate>, raw: &str| {
+            date.map_or_else(|| raw.to_owned(), |date| date.to_string())
+        };
+        planned_key(&PlannedKey {
+            firm: self.order_type == "firm_planned_order",
+            item: &self.item_number,
+            origin: None,
+            site: &self.site_number,
+            pool: &self.pool_number,
+            release_date: &date(self.release_date, &self.raw_release_date),
+            receipt_date: &date(self.receipt_date, &self.raw_receipt_date),
+            quantity: &self
+                .quantity
+                .map_or_else(|| self.raw_quantity.clone(), quantity_text),
+        })
+    }
 }
 
 pub(super) async fn load(
@@ -75,10 +97,8 @@ pub(super) async fn load(
          SELECT a.*, i.number AS item_number, l.number AS site_number, p.number AS pool_number,
                 b.number AS bom_number,
                 row_number() OVER (
-                    PARTITION BY a.order_type, i.number, l.number, p.number,
-                                 a.raw_release_date, a.raw_receipt_date, a.raw_quantity
                     ORDER BY a.split_index, origin.admission_seq, a.origin_run_id, a.origin_planned_order_id
-                ) AS occurrence,
+                ) AS rank,
                 (a.release_date - nullif($4::integer, -1))::timestamp AT TIME ZONE $2::text AS earliest_start_at,
                 a.receipt_date::timestamp AT TIME ZONE $2::text AS due_at
          FROM headers a JOIN item i ON i.id = a.item_id
@@ -105,29 +125,9 @@ pub(super) async fn load(
     })?;
 
     let revisions: Vec<_> = rows.iter().map(|r| r.bom_revision_id).collect();
-    let steps = sqlx::query(
-        "SELECT o.bom_revision_id, NULL::uuid AS work_operation_id, o.id AS bom_operation_id,
-                o.number AS operation_number, o.line_number, o.work_center_id,
-                c.number AS center_number, o.setup_time::text AS raw_setup, o.run_rate::text AS raw_rate,
-                CASE WHEN o.setup_time < 0 THEN -1 ELSE ceil(o.setup_time) END AS setup_s,
-                trunc(o.run_rate, 6) AS run_rate
-         FROM bom_operation o JOIN bom_operation_status s ON s.id = o.status_id
-         JOIN work_center c ON c.id = o.work_center_id
-         WHERE s.code = 'active' AND o.bom_revision_id = ANY($1)
-         ORDER BY o.bom_revision_id, o.line_number",
-    )
-    .bind(&revisions)
-    .fetch_all(db)
-    .await?;
-    let mut by_revision = BTreeMap::new();
-    for step in steps {
-        let revision: Uuid = step.try_get("bom_revision_id")?;
-        by_revision
-            .entry(revision)
-            .or_insert_with(Vec::new)
-            .push(step);
-    }
-    for row in rows {
+    let by_revision = bom_steps(db, &revisions).await?;
+    let durable_keys = number_duplicates(rows.iter().map(|r| (r.rank, r.durable_key())));
+    for (row, durable_key) in rows.into_iter().zip(durable_keys) {
         let (order_ref, table) = if row.order_type == "firm_planned_order" {
             (
                 OrderRef::FirmPlannedOrder(key(row.id)),
@@ -137,35 +137,19 @@ pub(super) async fn load(
             (OrderRef::PlannedOrder(key(row.id)), "mrp_planned_order")
         };
         let mut messages = Vec::new();
-        let mut invalid = |column: &str, raw: String, value_type: &str| {
+        let mut invalid = |column: &str, raw: &str, value_type: &str| {
             messages.push(format!(
                 "{table}.{column} is {raw}. It must be a finite {value_type}."
             ));
-            raw
         };
-        let release_date = row
-            .release_date
-            .map(|d| d.to_string())
-            .unwrap_or_else(|| invalid("release_date", row.raw_release_date, "date"));
-        let receipt_date = row
-            .receipt_date
-            .map(|d| d.to_string())
-            .unwrap_or_else(|| invalid("receipt_date", row.raw_receipt_date, "date"));
-        let quantity_text = row
-            .quantity
-            .map(|q| q.normalize().to_string())
-            .unwrap_or_else(|| invalid("quantity", row.raw_quantity, "quantity"));
-        let parts = joined_key(&[
-            &row.item_number,
-            &row.site_number,
-            &row.pool_number,
-            &release_date,
-            &receipt_date,
-            &quantity_text,
-        ]);
-        let mut durable_key = format!("{}:{parts}", row.order_type);
-        if row.occurrence > 1 {
-            durable_key = format!("{durable_key}#{}", row.occurrence);
+        if row.release_date.is_none() {
+            invalid("release_date", &row.raw_release_date, "date");
+        }
+        if row.receipt_date.is_none() {
+            invalid("receipt_date", &row.raw_receipt_date, "date");
+        }
+        if row.quantity.is_none() {
+            invalid("quantity", &row.raw_quantity, "quantity");
         }
         let mut faults = Faults {
             fail_fast: options.fail_fast,

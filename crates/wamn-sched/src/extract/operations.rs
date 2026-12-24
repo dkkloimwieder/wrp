@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use rust_decimal::Decimal;
 use sched_core::{
     AssignmentPolicy, ExtKey, MaterialStatus, RequirementPhase, ResourceRequirement,
-    ResourceSelector, RunDuration, SchedOperation, SchedTime, SchedulingSnapshot,
+    ResourceSelector, RunDuration, SchedOperation, SchedTime, StaticSchedule,
 };
 use sqlx::{PgConnection, Row, postgres::PgRow};
 use uuid::Uuid;
@@ -39,15 +39,15 @@ pub(super) struct Routes {
 pub(super) async fn load(
     db: &mut PgConnection,
     centers: BTreeMap<Uuid, ResourceSelector>,
-    snapshot: &SchedulingSnapshot,
+    schedule: &StaticSchedule,
 ) -> Result<Routes, Error> {
-    let efficiency: BTreeMap<_, _> = snapshot
+    let efficiency: BTreeMap<_, _> = schedule
         .resources
         .iter()
         .map(|r| (r.id.clone(), r.efficiency_factor))
         .collect();
     let mut group_efficiencies = BTreeMap::new();
-    for group in &snapshot.resource_groups {
+    for group in &schedule.resource_groups {
         let factors = match group.member_resource_ids.as_slice() {
             [] => vec![Decimal::ONE],
             members => members
@@ -113,6 +113,78 @@ pub(super) async fn load(
         policies,
         requirements,
     })
+}
+
+/// Reads the active operations of each BOM revision in line number order.
+pub(super) async fn bom_steps(
+    db: &mut PgConnection,
+    revisions: &[Uuid],
+) -> Result<BTreeMap<Uuid, Vec<PgRow>>, Error> {
+    let steps = sqlx::query(
+        "SELECT o.bom_revision_id, NULL::uuid AS work_operation_id, o.id AS bom_operation_id,
+                o.number AS operation_number, o.line_number, o.work_center_id,
+                c.number AS center_number, o.setup_time::text AS raw_setup, o.run_rate::text AS raw_rate,
+                CASE WHEN o.setup_time < 0 THEN -1 ELSE ceil(o.setup_time) END AS setup_s,
+                trunc(o.run_rate, 6) AS run_rate
+         FROM bom_operation o JOIN bom_operation_status s ON s.id = o.status_id
+         JOIN work_center c ON c.id = o.work_center_id
+         WHERE s.code = 'active' AND o.bom_revision_id = ANY($1)
+         ORDER BY o.bom_revision_id, o.line_number",
+    )
+    .bind(revisions)
+    .fetch_all(db)
+    .await?;
+    let mut by_revision = BTreeMap::new();
+    for step in steps {
+        let revision: Uuid = step.try_get("bom_revision_id")?;
+        by_revision
+            .entry(revision)
+            .or_insert_with(Vec::new)
+            .push(step);
+    }
+    Ok(by_revision)
+}
+
+/// Builds the route of each BOM revision for one unit.
+///
+/// Faults name the revision in place of an order.
+pub(super) async fn templates(
+    db: &mut PgConnection,
+    routes: &Routes,
+    revisions: &[Uuid],
+) -> Result<BTreeMap<ExtKey, Vec<SchedOperation>>, Error> {
+    let names: BTreeMap<Uuid, String> =
+        sqlx::query_as("SELECT id, number FROM bom_revision WHERE id = ANY($1) ORDER BY id")
+            .bind(revisions)
+            .fetch_all(&mut *db)
+            .await?
+            .into_iter()
+            .collect();
+    let mut steps = bom_steps(db, revisions).await?;
+    let mut templates = BTreeMap::new();
+    for id in revisions {
+        let name = names
+            .get(id)
+            .ok_or_else(|| error::unknown("BOM revision", id))?;
+        // A repeated revision needs only one route.
+        if templates.contains_key(&key(*id)) {
+            continue;
+        }
+        let steps = steps.remove(id).ok_or_else(|| {
+            error::missing_bom_operation(name, "The BOM revision has no active operation.")
+        })?;
+        let mut faults = Faults {
+            fail_fast: true,
+            ..Faults::default()
+        };
+        let mut operations = Vec::with_capacity(steps.len());
+        for step in &steps {
+            faults.line_number = step.try_get("line_number")?;
+            operations.push(routes.operation(step, name, Decimal::ONE, None, &mut faults)?);
+        }
+        templates.insert(key(*id), operations);
+    }
+    Ok(templates)
 }
 
 fn operation_table(work: bool) -> &'static str {

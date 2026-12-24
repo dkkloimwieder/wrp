@@ -360,65 +360,77 @@ pub(crate) fn projections<'a>(
 }
 
 /// Operation envelope and phase segments on a single candidate.
-#[derive(Debug)]
-pub(crate) struct Window {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationWindow {
     /// First occupied instant or the requested bound for zero work.
-    pub(crate) start_at: SchedTime,
+    pub start_at: SchedTime,
     /// Exclusive finish, equal to start for zero work.
-    pub(crate) end_at: SchedTime,
+    pub end_at: SchedTime,
     /// Setup segments in chronological order.
-    pub(crate) setup: Vec<TimeInterval>,
+    pub setup: Vec<TimeInterval>,
     /// Run segments in chronological order.
-    pub(crate) run: Vec<TimeInterval>,
+    pub run: Vec<TimeInterval>,
+}
+
+/// Returns the first window of an operation that starts at or after the given instant.
+///
+/// The setup comes first, then the run of `run_s` seconds. Both follow the
+/// interruption rules of the operation. Without other work on the resource, this
+/// is the window that [crate::schedule] gives. The calendar needs sorted disjoint
+/// intervals. Return `None` if the work does not fit into them.
+///
+/// Get `run_s` from [crate::run_s] with the efficiency of the resource. An
+/// operation without work needs no open time and starts at the given instant.
+pub fn project(
+    calendar: &[TimeInterval],
+    op: &SchedOperation,
+    run_s: u64,
+    from: SchedTime,
+) -> Option<OperationWindow> {
+    place(calendar, op, run_s, Direction::Forward, from)
 }
 
 impl Projection<'_> {
     /// Projects from a lower start bound or back from an upper finish bound (C2).
-    pub(crate) fn place(&self, direction: Direction, bound: SchedTime) -> Option<Window> {
-        let op = self.op;
-        let cal = self.calendar;
-        let (setup, run) = match direction {
-            Direction::Forward => {
-                let setup = intervals::project_forward(
-                    cal,
-                    bound,
-                    op.base_setup_s,
-                    op.setup_interruptible,
-                )?;
-                let from = setup.last().map_or(bound, |s| s.end_at);
-                let run = intervals::project_forward(cal, from, self.run_s, op.run_interruptible)?;
-                (setup, run)
-            }
-            Direction::Backward => {
-                let mut run =
-                    intervals::project_backward(cal, bound, self.run_s, op.run_interruptible)?;
-                let until = run.first().map_or(bound, |s| s.start_at);
-                let setup = intervals::project_backward(
-                    cal,
-                    until,
-                    op.base_setup_s,
-                    op.setup_interruptible,
-                )?;
-                // Keep the latest setup start for the baseline and pass 2.
-                // Once setup is fixed, section 4.2 requires the earliest run.
-                if let Some(last) = setup.last() {
-                    run = intervals::project_forward(
-                        cal,
-                        last.end_at,
-                        self.run_s,
-                        op.run_interruptible,
-                    )?;
-                }
-                (setup, run)
-            }
-        };
-        Some(Window {
-            start_at: setup.first().or(run.first()).map_or(bound, |s| s.start_at),
-            end_at: run.last().or(setup.last()).map_or(bound, |s| s.end_at),
-            setup,
-            run,
-        })
+    pub(crate) fn place(&self, direction: Direction, bound: SchedTime) -> Option<OperationWindow> {
+        place(self.calendar, self.op, self.run_s, direction, bound)
     }
+}
+
+fn place(
+    cal: &[TimeInterval],
+    op: &SchedOperation,
+    run_s: u64,
+    direction: Direction,
+    bound: SchedTime,
+) -> Option<OperationWindow> {
+    let (setup, run) = match direction {
+        Direction::Forward => {
+            let setup =
+                intervals::project_forward(cal, bound, op.base_setup_s, op.setup_interruptible)?;
+            let from = setup.last().map_or(bound, |s| s.end_at);
+            let run = intervals::project_forward(cal, from, run_s, op.run_interruptible)?;
+            (setup, run)
+        }
+        Direction::Backward => {
+            let mut run = intervals::project_backward(cal, bound, run_s, op.run_interruptible)?;
+            let until = run.first().map_or(bound, |s| s.start_at);
+            let setup =
+                intervals::project_backward(cal, until, op.base_setup_s, op.setup_interruptible)?;
+            // Keep the latest setup start for the baseline and pass 2.
+            // Once setup is fixed, section 4.2 requires the earliest run.
+            if let Some(last) = setup.last() {
+                run = intervals::project_forward(cal, last.end_at, run_s, op.run_interruptible)?;
+            }
+            (setup, run)
+        }
+    };
+    Some(OperationWindow {
+        start_at: setup.first().or(run.first()).map_or(bound, |s| s.start_at),
+        end_at: run.last().or(setup.last()).map_or(bound, |s| s.end_at),
+        setup,
+        run,
+    })
 }
 
 // Pass 2 keeps the forward winner. A transfer has no candidates.
@@ -429,7 +441,7 @@ struct Plan<'a> {
 }
 
 enum Choice<'a> {
-    Work(Projection<'a>, Window),
+    Work(Projection<'a>, OperationWindow),
     // The trip and why it misses the planned dispatch, if it does.
     Transit(Trip, Option<ExceptionType>),
 }
