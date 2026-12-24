@@ -118,6 +118,7 @@ The repository separates planning, database access, and migrations.
 - `migrations/0006_plan_capacity.sql` adds capacity settings, the run switch, daily load tables and the `capacity_delay` message.
 - `migrations/0007_capacity_buffer.sql` adds `capacity_buffer_days` and `max_plan_rows` to `system_setting`.
 - `migrations/0008_max_days_early.sql` adds `max_days_early` to `sched_run`.
+- `migrations/0009_material_scope.sql` adds `material_scope` to `sched_run`.
 
 ### Scheduling milestone 3
 

@@ -24,6 +24,30 @@ use crate::{
     error,
 };
 
+/// Selects which parts must be ready when a job starts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum MaterialScope {
+    /// Each operation waits for its own parts.
+    #[default]
+    Operation,
+    /// The first operation of an unstarted job waits for all parts.
+    Order,
+}
+
+impl MaterialScope {
+    /// Checks the scope before selecting an MRP run.
+    ///
+    /// # Errors
+    ///
+    /// Order scope requires material checks.
+    pub fn validate(self, mode: MaterialConstraintMode) -> Result<(), Error> {
+        if self == Self::Order && mode == MaterialConstraintMode::Off {
+            return Err(error::invalid_material_scope());
+        }
+        Ok(())
+    }
+}
+
 /// Parameters shared by every loader in one extraction.
 #[derive(Debug, Clone)]
 pub struct ExtractOptions {
@@ -37,6 +61,8 @@ pub struct ExtractOptions {
     pub direction: Direction,
     /// Whether external material availability constrains placement.
     pub material_mode: MaterialConstraintMode,
+    /// Parts that constrain the first operation.
+    pub material_scope: MaterialScope,
     /// Calendar days before the MRP release date. Use -1 to remove the limit.
     pub max_days_early: i32,
     /// Selection rule for ready operations.
@@ -78,6 +104,7 @@ pub struct Extracted {
     pub ejected_orders: Vec<EjectedOrder>,
     /// Durable keys of ejected supplies for each waiting operation.
     pub ejected_supplies: BTreeMap<OpKey, BTreeSet<String>>,
+    pub(crate) unavailable_parts: BTreeMap<OpKey, BTreeSet<String>>,
     pub(crate) lots: BTreeMap<OpKey, BTreeSet<Lot>>,
     /// Recoverable discrepancies encountered during extraction.
     pub warnings: Vec<String>,
@@ -171,6 +198,7 @@ impl Extracted {
 ///
 /// Returns an error for database failures, invalid options or dates outside the supported range.
 pub async fn extract(pool: &PgPool, options: &ExtractOptions) -> Result<Extracted, Error> {
+    options.material_scope.validate(options.material_mode)?;
     validate_max_days_early(options.max_days_early, options.material_mode)?;
     extract_for_run(pool, options, RunType::Simulation).await
 }
@@ -241,6 +269,7 @@ pub(crate) async fn extract_for_run(
         planning_timezone,
         ejected_orders: Vec::new(),
         ejected_supplies: BTreeMap::new(),
+        unavailable_parts: BTreeMap::new(),
         lots: BTreeMap::new(),
         warnings: Vec::new(),
     };
@@ -249,7 +278,7 @@ pub(crate) async fn extract_for_run(
     work_orders::load(&mut tx, clock, &routes, options.fail_fast, &mut data).await?;
     if let Some(run) = options.mrp_run_id {
         advisory::load(&mut tx, clock, run, &routes, options, &mut data).await?;
-        material::load(&mut tx, clock, run, &mut data).await?;
+        material::load(&mut tx, clock, run, options.material_scope, &mut data).await?;
     } else if options.material_mode == MaterialConstraintMode::On {
         data.warnings
             .push("Material was not checked, because the run has no MRP run.".into());

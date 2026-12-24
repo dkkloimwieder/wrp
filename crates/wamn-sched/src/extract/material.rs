@@ -7,7 +7,7 @@ use sched_core::{EdgeLag, MaterialStatus, OpKey, OrderRef, PrecedenceEdge, Sched
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::{Clock, Extracted};
+use super::{Clock, Extracted, MaterialScope};
 use crate::{
     Error,
     convert::{key, uuid},
@@ -20,6 +20,7 @@ struct Input {
     order_id: Uuid,
     operation_id: Option<Uuid>,
     line: String,
+    part: Option<String>,
     growth: Option<(String, String)>,
     lot: Option<(String, String, String)>,
     lot_operation_id: Option<Uuid>,
@@ -37,6 +38,7 @@ async fn inputs(
     run: Uuid,
     timezone: &str,
     work_steps: &[Uuid],
+    scope: MaterialScope,
 ) -> Result<Vec<Input>, sqlx::Error> {
     sqlx::query_as(
         "WITH RECURSIVE needs AS (
@@ -81,7 +83,7 @@ async fn inputs(
              WHERE c.status <> 'cancelled' AND l.line_type = 'component'
          ), inputs AS (
              SELECT 'work_order' AS order_type, o.work_order_id AS order_id, o.id AS operation_id,
-                    l.number AS line,
+                    l.number AS line, l.item_id,
                     CASE WHEN n.id IS NOT NULL THEN coalesce(leaf.id, r.id, c.need_id) END AS need_id,
                     CASE WHEN q.remaining > n.required_qty
                          THEN ROW(trim_scale(q.remaining)::text, trim_scale(n.required_qty)::text) END AS growth
@@ -113,16 +115,16 @@ async fn inputs(
                     OR round(g.gross * u.conversion_rate, 6) = 0)
              UNION ALL
              SELECT 'firm_planned_order', c.id, b.bom_operation_id,
-                    c.id || '/' || c.line_number, c.need_id, NULL::record
+                    c.id || '/' || c.line_number, c.item_id, c.need_id, NULL::record
              FROM components c LEFT JOIN bom_operation_line b ON b.id = c.bom_operation_line_id
              WHERE c.converted_work_order_id IS NULL
              UNION ALL
-             SELECT 'planned_order', p.demand_planned_order_id, b.bom_operation_id, p.id::text, p.id, NULL::record
+             SELECT 'planned_order', p.demand_planned_order_id, b.bom_operation_id, p.id::text, p.item_id, p.id, NULL::record
              FROM planned p LEFT JOIN bom_operation_line b ON b.id = p.bom_operation_line_id
              WHERE NOT EXISTS (SELECT 1 FROM mrp_firm_planned_order c
                                WHERE c.origin_run_id = p.mrp_run_id AND c.origin_planned_order_id = p.demand_planned_order_id)
          )
-         SELECT i.*, op.bom_operation_id AS lot_operation_id,
+         SELECT i.*, part.number AS part, op.bom_operation_id AS lot_operation_id,
                 CASE WHEN lot.expiration_at < 'infinity' THEN ROW(lot.id, item.number::text, lot.expiration_at::text) END AS lot,
                 r.required_qty > coalesce(r.assigned_qty, 0) AS has_unassigned,
                 CASE WHEN c.status = 'converted' THEN c.order_type || '_order'
@@ -135,6 +137,7 @@ async fn inputs(
                 (p.effective_avail_date + coalesce(s.receiving_cutoff_time, time '00:00'))
                     AT TIME ZONE $2::text AS ready_at
          FROM inputs i LEFT JOIN leaves r ON r.id = i.need_id
+         LEFT JOIN item part ON $4 AND part.id = coalesce(r.item_id, i.item_id)
          LEFT JOIN planned_operations op ON i.order_type = 'planned_order' AND op.id = i.need_id
          LEFT JOIN mrp_pegging p ON p.mrp_run_id = $1 AND p.requirement_id = r.id
          LEFT JOIN mrp_supply u ON u.mrp_run_id = p.mrp_run_id AND u.id = p.supply_id
@@ -152,6 +155,7 @@ async fn inputs(
     .bind(run)
     .bind(timezone)
     .bind(work_steps)
+    .bind(scope == MaterialScope::Order)
     .fetch_all(db)
     .await
 }
@@ -165,10 +169,43 @@ fn order_ref(order_type: &str, id: Uuid) -> Option<OrderRef> {
     }
 }
 
+// Read the full route. A finished or running step can be absent from the snapshot.
+async fn started_orders(
+    db: &mut PgConnection,
+    clock: Clock,
+    work_steps: &[Uuid],
+) -> sqlx::Result<BTreeSet<Uuid>> {
+    let ids = sqlx::query_scalar(
+        "SELECT DISTINCT w.id
+         FROM work_order w
+         JOIN work_order_operation o ON o.work_order_id = w.id
+         JOIN work_order_operation_status s ON s.id = o.status_id
+         LEFT JOIN production_execution_operation e ON e.work_order_operation_id = o.id
+         WHERE w.id IN (SELECT work_order_id FROM work_order_operation WHERE id = ANY($1))
+           AND (w.built_quantity > 0 OR e.completed_quantity > 0
+                OR e.started_at <= $2 OR e.ended_at <= $2
+                -- The open flag controls planning. Only the code describes progress.
+                OR s.code IN ('started', 'in_progress', 'closed')
+                -- Match MRP even when the input has no remaining demand.
+                OR EXISTS (
+                    SELECT FROM work_order_operation_line l
+                    JOIN work_order_operation_line_type t ON t.id = l.type_id
+                    WHERE l.work_order_operation_id = o.id
+                      AND t.code = 'input' AND l.consumed_quantity > 0
+                ))",
+    )
+    .bind(work_steps)
+    .bind(clock.snapshot_at)
+    .fetch_all(db)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
 pub(super) async fn load(
     db: &mut PgConnection,
     clock: Clock,
     mrp_run_id: Uuid,
+    scope: MaterialScope,
     data: &mut Extracted,
 ) -> Result<(), Error> {
     let mut steps = BTreeMap::new();
@@ -185,6 +222,11 @@ pub(super) async fn load(
             steps.insert(order.order_ref.clone(), &mut order.operations);
         }
     }
+    let started = if scope == MaterialScope::Order && !work_steps.is_empty() {
+        started_orders(db, clock, &work_steps).await?
+    } else {
+        BTreeSet::new()
+    };
     let ejected: BTreeMap<_, _> = data
         .ejected_orders
         .iter()
@@ -192,7 +234,7 @@ pub(super) async fn load(
         .collect();
     let mut edges = BTreeSet::new();
     let mut warned = BTreeSet::new();
-    for input in inputs(db, mrp_run_id, &data.planning_timezone, &work_steps).await? {
+    for input in inputs(db, mrp_run_id, &data.planning_timezone, &work_steps, scope).await? {
         let owner = order_ref(&input.order_type, input.order_id)
             .ok_or_else(|| error::unknown("material order type", &input.order_type))?;
         let Some(ops) = steps.get_mut(&owner) else {
@@ -219,68 +261,90 @@ pub(super) async fn load(
                     expiration_at,
                 });
         }
-        let op = &mut ops[index];
-        let status = &mut op.material_status;
-        let successor = OpKey {
-            order_ref: owner,
+        let op = &ops[index];
+        let consumer = || OpKey {
+            order_ref: owner.clone(),
             op_id: op.op_id.clone(),
         };
-        if let Some((remaining, required)) = input.growth {
-            *status = MaterialStatus::UnknownBlocked;
-            if warned.insert((successor.clone(), input.line.clone())) {
+        if let Some((remaining, required)) = &input.growth {
+            if warned.insert((consumer(), input.line.clone())) {
                 data.warnings.push(format!(
                     "Input {} of operation {} has {remaining} base units remaining. MRP run {mrp_run_id} required {required}. MRP must run again.",
                     input.line, op.durable_key
                 ));
             }
-        } else if input.has_unassigned.is_none()
-            && warned.insert((successor.clone(), input.line.clone()))
+        } else if input.has_unassigned.is_none() && warned.insert((consumer(), input.line.clone()))
         {
             data.warnings.push(format!(
                 "Input {} of operation {} is missing from MRP run {mrp_run_id}.",
                 input.line, op.durable_key
             ));
         }
-        if input.has_unassigned != Some(false) {
-            *status = MaterialStatus::UnknownBlocked;
-        }
-        if let Some(supply) = input
+
+        let supply = input
             .supply_type
             .as_deref()
             .zip(input.supply_id)
-            .and_then(|(order_type, id)| order_ref(order_type, id))
-        {
-            if let Some(&key) = ejected.get(&supply) {
+            .and_then(|(order_type, id)| order_ref(order_type, id));
+        let rejected = supply.as_ref().and_then(|s| ejected.get(s));
+        let production = supply.as_ref().and_then(|s| last.get_key_value(s));
+        // A scheduled supplier determines readiness even for an uncertain peg.
+        // Only on-hand stock can be ready without a date or a supplying operation.
+        let external = rejected.is_none() && production.is_none();
+        let unavailable = input.growth.is_some()
+            || input.has_unassigned != Some(false)
+            || (external
+                && (input.uncertain
+                    || (input.ready_at.is_none()
+                        && input.supply_type.as_deref() != Some("inventory"))));
+
+        // Only readiness and supply dependencies apply twice. The input,
+        // its warnings and its lot still belong to the consuming operation.
+        let upfront = scope == MaterialScope::Order
+            && !(matches!(owner, OrderRef::WorkOrder(_)) && started.contains(&input.order_id));
+        let first = (upfront && index != 0).then_some(0);
+        for target in std::iter::once(index).chain(first) {
+            let op = &mut ops[target];
+            let successor = || OpKey {
+                order_ref: owner.clone(),
+                op_id: op.op_id.clone(),
+            };
+            let status = &mut op.material_status;
+            if unavailable || rejected.is_some() {
                 *status = MaterialStatus::UnknownBlocked;
+            }
+            if upfront
+                && unavailable
+                && let Some(part) = &input.part
+            {
+                data.unavailable_parts
+                    .entry(successor())
+                    .or_default()
+                    .insert(part.clone());
+            }
+            if let Some(&key) = rejected {
                 data.ejected_supplies
-                    .entry(successor)
+                    .entry(successor())
                     .or_default()
                     .insert(key.clone());
-                continue;
-            }
-            if let Some(end) = last.get(&supply) {
+            } else if let Some((supply, end)) = production {
                 edges.insert((
                     OpKey {
-                        order_ref: supply,
+                        order_ref: supply.clone(),
                         op_id: end.clone(),
                     },
-                    successor,
+                    successor(),
                 ));
-                continue;
+            } else if !input.uncertain
+                && let Some(at) = input.ready_at
+            {
+                let ready = clock.to_sched(at)?;
+                *status = match *status {
+                    MaterialStatus::NotRequired => MaterialStatus::ReadyAt(ready),
+                    MaterialStatus::ReadyAt(old) => MaterialStatus::ReadyAt(old.max(ready)),
+                    MaterialStatus::UnknownBlocked => MaterialStatus::UnknownBlocked,
+                };
             }
-        }
-        // Only on-hand stock can be ready without a date or a supplying operation.
-        if input.uncertain
-            || (input.ready_at.is_none() && input.supply_type.as_deref() != Some("inventory"))
-        {
-            *status = MaterialStatus::UnknownBlocked;
-        } else if let Some(at) = input.ready_at {
-            let ready = clock.to_sched(at)?;
-            *status = match *status {
-                MaterialStatus::NotRequired => MaterialStatus::ReadyAt(ready),
-                MaterialStatus::ReadyAt(old) => MaterialStatus::ReadyAt(old.max(ready)),
-                MaterialStatus::UnknownBlocked => MaterialStatus::UnknownBlocked,
-            };
         }
     }
     if !edges.is_empty() {

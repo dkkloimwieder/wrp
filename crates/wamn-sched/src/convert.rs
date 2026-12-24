@@ -7,7 +7,7 @@ use sched_core::{
 };
 use uuid::Uuid;
 
-use crate::{Error, RunStatus, error};
+use crate::{Error, MaterialScope, RunStatus, error};
 
 /// The whole UTC second that represents scheduling time zero (S1).
 #[derive(Debug, Clone, Copy)]
@@ -92,6 +92,7 @@ macro_rules! codes {
 codes!(RunStatus { Self::Published => "published", Self::Completed => "completed" });
 codes!(CapacityMode { Self::Infinite => "infinite", Self::Finite => "finite" });
 codes!(Direction { Self::Forward => "forward", Self::Backward => "backward" });
+codes!(MaterialScope { Self::Operation => "operation", Self::Order => "order" });
 codes!(MaterialConstraintMode { Self::Off => "off", Self::On => "on" });
 codes!(PriorityPolicy {
     Self::DueDate => "due_date",

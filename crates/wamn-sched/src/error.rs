@@ -27,6 +27,8 @@ enum ErrorType {
     RunInProgress,
     #[error("infinite capacity is for simulation only")]
     InvalidRunMode,
+    #[error("material_scope order requires material_mode on.")]
+    InvalidMaterialScope,
     #[error("max_days_early {0}")]
     InvalidMaxDaysEarly(&'static str),
     #[error("unknown scheduling run {0}")]
@@ -80,6 +82,10 @@ pub(crate) fn run_in_progress() -> Error {
 
 pub(crate) fn invalid_run_mode() -> Error {
     capture(ErrorType::InvalidRunMode)
+}
+
+pub(crate) fn invalid_material_scope() -> Error {
+    capture(ErrorType::InvalidMaterialScope)
 }
 
 pub(crate) fn invalid_max_days_early(reason: &'static str) -> Error {
@@ -177,6 +183,11 @@ impl Error {
     /// Returns whether infinite capacity prevents publication.
     pub fn is_invalid_run_mode(&self) -> bool {
         matches!(self.error_type, ErrorType::InvalidRunMode)
+    }
+
+    /// Returns whether the material scope conflicts with the material mode.
+    pub fn is_invalid_material_scope(&self) -> bool {
+        matches!(self.error_type, ErrorType::InvalidMaterialScope)
     }
 
     /// Returns whether the scheduler rejected the early start limit.

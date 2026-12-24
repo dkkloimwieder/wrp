@@ -10238,6 +10238,13 @@
             ],
             "type": "string"
           },
+          "material_scope": {
+            "enum": [
+              "operation",
+              "order"
+            ],
+            "type": "string"
+          },
           "max_days_early": {
             "type": "integer"
           },
@@ -10287,6 +10294,7 @@
           "id",
           "lookahead_s",
           "material_mode",
+          "material_scope",
           "max_days_early",
           "mrp_run_id",
           "planning_timezone",
@@ -18803,6 +18811,7 @@
           "engine_version",
           "error_message",
           "material_mode",
+          "material_scope",
           "planning_timezone",
           "priority_policy",
           "snapshot_uri",
@@ -19054,6 +19063,19 @@
                       "null"
                     ]
                   },
+                  "material_scope": {
+                    "default": "operation",
+                    "description": "Each operation waits for its own parts. With order, an unstarted job waits for all parts before it starts. Order requires material_mode on.",
+                    "enum": [
+                      "operation",
+                      "order",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "max_days_early": {
                     "default": 0,
                     "description": "Allow planned and firm planned orders to start this many calendar days before the MRP release date. Use -1 to remove the limit. Any value other than zero requires material_mode on.",
@@ -19278,6 +19300,14 @@
                 "schema": {
                   "additionalProperties": false,
                   "properties": {
+                    "material_scope": {
+                      "description": "The material scope of the selected schedule.",
+                      "enum": [
+                        "operation",
+                        "order"
+                      ],
+                      "type": "string"
+                    },
                     "max_days_early": {
                       "description": "The number of calendar days the selected schedule allows before the MRP release date. A value of -1 removes the release date limit.",
                       "maximum": 2147483647,
@@ -19397,6 +19427,7 @@
                     }
                   },
                   "required": [
+                    "material_scope",
                     "max_days_early",
                     "mrp_run_id",
                     "orders",
@@ -19972,6 +20003,7 @@
           "engine_version",
           "error_message",
           "material_mode",
+          "material_scope",
           "planning_timezone",
           "priority_policy",
           "snapshot_uri",

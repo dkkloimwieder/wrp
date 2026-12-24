@@ -12,7 +12,9 @@ mod run;
 
 pub use control::{RunOptions, RunType};
 pub use error::Error;
-pub use extract::{EjectedOperation, EjectedOrder, ExtractOptions, Extracted, extract};
+pub use extract::{
+    EjectedOperation, EjectedOrder, ExtractOptions, Extracted, MaterialScope, extract,
+};
 pub use persist::PersistSummary;
 pub use run::{RunOutcome, RunStatus, run};
 

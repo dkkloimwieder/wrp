@@ -394,6 +394,8 @@ async fn run_options_and_outcomes_match_the_run_type(pool: PgPool) -> Result<()>
             "capacity_mode = 'infinite'",
             "direction = 'unknown'",
             "material_mode = 'unknown'",
+            "material_scope = 'other'",
+            "material_mode = 'off', material_scope = 'order'",
             "max_days_early = -2",
             "material_mode = 'off', max_days_early = -1",
             "material_mode = 'off', max_days_early = 2",

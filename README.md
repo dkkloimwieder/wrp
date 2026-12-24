@@ -250,6 +250,17 @@ This option leaves work orders and due dates unchanged.
 Each operation waits for the run to start and for its predecessors to finish.
 A finite schedule also requires a free station. An infinite simulation ignores competing bookings.
 With material checks on, each operation waits for its own parts.
+This is the default scope, `--material-scope operation`.
+Use `wamn-sched run --mrp-run ID --material-scope order` to wait for all parts before the first operation starts.
+For example, a job starts with cutting and ends with assembly.
+If the motor for assembly arrives on Thursday, cutting must wait until Thursday too.
+This rule applies before and after the release date. You can use either scope with any valid early start limit.
+Once a work order has started, the scheduler uses `operation` for that order.
+The scheduler checks lot expiry at the operation that uses the lot.
+
+Without an MRP run, the command skips all material checks under either scope.
+It prints a warning if material checks are on.
+
 An external receipt without an availability date blocks the operation.
 This rule also applies at the default of `0`, even if the peg marks the receipt as certain.
 Only certain, usable stock on hand counts as external supply without a date.
@@ -259,7 +270,9 @@ For `POST /api/scheduling/run`, send `"max_days_early":2` for the same two days.
 The scheduler rejects values below `-1`.
 For any value other than zero, keep `--material on` or `"material_mode":"on"`.
 The API returns HTTP 422 with code `invalid_data` if the value breaks either rule.
-The `sched_run` table records the setting for each run.
+Send `"material_scope":"order"` to wait for all parts.
+This scope also requires material checks. The API returns HTTP 422 for an invalid scope or combination.
+The `sched_run` table records both settings for each run.
 
 By default, `run` ejects an order with invalid order or route data and continues with the other orders.
 It records each operation that still needs scheduling as `unscheduled` and reports each fault as `invalid_data`.
@@ -433,8 +446,8 @@ It prints your two schedule summaries as JSON under `off` and `on`.
 If the run has status `running` or `failed`, the API returns HTTP 409 with code `conflict` and names the status in the message.
 If you omit `run` and no published schedule exists, the API also returns HTTP 409.
 Check `run_id` and `mrp_run_id` first.
-The summary reports `plan_capacity` from the linked MRP run and `max_days_early` from the selected schedule.
-It reports `max_days_early` even when the schedule has no linked MRP run.
+The summary reports `plan_capacity` from the linked MRP run.
+It reports `max_days_early` and `material_scope` from the selected schedule even when it has no linked MRP run.
 Compare `orders.total`, `unscheduled` and `late`. An order runs late when its last operation ends after its due time.
 
 For sales lines, **direct production lateness** measures only production that MRP assigns directly to sales.
@@ -606,6 +619,7 @@ See the [adaptation notes](docs/wamn-adaptation.md#schedule-publication) for wor
 - [0006](migrations/0006_plan_capacity.sql) adds capacity settings, the run switch, daily load tables and the `capacity_delay` message.
 - [0007](migrations/0007_capacity_buffer.sql) adds `capacity_buffer_days` and `max_plan_rows` to `system_setting`.
 - [0008](migrations/0008_max_days_early.sql) adds `max_days_early` to `sched_run`.
+- [0009](migrations/0009_material_scope.sql) adds `material_scope` to `sched_run`.
 
 Migration 0002 requires planning records to reference sites, including both ends of a transfer.
 `item_source.priority` defaults to 1 and must be at least 1. Several sources can share a priority.
@@ -1165,6 +1179,7 @@ The [WAMN adaptation guide](docs/wamn-adaptation.md) maps the replacements, expl
 
 ## Known limits
 
+- With `material_scope = 'operation'`, a job can start and then wait for the parts of a later operation.
 - We measured MRP runs with up to 10 million planned orders with capacity planning off.
   With capacity on, we measured MRP and the scheduler with up to 1 million planned orders (471,607 production orders).
 - MRP assumes unlimited capacity by default. With capacity on, it books daily hours in one pass.

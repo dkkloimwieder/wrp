@@ -15,6 +15,7 @@ fn options() -> ExtractOptions {
         capacity_mode: CapacityMode::Infinite,
         direction: Direction::Backward,
         material_mode: MaterialConstraintMode::On,
+        material_scope: wamn_sched::MaterialScope::Operation,
         max_days_early: 0,
         priority_policy: PriorityPolicy::PriorityDueDate,
         fail_fast: false,
@@ -100,6 +101,19 @@ async fn extraction_refuses_invalid_early_starts(pool: PgPool) -> TestResult {
         extract(&pool, &opts)
             .await
             .is_err_and(|err| err.is_invalid_max_days_early())
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn order_scope_requires_material_checks(pool: PgPool) -> TestResult {
+    let mut opts = options();
+    opts.material_mode = MaterialConstraintMode::Off;
+    opts.material_scope = wamn_sched::MaterialScope::Order;
+    assert!(
+        extract(&pool, &opts)
+            .await
+            .is_err_and(|e| e.is_invalid_material_scope())
     );
     Ok(())
 }

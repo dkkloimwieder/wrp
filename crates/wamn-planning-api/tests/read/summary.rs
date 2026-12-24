@@ -170,7 +170,7 @@ async fn row_213_direct_production_lateness(pool: PgPool) -> Result {
     .await?;
     wamn_mrp::set_planning_timezone(&pool, "UTC").await?;
     let expected = json!({
-        "run_id":run.to_string(), "mrp_run_id":mrp.to_string(), "plan_capacity":false, "max_days_early":0,
+        "run_id":run.to_string(), "mrp_run_id":mrp.to_string(), "plan_capacity":false, "max_days_early":0,"material_scope":"operation",
         "orders":{"total":5,"unscheduled":1,"late":2,"average_days_late":1,"max_days_late":1},
         "sales_lines":{"total":4,"made":3,"evaluated":2,"unscheduled":1,"late":2,
                        "average_days_late":1.5,"max_days_late":2}
@@ -320,7 +320,7 @@ async fn no_linked_plan_or_late_orders(pool: PgPool) -> Result {
     assert_eq!(
         finish_and_summarize(&pool, run).await?,
         json!({
-            "run_id":run.to_string(),"mrp_run_id":null,"plan_capacity":null,"max_days_early":0,"sales_lines":null,
+            "run_id":run.to_string(),"mrp_run_id":null,"plan_capacity":null,"max_days_early":0,"material_scope":"operation","sales_lines":null,
             "orders":{"total":0,"unscheduled":0,"late":0,"average_days_late":null,"max_days_late":null}
         })
     );

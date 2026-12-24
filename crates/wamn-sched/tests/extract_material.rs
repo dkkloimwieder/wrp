@@ -1780,3 +1780,6 @@ async fn early_start_waits_for_both_dated_stock_and_transfer(pool: PgPool) -> Te
     }
     Ok(())
 }
+
+#[path = "extract_material/scope.rs"]
+mod scope;

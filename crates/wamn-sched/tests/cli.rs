@@ -239,6 +239,14 @@ async fn invalid_options_and_unknown_mrp_run_are_refused_before_admission(
         )?
         .contains("material_mode")
     );
+    assert!(
+        failure(
+            &pool,
+            &["run", "--material-scope", "order", "--material", "off"]
+        )?
+        .contains("material_mode")
+    );
+    assert!(failure(&pool, &["run", "--material-scope", "other"])?.contains("operation"));
     let missing = Uuid::now_v7().to_string();
     let error = failure(&pool, &["run", "--mrp-run", &missing])?;
     assert!(error.contains("unknown") && error.contains(&missing));
@@ -303,18 +311,30 @@ async fn setup_aware_policy_reaches_the_engine_and_failures_go_to_stderr(
 async fn run_options_and_defaults_are_saved_at_admission(pool: PgPool) -> Result<()> {
     for (args, expected) in [
         (
-            &["run", "--fail-fast", "--max-days-early", "-1"][..],
-            (true, -1),
+            &[
+                "run",
+                "--fail-fast",
+                "--max-days-early",
+                "-1",
+                "--material-scope",
+                "order",
+            ][..],
+            (true, -1, "order"),
         ),
-        (&["run"], (false, 0)),
+        (&["run"], (false, 0, "operation")),
+        (
+            &["run", "--material-scope", "operation"],
+            (false, 0, "operation"),
+        ),
     ] {
         let run = id(&success(&pool, args)?)?;
-        let stored: (bool, i32) =
-            sqlx::query_as("SELECT fail_fast, max_days_early FROM sched_run WHERE id = $1")
-                .bind(run)
-                .fetch_one(&pool)
-                .await?;
-        assert_eq!(stored, expected);
+        let stored: (bool, i32, String) = sqlx::query_as(
+            "SELECT fail_fast, max_days_early, material_scope FROM sched_run WHERE id = $1",
+        )
+        .bind(run)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!((stored.0, stored.1, stored.2.as_str()), expected);
     }
     Ok(())
 }

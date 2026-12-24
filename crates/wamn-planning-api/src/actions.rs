@@ -83,6 +83,7 @@ impl From<wamn_sched::Error> for Error {
             Error::new(StatusCode::CONFLICT, message(&error))
         } else if error.is_invalid_horizon()
             || error.is_invalid_run_mode()
+            || error.is_invalid_material_scope()
             || error.is_invalid_max_days_early()
             || error.is_invalid_timezone()
             || error.is_unknown_value()
@@ -311,6 +312,7 @@ pub(crate) struct Scheduling {
     capacity_mode: Option<String>,
     direction: Option<String>,
     material_mode: Option<String>,
+    material_scope: Option<Value>,
     max_days_early: Option<Value>,
     priority_policy: Option<String>,
     lookahead_s: Option<i64>,
@@ -364,6 +366,15 @@ impl Scheduling {
             "off" => MaterialConstraintMode::Off,
             _ => return Err(invalid("Unknown material_mode.")),
         };
+        let material_scope = match &self.material_scope {
+            None => wamn_sched::MaterialScope::default(),
+            Some(value) => match value.as_str() {
+                Some("operation") => wamn_sched::MaterialScope::Operation,
+                Some("order") => wamn_sched::MaterialScope::Order,
+                _ => return Err(invalid("material_scope must be operation or order.")),
+            },
+        };
+        material_scope.validate(material_mode)?;
         let max_days_early = match &self.max_days_early {
             None => 0,
             Some(value) => value
@@ -396,6 +407,7 @@ impl Scheduling {
                 capacity_mode,
                 direction,
                 material_mode,
+                material_scope,
                 max_days_early,
                 priority_policy,
                 fail_fast: self.fail_fast,

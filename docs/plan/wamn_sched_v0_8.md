@@ -75,6 +75,38 @@ into UTC [start_at, end_at) intervals      SchedError>
 
    * **`On`.** An operation must wait for `external_material_ready_at` and satisfy all precedence edges. An operation with `MaterialStatus::UnknownBlocked` stays unscheduled. The reason is `MaterialUnavailable` unless a direct predecessor is unscheduled. Then the reason is `PredecessorUnscheduled`. Successors also stay unscheduled with `PredecessorUnscheduled`.
 
+   * **Early starts.** `ExtractOptions.max_days_early` is an `i32`. It applies to all planned orders and firm planned orders in the schedule.
+     The default of `0` keeps the MRP release date. A positive value lets an order start that many calendar days early.
+     A value of `-1` removes the release date limit. Work orders have no release date limit.
+     The scheduler rejects values below `-1`. Any value other than zero requires `material_mode = 'on'`.
+
+   * **Material scope.** `ExtractOptions.material_scope` applies to the whole run. The default is `operation`.
+     Each operation waits for its predecessors and its own parts when material checks are on.
+     With `order`, the first operation also waits for every later operation's parts.
+     This rule applies before and after release to planned orders, firm planned orders and work orders.
+     It works with any valid `max_days_early`. The value `order` requires `material_mode = 'on'`.
+
+     For `order`, the extractor also applies each external readiness time and each supply edge to the first operation.
+     It keeps the same lag and adds each edge only once. The latest external time wins.
+     A missing input or an increase beyond the MRP quantity blocks the first operation.
+     So does a quantity with no assigned supply, an unknown external arrival or an ejected supply.
+     Keep these constraints on the consuming operation too. Check lot expiry and issue input warnings only at the consumer.
+     For `material_unavailable`, the stored message on the first operation names each unavailable part or ejected order once.
+     If a supplying operation stays unscheduled, the first operation reports `predecessor_unscheduled`.
+     Later steps report the same reason when their predecessor cannot run.
+
+     A work order keeps `operation` once any step has started or finished. Check the full route, including steps outside the snapshot.
+     The operation status codes `started`, `in_progress` and `closed` show progress. The `open` flag only controls whether the scheduler can plan a step.
+     Count any positive built or completed quantity and any operation execution that started or ended by `snapshot_at`.
+     Also count a positive `consumed_quantity` on any input line, even if the line has no remaining demand.
+     A planned date, a cancellation or a bypass alone does not show progress.
+
+   * **Command line and API.** Use `wamn-sched run --mrp-run ID --material on --max-days-early 2` to allow up to two days.
+     Use `--max-days-early -1` to remove the limit. Choose `--material-scope operation` or `--material-scope order`.
+     For `POST /api/scheduling/run`, send the integer in `max_days_early` and the scope in `material_scope`.
+     Admission and direct extraction enforce both rules. The API checks the options before it selects an MRP run.
+     It returns HTTP 422 with the field and reason for an invalid value or combination.
+
    * **No MRP run.** With `material_mode = 'on'` and no `mrp_run_id`, the extractor adds one warning to `Extracted.warnings`.
      The warning explains that the run skips the material check because it has no MRP run.
      This applies to authoritative runs and simulations. The warning does not change the schedule.
@@ -98,7 +130,10 @@ into UTC [start_at, end_at) intervals      SchedError>
 
    * **Ejected supply.** The extractor checks for an ejected supply order before it checks the peg for uncertainty. For an ejected supply, it sets `MaterialStatus::UnknownBlocked` on the waiting operation. It adds no precedence edge or `ReadyAt` date for that peg. With material constraints on, this blocks the operation. When the engine reports `material_unavailable`, `wamn-sched` appends one sentence to the stored reason. It names each ejected supply order once, in durable key order.
 
-   * **External supply.** An uncertain peg to a purchase receipt, a transfer receipt or any other supply outside the snapshot sets `UnknownBlocked`. A cancelled firm planned order also sets `UnknownBlocked`. For each certain external peg with an `effective_avail_date`, use `sched_site_policy.receiving_cutoff_time` on that date in the planning time zone. The cutoff defaults to midnight. The latest of these times gives `external_material_ready_at`. Stock on hand adds no placement constraint.
+   * **External supply.** An uncertain peg to a purchase receipt, a transfer receipt or any other supply outside the snapshot sets `UnknownBlocked`. A cancelled firm planned order also sets `UnknownBlocked`. For each certain external peg with an `effective_avail_date`, use `sched_site_policy.receiving_cutoff_time` on that date in the planning time zone. The cutoff defaults to midnight. The latest of these times gives `external_material_ready_at`. Only certain, usable stock on hand can supply an operation without an `effective_avail_date`.
+     Dated stock must wait for the receiving cutoff on that date.
+     For any other external supply without a date, the extractor sets `UnknownBlocked` even if `supply_uncertain` is false.
+     With material checks on, the operation stays unscheduled. This rule also applies when `max_days_early` is zero.
 
    * **Lot expiry after placement.** With material checks on and an MRP run, check each scheduled operation against the lots pegged to its inputs. For a planned order, use the operation on the root BOM line and the pegs on the material leaves. Use `mrp_supply.lot_id` for free stock and follow `mrp_supply.inventory_id` to `inventory.lot_id` for reserved stock. Compare the start date and the date of `lot.expiration_at` in the `planning_timezone` of the run. If the start falls on or after the expiration date, write one `expired_lot` message per operation and lot. Set both `sched_order_id` and `operation_schedule_id`. Set `occur_at` to the scheduled start. Name the lot, item number and last usable day, the day before expiration. Null and positive infinity mean no expiry. Negative infinity means the lot has expired and has no last usable day. Keep placement, bookings and status unchanged.
 
@@ -813,6 +848,29 @@ CREATE TABLE work_center_shift_calendar (
 ```
 
 Migration 0004 creates the scheduling tables.
+Migration 0008 adds `max_days_early` to `sched_run`. Migration 0009 adds `material_scope`.
+Each migration gives earlier runs the default for its new column, `0` or `operation`.
+At admission, `wamn-sched` stores both settings.
+The database protects both values when the run finishes.
+
+`GET /api/scheduling/summary` returns both settings from the selected schedule at the top level next to `plan_capacity`.
+It includes both values even when the schedule has no linked MRP run.
+
+Apply each migration once to existing databases.
+
+```sql
+ALTER TABLE sched_run
+    ADD COLUMN max_days_early integer NOT NULL DEFAULT 0
+        CHECK (max_days_early >= -1),
+    ADD CHECK (max_days_early = 0 OR material_mode = 'on');
+
+ALTER TABLE sched_run
+    ADD COLUMN material_scope text NOT NULL DEFAULT 'operation'
+        CHECK (material_scope IN ('operation', 'order')),
+    ADD CHECK (material_scope = 'operation' OR material_mode = 'on');
+```
+
+The following definitions include both changes.
 
 ```sql
 CREATE TABLE sched_site_policy (
@@ -986,6 +1044,10 @@ CREATE TABLE sched_run (
     capacity_mode             text NOT NULL CHECK (capacity_mode IN ('infinite', 'finite')),
     direction                 text NOT NULL CHECK (direction IN ('forward', 'backward')),
     material_mode             text NOT NULL CHECK (material_mode IN ('off', 'on')),
+    max_days_early            integer NOT NULL DEFAULT 0 CHECK (max_days_early >= -1),
+    CHECK (max_days_early = 0 OR material_mode = 'on'),
+    material_scope            text NOT NULL DEFAULT 'operation' CHECK (material_scope IN ('operation', 'order')),
+    CHECK (material_scope = 'operation' OR material_mode = 'on'),
     priority_policy           text NOT NULL,
     lookahead_s               integer CHECK (lookahead_s IS NULL OR lookahead_s >= 0),
     fail_fast                 boolean NOT NULL DEFAULT false,
@@ -1019,7 +1081,13 @@ An ejected advisory order without an active BOM operation gets an order row and 
 
 For a work order, the extractor takes `due_at` from `required_completion_at` and leaves `earliest_start_at` null. A null `required_completion_at` gives `due_at = horizon_end_at`. If the extractor cannot decode `required_completion_at`, it reports an order failure and uses the same fallback for the ejected order. It ignores `planned_end_at`, which is a result of planning and not a requirement.
 
-For firm planned orders and planned orders, the extractor sets `earliest_start_at` to local midnight on `release_date` and `due_at` to local midnight on `receipt_date`. Both use the planning time zone. If the release precedes `snapshot_at`, the row keeps that release time. The engine starts the order no earlier than `snapshot_at`.
+For firm planned orders and planned orders, the extractor sets `due_at` to local midnight on `receipt_date`.
+For a nonnegative `max_days_early`, subtract that many calendar days from `release_date`.
+Set `earliest_start_at` to local midnight on the resulting date. Both times use the planning time zone.
+If the calculation puts the date outside the supported range, extraction fails.
+With `-1`, the extractor leaves `earliest_start_at` null.
+The `sched_order` row keeps the value the engine uses, even if it precedes `snapshot_at`.
+The engine always respects `snapshot_at`, predecessors and the material and capacity rules for the run.
 
 Each operation points to an order of the same run and keeps its source line number. Work orders use `work_order_operation_id`. Both types of planned order use `bom_operation_id`.
 
@@ -1214,6 +1282,28 @@ CREATE INDEX sched_exception_message_run_idx ON sched_exception_message (sched_r
   22. Give two assemblies identical component orders due on the same day with `split_index = 1`. Use one machine. Check that each assembly and its component keep the same start and end times after firming both orders and again after swapping only the firm planned order IDs.
 
   23. Check that both resources in the example in §3.4 have distinct keys and can enter the same snapshot. Include group codes with a backslash. Put a slash in the item number of one advisory order and in the pool number of another so that joining the parts without escaping would give the same text. Each order starts its own sequence of occurrences.
+
+### Release dates and material scope
+
+Check the release limit at `0`, a positive number and `-1`. Keep the due date in each case.
+Check local midnight across a time change. Reject values below `-1` and nonzero limits with material checks off.
+Check a receipt without a date even at the default limit.
+
+Use two one-hour operations. Start the run on D0. Release the planned order on D3.
+Stock the first part and set `max_days_early` to `-1` unless the test says otherwise.
+
+1. Receive the second part on D2. With `operation`, start on D0 and D2. With `order`, start the job on D2.
+2. Receive it on D5 and use a limit of `0`. With `operation`, start on D3 and D5. With `order`, start the job on D5.
+3. Finish the supplying order on D1 at 10:00. With `order` and no processing delay, start the job at that time.
+4. Eject the supplier, then try a supplier that cannot fit. Only the first step runs with `operation`. Neither runs with `order`. Check the supplier name after ejection and the predecessor reason after a failed placement.
+5. Remove the arrival date. Check the same placements and the `material_unavailable` message. With `order`, check the part name and both references on the first step.
+6. Stock both parts. Both scopes give the same schedule.
+7. Repeat tests 1 and 2 after firming and after conversion. A work order can start on D0 with `operation` in both tests.
+8. Finish the first step of a work order with two steps left. Both scopes give the same schedule. Repeat with a running or partly complete step.
+   Check input consumption on a skipped step and a progress status without an execution. A ready step alone must still wait for all parts with `order`.
+9. Turn material checks off. Reject `order` in the command, direct extraction, API and table. Check HTTP 422.
+10. Check the run and summary for both scopes. Omit the option and check for `operation`.
+11. Generate random receipts, stock and production links. With `operation`, compare the snapshot with one that applies each constraint only to its consumer.
 
 ## 7. `sched-core` Crate Layout & Error Contract
 

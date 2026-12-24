@@ -50,6 +50,10 @@ struct RunArgs {
     /// Respect material availability.
     #[arg(long, default_value = "on", value_parser = ["on", "off"])]
     material: String,
+    /// Wait for parts at each operation or for all parts before the job starts.
+    /// Order requires --material on.
+    #[arg(long, value_enum, default_value = "operation")]
+    material_scope: wamn_sched::MaterialScope,
     /// Allow planned and firm planned orders to start this many calendar days early.
     /// Use -1 for no release date limit. Early starts require --material on.
     #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
@@ -112,6 +116,7 @@ fn options(args: RunArgs) -> Result<RunOptions> {
             } else {
                 MaterialConstraintMode::On
             },
+            material_scope: args.material_scope,
             max_days_early: args.max_days_early,
             priority_policy,
             fail_fast: args.fail_fast,

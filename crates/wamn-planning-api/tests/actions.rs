@@ -244,6 +244,7 @@ async fn a_second_authoritative_schedule_is_rejected(pool: PgPool) -> Result<()>
             capacity_mode: sched_core::CapacityMode::Finite,
             direction: sched_core::Direction::Forward,
             material_mode: sched_core::MaterialConstraintMode::On,
+            material_scope: wamn_sched::MaterialScope::Operation,
             max_days_early: 0,
             priority_policy: sched_core::PriorityPolicy::DueDate,
             fail_fast: false,
@@ -540,5 +541,50 @@ async fn scheduling_validates_early_starts_before_selecting_a_plan(pool: PgPool)
     assert_eq!(table["rows"][0]["max_days_early"], 2);
     let summary = get(&pool, "/api/scheduling/summary").await?;
     assert_eq!(summary["max_days_early"], 2);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn scheduling_checks_and_reports_material_scope(pool: PgPool) -> Result<()> {
+    for body in [
+        json!({"material_scope":"order","material_mode":"off"}),
+        json!({"material_scope":"other"}),
+        json!({"material_scope":1}),
+    ] {
+        let response = post(&pool, SCHEDULE, body, 422).await?;
+        assert_eq!(response["code"], "invalid_data");
+        assert!(
+            response["message"]
+                .as_str()
+                .context("No message")?
+                .contains("material_scope")
+        );
+    }
+    plan(&pool).await?;
+    for (body, expected) in [
+        (json!({}), "operation"),
+        (
+            json!({"material_scope":"order","max_days_early":2}),
+            "order",
+        ),
+        (
+            json!({"material_scope":"operation","material_mode":"off"}),
+            "operation",
+        ),
+    ] {
+        let result = post(&pool, SCHEDULE, body, 200).await?;
+        let doc = get(&pool, "/api/scheduling").await?;
+        let table = get(&pool, "/api/scheduling/table/sched_run").await?;
+        for headers in [rows(&doc, "sched_run")?, rows(&table, "rows")?] {
+            let run = headers
+                .iter()
+                .find(|r| r["id"] == result["run_id"])
+                .context("Missing run")?;
+            assert_eq!(run["material_scope"], expected);
+        }
+        let summary = get(&pool, "/api/scheduling/summary").await?;
+        assert_eq!(summary["run_id"], result["run_id"]);
+        assert_eq!(summary["material_scope"], expected);
+    }
     Ok(())
 }

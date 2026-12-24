@@ -63,6 +63,7 @@ impl RunHandle {
 pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Error> {
     let simulation = options.run_type == RunType::Simulation;
     let extract = &options.extract;
+    extract.material_scope.validate(extract.material_mode)?;
     crate::extract::validate_max_days_early(extract.max_days_early, extract.material_mode)?;
     if !simulation && extract.capacity_mode == CapacityMode::Infinite {
         return Err(error::invalid_run_mode());
@@ -122,8 +123,8 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
         "INSERT INTO sched_run
             (id, mrp_run_id, admission_seq, simulation, status, engine_version, planning_timezone,
              capacity_mode, direction, material_mode, priority_policy, lookahead_s, fail_fast,
-             snapshot_at, horizon_end_at, max_days_early)
-         SELECT $1, $2, $3, $4, 'running', $5, timezone, $6, $7, $8, $9, $10, $11, $12, $13, $14
+             snapshot_at, horizon_end_at, max_days_early, material_scope)
+         SELECT $1, $2, $3, $4, 'running', $5, timezone, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
          FROM system_setting WHERE singleton_key ORDER BY singleton_key RETURNING id",
     )
     .bind(run_id)
@@ -140,6 +141,7 @@ pub async fn admit(pool: &PgPool, options: &RunOptions) -> Result<RunHandle, Err
     .bind(clock.snapshot_at)
     .bind(clock.to_utc(horizon)?)
     .bind(extract.max_days_early)
+    .bind(extract.material_scope.code())
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;

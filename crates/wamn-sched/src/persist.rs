@@ -389,16 +389,23 @@ pub(crate) async fn persist(
         let mut reason = r.reason.clone();
         if r.exception_type == ExceptionType::MaterialUnavailable
             && let Some(op) = &r.op_key
-            && let Some(supplies) = extracted.ejected_supplies.get(op)
         {
-            let keys: Vec<_> = supplies.iter().map(String::as_str).collect();
-            match keys.as_slice() {
-                [] => {}
-                [key] => reason.push_str(&format!(" It waits for {key}, which has invalid data.")),
-                [others @ .., last] => reason.push_str(&format!(
-                    " It waits for {} and {last}, which have invalid data.",
-                    others.join(", ")
-                )),
+            if let Some(parts) = extracted.unavailable_parts.get(op) {
+                let names: Vec<_> = parts.iter().map(String::as_str).collect();
+                reason.push_str(&format!(" It needs {}.", names.join(", ")));
+            }
+            if let Some(supplies) = extracted.ejected_supplies.get(op) {
+                let keys: Vec<_> = supplies.iter().map(String::as_str).collect();
+                match keys.as_slice() {
+                    [] => {}
+                    [key] => {
+                        reason.push_str(&format!(" It waits for {key}, which has invalid data."))
+                    }
+                    [others @ .., last] => reason.push_str(&format!(
+                        " It waits for {} and {last}, which have invalid data.",
+                        others.join(", ")
+                    )),
+                }
             }
         }
         exceptions.push(Exception {
