@@ -279,13 +279,6 @@ fn sets(keys: &[String]) -> Vec<Vec<&str>> {
     sets
 }
 
-/// Reads one text of each entry.
-fn texts_of(entries: &Value, key: &str) -> Vec<String> {
-    let entries = entries.as_array().into_iter().flatten();
-    let texts = entries.filter_map(|entry| entry[key].as_str());
-    texts.map(str::to_owned).collect()
-}
-
 fn texts(value: &Value) -> Vec<String> {
     let texts = value.as_array().into_iter().flatten();
     texts.filter_map(Value::as_str).map(str::to_owned).collect()
@@ -320,6 +313,7 @@ async fn every_combination_that_the_list_allows_has_an_answer(pool: PgPool) -> T
                "required": ["policy"],
                "single_value": [],
                "statistics": ["mean", "min", "p10", "p25", "p50", "p75", "p90", "max", "count"],
+               "differences": ["by_trial", "of_statistics"],
                "available": true, "reason": null})
     );
     // Metrics with the same rules go together, at most four of them.
@@ -330,7 +324,7 @@ async fn every_combination_that_the_list_allows_has_an_answer(pool: PgPool) -> T
             (&json!(true), &Value::Null)
         );
         let same = |group: &&mut Vec<&Value>| {
-            let names = ["dimensions", "required", "statistics"];
+            let names = ["dimensions", "required", "statistics", "differences"];
             group.len() < 4 && names.iter().all(|name| group[0][name] == metric[name])
         };
         match groups.iter_mut().find(same) {
@@ -361,7 +355,7 @@ async fn every_combination_that_the_list_allows_has_an_answer(pool: PgPool) -> T
                 query += &format!("&stat={}", texts(&group[0]["statistics"]).join(","));
             }
             // Each possible request can also have a base. Single trials have only one type.
-            let types = texts_of(&list["differences"], "key");
+            let types = texts(&group[0]["differences"]);
             let types = types.iter().take(if by.contains(&"trial") { 1 } else { 2 });
             let bases = types.map(|key| format!("&base_policy=2&difference={key}"));
             for base in std::iter::once(String::new()).chain(bases) {

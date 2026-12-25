@@ -891,6 +891,7 @@ curl -fsS "$api/simulation/$run_id/metric?metric=missed_lines&by=item&policy=2&b
 - `failed` lists the selected policies and conditions without results. A missing row of a count means 0 only for the others.
 - A run that is not completed gives HTTP 409. Runs from before migration 0017 answer only by policy, condition, trial and work center.
 - The stock history covers the items with the highest sales. Name up to 100 other items in the setting `stock_items`.
+- `item_supply_cost`, `item_supply_standard_cost` and `item_supply_cost_difference` have the mean cost of every item for the whole run. A base needs `difference=of_statistics` for them.
 - You can delete sales orders after a run. The metrics then show the ID in place of the number.
 
 ### Change the forecast

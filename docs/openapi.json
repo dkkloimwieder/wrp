@@ -2327,6 +2327,17 @@
           "description": {
             "type": "string"
           },
+          "differences": {
+            "description": "Possible types of a difference to a base.",
+            "items": {
+              "enum": [
+                "by_trial",
+                "of_statistics"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
           "dimensions": {
             "description": "Possible dimensions for by and for filters. With run, only those that this run can answer.",
             "items": {
@@ -2389,7 +2400,10 @@
               "cause_source_received",
               "loss_value",
               "item_stock_quantity",
-              "item_stock_value"
+              "item_stock_value",
+              "item_supply_standard_cost",
+              "item_supply_cost",
+              "item_supply_cost_difference"
             ],
             "type": "string"
           },
@@ -2482,6 +2496,7 @@
           "better",
           "date_basis",
           "description",
+          "differences",
           "dimensions",
           "key",
           "label",
@@ -2699,7 +2714,10 @@
                     "cause_source_received",
                     "loss_value",
                     "item_stock_quantity",
-                    "item_stock_value"
+                    "item_stock_value",
+                    "item_supply_standard_cost",
+                    "item_supply_cost",
+                    "item_supply_cost_difference"
                   ],
                   "type": "string"
                 },
@@ -2782,6 +2800,15 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "item_stock_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_supply_cost": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_supply_cost_difference": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_supply_standard_cost": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "job_cost_at_standard": {
@@ -2979,6 +3006,15 @@
                     "item_stock_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "item_supply_cost": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_supply_cost_difference": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_supply_standard_cost": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "job_cost_at_standard": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -3110,6 +3146,15 @@
                     "item_stock_value": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
+                    "item_supply_cost": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_supply_cost_difference": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_supply_standard_cost": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
                     "job_cost_at_standard": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
@@ -3238,6 +3283,15 @@
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "item_stock_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_supply_cost": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_supply_cost_difference": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_supply_standard_cost": {
                       "$ref": "#/components/schemas/SimulationMetricValues"
                     },
                     "job_cost_at_standard": {
@@ -3468,6 +3522,7 @@
               "missing_base",
               "unknown_base",
               "unsupported_difference",
+              "not_comparable",
               "too_many_rows"
             ],
             "type": "string"
@@ -34114,7 +34169,7 @@
     },
     "/api/simulation/{id}/metric": {
       "get": {
-        "description": "For each group, the service first calculates one value for each trial and then the statistics over these values. It never calculates a statistic from another statistic. A group without any fact has no row. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. With several metrics, a metric without a fact in the group has 0 for a count or a cost of completed jobs, and null for all others. With base_policy or base_condition, each row also has the values of its base and the differences. The filters policy and condition select only the shown rows, and all others apply to both sides. A group of only one side also has a row. A count and a cost of completed jobs then have 0 on the other side, and all others have no difference. For a difference in each trial, a trial with lines and without a late line has 0 days late. An answer with a base has at most 500000 rows on all pages. A record that does not exist gives total 0. A run that is not completed gives 409.",
+        "description": "For each group, the service first calculates one value for each trial and then the statistics over these values. It never calculates a statistic from another statistic. A group without any fact has no row. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. With several metrics, a metric without a fact in the group has 0 for a count, a cost of completed jobs or a cost of supplied units, and null for all others. With base_policy or base_condition, each row also has the values of its base and the differences. The filters policy and condition select only the shown rows, and all others apply to both sides. A group of only one side also has a row. A count, a cost of completed jobs and a cost of supplied units then have 0 on the other side, and all others have no difference. For a difference in each trial, a trial with lines and without a late line has 0 days late. An answer with a base has at most 500000 rows on all pages. A record that does not exist gives total 0. A run that is not completed gives 409.",
         "parameters": [
           {
             "in": "path",
@@ -34173,7 +34228,10 @@
                   "cause_source_received",
                   "loss_value",
                   "item_stock_quantity",
-                  "item_stock_value"
+                  "item_stock_value",
+                  "item_supply_standard_cost",
+                  "item_supply_cost",
+                  "item_supply_cost_difference"
                 ],
                 "type": "string"
               },

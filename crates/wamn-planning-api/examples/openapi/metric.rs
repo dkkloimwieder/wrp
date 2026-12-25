@@ -69,6 +69,7 @@ fn schemas(schemas: &mut Value) {
         "required":keys(dimension_keys(), "Each of them must be in by, or must have a filter with exactly one value. With run, it contains condition if the run has more than one."),
         "single_value":keys(dimension_keys(), "If one of them has a filter with several values, it must be in by, because their sum is not exact. For example, two work centers can share the stops of one station."),
         "statistics":keys(statistic_keys(), "Possible values of stat."),
+        "differences":keys(difference_keys(), "Possible types of a difference to a base."),
         "available":{"type":["boolean","null"],"description":"Whether the run can answer the metric. Null without run."},
         "reason":{"type":["string","null"],"description":"What the run did not store. Present if at least one dimension is missing."}
     }));
@@ -285,10 +286,10 @@ fn read() -> Value {
         "For each group, the service first calculates one value for each trial and then the statistics over these values. \
          It never calculates a statistic from another statistic. \
          A group without any fact has no row. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. \
-         With several metrics, a metric without a fact in the group has 0 for a count or a cost of completed jobs, and null for all others. \
+         With several metrics, a metric without a fact in the group has 0 for a count, a cost of completed jobs or a cost of supplied units, and null for all others. \
          With base_policy or base_condition, each row also has the values of its base and the differences. \
          The filters policy and condition select only the shown rows, and all others apply to both sides. \
-         A group of only one side also has a row. A count and a cost of completed jobs then have 0 on the other side, and all others have no difference. \
+         A group of only one side also has a row. A count, a cost of completed jobs and a cost of supplied units then have 0 on the other side, and all others have no difference. \
          For a difference in each trial, a trial with lines and without a late line has 0 days late. \
          An answer with a base has at most 500000 rows on all pages. \
          A record that does not exist gives total 0. \

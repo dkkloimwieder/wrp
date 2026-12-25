@@ -481,6 +481,7 @@ A metric is one value that a chart can show, for example the stock value or the 
 Each metric has its dimensions, for example policy, trial, week and item. For each group, the reader first calculates one value for each trial. Then it calculates the statistics over these values.
 A station of two work centers stops only once. So stop hours of several work centers have no sum, and a request must separate them.
 The costs of completed jobs are sums over the days, so a day without a completed job has zero. The stock value and these costs also have the dimension site.
+The costs of the supplied units of an item come from `sim_item_cost`, for all items and for the whole run. This table has only sums over all trials, so these metrics have only the mean. They leave out the difference of the parts, because it repeats those of lower levels. The differences of all items together are those of the jobs and of the received goods.
 Only by policy and trial, a value comes from `sim_result`, so it is equal to the report. With another dimension it comes from the tables for charts.
 For sales lines, day and week are those of the need date. For all other values they are calendar days.
 A request that the stored values cannot answer is an error that names the possible choices.
@@ -497,6 +498,7 @@ A request can name a base: another policy, another condition or both. Each row t
 - A trial that has due lines and no late line has no average of the days late. In a difference it counts as 0 days, because otherwise the best trials disappear.
 - If the base has no results, the rows keep their values and have no difference. The answer names the base.
 - An answer with a base has at most 500,000 rows on all pages, because the service keeps all of them in memory.
+- The costs of the supplied units have only a difference of the statistics.
 
 Example with 5 trials. Shown: 410, 420, 430, 440, 450. Base: 430, 410, 420, 420, 440. The means differ by 6 in both types. The value at 10 percent is -20 for the differences in each trial, and 0 for the difference of the two values.
 

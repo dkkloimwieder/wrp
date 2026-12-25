@@ -610,7 +610,9 @@ async fn the_mean_is_equal_in_both_types(pool: PgPool) -> TestResult {
             }
         }
         // A trial without a late line makes the two means different.
-        if metric.unit == MetricUnit::Days {
+        if metric.unit == MetricUnit::Days
+            || !metric.differences().contains(&DifferenceType::ByTrial)
+        {
             continue;
         }
         let [by_trial, of_both] = [one.clone(), of_statistics(one)];
@@ -742,6 +744,110 @@ async fn a_line_shows_the_facts_of_the_shown_policy(pool: PgPool) -> TestResult 
         (quantity(&answer, 0), quantity(&answer, 1)),
         (json!("40"), json!("5"))
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_cost_of_an_item_has_only_a_mean(pool: PgPool) -> TestResult {
+    let chart = store(&pool, false).await?;
+    let [gear, axle] = chart.items;
+    let [site, west] = chart.sites;
+    // Units, estimated cost and the six differences over 5 trials. The last one repeats
+    // the differences of the parts. The second policy has no axle.
+    let rows = [
+        (1, gear, site, "10, 20, NULL::int, 5, 1, 2, 3, 4, 1000"),
+        (1, gear, west, "5, 21, NULL::int, 0, 0, 0, 0, -10, 0"),
+        (1, axle, site, "0, 8, NULL::int, 25, 0, 0, 0, 0, 0"),
+        (2, gear, site, "10, 20, NULL::int, 40, 0, 0, 0, 0, 0"),
+    ];
+    for (policy, item, place, values) in rows {
+        let sql = format!(
+            "INSERT INTO sim_item_cost (sim_run_id, condition_name, policy_number, policy_name,
+                 item_id, site_location_id, units, standard_cost, run_cost, cause_lot_size,
+                 cause_run_time, cause_material, cause_scrap, cause_source, cause_parts_cost)
+             SELECT '{}', 'stored data', {policy}, 'p', '{item}', '{place}', units, standard,
+                    CASE WHEN units > 0 THEN 1 END, a, b, c, d, e, f
+             FROM (VALUES ({values})) v(units, standard, unused, a, b, c, d, e, f)",
+            chart.run
+        );
+        change(&pool, "sim_item_cost", &sql).await?;
+    }
+    let metrics = "item_supply_standard_cost,item_supply_cost,item_supply_cost_difference";
+    let mut costs = of_statistics(request(metrics, "item", "mean", 1, 2));
+    costs.sort = words("-difference.item_supply_cost_difference.mean");
+    let answer = read(&pool, chart.run, &costs).await?;
+    let means = |row: usize, part: &str| {
+        let values = &answer["rows"][row][part];
+        ["standard_cost", "cost", "cost_difference"]
+            .map(|name| values[format!("item_supply_{name}")]["mean"].clone())
+    };
+    assert_eq!(answer["rows"][0]["by"]["item"], axle.to_string());
+    // A job without a good unit has a cost, but no units. The base has no such row.
+    assert_eq!(means(0, "values"), ["0", "5", "5"]);
+    assert_eq!(means(0, "base"), ["0", "0", "0"]);
+    assert_eq!(means(0, "difference"), ["0", "5", "5"]);
+    assert_eq!(means(0, "percent"), [Value::Null, Value::Null, Value::Null]);
+    // (200 + 105) / 5 = 61 and (15 - 10) / 5 = 1 against 40 and 8.
+    assert_eq!(means(1, "values"), ["61", "62", "1"]);
+    assert_eq!(means(1, "base"), ["40", "48", "8"]);
+    assert_eq!(means(1, "difference"), ["21", "14", "-7"]);
+    assert_eq!(means(1, "percent"), ["52.5", "29.166667", "-87.5"]);
+
+    // A run from before the charts has these values too, also for one site.
+    let mut one = request("item_supply_cost", "site", "", 1, 1);
+    one.base_policy = None;
+    one.filters.ids.insert(Dimension::Site, [west].into());
+    let answer = read(&pool, chart.run, &one).await?;
+    assert_eq!(answer["total"], 1);
+    assert_eq!(
+        answer["rows"][0]["values"],
+        json!({"item_supply_cost": {"mean": "19"}})
+    );
+
+    let trials = request("item_supply_cost,missed_lines", "policy", "mean", 1, 2);
+    assert_eq!(
+        faults(&pool, chart.run, &trials).await[0],
+        json!({"code": "not_comparable", "field": "difference", "metric": "item_supply_cost",
+               "message": "Cost of the supplied units has only a mean over all trials.",
+               "allowed": ["of_statistics"]})
+    );
+    let mut wrong = one;
+    wrong.by = words("trial,week");
+    wrong.statistics = Some(words("p90"));
+    let found = faults(&pool, chart.run, &wrong).await;
+    let codes = found.as_array().ok_or("faults")?.iter();
+    let codes: Vec<_> = codes.map(|fault| &fault["code"]).collect();
+    assert_eq!(
+        codes,
+        [
+            "statistic_of_one_trial",
+            "unsupported_dimension",
+            "unsupported_dimension"
+        ]
+    );
+    let list = json!(list_metrics(&pool, Some(chart.run)).await?);
+    let metrics = list["metrics"].as_array().ok_or("metrics")?;
+    for metric in metrics {
+        let key = metric["key"].as_str().ok_or("key")?;
+        let types = if key.starts_with("item_supply") {
+            assert_eq!(
+                (
+                    &metric["available"],
+                    &metric["statistics"],
+                    &metric["dimensions"]
+                ),
+                (
+                    &json!(true),
+                    &json!(["mean"]),
+                    &json!(["policy", "condition", "item", "site"])
+                )
+            );
+            json!(["of_statistics"])
+        } else {
+            json!(["by_trial", "of_statistics"])
+        };
+        assert_eq!(metric["differences"], types, "{key}");
+    }
     Ok(())
 }
 

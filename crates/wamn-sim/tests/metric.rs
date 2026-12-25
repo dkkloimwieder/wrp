@@ -74,7 +74,7 @@ fn every_key_of_the_registry_is_different_and_can_be_sent() {
             assert!(!text.contains("standard"), "{text}");
         }
     }
-    assert_eq!(METRICS.len(), 40);
+    assert_eq!(METRICS.len(), 43);
 }
 
 #[sqlx::test(migrations = "../../migrations")]

@@ -20,7 +20,7 @@ use super::compare::{Found, Part, Side, Values, blank, cell, cells, check_rows, 
 use super::{
     Better, DateBasis, DateFilter, DayColumn, DifferenceType, Dimension, DimensionType, JobCosts,
     LateClass, MAX_DIMENSIONS, Metric, MetricFilters, MetricStatistic, MetricUnit, Query, SortKey,
-    Source, TRIALS, Tally, conditions, named, statistic_names,
+    Source, SupplyCost, TRIALS, Tally, conditions, named, statistic_names,
 };
 use crate::store::{CaseNumbers as Case, read_trials};
 use crate::{Error, RunRecord, cases, error};
@@ -240,6 +240,8 @@ pub(super) struct Plan {
     pub(super) query: Query,
     /// Positions of the selected trials.
     trials: Vec<usize>,
+    /// Number of all trials of a case.
+    all_trials: usize,
     /// Selected policies with results, each in each selected condition.
     pub(super) cases: Vec<Case>,
     /// Bases of these cases that have no results.
@@ -326,11 +328,15 @@ pub(super) struct Table {
 }
 
 impl Table {
-    fn new(plan: &Arc<Plan>, metrics: Vec<&'static Metric>) -> Self {
+    fn new(plan: &Arc<Plan>, place: Place, metrics: Vec<&'static Metric>) -> Self {
         Self {
             plan: Arc::clone(plan),
             metrics,
-            trials: plan.trials.clone(),
+            trials: match place {
+                // The rows have only sums, so all trials together are like a single one.
+                Place::Supply => vec![0],
+                _ => plan.trials.clone(),
+            },
             groups: Vec::new(),
             cells: Vec::new(),
             side: None,
@@ -399,6 +405,7 @@ enum Place {
     Lines,
     Centers,
     Items,
+    Supply,
 }
 
 /// Chooses the table for a request with another dimension than those of `sim_result`
@@ -418,6 +425,7 @@ fn place(metric: &Metric, detailed: bool, by_site: bool) -> Place {
         Source::Lines(..) => Place::Lines,
         Source::Centers(..) => Place::Centers,
         Source::Items { .. } => Place::Items,
+        Source::Supply(_) => Place::Supply,
     }
 }
 
@@ -442,9 +450,9 @@ pub(super) async fn answer(
     let policies = run.policy_names().len();
     let conditions = conditions(&run.settings).len();
     let cases = (policies * conditions).max(1);
-    let trials = usize::try_from(run.trials_total).unwrap_or_default() / cases;
+    let all_trials = usize::try_from(run.trials_total).unwrap_or_default() / cases;
     let selected = query.filters.trial.as_ref();
-    let trials = (0..trials).filter(|trial| {
+    let trials = (0..all_trials).filter(|trial| {
         selected.is_none_or(|numbers| {
             u32::try_from(trial + 1).is_ok_and(|number| numbers.contains(&number))
         })
@@ -474,6 +482,7 @@ pub(super) async fn answer(
     let mut plan = Plan {
         query,
         trials,
+        all_trials,
         cases,
         without_results: BTreeSet::new(),
         failed: Vec::new(),
@@ -514,7 +523,7 @@ pub(super) async fn answer(
 
     let mut tables = Vec::with_capacity(places.len());
     for (place, metrics) in places {
-        let table = Table::new(&plan, metrics);
+        let table = Table::new(&plan, place, metrics);
         let table = if plan.query.base.is_some() {
             compared(db, run.id, place, table).await?
         } else {
@@ -577,7 +586,7 @@ async fn side(
     table: &Table,
     case: Case,
 ) -> Result<Side, Error> {
-    let mut empty = Table::new(&table.plan, table.metrics.clone());
+    let mut empty = Table::new(&table.plan, place, table.metrics.clone());
     empty.side = Some(Side::new());
     let filled = load(db, run, place, empty, case).await?;
     Ok(filled.side.unwrap_or_default())
@@ -620,6 +629,10 @@ async fn load(
             let rows = stock_rows(db, run, case, filters).await?;
             calculate(table, case, rows, add_stock).await
         }
+        Place::Supply => {
+            let rows = supply_rows(db, run, case, filters).await?;
+            calculate(table, case, rows, add_supply).await
+        }
     }
 }
 
@@ -657,7 +670,7 @@ async fn calculate<R: Send + 'static>(
     .await
 }
 
-// ---- The six sources ----
+// ---- The seven sources ----
 
 /// The selected trials of a case by their position. A case without results has none.
 type Results = BTreeMap<usize, TrialValues>;
@@ -693,7 +706,7 @@ fn add_trials(table: &mut Table, case: Case, trials: &Results) {
         let read = match metric.source {
             Source::Trial(read) | Source::Jobs(read, _) => Some(read),
             Source::Days(read, _) | Source::Lines(read, _) | Source::Centers(read, _) => read,
-            Source::Items { .. } => None,
+            Source::Items { .. } | Source::Supply(_) => None,
         };
         let Some(values) = trials.get(&trial) else {
             return Found::Missing;
@@ -1064,6 +1077,45 @@ fn add_stock(table: &mut Table, case: Case, rows: &[StockRow]) {
     }
 }
 
+#[derive(Debug, sqlx::FromRow)]
+struct SupplyRow {
+    item_id: Uuid,
+    site_location_id: Uuid,
+    estimated: Decimal,
+    difference: Decimal,
+}
+
+fn add_supply(table: &mut Table, case: Case, rows: &[SupplyRow]) {
+    let mut groups = BTreeMap::<Group, Option<SupplyCost>>::new();
+    for row in rows {
+        let group = table.plan.group(|dimension| match dimension {
+            Dimension::Policy => case.policy,
+            Dimension::Condition => case.condition,
+            Dimension::Item => table.plan.record(dimension, row.item_id),
+            Dimension::Site => table.plan.record(dimension, row.site_location_id),
+            _ => 0,
+        });
+        let sum = groups.entry(group).or_insert(Some(SupplyCost::default()));
+        *sum = sum.and_then(|sum| {
+            Some(SupplyCost {
+                estimated: sum.estimated.checked_add(row.estimated)?,
+                difference: sum.difference.checked_add(row.difference)?,
+            })
+        });
+    }
+    let trials = Decimal::from(table.plan.all_trials);
+    for (group, cost) in groups {
+        let value = |metric: &Metric, _: usize| {
+            let (Source::Supply(read), Some(cost)) = (metric.source, &cost) else {
+                return Found::Missing;
+            };
+            let mean = read(cost).and_then(|total| total.checked_div(trials));
+            mean.map(round_stored).into()
+        };
+        table.add(group, |_| true, value);
+    }
+}
+
 // ---- Reads of the rows ----
 
 fn dates(sql: &mut QueryBuilder<Postgres>, column: &str, filter: &DateFilter) {
@@ -1214,6 +1266,23 @@ async fn stock_rows(
         .await
 }
 
+async fn supply_rows(
+    db: &mut PgConnection,
+    run: Uuid,
+    case: Case,
+    filters: &MetricFilters,
+) -> sqlx::Result<Vec<SupplyRow>> {
+    // The difference of the parts repeats those of lower levels, so it is not in the sum.
+    let columns = "item_id, site_location_id, units * standard_cost AS estimated,
+                   cause_lot_size + cause_run_time + cause_material + cause_scrap + cause_source
+                       AS difference";
+    // No request has a date for this table.
+    select(columns, "sim_item_cost", "", run, Some(case), filters)
+        .build_query_as()
+        .fetch_all(db)
+        .await
+}
+
 /// Returns each number of the cases once, for a list in SQL.
 fn numbers(cases: &[Case], read: fn(&Case) -> u32) -> Vec<i64> {
     let numbers: BTreeSet<_> = cases.iter().map(read).map(i64::from).collect();
@@ -1257,6 +1326,7 @@ async fn present_ids(
         (Place::Sites, "sim_site_daily", "day"),
         (Place::Lines, "sim_line_result", "need_date"),
         (Place::Items, "sim_item_stock", "week"),
+        (Place::Supply, "sim_item_cost", ""),
     ] {
         if places.contains_key(&place) {
             let columns = format!("DISTINCT {column}");

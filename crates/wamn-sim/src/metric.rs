@@ -452,6 +452,15 @@ impl JobCosts {
     }
 }
 
+/// The supplied units of some items in all trials of a case.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SupplyCost {
+    /// The units at estimated cost.
+    estimated: Decimal,
+    /// The five differences that belong to the supply itself.
+    difference: Decimal,
+}
+
 /// Results of the sales lines of one group in one trial.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Tally {
@@ -483,6 +492,8 @@ enum Source {
     Centers(Option<OfTrial>, fn(&WorkCenterHours) -> Option<Decimal>),
     /// `sim_item_stock`, as units or as value.
     Items { value: bool },
+    /// `sim_item_cost`, which has only sums over all trials.
+    Supply(fn(&SupplyCost) -> Option<Decimal>),
 }
 
 /// One metric that a user can read.
@@ -557,6 +568,14 @@ const ITEMS: &[Dimension] = &[
     Dimension::Site,
 ];
 
+const SUPPLY: &[Dimension] = &[
+    Dimension::Policy,
+    Dimension::Condition,
+    Dimension::Item,
+    Dimension::Site,
+];
+
+const ONLY_MEAN: &[MetricStatistic] = &[MetricStatistic::Mean];
 const NO_SUM: &[MetricStatistic] = &[
     MetricStatistic::Mean,
     MetricStatistic::Min,
@@ -590,6 +609,7 @@ impl Metric {
             Source::Lines(..) => LINES,
             Source::Centers(..) => CENTERS,
             Source::Items { .. } => ITEMS,
+            Source::Supply(_) => SUPPLY,
         }
     }
 
@@ -626,7 +646,8 @@ impl Metric {
 
     /// Whether a group without any fact has zero and not an unknown value.
     fn is_sum(&self) -> bool {
-        self.unit == MetricUnit::Count || matches!(self.source, Source::Jobs(..))
+        self.unit == MetricUnit::Count
+            || matches!(self.source, Source::Jobs(..) | Source::Supply(_))
     }
 
     /// Returns the statistics over the trials. Only a number of lines has a sum.
@@ -634,7 +655,17 @@ impl Metric {
     pub fn statistics(&self) -> &'static [MetricStatistic] {
         match self.source {
             Source::Lines(..) if self.unit == MetricUnit::Count => &MetricStatistic::ALL,
+            Source::Supply(_) => ONLY_MEAN,
             _ => NO_SUM,
+        }
+    }
+
+    /// Returns the possible types of a difference to a base.
+    #[must_use]
+    pub fn differences(&self) -> &'static [DifferenceType] {
+        match self.source {
+            Source::Supply(_) => &[DifferenceType::OfStatistics],
+            _ => &DifferenceType::ALL,
         }
     }
 
@@ -646,14 +677,16 @@ impl Metric {
                 Some(DateBasis::CalendarDay)
             }
             Source::Lines(..) => Some(DateBasis::NeedDate),
-            Source::Trial(_) | Source::Centers(..) => None,
+            Source::Trial(_) | Source::Centers(..) | Source::Supply(_) => None,
         }
     }
 
     /// Returns the dimensions that a run with these tables can answer.
     fn recorded(&self, tables: Recorded) -> &'static [Dimension] {
         let (stored, total) = match self.source {
-            Source::Trial(_) | Source::Centers(..) => return self.dimensions(),
+            Source::Trial(_) | Source::Centers(..) | Source::Supply(_) => {
+                return self.dimensions();
+            }
             // A run records the sites only together with the days.
             Source::Days(..) if tables.days && !tables.sites => return DAYS,
             Source::Days(total, _) => (tables.days, total),
@@ -733,6 +766,18 @@ const fn job_cost(
     description: &'static str,
 ) -> Metric {
     let source = Source::Jobs(total, read);
+    metric(key, label, MetricUnit::Money, better, source, description)
+}
+
+// A cost of an item for the whole run.
+const fn supply(
+    key: &'static str,
+    label: &'static str,
+    better: Option<Better>,
+    read: fn(&SupplyCost) -> Option<Decimal>,
+    description: &'static str,
+) -> Metric {
+    let source = Source::Supply(read);
     metric(key, label, MetricUnit::Money, better, source, description)
 }
 
@@ -1083,6 +1128,27 @@ pub const METRICS: &[Metric] = &[
         Source::Items { value: true },
         "Average value of the usable units in all demand pools at estimated cost.",
     ),
+    supply(
+        "item_supply_standard_cost",
+        "Estimated cost of the supplied units",
+        None,
+        |c| Some(c.estimated),
+        "Units that were made, bought or received by transfer in the counted days, at estimated cost.",
+    ),
+    supply(
+        "item_supply_cost",
+        "Cost of the supplied units",
+        None,
+        |c| c.estimated.checked_add(c.difference),
+        "Cost of the units that were made, bought or received by transfer in the counted days, with parts at estimated cost.",
+    ),
+    supply(
+        "item_supply_cost_difference",
+        "Cost of the supplied units above the estimate",
+        LOWER,
+        |c| Some(c.difference),
+        "Cost of the supplied units minus their estimated cost. It is the sum of the five differences of lot size, run time, material, scrap and source.",
+    ),
 ];
 
 /// Returns the name and the settings of each condition of a run.
@@ -1179,6 +1245,8 @@ pub struct ListedMetric {
     pub single_value: Vec<&'static str>,
     /// Keys of the possible statistics.
     pub statistics: Vec<&'static str>,
+    /// Keys of the possible types of a difference to a base.
+    pub differences: Vec<&'static str>,
     /// Whether the run can answer the metric, or null without a run.
     pub available: Option<bool>,
     /// What the run did not store.
@@ -1255,6 +1323,7 @@ pub async fn list_metrics(pool: &PgPool, run: Option<Uuid>) -> Result<MetricList
             required: keys(&metric.required(several)),
             single_value: keys(metric.single_value()),
             statistics: metric.statistics().iter().map(|row| row.key()).collect(),
+            differences: metric.differences().iter().map(|row| row.key()).collect(),
             available: state.map(|_| !dimensions.is_empty()),
             reason,
         }
@@ -1425,13 +1494,15 @@ pub enum MetricFaultCode {
     UnknownBase,
     /// The request cannot have this type of difference.
     UnsupportedDifference,
+    /// The values of the two sides do not allow this type of difference.
+    NotComparable,
     /// The answer has too many rows.
     TooManyRows,
 }
 
 impl MetricFaultCode {
     /// All codes.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::MissingParameter,
         Self::UnknownMetric,
         Self::UnknownDimension,
@@ -1447,6 +1518,7 @@ impl MetricFaultCode {
         Self::MissingBase,
         Self::UnknownBase,
         Self::UnsupportedDifference,
+        Self::NotComparable,
         Self::TooManyRows,
     ];
 }
@@ -1707,7 +1779,7 @@ fn check(
         }
     }
 
-    let base = check_base(request, sizes, single, &mut faults);
+    let base = check_base(request, sizes, &metrics, single, &mut faults);
     let statistics = (!single).then_some(statistics);
     let mut possible = BTreeMap::new();
     for (place, dimension) in by.iter().enumerate() {
@@ -1765,6 +1837,7 @@ fn check(
 fn check_base(
     request: &MetricRequest,
     sizes: Sizes,
+    metrics: &[&Metric],
     single: bool,
     faults: &mut Faults,
 ) -> Option<Base> {
@@ -1802,6 +1875,18 @@ fn check_base(
             "Rows by trial have single values. Use by_trial, or remove trial from by.".into(),
             Some(vec![DifferenceType::ByTrial.key()]),
         );
+    }
+    for metric in metrics {
+        if !metric.differences().contains(&difference) {
+            let possible = metric.differences().iter().map(|row| row.key());
+            faults.add(
+                MetricFaultCode::NotComparable,
+                "difference",
+                Some(metric),
+                format!("{} has only a mean over all trials.", metric.label),
+                Some(possible.collect()),
+            );
+        }
     }
     Some(Base {
         policy: request.base_policy,

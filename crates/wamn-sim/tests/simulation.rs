@@ -198,6 +198,37 @@ async fn charts_agree(pool: &PgPool, run: Uuid) -> TestResult {
     Ok(())
 }
 
+/// Compares the cost differences of all items with those of the jobs and the received goods.
+async fn costs_of_items_agree(pool: &PgPool, run: Uuid) -> TestResult {
+    let metrics = [
+        "item_supply_cost_difference",
+        "job_cost_difference",
+        "cause_source_received",
+    ];
+    let request = MetricRequest {
+        metrics: metrics.map(str::to_owned).into(),
+        by: vec!["policy".into()],
+        limit: 100,
+        ..MetricRequest::default()
+    };
+    let rows = read_metrics(pool, run, &request).await?.rows;
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        let [items, jobs, received] = metrics.map(|metric| match row.values[metric]["mean"] {
+            Cell::Value(value) => value.unwrap_or_default(),
+            Cell::Count(count) => count,
+        });
+        assert!(!items.is_zero());
+        // Each of a few dozen rounded values can differ in the last place.
+        let limit = decimal("0.0001");
+        assert!(
+            (items - jobs - received).abs() <= limit,
+            "{items} {jobs} {received}"
+        );
+    }
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_charts_of_a_real_run_agree_with_its_report(pool: PgPool) -> TestResult {
     let f = Factory::new(&pool, "UTC").await?;
@@ -216,6 +247,8 @@ async fn the_charts_of_a_real_run_agree_with_its_report(pool: PgPool) -> TestRes
     settings.max_extra_days = 40;
     let (extra, _) = simulate(&pool, settings).await?;
     charts_agree(&pool, extra).await?;
+    costs_of_items_agree(&pool, run).await?;
+    costs_of_items_agree(&pool, extra).await?;
     let late: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM sim_line_result, unnest(days_late) d
          WHERE sim_run_id = $1 AND need_date + d >= date '2026-01-20'",
