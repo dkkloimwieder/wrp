@@ -88,21 +88,21 @@ pub fn unique_name(name: String, names: &mut BTreeSet<String>) -> String {
 fn describe(event: EventKey, variants: &EventVariants, number: u32) -> String {
     let choice = EventChoice([(event, number)].into());
     let events = variants.choose(&choice);
-    let change = |range: Range| span(range, signed, " %");
+    let change = |range: Range| span(range, signed, |_| " %");
     let late = |variant: LateVariant| {
-        let days = span(variant.days, plain, " days");
+        let days = span(variant.days, plain, days);
         format!("{} %, {days}", plain(variant.percent))
     };
     let stops = |variant: StopVariant| {
-        let (mean, repair) = (plain(variant.mean_open_hours), variant.repair_hours);
-        let repair = span(repair, plain, " hours");
-        format!("every {mean} open hours, repair {repair}")
+        let mean = variant.mean_open_hours;
+        let repair = span(variant.repair_hours, plain, hours);
+        format!("every {} open{}, repair {repair}", plain(mean), hours(mean))
     };
     let text = match event {
         EventKey::SetupTimePct => events.setup_time_pct.map(change),
         EventKey::RunTimePct => events.run_time_pct.map(change),
         EventKey::PartUsePct => events.part_use_pct.map(change),
-        EventKey::AssemblyScrapPct => events.assembly_scrap_pct.map(|r| span(r, plain, " %")),
+        EventKey::AssemblyScrapPct => events.assembly_scrap_pct.map(|r| span(r, plain, |_| " %")),
         EventKey::LatePurchases => events.late_purchases.map(late),
         EventKey::LateTransfers => events.late_transfers.map(late),
         EventKey::StationStops => events.station_stops.map(stops),
@@ -111,7 +111,9 @@ fn describe(event: EventKey, variants: &EventVariants, number: u32) -> String {
     format!("{label}: {}", text.unwrap_or_default())
 }
 
-fn span(range: Range, number: fn(Decimal) -> String, unit: &str) -> String {
+// The unit follows the high value.
+fn span(range: Range, number: fn(Decimal) -> String, unit: fn(Decimal) -> &'static str) -> String {
+    let unit = unit(range.high);
     if range.is_fixed() {
         return format!("{}{unit}", number(range.low));
     }
@@ -122,6 +124,22 @@ fn span(range: Range, number: fn(Decimal) -> String, unit: &str) -> String {
     };
     let (low, high) = (number(range.low), number(range.high));
     format!("{low} to {high}{unit}{distribution}")
+}
+
+fn days(number: Decimal) -> &'static str {
+    if number == Decimal::ONE {
+        " day"
+    } else {
+        " days"
+    }
+}
+
+fn hours(number: Decimal) -> &'static str {
+    if number == Decimal::ONE {
+        " hour"
+    } else {
+        " hours"
+    }
 }
 
 fn plain(number: Decimal) -> String {

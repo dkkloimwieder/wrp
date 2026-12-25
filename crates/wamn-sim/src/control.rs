@@ -94,6 +94,8 @@ pub struct Counters {
     pub replans: u32,
     /// The part of `replans` that nobody calculated. The speed of the run leaves it out.
     pub skipped_replans: u32,
+    /// Replans that the open trials probably still make. Absent if nobody knows it.
+    pub open_replans: Option<u32>,
 }
 
 impl RunHandle {
@@ -116,14 +118,15 @@ impl RunHandle {
         let update = sqlx::query_scalar(
             "UPDATE sim_run SET trials_done = least($2, trials_total),
                     replans_done = least($3, replans_total), seconds_per_replan = $4,
-                    heartbeat_at = now()
+                    open_replans = $5, heartbeat_at = now()
              WHERE id = $1 AND status = 'running'
              RETURNING cancel_requested_at IS NOT NULL",
         )
         .bind(self.run_id)
         .bind(i64::from(done.trials))
         .bind(i64::from(done.replans))
-        .bind(seconds);
+        .bind(seconds)
+        .bind(done.open_replans.map(i64::from));
         self.update(update).await
     }
 
@@ -243,7 +246,7 @@ impl RunHandle {
         };
         sqlx::query(
             "UPDATE sim_run SET status = $4, error_message = $5, completed_at = now(),
-                    heartbeat_at = now(), seconds_per_replan = $6,
+                    heartbeat_at = now(), seconds_per_replan = $6, open_replans = NULL,
                     trials_done = least($2, trials_total),
                     replans_done = least($3, replans_total)
              WHERE id = $1 RETURNING id",
@@ -433,7 +436,7 @@ async fn try_lock(session: &mut PgConnection) -> Result<bool, Error> {
 async fn mark_lost_runs(db: &mut PgConnection) -> Result<Vec<(Uuid, RunStatus)>, Error> {
     let lost = sqlx::query_as(
         "UPDATE sim_run SET completed_at = now(),
-                seconds_per_replan = NULL,
+                seconds_per_replan = NULL, open_replans = NULL,
                 status = CASE WHEN cancel_requested_at IS NULL THEN 'failed' ELSE 'canceled' END,
                 error_message = CASE WHEN cancel_requested_at IS NULL
                                      THEN 'The simulation lost its database session' END

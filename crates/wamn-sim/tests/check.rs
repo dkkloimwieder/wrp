@@ -190,6 +190,29 @@ async fn faults_are_in_the_answer_and_no_data_is_read(pool: PgPool) -> TestResul
     );
     assert_eq!((answer.cases, answer.estimate), (None, None));
 
+    // The omitted warm-up can make the run too long. The answer then has no entries too.
+    let mut settings = document(3_600);
+    settings["vary"] = json!([vary("max_days_early", json!([14, 0]))]);
+    let mut answers = Vec::new();
+    for warm_up in [json!(100), json!(null)] {
+        settings["warm_up_days"] = warm_up;
+        let mut answer = check_settings(&pool, &settings).await?;
+        assert_eq!(
+            errors(&answer),
+            ["invalid_setting days must be at most 3650 together with warm_up_days"]
+        );
+        assert_eq!((answer.policies.len(), answer.conditions.len()), (0, 0));
+        assert_eq!(
+            (answer.trials, answer.replans, answer.left_out),
+            (None, None, 0)
+        );
+        assert_eq!(answer.days, Some(3_600));
+        // The user knows only the value that he wrote.
+        answer.warm_up_days = None;
+        answers.push(answer);
+    }
+    assert_eq!(answers[0], answers[1]);
+
     // These faults appear only after the system settings and the values of vary.
     let mut settings = document(4);
     settings["policies"][0]["display_horizon_days"] = json!(180);

@@ -175,7 +175,6 @@ pub async fn check_settings(pool: &PgPool, document: &Value) -> Result<CheckAnsw
             return Ok(answer);
         }
     };
-    answer.describe(&prepared.settings)?;
     let run = &prepared.settings.run;
     let problems = problems::counted(&mut tx, run.start_date, &prepared.settings.timezone).await?;
     answer.errors = problems.iter().map(|problem| json!(problem)).collect();
@@ -185,6 +184,8 @@ pub async fn check_settings(pool: &PgPool, document: &Value) -> Result<CheckAnsw
     }
     tx.commit().await?;
     let settings = prepared.settings;
+    // Not before the warm-up, because an answer with a wrong setting has no entries.
+    answer.describe(&settings)?;
     let replans = settings.run.counted_replans();
     answer.warm_up_days = Some(settings.run.warm_up_days);
     answer.replans = replans.and_then(|count| u32::try_from(count).ok());

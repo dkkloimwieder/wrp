@@ -28817,7 +28817,7 @@
                             "type": "array"
                           },
                           "remaining_seconds": {
-                            "description": "Estimated rest of the calculation. Null if the run is not running or was canceled, until as many trials ended as the run has threads (or all trials, if it has fewer), and without a sign of life in the last minute. It uses only the plans that the run really made, and expects that the open trials leave out as many extra days as the ended ones.",
+                            "description": "Estimated rest of the calculation. Null if the run is not running or was canceled, until as many trials ended as the run has threads (or all trials, if it has fewer), and without a sign of life in the last minute. Each open trial counts with the plans of its own policy until the last counted day, and with the average extra days of the ended trials of the same policy and condition. The value is never 0 while a trial is open.",
                             "minimum": 0,
                             "type": [
                               "integer",
@@ -33301,7 +33301,7 @@
                       "type": "array"
                     },
                     "remaining_seconds": {
-                      "description": "Estimated rest of the calculation. Null if the run is not running or was canceled, until as many trials ended as the run has threads (or all trials, if it has fewer), and without a sign of life in the last minute. It uses only the plans that the run really made, and expects that the open trials leave out as many extra days as the ended ones.",
+                      "description": "Estimated rest of the calculation. Null if the run is not running or was canceled, until as many trials ended as the run has threads (or all trials, if it has fewer), and without a sign of life in the last minute. Each open trial counts with the plans of its own policy until the last counted day, and with the average extra days of the ended trials of the same policy and condition. The value is never 0 while a trial is open.",
                       "minimum": 0,
                       "type": [
                         "integer",

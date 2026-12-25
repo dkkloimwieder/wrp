@@ -17,6 +17,7 @@ mod message;
 pub mod metric;
 mod problems;
 mod record;
+mod remaining;
 mod run;
 mod setting_list;
 mod settings;

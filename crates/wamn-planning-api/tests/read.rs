@@ -58,7 +58,7 @@ async fn all_tables_and_values(pool: PgPool) -> Result {
            -- tests/simulation.rs covers these tables. No whole read returns them.
            AND tablename NOT IN ('sim_run', 'sim_result', 'sim_item_cost',
                                  'sim_daily', 'sim_site_daily', 'sim_line_result',
-                                 'sim_item_stock')
+                                 'sim_item_stock', 'sim_case')
          ORDER BY tablename COLLATE \"C\"",
     )
     .fetch_all(&pool)

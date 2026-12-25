@@ -6,15 +6,17 @@ use std::future::{Future, poll_fn};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
 use sim_core::result::SimulationResult;
+use sim_core::settings::RunSettings;
 use tokio::sync::RwLock;
 use tokio::task::spawn_blocking;
 use tokio::time::sleep;
 
+use crate::remaining::Remaining;
 use crate::{Counters, Error, RunHandle, StartFacts, error};
 
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
@@ -28,6 +30,8 @@ pub struct Progress {
     stopped: AtomicBool,
     // Replans of one trial of each policy that the start data does not allow.
     impossible: OnceLock<Vec<u64>>,
+    // Absent until the start data is complete.
+    remaining: Mutex<Option<Remaining>>,
     // Each step of the start data holds it for reading.
     steps: Arc<RwLock<()>>,
 }
@@ -38,10 +42,25 @@ impl Progress {
         self.replans.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Sets the number of replans of each policy that no trial can make.
-    pub(crate) fn set_impossible(&self, replans: Vec<u64>) {
+    /// Sets the settings of the calculation, and the number of replans of each policy that
+    /// no trial can make.
+    pub(crate) fn set_extent(&self, settings: &RunSettings, impossible: Vec<u64>) {
         // The start data comes once in a run.
-        self.impossible.get_or_init(|| replans);
+        self.impossible.get_or_init(|| impossible);
+        *self.remaining() = Some(Remaining::new(settings));
+    }
+
+    // A panic of a thread ends the run, so nobody reads a wrong number.
+    fn remaining(&self) -> MutexGuard<'_, Option<Remaining>> {
+        let remaining = self.remaining.lock();
+        remaining.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Changes the number of replans that the run still makes.
+    pub(crate) fn update_remaining(&self, change: impl FnOnce(&mut Remaining)) {
+        if let Some(remaining) = &mut *self.remaining() {
+            change(remaining);
+        }
     }
 
     /// Returns the replans that no trial of a policy can make.
@@ -112,7 +131,11 @@ impl Progress {
     /// Returns the present numbers.
     #[must_use]
     pub fn counters(&self) -> Counters {
+        // This comes first and a thread counts its trial first. So 0 open replans mean
+        // that all trials are in the other counter.
+        let open = self.remaining().as_ref().map(Remaining::replans);
         Counters {
+            open_replans: open.map(|open| u32::try_from(open).unwrap_or(u32::MAX)),
             trials: self.trials.load(Ordering::Relaxed),
             replans: self.replans.load(Ordering::Relaxed),
             skipped_replans: self.skipped.load(Ordering::Relaxed),

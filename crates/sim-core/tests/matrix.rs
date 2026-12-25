@@ -137,14 +137,30 @@ fn a_name_has_the_values_of_each_event() {
         ["Scrap of assemblies: 0 to 8 %", "Scrap of assemblies: 3 %"]
     );
     let variants = EventVariants {
-        station_stops: vec![stop(2_000, even(range(1, 8))), stop(1_005, range(2, 2))],
+        station_stops: vec![
+            stop(2_000, even(range(1, 8))),
+            stop(1_005, range(2, 2)),
+            stop(10, range(0, 1)),
+        ],
         ..EventVariants::default()
     };
     assert_eq!(
         names(&matrix(&stored(), &variants)),
         [
             "Station stops: every 200 open hours, repair 1 to 8 hours, even",
-            "Station stops: every 100.5 open hours, repair 2 hours"
+            "Station stops: every 100.5 open hours, repair 2 hours",
+            "Station stops: every 1 open hour, repair 0 to 1 hour"
+        ]
+    );
+    let variants = EventVariants {
+        late_purchases: vec![late(10, range(1, 1)), late(10, even(range(0, 1)))],
+        ..EventVariants::default()
+    };
+    assert_eq!(
+        names(&matrix(&stored(), &variants)),
+        [
+            "Late purchases: 10 %, 1 day",
+            "Late purchases: 10 %, 0 to 1 day, even"
         ]
     );
 }

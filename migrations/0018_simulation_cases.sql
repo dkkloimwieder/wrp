@@ -6,6 +6,9 @@ ALTER TABLE sim_run
     -- A run in progress has its speed until now. NULL for a failed or canceled run.
     -- The threads are in the settings.
     ADD COLUMN seconds_per_replan numeric CHECK (seconds_per_replan > 0),
+    -- Replans that the open trials of a run in progress probably still make. Each open
+    -- trial counts with at least one. NULL before the calculation and after the run.
+    ADD COLUMN open_replans integer CHECK (open_replans >= 0),
     -- One checksum for each part of the data: catalog, stock, purchases and sales.
     -- Two runs with equal checksums started with the same data. NULL for an old run.
     ADD COLUMN start_data jsonb CHECK (jsonb_typeof(start_data) = 'object');

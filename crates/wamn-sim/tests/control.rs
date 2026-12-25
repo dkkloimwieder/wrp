@@ -20,6 +20,7 @@ const NONE: Counters = Counters {
     trials: 0,
     replans: 0,
     skipped_replans: 0,
+    open_replans: None,
 };
 
 async fn started() -> Result<((), Vec<String>), String> {
@@ -57,6 +58,7 @@ async fn the_next_start_marks_a_stopped_run_as_failed(pool: PgPool) -> TestResul
         trials: 1,
         replans: 12,
         skipped_replans: 0,
+        open_replans: None,
     };
     first.save_progress(counters).await?;
     let id = first.run_id();

@@ -131,7 +131,7 @@ pub(crate) async fn start_data_of_run(
         let possible = data.settings.plans(policy);
         settings.run.plans(policy).saturating_sub(possible)
     });
-    progress.set_impossible(impossible.collect());
+    progress.set_extent(&data.settings, impossible.collect());
     Ok((data, checksums))
 }
 

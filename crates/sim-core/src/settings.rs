@@ -598,12 +598,17 @@ impl RunSettings {
         plans_in(self.most_days(), policy)
     }
 
+    /// Returns the number of plans that a policy makes in one trial until the last counted day.
+    pub fn counted_plans(&self, policy: &Policy) -> u64 {
+        plans_in(self.simulated_days(), policy)
+    }
+
     /// Returns the replans of all cases and trials until the last counted day.
     ///
     /// Every completed run makes them, so an estimate of its time counts them. The extra
     /// days are not in it, because nobody knows how many a trial needs.
     pub fn counted_replans(&self) -> Option<u64> {
-        self.sum_of(|policy| plans_in(self.simulated_days(), policy))
+        self.sum_of(|policy| self.counted_plans(policy))
     }
 
     /// Returns the replans of all cases and trials if each trial uses all extra days.

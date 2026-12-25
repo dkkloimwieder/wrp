@@ -29,6 +29,7 @@ pub(crate) const READ_ONLY: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ 
 const RUN_COLUMNS: &str = "id, engine_version, settings::text AS settings, status, trials_total,
     trials_done, replans_total, replans_done, started_at, heartbeat_at, completed_at, error_message,
     cancel_requested_at, warnings::text AS warnings, calculation_started_at, seconds_per_replan,
+    open_replans,
     start_data::text AS start_data,
     (SELECT count(*)::integer FROM sim_case
      WHERE sim_run_id = sim_run.id AND sim_case.status = 'failed') AS failed_cases";
@@ -106,6 +107,8 @@ pub struct RunRecord {
     ///
     /// A run in progress has its speed until now. A failed or canceled run has none.
     pub seconds_per_replan: Option<Decimal>,
+    /// Replans that the open trials of a run in progress probably still make.
+    pub open_replans: Option<u32>,
     /// Checksums of the start data by part. Absent for an old run.
     pub start_data: Option<Value>,
     /// Number of failed cases of a completed run.
@@ -422,6 +425,11 @@ fn run_record(row: &PgRow) -> sqlx::Result<RunRecord> {
         warnings: warnings.map_err(decode)?,
         calculation_started_at: row.try_get("calculation_started_at")?,
         seconds_per_replan: row.try_get("seconds_per_replan")?,
+        open_replans: row
+            .try_get::<Option<i32>, _>("open_replans")?
+            .map(u32::try_from)
+            .transpose()
+            .map_err(decode)?,
         start_data: start_data.map_err(decode)?,
         failed_cases: count(row, "failed_cases")?,
     })

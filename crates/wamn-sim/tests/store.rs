@@ -18,6 +18,7 @@ const DONE: Counters = Counters {
     trials: 4,
     replans: 40,
     skipped_replans: 0,
+    open_replans: None,
 };
 
 #[sqlx::test(migrations = "../../migrations")]

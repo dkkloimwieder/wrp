@@ -418,6 +418,41 @@ async fn impossible_plans_count_at_the_end_of_each_trial(pool: PgPool) -> TestRe
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn a_run_in_progress_knows_its_open_plans(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    let mut settings = short();
+    // The run is long enough for a heartbeat, and a cancel ends it.
+    settings.trials = 1_000;
+    settings.threads = Some(1);
+    let run = start_run(&pool, settings.into()).await?;
+    let id = run.run_id();
+    let work = tokio::spawn(run.complete(|_| {}));
+    let (record, open) = loop {
+        let record = read_record(&pool, id).await?;
+        assert_eq!(record.status, RunStatus::Running);
+        if let Some(open) = record.open_replans {
+            break (record, open);
+        }
+        sleep(Duration::from_millis(50)).await;
+    };
+    assert!(
+        open >= record.trials_total - record.trials_done,
+        "{record:?}"
+    );
+    // The second policy needs much fewer plans than the extra days allow.
+    assert!(
+        open < record.replans_total - record.replans_done,
+        "{record:?}"
+    );
+    cancel_run(&pool, id).await?;
+    let error = work.await?.err().ok_or("canceled")?;
+    assert!(error.is_run_canceled(), "{error}");
+    assert_eq!(read_record(&pool, id).await?.open_replans, None);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn a_warning_names_only_the_days_that_were_read(pool: PgPool) -> TestResult {
     let f = Factory::new(&pool, "UTC").await?;
     f.demand().await?;

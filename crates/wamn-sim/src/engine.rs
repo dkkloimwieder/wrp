@@ -41,9 +41,10 @@ impl RunWatch for Progress {
         Progress::is_stopped(self)
     }
 
-    fn stage(&self, _: TrialId, _: NaiveDate, stage: Stage<'_>) {
+    fn stage(&self, trial: TrialId, _: NaiveDate, stage: Stage<'_>) {
         if matches!(stage, Stage::Factory(_)) {
             self.add_replan();
+            self.update_remaining(|remaining| remaining.plan(trial));
         }
     }
 
@@ -52,12 +53,14 @@ impl RunWatch for Progress {
         self.skip_replans(plans.saturating_add(self.impossible(trial.case.policy)));
     }
 
-    fn trial_done(&self, _: TrialId) {
+    fn trial_done(&self, trial: TrialId) {
         self.add_trial();
+        self.update_remaining(|remaining| remaining.complete(trial));
     }
 
     fn trial_skipped(&self, trial: TrialId, plans: u64) {
         self.skip_replans(plans.saturating_add(self.impossible(trial.case.policy)));
         self.add_trial();
+        self.update_remaining(|remaining| remaining.skip(trial));
     }
 }
