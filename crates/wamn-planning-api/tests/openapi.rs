@@ -815,6 +815,19 @@ async fn simulation_answers_match_the_document(pool: PgPool) -> fake::TestResult
         ),
         ("metric=load_pct&by=policy,trial,work_center", 200),
         (
+            "metric=stock_value,load_pct,average_days_late&by=policy,work_center&base_policy=1",
+            422,
+        ),
+        (
+            "metric=stock_value,average_days_late&by=policy&base_policy=1&stat=mean,count",
+            200,
+        ),
+        (
+            "metric=missed_lines&by=trial&policy=1&base_condition=1&sort=-percent.missed_lines.value",
+            200,
+        ),
+        ("metric=missed_lines&by=policy&base_policy=0", 400),
+        (
             "metric=stock_value&by=day&policy=1&trial=1&day_to=2026-01-06",
             422,
         ),

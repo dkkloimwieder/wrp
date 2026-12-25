@@ -5,6 +5,7 @@
 //! calculates one value for each trial and then the statistics over the
 //! trials. So it never calculates a statistic from another statistic.
 
+mod compare;
 mod read;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,8 +19,11 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 pub use read::{
-    AnswerDimension, AnswerMetric, Cell, FailedCase, KeyValue, Member, MetricAnswer, MetricRow,
+    AnswerBase, AnswerDimension, AnswerMetric, CaseSide, Cell, FailedCase, KeyValue, Member,
+    MetricAnswer, MetricRow, MetricValues, NumberLabel, RowComparison,
 };
+
+use compare::Part;
 
 use crate::store::{READ_ONLY, record as read_record};
 use crate::{Error, RunStatus, record};
@@ -341,10 +345,64 @@ pub enum MetricUnit {
     Hours,
     /// Percent, where 100 is the whole.
     Percent,
+    /// The difference of two percent values. No metric has it.
+    PercentPoints,
     /// A number of records.
     Count,
     /// The base unit of the item.
     ItemUnit,
+}
+
+impl MetricUnit {
+    /// Returns the unit of the difference of two values.
+    #[must_use]
+    pub const fn of_difference(self) -> Self {
+        match self {
+            // From 80 to 90 percent are 10 points and not 10 percent.
+            Self::Percent => Self::PercentPoints,
+            other => other,
+        }
+    }
+}
+
+/// How a request compares a row with its base.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DifferenceType {
+    /// First the difference of each trial, then the statistics of these differences.
+    #[default]
+    ByTrial,
+    /// First the statistics of both sides, then their difference.
+    OfStatistics,
+}
+
+impl DifferenceType {
+    /// Both types in the order of the list.
+    pub const ALL: [Self; 2] = [Self::ByTrial, Self::OfStatistics];
+
+    /// Returns the key in requests and answers.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::ByTrial => "by_trial",
+            Self::OfStatistics => "of_statistics",
+        }
+    }
+
+    /// Returns the text for a user.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ByTrial => "Difference in each trial",
+            Self::OfStatistics => "Difference of the two values",
+        }
+    }
+
+    /// Reads a type from its key.
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|row| row.key() == key)
+    }
 }
 
 /// The direction in which a metric is better.
@@ -1090,6 +1148,8 @@ pub struct MetricList {
     pub dimensions: Vec<ListedDimension>,
     /// All statistics.
     pub statistics: Vec<Label>,
+    /// All types of a difference to a base.
+    pub differences: Vec<Label>,
     /// Most metrics of one request.
     pub max_metrics: usize,
     /// Most dimensions of one request.
@@ -1209,10 +1269,15 @@ pub async fn list_metrics(pool: &PgPool, run: Option<Uuid>) -> Result<MetricList
         key: row.key(),
         label: row.label(),
     });
+    let differences = DifferenceType::ALL.map(|row| Label {
+        key: row.key(),
+        label: row.label(),
+    });
     Ok(MetricList {
         metrics: metrics.collect(),
         dimensions: dimensions.into(),
         statistics: statistics.into(),
+        differences: differences.into(),
         max_metrics: MAX_METRICS,
         max_dimensions: MAX_DIMENSIONS,
     })
@@ -1235,6 +1300,12 @@ pub struct MetricRequest {
     pub statistics: Option<Vec<String>>,
     /// The values of the dimensions to read.
     pub filters: MetricFilters,
+    /// Number of the policy that is the base of all rows.
+    pub base_policy: Option<u32>,
+    /// Number of the condition that is the base of all rows.
+    pub base_condition: Option<u32>,
+    /// How to compare. Absent means in each trial.
+    pub difference: Option<DifferenceType>,
     /// Sort keys. A key with `-` in front sorts from high to low.
     pub sort: Vec<String>,
     /// Most rows of the answer.
@@ -1348,11 +1419,19 @@ pub enum MetricFaultCode {
     UnsupportedSort,
     /// The run did not store the values that the request needs.
     NotRecorded,
+    /// A difference needs a base.
+    MissingBase,
+    /// The run does not have the base.
+    UnknownBase,
+    /// The request cannot have this type of difference.
+    UnsupportedDifference,
+    /// The answer has too many rows.
+    TooManyRows,
 }
 
 impl MetricFaultCode {
     /// All codes.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 16] = [
         Self::MissingParameter,
         Self::UnknownMetric,
         Self::UnknownDimension,
@@ -1365,6 +1444,10 @@ impl MetricFaultCode {
         Self::StatisticOfOneTrial,
         Self::UnsupportedSort,
         Self::NotRecorded,
+        Self::MissingBase,
+        Self::UnknownBase,
+        Self::UnsupportedDifference,
+        Self::TooManyRows,
     ];
 }
 
@@ -1373,8 +1456,23 @@ impl MetricFaultCode {
 enum SortKey {
     /// Position of the dimension in the request.
     Dimension(usize),
-    /// Position of the metric and of the statistic in the request.
-    Value(usize, usize),
+    /// Position of the metric and of the statistic in the request, and the part of the row.
+    Value(usize, usize, Part),
+}
+
+/// The base of a request. A missing number is the one of the row.
+#[derive(Debug, Clone, Copy)]
+struct Base {
+    policy: Option<u32>,
+    condition: Option<u32>,
+    difference: DifferenceType,
+}
+
+/// Numbers of policies and conditions of a run.
+#[derive(Debug, Clone, Copy)]
+struct Sizes {
+    policies: usize,
+    conditions: usize,
 }
 
 /// A possible request.
@@ -1385,10 +1483,25 @@ struct Query {
     /// Absent if each row has the values of a single trial.
     statistics: Option<Vec<MetricStatistic>>,
     filters: MetricFilters,
+    base: Option<Base>,
     /// Whether the sort goes from high to low.
     sort: Vec<(SortKey, bool)>,
     limit: usize,
     offset: usize,
+}
+
+impl Query {
+    /// Whether a part of a row has the number of trials.
+    fn has_count(&self, part: Part) -> bool {
+        match part {
+            Part::Shown | Part::Base => true,
+            Part::Difference => {
+                let base = self.base.as_ref();
+                base.is_some_and(|base| base.difference == DifferenceType::ByTrial)
+            }
+            Part::Percent => false,
+        }
+    }
 }
 
 struct Faults(Vec<MetricFault>);
@@ -1413,6 +1526,11 @@ impl Faults {
         if !self.0.contains(&fault) {
             self.0.push(fault);
         }
+    }
+
+    fn missing_base(&mut self, field: &str) {
+        let message = "Select a base with base_policy or base_condition.".to_owned();
+        self.add(MetricFaultCode::MissingBase, field, None, message, None);
     }
 
     /// Reads a list of keys. An unknown or repeated key is a fault.
@@ -1458,11 +1576,16 @@ fn list(keys: &[&str]) -> String {
     keys.join(", ")
 }
 
+/// Whether a sort key names a part of a row that only a base gives.
+fn is_difference(key: &str) -> bool {
+    key.starts_with("difference.") || key.starts_with("percent.")
+}
+
 /// Checks a request against the registry, the tables and the conditions of the run.
 fn check(
     request: &MetricRequest,
     tables: Recorded,
-    several_conditions: bool,
+    sizes: Sizes,
 ) -> Result<Query, Vec<MetricFault>> {
     let mut faults = Faults(Vec::new());
     let all_metrics: Vec<_> = METRICS.iter().map(|metric| metric.key).collect();
@@ -1553,7 +1676,7 @@ fn check(
                 faults.add(code, field, Some(metric), message, Some(allowed));
             }
         }
-        let required = metric.required(several_conditions);
+        let required = metric.required(sizes.conditions > 1);
         for dimension in required.iter().chain(metric.single_value()) {
             let mut filter = filters.iter().filter(|(_, row, _)| row == dimension);
             let possible = match filter.next() {
@@ -1584,6 +1707,7 @@ fn check(
         }
     }
 
+    let base = check_base(request, sizes, single, &mut faults);
     let statistics = (!single).then_some(statistics);
     let mut possible = BTreeMap::new();
     for (place, dimension) in by.iter().enumerate() {
@@ -1592,7 +1716,15 @@ fn check(
     for (place, metric) in metrics.iter().enumerate() {
         for (number, name) in statistic_names(statistics.as_deref()).iter().enumerate() {
             let key = format!("{}.{name}", metric.key);
-            possible.insert(key, SortKey::Value(place, number));
+            for (prefix, part) in [("difference", Part::Difference), ("percent", Part::Percent)] {
+                let counted = *name == MetricStatistic::Count.key();
+                let of_trials = base.is_some_and(|base| base.difference == DifferenceType::ByTrial);
+                if base.is_some() && (!counted || (part == Part::Difference && of_trials)) {
+                    let key = format!("{prefix}.{key}");
+                    possible.insert(key, SortKey::Value(place, number, part));
+                }
+            }
+            possible.insert(key, SortKey::Value(place, number, Part::Shown));
         }
     }
     let mut sort = Vec::with_capacity(request.sort.len());
@@ -1603,6 +1735,9 @@ fn check(
         };
         match possible.get(key) {
             Some(found) => sort.push((*found, descending)),
+            None if base.is_none() && is_difference(key) => {
+                faults.missing_base("sort");
+            }
             None => {
                 let allowed: Vec<_> = possible.keys().map(String::as_str).collect();
                 let message = format!("The answer has no {key} to sort by.");
@@ -1619,9 +1754,59 @@ fn check(
         by,
         statistics,
         filters: request.filters.clone(),
+        base,
         sort,
         limit: usize::try_from(request.limit).unwrap_or(usize::MAX),
         offset: usize::try_from(request.offset).unwrap_or(usize::MAX),
+    })
+}
+
+/// Checks the base of a request, or returns nothing if it has none.
+fn check_base(
+    request: &MetricRequest,
+    sizes: Sizes,
+    single: bool,
+    faults: &mut Faults,
+) -> Option<Base> {
+    for (field, noun, number, most) in [
+        ("base_policy", "policy", request.base_policy, sizes.policies),
+        (
+            "base_condition",
+            "condition",
+            request.base_condition,
+            sizes.conditions,
+        ),
+    ] {
+        // Every difference to an unknown base is wrong, so this is not an empty answer.
+        let known = |number: u32| usize::try_from(number).is_ok_and(|n| (1..=most).contains(&n));
+        if let Some(number) = number.filter(|number| !known(*number)) {
+            let allowed: Vec<_> = (1..=most).map(|number| number.to_string()).collect();
+            let allowed = allowed.iter().map(String::as_str).collect();
+            let message = format!("The base has no {noun} {number}.");
+            let code = MetricFaultCode::UnknownBase;
+            faults.add(code, field, None, message, Some(allowed));
+        }
+    }
+    if request.base_policy.is_none() && request.base_condition.is_none() {
+        if request.difference.is_some() {
+            faults.missing_base("difference");
+        }
+        return None;
+    }
+    let difference = request.difference.unwrap_or_default();
+    if single && difference == DifferenceType::OfStatistics {
+        faults.add(
+            MetricFaultCode::UnsupportedDifference,
+            "difference",
+            None,
+            "Rows by trial have single values. Use by_trial, or remove trial from by.".into(),
+            Some(vec![DifferenceType::ByTrial.key()]),
+        );
+    }
+    Some(Base {
+        policy: request.base_policy,
+        condition: request.base_condition,
+        difference,
     })
 }
 
@@ -1653,8 +1838,11 @@ pub async fn read_metrics(
         return Err(crate::error::run_without_results(run, record.status));
     }
     let tables = recorded(&mut tx, run).await?;
-    let several = conditions(&record.settings).len() > 1;
-    let query = check(request, tables, several).map_err(crate::error::invalid_metric_request)?;
+    let sizes = Sizes {
+        policies: record.policy_names().len(),
+        conditions: conditions(&record.settings).len(),
+    };
+    let query = check(request, tables, sizes).map_err(crate::error::invalid_metric_request)?;
     let answer = read::answer(&mut tx, &record, query).await?;
     tx.commit().await?;
     Ok(answer)

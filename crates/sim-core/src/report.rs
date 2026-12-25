@@ -322,6 +322,39 @@ pub fn summary(mut values: Vec<Decimal>) -> Summary {
     }
 }
 
+/// The differences of two sides in the trials that have a value on both sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Differences {
+    /// The statistics of the differences.
+    pub summary: Summary,
+    /// The sum of the base in the same trials, absent without a trial or if it is too large.
+    pub base_total: Option<Decimal>,
+}
+
+/// Compares the two values of each trial, the shown one first and then its base.
+///
+/// A difference is above zero if the shown value is higher. Give only the
+/// trials with both values.
+#[must_use]
+pub fn differences(pairs: impl IntoIterator<Item = (Decimal, Decimal)>) -> Differences {
+    let mut found = Vec::new();
+    let mut base_total = None;
+    for (shown, base) in pairs {
+        // Every stored value is far below the limit of a decimal number.
+        if let Some(difference) = shown.checked_sub(base) {
+            base_total = match (found.is_empty(), base_total) {
+                (true, _) => Some(base),
+                (false, total) => total.and_then(|total: Decimal| total.checked_add(base)),
+            };
+            found.push(difference);
+        }
+    }
+    Differences {
+        summary: summary(found),
+        base_total,
+    }
+}
+
 /// Takes the value with the number ceil(percent * n / 100) of n sorted values.
 ///
 /// # Panics

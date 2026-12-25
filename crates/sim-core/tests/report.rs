@@ -8,7 +8,7 @@ use serde_json::json;
 use sim_core::charts::Charts;
 use sim_core::input::Case;
 use sim_core::report::{
-    CaseStatistics, ExtraDays, Outcomes, Statistic, nearest_rank, open_line_warnings,
+    CaseStatistics, ExtraDays, Outcomes, Statistic, differences, nearest_rank, open_line_warnings,
 };
 use sim_core::result::{
     CaseTrials, ItemCost, SimulationResult, TRIAL_VALUES, TrialValues, Unit, ValueType, run_cost,
@@ -125,6 +125,27 @@ fn nearest_rank_takes_an_existing_value() {
         let taken = [10, 50, 90].map(|percent| nearest_rank(&values[..n], percent));
         assert_eq!(taken, expected.map(Decimal::from), "{n} values");
     }
+}
+
+#[test]
+fn differences_pair_the_trials() {
+    let pairs = |rows: &[(&str, &str)]| rows.iter().map(|(a, b)| (d(a), d(b))).collect::<Vec<_>>();
+    let found = differences(pairs(&[("0", "4"), ("2", "0"), ("3", "5")]));
+    // -4, 2 and -2.
+    let summary = found.summary;
+    assert_eq!(
+        [
+            summary.mean,
+            summary.min,
+            summary.p50,
+            summary.max,
+            summary.sum
+        ],
+        ["-1.333333", "-4", "-2", "2", "-4"].map(|text| Some(d(text)))
+    );
+    assert_eq!((summary.count, found.base_total), (3, Some(d("9"))));
+    let none = differences([]);
+    assert_eq!((none.summary.count, none.base_total), (0, None));
 }
 
 #[test]

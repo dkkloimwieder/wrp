@@ -193,6 +193,7 @@ The repository separates planning, database access, and migrations.
   Count the plans of a policy only with `RunSettings::plans`. The totals and the progress use it. A replan that nobody calculates goes to `Progress::skip_replans`, so that the speed leaves it out.
 - `crates/sim-core/src/charts.rs` records the values of days, sites, sales lines and items for charts, one value for each trial. Never store a statistic over trials there. Only the counted days change these values, also if the factory works on after them.
   `crates/wamn-sim/src/metric.rs` is the registry of the metrics. A new metric is one entry there. Do not add an endpoint for a chart. Rebuild `docs/openapi.json` after a change.
+  `crates/wamn-sim/src/metric/compare.rs` compares each metric with a base. If a missing group of a new metric means 0, add the metric to `Metric::is_sum`.
 - After the counted days, a trial of the simulation works on in extra days until each due line is shipped. `Ledger::close` ends the books at the last counted day.
   Only the shipments of the due lines can use the extra days. A test in `sim-core/tests/extra_days.rs` compares all other values, so add each new value of a trial there.
   Data that is wrong only in the extra days shortens them and gives a warning. It must not prevent the run.

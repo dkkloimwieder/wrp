@@ -487,6 +487,19 @@ A request that the stored values cannot answer is an error that names the possib
 With several conditions, a request must choose one of them or separate the rows by them.
 Each answer lists the selected policies and conditions without results. They have no rows. A missing row of a count means zero only for the others.
 
+A request can name a base: another policy, another condition or both. Each row then also has the values of the base with the same day, item or other dimension, the difference and the difference in percent.
+
+- Difference = shown value minus base value. In each trial, both sides have the same random events.
+- **In each trial:** first the difference of each trial, then the statistics of these differences. This is the default. It answers how much better a policy is in the same situation.
+- **Of the statistics:** first the statistics of both sides, then their difference. It answers how far apart two curves of a chart are.
+- Percent uses the amount of the base without its sign. For differences in each trial, all statistics of a row use the mean of the base in the same trials. Without this rule, a trial with a base close to zero decides the percent value.
+- If only one side has a group, a count and the costs of completed jobs are zero on the other side. All other values have no difference.
+- A trial that has due lines and no late line has no average of the days late. In a difference it counts as 0 days, because otherwise the best trials disappear.
+- If the base has no results, the rows keep their values and have no difference. The answer names the base.
+- An answer with a base has at most 500,000 rows on all pages, because the service keeps all of them in memory.
+
+Example with 5 trials. Shown: 410, 420, 430, 440, 450. Base: 430, 410, 420, 420, 440. The means differ by 6 in both types. The value at 10 percent is -20 for the differences in each trial, and 0 for the difference of the two values.
+
 ### Report
 
 - With several trials, each value has the mean and the values at 10, 50 and 90 percent. The value at p percent is number ceil(p * n / 100) of n sorted values.

@@ -12,15 +12,15 @@ use chrono::{Datelike, NaiveDate};
 use rust_decimal::Decimal;
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
-use sim_core::report::summary;
 use sim_core::result::{TrialValues, WorkCenterHours, round_stored};
 use sqlx::{PgConnection, Postgres, QueryBuilder};
 use uuid::Uuid;
 
+use super::compare::{Found, Part, Side, Values, blank, cell, cells, check_rows, width};
 use super::{
-    Better, DateBasis, DateFilter, DayColumn, Dimension, DimensionType, JobCosts, LateClass,
-    MAX_DIMENSIONS, Metric, MetricFilters, MetricStatistic, MetricUnit, Query, SortKey, Source,
-    TRIALS, Tally, conditions, named, statistic_names,
+    Better, DateBasis, DateFilter, DayColumn, DifferenceType, Dimension, DimensionType, JobCosts,
+    LateClass, MAX_DIMENSIONS, Metric, MetricFilters, MetricStatistic, MetricUnit, Query, SortKey,
+    Source, TRIALS, Tally, conditions, named, statistic_names,
 };
 use crate::store::{CaseNumbers as Case, read_trials};
 use crate::{Error, RunRecord, cases, error};
@@ -36,6 +36,8 @@ pub struct MetricAnswer {
     pub dimensions: Vec<AnswerDimension>,
     /// The other dimensions with a filter.
     pub filters: Vec<AnswerDimension>,
+    /// The base of the rows, or null if the request has none.
+    pub base: Option<AnswerBase>,
     /// The selected policies and conditions without results.
     pub failed: Vec<FailedCase>,
     /// The rows of this page.
@@ -53,8 +55,20 @@ pub struct FailedCase {
     pub policy: u32,
     /// The number of the condition.
     pub condition: u32,
+    /// Whether the rows or their base lack the results.
+    pub side: CaseSide,
     /// Why the case has no results.
     pub error_message: String,
+}
+
+/// The use of a case in an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseSide {
+    /// The case has no rows.
+    Shown,
+    /// Its rows would be the base of others, which have no difference.
+    Base,
 }
 
 /// A metric of an answer.
@@ -70,6 +84,30 @@ pub struct AnswerMetric {
     pub better: Option<Better>,
     /// The meaning of day and week, or null without these dimensions.
     pub date_basis: Option<DateBasis>,
+    /// The unit of the difference to the base, or null without a base.
+    pub difference_unit: Option<MetricUnit>,
+}
+
+/// What the differences of an answer compare the rows with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AnswerBase {
+    /// The policy, or null if each row has the base in its own policy.
+    pub policy: Option<NumberLabel>,
+    /// The condition, or null if each row has the base in its own condition.
+    pub condition: Option<NumberLabel>,
+    /// The type of the differences.
+    pub difference: DifferenceType,
+    /// Number of compared trials.
+    pub trials: usize,
+}
+
+/// The number of a policy or a condition with its name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NumberLabel {
+    /// The number, from 1.
+    pub value: u32,
+    /// The name.
+    pub label: String,
 }
 
 /// A dimension of an answer with the texts of its values.
@@ -105,7 +143,24 @@ pub struct MetricRow {
     /// The value of each dimension.
     pub by: BTreeMap<&'static str, KeyValue>,
     /// The values of each metric by their names.
-    pub values: BTreeMap<&'static str, BTreeMap<&'static str, Cell>>,
+    pub values: MetricValues,
+    /// The base and the differences. Absent if the request has no base.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<RowComparison>,
+}
+
+/// The values of each metric by the names of the statistics.
+pub type MetricValues = BTreeMap<&'static str, BTreeMap<&'static str, Cell>>;
+
+/// The base of a row and the differences to it. All are null if the base has no results.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct RowComparison {
+    /// The same values of the base.
+    pub base: Option<MetricValues>,
+    /// The shown values minus those of the base.
+    pub difference: Option<MetricValues>,
+    /// The differences in percent of the base.
+    pub percent: Option<MetricValues>,
 }
 
 /// The value of a dimension.
@@ -150,7 +205,7 @@ impl Serialize for Cell {
 }
 
 /// Numbers for the values of the dimensions of one row. Unused places are zero.
-type Group = [u32; MAX_DIMENSIONS];
+pub(super) type Group = [u32; MAX_DIMENSIONS];
 
 /// A record with its text.
 #[derive(Debug, Clone)]
@@ -181,16 +236,18 @@ impl Records {
 
 /// What every step of the calculation reads.
 #[derive(Debug)]
-struct Plan {
-    query: Query,
+pub(super) struct Plan {
+    pub(super) query: Query,
     /// Positions of the selected trials.
     trials: Vec<usize>,
-    /// Selected policies, each in each selected condition.
-    cases: Vec<Case>,
+    /// Selected policies with results, each in each selected condition.
+    pub(super) cases: Vec<Case>,
+    /// Bases of these cases that have no results.
+    pub(super) without_results: BTreeSet<Case>,
+    /// Every case without results that a user must know.
+    failed: Vec<FailedCase>,
     /// Records of each dimension of the rows with an ID.
     records: BTreeMap<Dimension, Records>,
-    /// Selected cases without results.
-    failed: Vec<FailedCase>,
 }
 
 fn week(date: NaiveDate) -> NaiveDate {
@@ -256,12 +313,16 @@ fn class_number(class: LateClass) -> u32 {
 }
 
 /// Groups with the values of some metrics.
-struct Table {
-    plan: Arc<Plan>,
-    metrics: Vec<&'static Metric>,
-    groups: Vec<Group>,
-    /// One value for each group, metric and statistic.
-    cells: Vec<Option<Decimal>>,
+pub(super) struct Table {
+    pub(super) plan: Arc<Plan>,
+    pub(super) metrics: Vec<&'static Metric>,
+    /// Positions of the trials that have a value.
+    pub(super) trials: Vec<usize>,
+    pub(super) groups: Vec<Group>,
+    /// The cells of each group and metric, as [width] counts them.
+    pub(super) cells: Vec<Option<Decimal>>,
+    /// The values of one case, if the request has a base. Then nothing goes into the cells.
+    side: Option<Side>,
 }
 
 impl Table {
@@ -269,8 +330,10 @@ impl Table {
         Self {
             plan: Arc::clone(plan),
             metrics,
+            trials: plan.trials.clone(),
             groups: Vec::new(),
             cells: Vec::new(),
+            side: None,
         }
     }
 
@@ -282,42 +345,47 @@ impl Table {
         &mut self,
         group: Group,
         fact: impl Fn(usize) -> bool,
-        value: impl Fn(&Metric, usize) -> Option<Decimal>,
+        value: impl Fn(&Metric, usize) -> Found,
     ) {
-        let plan = Arc::clone(&self.plan);
-        if let Some(statistics) = &plan.query.statistics {
-            if !plan.trials.iter().any(|trial| fact(*trial)) {
-                return;
-            }
-            self.groups.push(group);
-            for metric in &self.metrics {
-                let values = plan.trials.iter().filter_map(|trial| value(metric, *trial));
-                let summary = summary(values.collect());
-                self.cells
-                    .extend(statistics.iter().map(|statistic| match statistic {
-                        MetricStatistic::Mean => summary.mean,
-                        MetricStatistic::Min => summary.min,
-                        MetricStatistic::P10 => summary.p10,
-                        MetricStatistic::P25 => summary.p25,
-                        MetricStatistic::P50 => summary.p50,
-                        MetricStatistic::P75 => summary.p75,
-                        MetricStatistic::P90 => summary.p90,
-                        MetricStatistic::Max => summary.max,
-                        MetricStatistic::Sum => summary.sum,
-                        MetricStatistic::Count => Some(summary.count.into()),
-                    }));
-            }
+        if !self.trials.iter().any(|trial| fact(*trial)) {
             return;
         }
-        let place = plan.query.by.iter().position(|d| *d == Dimension::Trial);
-        for trial in plan.trials.iter().filter(|trial| fact(**trial)) {
+        if let Some(side) = &mut self.side {
+            let trials = &self.trials;
+            let found = self.metrics.iter();
+            let found = found.flat_map(|metric| trials.iter().map(|trial| value(metric, *trial)));
+            // Both sides must have the same groups.
             let mut group = group;
-            if let (Some(place), Ok(trial)) = (place, u32::try_from(*trial)) {
-                group[place] = trial + 1;
+            for (place, dimension) in group.iter_mut().zip(&self.plan.query.by) {
+                if matches!(dimension, Dimension::Policy | Dimension::Condition) {
+                    *place = 0;
+                }
             }
+            let values = Values {
+                facts: trials.iter().map(|trial| fact(*trial)).collect(),
+                found: found.collect(),
+            };
+            side.insert(group, values);
+            return;
+        }
+        let query = &self.plan.query;
+        let Some(place) = query.by.iter().position(|d| *d == Dimension::Trial) else {
             self.groups.push(group);
-            let values = self.metrics.iter().map(|metric| value(metric, *trial));
-            self.cells.extend(values);
+            for metric in &self.metrics {
+                let found = self.trials.iter().map(|trial| value(metric, *trial));
+                let found: Vec<_> = found.collect();
+                self.cells.extend(cells(query, &found, None));
+            }
+            return;
+        };
+        for trial in self.trials.iter().filter(|trial| fact(**trial)) {
+            let mut group = group;
+            group[place] = u32::try_from(trial + 1).unwrap_or(u32::MAX);
+            self.groups.push(group);
+            for metric in &self.metrics {
+                self.cells
+                    .extend(cells(query, &[value(metric, *trial)], None));
+            }
         }
     }
 }
@@ -391,6 +459,7 @@ pub(super) async fn answer(
         };
         numbers.filter(chosen).collect()
     };
+    let failed = failed_cases(db, run.id).await?;
     let conditions = numbers(conditions, &query.filters.condition);
     let policies = numbers(policies, &query.filters.policy).into_iter();
     let cases = policies.flat_map(|policy| {
@@ -400,74 +469,158 @@ pub(super) async fn answer(
             condition: *condition,
         })
     });
-    let cases: Vec<_> = cases.collect();
-    let mut messages = failed_cases(db, run.id).await?;
     // A failed case has no rows. It must not look like a case with zero lines.
-    let (cases, without): (Vec<_>, Vec<_>) = cases
-        .into_iter()
-        .partition(|case| !messages.contains_key(case));
-    let failed = without.into_iter().map(|case| FailedCase {
-        policy: case.policy,
-        condition: case.condition,
-        error_message: messages.remove(&case).unwrap_or_default(),
-    });
-    let failed: Vec<_> = failed.collect();
-
-    let mut records = BTreeMap::new();
-    for dimension in &query.by {
-        if dimension.value_type() == DimensionType::Id {
-            let ids = present_ids(db, run.id, &query.filters, &places, *dimension, &cases).await?;
-            let rows = read_records(db, run.id, &cases, *dimension, ids).await?;
-            records.insert(*dimension, Records::new(rows));
-        }
-    }
-    let plan = Arc::new(Plan {
+    let (without, cases): (Vec<_>, Vec<_>) = cases.partition(|case| failed.contains_key(case));
+    let mut plan = Plan {
         query,
         trials,
         cases,
-        records,
-        failed,
-    });
+        without_results: BTreeSet::new(),
+        failed: Vec::new(),
+        records: BTreeMap::new(),
+    };
+    let bases = plan.cases.iter().filter_map(|case| plan.base_of(*case));
+    let bases: BTreeSet<_> = bases.collect();
+    plan.without_results = bases
+        .iter()
+        .filter(|case| failed.contains_key(case))
+        .copied()
+        .collect();
+    let shown = without.into_iter().map(|case| (case, CaseSide::Shown));
+    let missing = plan.without_results.iter();
+    let missing = missing.map(|case| (*case, CaseSide::Base));
+    plan.failed = shown
+        .chain(missing)
+        .map(|(case, side)| FailedCase {
+            policy: case.policy,
+            condition: case.condition,
+            side,
+            error_message: failed.get(&case).cloned().unwrap_or_default(),
+        })
+        .collect();
+
+    // A record of the base can be absent in all shown cases.
+    let mut known = plan.cases.clone();
+    known.extend(bases.into_iter().filter(|case| !plan.cases.contains(case)));
+    for dimension in plan.query.by.clone() {
+        if dimension.value_type() == DimensionType::Id {
+            let filters = &plan.query.filters;
+            let ids = present_ids(db, run.id, filters, &places, dimension, &known).await?;
+            let rows = read_records(db, run.id, &known, dimension, ids).await?;
+            plan.records.insert(dimension, Records::new(rows));
+        }
+    }
+    let plan = Arc::new(plan);
 
     let mut tables = Vec::with_capacity(places.len());
     for (place, metrics) in places {
-        let mut table = Table::new(&plan, metrics);
-        for case in &plan.cases {
-            table = match place {
-                Place::Trials => {
-                    let trials = results(db, run.id, *case, &plan.trials, false).await?;
-                    add_trials(&mut table, *case, &trials);
-                    table
-                }
-                Place::Centers => {
-                    let trials = results(db, run.id, *case, &plan.trials, true).await?;
-                    add_centers(&mut table, *case, &trials);
-                    table
-                }
-                Place::Days => {
-                    let rows =
-                        day_rows(db, run.id, *case, &plan.query.filters, &table.metrics).await?;
-                    calculate(table, *case, rows, add_days).await?
-                }
-                Place::Sites => {
-                    let filters = &plan.query.filters;
-                    let rows = site_rows(db, run.id, *case, filters, &table.metrics).await?;
-                    calculate(table, *case, rows, add_sites).await?
-                }
-                Place::Lines => {
-                    let rows = line_rows(db, run.id, *case, &plan.query.filters).await?;
-                    calculate(table, *case, rows, add_lines).await?
-                }
-                Place::Items => {
-                    let rows = stock_rows(db, run.id, *case, &plan.query.filters).await?;
-                    calculate(table, *case, rows, add_stock).await?
-                }
-            };
-        }
+        let table = Table::new(&plan, metrics);
+        let table = if plan.query.base.is_some() {
+            compared(db, run.id, place, table).await?
+        } else {
+            let mut table = table;
+            for case in &plan.cases {
+                table = load(db, run.id, place, table, *case).await?;
+            }
+            table
+        };
         tables.push(table);
     }
     let sorted = blocking(move || Sorted::new(tables)).await?;
-    page(db, run, &plan, &sorted).await
+    check_rows(&plan.query, sorted.groups.len())?;
+    page(db, run, &plan, &known, &sorted).await
+}
+
+/// Adds the rows of all cases with the differences to their bases.
+async fn compared(
+    db: &mut PgConnection,
+    run: Uuid,
+    place: Place,
+    mut table: Table,
+) -> Result<Table, Error> {
+    let plan = Arc::clone(&table.plan);
+    // Cases with the same base follow each other, so only one base is in memory.
+    let mut cases = plan.cases.clone();
+    cases.sort_by_key(|case| (plan.base_of(*case), *case));
+    let mut known: Option<(Case, Arc<Side>)> = None;
+    for case in cases {
+        let base = plan.base_of(case);
+        let base = base.filter(|base| !plan.without_results.contains(base));
+        if let Some(base) = base
+            && known.as_ref().is_none_or(|(case, _)| *case != base)
+        {
+            // Two bases together need too much memory.
+            drop(known.take());
+            known = Some((base, Arc::new(side(db, run, place, &table, base).await?)));
+        }
+        let other = known.as_ref().filter(|(known, _)| Some(*known) == base);
+        let other = other.map(|(_, side)| Arc::clone(side));
+        let shown = match &other {
+            Some(other) if base == Some(case) => Arc::clone(other),
+            _ => Arc::new(side(db, run, place, &table, case).await?),
+        };
+        table = blocking(move || {
+            table.compare(case, &shown, other.as_deref());
+            table
+        })
+        .await?;
+        check_rows(&plan.query, table.groups.len())?;
+    }
+    Ok(table)
+}
+
+/// Reads the values of one case for a comparison.
+async fn side(
+    db: &mut PgConnection,
+    run: Uuid,
+    place: Place,
+    table: &Table,
+    case: Case,
+) -> Result<Side, Error> {
+    let mut empty = Table::new(&table.plan, table.metrics.clone());
+    empty.side = Some(Side::new());
+    let filled = load(db, run, place, empty, case).await?;
+    Ok(filled.side.unwrap_or_default())
+}
+
+/// Reads the rows of a case and adds their groups.
+async fn load(
+    db: &mut PgConnection,
+    run: Uuid,
+    place: Place,
+    mut table: Table,
+    case: Case,
+) -> Result<Table, Error> {
+    let plan = Arc::clone(&table.plan);
+    let filters = &plan.query.filters;
+    match place {
+        Place::Trials => {
+            let trials = results(db, run, case, &plan.trials, false).await?;
+            add_trials(&mut table, case, &trials);
+            Ok(table)
+        }
+        Place::Centers => {
+            let trials = results(db, run, case, &plan.trials, true).await?;
+            add_centers(&mut table, case, &trials);
+            Ok(table)
+        }
+        Place::Days => {
+            let rows = day_rows(db, run, case, filters, &table.metrics).await?;
+            calculate(table, case, rows, add_days).await
+        }
+        Place::Sites => {
+            let rows = site_rows(db, run, case, filters, &table.metrics).await?;
+            calculate(table, case, rows, add_sites).await
+        }
+        Place::Lines => {
+            let rows = line_rows(db, run, case, filters).await?;
+            calculate(table, case, rows, add_lines).await
+        }
+        Place::Items => {
+            let rows = stock_rows(db, run, case, filters).await?;
+            calculate(table, case, rows, add_stock).await
+        }
+    }
 }
 
 /// Reads the message of each failed case. An old run has none.
@@ -542,7 +695,15 @@ fn add_trials(table: &mut Table, case: Case, trials: &Results) {
             Source::Days(read, _) | Source::Lines(read, _) | Source::Centers(read, _) => read,
             Source::Items { .. } => None,
         };
-        read?(trials.get(&trial)?).map(round_stored)
+        let Some(values) = trials.get(&trial) else {
+            return Found::Missing;
+        };
+        match read.and_then(|read| read(values)) {
+            None if values.lines_due > 0 && matches!(metric.source, Source::Lines(..)) => {
+                Found::NotLate
+            }
+            value => value.map(round_stored).into(),
+        }
     };
     table.add(group, |trial| trials.contains_key(&trial), value);
 }
@@ -580,12 +741,11 @@ fn add_centers(table: &mut Table, case: Case, trials: &Results) {
         .collect();
     for (group, ids) in centers {
         let value = |metric: &Metric, trial: usize| {
-            let Source::Centers(_, read) = metric.source else {
-                return None;
+            let (Source::Centers(_, read), Some(hours)) = (metric.source, rows.get(&trial)) else {
+                return Found::Missing;
             };
-            let hours = rows.get(&trial)?;
             let values = ids.iter().filter_map(|id| hours.get(id).copied());
-            sum(values.filter_map(read)).map(round_stored)
+            sum(values.filter_map(read)).map(round_stored).into()
         };
         table.add(group, |trial| trials.contains_key(&trial), value);
     }
@@ -655,14 +815,14 @@ fn add_days(table: &mut Table, case: Case, rows: &[DayRow]) {
     for (group, days) in groups {
         let value = |metric: &Metric, trial: usize| {
             let Source::Days(_, columns) = metric.source else {
-                return None;
+                return Found::Missing;
             };
             let of_day = |day: &&DayRow| {
                 let mut values = columns.iter().map(|column| day.value(*column, trial));
                 let total = values.try_fold(Decimal::ZERO, |sum, value| sum.checked_add(value?));
                 (total, day.seconds)
             };
-            weighted(days.iter().map(of_day)).map(round_stored)
+            weighted(days.iter().map(of_day)).map(round_stored).into()
         };
         table.add(group, |_| true, value);
     }
@@ -720,10 +880,10 @@ fn add_sites(table: &mut Table, case: Case, rows: &[SiteRow]) {
         };
         let value = |metric: &Metric, trial: usize| {
             let value = match metric.source {
-                Source::Jobs(_, read) => read(&job_costs(&rows, trial)?),
+                Source::Jobs(_, read) => job_costs(&rows, trial).and_then(|costs| read(&costs)),
                 _ => stock(trial),
             };
-            value.map(round_stored)
+            value.map(round_stored).into()
         };
         table.add(group, |_| true, value);
     }
@@ -828,9 +988,14 @@ fn add_lines(table: &mut Table, case: Case, rows: &[LineRow]) {
             }
         }
     }
-    let read = |metric: &Metric, tally: &Tally| match metric.source {
-        Source::Lines(_, read) => read(tally).map(round_stored),
-        _ => None,
+    let read = |metric: &Metric, tally: &Tally| {
+        let Source::Lines(_, read) = metric.source else {
+            return Found::Missing;
+        };
+        match read(tally) {
+            None if tally.due > 0 => Found::NotLate,
+            value => value.map(round_stored).into(),
+        }
     };
     for (group, tallies) in groups {
         table.add(
@@ -878,7 +1043,7 @@ fn add_stock(table: &mut Table, case: Case, rows: &[StockRow]) {
     for (group, places) in groups {
         let value = |metric: &Metric, trial: usize| {
             let Source::Items { value } = metric.source else {
-                return None;
+                return Found::Missing;
             };
             let of_week = |row: &&StockRow| {
                 let quantity = row.quantity.get(trial).copied();
@@ -893,7 +1058,7 @@ fn add_stock(table: &mut Table, case: Case, rows: &[StockRow]) {
                 .values()
                 .map(|weeks| weighted(weeks.iter().map(of_week)));
             let total = averages.try_fold(Decimal::ZERO, |sum, value| sum.checked_add(value?));
-            total.map(round_stored)
+            total.map(round_stored).into()
         };
         table.add(group, |_| true, value);
     }
@@ -1142,12 +1307,14 @@ async fn read_records(
                     coalesce(c.number, r.customer_id::text) AS customer, c.name AS customer_name,
                     r.need_date, r.quantity, u.code AS unit
              FROM unnest($1::uuid[]) k(id)
-             -- The first selected case with results.
+             -- The first case of the list that has the line.
              LEFT JOIN LATERAL (
-                 SELECT * FROM sim_line_result
-                 WHERE sim_run_id = $2 AND policy_number = ANY($3) AND condition_number = ANY($4)
-                   AND sales_order_line_id = k.id
-                 ORDER BY policy_number, condition_number LIMIT 1
+                 SELECT line.*
+                 FROM unnest($3::bigint[], $4::bigint[]) WITH ORDINALITY
+                          AS place(policy_number, condition_number, number)
+                 JOIN sim_line_result line USING (policy_number, condition_number)
+                 WHERE line.sim_run_id = $2 AND line.sales_order_line_id = k.id
+                 ORDER BY place.number LIMIT 1
              ) r ON true
              LEFT JOIN sales_order_line l ON l.id = k.id
              LEFT JOIN sales_order o ON o.id = r.sales_order_id
@@ -1158,8 +1325,18 @@ async fn read_records(
         )
         .bind(ids)
         .bind(run)
-        .bind(numbers(cases, |case| case.policy))
-        .bind(numbers(cases, |case| case.condition))
+        .bind(
+            cases
+                .iter()
+                .map(|case| i64::from(case.policy))
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            cases
+                .iter()
+                .map(|case| i64::from(case.condition))
+                .collect::<Vec<_>>(),
+        )
         .fetch_all(db)
         .await?;
         let rows = rows.into_iter().map(|row| Record {
@@ -1249,11 +1426,13 @@ impl Sorted {
         };
         let plan = Arc::clone(&first.plan);
         let query = &plan.query;
-        let names = statistic_names(query.statistics.as_deref()).len();
-        let stride = query.metrics.len() * names;
-        let (groups, cells) = join(tables, query, plan.trials.len(), names);
-        let cell =
-            |row: usize, metric: usize, name: usize| cells[row * stride + metric * names + name];
+        let width = width(query);
+        let stride = query.metrics.len() * width;
+        let (groups, all) = join(tables, &plan, width);
+        let value = |row: usize, metric: usize, name: usize, part: Part| {
+            let cells = &all[row * stride + metric * width..][..width];
+            cell(query, cells, part, name)
+        };
         let mut order: Vec<_> = (0..groups.len()).collect();
         order.sort_unstable_by(|a, b| {
             for (key, descending) in &query.sort {
@@ -1262,8 +1441,8 @@ impl Sorted {
                 };
                 let found = match *key {
                     SortKey::Dimension(place) => turn(groups[*a][place].cmp(&groups[*b][place])),
-                    SortKey::Value(metric, name) => {
-                        match (cell(*a, metric, name), cell(*b, metric, name)) {
+                    SortKey::Value(metric, name, part) => {
+                        match (value(*a, metric, name, part), value(*b, metric, name, part)) {
                             (Some(a), Some(b)) => turn(a.cmp(&b)),
                             // A missing value is the last one in both directions.
                             (a, b) => a.is_none().cmp(&b.is_none()),
@@ -1278,7 +1457,7 @@ impl Sorted {
         });
         Self {
             groups,
-            cells,
+            cells: all,
             order,
             stride,
         }
@@ -1287,7 +1466,8 @@ impl Sorted {
 
 type Joined = (Vec<Group>, Vec<Option<Decimal>>);
 
-fn join(tables: Vec<Table>, query: &Query, trials: usize, names: usize) -> Joined {
+fn join(tables: Vec<Table>, plan: &Plan, width: usize) -> Joined {
+    let query = &plan.query;
     let place = |metric: &Metric| {
         let mut metrics = query.metrics.iter();
         metrics.position(|row| row.key == metric.key).unwrap_or(0)
@@ -1301,37 +1481,18 @@ fn join(tables: Vec<Table>, query: &Query, trials: usize, names: usize) -> Joine
             .unwrap_or_default();
     }
     // A group that a source does not have.
-    let absent: Vec<Option<Decimal>> = query
-        .metrics
-        .iter()
-        .flat_map(|metric| {
-            let zero = metric.is_sum().then_some(Decimal::ZERO);
-            let statistics = query.statistics.as_deref();
-            let values: Vec<_> = match statistics {
-                None => vec![zero],
-                Some(rows) => rows
-                    .iter()
-                    .map(|row| match row {
-                        MetricStatistic::Count if zero.is_some() => Some(trials.into()),
-                        MetricStatistic::Count => Some(Decimal::ZERO),
-                        _ => zero,
-                    })
-                    .collect(),
-            };
-            values
-        })
-        .collect();
+    let absent = [false, true].map(|has_base| blank(query, plan.trials.len(), has_base));
     let mut rows = BTreeMap::<Group, Vec<Option<Decimal>>>::new();
     for table in tables {
-        let width = table.metrics.len() * names;
-        for (group, cells) in table.groups.iter().zip(table.cells.chunks(width.max(1))) {
+        let all = table.metrics.len() * width;
+        for (group, cells) in table.groups.iter().zip(table.cells.chunks(all.max(1))) {
             let row = match rows.entry(*group) {
                 Entry::Occupied(row) => row.into_mut(),
-                Entry::Vacant(row) => row.insert(absent.clone()),
+                Entry::Vacant(row) => row.insert(absent[usize::from(plan.has_base(group))].clone()),
             };
-            for (metric, cells) in table.metrics.iter().zip(cells.chunks(names.max(1))) {
-                let from = place(metric) * names;
-                row[from..from + names].copy_from_slice(cells);
+            for (metric, cells) in table.metrics.iter().zip(cells.chunks(width.max(1))) {
+                let from = place(metric) * width;
+                row[from..from + width].copy_from_slice(cells);
             }
         }
     }
@@ -1343,6 +1504,7 @@ async fn page(
     db: &mut PgConnection,
     run: &RunRecord,
     plan: &Plan,
+    known: &[Case],
     sorted: &Sorted,
 ) -> Result<MetricAnswer, Error> {
     let query = &plan.query;
@@ -1353,24 +1515,23 @@ async fn page(
         let group = sorted.groups[*row];
         let by = query.by.iter().zip(group);
         let cells = &sorted.cells[row * sorted.stride..][..sorted.stride];
-        let values = query.metrics.iter().zip(cells.chunks(names.len()));
+        let part = |part: Part| metric_values(query, &names, cells, part);
         MetricRow {
             by: by
                 .map(|(dimension, number)| (dimension.key(), plan.value(*dimension, number)))
                 .collect(),
-            values: values
-                .map(|(metric, cells)| {
-                    let cells = cells.iter().enumerate().map(|(place, value)| {
-                        let statistic = query.statistics.as_ref().map(|rows| rows[place]);
-                        let cell = match statistic {
-                            Some(MetricStatistic::Count) => Cell::Count(value.unwrap_or_default()),
-                            _ => Cell::Value(*value),
-                        };
-                        (names[place], cell)
-                    });
-                    (metric.key, cells.collect())
-                })
-                .collect(),
+            values: part(Part::Shown),
+            comparison: query.base.as_ref().map(|_| {
+                if plan.has_base(&group) {
+                    RowComparison {
+                        base: Some(part(Part::Base)),
+                        difference: Some(part(Part::Difference)),
+                        percent: Some(part(Part::Percent)),
+                    }
+                } else {
+                    RowComparison::default()
+                }
+            }),
         }
     });
     let rows = rows.collect();
@@ -1443,8 +1604,7 @@ async fn page(
             _ => {
                 let ids = query.filters.ids.get(&dimension).into_iter().flatten();
                 let ids = ids.copied().collect();
-                let records =
-                    Records::new(read_records(db, run.id, &plan.cases, dimension, ids).await?);
+                let records = Records::new(read_records(db, run.id, known, dimension, ids).await?);
                 Some(records.rows.into_iter().map(record_member).collect())
             }
         };
@@ -1456,16 +1616,59 @@ async fn page(
         unit: metric.unit,
         better: metric.better,
         date_basis: metric.date_basis(),
+        difference_unit: query.base.as_ref().map(|_| metric.unit.of_difference()),
+    });
+    let label = |dimension: Dimension, number: Option<u32>| {
+        number.map(|value| NumberLabel {
+            value,
+            label: numbered(dimension, value).label,
+        })
+    };
+    let base = query.base.as_ref().map(|base| AnswerBase {
+        policy: label(Dimension::Policy, base.policy),
+        condition: label(Dimension::Condition, base.condition),
+        difference: base.difference,
+        trials: plan.trials.len(),
     });
     Ok(MetricAnswer {
         metrics: metrics.collect(),
         statistics: names,
         dimensions,
         filters,
+        base,
         failed: plan.failed.clone(),
         rows,
         total: sorted.groups.len(),
     })
+}
+
+/// Returns one part of a row, for each metric and statistic that has it.
+fn metric_values(
+    query: &Query,
+    names: &[&'static str],
+    cells: &[Option<Decimal>],
+    part: Part,
+) -> MetricValues {
+    let metrics = query.metrics.iter().zip(cells.chunks(width(query)));
+    let of_metric = |cells: &[Option<Decimal>]| {
+        let names = names.iter().enumerate();
+        names
+            .filter_map(|(place, name)| {
+                let value = cell(query, cells, part, place);
+                let counted = query.statistics.as_ref();
+                let counted = counted.is_some_and(|rows| rows[place] == MetricStatistic::Count);
+                let cell = match (counted, query.has_count(part)) {
+                    (true, false) => return None,
+                    (true, true) => Cell::Count(value.unwrap_or_default()),
+                    (false, _) => Cell::Value(value),
+                };
+                Some((*name, cell))
+            })
+            .collect()
+    };
+    metrics
+        .map(|(metric, cells)| (metric.key, of_metric(cells)))
+        .collect()
 }
 
 fn described(dimension: Dimension, members: Option<Vec<Member>>) -> AnswerDimension {

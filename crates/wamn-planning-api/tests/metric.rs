@@ -28,7 +28,8 @@ async fn read(pool: &PgPool, run: Uuid, query: &str) -> Result<Value> {
 }
 
 fn metric(key: &str, label: &str, unit: &str, basis: &str) -> Value {
-    json!({"key": key, "label": label, "unit": unit, "better": "lower", "date_basis": basis})
+    json!({"key": key, "label": label, "unit": unit, "better": "lower", "date_basis": basis,
+           "difference_unit": null})
 }
 
 fn policy(number: u32, name: &str, combine_days: u32) -> Value {
@@ -75,6 +76,7 @@ async fn the_charts_of_the_interface_have_their_documented_form(pool: PgPool) ->
                 dimension("policy", "Policy", "number", &both)
             ],
             "filters": [],
+            "base": null,
             "failed": [],
             "rows": [row(1, ["30", "10", "50"]), row(2, ["100", "100", "100"])],
             "total": 6
@@ -210,6 +212,57 @@ async fn the_charts_of_the_interface_have_their_documented_form(pool: PgPool) ->
     Ok(())
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_base_has_the_documented_form(pool: PgPool) -> TestResult {
+    let run = store(&pool, true).await?.run;
+    let query = "metric=stock_value&by=day&policy=2&base_policy=1&stat=mean,p10,count&limit=1";
+    let answer = read(&pool, run, query).await?;
+    let mut stock = metric("stock_value", "Stock value", "money", "calendar_day");
+    stock["difference_unit"] = json!("money");
+    // The base has 10 to 50, and the shown policy always has 100.
+    assert_eq!(
+        answer,
+        json!({
+            "metrics": [stock],
+            "statistics": ["mean", "p10", "count"],
+            "dimensions": [dimension("day", "Day", "date", &Value::Null)],
+            "filters": [dimension(
+                "policy",
+                "Policy",
+                "number",
+                &json!([policy(2, "combine 30", 30)])
+            )],
+            "base": {"policy": {"value": 1, "label": "base"}, "condition": null,
+                     "difference": "by_trial", "trials": 5},
+            "failed": [],
+            "rows": [{
+                "by": {"day": day(0)},
+                "values": {"stock_value": {"mean": "100", "p10": "100", "count": 5}},
+                "base": {"stock_value": {"mean": "30", "p10": "10", "count": 5}},
+                "difference": {"stock_value": {"mean": "70", "p10": "50", "count": 5}},
+                "percent": {"stock_value": {"mean": "233.333333", "p10": "166.666667"}}
+            }],
+            "total": 3
+        })
+    );
+    let answer = read(&pool, run, &format!("{query}&difference=of_statistics")).await?;
+    assert_eq!(answer["base"]["difference"], "of_statistics");
+    assert_eq!(
+        (
+            &answer["rows"][0]["difference"],
+            &answer["rows"][0]["percent"]
+        ),
+        (
+            &json!({"stock_value": {"mean": "70", "p10": "90"}}),
+            &json!({"stock_value": {"mean": "233.333333", "p10": "900"}})
+        )
+    );
+    let path = format!("/api/simulation/{run}/metric?metric=stock_value&by=policy&base_policy=3");
+    let answer = call(&pool, &path, 422).await?;
+    assert_eq!(answer["errors"][0]["code"], "unknown_base");
+    Ok(())
+}
+
 /// Returns all sets of one to three entries.
 fn sets(keys: &[String]) -> Vec<Vec<&str>> {
     let mut sets = vec![Vec::new()];
@@ -224,6 +277,13 @@ fn sets(keys: &[String]) -> Vec<Vec<&str>> {
     }
     sets.retain(|set| !set.is_empty());
     sets
+}
+
+/// Reads one text of each entry.
+fn texts_of(entries: &Value, key: &str) -> Vec<String> {
+    let entries = entries.as_array().into_iter().flatten();
+    let texts = entries.filter_map(|entry| entry[key].as_str());
+    texts.map(str::to_owned).collect()
 }
 
 fn texts(value: &Value) -> Vec<String> {
@@ -300,16 +360,23 @@ async fn every_combination_that_the_list_allows_has_an_answer(pool: PgPool) -> T
             if !by.contains(&"trial") {
                 query += &format!("&stat={}", texts(&group[0]["statistics"]).join(","));
             }
-            let path = format!(
-                "/api/simulation/{}/metric?{query}&sort=-{}",
-                chart.run, by[0]
-            );
-            let reply = common::request_with_router(router.clone(), "GET", &path, "", b"").await?;
-            assert_eq!(reply.status, 200, "{path} {}", reply.body);
-            count += 1;
+            // Each possible request can also have a base. Single trials have only one type.
+            let types = texts_of(&list["differences"], "key");
+            let types = types.iter().take(if by.contains(&"trial") { 1 } else { 2 });
+            let bases = types.map(|key| format!("&base_policy=2&difference={key}"));
+            for base in std::iter::once(String::new()).chain(bases) {
+                let path = format!(
+                    "/api/simulation/{}/metric?{query}&sort=-{}{base}",
+                    chart.run, by[0]
+                );
+                let reply =
+                    common::request_with_router(router.clone(), "GET", &path, "", b"").await?;
+                assert_eq!(reply.status, 200, "{path} {}", reply.body);
+                count += 1;
+            }
         }
     }
-    assert!(count > 400, "{count}");
+    assert!(count > 1_000, "{count}");
     Ok(())
 }
 
@@ -342,6 +409,10 @@ async fn a_request_with_wrong_text_is_a_bad_request(pool: PgPool) -> TestResult 
         ("sort=policy,", "sort"),
         ("group_by=policy", "group_by"),
         ("by=trial", "by"),
+        ("base_policy=0", "base_policy"),
+        ("base_policy=1,2", "base_policy"),
+        ("base_condition=one", "base_condition"),
+        ("base_policy=1&difference=both", "difference"),
     ] {
         let path = format!("/api/simulation/{run}/metric?{good}&{query}");
         let answer = call(&pool, &path, 400).await?;

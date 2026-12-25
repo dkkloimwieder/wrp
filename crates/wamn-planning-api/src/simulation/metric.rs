@@ -17,8 +17,8 @@ use chrono::{Datelike, NaiveDate};
 use sqlx::PgPool;
 use uuid::Uuid;
 use wamn_sim::metric::{
-    DEFAULT_METRIC_LIMIT, Dimension, LateClass, MAX_METRIC_LIMIT, MetricAnswer, MetricList,
-    MetricRequest,
+    DEFAULT_METRIC_LIMIT, DifferenceType, Dimension, LateClass, MAX_METRIC_LIMIT, MetricAnswer,
+    MetricList, MetricRequest,
 };
 
 use super::{invalid, run_id};
@@ -122,6 +122,19 @@ fn request(uri: &Uri) -> Result<MetricRequest, Error> {
             "limit" => {
                 let limit = number(&text).filter(|limit| (1..=MAX_METRIC_LIMIT).contains(limit));
                 request.limit = limit.ok_or_else(|| invalid(&name))?;
+            }
+            "base_policy" | "base_condition" => {
+                let number = number(&text).filter(|number| *number > 0);
+                let number = Some(number.ok_or_else(|| invalid(&name))?);
+                if name == "base_policy" {
+                    request.base_policy = number;
+                } else {
+                    request.base_condition = number;
+                }
+            }
+            "difference" => {
+                let difference = DifferenceType::from_key(&text);
+                request.difference = Some(difference.ok_or_else(|| invalid(&name))?);
             }
             "offset" => request.offset = number(&text).ok_or_else(|| invalid(&name))?,
             _ => {

@@ -877,10 +877,12 @@ curl -fsS "$api/simulation/$run_id/metric?metric=stock_value&by=day,policy&stat=
 curl -fsS "$api/simulation/$run_id/metric?metric=stock_value,missed_lines&by=policy,trial" | jq '.rows'
 curl -fsS "$api/simulation/$run_id/metric?metric=lines_due&by=item,late_class&policy=1&stat=mean,sum" | jq '.rows[:4]'
 curl -fsS "$api/simulation/$run_id/metric?metric=job_cost_difference&by=week,site&policy=1&stat=mean,p25,p75" | jq '.rows[:4]'
+curl -fsS "$api/simulation/$run_id/metric?metric=missed_lines&by=item&policy=2&base_policy=1&sort=-difference.missed_lines.mean" | jq '.rows[:4]'
 ```
 
 - `metric` takes up to four metrics and `by` up to three dimensions. With `trial` in `by`, each row has the single value of its trial.
 - Every statistic comes from the values of the trials. The service never calculates a percentile from other percentiles.
+- `base_policy` and `base_condition` compare each row with another policy or condition. The row then also has `base`, `difference` and `percent`. `difference=by_trial` first compares the same trial of both sides, and this is the default. `difference=of_statistics` compares the two statistics.
 - For sales lines, day and week are those of the need date. For all other metrics they are calendar days. `date_basis` names the meaning.
 - The stock value and the costs of completed jobs can also have the dimension `site`. A job counts completely on the day of its end.
 - Two work centers can share a station, so `stop_hours` of several work centers have no sum. Then `work_center` must be in `by`. The list names such dimensions in `single_value`.

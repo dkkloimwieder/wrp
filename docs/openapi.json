@@ -2496,6 +2496,74 @@
       "SimulationMetricAnswer": {
         "additionalProperties": false,
         "properties": {
+          "base": {
+            "additionalProperties": false,
+            "description": "What the differences compare the rows with. A null policy or condition means that each row has the base in its own policy or condition. Null without a base.",
+            "properties": {
+              "condition": {
+                "additionalProperties": false,
+                "properties": {
+                  "label": {
+                    "type": "string"
+                  },
+                  "value": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "label",
+                  "value"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "difference": {
+                "enum": [
+                  "by_trial",
+                  "of_statistics"
+                ],
+                "type": "string"
+              },
+              "policy": {
+                "additionalProperties": false,
+                "properties": {
+                  "label": {
+                    "type": "string"
+                  },
+                  "value": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "label",
+                  "value"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "trials": {
+                "description": "Number of compared trials.",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "condition",
+              "difference",
+              "policy",
+              "trials"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "dimensions": {
             "description": "The dimensions of by in their order.",
             "items": {
@@ -2504,7 +2572,7 @@
             "type": "array"
           },
           "failed": {
-            "description": "The selected policies and conditions without results. They have no rows. A missing row of a count means 0 only for the others.",
+            "description": "The selected policies and conditions without results, and bases without results. The selected ones have no rows. A missing row of a count means 0 only for the others.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -2518,12 +2586,21 @@
                 "policy": {
                   "minimum": 1,
                   "type": "integer"
+                },
+                "side": {
+                  "description": "shown: the case has no rows. base: the rows that it is the base of have no difference.",
+                  "enum": [
+                    "shown",
+                    "base"
+                  ],
+                  "type": "string"
                 }
               },
               "required": [
                 "condition",
                 "error_message",
-                "policy"
+                "policy",
+                "side"
               ],
               "type": "object"
             },
@@ -2558,6 +2635,22 @@
                   "enum": [
                     "calendar_day",
                     "need_date",
+                    null
+                  ],
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "difference_unit": {
+                  "description": "Unit of rows[].difference. From 80 to 90 percent are 10 points and not 10 percent. Null without a base.",
+                  "enum": [
+                    "money",
+                    "days",
+                    "hours",
+                    "percent_points",
+                    "count",
+                    "item_unit",
                     null
                   ],
                   "type": [
@@ -2629,6 +2722,7 @@
               "required": [
                 "better",
                 "date_basis",
+                "difference_unit",
                 "key",
                 "label",
                 "unit"
@@ -2641,6 +2735,137 @@
             "items": {
               "additionalProperties": false,
               "properties": {
+                "base": {
+                  "additionalProperties": false,
+                  "description": "The same values of the base. Only with a base. Null if the base has no results.",
+                  "properties": {
+                    "assembly_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "assembly_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "average_days_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_lot_size": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_material": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_run_time": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_scrap": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_source": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_source_received": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "days_past_need": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "finished_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "finished_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "inventory_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_stock_quantity": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_stock_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "job_cost_at_standard": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "job_cost_difference": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "lines_due": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "lines_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "lines_not_shipped": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "lines_on_time": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "load_pct": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "loss_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "max_days_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "missed_lines": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "open_late_lines": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "output_standard_cost": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "processing_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "processing_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "purchased_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "purchased_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "run_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "setup_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "stock_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "stock_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "stop_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "transit_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "transit_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "wip_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "wip_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    }
+                  },
+                  "required": [],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
                 "by": {
                   "additionalProperties": false,
                   "properties": {
@@ -2704,6 +2929,268 @@
                   },
                   "required": [],
                   "type": "object"
+                },
+                "difference": {
+                  "additionalProperties": false,
+                  "description": "The shown values minus those of the base. If better is lower, a value below zero is good. count is the number of trials with a difference, and only with by_trial. Only with a base. Null if the base has no results.",
+                  "properties": {
+                    "assembly_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "assembly_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "average_days_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_lot_size": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_material": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_run_time": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_scrap": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_source": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_source_received": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "days_past_need": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "finished_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "finished_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "inventory_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_stock_quantity": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_stock_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "job_cost_at_standard": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "job_cost_difference": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "lines_due": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "lines_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "lines_not_shipped": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "lines_on_time": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "load_pct": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "loss_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "max_days_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "missed_lines": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "open_late_lines": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "output_standard_cost": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "processing_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "processing_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "purchased_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "purchased_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "run_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "setup_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "stock_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "stock_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "stop_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "transit_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "transit_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "wip_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "wip_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    }
+                  },
+                  "required": [],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "percent": {
+                  "additionalProperties": false,
+                  "description": "The difference in percent of the amount of the base. With by_trial, all statistics of a row have the mean of the base as their base. Null if the base is 0. It never has count. Only with a base. Null if the base has no results.",
+                  "properties": {
+                    "assembly_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "assembly_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "average_days_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_lot_size": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_material": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_run_time": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_scrap": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_source": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "cause_source_received": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "days_past_need": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "finished_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "finished_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "inventory_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_stock_quantity": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "item_stock_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "job_cost_at_standard": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "job_cost_difference": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "lines_due": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "lines_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "lines_not_shipped": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "lines_on_time": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "load_pct": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "loss_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "max_days_late": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "missed_lines": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "open_late_lines": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "output_standard_cost": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "processing_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "processing_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "purchased_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "purchased_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "run_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "setup_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "stock_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "stock_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "stop_hours": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "transit_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "transit_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "wip_value": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    },
+                    "wip_value_peak": {
+                      "$ref": "#/components/schemas/SimulationMetricValues"
+                    }
+                  },
+                  "required": [],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
                 },
                 "values": {
                   "additionalProperties": false,
@@ -2855,6 +3342,7 @@
           }
         },
         "required": [
+          "base",
           "dimensions",
           "failed",
           "filters",
@@ -2976,7 +3464,11 @@
               "unsupported_statistic",
               "statistic_of_one_trial",
               "unsupported_sort",
-              "not_recorded"
+              "not_recorded",
+              "missing_base",
+              "unknown_base",
+              "unsupported_difference",
+              "too_many_rows"
             ],
             "type": "string"
           },
@@ -3008,6 +3500,30 @@
       "SimulationMetricList": {
         "additionalProperties": false,
         "properties": {
+          "differences": {
+            "description": "Types of a difference to a base. by_trial first takes the difference of each trial and then the statistics of these differences. of_statistics takes the difference of the two statistics. Always show the label, because the numbers differ.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "key": {
+                  "enum": [
+                    "by_trial",
+                    "of_statistics"
+                  ],
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key",
+                "label"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
           "dimensions": {
             "items": {
               "additionalProperties": false,
@@ -3104,6 +3620,7 @@
           }
         },
         "required": [
+          "differences",
           "dimensions",
           "max_dimensions",
           "max_metrics",
@@ -33597,7 +34114,7 @@
     },
     "/api/simulation/{id}/metric": {
       "get": {
-        "description": "For each group, the service first calculates one value for each trial and then the statistics over these values. It never calculates a statistic from another statistic. A group without any fact has no row. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. With several metrics, a metric without a fact in the group has 0 for a count or a cost of completed jobs, and null for all others. A record that does not exist gives total 0. A run that is not completed gives 409.",
+        "description": "For each group, the service first calculates one value for each trial and then the statistics over these values. It never calculates a statistic from another statistic. A group without any fact has no row. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. With several metrics, a metric without a fact in the group has 0 for a count or a cost of completed jobs, and null for all others. With base_policy or base_condition, each row also has the values of its base and the differences. The filters policy and condition select only the shown rows, and all others apply to both sides. A group of only one side also has a row. A count and a cost of completed jobs then have 0 on the other side, and all others have no difference. For a difference in each trial, a trial with lines and without a late line has 0 days late. An answer with a base has at most 500000 rows on all pages. A record that does not exist gives total 0. A run that is not completed gives 409.",
         "parameters": [
           {
             "in": "path",
@@ -33932,7 +34449,38 @@
             "style": "form"
           },
           {
-            "description": "Dimensions of by, or a metric and a statistic such as missed_lines.mean. With trial in by, the statistic is value. A minus sign in front sorts from high to low. Missing values come last. The default is the order of by.",
+            "description": "Compares each row with the row of this policy and the same other dimensions. Without base_condition, the base has the condition of the row.",
+            "in": "query",
+            "name": "base_policy",
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Compares each row with the row of this condition. Without base_policy, the base has the policy of the row.",
+            "in": "query",
+            "name": "base_condition",
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Type of the difference. Only with a base. With trial in by, only by_trial is possible.",
+            "in": "query",
+            "name": "difference",
+            "schema": {
+              "default": "by_trial",
+              "enum": [
+                "by_trial",
+                "of_statistics"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Dimensions of by, or a metric and a statistic such as missed_lines.mean. With trial in by, the statistic is value. With a base also difference.missed_lines.mean and percent.missed_lines.mean. A minus sign in front sorts from high to low. Missing values come last. The default is the order of by.",
             "explode": false,
             "in": "query",
             "name": "sort",

@@ -2,8 +2,8 @@
 
 use serde_json::{Value, json};
 use wamn_sim::metric::{
-    DEFAULT_METRIC_LIMIT, Dimension, DimensionType, LateClass, MAX_DIMENSIONS, MAX_METRIC_LIMIT,
-    MAX_METRICS, METRICS, MetricFaultCode, MetricStatistic,
+    DEFAULT_METRIC_LIMIT, DifferenceType, Dimension, DimensionType, LateClass, MAX_DIMENSIONS,
+    MAX_METRIC_LIMIT, MAX_METRICS, METRICS, MetricFaultCode, MetricStatistic,
 };
 
 use super::calls::{JSON, error_schema, operation, response};
@@ -33,6 +33,10 @@ fn statistic_keys() -> Vec<&'static str> {
 fn unit() -> Value {
     json!({"type":"string","enum":["money","days","hours","percent","count","item_unit"],
            "description":"money is the one currency of the catalog. item_unit is the base unit of the item, see details.unit of its member."})
+}
+
+fn difference_keys() -> Vec<&'static str> {
+    DifferenceType::ALL.map(DifferenceType::key).to_vec()
 }
 
 fn better() -> Value {
@@ -80,6 +84,7 @@ fn schemas(schemas: &mut Value) {
         "metrics":array(reference("SimulationMetric")),
         "dimensions":array(dimension),
         "statistics":array(label(statistic_keys())),
+        "differences":with_note(array(label(difference_keys())), "Types of a difference to a base. by_trial first takes the difference of each trial and then the statistics of these differences. of_statistics takes the difference of the two statistics. Always show the label, because the numbers differ."),
         "max_metrics":{"type":"integer"},
         "max_dimensions":{"type":"integer"}
     }));
@@ -130,26 +135,46 @@ fn schemas(schemas: &mut Value) {
     let values = METRICS
         .iter()
         .map(|metric| (metric.key.to_owned(), reference("SimulationMetricValues")));
+    let values = object(Value::Object(values.collect()), &[]);
+    let part = |note: &str| {
+        let note = format!("{note} Only with a base. Null if the base has no results.");
+        nullable(with_note(values.clone(), &note))
+    };
+    let numbered = complete(json!({
+        "value":{"type":"integer","minimum":1},
+        "label":{"type":"string"}
+    }));
     schemas["SimulationMetricAnswer"] = complete(json!({
         "metrics":with_note(array(complete(json!({
             "key":{"type":"string","enum":metric_keys()},
             "label":{"type":"string"},
             "unit":unit(),
             "better":better(),
-            "date_basis":date_basis()
+            "date_basis":date_basis(),
+            "difference_unit":nullable(json!({"type":"string","enum":["money","days","hours","percent_points","count","item_unit"],"description":"Unit of rows[].difference. From 80 to 90 percent are 10 points and not 10 percent. Null without a base."}))
         }))), "The requested metrics in their order. One answer can mix both meanings of day and week."),
         "statistics":with_note(array(json!({"type":"string"})), "Names of the values in each row. With trial in by, only value."),
         "dimensions":with_note(array(reference("SimulationMetricDimension")), "The dimensions of by in their order."),
         "filters":with_note(array(reference("SimulationMetricDimension")), "Each other dimension with a filter, for a title."),
+        "base":nullable(with_note(complete(json!({
+            "policy":nullable(numbered.clone()),
+            "condition":nullable(numbered),
+            "difference":{"type":"string","enum":difference_keys()},
+            "trials":{"type":"integer","minimum":0,"description":"Number of compared trials."}
+        })), "What the differences compare the rows with. A null policy or condition means that each row has the base in its own policy or condition. Null without a base.")),
         "failed":with_note(array(complete(json!({
             "policy":{"type":"integer","minimum":1},
             "condition":{"type":"integer","minimum":1},
+            "side":{"type":"string","enum":["shown","base"],"description":"shown: the case has no rows. base: the rows that it is the base of have no difference."},
             "error_message":{"type":"string"}
-        }))), "The selected policies and conditions without results. They have no rows. A missing row of a count means 0 only for the others."),
-        "rows":array(complete(json!({
+        }))), "The selected policies and conditions without results, and bases without results. The selected ones have no rows. A missing row of a count means 0 only for the others."),
+        "rows":array(object(json!({
             "by":object(Value::Object(by.into_iter().collect()), &[]),
-            "values":object(Value::Object(values.collect()), &[])
-        }))),
+            "values":values.clone(),
+            "base":part("The same values of the base."),
+            "difference":part("The shown values minus those of the base. If better is lower, a value below zero is good. count is the number of trials with a difference, and only with by_trial."),
+            "percent":part("The difference in percent of the amount of the base. With by_trial, all statistics of a row have the mean of the base as their base. Null if the base is 0. It never has count.")
+        }), &["by", "values"])),
         "total":{"type":"integer","minimum":0,"description":"Rows of all pages."}
     }));
     schemas["SimulationMetricError"] = complete(json!({
@@ -244,8 +269,14 @@ fn read() -> Value {
         }
     }
     parameters.extend([
+        json!({"in":"query","name":"base_policy","schema":{"type":"integer","minimum":1},
+            "description":"Compares each row with the row of this policy and the same other dimensions. Without base_condition, the base has the condition of the row."}),
+        json!({"in":"query","name":"base_condition","schema":{"type":"integer","minimum":1},
+            "description":"Compares each row with the row of this condition. Without base_policy, the base has the policy of the row."}),
+        json!({"in":"query","name":"difference","schema":{"type":"string","enum":difference_keys(),"default":DifferenceType::default().key()},
+            "description":"Type of the difference. Only with a base. With trial in by, only by_trial is possible."}),
         json!({"in":"query","name":"sort","style":"form","explode":false,"schema":array(json!({"type":"string"})),
-            "description":"Dimensions of by, or a metric and a statistic such as missed_lines.mean. With trial in by, the statistic is value. A minus sign in front sorts from high to low. Missing values come last. The default is the order of by."}),
+            "description":"Dimensions of by, or a metric and a statistic such as missed_lines.mean. With trial in by, the statistic is value. With a base also difference.missed_lines.mean and percent.missed_lines.mean. A minus sign in front sorts from high to low. Missing values come last. The default is the order of by."}),
         json!({"in":"query","name":"limit","schema":{"type":"integer","minimum":1,"maximum":MAX_METRIC_LIMIT,"default":DEFAULT_METRIC_LIMIT}}),
         json!({"in":"query","name":"offset","schema":{"type":"integer","minimum":0,"default":0}}),
     ]);
@@ -255,6 +286,11 @@ fn read() -> Value {
          It never calculates a statistic from another statistic. \
          A group without any fact has no row. The costs of completed jobs are sums over the days, so a day without a completed job has 0. For a count, a missing row means 0, but not for a policy and condition in failed. \
          With several metrics, a metric without a fact in the group has 0 for a count or a cost of completed jobs, and null for all others. \
+         With base_policy or base_condition, each row also has the values of its base and the differences. \
+         The filters policy and condition select only the shown rows, and all others apply to both sides. \
+         A group of only one side also has a row. A count and a cost of completed jobs then have 0 on the other side, and all others have no difference. \
+         For a difference in each trial, a trial with lines and without a late line has 0 days late. \
+         An answer with a base has at most 500000 rows on all pages. \
          A record that does not exist gives total 0. \
          A run that is not completed gives 409."
     );
