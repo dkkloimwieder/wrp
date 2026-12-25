@@ -960,8 +960,8 @@ async fn work_that_fits_no_shift_names_the_order_and_the_hours(pool: PgPool) -> 
     assert_eq!(
         message,
         "policy \"base\", trial 1, plan of 2026-01-05: the plan does not fit the factory: \
-         operation test-cap-test-site-A-10 of \
-         planned:test-cap/test-site/COMMON/2026-01-10/2026-01-13/2 needs 1800 seconds of setup \
+         operation test-cap-test-site-A-10 of the work order for 2 of item test-cap at site \
+         test-site, planned for 2026-01-13, needs 1800 seconds of setup \
          and 72000 seconds of run, but no shift of its stations is long enough from now on"
     );
     Ok(())

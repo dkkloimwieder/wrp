@@ -245,7 +245,7 @@ impl<'a> Shop<'a> {
             let seconds = run_s(key, step, station.efficiency_factor)?;
             if i32::try_from(seconds).is_err() {
                 return Err(error::invalid_plan(format!(
-                    "operation {} of {key} needs {seconds} seconds, and {} is the limit",
+                    "operation {} of {order} needs {seconds} seconds, and {} is the limit",
                     step.durable_key,
                     i32::MAX
                 )));
@@ -270,7 +270,7 @@ impl<'a> Shop<'a> {
             },
         );
         Err(error::invalid_plan(format!(
-            "operation {} of {key} {work}",
+            "operation {} of {order} {work}",
             step.durable_key
         )))
     }
