@@ -11,16 +11,16 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use mrp_core::{ExtKey, PlannedOrderId};
 use rust_decimal::Decimal;
-use sched_core::{SchedTime, SchedulingResult, SchedulingSnapshot};
+use sched_core::{SchedTime, SchedulingResult, SchedulingSnapshot, Trip};
 use sim_core::SimError;
 use sim_core::assign::NewPlan;
 use sim_core::engine::{NoObserver, Observer, PartUse, Planner, TrialPlan, simulate};
 use sim_core::fixture::plant::PlantInputs;
-use sim_core::ids::{JobId, PurchaseId, SaleId, WorkRef};
+use sim_core::ids::{JobId, PurchaseId, SaleId, TransferId, WorkRef};
 use sim_core::planner::{PlanWatch, PolicyPlanner, Stage};
 use sim_core::release::ReleaseRule;
 use sim_core::stations::Schedule;
-use sim_core::world::{OperationRun, OperationStatus, Purchase, World};
+use sim_core::world::{OperationRun, OperationStatus, Purchase, Transfer, World};
 
 /// Seconds of one finished operation by date, with its work center.
 pub type BookedDays = (ExtKey, BTreeMap<NaiveDate, i64>);
@@ -47,6 +47,12 @@ pub enum Event {
     Placed(PlannedOrderId, PurchaseId),
     /// The goods of a purchase arrived.
     Received(PurchaseId),
+    /// A planned transfer was ordered.
+    Ordered(PlannedOrderId, TransferId),
+    /// The goods of a transfer left their site.
+    Dispatched(TransferId),
+    /// The goods of a transfer arrived.
+    Arrived(TransferId),
     /// An operation took its parts and started. The number is its position in the route.
     Started(JobId, usize, SchedTime),
     /// An operation ended.
@@ -168,6 +174,31 @@ impl Observer for Floor<'_> {
     ) -> Result<Purchase, SimError> {
         self.0.add(Event::Received(id));
         NoObserver.receive_purchase(world, id, usable_at)
+    }
+
+    fn order_transfer(
+        &mut self,
+        world: &mut World,
+        lot: PlannedOrderId,
+    ) -> Result<TransferId, SimError> {
+        let id = NoObserver.order_transfer(world, lot)?;
+        self.0.add(Event::Ordered(lot, id));
+        Ok(id)
+    }
+
+    fn dispatch(&mut self, world: &mut World, id: TransferId, trip: Trip) -> Result<(), SimError> {
+        self.0.add(Event::Dispatched(id));
+        NoObserver.dispatch(world, id, trip)
+    }
+
+    fn receive_transfer(
+        &mut self,
+        world: &mut World,
+        id: TransferId,
+        usable_at: SchedTime,
+    ) -> Result<Transfer, SimError> {
+        self.0.add(Event::Arrived(id));
+        NoObserver.receive_transfer(world, id, usable_at)
     }
 
     fn create_job(&mut self, world: &mut World, lot: PlannedOrderId) -> Result<JobId, SimError> {

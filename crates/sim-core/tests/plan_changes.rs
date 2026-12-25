@@ -1,7 +1,7 @@
 //! Small plants with all work on time: no plan may differ from the one before it.
 //!
 //! A new plan takes the released work as given, so it must find the same orders on the same
-//! days for the rest. `crates/wamn-sim/tests/plan_changes.rs` runs cases A to C on a database.
+//! days for the rest. `crates/wamn-sim/tests/plan_changes.rs` runs the cases on a database.
 //! The check itself is in `sim_core::fixture::changes`.
 
 use std::collections::BTreeMap;

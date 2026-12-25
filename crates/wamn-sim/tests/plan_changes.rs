@@ -346,6 +346,17 @@ async fn row_14_case_c_on_the_database(pool: PgPool) -> TestResult {
     Ok(())
 }
 
+/// Test 13 of the order of the whole units, for the case with a second site and transfers.
+///
+/// The plans with the memory are equal. Without it the lots differ for the same reasons as in
+/// case C, so only their number is here.
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_case_d_on_the_database(pool: PgPool) -> TestResult {
+    let different = run(&pool, &case_d(), 7).await?;
+    assert_eq!(different.len(), 28);
+    Ok(())
+}
+
 // The known differences if somebody works with the plain commands on every day.
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -420,6 +431,12 @@ async fn row_14_case_b_has_the_same_schedule_without_a_release_ahead(pool: PgPoo
 #[sqlx::test(migrations = "../../migrations")]
 async fn row_14_case_c_has_the_same_schedule_without_a_release_ahead(pool: PgPool) -> TestResult {
     run(&pool, &case_c(), 0).await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_14_case_d_has_the_same_schedule_without_a_release_ahead(pool: PgPool) -> TestResult {
+    run(&pool, &case_d(), 0).await?;
     Ok(())
 }
 

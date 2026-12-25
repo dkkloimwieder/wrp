@@ -4,7 +4,7 @@
 //! write the same description with the same identifiers. A test reads the start
 //! data back from the database and compares both.
 //!
-//! In every plant, one lot fills a shift or half of it, and every route has one
+//! In cases A to D, one lot fills a shift or half of it, and every route has one
 //! operation. So the scheduler can always do the work on the days that MRP booked,
 //! and no operation runs at midnight. The scheduler of the database does not know
 //! running work.
@@ -111,8 +111,10 @@ pub struct Step {
 pub struct Part {
     /// Item number of the part.
     pub item: String,
-    /// Units for one unit of the product.
-    pub quantity: u32,
+    /// Units for one unit of the product, without the allowance.
+    pub quantity: Decimal,
+    /// Scrap allowance as a rate. The planner adds it to each need.
+    pub allowance: Decimal,
     /// Position of the operation that uses the part.
     pub step: usize,
 }
@@ -149,6 +151,8 @@ pub struct Good {
     pub lead_days: u32,
     /// Units of each order, or absent for any number.
     pub lot: Option<u32>,
+    /// Good units for each 100 units that start.
+    pub yield_pct: u32,
     /// Units in stock at the start.
     pub stock: u32,
 }
@@ -256,6 +260,7 @@ impl PlantSpec {
             supply,
             lead_days,
             lot,
+            yield_pct: 100,
             stock: 0,
         });
     }
@@ -290,7 +295,8 @@ impl PlantSpec {
         });
         let parts = parts.iter().map(|&(item, quantity, step)| Part {
             item: item.to_owned(),
-            quantity,
+            quantity: quantity.into(),
+            allowance: Decimal::ZERO,
             step,
         });
         let supply = Supply::Make {
@@ -299,6 +305,32 @@ impl PlantSpec {
         };
         let site = self.site_of(site);
         self.good(item, site, supply, 1, Some(lot));
+    }
+
+    /// Lets each order of a made item have any number of units, with this planned yield.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the first site does not have the item.
+    pub fn free_lots(&mut self, item: &str, yield_pct: u32) {
+        let good = self.good_at(item, 0);
+        let good = &mut self.goods[good];
+        (good.lot, good.yield_pct) = (None, yield_pct);
+    }
+
+    /// Changes the units and the scrap allowance of a part of an item at the first site.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the item does not use the part.
+    pub fn part_need(&mut self, item: &str, part: &str, quantity: Decimal, allowance: Decimal) {
+        let good = self.good_at(item, 0);
+        let parts = match &mut self.goods[good].supply {
+            Supply::Make { parts, .. } => parts.as_mut_slice(),
+            Supply::Buy | Supply::Transfer { .. } => &mut [],
+        };
+        let row = position(parts, "the item must use the part", |row| row.item == part);
+        (parts[row].quantity, parts[row].allowance) = (quantity, allowance);
     }
 
     /// Adds a sale from the first site.
@@ -526,9 +558,9 @@ impl PlantSpec {
             durable_key: self.line_number(good, row, part),
             bom_operation_line_id: key(Row::Line, part_of(good, row)),
             component_item_id: key(Row::Item, self.item(&part.item)),
-            quantity_per_unit: part.quantity.into(),
+            quantity_per_unit: part.quantity,
             comp_rate: Decimal::ONE,
-            scrap_allowance_rate: Decimal::ZERO,
+            scrap_allowance_rate: part.allowance,
         })
         .collect()
     }
@@ -637,7 +669,7 @@ impl PlantSpec {
             lead_time_days: good.lead_days,
             lead_time_fixed_days: make.then_some(Decimal::ZERO),
             lead_time_per_unit_days: self.days_per_unit(good),
-            yield_pct: Decimal::ONE_HUNDRED,
+            yield_pct: good.yield_pct.into(),
             min_order_qty: Decimal::ZERO,
             max_order_qty: good.lot.map(Decimal::from),
             order_multiple: good.lot.map(Decimal::from),

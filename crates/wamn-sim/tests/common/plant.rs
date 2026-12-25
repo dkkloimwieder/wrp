@@ -23,7 +23,7 @@ use sim_core::fixture::changes::{
 };
 use sim_core::fixture::date;
 use sim_core::fixture::plant::{PlantSpec, Row, Supply, id, part_of, sales_order_number};
-use sim_core::ids::{JobId, PurchaseId, WorkRef};
+use sim_core::ids::{JobId, PurchaseId, TransferId, WorkRef};
 use sqlx::PgPool;
 use uuid::Uuid;
 use wamn_mrp::ops::{ReceivePoLine, receive_po_line};
@@ -61,6 +61,8 @@ pub struct Shop<'a> {
     pub shipped: BTreeMap<usize, DateTime<Utc>>,
     /// Order and line of each purchase.
     purchases: BTreeMap<PurchaseId, (Uuid, Uuid)>,
+    /// Order and line of each transfer.
+    transfers: BTreeMap<TransferId, (Uuid, Uuid)>,
 }
 
 impl<'a> Shop<'a> {
@@ -77,6 +79,7 @@ impl<'a> Shop<'a> {
             jobs: BTreeMap::new(),
             shipped: BTreeMap::new(),
             purchases: BTreeMap::new(),
+            transfers: BTreeMap::new(),
         };
         shop.partners().await?;
         shop.sites().await?;
@@ -275,8 +278,8 @@ impl<'a> Shop<'a> {
             sqlx::query(
                 "INSERT INTO item_source (id, item_id, site_location_id, source_type, vendor_id, bom_id,
                      bom_revision_id, src_site_location_id, lead_time_days, max_order_qty,
-                     order_multiple, standard_lot_qty)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11)",
+                     order_multiple, standard_lot_qty, yield_pct)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12)",
             )
             .bind(key(Row::Source, n))
             .bind(item)
@@ -293,6 +296,7 @@ impl<'a> Shop<'a> {
             .bind(i32::try_from(good.lead_days)?)
             .bind(good.lot.map(units))
             .bind(good.lot.filter(|_| make).map(units))
+            .bind(units(good.yield_pct))
             .execute(self.pool)
             .await?;
         }
@@ -354,8 +358,8 @@ impl<'a> Shop<'a> {
         for (row, part) in parts.iter().enumerate() {
             sqlx::query(
                 "INSERT INTO bom_operation_line (id, bom_operation_id, line_number, number, item_id,
-                     quantity_per_unit, uom_id, type_id, status_id, requirement_id)
-                 SELECT $1, $2, $3, $4, $5, $6, $7,
+                     quantity_per_unit, scrap_allowance_rate, uom_id, type_id, status_id, requirement_id)
+                 SELECT $1, $2, $3, $4, $5, $6, $7, $8,
                         (SELECT id FROM bom_operation_line_type WHERE code = 'input'), id,
                         (SELECT id FROM operation_requirement WHERE code = 'material')
                  FROM bom_operation_line_status WHERE code = 'active'",
@@ -365,7 +369,8 @@ impl<'a> Shop<'a> {
             .bind(i32::try_from(row + 1)?)
             .bind(self.plant.line_number(n, row, part))
             .bind(key(Row::Item, self.plant.item(&part.item)))
-            .bind(units(part.quantity))
+            .bind(part.quantity)
+            .bind(part.allowance)
             .bind(self.uom)
             .execute(self.pool)
             .await?;
@@ -487,6 +492,45 @@ impl<'a> Shop<'a> {
                 let (order, line) = self.purchases[purchase];
                 self.receive(order, line).await?;
             }
+            Event::Ordered(lot, transfer) => {
+                let order = self
+                    .convert(self.lots[usize::try_from(lot.0)? - 1], "TO")
+                    .await?;
+                let line = sqlx::query_scalar(
+                    "SELECT id FROM transfer_order_line WHERE transfer_order_id = $1",
+                )
+                .bind(order)
+                .fetch_one(self.pool)
+                .await?;
+                self.transfers.insert(*transfer, (order, line));
+            }
+            Event::Dispatched(transfer) => {
+                let line = self.transfers[transfer].1;
+                let (item, origin, quantity): (Uuid, Uuid, Decimal) = sqlx::query_as(
+                    "UPDATE transfer_order_line l SET fulfilled_quantity = quantity
+                     FROM transfer_order t WHERE l.id = $1 AND t.id = l.transfer_order_id
+                     RETURNING l.item_id, t.src_site_location_id, l.quantity",
+                )
+                .bind(line)
+                .fetch_one(self.pool)
+                .await?;
+                let enough = self.take_stock(item, self.site(origin), quantity).await?;
+                assert!(enough, "the origin has fewer units than the simulation");
+            }
+            Event::Arrived(transfer) => {
+                let (order, line) = self.transfers[transfer];
+                let (item, site, quantity): (Uuid, Uuid, Decimal) = sqlx::query_as(
+                    "UPDATE transfer_order_line l SET received_quantity = quantity,
+                            status_id = (SELECT id FROM transfer_order_line_status WHERE code = 'closed')
+                     FROM transfer_order t WHERE l.id = $1 AND t.id = l.transfer_order_id
+                     RETURNING l.item_id, t.dst_site_location_id, l.quantity",
+                )
+                .bind(line)
+                .fetch_one(self.pool)
+                .await?;
+                self.add_stock(item, self.site(site), quantity).await?;
+                self.progress.finished.insert(format!("TO-{order}"));
+            }
             Event::Started(job, step, now) => {
                 self.start(self.jobs[job], line(*step)?, time(*now)).await?;
             }
@@ -583,6 +627,9 @@ impl<'a> Shop<'a> {
                 SupplyType::WorkOrder => self.jobs[&JobId::from_key(id).ok_or("a job")?],
                 SupplyType::PurchaseOrderLine => {
                     self.purchases[&PurchaseId::from_key(id).ok_or("a purchase")?].1
+                }
+                SupplyType::TransferAwaitingDispatch | SupplyType::TransferInTransit => {
+                    self.transfers[&TransferId::from_key(id).ok_or("a transfer")?].1
                 }
                 other => return Err(format!("no key for {other:?}").into()),
             };
@@ -819,24 +866,18 @@ impl<'a> Shop<'a> {
 
     /// Reports the start of an operation, which takes its parts.
     async fn start(&self, order: Uuid, line: i32, now: DateTime<Utc>) -> TestResult {
-        let parts: Vec<(Uuid, Uuid, Uuid, Decimal)> = sqlx::query_as(
-            "SELECT l.id, l.item_id, w.site_location_id, l.expected_quantity
-             FROM work_order_operation_line l JOIN work_order_operation o ON o.id = l.work_order_operation_id
-             JOIN work_order w ON w.id = o.work_order_id
-             WHERE w.id = $1 AND o.line_number = $2 ORDER BY l.line_number",
-        )
-        .bind(order)
-        .bind(line)
-        .fetch_all(self.pool)
-        .await?;
-        for (part, item, site, quantity) in parts {
+        let parts = self.open_parts(order).await?;
+        for (_, part, item, site, quantity) in parts.into_iter().filter(|row| row.0 == line) {
             if !self.take_stock(item, self.site(site), quantity).await? {
                 return Err(format!("order {order} starts at {now} without its parts").into());
             }
-            sqlx::query("UPDATE work_order_operation_line SET consumed_quantity = expected_quantity WHERE id = $1")
-                .bind(part)
-                .execute(self.pool)
-                .await?;
+            sqlx::query(
+                "UPDATE work_order_operation_line SET consumed_quantity = $2 WHERE id = $1",
+            )
+            .bind(part)
+            .bind(quantity)
+            .execute(self.pool)
+            .await?;
         }
         sqlx::query(
             "WITH header AS (
@@ -858,11 +899,27 @@ impl<'a> Shop<'a> {
         Ok(())
     }
 
+    /// Open needs of an order: line number of the operation, input line, item, site and units.
+    async fn open_parts(&self, order: Uuid) -> TestResult<Vec<(i32, Uuid, Uuid, Uuid, Decimal)>> {
+        let rows = sqlx::query_as(
+            "SELECT o.line_number, l.id, l.item_id, w.site_location_id,
+                    open_part_need(l.expected_quantity, l.quantity_per_unit, l.scrap_allowance_rate,
+                                   l.consumed_quantity, 1, y.whole_units, w.start_qty,
+                                   scrapped_before(w.id, o.line_number))
+             FROM work_order w JOIN work_order_operation o ON o.work_order_id = w.id
+             JOIN work_order_operation_line l ON l.work_order_operation_id = o.id
+             JOIN item i ON i.id = l.item_id JOIN unit_of_measure_type y ON y.id = i.uom_type_id
+             WHERE w.id = $1 AND l.consumed_quantity = 0 ORDER BY o.line_number, l.line_number",
+        );
+        Ok(rows.bind(order).fetch_all(self.pool).await?)
+    }
+
     /// Reports the end of an operation. The last one brings the goods into stock.
     async fn end(&mut self, order: Uuid, line: i32, now: DateTime<Utc>) -> TestResult {
         sqlx::query(
             "WITH done AS (
-                 UPDATE production_execution_operation e SET ended_at = $3, completed_quantity = o.quantity
+                 UPDATE production_execution_operation e
+                 SET ended_at = $3, completed_quantity = o.quantity - scrapped_before($1, $2)
                  FROM work_order_operation o
                  WHERE o.id = e.work_order_operation_id AND o.work_order_id = $1 AND o.line_number = $2
                  RETURNING e.production_execution_id
@@ -883,13 +940,14 @@ impl<'a> Shop<'a> {
         .bind(line)
         .execute(self.pool)
         .await?;
+        // Units of the planned loss that nobody lost are good too.
         let done: Option<(Uuid, Uuid, Decimal)> = sqlx::query_as(
-            "UPDATE work_order w SET built_quantity = quantity,
+            "UPDATE work_order w SET built_quantity = start_qty - scrapped_quantity,
                     status_id = (SELECT id FROM work_order_status WHERE code = 'closed')
-             WHERE w.id = $1 AND NOT EXISTS (
+             WHERE w.id = $1 AND w.scrapped_quantity < w.start_qty AND NOT EXISTS (
                  SELECT FROM work_order_operation o JOIN work_order_operation_status s ON s.id = o.status_id
                  WHERE o.work_order_id = w.id AND s.open)
-             RETURNING w.item_id, w.site_location_id, w.quantity",
+             RETURNING w.item_id, w.site_location_id, w.built_quantity",
         )
         .bind(order)
         .fetch_optional(self.pool)
@@ -969,6 +1027,7 @@ struct NeedRow {
     sale: Option<Uuid>,
     planned_order: Option<Uuid>,
     work_order: Option<Uuid>,
+    transfer: Option<Uuid>,
 }
 
 impl Shop<'_> {
@@ -1023,11 +1082,12 @@ impl Shop<'_> {
         let needs: Vec<NeedRow> = sqlx::query_as(
             "SELECT r.id, i.number AS item, l.number AS site, r.need_date,
                     r.demand_sales_order_line_id AS sale, r.demand_planned_order_id AS planned_order,
-                    o.work_order_id AS work_order
+                    o.work_order_id AS work_order, t.transfer_order_id AS transfer
              FROM mrp_requirement r JOIN item i ON i.id = r.item_id
              JOIN location l ON l.id = r.site_location_id
              LEFT JOIN work_order_operation_line w ON w.id = r.demand_work_order_operation_line_id
              LEFT JOIN work_order_operation o ON o.id = w.work_order_operation_id
+             LEFT JOIN transfer_order_line t ON t.id = r.demand_transfer_order_line_id
              WHERE r.mrp_run_id = $1 ORDER BY r.id",
         )
         .bind(mrp)
@@ -1035,10 +1095,11 @@ impl Shop<'_> {
         .await?;
         let needs = needs.into_iter().map(|row| {
             let place: Place = (row.item, row.site);
-            let user = match (row.sale, row.planned_order, row.work_order) {
+            let user = match (row.sale, row.planned_order, row.work_order, row.transfer) {
                 (Some(sale), ..) => User::Sale(self.sales[&sale.to_string()].clone()),
-                (_, Some(order), _) => User::Order(format!("PLAN-{order}")),
-                (.., Some(order)) => User::Order(format!("WO-{order}")),
+                (_, Some(order), ..) => User::Order(format!("PLAN-{order}")),
+                (_, _, Some(order), _) => User::Order(format!("WO-{order}")),
+                (.., Some(order)) => User::Order(format!("TO-{order}")),
                 _ => return Err(format!("need {} has no user", row.id).into()),
             };
             Ok(NeedView {
@@ -1052,9 +1113,10 @@ impl Shop<'_> {
         let pegs: Vec<(Uuid, Option<String>, Decimal)> = sqlx::query_as(
             "SELECT p.requirement_id,
                     coalesce('PLAN-' || s.planned_order_id, 'WO-' || s.work_order_id,
-                             'PO-' || l.purchase_order_id), p.pegged_qty
+                             'PO-' || l.purchase_order_id, 'TO-' || t.transfer_order_id), p.pegged_qty
              FROM mrp_pegging p JOIN mrp_supply s ON s.id = p.supply_id AND s.mrp_run_id = p.mrp_run_id
              LEFT JOIN purchase_order_line l ON l.id = s.purchase_order_line_id
+             LEFT JOIN transfer_order_line t ON t.id = s.transfer_order_line_id
              WHERE p.mrp_run_id = $1 ORDER BY p.id",
         )
         .bind(mrp)
@@ -1130,8 +1192,21 @@ impl Shop<'_> {
         )
         .fetch_all(self.pool)
         .await?;
+        let transfers: Vec<OrderRow> = sqlx::query_as(
+            "SELECT t.id, i.number AS item, l.number AS site, 'transfer' AS order_type,
+                    coalesce(f.item_source_id::text, '') AS source, o.quantity,
+                    t.dispatch_at::date AS release_date, t.delivery_at::date AS receipt_date,
+                    t.delivery_at AS due_at, 0 AS split_index, '{}'::record[] AS parts, '{}'::record[] AS hours
+             FROM transfer_order t JOIN transfer_order_line o ON o.transfer_order_id = t.id
+             JOIN item i ON i.id = o.item_id JOIN location l ON l.id = t.dst_site_location_id
+             LEFT JOIN mrp_firm_planned_order f ON f.converted_transfer_order_id = t.id
+             WHERE o.received_quantity = 0 ORDER BY t.id",
+        )
+        .fetch_all(self.pool)
+        .await?;
         let work = work.into_iter().map(|row| row.view("WO"));
         let purchases = purchases.into_iter().map(|row| row.view("PO"));
-        work.chain(purchases).collect()
+        let transfers = transfers.into_iter().map(|row| row.view("TO"));
+        work.chain(purchases).chain(transfers).collect()
     }
 }
