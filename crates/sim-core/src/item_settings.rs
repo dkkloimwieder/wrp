@@ -851,11 +851,17 @@ fn rounded_needs(
         let more_starts = more_needs || loss && whole.contains(&node.item_id);
         for line in &bom.components {
             let item = &line.component_item_id;
+            let part = place(item, &node.site_location_id);
             let stored = line.scrap_allowance_rate * Decimal::ONE_HUNDRED;
-            let allowance = changed(&own.scrap_allowance_pct, group, stored);
+            // As in change_allowances, the line of a made part keeps its stored value.
+            let allowance = if is_made(context.group(&part)) {
+                stored
+            } else {
+                changed(&own.scrap_allowance_pct, group, stored)
+            };
             let exact = !loss && allowance.is_zero() && !context.fractional.contains(item);
             if more_starts || whole.contains(item) && !exact {
-                found.insert(place(item, &node.site_location_id));
+                found.insert(part);
             }
         }
     }

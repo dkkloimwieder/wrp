@@ -954,6 +954,15 @@ fn calculated_quantities_warn_about_small_part_needs_of_whole_items() {
     let none = json!({"safety_stock_days": {"set": 3}, "scrap_allowance_pct": {"set": "0"}});
     assert_eq!(warning(&stored, none), None);
 
+    // The allowance of a policy leaves out the frame, because the site makes it.
+    let mut frames = whole_shop(&["frame"], 100, "0");
+    let more = json!({"safety_stock_days": {"set": 3}, "scrap_allowance_pct": {"set": "2"}});
+    assert_eq!(warning(&frames, more), None);
+    // So the policy cannot remove its stored allowance.
+    frames.plant.catalog.boms[0].components[0].scrap_allowance_rate = dec("0.07");
+    let none = json!({"safety_stock_days": {"set": 3}, "scrap_allowance_pct": {"set": "0"}});
+    assert_eq!(warning(&frames, none), with("1 item", "frame at site"));
+
     // Each order for frames rounds up, so the frame needs more steel than the average.
     let chain = whole_shop(&["pump", "frame", "steel"], 90, "0");
     assert_eq!(
