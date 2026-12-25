@@ -633,6 +633,7 @@ Ctrl-C during `run` cancels the run. After a cancel, also from another process, 
 - MRP does not know future stops. It plans with complete daily hours.
 - MRP waits for each late order. It does not check whether a new purchase can arrive earlier.
 - The hours of a late lot are not visible for other lots. MRP can plan new work for days on which late work still waits.
+- The due time of a late planned lot can change after the release of other late lots. MRP can then give the lot another need. This changes only the order of late work.
 - With `schedule_days` below `replan_days`, the schedule of the simulation knows running work and the present dates of the supplies. The scheduler of the database does not.
 - With `release_days` 0, the lots of a group become real one after the other. The plan of the others can change then.
 - With `replan_days` above 1, a sale cannot take units that the plan assigned to a forecast before the next replan.
