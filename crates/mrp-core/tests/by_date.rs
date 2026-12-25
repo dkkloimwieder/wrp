@@ -4,6 +4,8 @@
 use mrp_core::fixture::{SnapshotBuilder, day};
 use mrp_core::{PlanningSnapshot, SupplyType, plan};
 
+#[path = "by_date/free_hours.rs"]
+mod free_hours;
 #[path = "by_date/plant.rs"]
 mod plant;
 #[path = "by_date/review.rs"]
@@ -177,6 +179,25 @@ fn an_empty_history_does_not_change_the_first_plan() {
         s.history = Some(mrp_core::PlanHistory::default());
         assert_eq!(plan(&s).unwrap(), without, "seed {seed}");
     }
+}
+
+#[test]
+fn with_free_hours_no_item_is_later_or_lower_than_without_capacity() {
+    let plants = number("BY_DATE_PLANTS").unwrap_or(60);
+    let mut worse = Vec::new();
+    for features in ["pslt", "sltk", "psltr"] {
+        for seed in 0..plants {
+            for late_orders in [false, true] {
+                worse.extend(free_hours::worse_items(seed, features, late_orders));
+            }
+        }
+    }
+    assert!(
+        worse.is_empty(),
+        "{} items:\n{}",
+        worse.len(),
+        worse.join("\n")
+    );
 }
 
 /// Prints the table of all features and ways to work.
