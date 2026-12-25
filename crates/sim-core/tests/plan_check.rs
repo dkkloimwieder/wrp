@@ -326,6 +326,113 @@ fn a_lot_for_another_open_need_is_the_same_lot() {
     assert!(found.iter().all(|row| row.reason == Reason::Group));
 }
 
+/// A chain of products with lots that cover the rest of the last need and a part of the next one.
+///
+/// Planned losses make such lots. Each lot serves two lots of the level above.
+fn shared_lots(day: u32, levels: u32, lots: u32) -> Plan {
+    let mut plan = Plan::new(day);
+    let name = |level: u32, lot: u32| format!("{level}/{lot}");
+    for level in 0..levels {
+        let first = plan.needs.len();
+        for lot in 0..lots {
+            let user = match level.checked_sub(1) {
+                Some(above) => User::Order(name(above, lot)),
+                None => User::Sale(format!("sale {lot}")),
+            };
+            let item = format!("item {level}");
+            plan.lot_of(&name(level, lot), &item, user, 5, (100, 100));
+        }
+        let earlier: Vec<_> = plan.needs[first..]
+            .iter()
+            .map(|need| need.id.clone())
+            .collect();
+        for (need, lot) in earlier.into_iter().zip(1..lots) {
+            plan.pegs.push(PegView {
+                need,
+                order: name(level, lot),
+                quantity: 1.into(),
+            });
+        }
+    }
+    plan
+}
+
+/// The number of ways from a lot to the sales doubles at each level. If the check follows each
+/// way, this test does not end.
+#[test]
+fn lots_with_shared_needs_name_each_sale_once() {
+    let (before, mut after) = (shared_lots(0, 30, 40), shared_lots(1, 30, 40));
+    let view = before.view();
+    let last = view.planned.iter().find(|order| order.id == "29/35");
+    let last = last.expect("the last lot is in the plan");
+    // One more sale for each level.
+    assert_eq!(last.needs.len(), 31);
+    let start = "sale 5 > item 0@main > item 1@main";
+    assert!(last.needs.iter().any(|need| need.starts_with(start)));
+    assert!(
+        last.needs
+            .iter()
+            .all(|need| need.ends_with(" > item 28@main"))
+    );
+    assert_eq!(view.open_needs[&place("item 29")].len(), 40);
+    assert_eq!(check(&before, &after), []);
+
+    // One lot becomes larger. Its needs are the same.
+    let changed = after.planned.iter_mut().find(|order| order.id == "29/35");
+    changed.expect("the same lot").quantity = 6.into();
+    let found = check(&before, &after);
+    assert_eq!(rows(&found), [(Field::Quantity, "5", "6", Reason::Unknown)]);
+}
+
+/// The order with the most common needs is the partner, whatever comes first. An order without
+/// a partner belongs to the first pair with a common need.
+#[test]
+fn the_most_common_needs_find_the_partner() {
+    let plan = |day: u32, lots: &[(&str, u32, &[&str])]| {
+        let mut plan = Plan::new(day);
+        for (id, quantity, sales) in lots {
+            for sale in *sales {
+                let need = plan.need("pump", User::Sale((*sale).to_owned()), 10);
+                plan.pegs.push(PegView {
+                    need,
+                    order: (*id).to_owned(),
+                    quantity: 1.into(),
+                });
+            }
+            let lot = plan.lot_of(
+                id,
+                "pump",
+                User::Sale(sales[0].to_owned()),
+                *quantity,
+                (10, 10),
+            );
+            lot.id = (*id).to_owned();
+        }
+        plan
+    };
+    let before = plan(
+        0,
+        &[("1", 10, &["a", "b", "c", "d"]), ("2", 11, &["e", "f"])],
+    );
+    let after = plan(
+        1,
+        &[
+            ("1", 1, &["a"]),
+            ("2", 2, &["d", "e"]),
+            ("3", 7, &["b", "c"]),
+            ("4", 12, &["e", "f", "g"]),
+        ],
+    );
+    let found = check(&before, &after);
+    assert_eq!(
+        rows(&found),
+        [
+            (Field::Split, "10", "7 + 1 + 2", Reason::VanishedNeed),
+            (Field::Quantity, "11", "12", Reason::NewNeed),
+        ]
+    );
+}
+
 fn progress(released: &[(&str, &str)], finished: &[&str]) -> Progress {
     Progress {
         released: released

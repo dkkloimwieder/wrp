@@ -31,15 +31,18 @@
 //! more orders only exchange their values, there is no difference. If all planned orders of an
 //! item keep their values, there is also no difference, whatever needs they serve.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use chrono::{NaiveDate, NaiveDateTime};
 use mrp_core::OrderType;
 use rust_decimal::Decimal;
 
 mod pairs;
-use pairs::{Group, values};
+use pairs::{Group, Pair, values};
 
 /// Item number and site number.
 pub type Place = (String, String);
@@ -80,7 +83,9 @@ pub struct OrderView {
     /// Units that the needs take. [PlanView::new] finds them.
     pub needed: Decimal,
     /// Sales with the path of products. [PlanView::new] finds them.
-    pub needs: BTreeSet<String>,
+    ///
+    /// Many orders serve the same need, so they share its text.
+    pub needs: BTreeSet<Arc<str>>,
     /// Orders that use the units directly. [PlanView::new] finds them.
     pub users: BTreeSet<String>,
     /// Number among the orders of the item with the same needs. [PlanView::new] finds it.
@@ -89,7 +94,7 @@ pub struct OrderView {
 
 impl fmt::Display for OrderView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let needs: Vec<_> = self.needs.iter().map(String::as_str).collect();
+        let needs: Vec<_> = self.needs.iter().map(|need| &**need).collect();
         let needs = if needs.is_empty() {
             "nothing".to_owned()
         } else {
@@ -151,7 +156,7 @@ pub struct PlanView {
     /// Need date of each open sale. [PlanView::new] finds it.
     pub sales: BTreeMap<String, NaiveDate>,
     /// Open needs of each item, with the path of products. [PlanView::new] finds them.
-    pub open_needs: BTreeMap<Place, BTreeSet<String>>,
+    pub open_needs: BTreeMap<Place, BTreeSet<Arc<str>>>,
 }
 
 impl PlanView {
@@ -169,8 +174,9 @@ impl PlanView {
         open_hours: Hours,
     ) -> Self {
         let mut item_order: Vec<Place> = Vec::new();
+        let mut handled = HashSet::new();
         for need in needs {
-            if !item_order.contains(&need.place) {
+            if handled.insert(&need.place) {
                 item_order.push(need.place.clone());
             }
         }
@@ -179,30 +185,41 @@ impl PlanView {
             User::Order(_) => None,
         });
         let sales = sales.collect();
-        let places: BTreeMap<_, _> = orders
-            .0
-            .iter()
-            .chain(&orders.1)
-            .map(|order| (order.id.clone(), order.place.clone()))
-            .collect();
-        let rows: BTreeMap<_, _> = needs.iter().map(|need| (need.id.as_str(), need)).collect();
-        let mut users = BTreeMap::<&str, Vec<(&NeedView, Decimal)>>::new();
+        let mut products = HashMap::new();
+        let mut places = HashMap::new();
+        for order in orders.0.iter().chain(&orders.1) {
+            let next = products.len();
+            let number = *products.entry(&order.place).or_insert(next);
+            places.insert(order.id.as_str(), (number, &order.place));
+        }
+        let rows: HashMap<_, _> = needs.iter().map(|need| (need.id.as_str(), need)).collect();
+        let mut users = Users::new();
         for peg in pegs {
             let row = (rows[peg.need.as_str()], peg.quantity);
             users.entry(&peg.order).or_default().push(row);
         }
-        let mut open_needs = BTreeMap::<Place, BTreeSet<String>>::new();
+        let mut paths = Paths::new(&users, &places);
+        let mut open_paths = HashMap::<&Place, Vec<usize>>::new();
         for need in needs {
-            let row = open_needs.entry(need.place.clone()).or_default();
-            row.extend(paths(&need.user, &users, &places));
+            let row = open_paths.entry(&need.place).or_default();
+            row.extend_from_slice(&paths.of_user(&need.user));
         }
+        for order in orders.0.iter().chain(&orders.1) {
+            paths.of_order(&order.id);
+        }
+        let texts = paths.finish();
+        let open_needs = open_paths.into_iter();
+        let open_needs = open_needs.map(|(place, mut row)| {
+            row.sort_unstable();
+            row.dedup();
+            (place.clone(), texts.of(&row))
+        });
+        let open_needs = open_needs.collect();
         for order in orders.0.iter_mut().chain(&mut orders.1) {
             let rows = users.get(order.id.as_str()).map_or(&[][..], Vec::as_slice);
             order.need_date = rows.iter().map(|(need, _)| need.need_date).min();
             order.needed = rows.iter().map(|(_, quantity)| *quantity).sum();
-            let needs = rows.iter();
-            let needs = needs.flat_map(|(need, _)| paths(&need.user, &users, &places));
-            order.needs = needs.collect();
+            order.needs = texts.of(texts.numbers(&order.id));
             let users = rows.iter().filter_map(|(need, _)| match &need.user {
                 User::Order(id) => Some(id.clone()),
                 User::Sale(_) => None,
@@ -210,8 +227,8 @@ impl PlanView {
             order.users = users.collect();
         }
         find_groups(&mut orders.0);
-        number_lots(&mut orders.0);
-        number_lots(&mut orders.1);
+        number_lots(&mut orders.0, &texts);
+        number_lots(&mut orders.1, &texts);
         Self {
             date,
             planned: orders.0,
@@ -237,34 +254,147 @@ fn find_groups(orders: &mut [OrderView]) {
 }
 
 // Orders with the same needs get numbers by receipt date, release date and quantity.
-fn number_lots(orders: &mut [OrderView]) {
-    let key = |order: &OrderView| (order.receipt_date, order.release_date, order.quantity);
-    orders.sort_by(|a, b| (key(a), &a.id).cmp(&(key(b), &b.id)));
-    let mut counts = BTreeMap::new();
-    for order in orders {
-        let group = (order.place.clone(), order.needs.clone());
+fn number_lots(orders: &mut [OrderView], texts: &Texts<'_>) {
+    orders.sort_by_cached_key(|order| {
+        let dates = (order.receipt_date, order.release_date);
+        (dates, order.quantity, order.id.clone())
+    });
+    let mut counts = HashMap::new();
+    let lots = orders.iter().map(|order| {
+        let group = (&order.place, texts.numbers(&order.id));
         let count = counts.entry(group).or_insert(0);
         *count += 1;
-        order.lot = *count;
+        *count
+    });
+    let lots: Vec<usize> = lots.collect();
+    for (order, lot) in orders.iter_mut().zip(lots) {
+        order.lot = lot;
     }
 }
 
-// Follows a need up to its sales. MRP refuses a cycle.
-fn paths(
-    user: &User,
-    users: &BTreeMap<&str, Vec<(&NeedView, Decimal)>>,
-    places: &BTreeMap<String, Place>,
-) -> BTreeSet<String> {
-    match user {
-        User::Sale(name) => BTreeSet::from([name.clone()]),
-        User::Order(id) => {
-            let (item, site) = &places[id];
-            let above = users.get(id.as_str()).into_iter().flatten();
-            let above = above.flat_map(|(need, _)| paths(&need.user, users, places));
-            above
-                .map(|path| format!("{path} > {item}@{site}"))
-                .collect()
+type Places<'a> = HashMap<&'a str, (usize, &'a Place)>;
+type Users<'a> = HashMap<&'a str, Vec<(&'a NeedView, Decimal)>>;
+
+/// Finds the way of each need up to its sales. MRP refuses a cycle.
+///
+/// If lots share needs, the ways to a sale double at each level. So the walk reads each order
+/// only once and keeps the answer.
+struct Paths<'a, 'p> {
+    users: &'a Users<'a>,
+    /// Number and name of the product of each order.
+    places: &'p Places<'p>,
+    /// Text of each path, each one once. Its position is the number of the path.
+    texts: Vec<Arc<str>>,
+    known: HashMap<Arc<str>, usize>,
+    sales: HashMap<&'a str, usize>,
+    /// Number of a path with one more product at its end.
+    longer: HashMap<(usize, usize), usize>,
+    /// Paths of the needs that each order serves, in rising order.
+    of_orders: HashMap<&'a str, Rc<[usize]>>,
+    /// The same paths with the product of the order at their end.
+    of_users: HashMap<&'a str, Rc<[usize]>>,
+}
+
+impl<'a, 'p> Paths<'a, 'p> {
+    fn new(users: &'a Users<'a>, places: &'p Places<'p>) -> Self {
+        Self {
+            users,
+            places,
+            texts: Vec::new(),
+            known: HashMap::new(),
+            sales: HashMap::new(),
+            longer: HashMap::new(),
+            of_orders: HashMap::new(),
+            of_users: HashMap::new(),
         }
+    }
+
+    fn of_user(&mut self, user: &'a User) -> Rc<[usize]> {
+        match user {
+            User::Sale(name) => {
+                if let Some(path) = self.sales.get(name.as_str()) {
+                    return Rc::new([*path]);
+                }
+                let path = self.number(name.as_str().into());
+                self.sales.insert(name, path);
+                Rc::new([path])
+            }
+            User::Order(id) => {
+                if let Some(known) = self.of_users.get(id.as_str()) {
+                    return Rc::clone(known);
+                }
+                let place = self.places[id.as_str()];
+                let above = self.of_order(id);
+                let paths = above.iter().map(|path| self.longer(*path, place));
+                let paths: Rc<[usize]> = paths.collect();
+                self.of_users.insert(id, Rc::clone(&paths));
+                paths
+            }
+        }
+    }
+
+    fn of_order(&mut self, id: &str) -> Rc<[usize]> {
+        if let Some(known) = self.of_orders.get(id) {
+            return Rc::clone(known);
+        }
+        let users = self.users;
+        let Some((id, rows)) = users.get_key_value(id) else {
+            return Rc::default();
+        };
+        let mut paths = Vec::new();
+        for (need, _) in rows {
+            paths.extend_from_slice(&self.of_user(&need.user));
+        }
+        paths.sort_unstable();
+        paths.dedup();
+        let paths: Rc<[usize]> = paths.into();
+        self.of_orders.insert(id, Rc::clone(&paths));
+        paths
+    }
+
+    fn longer(&mut self, path: usize, (product, place): (usize, &Place)) -> usize {
+        if let Some(known) = self.longer.get(&(path, product)) {
+            return *known;
+        }
+        let (item, site) = place;
+        let number = self.number(format!("{} > {item}@{site}", self.texts[path]).into());
+        self.longer.insert((path, product), number);
+        number
+    }
+
+    // Two sales with strange names can give the same text, so the text decides.
+    fn number(&mut self, text: Arc<str>) -> usize {
+        let next = self.texts.len();
+        let number = *self.known.entry(Arc::clone(&text)).or_insert(next);
+        if number == next {
+            self.texts.push(text);
+        }
+        number
+    }
+
+    fn finish(self) -> Texts<'a> {
+        Texts {
+            texts: self.texts,
+            of_orders: self.of_orders,
+        }
+    }
+}
+
+/// The paths of [Paths] as text.
+struct Texts<'a> {
+    texts: Vec<Arc<str>>,
+    of_orders: HashMap<&'a str, Rc<[usize]>>,
+}
+
+impl Texts<'_> {
+    fn of(&self, paths: &[usize]) -> BTreeSet<Arc<str>> {
+        let texts = paths.iter().map(|path| Arc::clone(&self.texts[*path]));
+        texts.collect()
+    }
+
+    /// Numbers of the needs that this order serves, in rising order.
+    fn numbers(&self, order: &str) -> &[usize] {
+        self.of_orders.get(order).map_or(&[], |paths| paths)
     }
 }
 
@@ -382,11 +512,14 @@ impl fmt::Display for Change {
 
 /// Compares two runs. An empty answer means that the plan is the same.
 pub fn changes(before: &PlanView, after: &PlanView, progress: &Progress) -> Vec<Change> {
+    let real = before.released.iter().chain(&after.released);
     let mut check = Check {
-        before,
-        after,
+        before: Index::new(before),
+        after: Index::new(after),
+        real: real.map(|order| order.id.as_str()).collect(),
         found: Vec::new(),
-        partners: BTreeMap::new(),
+        partners: HashMap::new(),
+        old_partners: HashMap::new(),
         moves: BTreeMap::new(),
     };
     check.released(progress);
@@ -423,22 +556,115 @@ impl<'a> Why<'a> {
 
 type Slot = (String, NaiveDate);
 
+/// A plan with the ways to its rows. [changes] asks for the same rows many times.
+struct Index<'a> {
+    view: &'a PlanView,
+    planned: HashMap<&'a str, &'a OrderView>,
+    /// The rows that explain new dates. Most plans have none, so the first question fills them.
+    facts: OnceCell<Facts<'a>>,
+}
+
+struct Facts<'a> {
+    /// Planned orders with hours on a day, in the order of the plan.
+    slots: HashMap<&'a Slot, Vec<&'a OrderView>>,
+    /// Position of each item in the order in which MRP handled them.
+    ranks: HashMap<&'a Place, usize>,
+    /// First lot of each group whose own need is the first need of the group.
+    group_heads: HashMap<(&'a Place, NaiveDate), &'a OrderView>,
+}
+
+impl<'a> Facts<'a> {
+    fn new(view: &'a PlanView) -> Self {
+        let mut slots = HashMap::<_, Vec<_>>::new();
+        let mut group_heads = HashMap::new();
+        for order in &view.planned {
+            for slot in order.hours.keys() {
+                slots.entry(slot).or_default().push(order);
+            }
+            if let Some(date) = order.need_date
+                && order.group_need == Some(date)
+            {
+                group_heads.entry((&order.place, date)).or_insert(order);
+            }
+        }
+        let mut ranks = HashMap::new();
+        for (rank, place) in view.item_order.iter().enumerate() {
+            ranks.entry(place).or_insert(rank);
+        }
+        Self {
+            slots,
+            ranks,
+            group_heads,
+        }
+    }
+}
+
+impl<'a> Index<'a> {
+    fn new(view: &'a PlanView) -> Self {
+        let mut planned = HashMap::with_capacity(view.planned.len());
+        for order in &view.planned {
+            planned.entry(order.id.as_str()).or_insert(order);
+        }
+        Self {
+            view,
+            planned,
+            facts: OnceCell::new(),
+        }
+    }
+
+    fn facts(&self) -> &Facts<'a> {
+        self.facts.get_or_init(|| Facts::new(self.view))
+    }
+
+    fn at(&self, slot: &Slot) -> &[&'a OrderView] {
+        self.facts().slots.get(slot).map_or(&[], Vec::as_slice)
+    }
+
+    fn rank(&self, place: &Place) -> Option<usize> {
+        self.facts().ranks.get(place).copied()
+    }
+
+    fn release(&self, id: &str) -> Option<NaiveDate> {
+        self.planned.get(id).map(|order| order.release_date)
+    }
+
+    /// Whether a planned order has hours on this day.
+    fn works(&self, id: &str, slot: &Slot) -> bool {
+        let order = self.planned.get(id);
+        order.is_some_and(|order| order.hours.contains_key(slot))
+    }
+
+    /// The waiting work in its order. A planned order comes before a real one with its number.
+    fn waiting(&self) -> Vec<&'a OrderView> {
+        let mut real = BTreeMap::new();
+        for order in &self.view.released {
+            real.entry(order.id.as_str()).or_insert(order);
+        }
+        let find = |id: &String| self.planned.get(id.as_str()).or(real.get(id.as_str()));
+        let rows = self.view.waiting.iter();
+        rows.filter_map(|id| find(id).copied()).collect()
+    }
+}
+
 struct Check<'a> {
-    before: &'a PlanView,
-    after: &'a PlanView,
+    before: Index<'a>,
+    after: Index<'a>,
+    /// Identifiers of the real orders of both runs.
+    real: HashSet<&'a str>,
     found: Vec<Change>,
     /// Identifier in the second run for each order of the first run.
-    partners: BTreeMap<&'a str, &'a str>,
+    partners: HashMap<&'a str, &'a str>,
+    /// Identifier in the first run for each order of the second run.
+    old_partners: HashMap<&'a str, &'a str>,
     /// Reason for the new dates of each planned order of the second run that moved.
     moves: BTreeMap<&'a str, Why<'a>>,
 }
 
 impl<'a> Check<'a> {
     fn add(&mut self, order: &OrderView, field: Field, values: (String, String), why: Why<'a>) {
-        let real = self.before.released.iter().chain(&self.after.released);
-        let real = real.into_iter().any(|row| row.id == order.id);
+        let real = self.real.contains(order.id.as_str());
         self.found.push(Change {
-            date: self.after.date,
+            date: self.after.view.date,
             place: order.place.clone(),
             order: format!("{order}{}", if real { " (released)" } else { "" }),
             field,
@@ -465,12 +691,12 @@ impl<'a> Check<'a> {
 
     fn released(&mut self, progress: &Progress) {
         let mut open: BTreeMap<&str, &OrderView> = BTreeMap::new();
-        for order in &self.after.released {
+        for order in &self.after.view.released {
             open.insert(&order.id, order);
         }
-        let place = |order: &OrderView| format!("{}@{}", order.place.0, order.place.1);
-        let real = self.before.released.iter().map(|order| (order, &order.id));
-        let became = self.before.planned.iter();
+        let before = self.before.view;
+        let real = before.released.iter().map(|order| (order, &order.id));
+        let became = before.planned.iter();
         let became = became.filter_map(|order| Some((order, progress.released.get(&order.id)?)));
         let known: Vec<_> = real.chain(became).collect();
         for (old, id) in known {
@@ -482,23 +708,7 @@ impl<'a> Check<'a> {
                 continue;
             };
             self.partners.insert(&old.id, &new.id);
-            for (field, a, b) in [
-                (Field::Item, place(old), place(new)),
-                (Field::Source, old.source.clone(), new.source.clone()),
-                (Field::Quantity, units(old), units(new)),
-                (Field::Parts, parts(old), parts(new)),
-                (
-                    Field::Release,
-                    old.release_date.to_string(),
-                    new.release_date.to_string(),
-                ),
-                (
-                    Field::Receipt,
-                    old.receipt_date.to_string(),
-                    new.receipt_date.to_string(),
-                ),
-                (Field::Due, old.due_at.to_string(), new.due_at.to_string()),
-            ] {
+            for (field, a, b) in released_changes(old, new) {
                 let early = field == Field::Release && new.order_type == OrderType::Purchase;
                 if a != b && !early {
                     let why = Why::new(Reason::Unknown, "a released order must not change");
@@ -513,30 +723,34 @@ impl<'a> Check<'a> {
     }
 
     fn planned(&mut self, progress: &Progress) {
-        let mut groups = BTreeMap::<&Place, (Vec<&OrderView>, Vec<&OrderView>)>::new();
-        for order in &self.before.planned {
+        let mut groups = HashMap::<&Place, (Vec<&OrderView>, Vec<&OrderView>)>::new();
+        let (before, after) = (self.before.view, self.after.view);
+        for order in &before.planned {
             if !progress.released.contains_key(&order.id) {
                 groups.entry(&order.place).or_default().0.push(order);
             }
         }
-        for order in &self.after.planned {
+        for order in &after.planned {
             groups.entry(&order.place).or_default().1.push(order);
         }
         let open = |view: &'a PlanView, place: &Place| view.open_needs.get(place);
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_unstable_by_key(|(place, _)| *place);
         let groups = groups.into_iter().map(|(place, (old, new))| {
-            Group::new(old, new, open(self.before, place), open(self.after, place))
+            Group::new(old, new, open(before, place), open(after, place))
         });
         let groups: Vec<_> = groups.collect();
         let pairs = groups.iter().flat_map(|group| &group.pairs);
-        self.partners.extend(
-            pairs
-                .clone()
-                .map(|(old, new)| (old.id.as_str(), new.id.as_str())),
-        );
+        let ids = pairs
+            .clone()
+            .map(|pair| (pair.old.id.as_str(), pair.new.id.as_str()));
+        self.partners.extend(ids);
+        let old = self.partners.iter().map(|(old, new)| (*new, *old));
+        self.old_partners = old.collect();
         let dates = |order: &OrderView| (order.release_date, order.receipt_date);
-        let moves = pairs.filter(|(old, new)| dates(old) != dates(new));
+        let moves = pairs.filter(|pair| dates(pair.old) != dates(pair.new));
         self.moves = moves
-            .map(|(old, new)| (new.id.as_str(), self.new_dates(old, new)))
+            .map(|pair| (pair.new.id.as_str(), self.new_dates(pair.old, pair.new)))
             .collect();
         for group in &groups {
             self.group(group);
@@ -544,9 +758,14 @@ impl<'a> Check<'a> {
     }
 
     fn group(&mut self, group: &Group<'a>) {
-        for &(old, new) in &group.pairs {
-            let split: Vec<_> = group.splits(new).collect();
-            let joined: Vec<_> = group.joins(old).collect();
+        for Pair {
+            old,
+            new,
+            split,
+            joined,
+        } in &group.pairs
+        {
+            let (old, new) = (*old, *new);
             let all = |main: &OrderView, others: &[&OrderView]| {
                 let all = std::iter::once(&main).chain(others);
                 all.map(|order| units(order))
@@ -561,11 +780,11 @@ impl<'a> Check<'a> {
                 (old.quantity != new.quantity).then_some(Field::Quantity)
             };
             if let Some(field) = field {
-                let value = (all(old, &joined), all(new, &split));
+                let value = (all(old, joined), all(new, split));
                 let total = |main: &OrderView, others: &[&OrderView]| {
                     main.needed + others.iter().map(|order| order.needed).sum::<Decimal>()
                 };
-                let needed = (total(old, &joined), total(new, &split));
+                let needed = (total(old, joined), total(new, split));
                 self.add(old, field, value, new_quantity(old, new, needed));
             }
             let why = self.moves.get(new.id.as_str()).cloned();
@@ -584,16 +803,16 @@ impl<'a> Check<'a> {
                 }
             }
         }
-        for old in group.vanished() {
-            let why = if group.is_open(old) {
+        for &(old, is_open) in &group.vanished {
+            let why = if is_open {
                 Why::new(Reason::Units, "stock or released orders cover its need now")
             } else {
                 Why::new(Reason::VanishedNeed, "its need is not in the plan any more")
             };
             self.add(old, Field::Vanished, (units(old), "-".to_owned()), why);
         }
-        for new in group.appeared() {
-            let why = if group.was_open(new) {
+        for &(new, was_open) in &group.appeared {
+            let why = if was_open {
                 Why::new(
                     Reason::Units,
                     "stock or released orders covered its need before",
@@ -620,16 +839,13 @@ impl<'a> Check<'a> {
                 };
             }
             let text = format!("the first need of its group was {a} and is now {b}");
-            let mut lots = self.after.planned.iter();
-            let first = lots.find(|lot| {
-                lot.place == new.place && lot.group_need == Some(b) && lot.need_date == Some(b)
-            });
+            let first = self.after.facts().group_heads.get(&(&new.place, b));
             return Why {
                 link: first.and_then(|lot| self.moved_user(lot)),
                 ..Why::new(Reason::Group, text)
             };
         }
-        if old.release_date < self.after.date {
+        if old.release_date < self.after.view.date {
             let text = format!("the day {} is over", old.release_date);
             return Why::new(Reason::NewDay, text);
         }
@@ -640,7 +856,7 @@ impl<'a> Check<'a> {
         }
         for slot in lost.iter().chain(&won) {
             let open = |view: &PlanView| view.open_hours.get(*slot).copied().unwrap_or(0);
-            let (a, b) = (open(self.before), open(self.after));
+            let (a, b) = (open(self.before.view), open(self.after.view));
             // More hours on a lost day, or fewer on a won day.
             if a != b && (a < b) == lost.contains(slot) {
                 let text = format!(
@@ -670,21 +886,17 @@ impl<'a> Check<'a> {
     fn sale_moved(&self, order: &OrderView) -> bool {
         let mut needs = order.needs.iter();
         needs.any(|need| {
-            let dates = self.before.sales.get(need).zip(self.after.sales.get(need));
+            let (before, after) = (self.before.view, self.after.view);
+            let dates = before.sales.get(&**need).zip(after.sales.get(&**need));
             dates.is_some_and(|(a, b)| a != b)
         })
     }
 
     // The product that uses this order, if its release date changed.
     fn moved_user(&self, order: &'a OrderView) -> Option<&'a str> {
-        let release = |view: &PlanView, id: &str| {
-            let mut rows = view.planned.iter();
-            rows.find(|row| row.id == id).map(|row| row.release_date)
-        };
         let moved = |id: &&String| {
-            let mut partners = self.partners.iter();
-            let old = partners.find(|(_, new)| **new == id.as_str());
-            old.is_some_and(|(old, _)| release(self.before, old) != release(self.after, id))
+            let old = self.old_partners.get(id.as_str());
+            old.is_some_and(|old| self.before.release(old) != self.after.release(id))
         };
         order.users.iter().find(moved).map(String::as_str)
     }
@@ -696,14 +908,13 @@ impl<'a> Check<'a> {
         wanted: impl Fn(&Place) -> bool,
     ) -> Option<(&'b Slot, &'a OrderView)> {
         slots.iter().find_map(|slot| {
-            let has = |order: &&OrderView| order.hours.contains_key(*slot);
-            let known = self.before.planned.iter().filter(has);
-            let known: Vec<_> = known
-                .filter_map(|order| self.partners.get(order.id.as_str()))
-                .collect();
-            let mut now = self.after.planned.iter().filter(has);
-            now.find(|order| wanted(&order.place) && !known.contains(&&order.id.as_str()))
-                .map(|order| (*slot, order))
+            let known = |order: &OrderView| {
+                let old = self.old_partners.get(order.id.as_str());
+                old.is_some_and(|old| self.before.works(old, slot))
+            };
+            let mut now = self.after.at(slot).iter();
+            now.find(|order| wanted(&order.place) && !known(order))
+                .map(|order| (*slot, *order))
         })
     }
 
@@ -714,27 +925,22 @@ impl<'a> Check<'a> {
         wanted: impl Fn(&Place) -> bool,
     ) -> Option<(&'b Slot, &'a OrderView)> {
         slots.iter().find_map(|slot| {
-            let has = |order: &&OrderView| order.hours.contains_key(*slot);
-            let now = self.after.planned.iter().filter(has);
-            let now: Vec<_> = now.map(|order| order.id.as_str()).collect();
-            let mut before = self.before.planned.iter().filter(has);
+            let mut before = self.before.at(slot).iter();
             before
                 .find(|order| {
                     let partner = self.partners.get(order.id.as_str());
-                    wanted(&order.place) && partner.is_none_or(|id| !now.contains(id))
+                    wanted(&order.place) && partner.is_none_or(|id| !self.after.works(id, slot))
                 })
-                .map(|order| (*slot, order))
+                .map(|order| (*slot, *order))
         })
     }
 
     fn item_order(&self, own: &OrderView, lost: &[&Slot], won: &[&Slot]) -> Option<Why<'a>> {
         let place = &own.place;
-        let rank =
-            |view: &PlanView, place: &Place| view.item_order.iter().position(|row| row == place);
-        let (a, b) = (rank(self.before, place)?, rank(self.after, place)?);
+        let (a, b) = (self.before.rank(place)?, self.after.rank(place)?);
         // Whether MRP handled the other item before this one, in both runs.
         let sides = |other: &Place| {
-            let other = rank(self.before, other).zip(rank(self.after, other));
+            let other = self.before.rank(other).zip(self.after.rank(other));
             other.map(|(before, after)| (before < a, after < b))
         };
         let turned = |other: &Place| sides(other).is_some_and(|(before, after)| before != after);
@@ -755,38 +961,38 @@ impl<'a> Check<'a> {
     }
 
     fn priority(&mut self) {
-        let waiting = |view: &'a PlanView| -> Vec<&'a OrderView> {
-            let orders = || view.planned.iter().chain(&view.released);
-            let rows = view.waiting.iter();
-            rows.filter_map(|id| orders().find(|order| order.id == *id))
-                .collect()
-        };
-        let (before, after) = (waiting(self.before), waiting(self.after));
+        let (before, after) = (self.before.waiting(), self.after.waiting());
+        let ids: BTreeMap<_, _> = after.iter().map(|row| (row.id.as_str(), *row)).collect();
         // Only work that waits in both plans has a place. An equal order that left is no
         // reason for a new place of another one.
         let stays: Vec<_> = before
             .iter()
             .filter_map(|old| {
                 let partner = self.partners.get(old.id.as_str())?;
-                let new = after.iter().find(|order| order.id == *partner)?;
+                let new = ids.get(partner)?;
                 Some((*old, *new))
             })
             .collect();
         let before: Vec<_> = stays.iter().map(|(old, _)| *old).collect();
         let mut after = after;
-        after.retain(|order| stays.iter().any(|(_, new)| new.id == order.id));
+        let ids: BTreeSet<_> = stays.iter().map(|(_, new)| new.id.as_str()).collect();
+        after.retain(|order| ids.contains(order.id.as_str()));
         // The scheduler numbers equal orders of one item, so their place has no meaning.
-        let place = |list: &[&OrderView], order: &OrderView| {
-            let same = |other: &&OrderView| {
-                other.place == order.place
-                    && other.due_at == order.due_at
-                    && values(other) == values(order)
-            };
-            list.iter().position(same)
+        let key = |order: &'a OrderView| (&order.place, order.due_at, values(order));
+        let places = |list: &[&'a OrderView]| {
+            let mut places = BTreeMap::new();
+            for (place, order) in list.iter().enumerate() {
+                places.entry(key(order)).or_insert(place);
+            }
+            places
         };
+        let (olds, news) = (places(&before), places(&after));
         let mut both: Vec<_> = stays
             .iter()
-            .filter_map(|&(old, new)| Some((place(&before, old)?, place(&after, new)?, old, new)))
+            .filter_map(|&(old, new)| {
+                let places = (*olds.get(&key(old))?, *news.get(&key(new))?);
+                Some((places.0, places.1, old, new))
+            })
             .collect();
         both.sort_by_key(|(old, new, ..)| (*old, *new));
         let ranks: Vec<_> = both.iter().map(|(_, new, ..)| *new).collect();
@@ -834,8 +1040,8 @@ impl<'a> Check<'a> {
 }
 
 fn new_quantity<'a>(old: &OrderView, new: &OrderView, needed: (Decimal, Decimal)) -> Why<'a> {
-    let list = |rows: Vec<&String>| {
-        let rows: Vec<_> = rows.into_iter().map(String::as_str).collect();
+    let list = |rows: Vec<&Arc<str>>| {
+        let rows: Vec<_> = rows.into_iter().map(|need| &**need).collect();
         rows.join(", ")
     };
     let gone: Vec<_> = old.needs.difference(&new.needs).collect();
@@ -879,6 +1085,38 @@ fn longest_rising(values: &[usize]) -> BTreeSet<usize> {
         next = best[index].1;
     }
     kept
+}
+
+// The values of a released order that differ, as text. The caller compares the texts too,
+// because two different lists of parts can look the same. Most orders keep all values, so
+// this makes no text for them.
+fn released_changes(old: &OrderView, new: &OrderView) -> Vec<(Field, String, String)> {
+    let mut found = Vec::new();
+    let mut check = |field, is_equal: bool, text: fn(&OrderView) -> String| {
+        if !is_equal {
+            found.push((field, text(old), text(new)));
+        }
+    };
+    check(Field::Item, old.place == new.place, |order| {
+        format!("{}@{}", order.place.0, order.place.1)
+    });
+    check(Field::Source, old.source == new.source, |order| {
+        order.source.clone()
+    });
+    check(Field::Quantity, old.quantity == new.quantity, units);
+    check(Field::Parts, old.parts == new.parts, parts);
+    let release = old.release_date == new.release_date;
+    check(Field::Release, release, |order| {
+        order.release_date.to_string()
+    });
+    let receipt = old.receipt_date == new.receipt_date;
+    check(Field::Receipt, receipt, |order| {
+        order.receipt_date.to_string()
+    });
+    check(Field::Due, old.due_at == new.due_at, |order| {
+        order.due_at.to_string()
+    });
+    found
 }
 
 fn parts(order: &OrderView) -> String {

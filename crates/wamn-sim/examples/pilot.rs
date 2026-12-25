@@ -7,13 +7,20 @@
 //! and each schedule, and the peak memory.
 //!
 //! `--changes` compares each plan with the one before it. It counts the planned orders
-//! that changed, by the first reason. The comparison takes time between the steps, but the
-//! measured times do not contain it.
+//! that changed, by the first reason, and tells other quantities from orders with only other
+//! dates. Each trial compares its plans in a second thread, so the run waits only for the copy
+//! of each plan. The times of the steps do not contain this copy. The program prints both
+//! times for each trial.
+//!
+//! `--lines` writes the result of each sales line in each trial. With a plan on each day, it
+//! also has the units that were ready at the end of the need date.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -26,10 +33,13 @@ use mrp_core::{
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use sched_core::{OrderRef, SchedulingSnapshot, run_s};
+use sim_core::charts::{LineResult, LineRow};
 use sim_core::fixture::changes::{
-    Hours, NeedView, OrderView, PegView, Place, PlanView, Progress, Reason, User, changes,
+    Change, Field, Hours, NeedView, OrderView, PegView, Place, PlanView, Progress, Reason, User,
+    changes,
 };
 use sim_core::planner::Stage;
+use sim_core::result::{CaseTrials, TrialValues};
 use sim_core::runner::{self, RunWatch, TrialId};
 use sqlx::PgPool;
 use wamn_sim::{complete_settings, parse_settings, start_data};
@@ -48,6 +58,9 @@ struct Cli {
     /// File for one row of each plan and each schedule without a plan.
     #[arg(long)]
     rows: Option<PathBuf>,
+    /// File for one row of each sales line and each trial.
+    #[arg(long)]
+    lines: Option<PathBuf>,
     /// Count the planned orders that change between two plans.
     #[arg(long)]
     changes: bool,
@@ -55,6 +68,15 @@ struct Cli {
 
 /// Steps of a plan and a schedule, in the order of their columns.
 const STEPS: [&str; 6] = ["MRP in", "MRP", "read", "sched in", "schedule", "factory"];
+
+/// Planned orders that changed between two plans.
+#[derive(Debug, Default, Clone, Copy)]
+struct Changed {
+    /// Orders with another quantity or source, and new and vanished orders.
+    quantities: usize,
+    /// Orders with only other dates.
+    dates: usize,
+}
 
 /// One plan with its schedule, or one schedule alone.
 #[derive(Debug, Default, Clone)]
@@ -68,7 +90,7 @@ struct Row {
     hidden_s: u64,
     /// Seconds of released work on booked days that are over.
     past_open_s: i64,
-    changed: BTreeMap<Reason, usize>,
+    changed: BTreeMap<Reason, Changed>,
 }
 
 /// A lot in all plans: item, site and pool, first day and trigger of the group, number.
@@ -85,7 +107,8 @@ struct Last {
     lots: BTreeMap<LotKey, (PlannedOrderId, NaiveDate)>,
     /// Lots without hours, although their route has rates.
     late: BTreeSet<LotKey>,
-    view: Option<PlanView>,
+    /// Numbers of the real orders in the input of the plan.
+    real: Vec<String>,
 }
 
 /// What the watch keeps of one trial.
@@ -100,6 +123,82 @@ struct Clock {
     known: BTreeMap<LotKey, String>,
     /// Numbers of the jobs from late lots.
     late_jobs: BTreeSet<String>,
+    /// Units that each open sales line had at the end of its need date.
+    ready: BTreeMap<ExtKey, Decimal>,
+    names: Names,
+    comparison: Option<Comparison>,
+    /// Time of the run for the copies of the plans.
+    copy: Duration,
+    /// Time of the second thread for the comparison.
+    compare: Duration,
+}
+
+/// The rows of one plan, before the comparison looks for the needs of each order.
+struct PlanRows {
+    date: NaiveDate,
+    orders: (Vec<OrderView>, Vec<OrderView>),
+    needs: Vec<NeedView>,
+    pegs: Vec<PegView>,
+    open_hours: Hours,
+}
+
+/// One plan for the second thread.
+struct NextPlan {
+    /// Position of the plan in the rows of its trial.
+    row: usize,
+    rows: PlanRows,
+    progress: Progress,
+}
+
+/// Changed orders by the position of the plan, and the time to find them.
+type Compared = (BTreeMap<usize, BTreeMap<Reason, Changed>>, Duration);
+
+/// The second thread of a trial. It compares each plan with the one before it.
+struct Comparison {
+    plans: SyncSender<NextPlan>,
+    thread: JoinHandle<Compared>,
+}
+
+impl Comparison {
+    fn start() -> Self {
+        // Few plans wait at the same time, because each one needs much memory.
+        let (plans, next) = sync_channel(2);
+        let thread = std::thread::spawn(move || compare_plans(&next));
+        Self { plans, thread }
+    }
+
+    fn finish(self) -> Compared {
+        drop(self.plans);
+        let result = self.thread.join();
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+}
+
+fn compare_plans(plans: &Receiver<NextPlan>) -> Compared {
+    let (mut changed, mut time) = (BTreeMap::new(), Duration::ZERO);
+    let mut before: Option<PlanView> = None;
+    for NextPlan {
+        row,
+        rows,
+        progress,
+    } in plans
+    {
+        let begin = Instant::now();
+        let after = PlanView::new(
+            rows.date,
+            rows.orders,
+            &rows.needs,
+            &rows.pegs,
+            Vec::new(),
+            rows.open_hours,
+        );
+        if let Some(before) = &before {
+            changed.insert(row, count_changes(changes(before, &after, &progress)));
+        }
+        before = Some(after);
+        time += begin.elapsed();
+    }
+    (changed, time)
 }
 
 struct Watch {
@@ -120,6 +219,11 @@ impl Watch {
             real: Vec::new(),
             known: BTreeMap::new(),
             late_jobs: BTreeSet::new(),
+            ready: BTreeMap::new(),
+            names: Names::default(),
+            comparison: self.count_changes.then(Comparison::start),
+            copy: Duration::ZERO,
+            compare: Duration::ZERO,
         });
         let result = work(&mut clock);
         lock().insert(trial, clock);
@@ -134,19 +238,100 @@ fn external_id(supply: &SupplyRef) -> Option<&ExtKey> {
     }
 }
 
-fn place(node: &PoolNodeKey) -> Place {
-    (node.item_id.0.clone(), node.site_location_id.0.clone())
+/// Short names in place of the long identifiers. The name of a need has all products between
+/// the sale and the order, so long names make the comparison slow.
+#[derive(Default)]
+struct Names(HashMap<String, usize>);
+
+impl Names {
+    fn short(&mut self, id: &str) -> String {
+        let next = self.0.len();
+        let number = match self.0.get(id) {
+            Some(number) => *number,
+            None => *self.0.entry(id.to_owned()).or_insert(next),
+        };
+        number.to_string()
+    }
+
+    fn place(&mut self, node: &PoolNodeKey) -> Place {
+        (
+            self.short(&node.item_id.0),
+            self.short(&node.site_location_id.0),
+        )
+    }
 }
 
 fn planned(id: PlannedOrderId) -> String {
     format!("PLAN-{}", id.0)
 }
 
+/// Finds the units for the open sales with a need date on the day before this plan.
+///
+/// The plan begins when the need date is over. The stock goes to the sales of the item by need
+/// date, priority and key.
+fn ready_units(input: &PlanningSnapshot) -> BTreeMap<ExtKey, Decimal> {
+    let mut sales = BTreeMap::<_, Vec<_>>::new();
+    for row in &input.demands {
+        if let DemandRef::SalesOrderLine(line) = &row.demand
+            && row.need_date < input.snapshot_date
+        {
+            let key = (row.need_date, row.priority, &row.durable_key, line);
+            sales
+                .entry(&row.node)
+                .or_default()
+                .push((key, row.quantity));
+        }
+    }
+    let mut stock = BTreeMap::<_, Decimal>::new();
+    for row in &input.opening_stock {
+        *stock.entry(&row.node).or_default() += row.free_qty;
+    }
+    let mut ready = BTreeMap::new();
+    for (node, mut rows) in sales {
+        rows.sort_unstable();
+        let mut left = stock.get(node).copied().unwrap_or_default();
+        for ((need_date, .., line), quantity) in rows {
+            let units = quantity.min(left);
+            left -= units;
+            if need_date.succ_opt() == Some(input.snapshot_date) {
+                ready.insert(line.clone(), units);
+            }
+        }
+    }
+    ready
+}
+
+/// Counts the changed orders by their first reason.
+///
+/// The view has no values of a real order, so only planned orders count.
+fn count_changes(found: Vec<Change>) -> BTreeMap<Reason, Changed> {
+    let mut quantities = BTreeSet::new();
+    let mut orders = BTreeSet::new();
+    for change in found {
+        if !change.order.ends_with("(released)") {
+            if !matches!(change.field, Field::Release | Field::Receipt) {
+                quantities.insert(change.order.clone());
+            }
+            orders.insert((change.root, change.order));
+        }
+    }
+    let mut changed = BTreeMap::<Reason, Changed>::new();
+    for (reason, order) in orders {
+        let row = changed.entry(reason).or_default();
+        if quantities.contains(&order) {
+            row.quantities += 1;
+        } else {
+            row.dates += 1;
+        }
+    }
+    changed
+}
+
 /// An order without the values that the comparison of planned orders does not use.
-fn order(id: String, node: &PoolNodeKey, order_type: OrderType) -> OrderView {
+fn order(id: String, place: Place, order_type: OrderType) -> OrderView {
     OrderView {
         id,
-        place: place(node),
+        place,
         order_type,
         source: String::new(),
         quantity: Decimal::ZERO,
@@ -168,8 +353,12 @@ fn order(id: String, node: &PoolNodeKey, order_type: OrderType) -> OrderView {
 impl Clock {
     // The real orders of today and the lots of the last plan behind them.
     fn read_input(&mut self, input: &PlanningSnapshot) {
+        self.ready.extend(ready_units(input));
         let supplies = input.supplies.iter();
-        let real = supplies.map(|row| order(row.id.0.clone(), &row.node, OrderType::Work));
+        let real = supplies.map(|row| {
+            let place = self.names.place(&row.node);
+            order(row.id.0.clone(), place, OrderType::Work)
+        });
         self.real = real.collect();
         self.known.clear();
         for past in input.history.iter().flat_map(|history| &history.orders) {
@@ -190,7 +379,7 @@ impl Clock {
         }
     }
 
-    fn read_plan(&mut self, date: NaiveDate, result: &CompactPlanningResult<'_>, compare: bool) {
+    fn read_plan(&mut self, date: NaiveDate, result: &CompactPlanningResult<'_>) {
         let with_hours: BTreeSet<_> = result
             .planned_order_loads()
             .iter()
@@ -207,23 +396,19 @@ impl Clock {
             }
             next.lots.insert(key, (row.id, row.release_date));
         }
-        if compare {
-            let after = view(date, result, std::mem::take(&mut self.real));
-            if let (Some(before), Some(row)) = (&self.last.view, self.rows.last_mut()) {
-                let progress = progress(&self.last, &next, &self.known, &after, before);
-                let mut changed = BTreeMap::<Reason, BTreeSet<String>>::new();
-                for change in changes(before, &after, &progress) {
-                    // The view has no values of a real order, so only planned ones count.
-                    if !change.order.ends_with("(released)") {
-                        changed.entry(change.root).or_default().insert(change.order);
-                    }
-                }
-                let count = changed.into_iter();
-                row.changed = count
-                    .map(|(reason, orders)| (reason, orders.len()))
-                    .collect();
-            }
-            next.view = Some(after);
+        if let Some(comparison) = &self.comparison {
+            let begin = Instant::now();
+            let real = std::mem::take(&mut self.real);
+            next.real = real.iter().map(|row| row.id.clone()).collect();
+            let plan = NextPlan {
+                row: self.rows.len().saturating_sub(1),
+                progress: progress(&self.last, &next, &self.known, date),
+                rows: plan_rows(date, result, real, &mut self.names),
+            };
+            // A failed send means that the thread ended with a panic. The end of the trial
+            // reports it.
+            let _ = comparison.plans.send(plan);
+            self.copy += begin.elapsed();
         }
         self.last = next;
         if let Some(row) = self.rows.last_mut() {
@@ -257,27 +442,30 @@ fn progress(
     last: &Last,
     next: &Last,
     known: &BTreeMap<LotKey, String>,
-    after: &PlanView,
-    before: &PlanView,
+    today: NaiveDate,
 ) -> Progress {
     let mut progress = Progress::default();
     for (key, (id, release)) in &last.lots {
         if let Some(real) = known.get(key) {
             progress.released.insert(planned(*id), real.clone());
-        } else if !next.lots.contains_key(key) && *release < after.date {
+        } else if *release < today && !next.lots.contains_key(key) {
             // The order ended before this plan, and its history ended too.
             let gone = format!("gone {}", id.0);
             progress.released.insert(planned(*id), gone);
         }
     }
-    let open: BTreeSet<&str> = after.released.iter().map(|row| row.id.as_str()).collect();
-    let real = before.released.iter().map(|row| row.id.clone());
-    let real = real.chain(progress.released.values().cloned());
+    let open: BTreeSet<&str> = next.real.iter().map(String::as_str).collect();
+    let real = last.real.iter().chain(progress.released.values()).cloned();
     progress.finished = real.filter(|id| !open.contains(id.as_str())).collect();
     progress
 }
 
-fn view(date: NaiveDate, result: &CompactPlanningResult<'_>, real: Vec<OrderView>) -> PlanView {
+fn plan_rows(
+    date: NaiveDate,
+    result: &CompactPlanningResult<'_>,
+    real: Vec<OrderView>,
+    names: &mut Names,
+) -> PlanRows {
     let mut hours = BTreeMap::<PlannedOrderId, Hours>::new();
     for row in result.planned_order_loads() {
         let slot = (row.work_center_id.0.clone(), row.load_date);
@@ -292,12 +480,12 @@ fn view(date: NaiveDate, result: &CompactPlanningResult<'_>, real: Vec<OrderView
         due_at: row.receipt_date.into(),
         hours: hours.remove(&row.id).unwrap_or_default(),
         split_index: row.split_index,
-        ..order(planned(row.id), row.node, row.order_type)
+        ..order(planned(row.id), names.place(row.node), row.order_type)
     });
     let orders = orders.collect();
     let needs = result.requirements().map(|row| NeedView {
         id: row.id.0.to_string(),
-        place: place(row.node),
+        place: names.place(row.node),
         need_date: row.need_date,
         user: match &*row.demand {
             DemandRef::PlannedWorkOrder(id) | DemandRef::PlannedTransferOrder(id) => {
@@ -335,7 +523,13 @@ fn view(date: NaiveDate, result: &CompactPlanningResult<'_>, real: Vec<OrderView
             row.existing_s,
         );
     }
-    PlanView::new(date, (orders, real), &needs, &pegs, Vec::new(), open_hours)
+    PlanRows {
+        date,
+        orders: (orders, real),
+        needs,
+        pegs,
+        open_hours,
+    }
 }
 
 impl RunWatch for Watch {
@@ -362,7 +556,7 @@ impl RunWatch for Watch {
                     1
                 }
                 Stage::Plan(result) => {
-                    clock.read_plan(date, result, self.count_changes);
+                    clock.read_plan(date, result);
                     2
                 }
                 Stage::ScheduleInput => {
@@ -392,6 +586,13 @@ impl RunWatch for Watch {
         self.with(trial, |clock| {
             if let Some(row) = clock.rows.last_mut() {
                 row.steps[clock.step] += now - clock.since;
+            }
+            if let Some(comparison) = clock.comparison.take() {
+                let (changed, time) = comparison.finish();
+                for (row, changed) in changed {
+                    clock.rows[row].changed = changed;
+                }
+                clock.compare = time;
             }
         });
     }
@@ -434,10 +635,91 @@ fn peak_memory() -> Option<String> {
     )
 }
 
+/// Prints how much of the late lines was ready at the end of the need date.
+fn print_ready(trial: usize, lines: &[&LineRow], ready: &BTreeMap<ExtKey, Decimal>) {
+    let late = lines.iter().filter(|line| match line.results.get(trial) {
+        Some(LineResult::Shipped { days_late }) => *days_late > 0,
+        Some(LineResult::NotShipped { .. }) => true,
+        None => false,
+    });
+    let late: Vec<_> = late.collect();
+    let known = late.iter().filter_map(|line| {
+        let units = ready.get(&line.sales_order_line_id)?;
+        Some((*units, line.quantity))
+    });
+    let known: Vec<_> = known.collect();
+    let count = |wanted: &dyn Fn(Decimal, Decimal) -> bool| {
+        let rows = known.iter();
+        rows.filter(|(units, all)| wanted(*units, *all)).count()
+    };
+    let percent =
+        |least: i64| move |units, all| units * Decimal::ONE_HUNDRED >= Decimal::from(least) * all;
+    println!(
+        "    late lines at the end of the need date: {} of {} known, at least 95 percent ready {}, one unit missing {}, at least 50 percent ready {}, ready units {} of {}",
+        known.len(),
+        late.len(),
+        count(&percent(95)),
+        count(&|units, all| all - units == Decimal::ONE),
+        count(&percent(50)),
+        known.iter().map(|(units, _)| *units).sum::<Decimal>(),
+        known.iter().map(|(_, all)| *all).sum::<Decimal>(),
+    );
+}
+
+/// Prints the changed orders of one trial by their first reason.
+fn print_changes(clock: &Clock) {
+    let mut reasons = BTreeMap::<Reason, Changed>::new();
+    let mut plans = 0;
+    for row in &clock.rows {
+        plans += usize::from(!row.changed.is_empty());
+        for (reason, count) in &row.changed {
+            let sum = reasons.entry(*reason).or_default();
+            sum.quantities += count.quantities;
+            sum.dates += count.dates;
+        }
+    }
+    let part = |of: fn(&Changed) -> usize| {
+        let rows = reasons.iter().map(|(reason, count)| (*reason, of(count)));
+        let rows: BTreeMap<_, _> = rows.filter(|(_, count)| *count > 0).collect();
+        (rows.values().sum::<usize>(), rows)
+    };
+    let (sum, rows) = part(|count| count.quantities);
+    println!("    orders with other quantities: {sum}, first reasons {rows:?}");
+    let (sum, rows) = part(|count| count.dates);
+    println!("    orders with only other dates: {sum}, first reasons {rows:?}");
+    let (sum, rows) = part(|count| count.quantities + count.dates);
+    println!("    changes of planned orders: {sum} in {plans} plans, first reasons {rows:?}");
+    println!(
+        "    comparison of the plans: {:.1} s in the run, {:.1} s in a second thread",
+        seconds(clock.copy),
+        seconds(clock.compare),
+    );
+}
+
+fn print_trial(number: usize, trial: &TrialValues) {
+    let days = |average: Option<Decimal>, count: u32| {
+        (average.unwrap_or_default() * Decimal::from(count)).round()
+    };
+    println!(
+        "  trial {number}: due {}, on time {}, late {}, not shipped {}, days late {} + {} of open lines, stock {:.0}, setup {:.1} h, run {:.1} h, jobs without good units {:.0}",
+        trial.lines_due,
+        trial.lines_on_time,
+        trial.lines_late,
+        trial.lines_not_shipped,
+        days(trial.average_days_late, trial.lines_late),
+        days(trial.average_age_not_shipped, trial.lines_not_shipped),
+        trial.stock_value_avg,
+        trial.setup_hours,
+        trial.run_hours,
+        trial.loss_value,
+    );
+}
+
 /// Prints the results of one policy. All values are of the counted days.
 fn print_case(
-    case: &sim_core::result::CaseTrials,
+    case: &CaseTrials,
     clocks: &[&Clock],
+    lines: &[&LineRow],
     counted_from: NaiveDate,
     changes: bool,
 ) {
@@ -449,22 +731,9 @@ fn print_case(
             return;
         }
     };
-    let days = |average: Option<Decimal>, count: u32| {
-        (average.unwrap_or_default() * Decimal::from(count)).round()
-    };
-    for (number, (trial, clock)) in (1..).zip(trials.iter().zip(clocks)) {
-        println!(
-            "  trial {number}: due {}, on time {}, late {}, not shipped {}, days late {} + {} of open lines, stock {:.0}, setup {:.1} h, run {:.1} h",
-            trial.lines_due,
-            trial.lines_on_time,
-            trial.lines_late,
-            trial.lines_not_shipped,
-            days(trial.average_days_late, trial.lines_late),
-            days(trial.average_age_not_shipped, trial.lines_not_shipped),
-            trial.stock_value_avg,
-            trial.setup_hours,
-            trial.run_hours,
-        );
+    for (index, (trial, clock)) in trials.iter().zip(clocks).enumerate() {
+        print_trial(index + 1, trial);
+        print_ready(index, lines, &clock.ready);
         // At the start of the run, and at the start of the counted days.
         for (name, from) in [("run", None), ("counted days", Some(counted_from))] {
             let rows = clock.rows.iter().filter(|row| Some(row.date) >= from);
@@ -485,18 +754,7 @@ fn print_case(
             );
         }
         if changes {
-            let mut reasons = BTreeMap::<Reason, usize>::new();
-            let mut plans = 0;
-            for row in &clock.rows {
-                plans += usize::from(!row.changed.is_empty());
-                for (reason, count) in &row.changed {
-                    *reasons.entry(*reason).or_default() += count;
-                }
-            }
-            let all: usize = reasons.values().sum();
-            println!(
-                "    changes of planned orders: {all} in {plans} plans, first reasons {reasons:?}"
-            );
+            print_changes(clock);
         }
     }
 }
@@ -542,7 +800,10 @@ async fn main() -> Result<()> {
     for case in &result.cases {
         let clocks = trials.iter().filter(|(id, _)| id.case == case.case);
         let clocks: Vec<_> = clocks.map(|(_, clock)| clock).collect();
-        print_case(case, &clocks, counted_from, cli.changes);
+        let lines = result.charts.lines.iter();
+        let lines = lines.filter(|line| of_case(line) == case.case.numbers());
+        let lines: Vec<_> = lines.collect();
+        print_case(case, &clocks, &lines, counted_from, cli.changes);
     }
 
     println!("\nMean seconds of each step");
@@ -562,9 +823,61 @@ async fn main() -> Result<()> {
     if let Some(path) = cli.rows {
         write_rows(&path, &trials)?;
     }
+    if let Some(path) = cli.lines {
+        write_lines(&path, &result.charts.lines, &trials)?;
+    }
     if result.cases.iter().any(|case| case.outcome.is_err()) {
         bail!("a policy failed");
     }
+    Ok(())
+}
+
+/// The numbers of the policy and of the condition.
+fn of_case(line: &LineRow) -> (u32, u32) {
+    (line.policy_number, line.condition_number)
+}
+
+/// Writes the result of each sales line in each trial.
+///
+/// The ready units are empty for a line that was complete before the next plan, for a line
+/// with releases and for a policy without a plan on the day after the need date.
+fn write_lines(
+    path: &std::path::Path,
+    lines: &[LineRow],
+    trials: &BTreeMap<TrialId, Clock>,
+) -> Result<()> {
+    let mut file = BufWriter::new(std::fs::File::create(path)?);
+    writeln!(
+        file,
+        "policy,condition,trial,line,item,site,need_date,quantity,days_late,open_days,ready"
+    )?;
+    let clocks = trials
+        .iter()
+        .map(|(id, clock)| ((id.case.numbers(), id.trial), clock));
+    let clocks: BTreeMap<_, _> = clocks.collect();
+    for line in lines {
+        for (trial, result) in (1..).zip(&line.results) {
+            let (late, open) = match result {
+                LineResult::Shipped { days_late } => (days_late.to_string(), String::new()),
+                LineResult::NotShipped { open_days } => (String::new(), open_days.to_string()),
+            };
+            let clock = clocks.get(&(of_case(line), trial));
+            let ready = clock.and_then(|clock| clock.ready.get(&line.sales_order_line_id));
+            writeln!(
+                file,
+                "{},{},{trial},{},{},{},{},{},{late},{open},{}",
+                line.policy_number,
+                line.condition_number,
+                line.sales_order_line_id.0,
+                line.item_id.0,
+                line.site_location_id.0,
+                line.need_date,
+                line.quantity,
+                ready.map(ToString::to_string).unwrap_or_default(),
+            )?;
+        }
+    }
+    file.flush()?;
     Ok(())
 }
 
@@ -572,7 +885,7 @@ fn write_rows(path: &std::path::Path, trials: &BTreeMap<TrialId, Clock>) -> Resu
     let mut file = std::fs::File::create(path)?;
     writeln!(
         file,
-        "policy,condition,trial,date,plan,mrp_input_s,mrp_s,read_s,schedule_input_s,schedule_s,factory_s,planned_orders,operations,hidden_h,past_open_h,changes"
+        "policy,condition,trial,date,plan,mrp_input_s,mrp_s,read_s,schedule_input_s,schedule_s,factory_s,planned_orders,operations,hidden_h,past_open_h,changes,quantity_changes"
     )?;
     for (id, clock) in trials {
         for row in &clock.rows {
@@ -581,9 +894,10 @@ fn write_rows(path: &std::path::Path, trials: &BTreeMap<TrialId, Clock>) -> Resu
                 .iter()
                 .map(|time| format!("{:.4}", seconds(*time)));
             let hours = |seconds: Option<f64>| seconds.unwrap_or_default() / HOUR_S;
+            let changed = |of: fn(&Changed) -> usize| row.changed.values().map(of).sum::<usize>();
             writeln!(
                 file,
-                "{},{},{},{},{},{},{},{},{:.1},{:.1},{}",
+                "{},{},{},{},{},{},{},{},{:.1},{:.1},{},{}",
                 id.case.policy + 1,
                 id.case.condition + 1,
                 id.trial,
@@ -594,7 +908,8 @@ fn write_rows(path: &std::path::Path, trials: &BTreeMap<TrialId, Clock>) -> Resu
                 row.operations,
                 hours(row.hidden_s.to_f64()),
                 hours(row.past_open_s.to_f64()),
-                row.changed.values().sum::<usize>(),
+                changed(|count| count.quantities + count.dates),
+                changed(|count| count.quantities),
             )?;
         }
     }
