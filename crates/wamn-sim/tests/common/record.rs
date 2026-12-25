@@ -14,7 +14,7 @@ use rust_decimal::Decimal;
 use sched_core::{SchedTime, SchedulingResult, SchedulingSnapshot, Trip};
 use sim_core::SimError;
 use sim_core::assign::NewPlan;
-use sim_core::engine::{NoObserver, Observer, PartUse, Planner, TrialPlan, simulate};
+use sim_core::engine::{NoObserver, Observer, PartUse, Planner, RandomEvents, TrialPlan, simulate};
 use sim_core::fixture::plant::PlantInputs;
 use sim_core::ids::{JobId, PurchaseId, SaleId, TransferId, WorkRef};
 use sim_core::planner::{PlanWatch, PolicyPlanner, Stage};
@@ -57,8 +57,29 @@ pub enum Event {
     Started(JobId, usize, SchedTime),
     /// An operation ended.
     Ended(JobId, usize, SchedTime),
+    /// An operation lost units. The event comes before the end of the operation.
+    Scrapped(Loss),
     /// A sales line was shipped, by its identifier.
     Shipped(ExtKey),
+}
+
+/// Units that an operation lost, and the job after the loss.
+#[derive(Debug, Clone)]
+pub struct Loss {
+    /// The job.
+    pub job: JobId,
+    /// Position of the operation in the route.
+    pub step: usize,
+    /// End of the operation.
+    pub at: SchedTime,
+    /// Lost units.
+    pub units: Decimal,
+    /// Good units that the job still promises.
+    pub quantity: Decimal,
+    /// Units in work.
+    pub left: Decimal,
+    /// Open needs of the parts, in the order of the route.
+    pub needs: Vec<Decimal>,
 }
 
 struct Log {
@@ -228,6 +249,29 @@ impl Observer for Floor<'_> {
         NoObserver.end_operation(world, job, operation)
     }
 
+    fn scrapped(&mut self, world: &World, job: JobId, units: Decimal) -> Result<(), SimError> {
+        // A person posts the loss first and then reports the end of the operation.
+        let ended = self.0.events.borrow_mut().pop();
+        let Some(Event::Ended(id, step, at)) = ended else {
+            unreachable!("a job loses units at the end of an operation, not after {ended:?}")
+        };
+        assert_eq!(id, job);
+        let row = &world.jobs()[&job];
+        let mut open: Vec<_> = row.lines.iter().filter(|line| !line.taken).collect();
+        open.sort_by_key(|line| line.operation);
+        self.0.add(Event::Scrapped(Loss {
+            job,
+            step,
+            at,
+            units,
+            quantity: row.quantity,
+            left: row.units(),
+            needs: open.iter().map(|line| line.needed).collect(),
+        }));
+        self.0.add(Event::Ended(id, step, at));
+        Ok(())
+    }
+
     fn ship(
         &mut self,
         world: &mut World,
@@ -242,8 +286,8 @@ impl Observer for Floor<'_> {
     }
 }
 
-/// Runs a plant without random events and returns every event.
-pub fn record(plant: &PlantInputs) -> Result<Vec<Event>, SimError> {
+/// Runs a plant and returns every event. Orders wait for lost units.
+pub fn record(plant: &PlantInputs, events: Option<&RandomEvents>) -> Result<Vec<Event>, SimError> {
     let settings = &plant.settings;
     let policy = &settings.policies[0];
     let log = Log {
@@ -273,7 +317,7 @@ pub fn record(plant: &PlantInputs) -> Result<Vec<Event>, SimError> {
         counted_from: settings.counted_from().expect("a date of the calendar"),
         end_date: settings.end_date().expect("a date of the calendar"),
         last_date: settings.last_date().expect("a date of the calendar"),
-        events: None,
+        events,
         short_production: false,
     };
     simulate(

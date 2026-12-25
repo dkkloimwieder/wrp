@@ -20,12 +20,15 @@ use chrono::NaiveTime;
 use plant::{Shop, TestResult};
 use record::{Event, record};
 use rust_decimal::Decimal;
+use sim_core::engine::{Loss, RandomEvents};
 use sim_core::fixture::changes::{
     Change, Day, Field, OrderView, PlanView, Progress, Reason, all_changes, changes, table,
 };
 use sim_core::fixture::date;
-use sim_core::fixture::follow::follow;
+use sim_core::fixture::follow::{follow, follow_with};
 use sim_core::fixture::plant::{PlantSpec, case_a, case_b, case_c, case_d};
+use sim_core::random::Trial;
+use sim_core::settings::Events;
 use sqlx::PgPool;
 use uuid::Uuid;
 use wamn_sim::{complete_settings, start_data};
@@ -210,7 +213,7 @@ async fn run(pool: &PgPool, plant: &PlantSpec, release_days: u32) -> TestResult<
     let mut different = Vec::new();
     let mut plain = None;
     let mut operations = 0;
-    for event in record(&inputs)? {
+    for event in record(&inputs, None)? {
         match event {
             Event::Plan { date, finished } => {
                 today = date;
@@ -255,6 +258,61 @@ async fn run(pool: &PgPool, plant: &PlantSpec, release_days: u32) -> TestResult<
     let released: usize = days.iter().map(|day| day.progress.released.len()).sum();
     assert!(released > 3, "the check needs orders that became real");
     Ok(different)
+}
+
+/// Repeats a run with lost units on a database and compares every plan.
+///
+/// The orders above a loss wait, because no person starts them with fewer units here. Each
+/// loss also compares the order quantity and the open needs of the job.
+async fn run_with_losses(
+    pool: &PgPool,
+    plant: &PlantSpec,
+    losses: &[(&str, u32, usize, u32)],
+) -> TestResult<Vec<Day>> {
+    let losses = losses.iter().map(|&(item, job, operation, units)| Loss {
+        item: item.to_owned(),
+        site: "main".to_owned(),
+        job,
+        operation,
+        units: units.into(),
+    });
+    let losses: Vec<_> = losses.collect();
+    let count = losses.len();
+    let events = RandomEvents::new(Trial { seed: 1, number: 1 }, &Events::default())?;
+    let events = events.with_losses(losses);
+    let mut inputs = plant.inputs()?;
+    inputs.settings.policies[0].release_days = Some(7);
+    let simulated = follow_with(&inputs, &plant.sale_names(), Some(&events))?;
+    let mut plans = simulated.days.iter().zip(&simulated.inputs);
+    let mut shop = Shop::new(pool, plant).await?;
+    let (mut days, mut found) = (Vec::new(), 0);
+    for event in record(&inputs, Some(&events))? {
+        match event {
+            Event::Plan { date, finished } => {
+                let (expected, input) = plans.next().ok_or("a plan of the simulation")?;
+                let day = shop.plan(date, input, &finished).await?;
+                // The hours of open work are not equal. The simulation keeps the booked days
+                // of a smaller or late job. The database books only the work that is left, and
+                // late work today. The stations have enough hours for both.
+                let [own, stored] = [&expected.view, &day.view].map(|view| {
+                    let mut rows = text(view, 7);
+                    rows.retain(|row| !row.starts_with("hours of real orders"));
+                    rows
+                });
+                same(&date.to_string(), &own, &stored);
+                days.push(day);
+            }
+            Event::Schedule(_) => {}
+            event => {
+                found += usize::from(matches!(event, Event::Scrapped(_)));
+                shop.repeat(&event).await?;
+            }
+        }
+    }
+    assert!(plans.next().is_none());
+    assert_eq!(found, count, "each loss must happen");
+    println!("Case {}\n{}", plant.name, table(&days));
+    Ok(days)
 }
 
 /// Sales that ship too late, with the hours, or without them if a sale did not ship.
@@ -343,6 +401,88 @@ async fn row_14_case_c_on_the_database(pool: PgPool) -> TestResult {
             ("2026-02-24", 1, "1 PartsOfReleasedJobs"),
         ],
     );
+    Ok(())
+}
+
+// Test 10 of the order: a loss of the simulation and `post_scrap` give the same quantity, and
+// MRP then plans the same orders.
+
+/// Pumps with motors, and stations with many free hours. Each order can have any units.
+///
+/// A motor needs half a wire, the seals have an allowance and the pumps a planned loss. So
+/// the need of fewer units is right only if it comes from the ratio.
+fn pumps(wire_step: usize) -> PlantSpec {
+    let mut plant = PlantSpec::new("losses", 34);
+    for station in ["saw", "winder", "press", "bench"] {
+        plant.station(station, "main");
+    }
+    plant.buy("wire", "main", 3);
+    plant.buy("seal", "main", 3);
+    let steps = [("saw", 4), ("winder", 4)];
+    plant.make("motor", "main", 100, &steps, &[("wire", 1, wire_step)]);
+    let steps = [("press", 4), ("bench", 4)];
+    let parts = [("motor", 1, 0), ("seal", 1, 1)];
+    plant.make("pump", "main", 100, &steps, &parts);
+    plant.free_lots("motor", 100);
+    plant.free_lots("pump", 95);
+    plant.part_need("motor", "wire", Decimal::new(5, 1), Decimal::ZERO);
+    plant.part_need("pump", "seal", Decimal::ONE, Decimal::new(2, 2));
+    plant.sale("pump", 71, 14);
+    plant.sale("pump", 71, 24);
+    plant
+}
+
+/// New orders of an item in each plan, without equal plans in a row.
+fn ordered(days: &[Day], item: &str) -> Vec<Vec<u32>> {
+    let units = |day: &Day| {
+        let lots = day.view.planned.iter().filter(|lot| lot.place.0 == item);
+        // A fraction gives no number, so the comparison fails.
+        lots.map(|lot| lot.quantity.normalize().to_string().parse().unwrap_or(0))
+            .collect()
+    };
+    let mut plans: Vec<Vec<_>> = days.iter().map(units).collect();
+    plans.dedup();
+    plans
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_10_lost_units_give_the_same_orders_as_post_scrap(pool: PgPool) -> TestResult {
+    // The second motor job replaces the lost unit of the first one and loses it again. The
+    // first pump job loses 4 units, which is the planned loss, and then 3 more.
+    let losses = [
+        ("motor", 1, 0, 1),
+        ("motor", 2, 1, 1),
+        ("motor", 4, 1, 2),
+        ("pump", 1, 0, 4),
+        ("pump", 1, 1, 3),
+    ];
+    let days = run_with_losses(&pool, &pumps(1), &losses).await?;
+    // Each missing motor is planned once. 4 more pumps start for the 3 missing ones.
+    let motors: [&[u32]; 9] = [
+        &[75, 75],
+        &[1, 75],
+        &[75],
+        &[1, 75],
+        &[75],
+        &[4],
+        &[],
+        &[2],
+        &[],
+    ];
+    assert_eq!(ordered(&days, "motor"), motors);
+    let pumps: [&[u32]; 4] = [&[71, 71], &[71], &[3, 71], &[]];
+    assert_eq!(ordered(&days, "pump"), pumps);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn row_10_a_job_without_units_gives_the_same_new_orders(pool: PgPool) -> TestResult {
+    let days = run_with_losses(&pool, &pumps(0), &[("motor", 1, 0, 75)]).await?;
+    // The lost motors used their wires, so MRP orders both again.
+    let motors: [&[u32]; 5] = [&[75, 75], &[75], &[75, 75], &[75], &[]];
+    assert_eq!(ordered(&days, "motor"), motors);
+    let wires: [&[u32]; 5] = [&[38, 38], &[38], &[38, 38], &[38], &[]];
+    assert_eq!(ordered(&days, "wire"), wires);
     Ok(())
 }
 

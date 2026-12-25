@@ -26,10 +26,10 @@ use sim_core::fixture::plant::{PlantSpec, Row, Supply, id, part_of, sales_order_
 use sim_core::ids::{JobId, PurchaseId, TransferId, WorkRef};
 use sqlx::PgPool;
 use uuid::Uuid;
-use wamn_mrp::ops::{ReceivePoLine, receive_po_line};
+use wamn_mrp::ops::{PostScrap, ReceivePoLine, post_scrap, receive_po_line};
 use wamn_mrp::test_util::{PublishOutcome, admit, extract_for_run, persist_compact, publish};
 
-use crate::record::{BookedDays, Event, Placed};
+use crate::record::{BookedDays, Event, Loss, Placed};
 
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -537,6 +537,9 @@ impl<'a> Shop<'a> {
             Event::Ended(job, step, now) => {
                 self.end(self.jobs[job], line(*step)?, time(*now)).await?;
             }
+            Event::Scrapped(loss) => {
+                self.scrap(loss, line(loss.step)?, time(loss.at)).await?;
+            }
             Event::Shipped(sale) => {
                 let enough = self.ship(Uuid::parse_str(&sale.0)?).await?;
                 assert!(enough, "the database has fewer units than the simulation");
@@ -905,7 +908,8 @@ impl<'a> Shop<'a> {
             "SELECT o.line_number, l.id, l.item_id, w.site_location_id,
                     open_part_need(l.expected_quantity, l.quantity_per_unit, l.scrap_allowance_rate,
                                    l.consumed_quantity, 1, y.whole_units, w.start_qty,
-                                   scrapped_before(w.id, o.line_number))
+                                   (SELECT coalesce(sum(b.scrapped_quantity), 0) FROM work_order_operation b
+                                    WHERE b.work_order_id = w.id AND b.line_number < o.line_number))
              FROM work_order w JOIN work_order_operation o ON o.work_order_id = w.id
              JOIN work_order_operation_line l ON l.work_order_operation_id = o.id
              JOIN item i ON i.id = l.item_id JOIN unit_of_measure_type y ON y.id = i.uom_type_id
@@ -914,12 +918,44 @@ impl<'a> Shop<'a> {
         Ok(rows.bind(order).fetch_all(self.pool).await?)
     }
 
+    /// Posts lost units and compares the order and its open needs with the simulation.
+    async fn scrap(&mut self, loss: &Loss, line: i32, now: DateTime<Utc>) -> TestResult {
+        let order = self.jobs[&loss.job];
+        let operation = sqlx::query_scalar(
+            "SELECT id FROM work_order_operation WHERE work_order_id = $1 AND line_number = $2",
+        )
+        .bind(order)
+        .bind(line)
+        .fetch_one(self.pool)
+        .await?;
+        let request = PostScrap {
+            work_order_id: order,
+            operation_id: operation,
+            quantity: loss.units,
+            uom_id: self.uom,
+            scrapped_at: now,
+            consumptions: Vec::new(),
+        };
+        let outcome = post_scrap(self.pool, request).await?;
+        assert_eq!(outcome.quantity, loss.quantity, "{loss:?}");
+        assert_eq!(outcome.closed, loss.left.is_zero(), "{loss:?}");
+        let parts = self.open_parts(order).await?;
+        let parts = parts.into_iter().map(|(.., units)| units);
+        assert_eq!(parts.collect::<Vec<_>>(), loss.needs, "{loss:?}");
+        if outcome.closed {
+            self.progress.finished.insert(format!("WO-{order}"));
+        }
+        Ok(())
+    }
+
     /// Reports the end of an operation. The last one brings the goods into stock.
     async fn end(&mut self, order: Uuid, line: i32, now: DateTime<Utc>) -> TestResult {
         sqlx::query(
             "WITH done AS (
                  UPDATE production_execution_operation e
-                 SET ended_at = $3, completed_quantity = o.quantity - scrapped_before($1, $2)
+                 SET ended_at = $3, completed_quantity = o.quantity - (
+                     SELECT coalesce(sum(b.scrapped_quantity), 0) FROM work_order_operation b
+                     WHERE b.work_order_id = $1 AND b.line_number < $2)
                  FROM work_order_operation o
                  WHERE o.id = e.work_order_operation_id AND o.work_order_id = $1 AND o.line_number = $2
                  RETURNING e.production_execution_id
