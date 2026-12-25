@@ -12,6 +12,11 @@
 //! parts cost = cost of the parts used - their standard cost
 //! ```
 //!
+//! If units are lost before the last operation, the later operations work on fewer units
+//! and take fewer parts. The first three count this work and these parts as used, and the
+//! scrap is lower by the same amount. So an early loss costs less than a late one, and the
+//! other differences do not show a false saving.
+//!
 //! The first five explain the job cost with parts at standard minus G * Cp.
 //! All six explain the cost of the job minus G * Cp. A quotient such as
 //! 1 / 0.95 has no end, so both sums can differ in the last of 28 digits.
@@ -30,7 +35,8 @@ pub struct Causes {
     pub run_time: Decimal,
     /// Quantity of parts used.
     pub material: Decimal,
-    /// Good units above or below the planned yield.
+    /// Good units above or below the planned yield, without the work and the parts that the
+    /// lost units did not need any more.
     pub scrap: Decimal,
     /// Use of a source that is not the preferred one.
     pub source: Decimal,
@@ -78,6 +84,20 @@ impl JobCost {
     }
 }
 
+/// Work and parts at standard cost that a job did not need, because units were lost before.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Saved {
+    pub(crate) setup: Decimal,
+    pub(crate) run: Decimal,
+    pub(crate) parts: Decimal,
+}
+
+impl Saved {
+    fn total(&self) -> Result<Decimal, SimError> {
+        plus(plus(self.setup, self.run)?, self.parts)
+    }
+}
+
 /// Explains the cost of a completed job, also without any good unit.
 pub(crate) fn of_job(
     (source, make): (&SourceBasis, &MakeBasis),
@@ -85,14 +105,19 @@ pub(crate) fn of_job(
     started: Decimal,
     good: Decimal,
     job: &JobCost,
+    saved: &Saved,
 ) -> Result<Causes, SimError> {
     let planned_good = times(started, make.yield_rate)?;
+    let lost = times(minus(planned_good, good)?, source.cost)?;
     Ok(Causes {
-        lot_size: minus(job.setup, times(started, make.setup)?)?,
-        run_time: minus(job.run, times(started, make.run)?)?,
+        lot_size: plus(minus(job.setup, times(started, make.setup)?)?, saved.setup)?,
+        run_time: plus(minus(job.run, times(started, make.run)?)?, saved.run)?,
         // MRP rounds the planned quantity. The standard cost does not.
-        material: minus(job.parts_at_standard, times(started, make.parts)?)?,
-        scrap: times(minus(planned_good, good)?, source.cost)?,
+        material: plus(
+            minus(job.parts_at_standard, times(started, make.parts)?)?,
+            saved.parts,
+        )?,
+        scrap: minus(lost, saved.total()?)?,
         source: times(good, minus(source.cost, preferred)?)?,
         parts_cost: minus(job.parts, job.parts_at_standard)?,
     })

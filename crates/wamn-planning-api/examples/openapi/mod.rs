@@ -344,6 +344,14 @@ fn notes(table: &str) -> &'static [(&'static str, &'static str)] {
                 "loss_value",
                 "Run cost of the jobs without good units. It is already part of job_cost_at_standard.",
             ),
+            (
+                "scrapped_value",
+                "Parts at estimated cost and work of the lost units until their loss. The other values already have this cost. Null for a run from before this value.",
+            ),
+            (
+                "reduced_orders",
+                "Work orders and transfers whose quantity fell for the first time in the counted days. Null for a run from before this value.",
+            ),
         ],
         "sim_item_cost" => &[
             ("condition_number", CONDITION),

@@ -93,6 +93,8 @@ pub fn trial(keys: Keys, missed: u32) -> TrialValues {
         cause_source: millionths(1_000_024),
         cause_source_received: millionths(1_000_025),
         loss_value: millionths(1_000_026),
+        scrapped_value: Some(millionths(1_000_027)),
+        reduced_orders: Some(28),
     }
 }
 

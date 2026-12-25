@@ -646,8 +646,12 @@ impl Metric {
 
     /// Whether a group without any fact has zero and not an unknown value.
     fn is_sum(&self) -> bool {
-        self.unit == MetricUnit::Count
-            || matches!(self.source, Source::Jobs(..) | Source::Supply(_))
+        match self.source {
+            // An old run does not have every column, and nobody knows its value.
+            Source::Trial(_) => false,
+            Source::Jobs(..) | Source::Supply(_) => true,
+            _ => self.unit == MetricUnit::Count,
+        }
     }
 
     /// Returns the statistics over the trials. Only a number of lines has a sum.
@@ -1111,6 +1115,21 @@ pub const METRICS: &[Metric] = &[
         LOWER,
         |v| Some(v.loss_value),
         "Cost of the completed jobs without a good unit. It is already part of the cost of completed jobs.",
+    ),
+    trial_money(
+        "scrapped_value",
+        "Value of the scrapped units",
+        LOWER,
+        |v| v.scrapped_value,
+        "Parts at estimated cost and work of the lost units until their loss, also of open jobs. The good units carry this cost, or the cost of jobs without good units has it. So do not add it to another cost.",
+    ),
+    metric(
+        "reduced_orders",
+        "Orders with fewer units",
+        MetricUnit::Count,
+        LOWER,
+        Source::Trial(|v| v.reduced_orders.map(Decimal::from)),
+        "Work orders and transfers whose quantity fell for the first time in the counted days. The reason is scrap, a lost unit of a part or a use of parts above the plan. The planned loss is used first, so it reduces no order. Each order counts once.",
     ),
     metric(
         "item_stock_quantity",

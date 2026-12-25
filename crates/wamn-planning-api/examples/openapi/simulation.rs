@@ -307,13 +307,21 @@ fn meaning(name: &str) -> &'static str {
         "cause_lot_size" => "Difference from lots of another size than the normal lot size.",
         "cause_run_time" => "Difference from run hours above or below the rate.",
         "cause_material" => "Difference from the quantity of parts used.",
-        "cause_scrap" => "Difference from good units above or below the planned yield.",
+        "cause_scrap" => {
+            "Difference from good units above or below the planned yield, without the work and the parts that the lost units did not need any more."
+        }
         "cause_source" => "Difference from a make source that is not the preferred one.",
         "cause_source_received" => {
             "Difference from the source of bought and transferred units. It is not part of the five."
         }
         "loss_value" => {
             "Run cost of the jobs without good units. It is already part of job_cost_at_standard."
+        }
+        "scrapped_value" => {
+            "Parts at estimated cost and work of the lost units until their loss, also of open jobs. It is only information: the good units carry this cost, or loss_value has it. Do not add it to another value. Null for a run from before this value."
+        }
+        "reduced_orders" => {
+            "Work orders and transfers whose order quantity fell for the first time in the counted days. The reason is scrap, a lost unit of a part or a use of parts above the plan. Each order counts once. Null for a run from before this value."
         }
         _ => unreachable!("Missing description of {name}"),
     }
@@ -326,6 +334,7 @@ fn unit(unit: Unit) -> &'static str {
         Unit::Money => "money in the one currency of the catalog",
         Unit::Hours => "hours",
         Unit::Percent => "percent",
+        Unit::Orders => "orders",
     }
 }
 

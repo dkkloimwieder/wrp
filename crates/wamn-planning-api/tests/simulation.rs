@@ -377,11 +377,13 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
     assert_eq!(during["generated_from"], Value::Null);
 
     // Each trial has one open line. The first trial used 20 extra days. The second policy
-    // has the values of a run from before the extra days.
+    // has the values of a run from before the extra days and the scrap.
     let mut found = result(keys);
     found.cases[0].outcome.as_mut().unwrap()[0].extra_days = Some(20);
     for trial in found.cases[1].outcome.as_mut().unwrap() {
         trial.extra_days = None;
+        trial.scrapped_value = None;
+        trial.reduced_orders = None;
     }
     run.finish(&found, done).await?;
     let router = wamn_planning_api::router(pool.clone());
@@ -409,8 +411,15 @@ async fn the_detail_shows_progress_and_then_the_report(pool: PgPool) -> TestResu
     );
     assert_eq!(
         first["values"].as_object().map(serde_json::Map::len),
-        Some(34)
+        Some(36)
     );
+    assert_eq!(first["values"]["scrapped_value"]["mean"], "1.000027");
+    assert_eq!(first["values"]["reduced_orders"]["mean"], "28");
+    // Nobody knows these values for a run from before them. They are not zero.
+    let unknown = json!({"mean": null, "p10": null, "p50": null, "p90": null,
+                         "trials_with_value": 0});
+    assert_eq!(second["values"]["scrapped_value"], unknown);
+    assert_eq!(second["values"]["reduced_orders"], unknown);
     // Missed lines are 10 and 1 for the base policy and 5 and 1 for the other one.
     assert_eq!(
         first["values"]["missed_lines"],

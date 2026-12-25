@@ -84,6 +84,13 @@ const GROUPS: &[Group] = &[
             ("loss_value", "losses"),
         ],
     ),
+    (
+        "Lost units",
+        &[
+            ("scrapped_value", "scrapped"),
+            ("reduced_orders", "reduced orders"),
+        ],
+    ),
 ];
 
 /// Formats a run as text with one line for each policy in each group of values.

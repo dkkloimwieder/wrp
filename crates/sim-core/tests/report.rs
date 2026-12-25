@@ -68,6 +68,8 @@ fn lines(on_time: u32, late: u32, not_shipped: u32) -> TrialValues {
         average_days_late: (late > 0).then(|| d("2")),
         max_days_late: (late > 0).then_some(2),
         average_age_not_shipped: (not_shipped > 0).then(|| d("4")),
+        scrapped_value: Some(d("6")),
+        reduced_orders: Some(7),
         ..TrialValues::default()
     }
 }
@@ -307,6 +309,29 @@ fn each_value_has_a_type_and_a_unit() {
     assert_eq!(info("average_days_late"), (ValueType::Decimal, Unit::Days));
     assert_eq!(info("loss_value"), (ValueType::Decimal, Unit::Money));
     assert_eq!(info("stop_hours"), (ValueType::Decimal, Unit::Hours));
+    assert_eq!(info("scrapped_value"), (ValueType::Decimal, Unit::Money));
+    assert_eq!(info("reduced_orders"), (ValueType::Integer, Unit::Orders));
+    assert_eq!(serde_json::to_value(Unit::Orders).unwrap(), "orders");
+}
+
+#[test]
+fn a_run_from_before_the_scrap_has_no_value_and_not_zero() {
+    let old = TrialValues {
+        scrapped_value: None,
+        reduced_orders: None,
+        ..lines(1, 0, 0)
+    };
+    let reports = report(&[policy("old", vec![old.clone()])]);
+    for name in ["scrapped_value", "reduced_orders"] {
+        assert_eq!(
+            reports[0].values[name],
+            Statistic::Single { value: None },
+            "{name}"
+        );
+    }
+    let mixed = report(&[policy("mixed", vec![old, lines(1, 0, 0)])]);
+    assert_eq!(mixed[0].values["scrapped_value"], several(["6"; 4], 1));
+    assert_eq!(mixed[0].values["reduced_orders"], several(["7"; 4], 1));
 }
 
 #[test]
@@ -450,6 +475,22 @@ fn faults_name_the_policy_and_the_trial() {
         }),
         vec![],
         "loss_value",
+    );
+    fault(
+        one(TrialValues {
+            scrapped_value: Some(d("-0.000001")),
+            ..good.clone()
+        }),
+        vec![],
+        "trial 2: scrapped_value -0.000001 is negative",
+    );
+    fault(
+        one(TrialValues {
+            reduced_orders: Some(u32::MAX),
+            ..good.clone()
+        }),
+        vec![],
+        "reduced_orders 4294967295 is too large",
     );
     let press = work_center_hours(ExtKey("press".into()), d("1"), d("1"), d("0"), d("8"));
     fault(

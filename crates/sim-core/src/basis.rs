@@ -208,6 +208,10 @@ pub(crate) struct OperationRates {
     pub(crate) work_center: usize,
     pub(crate) labor: Decimal,
     pub(crate) overhead: Decimal,
+    /// Setup cost of one unit in a standard lot.
+    pub(crate) unit_setup: Decimal,
+    /// Run cost of one unit at the rate.
+    pub(crate) unit_run: Decimal,
 }
 
 impl MakeBasis {
@@ -237,15 +241,19 @@ impl MakeBasis {
             } = *operation;
             let rate = plus(labor_rate, overhead_rate)?;
             // Without a standard lot there is no setup.
-            if let Some(lot) = standard_lot_qty {
-                let setup = per(times(setup_s, rate)?, times(lot, SECONDS_PER_HOUR)?)?;
-                make.setup = plus(make.setup, setup)?;
-            }
-            make.run = plus(make.run, per(rate, run_rate)?)?;
+            let unit_setup = match standard_lot_qty {
+                Some(lot) => per(times(setup_s, rate)?, times(lot, SECONDS_PER_HOUR)?)?,
+                None => Decimal::ZERO,
+            };
+            let unit_run = per(rate, run_rate)?;
+            make.setup = plus(make.setup, unit_setup)?;
+            make.run = plus(make.run, unit_run)?;
             make.operations.push(OperationRates {
                 work_center: work_centers.position(&operation.work_center_id),
                 labor: labor_rate,
                 overhead: overhead_rate,
+                unit_setup,
+                unit_run,
             });
         }
         Ok(make)

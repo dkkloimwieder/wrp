@@ -57,6 +57,8 @@ pub enum Unit {
     Hours,
     /// Percent, where 100 is the whole.
     Percent,
+    /// Work orders and transfers.
+    Orders,
 }
 
 impl<T> ValueInfo<T> {
@@ -143,6 +145,13 @@ pub const TRIAL_VALUES: &[ValueInfo<TrialValues>] = &[
     money("cause_source", |v| Some(v.cause_source)),
     money("cause_source_received", |v| Some(v.cause_source_received)),
     money("loss_value", |v| Some(v.loss_value)),
+    money("scrapped_value", |v| v.scrapped_value),
+    ValueInfo {
+        name: "reduced_orders",
+        value_type: ValueType::Integer,
+        unit: Unit::Orders,
+        read: |v| v.reduced_orders.map(Decimal::from),
+    },
 ];
 
 /// The values of one work center in a trial.
@@ -283,6 +292,15 @@ pub struct TrialValues {
     /// These jobs are already in `job_cost_at_standard` and in the five
     /// differences. Do not add this value to them.
     pub loss_value: Decimal,
+    /// Parts at standard cost and work of the lost units until their loss, also of open jobs.
+    ///
+    /// The good units carry this cost, or the loss of a job without good units has it. So it
+    /// is already in the other values. Absent for a run from before this value.
+    pub scrapped_value: Option<Decimal>,
+    /// Work orders and transfers whose order quantity fell for the first time in the counted days.
+    ///
+    /// Absent for a run from before this value.
+    pub reduced_orders: Option<u32>,
 }
 
 /// Hours and load of one work center in one trial.
@@ -531,10 +549,16 @@ fn validate_trial(trial: &TrialValues) -> Result<(), String> {
         ("lines_due", trial.lines_due),
         ("max_days_late", trial.max_days_late.unwrap_or_default()),
         ("extra_days", trial.extra_days.unwrap_or_default()),
+        ("reduced_orders", trial.reduced_orders.unwrap_or_default()),
     ] {
         if i32::try_from(count).is_err() {
             return Err(format!("{name} {count} is too large"));
         }
+    }
+    if let Some(value) = trial.scrapped_value.map(round_stored)
+        && value < Decimal::ZERO
+    {
+        return Err(format!("scrapped_value {value} is negative"));
     }
     for info in TRIAL_VALUES {
         check_range(info.name, info.read(trial).unwrap_or_default())?;

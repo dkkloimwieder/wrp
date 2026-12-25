@@ -418,6 +418,78 @@ async fn a_group_of_one_side_has_zero_for_a_sum_and_null_for_an_average(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn lost_units_have_no_value_in_an_old_run_and_not_zero(pool: PgPool) -> TestResult {
+    let run = store(&pool, true).await?.run;
+    let metrics = "scrapped_value,reduced_orders";
+    // The stored run has no values of the scrap, as a run from before them.
+    let both = request(metrics, "policy", "mean,count", 2, 1);
+    let none = json!({"mean": null, "count": 0});
+    let answer = read(&pool, run, &both).await?;
+    for metric in ["scrapped_value", "reduced_orders"] {
+        let row = parts(&answer["rows"][0], metric);
+        assert_eq!(
+            row,
+            [
+                none.clone(),
+                none.clone(),
+                none.clone(),
+                json!({"mean": null})
+            ]
+        );
+    }
+    change(
+        &pool,
+        "sim_result",
+        "UPDATE sim_result SET scrapped_value = 10 * trial, reduced_orders = trial
+         WHERE policy_number = 2",
+    )
+    .await?;
+    let answer = read(&pool, run, &both).await?;
+    let row = parts(&answer["rows"][0], "reduced_orders");
+    assert_eq!(
+        (&row[0]["mean"], &row[1]["mean"]),
+        (&json!("3"), &Value::Null)
+    );
+    assert_eq!((&row[2], &row[3]["mean"]), (&none, &Value::Null));
+    change(
+        &pool,
+        "sim_result",
+        "UPDATE sim_result SET scrapped_value = 20 * trial, reduced_orders = trial + 1
+         WHERE policy_number = 1",
+    )
+    .await?;
+    let answer = read(&pool, run, &both).await?;
+    let row = parts(&answer["rows"][0], "scrapped_value");
+    assert_eq!(
+        (&row[2]["mean"], &row[3]["mean"]),
+        (&json!("-30"), &json!("-50"))
+    );
+    let row = parts(&answer["rows"][0], "reduced_orders");
+    assert_eq!(
+        (&row[2]["mean"], &row[3]["mean"]),
+        (&json!("-1"), &json!("-25"))
+    );
+
+    let list = json!(list_metrics(&pool, Some(run)).await?);
+    let entry = |key: &str| {
+        let metrics = list["metrics"].as_array().cloned().unwrap_or_default();
+        let entry = metrics.into_iter().find(|metric| metric["key"] == key);
+        let entry = entry.unwrap_or_default();
+        json!([entry["unit"], entry["better"], entry["dimensions"]])
+    };
+    let dimensions = ["policy", "condition", "trial"];
+    assert_eq!(
+        entry("scrapped_value"),
+        json!(["money", "lower", dimensions])
+    );
+    assert_eq!(
+        entry("reduced_orders"),
+        json!(["count", "lower", dimensions])
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn several_sources_and_the_base_itself_share_an_answer(pool: PgPool) -> TestResult {
     let run = store(&pool, true).await?.run;
     let mut both = request("missed_lines,stock_value", "policy,day", "mean", 1, 1);

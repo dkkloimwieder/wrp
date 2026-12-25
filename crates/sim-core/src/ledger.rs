@@ -16,9 +16,9 @@ use rust_decimal::Decimal;
 use sched_core::{SchedTime, Trip, material::MaterialScope};
 
 use crate::SimError;
-use crate::basis::{CostBasis, MakeBasis, per, plus, round_value, times};
+use crate::basis::{CostBasis, MakeBasis, minus, per, plus, round_value, times};
 use crate::calendar::SimClock;
-use crate::causes::{self, Causes, JobCost};
+use crate::causes::{self, Causes, JobCost, Saved};
 use crate::charts::{ChartPlan, Recorder, TrialCharts};
 use crate::engine::Observer;
 use crate::error;
@@ -214,6 +214,9 @@ pub struct Ledger<'a> {
     items: ItemSums,
     jobs: Jobs,
     source_received: Decimal,
+    // Value of the units that jobs lost in the counted days, and the orders that got smaller.
+    scrapped_value: Decimal,
+    reduced_orders: u32,
     recorder: Option<Recorder<'a>>,
     closed: bool,
     // Positions of the sales that were not shipped when the books closed.
@@ -263,6 +266,8 @@ impl<'a> Ledger<'a> {
             items: ItemSums::default(),
             jobs: Jobs::default(),
             source_received: Decimal::ZERO,
+            scrapped_value: Decimal::ZERO,
+            reduced_orders: 0,
             recorder: charts.map(Recorder::new),
             closed: false,
             open_sales: BTreeSet::new(),
@@ -570,6 +575,89 @@ impl<'a> Ledger<'a> {
         Ok((cost, held))
     }
 
+    /// Books the value of units that a job lost. The job must still be open.
+    ///
+    /// The value has the parts at standard cost and the finished work of these units. It is
+    /// only a fact for the report: the money stays in the job, so no other value changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the source has no cost or a sum is too large.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the world does not have the job.
+    pub fn scrapped(
+        &mut self,
+        world: &World,
+        id: JobId,
+        quantity: Decimal,
+    ) -> Result<(), SimError> {
+        if !self.basis.period().contains_end(self.stats.now()) {
+            return Ok(());
+        }
+        let job = &world.jobs()[&id];
+        let (_, make) = self.basis.make(&job.item_source_id)?;
+        let mut value = Decimal::ZERO;
+        // Units that share a cost at their entrance share it equally.
+        let mut add_share = |cost: Decimal, units: Decimal| -> Result<(), SimError> {
+            value = plus(value, per(times(quantity, cost)?, units)?)?;
+            Ok(())
+        };
+        for (index, operation) in job.operations.iter().enumerate() {
+            if let OperationStatus::Done(run) = &operation.status {
+                let cost = WorkCost::new(make, index, run)?.total()?;
+                add_share(cost, job.units_at(index))?;
+            }
+        }
+        // A line without a need counts as taken, but no unit has a part of it.
+        for line in job.lines.iter().filter(|line| !line.units.is_zero()) {
+            let place = self.basis.position(&line.node)?;
+            add_share(times(line.needed, self.standard(place))?, line.units)?;
+        }
+        self.scrapped_value = add(self.scrapped_value, round_value(value))?;
+        Ok(())
+    }
+
+    /// Counts an order whose quantity fell for the first time.
+    pub fn reduced(&mut self) {
+        if self.basis.period().contains_end(self.stats.now()) {
+            self.reduced_orders += 1;
+        }
+    }
+
+    // What the operations after a loss did not need. Without a loss this is nothing.
+    fn saved(&self, job: &Job, make: &MakeBasis) -> Result<Saved, SimError> {
+        let mut saved = Saved::default();
+        if job.scrapped().is_zero() {
+            return Ok(saved);
+        }
+        let ran = |index: usize| matches!(job.operations[index].status, OperationStatus::Done(_));
+        for (index, rates) in make.operations.iter().enumerate() {
+            let units = if ran(index) {
+                job.units_at(index)
+            } else {
+                saved.setup = plus(saved.setup, times(job.start_qty, rates.unit_setup)?)?;
+                Decimal::ZERO
+            };
+            let missing = minus(job.start_qty, units)?;
+            saved.run = plus(saved.run, times(missing, rates.unit_run)?)?;
+        }
+        for line in &job.lines {
+            // A random use of zero parts has no units, but the operation can have run.
+            let units = if line.units.is_zero() && ran(line.operation) {
+                job.units_at(line.operation)
+            } else {
+                line.units
+            };
+            let missing = minus(job.start_qty, units)?;
+            let standard = self.standard(self.basis.position(&line.node)?);
+            let planned = times(times(missing, line.planned)?, standard)?;
+            saved.parts = plus(saved.parts, per(planned, job.planned_start_qty)?)?;
+        }
+        Ok(saved)
+    }
+
     /// Closes a job after its last operation. The good units share its cost.
     ///
     /// Without a good unit the cost is a loss and nothing arrives.
@@ -614,7 +702,9 @@ impl<'a> Ledger<'a> {
         if self.basis.period().contains_end(self.stats.now()) {
             let place = self.basis.position(&job.node)?;
             let preferred = self.standard(place);
-            let causes = causes::of_job((source, make), preferred, job.start_qty, good, &cost)?;
+            let saved = self.saved(&job, make)?;
+            let source = (source, make);
+            let causes = causes::of_job(source, preferred, job.start_qty, good, &cost, &saved)?;
             let output = times(good, preferred)?;
             let at_standard = cost.at_standard()?;
             if let Some(recorder) = &mut self.recorder {
@@ -848,6 +938,8 @@ impl<'a> Ledger<'a> {
             cause_source: causes.source,
             cause_source_received: self.source_received,
             loss_value: losses,
+            scrapped_value: Some(self.scrapped_value),
+            reduced_orders: Some(self.reduced_orders),
             ..TrialValues::default()
         };
         self.stats.fill(self.basis, &mut values)?;
@@ -927,6 +1019,14 @@ impl Observer for Ledger<'_> {
         operation: usize,
     ) -> Result<(), SimError> {
         Ledger::end_operation(self, world, job, operation)
+    }
+
+    fn scrapped(&mut self, world: &World, job: JobId, quantity: Decimal) -> Result<(), SimError> {
+        Ledger::scrapped(self, world, job, quantity)
+    }
+
+    fn reduced(&mut self, _: SupplyKey) {
+        Ledger::reduced(self);
     }
 
     fn finish_job(

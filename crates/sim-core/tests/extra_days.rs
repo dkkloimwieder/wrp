@@ -91,6 +91,7 @@ fn one_line(lead_days: u32, closed: &[u32]) -> Plant {
 #[test]
 fn extra_days_change_only_the_shipments_of_the_due_lines() {
     let (mut used, mut shipped) = (0, 0);
+    let (mut lost, mut reduced) = (Decimal::ZERO, 0);
     for seed in 0..16 {
         let (plant, _) = plant(seed);
         let mut settings = settings(DAYS - 2, &["daily", "every fifth day", "changed"]);
@@ -134,9 +135,16 @@ fn extra_days_change_only_the_shipments_of_the_due_lines() {
             assert!(extra == 20 || after.lines_not_shipped == 0, "plant {seed}");
             used += u32::from(extra > 0);
             shipped += before.lines_not_shipped - after.lines_not_shipped;
+            lost += after.scrapped_value.unwrap();
+            reduced += after.reduced_orders.unwrap();
         }
     }
     assert!(used > 20 && shipped > 20, "{used} trials, {shipped} lines");
+    // The scrap of the extra days would change these two values.
+    assert!(
+        lost > units(100) && reduced > 20,
+        "{lost}, {reduced} orders"
+    );
 }
 
 #[test]

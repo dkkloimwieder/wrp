@@ -72,6 +72,44 @@ async fn a_finished_run_reads_back_every_value(pool: PgPool) -> TestResult {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn a_run_from_before_the_scrap_has_no_values_of_it(pool: PgPool) -> TestResult {
+    let mut expected = result(keys(&pool).await?);
+    // The second policy stands for an old run.
+    for trial in expected.cases[1].outcome.as_mut().expect("values") {
+        trial.scrapped_value = None;
+        trial.reduced_orders = None;
+    }
+    let mut run = admit(&pool, &new_run()).await?;
+    run.finish(&expected, DONE).await?;
+    let stored = read_run(&pool, run.run_id()).await?;
+    assert_eq!(stored.results.as_ref(), Some(&expected.cases));
+    let text = format_run(&stored);
+    let lines: Vec<_> = text
+        .lines()
+        .skip_while(|line| *line != "Lost units")
+        .skip(1)
+        .take(3)
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "policy scrapped reduced orders",
+            "base 1.00 (1.00 / 1.00 / 1.00) 28 (28 / 28 / 28)",
+            "combine 30 - -"
+        ],
+        "{text}"
+    );
+    for change in ["scrapped_value = -0.000001", "reduced_orders = -1"] {
+        let sql =
+            format!("ALTER TABLE sim_result DISABLE TRIGGER USER; UPDATE sim_result SET {change}");
+        let refused = sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&pool).await;
+        assert!(refused.is_err(), "{change}");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn the_report_of_stored_rows_equals_the_report_of_the_result(pool: PgPool) -> TestResult {
     let keys = keys(&pool).await?;
     // Seven places on both sides of zero. The column rounds as the report does.

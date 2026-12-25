@@ -373,7 +373,8 @@ const TRIAL_COLUMNS: &str = "trial, lines_due, lines_on_time, lines_late, lines_
     wip_value_avg, wip_value_max, transit_value_avg, transit_value_max,
     processing_value_avg, processing_value_max, setup_hours, run_hours, stop_hours,
     output_standard_cost, job_cost_at_standard, cause_lot_size, cause_run_time, cause_material,
-    cause_scrap, cause_source, cause_source_received, loss_value";
+    cause_scrap, cause_source, cause_source_received, loss_value,
+    scrapped_value, reduced_orders";
 
 /// Reads the values of some trials of a case by their number.
 ///
@@ -528,6 +529,12 @@ fn trial_values(row: &PgRow) -> sqlx::Result<TrialValues> {
         cause_source: value("cause_source")?,
         cause_source_received: value("cause_source_received")?,
         loss_value: value("loss_value")?,
+        scrapped_value: row.try_get("scrapped_value")?,
+        reduced_orders: row
+            .try_get::<Option<i32>, _>("reduced_orders")?
+            .map(u32::try_from)
+            .transpose()
+            .map_err(decode)?,
     })
 }
 
