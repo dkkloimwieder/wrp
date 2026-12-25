@@ -18,7 +18,10 @@ use rust_decimal::Decimal;
 use sched_core::SchedTime;
 use sim_core::SimError;
 use sim_core::assign::NewPlan;
-use sim_core::engine::{PartUse, Planner, RandomEvents};
+use sim_core::engine::{Loss, PartUse, Planner, RandomEvents};
+use sim_core::fixture::changes::{Change, Field, Reason, all_changes};
+use sim_core::fixture::follow::{Followed, follow_short, follow_with};
+use sim_core::fixture::plant::{PlantInputs, case_c};
 use sim_core::fixture::{lot, midnight, need, node, part, peg, purchase, run, sale};
 use sim_core::ids::{JobId, NeedKey, PegSupply, SaleId, SupplyKey, WorkRef};
 use sim_core::planner::NoWatch;
@@ -1065,6 +1068,57 @@ fn row_33_a_chain_of_twenty_levels_ends() {
     assert_eq!(canceled(&run), []);
     assert!(run.shipped(0).is_some());
 }
+
+/// The check between two plans explains each smaller order with a loss.
+#[test]
+fn row_31_only_a_loss_changes_the_released_orders_of_case_c() {
+    let plant = case_c();
+    let mut inputs = plant.inputs().unwrap();
+    let policy = &mut inputs.settings.policies[0];
+    (policy.release_days, policy.schedule_days) = (Some(7), Some(1));
+    let loss = |job, units| Loss {
+        item: "motor".into(),
+        site: "main".into(),
+        job,
+        operation: 0,
+        units,
+    };
+    let trial = Trial { seed: 1, number: 1 };
+    let events = RandomEvents::new(trial, &Events::default()).unwrap();
+    let names = plant.sale_names();
+    let of_released = |run: &Followed| -> Vec<Change> {
+        let found = all_changes(&run.days).into_iter();
+        found
+            .filter(|row| row.order.ends_with("(released)"))
+            .collect()
+    };
+    // Without a lost unit, both values keep each plan.
+    let none = events.clone().with_losses(Vec::new());
+    for run in [follow_with as Follow, follow_short] {
+        let run = run(&inputs, &names, Some(&none)).unwrap();
+        assert_eq!(all_changes(&run.days), []);
+    }
+    let lost = events.with_losses(vec![loss(2, units(1)), loss(5, units(4))]);
+    for (run, only_motors) in [(follow_with as Follow, true), (follow_short, false)] {
+        let run = run(&inputs, &names, Some(&lost)).unwrap();
+        let found = of_released(&run);
+        for row in &found {
+            assert_eq!(
+                (row.field, row.reason),
+                (Field::Quantity, Reason::Loss),
+                "{row}"
+            );
+            assert!(!only_motors || row.place.0 == "motor", "{row}");
+        }
+        assert!(only_motors || found.iter().any(|row| row.place.0 != "motor"));
+    }
+}
+
+type Follow = fn(
+    &PlantInputs,
+    &BTreeMap<String, String>,
+    Option<&RandomEvents>,
+) -> Result<Followed, SimError>;
 
 // ---- Random plants ----
 

@@ -403,8 +403,10 @@ impl Texts<'_> {
 pub struct Progress {
     /// Identifier of the real order for each planned order that became real.
     pub released: BTreeMap<String, String>,
-    /// Real orders that ended or arrived.
+    /// Real orders that ended, arrived or were canceled.
     pub finished: BTreeSet<String>,
+    /// Real orders that lost units at any time since the start.
+    pub reduced: BTreeSet<String>,
 }
 
 /// Value that changed.
@@ -463,6 +465,8 @@ pub enum Reason {
     DueTime,
     /// Two orders have the same due time, and one has another sort key. The key has the dates.
     SortKey,
+    /// Units of the released order were lost, or units that it waited for.
+    Loss,
     /// The plans do not show a reason.
     Unknown,
 }
@@ -711,7 +715,11 @@ impl<'a> Check<'a> {
             for (field, a, b) in released_changes(old, new) {
                 let early = field == Field::Release && new.order_type == OrderType::Purchase;
                 if a != b && !early {
-                    let why = Why::new(Reason::Unknown, "a released order must not change");
+                    let why = if progress.reduced.contains(id) && is_smaller(field, old, new) {
+                        Why::new(Reason::Loss, "units of the order or below it were lost")
+                    } else {
+                        Why::new(Reason::Unknown, "a released order must not change")
+                    };
                     self.add(new, field, (a, b), why);
                 }
             }
@@ -1036,6 +1044,20 @@ impl<'a> Check<'a> {
             };
             self.add(old, Field::Priority, (of(index), of(now)), why);
         }
+    }
+}
+
+// Whether an order only has fewer units or fewer parts than before.
+fn is_smaller(field: Field, old: &OrderView, new: &OrderView) -> bool {
+    match field {
+        Field::Quantity => new.quantity < old.quantity,
+        Field::Parts => {
+            let units = |part| old.parts.get(part).copied().unwrap_or_default();
+            new.parts
+                .iter()
+                .all(|(part, number)| *number <= units(part))
+        }
+        _ => false,
     }
 }
 

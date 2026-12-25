@@ -55,6 +55,28 @@ pub fn follow_with(
     sales: &BTreeMap<String, String>,
     events: Option<&RandomEvents>,
 ) -> Result<Followed, SimError> {
+    follow_trial(plant, sales, events, false)
+}
+
+/// Runs a plant with short production. Orders get smaller if units below them are lost.
+///
+/// # Errors
+///
+/// Returns the errors of the simulation.
+pub fn follow_short(
+    plant: &PlantInputs,
+    sales: &BTreeMap<String, String>,
+    events: Option<&RandomEvents>,
+) -> Result<Followed, SimError> {
+    follow_trial(plant, sales, events, true)
+}
+
+fn follow_trial(
+    plant: &PlantInputs,
+    sales: &BTreeMap<String, String>,
+    events: Option<&RandomEvents>,
+    short_production: bool,
+) -> Result<Followed, SimError> {
     let settings = &plant.settings;
     let policy = &settings.policies[0];
     let names = Names { plant, sales };
@@ -90,7 +112,7 @@ pub fn follow_with(
         end_date: settings.end_date().ok_or_else(outside)?,
         last_date: settings.last_date().ok_or_else(outside)?,
         events,
-        short_production: false,
+        short_production,
     };
     let ended = simulate(
         &plant.factory.factory(),
@@ -427,11 +449,22 @@ impl Planner for Follower<'_> {
                 row.due_at = self.names.time(*due);
             }
         }
+        let mut progress = self.progress.take();
+        // The next progress also needs the orders that lost units before.
+        self.progress
+            .borrow_mut()
+            .reduced
+            .clone_from(&progress.reduced);
+        // An order without units ends before its start, and nobody else reports it.
+        let released = self.names.released(world, &self.transfers)?;
+        let open: BTreeSet<_> = released.iter().map(|row| &row.id).collect();
+        let gone = progress.reduced.iter().filter(|id| !open.contains(id));
+        progress.finished.extend(gone.cloned());
         self.open = Some(Open {
             date,
             seen,
-            released: self.names.released(world, &self.transfers)?,
-            progress: self.progress.take(),
+            released,
+            progress,
         });
         Ok(plan)
     }
@@ -518,6 +551,10 @@ impl Reporter<'_> {
 }
 
 impl Observer for Reporter<'_> {
+    fn reduced(&mut self, order: SupplyKey) {
+        self.0.borrow_mut().reduced.insert(real(order));
+    }
+
     fn place_purchase(
         &mut self,
         world: &mut World,

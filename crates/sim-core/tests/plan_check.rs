@@ -440,6 +440,7 @@ fn progress(released: &[(&str, &str)], finished: &[&str]) -> Progress {
             .map(|(lot, order)| ((*lot).to_owned(), (*order).to_owned()))
             .collect(),
         finished: finished.iter().map(|id| (*id).to_owned()).collect(),
+        ..Progress::default()
     }
 }
 
@@ -492,6 +493,46 @@ fn a_released_order_keeps_item_quantity_parts_and_due_date() {
     after.released[0].quantity = 5.into();
     let later = changes(&after.view(), &changed.view(), &Progress::default());
     assert_eq!(rows(&later), [(Field::Quantity, "5", "4", Reason::Unknown)]);
+}
+
+#[test]
+fn a_loss_explains_only_fewer_units_and_parts_of_its_order() {
+    let mut before = Plan::new(0);
+    for (id, sale, day) in [("WO-1", "sale 1", 10), ("WO-2", "sale 2", 20)] {
+        before.lot(id, "pump", sale, 5, day);
+        before.release();
+    }
+    for order in &mut before.released {
+        order.parts.insert("wire@main".into(), 5.into());
+    }
+    let mut after = before.clone();
+    for order in &mut after.released {
+        order.quantity = 4.into();
+        order.parts.insert("wire@main".into(), 4.into());
+        order.receipt_date = date(12);
+    }
+    let progress = Progress {
+        reduced: ["WO-1".to_owned()].into(),
+        ..Progress::default()
+    };
+    let found = changes(&before.view(), &after.view(), &progress);
+    let of = |sale: &str| -> Vec<_> {
+        let rows = found.iter().filter(|row| row.order.contains(sale));
+        rows.map(|row| (row.field, row.reason)).collect()
+    };
+    assert_eq!(
+        of("sale 1"),
+        [
+            (Field::Quantity, Reason::Loss),
+            (Field::Parts, Reason::Loss),
+            (Field::Receipt, Reason::Unknown),
+        ]
+    );
+    assert!(of("sale 2").iter().all(|row| row.1 == Reason::Unknown));
+    assert_eq!(of("sale 2").len(), 3);
+    // A loss never makes an order larger.
+    let found = changes(&after.view(), &before.view(), &progress);
+    assert!(found.iter().all(|row| row.reason == Reason::Unknown));
 }
 
 #[test]
