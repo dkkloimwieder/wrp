@@ -920,22 +920,9 @@ async fn row_24_open_orders_give_the_same_rows_as_the_database(pool: PgPool) -> 
             let rows = collector.rows();
             let name = format!("{}, started {started}", policy.name);
             assert_eq!(rows.orders, expected.orders, "{name}");
-            // The simulation knows the real rest of the work. Only the dates of the job differ.
-            let [mine, stored] = [&rows.pegs, &expected.pegs]
-                .map(|rows| rows.iter().map(|row| peg_without_job_date(row)).collect());
-            let [mine, stored]: [Vec<String>; 2] = [mine, stored];
-            assert_eq!(mine, stored, "{name}");
-            assert!(has(&mine, " work_order "), "{name}: {mine:?}");
+            assert_eq!(rows.pegs, expected.pegs, "{name}");
+            assert!(has(&rows.pegs, " work_order "), "{name}: {:?}", rows.pegs);
         }
     }
     Ok(())
-}
-
-/// Removes the date of a peg to a work order.
-fn peg_without_job_date(row: &str) -> String {
-    let mut words: Vec<_> = row.split(' ').collect();
-    if words[1] == "work_order" {
-        words[3] = "-";
-    }
-    words.join(" ")
 }

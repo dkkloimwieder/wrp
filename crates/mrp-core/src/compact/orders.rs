@@ -151,19 +151,6 @@ pub struct PlannedOrderView<'a> {
     pub trigger_type: TriggerType,
 }
 
-impl PlannedOrderView<'_> {
-    /// Returns the dates of the order.
-    pub fn schedule(&self) -> Schedule {
-        Schedule {
-            required_release_date: self.required_release_date,
-            release_date: self.release_date,
-            receipt_date: self.receipt_date,
-            available_date: self.available_date,
-            past_due: self.past_due,
-        }
-    }
-}
-
 impl<'a> From<&'a PlannedOrder> for PlannedOrderView<'a> {
     fn from(r: &'a PlannedOrder) -> Self {
         Self {
