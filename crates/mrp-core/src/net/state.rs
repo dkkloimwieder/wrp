@@ -193,6 +193,8 @@ pub(super) struct PoolState<'a> {
     pub(super) numbers: BTreeMap<(NaiveDate, TriggerType), u32>,
     /// Needs of real orders with their real dates.
     pub(super) real_rows: BTreeMap<ReqId, RealRow>,
+    /// Plan dates and units of real orders for shortages.
+    pub(super) real_units: Vec<(NaiveDate, Decimal)>,
     /// Free stock before the units of early goods moved to their plan dates.
     pub(super) early_stock: Option<Decimal>,
 }

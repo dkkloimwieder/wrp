@@ -155,6 +155,15 @@ impl<'a> History<'a> {
                 let key = (group.first_day, group.trigger_type);
                 let last = pool.numbers.entry(key).or_default();
                 *last = order.origin.number.max(*last);
+                if group.trigger_type == TriggerType::MrpShortage {
+                    let open = pool
+                        .supplies
+                        .get(*supply)
+                        .and_then(|balance| balance.receipt);
+                    let open = open.map_or(Decimal::ZERO, |receipt| receipt.remaining_qty);
+                    let units = qty::checked_add(open, order.early_units)?;
+                    pool.real_units.push((order.origin.plan_date, units));
+                }
                 if !order.early_units.is_zero() {
                     let balance = SupplyBalance {
                         remaining_qty: order.early_units,

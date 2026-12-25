@@ -128,7 +128,16 @@ impl Routes<'_> {
                 let route = &self.by_id[&source.id];
                 let (sizes, _) = route.lots(request, pool, None)?;
                 let lots = schedule(route, sizes)?;
-                let available = latest_available(&lots)?;
+                let mut available = latest_available(&lots)?;
+                let real = self.real_units(request, pool)?;
+                if !real.is_zero() {
+                    // The plan that made these orders saw one longer period.
+                    let units = lots
+                        .iter()
+                        .try_fold(real, |sum, (lot, _)| qty::checked_add(sum, lot.good))?;
+                    let sizes = route.split_target(route.bounds.starts_for(units)?)?;
+                    available = available.max(latest_available(&schedule(route, sizes)?)?);
+                }
                 candidates.push((source, (lots, available, source.source_type)));
             }
             choose(candidates, |(lots, available, ty)| {
@@ -176,6 +185,26 @@ impl Routes<'_> {
             return Ok((source, lots));
         }
         Ok((source, lots))
+    }
+
+    // Units of real orders in the period of a lot. A period that was too long must stay
+    // too long after a part of it became real.
+    fn real_units(
+        &self,
+        trigger: &Trigger<'_>,
+        pool: &PoolState<'_>,
+    ) -> Result<Decimal, PlanError> {
+        if self.policy.lot_sizing_rule != LotSizingRule::Poq || trigger.following.is_empty() {
+            return Ok(Decimal::ZERO);
+        }
+        let days = i64::from(self.policy.period_order_days.unwrap_or(0));
+        let period = 0..days;
+        pool.real_units
+            .iter()
+            .filter(|(date, _)| period.contains(&(*date - trigger.day).num_days()))
+            .try_fold(Decimal::ZERO, |sum, (_, units)| {
+                qty::checked_add(sum, *units)
+            })
     }
 
     fn timing(

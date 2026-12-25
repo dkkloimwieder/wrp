@@ -447,25 +447,27 @@ fn a_refill_leaves_a_receipt_that_is_on_time_to_its_need() {
     assert_eq!(pegs, [(&purchase, false)]);
 }
 
-// The limit is in the design, section 5.5. The lots for a period depend on the units
-// of the whole period, and the order allows no other rule without a decision.
 #[test]
-fn known_limit_a_period_that_is_too_long_joins_after_a_release() {
-    let (mut s, _) = pumps(&[(8, 3), (8, 3), (80, 9)]);
+fn a_period_that_is_too_long_stays_too_long_after_a_release() {
+    let (mut s, pump) = pumps(&[(8, 3), (8, 3), (80, 9)]);
     s.policies[0].combine_days = 0;
     s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
     s.policies[0].period_order_days = Some(10);
-    // All 96 units need twelve days, so each need gets its own lot.
     let quantities = |s: &PlanningSnapshot| -> Vec<_> {
-        plan(s)
-            .unwrap()
-            .planned_orders
-            .iter()
-            .map(|o| o.quantity)
-            .collect()
+        let rows = plan(s).unwrap().planned_orders;
+        rows.iter().map(|o| o.quantity).collect()
     };
+    // All 96 units need twelve days, so each need gets its own lot.
     assert_eq!(quantities(&s), [8.into(), 8.into(), 80.into()]);
-    // The lot for day 9 is late, so it becomes real on day 0. Then 16 units fit.
-    s.demands.remove(2);
-    assert_eq!(quantities(&s), [16.into()]);
+    // The lot for day 9 is late, so it becomes real on day 0. Alone, 16 units would fit.
+    add(
+        &mut s,
+        &pump,
+        &Purchase {
+            ordered: 80,
+            early: 0,
+            dates: (9, 9, 10),
+        },
+    );
+    assert_eq!(quantities(&s), [8.into(), 8.into()]);
 }
