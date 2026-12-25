@@ -374,8 +374,8 @@ async fn case_c_changes_its_plan_with_only_plain_commands(pool: PgPool) -> TestR
     // again on February 17. A frame moved to an earlier day, so the released job for its
     // plates came too late for it. The new plates take the steel of sale 9.
     let expected = [
-        (2, Some(14)),
-        (3, Some(14)),
+        (2, Some(10)),
+        (3, Some(10)),
         (6, Some(10)),
         (7, Some(10)),
         (9, None),
