@@ -266,6 +266,9 @@ fn only_dated_sales_of_the_simulated_days_are_demand() {
             .sales
             .push(sale("later", &pump, 500, SIMULATED));
         let bolt = sim_core::fixture::node("bolt", "site");
+        let mut overdue = sale("overdue", &bolt, 1_000, 0);
+        overdue.need_date = date(0).pred_opt().unwrap();
+        plant.opening.sales.push(overdue);
         let mut project = bolt.clone();
         project.demand_pool_id.0 = "project".into();
         plant.opening.sales.push(sale("project", &project, 40, 3));
@@ -308,9 +311,9 @@ fn a_period_changes_only_where_the_policy_does_not_replace_it() {
     assert_eq!(days(&changed), (5, 1, Some(13), 0));
     let set = json!({"order_period_days": {"set": 7}});
     assert_eq!(days(&change(&shop.plant, set.clone())), (7, 7, Some(7), 7));
-    // A period of a poq item is at least one day.
+    // A period is at least one day, but a stored zero stays zero.
     let none = json!({"order_period_days": {"percent": "-100"}});
-    assert_eq!(days(&change(&shop.plant, none)), (0, 0, Some(1), 0));
+    assert_eq!(days(&change(&shop.plant, none)), (1, 1, Some(1), 0));
 
     // With its own number, the policy replaces the periods of the items that are only made.
     for row in &mut shop.plant.catalog.policies[..2] {
@@ -506,11 +509,12 @@ fn a_reorder_point_covers_the_lead_time_and_the_next_plan() {
         (PlanningMethod::None, PlanningMethod::Mrp)
     );
 
-    // The stock must last until the next plan in two weeks, and an order covers them too.
+    // The stock must last until the next plan in two weeks. An order covers two such
+    // intervals, so the stock comes back to the reorder point.
     let mut slow = policy(rop.clone());
     slow.replan_days = 14;
     let changed = try_change(&shop.plant, &slow).unwrap();
-    assert_eq!(values(&changed, "grease"), (units(10), units(7)));
+    assert_eq!(values(&changed, "grease"), (units(10), units(14)));
 
     // The other settings of the policy act first or last.
     let more = json!({
@@ -522,6 +526,69 @@ fn a_reorder_point_covers_the_lead_time_and_the_next_plan() {
     // 16.48 and 57.68 bolts round to 17 and 58. 75 bolts and 10 percent are 82.5.
     assert_eq!(values(&changed, "bolt"), (units(83), units(250)));
     assert_eq!(changed.item("bolt").order_early_days, 0);
+}
+
+/// Ten bolts are due on each day, and an order needs ten days. No bolt is in stock at the start.
+#[test]
+fn a_reorder_point_fills_an_empty_stock_and_keeps_every_date() {
+    // One day only joins the needs of a day, so it is no period.
+    for (combine_days, replan_days) in [(0, 1), (1, 1), (7, 7), (1, 7), (3, 4)] {
+        let mut b = PlantBuilder::new(300);
+        let bolt = b.item("bolt");
+        b.station("M1", &bolt.site_location_id, &[(0, DAY_S)], &[]);
+        b.catalog.buy(&bolt, 10);
+        let sales = (0..120).map(|day| sale(&format!("{day:03}"), &bolt, 10, day));
+        let mut plant = b.build(Opening {
+            sales: sales.collect(),
+            ..Opening::default()
+        });
+        plant.catalog.policies[0].combine_days = combine_days;
+        // Nobody uses this value, and it is below the reorder point.
+        plant.catalog.policies[0].max_stock_qty = Some(units(1));
+        let rop = json!({"planning_method": {"set": "rop"}});
+        let mut run = run_settings(&[("by need", json!({})), ("reorder point", rop)]);
+        (run.warm_up_days, run.days) = (60, 60);
+        for policy in &mut run.policies {
+            policy.replan_days = replan_days;
+        }
+        let data = plant.changed(run);
+        let row = data.inputs(&data.cases[1]).unwrap().snapshot.policies[0].clone();
+        assert_eq!(row.max_stock_qty, None);
+        let result = simulate(&data);
+        for case in &result.cases {
+            let trial = &case.trials()[0];
+            let lines = (trial.lines_due, trial.lines_on_time);
+            assert_eq!(
+                lines,
+                (60, 60),
+                "{} {combine_days} {replan_days}",
+                case.policy
+            );
+        }
+    }
+}
+
+#[test]
+fn an_error_of_a_change_names_the_setting_and_the_item() {
+    let shop = shop(|plant| {
+        for row in &mut plant.catalog.policies {
+            row.durable_key = format!("{}\0{}", row.item_id.0, row.site_location_id.0);
+        }
+        plant.catalog.sources[4].max_order_qty = Some(dec("0.005"));
+    });
+    let text = |items: Value| {
+        let error = try_change(&shop.plant, &policy(items)).err().unwrap();
+        error.to_string()
+    };
+    let rop = text(json!({"planning_method": {"set": "rop"}}));
+    let start = "invalid start data: Planning method cannot change item bolt at site: ";
+    assert!(rop.starts_with(start), "{rop}");
+    assert!(rop.contains("limit of 10000 lots"), "{rop}");
+    let huge = "50000000000000000000000000000";
+    let stock = text(json!({"safety_stock_qty": {"purchased": {"set": huge}}}));
+    let start = "invalid start data: Safety stock cannot change item ";
+    assert!(stock.starts_with(start), "{stock}");
+    assert!(stock.contains("overflow"), "{stock}");
 }
 
 #[test]
@@ -653,6 +720,11 @@ fn settings_that_act_less_than_expected_give_a_warning() {
              stock: level at site, point at site.",
         ]
     );
+    // The policy changes the reorder points itself.
+    let points = json!({
+        "safety_stock_qty": {"set": "5"}, "reorder_point_qty": {"set": "20"}
+    });
+    assert_eq!(warnings(points), [fence]);
     assert_eq!(
         warnings(json!({"planned_yield_pct": {"set": "85"}})),
         [

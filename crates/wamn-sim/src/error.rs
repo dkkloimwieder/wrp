@@ -260,6 +260,19 @@ impl Error {
         matches!(self.error_type, ErrorType::TimezoneChanged(..))
     }
 
+    /// Returns whether the start data is the reason, and not the database or a stop.
+    pub(crate) fn is_of_data(&self) -> bool {
+        match &self.error_type {
+            ErrorType::Simulation(error) => !error.is_stopped(),
+            ErrorType::Planning(_)
+            | ErrorType::Scheduling(_)
+            | ErrorType::UnsupportedData(_)
+            | ErrorType::PlanRefused(..)
+            | ErrorType::OutOfRange(_) => !self.is_database_failure(),
+            _ => false,
+        }
+    }
+
     /// Returns whether the start data can be free of this error in a shorter range.
     ///
     /// The database reads nothing more after its own error. All data problems but the

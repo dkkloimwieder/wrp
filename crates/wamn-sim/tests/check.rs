@@ -522,6 +522,107 @@ async fn the_check_and_the_start_show_the_same_changed_items(pool: PgPool) -> Te
     Ok(())
 }
 
+/// Ends every BOM revision on this day. A longer range has no valid revision.
+async fn end_revisions(pool: &PgPool, end: i32) -> sqlx::Result<()> {
+    sqlx::query("UPDATE bom_revision SET expiration_at = $1::date")
+        .bind(day(end))
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_horizon_that_the_data_does_not_cover_fails_only_its_policy(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    end_revisions(&pool, 130).await?;
+    let mut settings = document(6);
+    settings["policies"][0]["name"] = json!("base");
+    // The slow part needs 60 days, and the last plan covers 45. So 5 more days fit.
+    settings["vary"] = json!([
+        {"place": "item_settings", "setting": "order_early_days",
+         "values": [{"set": 5}, {"set": 40}, {"set": 60}, {"set": 90}]},
+        {"place": "item_settings", "setting": "safety_stock_days", "values": [{"set": 4}]}
+    ]);
+    let answer = check_settings(&pool, &settings).await?;
+    assert!(answer.can_start, "{:?}", answer.errors);
+    let cases = answer.cases.as_ref().ok_or("cases")?;
+    let failed: Vec<_> = cases
+        .iter()
+        .map(|case| case.error_message.is_some())
+        .collect();
+    assert_eq!(failed, [false, false, true, true, true, false]);
+    for case in &cases[2..5] {
+        let message = case.error_message.as_deref().ok_or("message")?;
+        assert!(
+            message.starts_with("The changed items need data until 2026-"),
+            "{message}"
+        );
+        assert!(
+            message.contains("needs exactly one active BOM revision"),
+            "{message}"
+        );
+        assert!(!case.item_changes.is_empty());
+    }
+    let id = complete(&pool, &settings).await?;
+    let results = read_run(&pool, id).await?.results.ok_or("results")?;
+    let failed: Vec<_> = results.iter().map(|row| row.outcome.is_err()).collect();
+    assert_eq!(failed, [false, false, true, true, true, false]);
+
+    // The first policy is the base of the comparison.
+    settings["policies"][0]["item_settings"] = json!({"order_early_days": {"set": 60}});
+    settings["vary"] = json!(null);
+    let answer = check_settings(&pool, &settings).await?;
+    assert!(!answer.can_start);
+    let message = &answer.cases.as_ref().ok_or("cases")?[0].error_message;
+    assert!(message.is_some());
+    let run = start(&pool, &settings).await?;
+    let error = run.complete(|_| ()).await.err().ok_or("failed")?;
+    assert!(error.is_run_failed(), "{error}");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_horizon_of_an_extra_day_costs_only_its_policy_extra_days(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    f.demand().await?;
+    end_revisions(&pool, 210).await?;
+    // The sale of the cap is due on day 10, and nobody can make the cap.
+    let mut settings = document(12);
+    settings["max_extra_days"] = json!(60);
+    let alone = check_settings(&pool, &settings).await?;
+    settings["vary"] = json!([
+        {"place": "item_settings", "setting": "order_early_days", "values": [{"set": 40}]}
+    ]);
+    let answer = check_settings(&pool, &settings).await?;
+    assert!(answer.can_start, "{:?}", answer.errors);
+    let cases = answer.cases.as_ref().ok_or("cases")?;
+    assert!(
+        cases.iter().all(|case| case.error_message.is_none()),
+        "{cases:?}"
+    );
+    let run_warnings = |answer: &CheckAnswer| {
+        let rows = answer.warnings.iter();
+        rows.filter(|text| text.starts_with("The run has ")).count()
+    };
+    assert_eq!((run_warnings(&alone), run_warnings(&answer)), (0, 0));
+    let own =
+        "Policy Order early: 40: the extra days end early, because its plans need data until ";
+    let own = answer.warnings.iter().filter(|text| text.starts_with(own));
+    assert_eq!(own.count(), 1, "{:?}", answer.warnings);
+
+    // So the base uses all of its extra days.
+    let id = complete(&pool, &settings).await?;
+    let results = read_run(&pool, id).await?.results.ok_or("results")?;
+    let extra: Vec<_> = results
+        .iter()
+        .map(|row| row.trials()[0].extra_days)
+        .collect();
+    assert_eq!(extra[0], Some(60));
+    assert!(extra[1] < Some(60) && extra[1] > Some(0), "{extra:?}");
+    Ok(())
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_changed_value_that_mrp_refuses_fails_only_its_policy(pool: PgPool) -> TestResult {
     let f = Factory::new(&pool, "UTC").await?;

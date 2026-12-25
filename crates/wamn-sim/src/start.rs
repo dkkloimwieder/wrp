@@ -42,8 +42,8 @@ use wamn_sched::static_on;
 use crate::check::release_warnings;
 use crate::settings::check;
 use crate::{
-    CompleteSettings, DataProblem, DataProblemCode, Error, Progress, error, fingerprint, problems,
-    processors, warm_up,
+    CompleteSettings, DataProblem, DataProblemCode, Error, Progress, error, fingerprint, message,
+    problems, processors, warm_up,
 };
 
 /// Days after the last extra day in which every site must have a working day.
@@ -273,38 +273,34 @@ async fn read(
         }
     }
     assert!(!longs.is_empty(), "valid settings have a policy");
-    // Longer lead times and periods can need a longer range than the stored data.
-    let mut late = None;
-    let mut through = None;
-    let (longs, changes, data) = loop {
-        let found = shorten_extra_days(&mut longs, &mut settings);
-        late = late.or(found);
-        let data = read_costs(
-            db,
-            &settings,
-            &timezone,
-            &mut longs,
-            through,
-            counted.clone(),
-            progress,
-        )
-        .await?;
-        let (own, details, bases) = (settings.clone(), details.clone(), group_of.clone());
-        let work = move |progress: &Progress| {
-            let changes = change_cases(&own, &longs, &bases, &details, &data, progress);
-            (longs, changes, data)
-        };
-        let (mut read, changes, data) = progress.blocking(work).await?;
-        let changes = changes?;
-        through = through.max(changes.through);
-        if changes.longer.is_empty() && through <= Some(data.last) {
-            break (read, changes, data);
-        }
-        for (index, through) in changes.longer {
-            read[index] = read_long(db, &groups[index], start_at, Some(through), progress).await?;
-        }
-        longs = read;
+    let late = shorten_extra_days(&mut longs, &mut settings);
+    let data = Box::pin(read_costs(
+        db,
+        &settings,
+        &timezone,
+        &mut longs,
+        None,
+        counted.clone(),
+        progress,
+    ))
+    .await?;
+    let read = Read {
+        longs,
+        data,
+        through: None,
     };
+    let request = Request {
+        settings: &settings,
+        timezone: &timezone,
+        start_at,
+        counted: &counted,
+        details: &details,
+        groups: &groups,
+        group_of: &group_of,
+    };
+    let (read, changes, shortened) =
+        Box::pin(change_and_read_farther(db, &request, read, progress)).await?;
+    let Read { longs, data, .. } = read;
     let Costs {
         costed,
         costs,
@@ -313,12 +309,10 @@ async fn read(
         last: counted_through,
     } = data;
     let mut facts = Vec::new();
-    if let Some(LatePlans { uncovered, refused }) = late {
-        let sources = missing_sources(&uncovered, &costs.names).map(|problem| problem.message);
-        let refused = refused.map(|(day, error)| error::plan_refused(day, error).to_string());
-        let reason = sources.or(refused).unwrap_or_default();
-        facts.push(fewer_days(settings.max_extra_days, &reason));
+    if let Some(error) = late.and_then(|late| late.error(&costs.names)) {
+        facts.push(fewer_days(settings.max_extra_days, &error.to_string()));
     }
+    facts.extend(shortened);
     facts.extend(no_later_need(&longs, &settings));
 
     let last = longs.iter().map(|long| long.snapshot.calc_horizon_date);
@@ -537,10 +531,247 @@ struct Changes {
     demands: Vec<AverageDemand>,
     /// One entry for each case. Absent means the stored data.
     cases: Vec<Option<Changed>>,
-    /// Groups whose extraction ends too early, with the date that they need.
-    longer: BTreeMap<usize, NaiveDate>,
-    /// Last date that the counted plans of a changed case need.
+}
+
+/// The data of all extractions with the costs of their range.
+struct Read {
+    longs: Vec<Long>,
+    data: Costs,
+    /// Last date that a changed case added to the range of the costs.
     through: Option<NaiveDate>,
+}
+
+/// What every read of the data needs.
+struct Request<'a> {
+    settings: &'a RunSettings,
+    timezone: &'a str,
+    start_at: DateTime<Utc>,
+    counted: &'a [DataProblem],
+    details: &'a SalesDetails,
+    groups: &'a [Group],
+    group_of: &'a [usize],
+}
+
+/// A date after the range of the data that a changed case needs.
+#[derive(Debug, Clone, Copy)]
+struct Need {
+    /// Position of the case.
+    case: usize,
+    group: usize,
+    date: NaiveDate,
+    /// Whether a counted plan needs it. Otherwise only a plan of an extra day does.
+    counted: bool,
+}
+
+/// Changes the cases and reads more data for those whose plans reach farther.
+///
+/// The data of a longer range can be wrong, for example after the end of a BOM revision.
+/// Then only the cases that need this range fail, and the other ones keep the data of the
+/// shorter range. If only the extra days of a case need it, they end early. The third value
+/// has a warning for each such policy.
+///
+/// # Errors
+///
+/// Returns the errors of the database and of a stop.
+async fn change_and_read_farther(
+    db: &mut PgConnection,
+    request: &Request<'_>,
+    mut read: Read,
+    progress: &Arc<Progress>,
+) -> Result<(Read, Changes, Vec<String>), Error> {
+    let settings = request.settings;
+    let mut given_up = BTreeMap::new();
+    let mut changes;
+    loop {
+        (read, changes) = change(request, read, progress).await?;
+        let mut needs = needs(&changes.cases, request, &read);
+        needs.retain(|need| {
+            let known = |counted| given_up.contains_key(&(need.case, counted));
+            !known(true) && !known(need.counted)
+        });
+        let dates: BTreeSet<_> = needs.iter().map(|need| need.date).collect();
+        let dates: Vec<_> = dates.into_iter().collect();
+        // A wrong record stays in every longer range. So search for the last date that fits,
+        // because one read can take long.
+        let (mut fits, mut fails) = (0, dates.len() + 1);
+        let mut next = dates.len();
+        let mut reason = String::new();
+        while fits + 1 < fails {
+            let within = needs.iter().filter(|need| need.date <= dates[next - 1]);
+            let within: Vec<_> = within.copied().collect();
+            match read_farther(db, request, &mut read, &within, progress).await {
+                Ok(()) => fits = next,
+                Err(error) if error.is_of_data() => {
+                    fails = next;
+                    reason = error.to_string();
+                }
+                Err(error) => return Err(error),
+            }
+            next = fits + (fails - fits) / 2;
+        }
+        if dates.is_empty() {
+            break;
+        }
+        for need in needs {
+            if dates
+                .get(fails - 1)
+                .is_some_and(|first| need.date >= *first)
+            {
+                given_up.insert((need.case, need.counted), (need.date, reason.clone()));
+            }
+        }
+    }
+    let mut warnings = BTreeSet::new();
+    let conditions = settings.conditions.len();
+    for ((case, counted), (date, reason)) in given_up {
+        let Some(Some(changed)) = changes.cases.get_mut(case) else {
+            continue;
+        };
+        if counted {
+            changed.fault = Some(format!(
+                "The changed items need data until {date}. {reason}"
+            ));
+            continue;
+        }
+        // The planner refuses a day without a horizon, and the trial then ends there.
+        let last = read.longs[request.group_of[case / conditions]]
+            .snapshot
+            .calc_horizon_date;
+        Arc::make_mut(&mut changed.horizons).retain(|_, date| *date <= last);
+        let policy = &settings.policies[case / conditions].name;
+        warnings.insert(format!(
+            "Policy {policy}: the extra days end early, because its plans need data until {date}. \
+             {}",
+            reason.lines().next().unwrap_or_default()
+        ));
+    }
+    let mut texts = Vec::with_capacity(warnings.len());
+    for warning in warnings {
+        texts.push(message::readable(db, &warning).await);
+    }
+    Ok((read, changes, texts))
+}
+
+/// Applies the changes of all cases to this data.
+async fn change(
+    request: &Request<'_>,
+    read: Read,
+    progress: &Arc<Progress>,
+) -> Result<(Read, Changes), Error> {
+    let settings = request.settings.clone();
+    let (group_of, details) = (request.group_of.to_vec(), request.details.clone());
+    let work = move |progress: &Progress| {
+        let Read { longs, data, .. } = &read;
+        let changes = change_cases(&settings, longs, &group_of, &details, data, progress);
+        (read, changes)
+    };
+    let (read, changes) = progress.blocking(work).await?;
+    Ok((read, changes?))
+}
+
+/// Returns the dates after the range of the data that the changed cases need.
+fn needs(cases: &[Option<Changed>], request: &Request<'_>, read: &Read) -> Vec<Need> {
+    let settings = request.settings;
+    let end_date = settings.end_date().unwrap_or(settings.start_date);
+    let mut needs = Vec::new();
+    for (case, changed) in cases.iter().enumerate() {
+        let Some(changed) = changed else { continue };
+        let group = request.group_of[case / settings.conditions.len()];
+        let last = read.longs[group].snapshot.calc_horizon_date;
+        let need = |date, counted| Need {
+            case,
+            group,
+            date,
+            counted,
+        };
+        let counted = changed.horizons.range(..end_date).map(|(_, date)| *date);
+        let counted = counted.max();
+        // The costs cover only the counted plans.
+        let costs = last.min(read.data.last);
+        needs.extend(counted.filter(|date| *date > costs).map(|d| need(d, true)));
+        let all = changed.horizons.values().max().copied();
+        let extra = all.filter(|date| *date > last && Some(*date) > counted);
+        needs.extend(extra.map(|date| need(date, false)));
+    }
+    needs
+}
+
+/// Reads the data again with a range that covers these needs.
+///
+/// After an error the data is the same as before.
+///
+/// # Errors
+///
+/// Also returns an error if a plan of the stored data, which had no fault in the shorter
+/// range, has one in the longer range.
+async fn read_farther(
+    db: &mut PgConnection,
+    request: &Request<'_>,
+    read: &mut Read,
+    needs: &[Need],
+    progress: &Arc<Progress>,
+) -> Result<(), Error> {
+    let mut wanted = BTreeMap::new();
+    for need in needs {
+        let last = read.longs[need.group].snapshot.calc_horizon_date;
+        if need.date > last {
+            let date = wanted.entry(need.group).or_insert(need.date);
+            *date = need.date.max(*date);
+        }
+    }
+    let counted = needs.iter().filter(|need| need.counted);
+    let through = counted.map(|need| need.date).max().max(read.through);
+    let mut before = Vec::with_capacity(wanted.len());
+    let mut result = Ok(());
+    for (index, date) in wanted {
+        let group = &request.groups[index];
+        match Box::pin(read_long(db, group, request.start_at, Some(date), progress)).await {
+            Ok(long) => before.push((index, std::mem::replace(&mut read.longs[index], long))),
+            Err(error) => {
+                result = Err(error);
+                break;
+            }
+        }
+    }
+    if result.is_ok() {
+        result = check_farther(db, request, read, through, progress).await;
+    }
+    if result.is_err() {
+        for (index, long) in before {
+            read.longs[index] = long;
+        }
+    }
+    result
+}
+
+/// Checks the stored plans in the longer range and reads its costs.
+async fn check_farther(
+    db: &mut PgConnection,
+    request: &Request<'_>,
+    read: &mut Read,
+    through: Option<NaiveDate>,
+    progress: &Arc<Progress>,
+) -> Result<(), Error> {
+    let mut settings = request.settings.clone();
+    let late = shorten_extra_days(&mut read.longs, &mut settings);
+    // The same end of the extra days as before is no new fault.
+    if settings.max_extra_days < request.settings.max_extra_days
+        && let Some(error) = late.and_then(|late| late.error(&read.data.costs.names))
+    {
+        return Err(error);
+    }
+    let data = Box::pin(read_costs(
+        db,
+        &settings,
+        request.timezone,
+        &mut read.longs,
+        through,
+        request.counted.to_vec(),
+        progress,
+    ))
+    .await?;
+    (read.data, read.through) = (data, through);
+    Ok(())
 }
 
 /// Applies the changes of every case, calculates its horizons and validates it.
@@ -560,8 +791,6 @@ fn change_cases(
         context: ItemContext::default(),
         demands: vec![AverageDemand::default(); conditions.len()],
         cases: Vec::with_capacity(settings.cases()),
-        longer: BTreeMap::new(),
-        through: None,
     };
     let changed = |policy| conditions.iter().any(|c| changes_inputs(policy, c));
     if !settings.policies.iter().any(changed) {
@@ -620,13 +849,6 @@ fn change_cases(
                 }
                 Err(error) => Changed::refused(long, Vec::new(), &error),
             };
-            let counted = case.horizons.range(..end_date).map(|(_, date)| *date);
-            changes.through = changes.through.max(counted.max());
-            let needed = case.horizons.values().max().copied();
-            if let Some(needed) = needed.filter(|date| *date > long.snapshot.calc_horizon_date) {
-                let longest = changes.longer.entry(*group).or_insert(needed);
-                *longest = needed.max(*longest);
-            }
             done.push((*group, policy, condition, case.clone()));
             changes.cases.push(Some(case));
         }
@@ -911,6 +1133,17 @@ fn check_plans(long: &mut Long, days: &[(NaiveDate, NaiveDate)], progress: &Prog
 struct LatePlans {
     uncovered: BTreeMap<NodeKey, (NaiveDate, String)>,
     refused: Option<(NaiveDate, PlanError)>,
+}
+
+impl LatePlans {
+    /// Returns the error that describes these plans.
+    fn error(self, names: &cost_core::Names) -> Option<Error> {
+        if let Some(problem) = missing_sources(&self.uncovered, names) {
+            return Some(error::unsupported_data(vec![problem]));
+        }
+        let (day, error) = self.refused?;
+        Some(error::plan_refused(day, error))
+    }
 }
 
 /// Ends the extra days before the first plan that MRP refuses.

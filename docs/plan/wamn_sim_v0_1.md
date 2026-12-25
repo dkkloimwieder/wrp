@@ -154,8 +154,9 @@ One example for each mode:
 - The groups are `purchased`, `assembly` and `finished`, as in the stock values. A transferred item has the group of its origin.
 - A percent is from -100 to 1000 with at most four decimal places. For `fixed_order_qty`, `max_stock_qty` and `planned_yield_pct`, the lowest value is -99.9999.
 - A percent of a whole quantity gives a whole quantity, rounded up. Other quantities have six decimal places. Days are rounded half up. Zero stays zero.
-- A planned yield ends at 100. A period of a `poq` item is at least one day.
+- A planned yield ends at 100. A period has at least one day, but a stored zero stays zero.
 - The changes act in this order: yield, allowance and forecast, safety stock, period, planning method, order quantity, reorder point and maximum, early days. So the quantities also act on calculated values.
+- Early days and periods can need data after the range of the stored items. If this data is wrong, for example after the end of a BOM revision, only this policy fails. If only its extra days need the data, they end early with a warning. The other policies do not change.
 - If a changed value breaks a rule of MRP, only this policy fails. The message names at most ten items. The first policy is the base, so its fault ends the run.
 
 **Average demand.** The settings in days use the average daily demand of an item at its site.
@@ -176,11 +177,13 @@ If the time is too short, the days shrink, so no need comes later. The choice of
 
 ```text
 reorder point  = average daily demand * (lead time + replan_days) + safety stock
-order quantity = average daily demand * the longer of the order period and replan_days
+order quantity = average daily demand * the longer of the order period and 2 * replan_days
 ```
 
 - The lead time has calendar days and includes goods processing. It is the longest one of an order on each of the first seven days of the run.
-- The order period is the period of a `poq` item or `combine_days` of an `l4l` item, otherwise 7 days.
+- The order period is the period of a `poq` item or `combine_days` of an `l4l` item. If it has at most one day, the period is 7 days.
+- MRP orders this quantity once in each run. The quantity covers two intervals between MRP runs, so an empty stock comes back to the reorder point.
+- The item keeps no maximum stock, because a fixed quantity does not use it.
 - The order quantity goes up to the minimum and to the multiple of the source.
 - If an item has no demand, its own demand pool or a sale in another pool, it stays with planning by need. `not_possible` gives the number of these items.
 
@@ -698,7 +701,7 @@ Ctrl-C during `run` cancels the run. After a cancel, also from another process, 
 - The start data of section 3 is not supported.
 - The scheduler must be finite, forward and with material checks.
 - MRP advises to move a purchase that arrives early to its need. The simulation ignores this advice.
-- A reorder point lot has one fixed quantity in each plan. After a large sale, several plans are necessary to fill the stock again.
+- A reorder point lot has one fixed quantity in each plan. After a large sale, several plans are necessary to fill the stock again. A stored quantity that covers only the days until the next plan never fills it.
 - If a plan knows all sales from the start, a comparison helps planning by need and not the reorder point. The run has a warning.
 - An open purchase from before the start also costs `item.unit_cost`.
 - MRP does not know future stops. It plans with complete daily hours.
@@ -832,4 +835,6 @@ The order of the owner did not settle these points.
 73. An item with several values counts with their mean in the averages, for example with several BOM lines or forecast rows. The scrap allowance is in percent there.
 74. Whether a demand is whole is one fact for the item at all its sites.
 75. An isolated part below a phantom that is not isolated counts for the pool of the made item. MRP uses the common pool there. Only the settings in days see this difference.
-76. If a setting has an effect in one policy but not in another one, the warning names the policy. Otherwise the warning has no name.
+76. A calculated order quantity covers at least two intervals between MRP runs, and one day is no order period. The order named the order period alone. With a quantity for only one interval, the orders equal the use and an empty stock stays empty.
+77. The start searches for the last date whose data has no fault. A policy that needs a later date fails, or it loses its extra days. A fault of the first policy ends the run.
+78. If a setting has an effect in one policy but not in another one, the warning names the policy. Otherwise the warning has no name.

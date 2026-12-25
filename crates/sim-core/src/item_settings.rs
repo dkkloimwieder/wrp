@@ -313,14 +313,28 @@ impl Items<'_> {
             return Ok(());
         };
         for (policy, (node, group)) in self.policies.iter_mut().zip(&self.places) {
-            if let Some((group, change)) = setting.change(*group)
-                && let Some(values) = edit(policy, node, change)?
-            {
-                setting.count(group, &[values])?;
-            }
+            let Some((group, change)) = setting.change(*group) else {
+                continue;
+            };
+            let values = match edit(policy, node, change) {
+                Ok(None) => continue,
+                Ok(Some(values)) => setting.count(group, &[values]),
+                Err(error) => Err(error),
+            };
+            values.map_err(|error| of_item(key, &policy.durable_key, &error))?;
         }
         setting.finish(rows)
     }
+}
+
+/// Names the setting and the item of an error.
+fn of_item(key: &str, durable_key: &str, error: &SimError) -> SimError {
+    let label = registry::setting(Place::ItemSettings, key).map_or(key, |row| row.label);
+    let item = durable_key.replace('\0', " at ");
+    // A backtrace can follow in the next lines.
+    let error = error.to_string();
+    let reason = error.lines().next().unwrap_or_default();
+    error::invalid_start(format!("{label} cannot change item {item}: {reason}"))
 }
 
 /// Applies the item settings of a policy and returns what they changed.
@@ -394,8 +408,9 @@ pub fn apply(
             LotSizingRule::L4l => Some(&mut row.combine_days),
             LotSizingRule::Foq | LotSizingRule::MinMax => None,
         };
-        let least = u32::from(row.lot_sizing_rule == LotSizingRule::Poq);
         Ok(days.map(|days| {
+            // Zero stays zero. Every other period has at least one day.
+            let least = u32::from(*days > 0);
             let before = std::mem::replace(days, change.days(*days).max(least));
             (before.into(), (*days).into())
         }))
@@ -591,7 +606,14 @@ fn change_forecasts(
         let node = place(&row.node.item_id, &row.node.site_location_id);
         if let Some((group, change)) = setting.change(context.group(&node)) {
             let before = row.quantity;
-            row.quantity = quantity(before, change)?;
+            row.quantity = quantity(before, change).map_err(|error| {
+                let mut items = inputs.snapshot.policies.iter();
+                let item = items.find(|item| {
+                    item.item_id == node.item_id && item.site_location_id == node.site_location_id
+                });
+                let name = item.map_or(node.item_id.0.as_str(), |item| &item.durable_key);
+                of_item("forecast_qty", name, &error)
+            })?;
             let values = items.entry((node, group)).or_default();
             values.push((before, row.quantity));
         }
@@ -678,43 +700,62 @@ fn use_reorder_points(
             continue;
         }
         sums.changed += 1;
-        let point = match row.reorder_point_qty {
-            Some(stored) => stored,
-            None => {
-                let days = purchase.lead_days + u64::from(replan_days);
-                let units = demand.units(node, days)?;
-                let point = in_range(units.checked_add(row.safety_stock_qty))?;
-                if demand.is_whole(&node.item_id) {
-                    round_up(point)
-                } else {
-                    point
-                }
-            }
-        };
-        let fixed = match row.fixed_order_qty {
-            Some(stored) => stored,
-            None => {
-                let period = match row.lot_sizing_rule {
-                    LotSizingRule::Poq => row.period_order_days,
-                    LotSizingRule::L4l => Some(row.combine_days).filter(|days| *days > 0),
-                    LotSizingRule::Foq | LotSizingRule::MinMax => None,
-                };
-                // MRP orders one quantity in each plan, so it must last until the next one.
-                let period = period.unwrap_or(DEFAULT_PERIOD).max(replan_days);
-                // MRP refuses a quantity of zero, and a very small demand can round to it.
-                let units = demand.units(node, period.into())?;
-                let units = units.max(Decimal::new(1, 6));
-                let bounds = lot_sizing::validate(&purchase.source)?;
-                let lot = bounds.split_total(StartQty::new(units))?;
-                lot.start.normalize()
-            }
-        };
+        let values = reorder_values(row, node, demand, purchase, replan_days);
+        let (point, fixed) =
+            values.map_err(|error| of_item("planning_method", &row.durable_key, &error))?;
         row.planning_method = PlanningMethod::Rop;
         row.lot_sizing_rule = LotSizingRule::Foq;
         row.reorder_point_qty = Some(point);
         row.fixed_order_qty = Some(fixed);
+        // A fixed quantity does not use the maximum, but MRP compares it with the point.
+        row.max_stock_qty = None;
     }
     setting.finish(rows)
+}
+
+/// Returns the reorder point and the order quantity of an item.
+fn reorder_values(
+    row: &ItemPlanningPolicy,
+    node: &NodeKey,
+    demand: &AverageDemand,
+    purchase: &Purchase,
+    replan_days: u32,
+) -> Result<(Decimal, Decimal), SimError> {
+    let point = match row.reorder_point_qty {
+        Some(stored) => stored,
+        None => {
+            let days = purchase.lead_days + u64::from(replan_days);
+            let units = demand.units(node, days)?;
+            let point = in_range(units.checked_add(row.safety_stock_qty))?;
+            if demand.is_whole(&node.item_id) {
+                round_up(point)
+            } else {
+                point
+            }
+        }
+    };
+    let fixed = match row.fixed_order_qty {
+        Some(stored) => stored,
+        None => {
+            let period = match row.lot_sizing_rule {
+                LotSizingRule::Poq => row.period_order_days,
+                LotSizingRule::L4l => Some(row.combine_days),
+                LotSizingRule::Foq | LotSizingRule::MinMax => None,
+            };
+            // One day only joins the needs of a day, so it is no period.
+            let period = period.filter(|days| *days > 1).unwrap_or(DEFAULT_PERIOD);
+            // MRP orders this quantity once in each run. With the use of only one interval,
+            // the stock never comes back to the reorder point.
+            let period = period.max(replan_days.saturating_mul(2));
+            // MRP refuses a quantity of zero, and a very small demand can round to it.
+            let units = demand.units(node, period.into())?;
+            let units = units.max(Decimal::new(1, 6));
+            let bounds = lot_sizing::validate(&purchase.source)?;
+            let lot = bounds.split_total(StartQty::new(units))?;
+            lot.start.normalize()
+        }
+    };
+    Ok((point, fixed))
 }
 
 /// Why a change of these rows did nothing.
@@ -851,7 +892,9 @@ pub fn warnings(
             if reorders && changes(&own.order_early_days, group) {
                 ignored.insert(name.clone());
             }
-            if reorders && stock && row.reorder_point_qty.is_some() {
+            let kept_point =
+                row.reorder_point_qty.is_some() && !changes(&own.reorder_point_qty, group);
+            if reorders && stock && kept_point {
                 kept.insert(name.clone());
             }
             if changes(&own.planned_yield_pct, group)
