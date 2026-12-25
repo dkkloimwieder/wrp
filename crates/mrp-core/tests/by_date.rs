@@ -8,6 +8,8 @@ use mrp_core::{PlanningSnapshot, SupplyType, plan};
 mod plant;
 #[path = "by_date/rules.rs"]
 mod rules;
+#[path = "by_date/timing.rs"]
+mod timing;
 #[path = "by_date/world.rs"]
 mod world;
 use plant::{Features, Random, plant};

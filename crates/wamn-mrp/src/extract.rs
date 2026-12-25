@@ -6,6 +6,7 @@ mod catalog;
 pub use catalog::{Catalog, CatalogFault, CatalogFaults, catalog_faults};
 mod duration;
 mod firm_planned_orders;
+mod first_needs;
 mod forecasts;
 mod horizon;
 mod master;
@@ -408,6 +409,7 @@ async fn read_inputs(
     let releases = orders::load(db, &timezone, options, &mut rows, &mut data.warnings).await?;
     transfers::load(db, &timezone, &mut rows, &mut data.warnings).await?;
     firm_planned_orders::load(db, &mut rows).await?;
+    first_needs::load(db, &mut rows).await?;
     let Occurrences {
         supplies,
         demands,

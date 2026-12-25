@@ -3,13 +3,12 @@
 use chrono::NaiveDate;
 use mrp_core::{
     DemandOccurrence, DemandRef, EnabledSupply, OrderType, SupplyOccurrence, SupplyType,
-    schedule::due_date,
 };
 use rust_decimal::Decimal;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{Occurrences, before, elapsed_days, key, node, working_days};
+use super::{Occurrences, elapsed_days, key, node, working_days};
 use crate::{Error, error};
 
 #[derive(sqlx::FromRow)]
@@ -26,7 +25,6 @@ struct FirmPlannedOrder {
     release_date: NaiveDate,
     receipt_date: NaiveDate,
     available_date: NaiveDate,
-    first_need: Option<NaiveDate>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -44,21 +42,9 @@ struct Line {
 
 pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Result<(), Error> {
     let rows = sqlx::query_as::<_, FirmPlannedOrder>(
-        "SELECT f.id, f.item_id, f.site_location_id, f.demand_pool_id, f.item_source_id, f.order_type,
-                f.src_site_location_id, f.quantity, f.start_qty, f.release_date, f.receipt_date,
-                f.available_date, n.first_need
-         FROM mrp_firm_planned_order f
-         -- The run that planned the order can be gone. Then the receipt date counts.
-         LEFT JOIN (
-             SELECT o.id, min(r.need_date) AS first_need
-             FROM mrp_firm_planned_order o
-             JOIN mrp_supply s ON s.mrp_run_id = o.origin_run_id
-                              AND s.planned_order_id = o.origin_planned_order_id
-             JOIN mrp_pegging p ON p.mrp_run_id = s.mrp_run_id AND p.supply_id = s.id
-             JOIN mrp_requirement r ON r.mrp_run_id = p.mrp_run_id AND r.id = p.requirement_id
-             WHERE o.status = 'firmed' GROUP BY o.id
-         ) n ON n.id = f.id
-         WHERE f.status = 'firmed' ORDER BY f.id",
+        "SELECT id, item_id, site_location_id, demand_pool_id, item_source_id, order_type, src_site_location_id,
+                quantity, start_qty, release_date, receipt_date, available_date
+         FROM mrp_firm_planned_order WHERE status = 'firmed' ORDER BY id",
     )
     .fetch_all(&mut *db)
     .await?;
@@ -83,13 +69,6 @@ pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Re
         // The frozen dates also retain the original processing interval if
         // the site's item policy has changed since the order was firmed.
         let gr_processing_days = working_days(&calendar, row.receipt_date, row.available_date)?;
-        let wanted = due_date(
-            &calendar,
-            row.receipt_date,
-            row.first_need,
-            gr_processing_days,
-        )
-        .map_err(error::receipt_schedule)?;
         out.supplies.push(SupplyOccurrence {
             durable_key: format!("order:{}", row.id),
             supply_type: SupplyType::FirmPlannedOrder,
@@ -101,7 +80,7 @@ pub(super) async fn load(db: &mut PgConnection, out: &mut Occurrences<'_>) -> Re
             start_qty: Some(row.start_qty).filter(|&start| start != row.quantity),
             started: false,
             fixed_receipt_date: Some(row.receipt_date),
-            wanted_date: before(Some(wanted), Some(row.receipt_date)),
+            wanted_date: None,
             revised_eta_date: None,
             available_date: Some(row.available_date),
             start_date: Some(row.release_date),
