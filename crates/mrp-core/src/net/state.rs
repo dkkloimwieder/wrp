@@ -465,9 +465,12 @@ fn receipt_balance<'a>(
 ) -> Result<SupplyBalance<'a>, PlanError> {
     let expected = receipt_timing(receipt, snapshot_date, calendars)?;
     let mut netting_date = expected;
+    // An overdue order keeps its old date, so it stays before other supplies.
+    let overdue = physical_date(receipt).filter(|date| *date < snapshot_date);
+    let first = receipt.wanted_date.or(overdue);
     if let Some(order) = past {
         netting_date = expected.map(|_| order.origin.plan_date);
-    } else if let (Some(wanted), Some(expected)) = (receipt.wanted_date, expected) {
+    } else if let (Some(wanted), Some(expected)) = (first, expected) {
         let site = calendars.site(&receipt.node.site_location_id)?;
         let wanted = add_gr_days(&site, wanted, receipt.gr_processing_days)?;
         netting_date = Some(wanted.min(expected));

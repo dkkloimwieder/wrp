@@ -1,11 +1,24 @@
 //! One case for each fault that a review of the plan by date found.
 
+use chrono::NaiveDate;
 use mrp_core::fixture::{SnapshotBuilder, day};
-use mrp_core::{ActionType, PlanningSnapshot, PoolNodeKey, SupplyRef, plan};
+use mrp_core::{
+    ActionType, CapacityInput, PlanningResult, PlanningSnapshot, PoolNodeKey, SupplyRef, plan,
+};
 use rust_decimal::Decimal;
 
 use super::plant::key;
-use super::rules::{lot, new_lots, pumps};
+use super::rules::{lot, motors, new_lots, pumps};
+
+/// Date on which each need is complete, in the order of the needs.
+fn coverage(result: &PlanningResult) -> Vec<Option<NaiveDate>> {
+    let rows = result.requirements.iter();
+    rows.map(|row| row.projected_coverage_date).collect()
+}
+
+fn on(days: &[i32]) -> Vec<Option<NaiveDate>> {
+    days.iter().map(|&date| Some(day(date))).collect()
+}
 
 /// Adds purchases of one item with their units and receipt days.
 fn purchases(s: &mut PlanningSnapshot, item: &PoolNodeKey, rows: &[(i32, i32)]) -> Vec<SupplyRef> {
@@ -51,4 +64,20 @@ fn a_buffer_does_not_release_a_lot_before_its_source_is_valid() {
     let result = plan(&s).unwrap();
     assert_eq!(new_lots(&s), [lot(8, 16, 17)]);
     assert_eq!(result.planned_order_loads[0].load_date, day(16));
+}
+
+#[test]
+fn an_overdue_firm_order_gets_no_second_order_after_less_processing() {
+    for capacity in [None, Some(CapacityInput::default())] {
+        let (mut s, motor) = motors(&[(10, 2)], 1);
+        s.capacity = capacity;
+        s.sources[0].lead_time_days = 1;
+        purchases(&mut s, &motor, &[(10, -1)]);
+        // The order keeps the three days of processing from its plan.
+        s.supplies[0].gr_processing_days = 3;
+        s.supplies[0].available_date = Some(day(2));
+        let result = plan(&s).unwrap();
+        assert!(result.planned_orders.is_empty());
+        assert_eq!(coverage(&result), on(&[3]));
+    }
 }
