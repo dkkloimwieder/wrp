@@ -26,9 +26,9 @@ const MAX_DAY_ROWS: usize = 50_000;
 /// Most days of all policies and trials.
 const MAX_DAY_VALUES: usize = 400_000;
 /// Most rows of [Charts::site_days].
-const MAX_SITE_ROWS: usize = 50_000;
+const MAX_SITE_ROWS: usize = 25_000;
 /// Most days of all policies, sites and trials.
-const MAX_SITE_VALUES: usize = 700_000;
+const MAX_SITE_VALUES: usize = 300_000;
 /// Most rows of [Charts::lines].
 const MAX_LINE_ROWS: usize = 100_000;
 /// Most results of a sales line in all policies and trials.
@@ -93,8 +93,9 @@ pub struct DayRow {
 /// Values of one site on one day under one policy, with one element for each trial.
 ///
 /// The stock value is the average over all seconds of the day at standard cost.
-/// The other values are sums over the jobs and the sales of the site that ended
-/// on this day. The field names are the column names of `sim_site_daily`.
+/// The other values are sums over the jobs and the shipments of the site. A job
+/// that ends exactly at midnight counts on the day before, and a shipment on the
+/// new day. The field names are the column names of `sim_site_daily`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SiteDayRow {
     /// The number of the policy, from 1.
@@ -847,26 +848,26 @@ impl<'a> Recorder<'a> {
         })
     }
 
-    /// Returns the recorded day of a job or a shipment that ends now.
-    ///
-    /// An event exactly at midnight belongs to the day before.
-    fn ended_day(&mut self, place: usize, now: SchedTime) -> Option<&mut SiteDayValues> {
+    /// Returns the values of a day at the site of a place, if the run records them.
+    fn day_of(&mut self, place: usize, day: usize) -> Option<&mut SiteDayValues> {
         let site = *self.plan.site_of.get(place)?;
-        if !self.plan.period.contains_end(now) {
-            return None;
-        }
-        let day = self.plan.day_ends.partition_point(|end| *end < now);
         self.sites[site].days.get_mut(day)
     }
 
     /// Adds a completed job: its output, its cost and its difference from the scrap.
+    ///
+    /// A job that ends exactly at midnight belongs to the day before.
     pub(crate) fn job(
         &mut self,
         place: usize,
         [output, cost, scrap]: [Decimal; 3],
         now: SchedTime,
     ) -> Result<(), SimError> {
-        if let Some(day) = self.ended_day(place, now) {
+        if !self.plan.period.contains_end(now) {
+            return Ok(());
+        }
+        let day = self.plan.day_ends.partition_point(|end| *end < now);
+        if let Some(day) = self.day_of(place, day) {
             day.output_standard_cost = plus(day.output_standard_cost, output)?;
             day.job_cost_at_standard = plus(day.job_cost_at_standard, cost)?;
             day.cause_scrap = plus(day.cause_scrap, scrap)?;
@@ -874,14 +875,22 @@ impl<'a> Recorder<'a> {
         Ok(())
     }
 
-    /// Adds the value of a shipment at standard cost.
+    /// Adds the value of a shipment at standard cost to the date of its time.
+    ///
+    /// A sale can ship from the first midnight of its need date on. So this
+    /// midnight belongs to the new day.
     pub(crate) fn shipment(
         &mut self,
         place: usize,
         value: Decimal,
         now: SchedTime,
     ) -> Result<(), SimError> {
-        if let Some(day) = self.ended_day(place, now) {
+        if now < self.plan.period.counted_from() {
+            return Ok(());
+        }
+        // The midnight after the last counted day has no recorded day.
+        let day = self.plan.day_ends.partition_point(|end| *end <= now);
+        if let Some(day) = self.day_of(place, day) {
             day.shipped_value = plus(day.shipped_value, value)?;
         }
         Ok(())

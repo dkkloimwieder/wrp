@@ -560,6 +560,7 @@ fn costs_count_at_the_site_on_the_day_of_the_end() {
         sale("1", &example.a, 2, 0),
         sale("2", &example.a, 3, 2),
         sale("3", &example.a_west, 1, 2),
+        sale("4", &example.a, 1, 3),
     ];
     let mut plan = chart_plan(&example.basis, &example.clock, &sales, &[]);
     let stock = [
@@ -577,11 +578,12 @@ fn costs_count_at_the_site_on_the_day_of_the_end() {
     );
     // Job 4 works 0.7 hours and has no good unit. Job 1 works 1.65 hours.
     let loss_s = 2_520;
-    // These two end with the warm-up, so they do not count.
+    // This job ends with the warm-up, so it does not count. The shipment at the same
+    // midnight has the date of the first counted day.
     factory.at(DAY_S - loss_s);
     example.job(&mut factory, 4);
     factory.ship(0);
-    // An end exactly at midnight belongs to the day before.
+    // Again the job belongs to the day before, and the shipment to the new day.
     factory.at(2 * DAY_S - loss_s);
     example.job(&mut factory, 4);
     factory.ship(2);
@@ -589,6 +591,8 @@ fn costs_count_at_the_site_on_the_day_of_the_end() {
     factory.ship(1);
     factory.at(4 * DAY_S - loss_s);
     example.job(&mut factory, 4);
+    // No counted day has the midnight at the end of the run.
+    factory.ship(3);
 
     let TrialResult { values, charts, .. } = factory.finish(&example.clock);
     let rows = plan.take_rows(&example.basis).remove(0).site_days;
@@ -606,13 +610,14 @@ fn costs_count_at_the_site_on_the_day_of_the_end() {
     let scrap = cells(|day| day.cause_scrap, here);
     assert_eq!(scrap, [d("64.64"), d("17.010526"), d("64.64")]);
     let shipped = cells(|day| day.shipped_value, here);
-    assert_eq!(shipped, [d("0"), d("51.031579"), d("0")]);
+    // 2 and 3 units of 17.010526.
+    assert_eq!(shipped, [d("34.021053"), d("51.031579"), d("0")]);
     let zero = [Decimal::ZERO; 3];
     let there = &example.a_west;
     assert_eq!(cells(|day| day.output_standard_cost, there), zero);
     assert_eq!(cells(|day| day.job_cost_at_standard, there), zero);
     let shipped = cells(|day| day.shipped_value, there);
-    assert_eq!(shipped, [d("18.5"), d("0"), d("0")]);
+    assert_eq!(shipped, [d("0"), d("18.5"), d("0")]);
     let stock = cells(|day| day.stock_value, there);
     assert_eq!(stock, [d("92.5"), d("74"), d("74")]);
 

@@ -14,11 +14,15 @@ use rust_decimal::Decimal;
 use sched_core::SchedTime;
 use sim_core::calendar::SimClock;
 use sim_core::charts::{Charts, DayRow, LineResult, LineRow, SiteDayRow, StockRow};
+use sim_core::engine::RandomEvents;
 use sim_core::fixture::{date, sale, settings};
 use sim_core::input::StartData;
+use sim_core::ledger::Ledger;
+use sim_core::planner::NoWatch;
+use sim_core::random::Trial;
 use sim_core::result::{SimulationResult, TrialValues, round_stored, validate};
 use sim_core::runner::{NoRunWatch, run};
-use sim_core::world::{OpenSale, Opening};
+use sim_core::world::{OpenSale, Opening, Sale};
 
 const WARM_UP: u32 = 2;
 
@@ -248,6 +252,81 @@ fn days_lines_and_items_agree_with_the_report() {
     }
     assert!(most_sites > 1 && output > units(1_000) && shipped > units(1_000));
     assert!(late > 20 && open > 20 && stock > units(1_000));
+}
+
+#[test]
+fn the_shipped_value_of_a_day_has_the_shipments_with_its_date() {
+    let (mut before, mut at_midnight) = (0, 0);
+    for seed in 0..12 {
+        let (plant, mut options) = plant(seed);
+        let events = RandomEvents::new(Trial { seed, number: 1 }, &all_events()).unwrap();
+        options.events = Some(&events);
+        let data = start(&plant);
+        let mut plan = data.chart_plan().unwrap();
+        let rows = plan.take_rows(&data.basis).remove(0);
+        let mut ledger = Ledger::recording(&data.basis, &plant.world(), &plan).unwrap();
+        let prepared = plant.prepare(&options);
+        let mut planner = prepared.planner(NoWatch);
+        let world = plant.run_with(&options, &mut planner, &mut ledger).unwrap();
+        let days = ledger.finish(&world, &plant.clock).unwrap().charts;
+
+        // Every item has a stock history, so its rows have all costs.
+        let costs = rows.item_stock.iter();
+        let costs: BTreeMap<_, _> = costs
+            .map(|row| ((&row.item_id, &row.site_location_id), row.standard_cost))
+            .collect();
+        let value = |sale: &Sale| {
+            let node = &sale.order.node;
+            sale.order.quantity * costs[&(&node.item_id, &node.site_location_id)]
+        };
+        let shipped = |site: &ExtKey, day| {
+            let sales = world.sales().iter().filter(|sale| {
+                sale.order.node.site_location_id == *site
+                    && sale
+                        .shipped_at
+                        .is_some_and(|at| plant.clock.date_at(at).unwrap() == day)
+            });
+            sum(sales.map(value))
+        };
+        for (row, values) in rows.site_days.iter().zip(&days.site_days) {
+            assert_close(
+                values.shipped_value,
+                shipped(&row.site_location_id, row.day),
+                decimal("0.0000005"),
+                "shipped",
+            );
+        }
+
+        // The same sum from the lines. It needs the sales from outside of the counted days.
+        let period = data.basis.period();
+        let counted = |sale: &Sale| sale.order.need_date >= date(WARM_UP);
+        let ends = world
+            .sales()
+            .iter()
+            .filter_map(|sale| Some((sale, sale.shipped_at?)));
+        let (mut late, mut early) = (Decimal::ZERO, Decimal::ZERO);
+        for (sale, at) in ends {
+            if counted(sale) && at >= period.end_at() {
+                late += value(sale);
+            } else if !counted(sale) && at >= period.counted_from() {
+                early += value(sale);
+                before += 1;
+            }
+            at_midnight += usize::from(
+                plant
+                    .clock
+                    .days()
+                    .iter()
+                    .any(|day| day.first_midnight_at == at),
+            );
+        }
+        let lines = rows.lines.iter().zip(&days.lines);
+        let lines = lines.filter(|(_, result)| matches!(result, LineResult::Shipped { .. }));
+        let lines = sum(lines.map(|(row, _)| row.quantity * row.standard_cost.unwrap()));
+        let total = sum(days.site_days.iter().map(|day| day.shipped_value));
+        assert_close(total, lines + early - late, decimal("0.00001"), "total");
+    }
+    assert!(before > 0 && at_midnight > 0, "{before} {at_midnight}");
 }
 
 /// Moves the first midnight of a date one hour back, as if its clock showed midnight twice.

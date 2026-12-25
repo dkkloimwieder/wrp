@@ -351,7 +351,7 @@ So a reader can calculate a percentile of a day, a week, an item or a customer. 
 - An open late line has a counted release that is due and not shipped at the end of the day. A line counts once.
   The last day has the lines that are still open at T.
 - A day of a site has the average stock value of the site and four sums. These are the output and the cost of the completed jobs, their cost difference from the scrap, and the shipped goods at standard cost.
-  A job counts completely at its site on the day of its end. An end or a shipment exactly at midnight belongs to the day before. The costs of all sites and days together are the costs of the run.
+  A job counts completely at its site on the day of its end. An end exactly at midnight belongs to the day before. A shipment has the date of its time, so a shipment at midnight belongs to the new day. The midnight after the last counted day does not count. The costs of all sites and days together are the costs of the run.
 - The result of a shipped line is its days late. Zero means on time. The result of an open line is its days past the need date at T.
   The line also has the standard cost of one unit. An item without a source at the site has none, and the run then has a warning that names the lines.
 - A week starts on Monday. The stock of an item in a week is the average of the usable units in all pools over the counted seconds. The run also counts the seconds without a usable unit.
@@ -361,7 +361,7 @@ So a reader can calculate a percentile of a day, a week, an item or a customer. 
 | Values | Most rows | Most values for all trials | If a run needs more |
 | --- | ---: | ---: | --- |
 | Days | 50,000 | 400,000 | no days and no sites |
-| Days of sites | 50,000 | 700,000 | no sites |
+| Days of sites | 25,000 | 300,000 | no sites |
 | Sales lines | 100,000 | 4,000,000 | no lines |
 | Stock of items | 50,000 | 2,000,000 | fewer items |
 

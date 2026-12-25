@@ -604,10 +604,10 @@ fn many_sites_have_no_values_but_the_days_stay() {
         let first = plan.take_rows(&basis).remove(0);
         (first.days.len(), first.site_days.len(), warnings)
     };
-    assert_eq!(rows(50), (7, 14, Vec::new()));
-    let warning = "The charts have no values by site, because they need 714000 values for all \
-                   trials and the limit is 700000.";
-    assert_eq!(rows(51), (7, 0, vec![warning.to_owned()]));
+    assert_eq!(rows(21), (7, 14, Vec::new()));
+    let warning = "The charts have no values by site, because they need 308000 values for all \
+                   trials and the limit is 300000.";
+    assert_eq!(rows(22), (7, 0, vec![warning.to_owned()]));
 }
 
 #[test]
