@@ -384,6 +384,47 @@ proptest! {
     }
 }
 
+// Recorded on d584904, before items could have whole units. No unit type of these plants
+// has whole units, so whole units must not change their runs.
+#[test]
+fn runs_with_all_events_keep_their_digest() {
+    let mut digest = 0xcbf2_9ce4_8422_2325_u64;
+    let mut counts = [0; 3];
+    for seed in 0..60 {
+        let (mut plant, mut options) = plant(seed);
+        if seed % 2 == 0 {
+            with_capacity(&mut plant);
+        }
+        let events = events(seed);
+        options.events = Some(&events);
+        let run = plant.run(&options);
+        let mut rows = Vec::new();
+        for (at, id, job, good) in &run.log.finished {
+            let quantities = (job.quantity, job.start_qty, good);
+            rows.push(format!("{at:?} {id:?} {:?} {quantities:?}", job.node));
+        }
+        for (at, id, parts) in &run.log.taken {
+            rows.push(format!("{at:?} {id:?} {parts:?}"));
+        }
+        let shipped = run.world.sales().iter().filter(|s| s.shipped_at.is_some());
+        for sale in shipped.clone() {
+            let (order, at) = (&sale.order, sale.shipped_at);
+            rows.push(format!("{} {:?} {at:?}", order.durable_key, order.quantity));
+        }
+        let lists = [run.log.finished.len(), run.log.taken.len(), shipped.count()];
+        for (sum, rows) in counts.iter_mut().zip(lists) {
+            *sum += rows;
+        }
+        for byte in rows.iter().flat_map(|row| row.bytes()) {
+            digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    assert_eq!(
+        (counts, digest),
+        ([310, 784, 245], 8_668_125_382_031_404_552)
+    );
+}
+
 #[test]
 fn the_ledger_books_every_event_of_the_engine_without_a_loss_of_money() {
     let mut sums = Totals::default();

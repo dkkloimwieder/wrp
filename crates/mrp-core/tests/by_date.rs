@@ -2,7 +2,7 @@
 #![expect(clippy::unwrap_used, reason = "the random plants are valid")]
 
 use mrp_core::fixture::{SnapshotBuilder, day};
-use mrp_core::{PlanningSnapshot, SupplyType, plan};
+use mrp_core::{ActionType, PlanningSnapshot, SupplyType, plan};
 use rust_decimal::Decimal;
 
 #[path = "by_date/free_hours.rs"]
@@ -101,6 +101,69 @@ fn plans_without_capacity_and_late_orders_keep_their_digest() {
         }
     }
     assert_eq!((lots, digest), expected);
+}
+
+/// Makes almost every part need and every purchase a fraction.
+fn with_fractions(mut s: PlanningSnapshot) -> PlanningSnapshot {
+    for line in s.boms.iter_mut().flat_map(|bom| &mut bom.components) {
+        line.quantity_per_unit *= Decimal::new(137, 2);
+        line.scrap_allowance_rate = Decimal::new(25, 3);
+    }
+    s
+}
+
+/// Counts the planned lots and the messages with another quantity, and reads all results.
+fn plan_digest(plants: impl Iterator<Item = PlanningSnapshot>) -> (usize, usize, u64) {
+    plants.fold((0, 0, 0xcbf2_9ce4_8422_2325), |(lots, less, digest), s| {
+        let result = plan(&s).unwrap();
+        let text = serde_json::to_string(&result).unwrap();
+        let digest = text.bytes().fold(digest, |digest: u64, byte| {
+            (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        let messages = result.actions_by_type(ActionType::DecreaseQty).count();
+        (lots + result.planned_orders.len(), less + messages, digest)
+    })
+}
+
+// A debug build reads the first part of the plants.
+const FRACTION_PLANTS: u64 = if cfg!(debug_assertions) { 40 } else { 200 };
+
+// Recorded on d584904, before items could have whole units. No unit type of these plants
+// has whole units, so their plans must never change. They have no open order, so the
+// digest also holds for later rules about open orders whose need hours moved.
+#[test]
+fn plans_with_fractions_keep_their_digest() {
+    let plants = 0..FRACTION_PLANTS;
+    let plants = plants.map(|seed| with_fractions(plant(seed, Features("psltvykr"))));
+    let expected = if cfg!(debug_assertions) {
+        (8_304, 0, 13_087_248_251_165_004_435)
+    } else {
+        (41_037, 0, 15_846_499_032_131_586_334)
+    };
+    assert_eq!(plan_digest(plants), expected);
+}
+
+// Recorded on the same commit. The jobs start more units than they finish, so the digest
+// also covers the advice about open orders. Without capacity no need depends on hours.
+#[test]
+fn advice_with_fractions_keeps_its_digest() {
+    let plants = (0..FRACTION_PLANTS).map(|seed| {
+        let mut s = with_fractions(plant(seed, Features("psltvykr")));
+        s = with_orders(seed, s);
+        s.capacity = None;
+        for job in &mut s.supplies {
+            if job.supply_type == SupplyType::WorkOrder {
+                job.start_qty = Some(job.remaining_qty * Decimal::new(107, 2));
+            }
+        }
+        s
+    });
+    let expected = if cfg!(debug_assertions) {
+        (7_642, 7, 7_999_967_327_631_134_101)
+    } else {
+        (37_753, 31, 3_312_445_752_634_216_736)
+    };
+    assert_eq!(plan_digest(plants), expected);
 }
 
 const DAILY: Case = Case {
