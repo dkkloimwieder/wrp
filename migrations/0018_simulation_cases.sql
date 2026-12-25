@@ -3,7 +3,8 @@ ALTER TABLE sim_run
     -- The start data is complete. The rest time counts from here.
     ADD COLUMN calculation_started_at timestamptz,
     -- Wall time of the calculation divided by the replans that were really made.
-    -- NULL for a run that is not completed. The threads are in the settings.
+    -- A run in progress has its speed until now. NULL for a failed or canceled run.
+    -- The threads are in the settings.
     ADD COLUMN seconds_per_replan numeric CHECK (seconds_per_replan > 0),
     -- One checksum for each part of the data: catalog, stock, purchases and sales.
     -- Two runs with equal checksums started with the same data. NULL for an old run.

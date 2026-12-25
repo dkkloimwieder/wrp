@@ -102,7 +102,7 @@ impl RunHandle {
         self.run_id
     }
 
-    /// Stores the counters and the time, and checks that the run still owns its row.
+    /// Stores the counters, the speed and the time, and checks that the run still owns its row.
     ///
     /// Returns whether somebody asked to [cancel](crate::cancel_run) the run. It must
     /// then stop, because nobody can store its results any more.
@@ -112,15 +112,18 @@ impl RunHandle {
     ///
     /// Each failure is a [lost run](Error::is_run_lost). The run must stop.
     pub async fn save_progress(&mut self, done: Counters) -> Result<bool, Error> {
+        let seconds = self.seconds_per_replan(done);
         let update = sqlx::query_scalar(
             "UPDATE sim_run SET trials_done = least($2, trials_total),
-                    replans_done = least($3, replans_total), heartbeat_at = now()
+                    replans_done = least($3, replans_total), seconds_per_replan = $4,
+                    heartbeat_at = now()
              WHERE id = $1 AND status = 'running'
              RETURNING cancel_requested_at IS NOT NULL",
         )
         .bind(self.run_id)
         .bind(i64::from(done.trials))
-        .bind(i64::from(done.replans));
+        .bind(i64::from(done.replans))
+        .bind(seconds);
         self.update(update).await
     }
 
@@ -430,6 +433,7 @@ async fn try_lock(session: &mut PgConnection) -> Result<bool, Error> {
 async fn mark_lost_runs(db: &mut PgConnection) -> Result<Vec<(Uuid, RunStatus)>, Error> {
     let lost = sqlx::query_as(
         "UPDATE sim_run SET completed_at = now(),
+                seconds_per_replan = NULL,
                 status = CASE WHEN cancel_requested_at IS NULL THEN 'failed' ELSE 'canceled' END,
                 error_message = CASE WHEN cancel_requested_at IS NULL
                                      THEN 'The simulation lost its database session' END

@@ -266,6 +266,16 @@ async fn the_speed_counts_from_the_end_of_the_start_data(pool: PgPool) -> TestRe
     assert_eq!(during.start_data, facts.start_data);
     assert_eq!(during.warnings, Some(facts.warnings));
     assert_eq!(during.seconds_per_replan, None);
+    // The speed until now is there before the end, without the plans that nobody made.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let early = Counters {
+        trials: 1,
+        replans: 10,
+        skipped_replans: 8,
+    };
+    run.save_progress(early).await?;
+    let each = read_record(&pool, run.run_id()).await?.seconds_per_replan;
+    assert!(each >= Some(Decimal::new(25, 3)), "{each:?}");
     let done = Counters {
         trials: 4,
         replans: 40,
@@ -326,24 +336,42 @@ async fn the_rest_time_needs_a_run_that_makes_progress(pool: PgPool) -> TestResu
     let now = started + TimeDelta::seconds(10);
     record.settings["threads"] = json!(4);
     record.heartbeat_at = now;
-    // 20 of 80 replans took 10 seconds. Each of the four threads ended one trial.
-    record.replans_done = 20;
+    // Four of the eight trials ended after 10 seconds, one for each thread. They made all
+    // of their ten plans.
     record.trials_done = 4;
-    assert_eq!(record.remaining_seconds(now), Some(30));
+    record.replans_done = 40;
+    record.seconds_per_replan = Some(Decimal::new(25, 2));
+    assert_eq!(record.remaining_seconds(now), Some(10));
+    // They made only five plans each, and the others will do the same.
+    record.seconds_per_replan = Some(Decimal::new(5, 1));
+    assert_eq!(record.remaining_seconds(now), Some(10));
+    // The other trials made four plans already. The 24 plans took 12 seconds.
+    let mut later = record.clone();
+    later.replans_done = 44;
+    later.heartbeat_at = started + TimeDelta::seconds(12);
+    assert_eq!(later.remaining_seconds(later.heartbeat_at), Some(8));
     // A part of a second counts as a whole one.
-    record.replans_done = 30;
-    assert_eq!(record.remaining_seconds(now), Some(17));
-    record.replans_done = 80;
-    assert_eq!(record.remaining_seconds(now), Some(0));
+    later.replans_done = 45;
+    later.heartbeat_at = started + TimeDelta::milliseconds(12_500);
+    assert_eq!(later.remaining_seconds(later.heartbeat_at), Some(8));
+    // A trial that needs more plans than the others does not give a number below zero.
+    later.replans_done = 65;
+    later.heartbeat_at = started + TimeDelta::milliseconds(22_500);
+    assert_eq!(later.remaining_seconds(later.heartbeat_at), Some(0));
+    // With fewer trials than threads, all of them must end.
+    let mut few = record.clone();
+    few.settings["threads"] = json!(9);
+    few.trials_done = 7;
+    assert_eq!(few.remaining_seconds(now), None);
+    (few.trials_done, few.replans_done) = (8, 80);
+    assert_eq!(few.remaining_seconds(now), Some(0));
 
-    record.replans_done = 4;
-    assert_eq!(record.remaining_seconds(now), Some(190));
     // A trial can end without all of its possible plans. Before the threads ended one
     // each, nobody knows how many the others leave out.
     let mut early = record.clone();
     early.trials_done = 3;
     let mut skipped = record.clone();
-    skipped.replans_done = 0;
+    skipped.seconds_per_replan = None;
     let mut canceled = record.clone();
     canceled.cancel_requested_at = Some(now);
     let mut ended = record.clone();
@@ -354,7 +382,7 @@ async fn the_rest_time_needs_a_run_that_makes_progress(pool: PgPool) -> TestResu
         assert_eq!(other.remaining_seconds(now), None, "{other:?}");
     }
     let quiet = |seconds| record.remaining_seconds(now + TimeDelta::seconds(seconds));
-    assert_eq!((quiet(60), quiet(61)), (Some(190), None));
+    assert_eq!((quiet(60), quiet(61)), (Some(10), None));
     Ok(())
 }
 

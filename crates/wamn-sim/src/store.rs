@@ -102,7 +102,9 @@ pub struct RunRecord {
     pub warnings: Option<Vec<String>>,
     /// The end of the read of the start data. Absent before it, and for an old run.
     pub calculation_started_at: Option<DateTime<Utc>>,
-    /// Wall time of the calculation divided by the replans, only for a completed run.
+    /// Wall time of the calculation divided by the replans that it really made.
+    ///
+    /// A run in progress has its speed until now. A failed or canceled run has none.
     pub seconds_per_replan: Option<Decimal>,
     /// Checksums of the start data by part. Absent for an old run.
     pub start_data: Option<Value>,

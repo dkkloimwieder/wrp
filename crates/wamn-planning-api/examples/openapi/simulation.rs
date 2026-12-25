@@ -396,7 +396,7 @@ fn summary() -> Value {
         "trials_done":count("Finished trials of all policies and conditions, and those that a failed result does not need."),
         "replans_total":count("Replans of all pairs if each trial uses all extra days. It never changes. Use replans_done / replans_total for a progress bar."),
         "replans_done":count("Finished replans, those of extra days that a finished trial did not need or could not make, and those that a failed result does not make. It never falls. It jumps at the end of a trial and reaches the total with the last trial."),
-        "remaining_seconds":{"type":["integer","null"],"minimum":0,"description":"Estimated rest of the calculation. Null if the run is not running or was canceled, until as many trials ended as the run has threads, and without a sign of life in the last minute. A run with fewer trials than threads never has it."},
+        "remaining_seconds":{"type":["integer","null"],"minimum":0,"description":"Estimated rest of the calculation. Null if the run is not running or was canceled, until as many trials ended as the run has threads (or all trials, if it has fewer), and without a sign of life in the last minute. It uses only the plans that the run really made, and expects that the open trials leave out as many extra days as the ended ones."},
         "failed_cases":count("Results of a completed run that failed. A result is one policy in one condition."),
         "start_date":date("First simulated date."),
         "counted_from":date("First date whose results count."),

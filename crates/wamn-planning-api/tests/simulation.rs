@@ -816,13 +816,16 @@ async fn the_detail_and_the_list_show_the_rest_time(pool: PgPool) -> TestResult 
     let done = Counters {
         trials: 2,
         replans: 20,
-        skipped_replans: 0,
+        skipped_replans: 10,
     };
     run.save_progress(done).await?;
-    // 20 of 80 replans took 10 seconds.
-    sqlx::query("UPDATE sim_run SET calculation_started_at = heartbeat_at - interval '10 seconds'")
-        .execute(&pool)
-        .await?;
+    // Two of eight trials ended after ten seconds. They made half of their 20 plans.
+    sqlx::query(
+        "UPDATE sim_run SET calculation_started_at = heartbeat_at - interval '10 seconds',
+                seconds_per_replan = 1",
+    )
+    .execute(&pool)
+    .await?;
     assert_eq!(read().await?, (json!(30), json!(30)));
     Ok(())
 }

@@ -443,9 +443,9 @@ The books of the simulation close at T. Nothing after T can change them.
 A run with more extra days therefore changes no other value. A plan of a counted day is also the same, because each plan covers its own horizon.
 
 - `sim_result.extra_days` has the number for each trial. It is null for a run from before the extra days. Such a run stopped at T.
-- The report has the mean and the highest number of extra days for each policy. It has the same two numbers for the lines that stayed open.
-- A run with open lines after the last extra day gets one warning for each such policy.
-- An error in the extra days ends them before its day, but only for its trial. The values of the counted days stay. The run has one warning for each such policy, with the number of trials and the first error.
+- The report has the mean and the highest number of extra days for each policy in each condition. It has the same two numbers for the lines that stayed open.
+- A run with open lines after the last extra day gets one warning for each such policy and condition.
+- An error in the extra days ends them before its day, but only for its trial. The values of the counted days stay. The run has one warning for each such policy and condition, with the number of trials and the first error.
 - If no sale and no forecast is due from T to the end of the last horizon, the factory gets no new work in the extra days. Open lines then ship earlier than with later sales, and the run has a warning.
 
 ### Values for charts
@@ -525,7 +525,7 @@ A completed run without rows in `sim_case` is older than this table. It has one 
 - `timezone`, `counted_from` and `end_date` are results of the start.
 
 `sim_run.start_data` has one checksum for each of four parts of the data: `catalog`, `stock`, `purchases` and `sales`. Two runs with equal checksums started with the same data. Any change of a row counts, also of a name.
-`sim_run.calculation_started_at` is the time after the read of the start data. `sim_run.seconds_per_replan` is the time from there to the end of the calculation, divided by the replans that the run made. Only a completed run has it.
+`sim_run.calculation_started_at` is the time after the read of the start data. `sim_run.seconds_per_replan` is the time from there to the end of the calculation, divided by the replans that the run made. A run in progress has its speed until now. A failed or canceled run has none.
 
 ## 11. One run in the database
 
@@ -669,16 +669,18 @@ The order of the owner did not settle these points.
 
 53. The checksums do not contain the system settings, because the settings of the run already have those that it uses. They also leave out tables that must be empty for a start and tables with results.
 54. The checksum of the catalog also contains statuses, types and names. A new name then looks like other data, but no change stays hidden.
-55. The API estimates the rest of the calculation from its speed until now. It gives no number after a request to cancel and without a sign of life in the last minute. It also gives none until as many trials ended as the run has threads. Only the end of a trial shows how many of its possible plans it needs.
+55. The API estimates the rest of the calculation from its speed until now. The speed counts only the plans that the run really made. The estimate expects that each open trial leaves out as many plans of the extra days as the ended trials did on average. It gives no number after a request to cancel and without a sign of life in the last minute. It also gives none until as many trials ended as the run has threads. If the run has fewer trials than threads, all of them must end. Only the end of a trial shows how many of its possible plans it needs. `seconds_per_replan` has the speed also during the run.
 56. A problem that only the changed data of a case has fails this case and not the run.
 
 ### Failure, warm-up and estimate
 
 57. A fault of the changed data of the first policy ends the run before any trial. It comes before all other failures.
 58. The trials of a failed pair also count as done, so that a completed run shows its total.
-59. The remaining time also counts the replans that nobody made, because the run stores only one counter. So it is not exact after a failure.
+59. The trials of a failed pair have an effect on this average, so the remaining time is not exact after a failure.
 60. All items with an open sale count for the chain, on any date. Otherwise the length of the run decides about the warm-up, and the warm-up about the length.
 61. If MRP refuses the item data, an omitted warm-up is 120 days. The run or the check then gives the complete list of problems.
 62. The check gives every other error of the data as one entry with the code `start_data`.
 63. If the first third of the simulated days has no sale, the check gives a warning.
 64. `GET /api/simulation/setting` has the field `available`. It is false for a setting that a start still refuses.
+65. If MRP refuses the plan of an extra day only for the changed data of a case, the case does not fail. The extra days of its trials end there, as in decision 50.
+66. The chain of lead times leaves out a source that starts after the range of the counted plans. So the extra days do not change its length.
