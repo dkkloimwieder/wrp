@@ -10,13 +10,16 @@ use common::random_plant::{all_events, plant};
 use common::{HOUR, Options, Plant, PlantBuilder, Run, hour, step, units};
 use mrp_core::{
     CapacityDay, CapacityInput, CapacityOperation, DemandOccurrence, DemandRef, ExpiringStock,
-    ExtKey, PoolNodeKey, RemainingOperation, SupplyOccurrence, SupplyType, WorkCenterCapacity,
+    ExtKey, OrderType, PoolNodeKey, RemainingOperation, SupplyOccurrence, SupplyType,
+    WorkCenterCapacity,
 };
 use rust_decimal::Decimal;
 use sched_core::material::MaterialScope;
 use sched_core::{MaterialStatus, ResourceGroup, ResourceSelector, RunDuration};
+use sim_core::assign::NewPlan;
 use sim_core::engine::{NoObserver, RandomEvents};
-use sim_core::fixture::{DAY_S, date, purchase, sale};
+use sim_core::fixture::{DAY_S, date, lot, part, peg, purchase, sale};
+use sim_core::ids::{PegSupply, PurchaseId, SupplyKey};
 use sim_core::input::{PlanningInputs, SalesDetails};
 use sim_core::planner::NoWatch;
 use sim_core::random::Trial;
@@ -310,6 +313,44 @@ fn part_use_follows_the_units_and_phantoms_without_the_allowance() {
         // Without a random use, the plan with both allowances counts.
         let all: Decimal = run.log.taken.iter().flat_map(|t| &t.2).map(|t| t.1).sum();
         assert_eq!(all, decimal(used), "{factor:?} {parts:?}");
+    }
+}
+
+#[test]
+fn free_units_give_a_job_its_place_in_the_schedule() {
+    // The job needs ten parts and its supply brings eight. The plan says nothing
+    // about the units in stock, as after a delivery with too few units.
+    for (stock, planned) in [(4, true), (2, true), (1, false)] {
+        let mut b = PlantBuilder::new(60);
+        let [a, p] = ["A", "P"].map(|name| b.item(name));
+        b.station("M1", &a.site_location_id, ALL_DAY, &[]);
+        b.make(&a, 1, vec![step(10, "M1", 0, 3_600)], &[(&p, units(1), 0)]);
+        b.catalog.buy(&p, 4);
+        let plant = b.build(Opening {
+            stock: vec![(p.clone(), units(stock))],
+            purchases: vec![purchase("1", &p, 8, 1)],
+            ..Opening::default()
+        });
+        let mut world = plant.world();
+        let mut job = lot(1, OrderType::Work, &a, 10);
+        job.bom_revision_id = Some(plant.catalog.boms[0].id.clone());
+        let need = part(&mut job, 1, 0, &p, 10);
+        let supply = PegSupply::Order(SupplyKey::Purchase(PurchaseId(1)));
+        world
+            .apply_plan(NewPlan {
+                lots: vec![job],
+                pegs: vec![peg(need.key, supply, 8)],
+                needs: vec![need],
+            })
+            .unwrap();
+        let prepared = plant.prepare(&Options::default());
+        let mut planner = prepared.planner(NoWatch);
+        let schedule = planner.schedule(date(0), hour(0, 0), &world).unwrap();
+        let starts: Vec<_> = schedule.operations.iter().map(|row| row.start_at).collect();
+        // The purchase arrives at the first second of day 1.
+        assert_eq!(starts, if planned { vec![hour(1, 0)] } else { vec![] });
+        // The input gives no units away.
+        assert_eq!(world.stock().balance(&p).free(), units(stock));
     }
 }
 

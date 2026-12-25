@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mrp_core::{CompactPlanningResult, OrderType, PlannedOrderView, PoolNodeKey};
+use mrp_core::{OrderType, PoolNodeKey};
 use rust_decimal::Decimal;
 use sched_core::keys::{PlannedKey, number_duplicates, planned_key, quantity_text};
 use sched_core::material::{MaterialContext, add_edges, resolve};
@@ -12,11 +12,11 @@ use sched_core::{
     SchedulingSnapshot, ready_after,
 };
 
-use crate::assign::{NewPlan, PlannedLot};
+use crate::assign::PlannedLot;
 use crate::calendar::Horizon;
-use crate::ids::WorkRef;
+use crate::ids::{SupplyKey, WorkRef};
 use crate::input::FactoryData;
-use crate::pegs::{plain_rows, transfer_ref, with_exact_times};
+use crate::pegs::{cutoff, known_end, material_rows, transfer_ref};
 use crate::plan_input::PlanInput;
 use crate::settings::Policy;
 use crate::shop::Shop;
@@ -50,16 +50,10 @@ fn key(id: &mrp_core::ExtKey) -> ExtKey {
 }
 
 impl SchedInput<'_, '_> {
-    /// Builds the input of the scheduler for a plan of this instant.
-    ///
-    /// The lots of `plan` have the order of the planned orders of `result`.
-    pub(crate) fn build(
-        &self,
-        result: &CompactPlanningResult<'_>,
-        plan: &NewPlan,
-    ) -> Result<SchedulingSnapshot, SimError> {
+    /// Builds the input of the scheduler for the factory at this instant.
+    pub(crate) fn build(&self) -> Result<SchedulingSnapshot, SimError> {
         let schedule = &self.factory.schedule;
-        let transfers = self.transfers(result, plan)?;
+        let transfers = self.transfers()?;
         let mut snapshot = SchedulingSnapshot {
             config: ScheduleConfig {
                 capacity_mode: CapacityMode::Finite,
@@ -96,8 +90,8 @@ impl SchedInput<'_, '_> {
             transfers,
         };
         self.calendars(&mut snapshot)?;
-        self.lots(result, plan, &mut snapshot.orders)?;
-        self.material(result, plan, &mut snapshot)?;
+        self.lots(&mut snapshot.orders)?;
+        self.material(&mut snapshot)?;
         Ok(snapshot)
     }
 
@@ -227,58 +221,61 @@ impl SchedInput<'_, '_> {
         Ok(orders)
     }
 
+    fn lag(&self, node: &PoolNodeKey) -> EdgeLag {
+        EdgeLag::WorkingDays {
+            site_day_table_id: key(&node.site_location_id),
+            days: self.input.processing_days(node),
+        }
+    }
+
+    // Goods that nobody can use within the clock are usable at its end.
+    fn usable_after(&self, node: &PoolNodeKey, arrival: SchedTime) -> Result<SchedTime, SimError> {
+        let end_at = self.factory.clock.end_at();
+        let days = self.shop.working_days(&node.site_location_id)?;
+        Ok(ready_after(arrival, &self.lag(node), days, end_at).unwrap_or(end_at))
+    }
+
     // Planned orders of one type with their sort keys, in the order of the plan.
-    fn planned<'p>(
-        &self,
-        result: &'p CompactPlanningResult<'_>,
-        plan: &'p NewPlan,
-        order_type: OrderType,
-    ) -> Result<Vec<(&'p PlannedLot, String)>, SimError> {
+    fn planned(&self, order_type: OrderType) -> Result<Vec<(&PlannedLot, String)>, SimError> {
         let mut lots = Vec::new();
         let mut keys = Vec::new();
-        for (order, lot) in result.planned_orders().zip(&plan.lots) {
-            if order.order_type == order_type {
-                keys.push(((order.split_index, order.id), self.durable_key(&order)?));
-                lots.push(lot);
-            }
+        let of_type = self.world.lots().values();
+        for lot in of_type.filter(|lot| lot.order_type == order_type) {
+            keys.push(((lot.split_index, lot.id), self.durable_key(lot)?));
+            lots.push(lot);
         }
         Ok(lots.into_iter().zip(number_duplicates(keys)).collect())
     }
 
-    fn durable_key(&self, order: &PlannedOrderView<'_>) -> Result<String, SimError> {
+    fn durable_key(&self, lot: &PlannedLot) -> Result<String, SimError> {
         let names = &self.factory.names;
         let name = |names: &'_ BTreeMap<mrp_core::ExtKey, String>, id: &mrp_core::ExtKey| {
             let name = names.get(id).cloned();
             name.ok_or_else(|| error::invalid_start(format!("{} has no business key", id.0)))
         };
-        let origin = match order.order_type {
+        let origin = match lot.order_type {
             OrderType::Transfer => {
-                let source = self.input.source(order.item_source_id)?;
+                let source = self.input.source(&lot.item_source_id)?;
                 let site = source.src_site_location_id.as_ref();
                 site.map(|site| name(&names.sites, site)).transpose()?
             }
             OrderType::Work | OrderType::Purchase => None,
         };
-        let node = order.node;
+        let node = &lot.node;
         Ok(planned_key(&PlannedKey {
             firm: false,
             item: &name(&names.items, &node.item_id)?,
             origin: origin.as_deref(),
             site: &name(&names.sites, &node.site_location_id)?,
             pool: &name(&self.factory.pools, &node.demand_pool_id)?,
-            release_date: &order.release_date.to_string(),
-            receipt_date: &order.receipt_date.to_string(),
-            quantity: &quantity_text(order.quantity),
+            release_date: &lot.release_date.to_string(),
+            receipt_date: &lot.receipt_date.to_string(),
+            quantity: &quantity_text(lot.quantity),
         }))
     }
 
-    fn lots(
-        &self,
-        result: &CompactPlanningResult<'_>,
-        plan: &NewPlan,
-        orders: &mut Vec<SchedOrder>,
-    ) -> Result<(), SimError> {
-        for (lot, durable_key) in self.planned(result, plan, OrderType::Work)? {
+    fn lots(&self, orders: &mut Vec<SchedOrder>) -> Result<(), SimError> {
+        for (lot, durable_key) in self.planned(OrderType::Work)? {
             let (Some(revision), Some(due_at)) = (&lot.bom_revision_id, lot.due_at) else {
                 return Err(error::invalid_plan(format!("{durable_key} has no route")));
             };
@@ -312,13 +309,9 @@ impl SchedInput<'_, '_> {
         Ok(())
     }
 
-    fn transfers(
-        &self,
-        result: &CompactPlanningResult<'_>,
-        plan: &NewPlan,
-    ) -> Result<Vec<SchedTransfer>, SimError> {
+    fn transfers(&self) -> Result<Vec<SchedTransfer>, SimError> {
         let mut rows = Vec::new();
-        for (lot, durable_key) in self.planned(result, plan, OrderType::Transfer)? {
+        for (lot, durable_key) in self.planned(OrderType::Transfer)? {
             let transit = (lot.receipt_date - lot.release_date).num_days();
             let origin = &self.input.source(&lot.item_source_id)?.src_site_location_id;
             let (Ok(transit_days), Some(origin)) = (u32::try_from(transit), origin) else {
@@ -340,43 +333,61 @@ impl SchedInput<'_, '_> {
         Ok(rows)
     }
 
-    fn lag(&self, node: &PoolNodeKey) -> EdgeLag {
-        EdgeLag::WorkingDays {
-            site_day_table_id: key(&node.site_location_id),
-            days: self.input.processing_days(node),
+    // The time at which the units of a coming order are usable, as far as the planner knows.
+    // It uses promised arrivals, never the real ones.
+    fn ready_at(&self, supply: SupplyKey) -> Result<Option<SchedTime>, SimError> {
+        let unknown = || error::invalid_plan(format!("the factory has no {supply:?}"));
+        let exact = self.times == Times::Exact;
+        if let Some(lot) = self.world.processing().get(&supply) {
+            if exact {
+                return Ok(Some(lot.usable_at));
+            }
+            return self.cutoff(&lot.node, self.input.date_at(lot.usable_at)?);
+        }
+        let (node, arrival, date) = match supply {
+            SupplyKey::Planned(id) => {
+                let lot = self.world.lots().get(&id).ok_or_else(unknown)?;
+                return match lot.projected_date {
+                    Some(date) => self.cutoff(&lot.node, date),
+                    None => Ok(None),
+                };
+            }
+            SupplyKey::Purchase(id) => {
+                let row = self.world.purchases().get(&id).ok_or_else(unknown)?;
+                (&row.node, None, row.promised_date)
+            }
+            SupplyKey::Transfer(id) => {
+                let row = self.world.transfers().get(&id).ok_or_else(unknown)?;
+                let at = row.promised_arrival_at;
+                (&row.node, Some(at), self.input.date_at(at)?)
+            }
+            SupplyKey::Job(id) => {
+                let job = self.world.jobs().get(&id).ok_or_else(unknown)?;
+                let today = self.factory.clock.date_at(self.horizon.now())?;
+                (&job.node, known_end(job), job.receipt_date.max(today))
+            }
+        };
+        match arrival {
+            Some(at) if exact => self.usable_after(node, at).map(Some),
+            _ => self.cutoff(node, self.input.usable_date(node, date)?),
         }
     }
 
-    // Goods that nobody can use within the clock are usable at its end.
-    fn usable_after(&self, node: &PoolNodeKey, arrival: SchedTime) -> Result<SchedTime, SimError> {
-        let end_at = self.factory.clock.end_at();
-        let days = self.shop.working_days(&node.site_location_id)?;
-        Ok(ready_after(arrival, &self.lag(node), days, end_at).unwrap_or(end_at))
-    }
-
-    fn material(
+    fn cutoff(
         &self,
-        result: &CompactPlanningResult<'_>,
-        plan: &NewPlan,
-        snapshot: &mut SchedulingSnapshot,
-    ) -> Result<(), SimError> {
-        let clock = &self.factory.clock;
-        let mut rows = plain_rows(result, plan, self.world, self.shop, clock)?;
-        if self.times == Times::Exact {
-            with_exact_times(&mut rows, self.world, |node, at| {
-                self.usable_after(node, at)
-            })?;
-        }
-        let mut material = Vec::with_capacity(rows.len());
-        for assigned in rows {
-            let mut row = assigned.row;
+        node: &PoolNodeKey,
+        date: chrono::NaiveDate,
+    ) -> Result<Option<SchedTime>, SimError> {
+        cutoff(&self.factory.clock, node, date).map(Some)
+    }
+
+    fn material(&self, snapshot: &mut SchedulingSnapshot) -> Result<(), SimError> {
+        let mut rows = material_rows(self.world, self.shop, |supply| self.ready_at(supply))?;
+        for row in &mut rows {
             row.ready_at = row.ready_at.map(|at| self.relative(at)).transpose()?;
-            material.push(row);
         }
-        let started: BTreeSet<_> = self
-            .world
-            .jobs()
-            .iter()
+        let jobs = self.world.jobs().iter();
+        let started: BTreeSet<_> = jobs
             .filter(|(_, job)| has_progress(job))
             .map(|(id, _)| WorkRef::Job(*id).order_ref())
             .collect();
@@ -385,7 +396,7 @@ impl SchedInput<'_, '_> {
             started: &started,
             ejected: &BTreeMap::new(),
         };
-        let links = resolve(snapshot, material, &context);
+        let links = resolve(snapshot, rows, &context);
         assert!(
             links.issues.is_empty(),
             "every need comes from the plan itself: {:?}",
@@ -394,14 +405,14 @@ impl SchedInput<'_, '_> {
         let mut lags = BTreeMap::new();
         for (supplier, _) in &links.edges {
             if !lags.contains_key(supplier) {
-                lags.insert(supplier.clone(), self.supplier_lag(supplier, plan)?);
+                lags.insert(supplier.clone(), self.supplier_lag(supplier)?);
             }
         }
         add_edges(snapshot, links.edges, |supplier| lags[supplier].clone());
         Ok(())
     }
 
-    fn supplier_lag(&self, supplier: &NodeKey, plan: &NewPlan) -> Result<EdgeLag, SimError> {
+    fn supplier_lag(&self, supplier: &NodeKey) -> Result<EdgeLag, SimError> {
         let work = match supplier {
             NodeKey::Operation(operation) => WorkRef::from_order_ref(&operation.order_ref),
             NodeKey::Transfer(sched_core::TransferRef::PlannedOrder(id)) => {
@@ -411,12 +422,7 @@ impl SchedInput<'_, '_> {
         };
         let node = match work {
             Some(WorkRef::Job(id)) => self.world.jobs().get(&id).map(|job| &job.node),
-            Some(WorkRef::Planned(id)) => {
-                let index = usize::try_from(id.0).ok().and_then(|id| id.checked_sub(1));
-                index
-                    .and_then(|index| plan.lots.get(index))
-                    .map(|lot| &lot.node)
-            }
+            Some(WorkRef::Planned(id)) => self.world.lots().get(&id).map(|lot| &lot.node),
             None => None,
         };
         node.map(|node| self.lag(node))

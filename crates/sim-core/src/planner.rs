@@ -113,8 +113,28 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
         let result = plan_compact(self.input.snapshot())?;
         self.watch.stage(date, Stage::ScheduleInput(&result));
 
+        let plan = {
+            let due = self.sched_input(now, world, times)?;
+            read_plan(&result, world, &self.factory.routes, |order| {
+                due.due_at(self.input.due_date(order)?)
+            })?
+        };
+        // The scheduler needs much memory, and nothing reads this plan again.
+        drop(result);
+        let mut planned = world.clone();
+        planned.apply_plan(plan.clone())?;
+        let schedule = self.schedule_with(date, now, &planned, times)?;
+        Ok((plan, schedule))
+    }
+
+    fn sched_input<'b>(
+        &'b self,
+        now: SchedTime,
+        world: &'b World,
+        times: Times,
+    ) -> Result<SchedInput<'a, 'b>, SimError> {
         let seconds = u64::from(self.policy.display_horizon_days) * DAY_S;
-        let input = SchedInput {
+        Ok(SchedInput {
             factory: self.factory,
             policy: self.policy,
             input: &self.input,
@@ -122,13 +142,18 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
             world,
             horizon: Horizon::new(now, seconds)?,
             times,
-        };
-        let plan = read_plan(&result, world, &self.factory.routes, |order| {
-            input.due_at(self.input.due_date(order)?)
-        })?;
-        let snapshot = input.build(&result, &plan)?;
-        // The scheduler needs much memory, and nothing reads this plan again.
-        drop(result);
+        })
+    }
+
+    fn schedule_with(
+        &self,
+        date: NaiveDate,
+        now: SchedTime,
+        world: &World,
+        times: Times,
+    ) -> Result<Schedule, SimError> {
+        let input = self.sched_input(now, world, times)?;
+        let snapshot = input.build()?;
         self.watch.stage(date, Stage::Schedule(&snapshot));
         let answer = schedule(&snapshot)?;
         if cfg!(debug_assertions) {
@@ -136,8 +161,21 @@ impl<'a, W: PlanWatch> PolicyPlanner<'a, W> {
         }
         self.watch.stage(date, Stage::Factory(&answer));
         let routes = &self.factory.schedule.operations;
-        let schedule = Schedule::read(&snapshot, &answer, input.horizon, &plan, world, routes)?;
-        Ok((plan, schedule))
+        Schedule::read(&snapshot, &answer, input.horizon, world, routes)
+    }
+
+    /// Makes a schedule for the orders that the factory has at this instant.
+    ///
+    /// # Errors
+    ///
+    /// Any error ends the trial.
+    pub fn schedule(
+        &mut self,
+        date: NaiveDate,
+        now: SchedTime,
+        world: &World,
+    ) -> Result<Schedule, SimError> {
+        self.schedule_with(date, now, world, Times::Exact)
     }
 
     /// Plans with the dates of the database in place of the exact times.

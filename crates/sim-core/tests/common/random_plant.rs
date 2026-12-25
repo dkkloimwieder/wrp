@@ -1,9 +1,10 @@
 //! Random plants with two sites, three stations and three levels.
 
+use mrp_core::{CapacityDay, CapacityInput, CapacityOperation, ExtKey, WorkCenterCapacity};
 use rust_decimal::Decimal;
-use sched_core::RunDuration;
 use sched_core::material::MaterialScope;
-use sim_core::fixture::{DAY_S, purchase, sale};
+use sched_core::{ResourceSelector, RunDuration};
+use sim_core::fixture::{DAY_S, date, purchase, sale};
 use sim_core::random::Generator;
 use sim_core::settings::{EventVariants, Events, LateVariant, Range, StopVariant};
 use sim_core::world::Opening;
@@ -169,6 +170,64 @@ pub fn plant(seed: u64) -> (Plant, Options<'static>) {
         events: None,
     };
     (b.build(opening), options)
+}
+
+/// Lets MRP plan with the open hours of the stations. Each station is a work center.
+pub fn with_capacity(plant: &mut Plant) {
+    let days = &plant.schedule.local_days;
+    let calendars = plant.schedule.calendars.iter();
+    let work_centers = calendars.map(|calendar| {
+        let mut open = vec![0; days.len()];
+        for shift in &calendar.intervals {
+            // A night shift belongs to two days.
+            let first = days.partition_point(|day| day.end_at <= shift.start_at);
+            for (day, seconds) in days.iter().zip(&mut open).skip(first) {
+                if day.start_at >= shift.end_at {
+                    break;
+                }
+                *seconds += shift.end_at.min(day.end_at).0 - shift.start_at.max(day.start_at).0;
+            }
+        }
+        let hours = |seconds| CapacityDay {
+            station_s: seconds,
+            bucket_s: seconds,
+        };
+        let most = open.iter().copied().max().unwrap();
+        let other = (0..).zip(&open).filter(|(_, seconds)| **seconds != most);
+        let center = WorkCenterCapacity {
+            number: calendar.calendar_id.0.clone(),
+            unlimited: false,
+            weekly: [hours(most); 7],
+            dates: other
+                .map(|(day, seconds)| (date(day), hours(*seconds)))
+                .collect(),
+        };
+        (ExtKey(calendar.calendar_id.0.clone()), center)
+    });
+    let routes = plant.schedule.operations.iter().map(|(revision, route)| {
+        let steps = route.iter().map(|step| {
+            let ResourceSelector::Specific(station) = &step.requirements[0].selector else {
+                unreachable!("each step has its own station")
+            };
+            // A fixed time counts as setup, and then the units take almost no time.
+            let (fixed_s, run_rate) = match step.run_duration {
+                RunDuration::RatePerHour(rate) => (0, rate),
+                RunDuration::FixedSeconds(seconds) => (seconds, units(1_000_000_000)),
+            };
+            CapacityOperation {
+                bom_operation_id: ExtKey(format!("{} {}", revision.0, step.line_number)),
+                work_center_id: ExtKey(station.0.clone()),
+                setup_s: (step.base_setup_s + fixed_s).into(),
+                run_rate,
+            }
+        });
+        (ExtKey(revision.0.clone()), steps.collect())
+    });
+    plant.catalog.capacity = Some(CapacityInput {
+        work_centers: work_centers.collect(),
+        routes: routes.collect(),
+        ..CapacityInput::default()
+    });
 }
 
 /// Every random event with a noticeable effect.

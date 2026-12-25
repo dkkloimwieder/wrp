@@ -6,7 +6,7 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use common::random_plant::{CLOCK_DAYS, DAYS, all_events, plant};
+use common::random_plant::{CLOCK_DAYS, DAYS, all_events, plant, with_capacity};
 use common::{Options, Plant, Run, units};
 use mrp_core::{OrderType, PlannedOrderId, PoolNodeKey, SourceType};
 use proptest::test_runner::Config;
@@ -204,8 +204,12 @@ fn events(seed: u64) -> RandomEvents {
 #[test]
 fn row_25_without_events_every_operation_follows_its_schedule() {
     let (mut operations, mut transfers, mut across, mut ships) = (0, 0, 0, 0);
-    for seed in 0..250 {
-        let (plant, options) = plant(seed);
+    let seeds = (0..250).flat_map(|seed| [(seed, false), (seed, true)]);
+    for (seed, capacity) in seeds {
+        let (mut plant, options) = plant(seed);
+        if capacity {
+            with_capacity(&mut plant);
+        }
         let run = plant.run(&options);
         let done = check_schedule(&run);
         check_balances(&plant, &run);
@@ -231,12 +235,17 @@ fn row_25_without_events_every_operation_follows_its_schedule() {
 }
 
 fn check_random_events(seed: u64) {
-    let (plant, mut options) = plant(seed);
+    let (mut plant, mut options) = plant(seed);
     let events = events(seed);
     options.events = Some(&events);
-    let run = plant.run(&options);
-    check_balances(&plant, &run);
-    check_work(&run);
+    for capacity in [false, true] {
+        if capacity {
+            with_capacity(&mut plant);
+        }
+        let run = plant.run(&options);
+        check_balances(&plant, &run);
+        check_work(&run);
+    }
 }
 
 /// These plants have an order or an open job with more work than 80 days of shifts.

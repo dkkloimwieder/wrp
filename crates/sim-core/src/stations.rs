@@ -12,7 +12,6 @@ use sched_core::{
     SchedulingResult, SchedulingSnapshot, TimeInterval, TransferRef, project,
 };
 
-use crate::assign::NewPlan;
 use crate::calendar::Horizon;
 use crate::events::{StationStops, station_stop};
 use crate::ids::WorkRef;
@@ -60,7 +59,7 @@ pub struct ScheduledDispatch {
 }
 
 impl Schedule {
-    /// Reads the answer of the scheduler for this plan and this factory.
+    /// Reads the answer of the scheduler for this factory with its current plan.
     ///
     /// `routes` has the active operations of every BOM revision in line
     /// number order. The schedule leaves out all work without a place.
@@ -68,23 +67,17 @@ impl Schedule {
     /// # Errors
     ///
     /// Returns an invalid plan if the schedule names an order or an operation
-    /// that neither the plan nor the factory has.
+    /// that the factory does not have.
     pub fn read(
         snapshot: &SchedulingSnapshot,
         result: &SchedulingResult,
         horizon: Horizon,
-        plan: &NewPlan,
         world: &World,
         routes: &BTreeMap<ExtKey, Vec<SchedOperation>>,
     ) -> Result<Self, SimError> {
         let unknown = |name: &dyn std::fmt::Debug| {
             error::invalid_plan(format!("the schedule has the unknown order {name:?}"))
         };
-        let revisions: BTreeMap<_, _> = plan
-            .lots
-            .iter()
-            .filter_map(|lot| Some((lot.id, lot.bom_revision_id.as_ref()?)))
-            .collect();
         let mut stations = BTreeMap::<&OpKey, &ExtKey>::new();
         for booking in &result.bookings {
             if let LoadTarget::Resource(id) = &booking.target {
@@ -101,7 +94,10 @@ impl Schedule {
                 WorkRef::from_order_ref(&key.order_ref).ok_or_else(|| unknown(&key.order_ref))?;
             let revision = match work {
                 WorkRef::Job(id) => world.jobs().get(&id).map(|job| &job.bom_revision_id),
-                WorkRef::Planned(id) => revisions.get(&id).copied(),
+                WorkRef::Planned(id) => {
+                    let lot = world.lots().get(&id);
+                    lot.and_then(|lot| lot.bom_revision_id.as_ref())
+                }
             };
             let operation = revision
                 .and_then(|id| routes.get(&ExtKey(id.0.clone())))

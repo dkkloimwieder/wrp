@@ -41,6 +41,10 @@ impl Need {
         self.node.clone()
     }
 
+    pub(crate) fn rank(&self) -> ReqId {
+        self.rank
+    }
+
     /// Returns the units that this need still has to take.
     pub fn open(&self) -> Decimal {
         self.open
@@ -459,6 +463,10 @@ pub struct PlannedLot {
     pub receipt_date: NaiveDate,
     /// Planned date after goods processing.
     pub available_date: NaiveDate,
+    /// Date on which the units are usable if all parts come as MRP expects. Absent if nobody knows it.
+    pub projected_date: Option<NaiveDate>,
+    /// Position in the lots of one split, from one. It gives equal lots their order in the scheduler.
+    pub split_index: u32,
     /// Required release date of a past due work order.
     pub past_due_release: Option<NaiveDate>,
     /// Due time in the scheduler. Only work orders have one.
@@ -574,6 +582,8 @@ pub fn read_plan(
             release_date: order.release_date,
             receipt_date: order.receipt_date,
             available_date: order.available_date,
+            projected_date: order.projected_available_date,
+            split_index: order.split_index,
             past_due_release: (work && order.past_due).then_some(order.required_release_date),
             due_at: if work { Some(due_at(&order)?) } else { None },
             operations,

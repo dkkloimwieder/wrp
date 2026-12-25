@@ -89,6 +89,17 @@ impl<'a> PlanInput<'a> {
         self.processing_days.get(&key).copied().unwrap_or(0)
     }
 
+    /// Returns the date on which units of a node are usable if they arrive on this date.
+    pub(crate) fn usable_date(
+        &self,
+        node: &PoolNodeKey,
+        receipt_date: NaiveDate,
+    ) -> Result<NaiveDate, SimError> {
+        let site = self.calendars.site(&node.site_location_id)?;
+        let days = self.processing_days(node);
+        Ok(add_gr_days(&site, receipt_date, days)?)
+    }
+
     /// Returns the due date of a planned order, as the extraction of the scheduler does.
     pub(crate) fn due_date(&self, order: &PlannedOrderView<'_>) -> Result<NaiveDate, SimError> {
         let site = self.calendars.site(&order.node.site_location_id)?;
@@ -192,7 +203,7 @@ impl<'a> PlanInput<'a> {
     }
 
     // The first date after the clock stands for every later one.
-    fn date_at(&self, at: SchedTime) -> Result<NaiveDate, SimError> {
+    pub(crate) fn date_at(&self, at: SchedTime) -> Result<NaiveDate, SimError> {
         let clock = &self.factory.clock;
         if at < clock.end_at() {
             return clock.date_at(at);
