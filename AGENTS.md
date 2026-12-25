@@ -175,6 +175,7 @@ The repository separates planning, database access, and migrations.
 
 - `crates/mrp-core/` is the pure planning library. It has no database, no network, no clock, and no async code.
 - `crates/mrp-core/src/capacity.rs` and its submodules reserve existing hours and place make lots by work center and day when capacity planning is on.
+  `capacity/by_date.rs` gives hours to the lots after netting, the latest need first. Netting must not read the hours of other work. `history.rs` has the values that the simulation keeps from one plan to the next.
 - `crates/wamn-mrp/` is the Postgres layer and the `wamn-mrp` command.
 - `crates/sched-core/` schedules operations and verifies results in memory.
   The due date of a late planned order is the last receipt date in time for its first need. Only `schedule::due_date` in `mrp-core` has this rule. The simulation, `advisory.rs` and `convert.rs` call it.

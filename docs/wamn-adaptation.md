@@ -161,9 +161,9 @@ Keep three load tables. Each `load_date` uses the planning time zone. Store dura
 * `mrp_planned_order_load` records `load_s` by planned order, BOM operation and date. Keep `work_center_id` and the foreign key to the order within its run.
   Before writing, check `release_date <= load_date < receipt_date` and require positive seconds.
   Check each operation's work center and total seconds against the route, even when the daily totals agree.
-* `mrp_firm_planned_order_load` copies those bookings under the firm planned order ID in the firming transaction. A past due order has no rows there. Keep them through conversion independently of run retention.
+* `mrp_firm_planned_order_load` copies those bookings under the firm planned order ID in the firming transaction. An order from a late lot has no rows there. Keep them through conversion independently of run retention.
 * `mrp_capacity_load` records only days with load by run and finite work center. `capacity_s` applies the percentage. `existing_s` counts earlier commitments and `load_s` includes new lots.
-  A lot with `past_due = true` reserves no hours, so `load_s` leaves it out.
+  A late lot reserves no hours, so neither table has rows for it. Its receipt date is only an expected finish.
   Keep `0 <= existing_s <= load_s <= greatest(existing_s, capacity_s)`.
 
 Keep the output guards on both run tables. Allow `capacity_delay` in `mrp_action_message` and link it to the lot's `mrp_supply` row.
@@ -298,14 +298,14 @@ The planner cannot recover rows that the caller omits.
   the latest earlier day in the interval with a valid source, or the first later day
   if none came earlier. Schedule for that day with the usual calendars and fence.
 - New orders. For the quantity still to cover, size each candidate's lots with its own
-  minimum, maximum and multiple. With capacity on, place fully rated make lots by daily capacity.
+  minimum, maximum and multiple. With capacity on, place fully rated make lots with the shift hours alone. Hours of other work never change the source.
   Schedule other lots with their own lead times and calendars.
   Use the latest available date of each source's lots. Keep the chosen source
   for every split, even if a fence moves release past expiry.
 - Reorder point. An ROP lot has no need date. Apply the gap rule to Day 0 and skip
   the on-time check. Choose the lowest priority number, then the earliest available
   date, then the lowest source ID.
-- Shortages and safety stock refills. With capacity on, a make source must supply every lot after processing by the original need or refill day.
+- Shortages and safety stock refills. With capacity on, a make source must supply every lot after processing by the original need or refill day. Count no hours of other work.
   For other sources and runs, check that every required release falls on or after `snapshot_date + planning_time_fence_days`.
   For a refill, all lots must also be available by the original refill day, including Day 0.
   Among sources on time, prefer the lowest priority number, then the earliest available date. If all are late, compare
@@ -326,7 +326,7 @@ The planner cannot recover rows that the caller omits.
   With capacity off, L4L and POQ use one lot for the smaller of the open quantity and the effective maximum.
   Without a maximum, use the open quantity.
   For FOQ, repeat the full legal split of the fixed quantity until the lots cover the open quantity.
-  With capacity on, place fully rated make lots by daily capacity.
+  With capacity on, place fully rated make lots with the shift hours alone. Count no hours of other work.
   Schedule other lots with their own lead times and calendars. Apply the fence and goods processing in both cases.
   Take the latest available date per source. The earliest of these dates sets the cutoff once per group, separate need or refill.
   Keep it fixed as late receipts reduce the gap.
@@ -338,6 +338,11 @@ The planner cannot recover rows that the caller omits.
   With capacity on, apply this rule to eligible receipts beyond the calculation horizon too.
   With capacity off, limit those receipts to the running cutoff.
   The future supply rules below specify which receipts qualify.
+- First dates. `SupplyOccurrence.wanted_date` keeps a late order for its first need. No column stores it.
+  Read `requested_at` of the purchase line and `required_completion_at` of the work order.
+  For a firm planned order and its converted order, also read the first need from the pegs of the run that planned it. Keep that run as long as the order is open.
+  Without a first date, an order counts from its expected date, and MRP can order again for an earlier need.
+- Overdue receipts. Every open order past its receipt date counts on Day 0. MRP waits for an order that never comes, so somebody must cancel it.
 - Firm planned orders. Copy `mrp_firm_planned_order.item_source_id` to `SupplyOccurrence.item_source_id`.
   Include the source for the same item and site even after expiry or deactivation.
   For an inactive source, set `active = false` and omit its vendor calendar. Use the frozen dates and lines.
@@ -521,7 +526,7 @@ Both the stand-in and the catalog identify the two sites on `transfer_order` wit
 ## Schedule publication
 
 Publication updates `sched_planning_control.authoritative_run_id`.
-For a planned order, use the receipt date. If `past_due` is true, subtract the working days of the site between `required_release_date` and `release_date`. Conversion stores the same date in `required_completion_at`.
+For a planned order, use the date of its first need, less goods processing, but not after the receipt date. Without a need, use the receipt date. Conversion stores the same date in `required_completion_at`. Do not read `past_due`.
 For a work order, use `required_completion_at` for the due date. If it is missing, use the horizon end.
 Ignore `planned_end_at`, which is a result of planning and not a requirement.
 Read `sched_resource_booking` for individual shift segments.
