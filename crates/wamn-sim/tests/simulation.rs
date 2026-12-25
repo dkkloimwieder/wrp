@@ -865,6 +865,48 @@ async fn an_error_of_a_plan_names_the_item(pool: PgPool) -> TestResult {
     Ok(())
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn work_that_fits_no_shift_names_the_order_and_the_hours(pool: PgPool) -> TestResult {
+    let f = Factory::new(&pool, "UTC").await?;
+    let sale = f.west.sales_order("long").await?;
+    f.west.sales_line(sale, 1, f.cap, 2, 0, 9).await?;
+    sqlx::query("UPDATE bom_operation SET run_rate = 0.0002 WHERE number LIKE 'test-cap%'")
+        .execute(&pool)
+        .await?;
+    // All shifts together are too short.
+    let (_, message) = failed(&pool, settings(3, &["base"])).await?;
+    assert_readable(&message);
+    assert_eq!(
+        message,
+        "policy \"base\", trial 1, plan of 2026-01-05: the plan does not fit the factory: \
+         operation test-cap-test-site-A-10 of the planned order for 2 of item test-cap at site \
+         test-site, planned for 2028-05-31, needs 10000.5 hours, but station \
+         test-site/test-site-center has 4324 hours of shifts from 2026-01-05 until the \
+         calendars end on 2027-01-19"
+    );
+
+    // A run that must not pause is longer than the 16 hours of each day.
+    sqlx::query("UPDATE bom_operation SET run_rate = 0.1 WHERE number LIKE 'test-cap%'")
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO sched_bom_operation_policy (bom_operation_id, run_interruptible)
+         SELECT id, false FROM bom_operation WHERE number LIKE 'test-cap%'",
+    )
+    .execute(&pool)
+    .await?;
+    let (_, message) = failed(&pool, settings(3, &["base"])).await?;
+    assert_readable(&message);
+    assert_eq!(
+        message,
+        "policy \"base\", trial 1, plan of 2026-01-05: the plan does not fit the factory: \
+         operation test-cap-test-site-A-10 of \
+         planned:test-cap/test-site/COMMON/2026-01-10/2026-01-13/2 needs 1800 seconds of setup \
+         and 72000 seconds of run, but no shift of its stations is long enough from now on"
+    );
+    Ok(())
+}
+
 // The check of the start data finds each missing source, so remove one after it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_missing_route_names_the_item_the_site_and_the_source(pool: PgPool) -> TestResult {

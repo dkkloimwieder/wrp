@@ -14,7 +14,7 @@ use mrp_core::{
 };
 use rust_decimal::Decimal;
 use sched_core::material::MaterialScope;
-use sched_core::{MaterialStatus, RunDuration};
+use sched_core::{MaterialStatus, ResourceGroup, ResourceSelector, RunDuration};
 use sim_core::engine::{NoObserver, RandomEvents};
 use sim_core::fixture::{DAY_S, date, purchase, sale};
 use sim_core::input::{PlanningInputs, SalesDetails};
@@ -436,7 +436,7 @@ fn failure(plant: &Plant, days: u32) -> Option<String> {
 fn a_lot_that_works_longer_than_a_schedule_can_store_is_an_error() {
     let limit = u64::try_from(i32::MAX).unwrap();
     for (seconds, reason) in [
-        (limit, "2147483647 seconds of run, but no shift"),
+        (limit, "needs 596523.3 hours, but station M1 has 1440 hours"),
         (limit + 1, "2147483648 seconds, and 2147483647 is the limit"),
     ] {
         let mut b = PlantBuilder::new(60);
@@ -472,15 +472,13 @@ fn work_that_must_not_pause_and_is_longer_than_every_shift_is_an_error() {
         let text = failure(&plant, 4);
         assert_eq!(text.is_some(), fails, "{quantity} units: {text:?}");
         if let Some(text) = text {
-            // The order, the operation and the time of its work.
-            for part in [
-                "number A",
-                "operation op 20",
-                "1800 seconds",
-                "22500 seconds",
-            ] {
+            // The order, the operation and the time of its work. There are enough hours in all.
+            for part in ["number A", "operation op 20"] {
                 assert!(text.contains(part), "{part}: {text}");
             }
+            let reason = "needs 1800 seconds of setup and 22500 seconds of run, \
+                          but no shift of its stations is long enough from now on";
+            assert!(text.ends_with(reason), "{text}");
         }
     }
 }
@@ -502,10 +500,71 @@ fn work_that_can_pause_and_is_longer_than_all_shifts_is_an_error() {
         let text = failure(&plant, 1);
         assert_eq!(text.is_some(), fails, "{days} days: {text:?}");
         if let Some(text) = text {
-            for part in ["number A", "operation op 10", "2256000 seconds"] {
-                assert!(text.contains(part), "{part}: {text}");
-            }
+            assert_eq!(
+                text,
+                "the plan does not fit the factory: operation op 10 of the planned order for 188 \
+                 of item number A at site number site, planned for 2026-01-05, needs 626.7 hours, \
+                 but station M1 has 624 hours of shifts from 2026-01-05 until the calendars end \
+                 on 2026-03-23"
+            );
         }
+    }
+}
+
+#[test]
+fn work_that_is_too_long_names_the_best_station_of_a_group() {
+    // The shifts of M1 have 80 hours, those of M2 have 160 and those of M3 have 40.
+    let shifts = [("M1", 8), ("M2", 16), ("M3", 4)];
+    let text = |members: usize, setup_s, setup_pauses, run_s, run_pauses| {
+        let mut b = PlantBuilder::new(10);
+        let a = b.item("A");
+        for (name, hours) in shifts {
+            b.station(name, &a.site_location_id, &[(0, hours * HOUR)], &[]);
+        }
+        let mut long = step(10, "M1", setup_s, run_s);
+        long.setup_interruptible = setup_pauses;
+        long.run_interruptible = run_pauses;
+        long.requirements[0].selector = ResourceSelector::Group {
+            group_id: sched_core::ExtKey("G".into()),
+            required_capabilities: Vec::new(),
+        };
+        b.make(&a, 0, vec![long], &[]);
+        let mut plant = b.build(Opening {
+            sales: vec![sale("1", &a, 1, 0)],
+            ..Opening::default()
+        });
+        let stations = plant.schedule.resources.iter().take(members);
+        plant.schedule.resource_groups.push(ResourceGroup {
+            id: sched_core::ExtKey("G".into()),
+            durable_key: "G".into(),
+            site_location_id: sched_core::ExtKey(a.site_location_id.0.clone()),
+            member_resource_ids: stations.map(|row| row.id.clone()).collect(),
+        });
+        failure(&plant, 1).unwrap()
+    };
+    let hour_s = 3_600;
+    let two = text(2, hour_s, false, 160 * hour_s, true);
+    assert!(
+        two.contains("needs 161 hours, but station M2 has 160 hours"),
+        "{two}"
+    );
+    assert!(
+        two.ends_with(", and its other station has too few hours too"),
+        "{two}"
+    );
+    let three = text(3, hour_s, false, 160 * hour_s, true);
+    assert!(
+        three.ends_with(", and its other 2 stations have too few hours too"),
+        "{three}"
+    );
+
+    // More shifts do not help if a part that must not pause is longer than each of them.
+    let shift = "no shift of its stations is long enough";
+    for text in [
+        text(3, 17 * hour_s, false, 160 * hour_s, true),
+        text(3, hour_s, false, 200 * hour_s, false),
+    ] {
+        assert!(text.contains(shift), "{text}");
     }
 }
 
@@ -525,9 +584,13 @@ fn a_job_whose_station_never_opens_again_is_an_error() {
     });
     assert_eq!(failure(&plant, 3), None);
     let text = failure(&plant, 6).unwrap();
-    for part in ["work:WO-000000000001", "operation op 20", "3600 seconds"] {
-        assert!(text.contains(part), "{part}: {text}");
-    }
+    assert!(
+        text.contains(
+            "operation op 20 of the work order for 1 of item number A at site number site, planned \
+             for 2026-01-06, needs 1 hour, but station M2 has 0 hours of shifts from 2026-01-08"
+        ),
+        "{text}"
+    );
 }
 
 #[test]

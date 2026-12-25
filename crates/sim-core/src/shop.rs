@@ -1,9 +1,12 @@
 //! Fast lookups of routes, stations and BOM lines for the planner inputs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 
-use mrp_core::{ExtKey, SourceType};
+use chrono::NaiveDate;
+use mrp_core::{ExtKey, PoolNodeKey, SourceType};
 use rust_decimal::Decimal;
+use sched_core::keys::quantity_text;
 use sched_core::{
     Resource, ResourceSelector, SchedOperation, SchedTime, SiteWorkingDay, TimeInterval, project,
     run_s,
@@ -13,6 +16,41 @@ use crate::input::{FactoryData, PlanningInputs};
 use crate::stock::multiply;
 use crate::world::{Job, JobLine, OperationStatus};
 use crate::{SimError, error};
+
+// Seconds of a tenth of an hour.
+const TENTH_S: u64 = 360;
+
+fn hours_text(tenths: u64) -> String {
+    let hours = quantity_text(Decimal::from(tenths) / Decimal::TEN);
+    let unit = if hours == "1" { "hour" } else { "hours" };
+    format!("{hours} {unit}")
+}
+
+/// An order in a message for the planner.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OrderText<'a> {
+    /// Sort key in the scheduler.
+    key: &'a str,
+    name: &'static str,
+    item: &'a str,
+    site: &'a str,
+    quantity: Decimal,
+    receipt_date: NaiveDate,
+}
+
+impl fmt::Display for OrderText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the {} for {} of item {} at site {}, planned for {},",
+            self.name,
+            quantity_text(self.quantity),
+            self.item,
+            self.site,
+            self.receipt_date
+        )
+    }
+}
 
 /// A BOM line behind one step of a path.
 #[derive(Debug, Clone, Copy)]
@@ -196,17 +234,18 @@ impl<'a> Shop<'a> {
     /// run on the database keeps an order with longer work out of its schedule.
     pub(crate) fn check_run(
         &self,
-        order: &str,
+        order: &OrderText<'_>,
         step: &SchedOperation,
         now: SchedTime,
     ) -> Result<(), SimError> {
+        let key = order.key;
         let mut fits = false;
         let mut shortest = None;
         for station in self.stations(step) {
-            let seconds = run_s(order, step, station.efficiency_factor)?;
+            let seconds = run_s(key, step, station.efficiency_factor)?;
             if i32::try_from(seconds).is_err() {
                 return Err(error::invalid_plan(format!(
-                    "operation {} of {order} needs {seconds} seconds, and {} is the limit",
+                    "operation {} of {key} needs {seconds} seconds, and {} is the limit",
                     step.durable_key,
                     i32::MAX
                 )));
@@ -216,6 +255,9 @@ impl<'a> Shop<'a> {
         }
         if fits {
             return Ok(());
+        }
+        if let Some(text) = self.too_few_hours(order, step, now)? {
+            return Err(error::invalid_plan(text));
         }
         let work = shortest.map_or_else(
             || "has no station".to_owned(),
@@ -228,9 +270,90 @@ impl<'a> Shop<'a> {
             },
         );
         Err(error::invalid_plan(format!(
-            "operation {} of {order} {work}",
+            "operation {} of {key} {work}",
             step.durable_key
         )))
+    }
+
+    // Describes work for which all shifts together are too short on every station.
+    //
+    // Returns nothing if some station has enough hours, or if a part of the work that
+    // must not pause is longer than each shift. More shifts of this length do not help then.
+    fn too_few_hours(
+        &self,
+        order: &OrderText<'_>,
+        step: &SchedOperation,
+        now: SchedTime,
+    ) -> Result<Option<String>, SimError> {
+        let mut stations = Vec::new();
+        for station in self.stations(step) {
+            let calendar = self.calendar(station);
+            let run_s = run_s(order.key, step, station.efficiency_factor)?;
+            let fits_alone = |setup_s, run_s| {
+                let mut part = step.clone();
+                part.base_setup_s = setup_s;
+                project(calendar, &part, run_s, now).is_some()
+            };
+            let needed = step.base_setup_s.saturating_add(run_s);
+            let open = calendar
+                .iter()
+                .map(|shift| shift.end_at.0.saturating_sub(shift.start_at.0.max(now.0)))
+                .filter_map(|seconds| u64::try_from(seconds).ok())
+                .fold(0, u64::saturating_add);
+            if open >= needed
+                || !step.setup_interruptible && !fits_alone(step.base_setup_s, 0)
+                || !step.run_interruptible && !fits_alone(0, run_s)
+            {
+                return Ok(None);
+            }
+            stations.push((needed - open, &station.durable_key, needed, open));
+        }
+        // The station that comes closest stands for all of them.
+        let others = match stations.len() {
+            0 | 1 => String::new(),
+            2 => ", and its other station has too few hours too".to_owned(),
+            count => format!(
+                ", and its other {} stations have too few hours too",
+                count - 1
+            ),
+        };
+        let Some((_, station, needed, open)) = stations.into_iter().min() else {
+            return Ok(None);
+        };
+        let clock = &self.factory.clock;
+        let last = SchedTime(clock.end_at().0 - 1);
+        Ok(Some(format!(
+            "operation {} of {order} needs {}, but station {station} has {} of shifts \
+             from {} until the calendars end on {}{others}",
+            step.durable_key,
+            hours_text(needed.div_ceil(TENTH_S)),
+            hours_text(open / TENTH_S),
+            clock.date_at(now)?,
+            clock.date_at(last)?,
+        )))
+    }
+
+    /// Describes an order for the messages of [Self::check_run].
+    pub(crate) fn order_text<'o>(
+        &'o self,
+        key: &'o str,
+        name: &'static str,
+        node: &'o PoolNodeKey,
+        quantity: Decimal,
+        receipt_date: NaiveDate,
+    ) -> OrderText<'o> {
+        let names = &self.factory.names;
+        let text = |names: &'o BTreeMap<ExtKey, String>, id: &'o ExtKey| {
+            names.get(id).map_or(id.0.as_str(), String::as_str)
+        };
+        OrderText {
+            key,
+            name,
+            item: text(&names.items, &node.item_id),
+            site: text(&names.sites, &node.site_location_id),
+            quantity,
+            receipt_date,
+        }
     }
 
     fn calendar(&self, station: &Resource) -> &'a [TimeInterval] {

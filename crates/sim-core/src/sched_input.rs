@@ -203,9 +203,11 @@ impl SchedInput<'_, '_> {
             let durable_key = id.work_key();
             let route = self.shop.route(&job.bom_revision_id)?;
             let operations = operations(&route[first..], job.start_qty);
+            let (node, date) = (&job.node, job.receipt_date);
+            let shop = self.shop;
+            let order = shop.order_text(&durable_key, "work order", node, job.quantity, date);
             for step in &operations {
-                self.shop
-                    .check_run(&durable_key, step, self.horizon.now())?;
+                shop.check_run(&order, step, self.horizon.now())?;
             }
             orders.push(SchedOrder {
                 order_ref: WorkRef::Job(*id).order_ref(),
@@ -281,9 +283,11 @@ impl SchedInput<'_, '_> {
                 return Err(error::invalid_plan(format!("{durable_key} has no route")));
             };
             let operations = operations(self.shop.route(revision)?, lot.start_qty);
+            let (node, date) = (&lot.node, lot.receipt_date);
+            let shop = self.shop;
+            let order = shop.order_text(&durable_key, "planned order", node, lot.quantity, date);
             for step in &operations {
-                self.shop
-                    .check_run(&durable_key, step, self.horizon.now())?;
+                shop.check_run(&order, step, self.horizon.now())?;
             }
             // A negative number removes the limit.
             let days = u64::try_from(self.policy.max_days_early).ok();
