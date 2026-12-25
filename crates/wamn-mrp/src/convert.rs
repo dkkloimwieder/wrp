@@ -10,9 +10,11 @@
 //! - Standard orders and operations start open. Numbers use the firm planned order
 //!   UUID with a type prefix and child line numbers. Issue dates use release.
 //! - Dates become local midnight in the planning timezone. Purchase lines
-//!   request and promise the receipt date. Work orders are due at planned end.
-//!   A late work order is due at its first need, see
-//!   [due_date](mrp_core::schedule::due_date).
+//!   request the [due date](mrp_core::schedule::due_date) and promise the receipt
+//!   date. Both are before goods processing. The next run adds the present processing
+//!   days to the request, so conversion subtracts the same days. The purchase then
+//!   still covers its first need. Work orders are due at the due date of the plan.
+//!   Transfers have only one date.
 //! - Each item uses its family's active base unit. Frozen component
 //!   quantities already include scrap.
 //! - Copy the selected revision's active operations, including optional ones.
@@ -127,11 +129,12 @@ pub async fn convert_firm_planned_order(
     let ReceiptDetails {
         uom,
         due_date,
+        requested_date,
         availability_change,
     } = receipt_details(&mut tx, firm_planned_order_id).await?;
     let (order_id, fallback_assignments) = match order_type {
         OrderType::Purchase => (
-            purchase(&mut tx, firm_planned_order_id, uom).await?,
+            purchase(&mut tx, firm_planned_order_id, uom, requested_date).await?,
             Vec::new(),
         ),
         OrderType::Work => work(&mut tx, firm_planned_order_id, uom, due_date).await?,
@@ -171,6 +174,8 @@ struct ReceiptDetails {
     uom: Uuid,
     /// Date on which a work order must be complete.
     due_date: NaiveDate,
+    /// The due date with the present processing days, for a purchase line.
+    requested_date: NaiveDate,
     availability_change: Option<AvailabilityChange>,
 }
 
@@ -225,10 +230,12 @@ async fn receipt_details(db: &mut PgConnection, id: Uuid) -> Result<ReceiptDetai
     let calendar = Calendar::new(&calendar);
     let operational_date = schedule::add_gr_days(&calendar, row.receipt_date, days)
         .map_err(error::receipt_schedule)?;
+    let due_by = |days| schedule::due_date(&calendar, row.receipt_date, row.first_need, days);
     // The frozen dates have the processing days of the plan, as in the scheduler.
     let due_date = schedule::working_days(&calendar, row.receipt_date, row.available_date)
-        .and_then(|days| schedule::due_date(&calendar, row.receipt_date, row.first_need, days))
+        .and_then(due_by)
         .map_err(error::receipt_schedule)?;
+    let requested_date = due_by(days).map_err(error::receipt_schedule)?;
     let frozen_date = row.available_date;
     let availability_change = (operational_date != frozen_date).then_some(AvailabilityChange {
         frozen_date,
@@ -237,11 +244,17 @@ async fn receipt_details(db: &mut PgConnection, id: Uuid) -> Result<ReceiptDetai
     Ok(ReceiptDetails {
         uom: row.uom_id,
         due_date,
+        requested_date,
         availability_change,
     })
 }
 
-async fn purchase(db: &mut PgConnection, id: Uuid, uom: Uuid) -> sqlx::Result<Uuid> {
+async fn purchase(
+    db: &mut PgConnection,
+    id: Uuid,
+    uom: Uuid,
+    requested_date: NaiveDate,
+) -> sqlx::Result<Uuid> {
     sqlx::query_scalar(
         "WITH header AS (
              INSERT INTO purchase_order
@@ -256,13 +269,14 @@ async fn purchase(db: &mut PgConnection, id: Uuid, uom: Uuid) -> sqlx::Result<Uu
              (purchase_order_id, line_number, number, item_id, demand_pool_id, uom_id,
               ordered_quantity, requested_at, promised_at, status_id)
          SELECT h.id, 1, h.number || '-1', c.item_id, c.demand_pool_id, $2,
-                c.quantity, c.receipt_date, c.receipt_date,
+                c.quantity, $3::date, c.receipt_date,
                 (SELECT id FROM purchase_order_line_status WHERE code = 'open')
          FROM header h CROSS JOIN mrp_firm_planned_order c WHERE c.id = $1
          RETURNING purchase_order_id",
     )
     .bind(id)
     .bind(uom)
+    .bind(requested_date)
     .fetch_one(db)
     .await
 }

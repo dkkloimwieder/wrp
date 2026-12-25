@@ -2,6 +2,7 @@ mod common;
 
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use common::planning::Policy;
 use common::{Fixture, at, snapshot_at};
 use mrp_core::{
@@ -62,6 +63,47 @@ async fn purchase(pool: &PgPool, opts: &RunOptions) -> TestResult<(Fixture, Firm
     f.buy(item, 3).await?;
     let firm_planned_order = firm(&f, item, opts).await?;
     Ok((f, firm_planned_order))
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_late_purchase_keeps_the_date_of_its_first_need(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    // The goods need two days of processing before the need of day 12.
+    // MRP adds the present processing days again, so a change after the plan counts too.
+    for (label, lead_days, processing, requested, promised) in [
+        ("fits", 3, 2, 10, 10),
+        ("late", 20, 2, 10, 20),
+        ("changed", 3, 4, 8, 10),
+    ] {
+        let item = f.item(label).await?;
+        f.buy(item, lead_days).await?;
+        let policy = |gr_processing_days| Policy {
+            gr_processing_days,
+            ..Policy::default()
+        };
+        f.policy(item, policy(2)).await?;
+        f.sales_line(f.sales_order(label).await?, 1, item, 10, 0, 12)
+            .await?;
+        let published = run(&pool, &options()).await?;
+        let planned: Uuid = sqlx::query_scalar(
+            "SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1 AND item_id = $2",
+        )
+        .bind(published.run_id)
+        .bind(item)
+        .fetch_one(&pool)
+        .await?;
+        let firm = firm_planned_order(&pool, planned).await?;
+        f.policy(item, policy(processing)).await?;
+        let order = convert_firm_planned_order(&pool, firm.id).await?;
+        let dates: (DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
+            "SELECT requested_at, promised_at FROM purchase_order_line WHERE purchase_order_id = $1",
+        )
+        .bind(order.order_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(dates, (at(requested), at(promised)), "{label}");
+    }
+    Ok(())
 }
 
 async fn pump_assembly(pool: &PgPool) -> TestResult<(Fixture, Uuid, Uuid, Uuid)> {
