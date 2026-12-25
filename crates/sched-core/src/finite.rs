@@ -7,7 +7,7 @@ use crate::crp::{OperationWindow, Placement, Projection};
 use crate::validate::{Validated, op_sort_key};
 use crate::{
     BookingPhase, Direction, ExceptionType, ExtKey, LoadTarget, MaterialConstraintMode,
-    MaterialStatus, NodeKey, PriorityPolicy, ResourceBooking, RunDuration, SchedError,
+    MaterialStatus, NodeKey, PriorityPolicy, ResourceBooking, RunDuration, SchedError, SchedTime,
     ScheduleConfig, SchedulingResult, SchedulingSnapshot, TimeInterval, crp,
 };
 
@@ -85,6 +85,17 @@ pub(crate) fn schedule<'v>(
     Ok((crp::report(view, placements, &baselines)?, sequence))
 }
 
+// One operation with every value of its rank. Lookups in the maps of the view
+// for each comparison take most of the time in a large snapshot.
+struct Candidate<'v> {
+    node: &'v NodeKey,
+    has_work: bool,
+    // The priority, or the seconds of this and all later operations of the order.
+    value: i128,
+    due_at: SchedTime,
+    sort_key: (&'v str, i32, &'v str),
+}
+
 // Assign each operation a unique rank once. Zero work outranks every pick,
 // including when a zero-length chain becomes ready during placement.
 // Transfers come first in graph order and never affect each other's trip.
@@ -93,54 +104,64 @@ fn pick_order<'v>(
     policy: PriorityPolicy,
 ) -> Result<Vec<&'v NodeKey>, SchedError> {
     let mut totals = BTreeMap::new();
-    let mut ranked = Vec::new();
+    let mut ranked = Vec::with_capacity(view.operations.len());
     // Routing edges guarantee reverse line order within each order.
     for node in view.topological_order.iter().rev() {
         let NodeKey::Operation(key) = node else {
             continue;
         };
         let op = view.operations[key];
-        let mut work = 0;
-        if policy == PriorityPolicy::CriticalRatio {
-            let run = crp::unscheduled_run_s(view, key)?;
+        let order = view.orders[&key.order_ref];
+        // Adds the seconds to those of the later operations of the order.
+        let mut left = |seconds: u64| {
             let total = totals.entry(&key.order_ref).or_insert(0_u64);
-            *total = total.saturating_add(op.base_setup_s).saturating_add(run);
-            work = *total;
-        }
+            *total = total.saturating_add(seconds);
+            i128::from(*total)
+        };
+        let value = match policy {
+            PriorityPolicy::DueDate => 0,
+            PriorityPolicy::PriorityDueDate => i128::from(order.priority),
+            PriorityPolicy::CriticalRatio => {
+                let run = crp::unscheduled_run_s(view, key)?;
+                left(op.base_setup_s.saturating_add(run))
+            }
+            PriorityPolicy::SetupAwareDueDate { .. } => {
+                unreachable!("validation rejects setup-aware selection")
+            }
+        };
         let has_work = op.base_setup_s > 0
             || match op.run_duration {
                 RunDuration::FixedSeconds(s) => s > 0,
                 RunDuration::RatePerHour(_) => !op.remaining_qty.is_zero(),
             };
-        ranked.push((node, key, has_work, work));
+        ranked.push(Candidate {
+            node,
+            has_work,
+            value,
+            due_at: order.due_at,
+            sort_key: op_sort_key(view, key),
+        });
     }
-    ranked.sort_unstable_by(|&(_, a, active_a, work_a), &(_, b, active_b, work_b)| {
-        let left = view.orders[&a.order_ref];
-        let right = view.orders[&b.order_ref];
-        active_a
-            .cmp(&active_b)
+    ranked.sort_unstable_by(|a, b| {
+        a.has_work
+            .cmp(&b.has_work)
             .then_with(|| match policy {
-                PriorityPolicy::DueDate => Ordering::Equal,
-                PriorityPolicy::PriorityDueDate => left.priority.cmp(&right.priority),
-                PriorityPolicy::CriticalRatio if !active_a => Ordering::Equal,
+                PriorityPolicy::CriticalRatio if !a.has_work => Ordering::Equal,
                 PriorityPolicy::CriticalRatio => {
                     // Each product of an i64 due time and a u64 work total fits in i128.
-                    (i128::from(left.due_at.0) * i128::from(work_b))
-                        .cmp(&(i128::from(right.due_at.0) * i128::from(work_a)))
+                    (i128::from(a.due_at.0) * b.value).cmp(&(i128::from(b.due_at.0) * a.value))
                 }
-                PriorityPolicy::SetupAwareDueDate { .. } => {
-                    unreachable!("validation rejects setup-aware selection")
-                }
+                _ => a.value.cmp(&b.value),
             })
-            .then_with(|| left.due_at.cmp(&right.due_at))
-            .then_with(|| op_sort_key(view, a).cmp(&op_sort_key(view, b)))
+            .then_with(|| a.due_at.cmp(&b.due_at))
+            .then_with(|| a.sort_key.cmp(&b.sort_key))
     });
     let transfers = view
         .topological_order
         .iter()
         .filter(|key| matches!(key, NodeKey::Transfer(_)));
     Ok(transfers
-        .chain(ranked.into_iter().map(|(node, ..)| node))
+        .chain(ranked.into_iter().map(|row| row.node))
         .collect())
 }
 
