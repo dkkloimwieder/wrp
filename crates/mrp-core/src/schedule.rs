@@ -6,7 +6,8 @@ use chrono::{Days, NaiveDate};
 use rust_decimal::{Decimal, RoundingStrategy};
 
 use crate::{
-    Calendar, CalendarDef, ExtKey, ItemSource, PlanError, PlanningSnapshot, SourceType, error,
+    Calendar, CalendarDef, ExtKey, ItemPlanningPolicy, ItemSource, PlanError, PlanningSnapshot,
+    SourceType, TriggerType, error,
 };
 
 /// Nominal order dates before input delays are propagated.
@@ -174,6 +175,37 @@ impl<'a> CalendarIndex<'a> {
                 .ok_or_else(|| error::invalid_snapshot("lead time estimate", &source.id))?;
         }
         Ok(route)
+    }
+
+    /// Schedules a new lot by its lead time.
+    ///
+    /// A reorder or refill never asks for a release before the earliest one. With
+    /// `keep_day`, a refill that can still arrive on its day keeps its later release.
+    pub(crate) fn lot(
+        &self,
+        source: &ItemSource,
+        policy: &ItemPlanningPolicy,
+        trigger: TriggerType,
+        day: NaiveDate,
+        start_qty: Decimal,
+        keep_day: bool,
+    ) -> Result<Schedule, PlanError> {
+        let route = self.for_quantity(source, start_qty)?;
+        let gr = policy.gr_processing_days;
+        let fence = policy.planning_time_fence_days;
+        if trigger != TriggerType::MrpShortage {
+            let earliest = route.earliest(gr)?;
+            let on_day = keep_day
+                && trigger == TriggerType::SafetyStockRefill
+                && route.backward(day, gr)? >= self.snapshot_date;
+            if day <= earliest.available_date && !on_day {
+                if fence == 0 {
+                    return Ok(earliest);
+                }
+                return route.schedule_release(earliest.required_release_date, gr, fence);
+            }
+        }
+        route.schedule_release(route.backward(day, gr)?, gr, fence)
     }
 
     /// Use the vendor and receiving calendars for a new or existing purchase.

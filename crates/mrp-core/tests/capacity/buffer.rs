@@ -78,10 +78,7 @@ fn buffer_04_forward_uses_no_buffer() {
     assert_eq!(r, plan(&sale(1, 0)).unwrap());
     assert_dates(&r, &[(-3, 0, 2)]);
     assert!(r.planned_orders[0].past_due);
-    assert_eq!(
-        loads(&r),
-        [(1, "weld", day(0), 16 * H), (1, "weld", day(1), 4 * H)]
-    );
+    assert!(loads(&r).is_empty());
 }
 
 #[test]
@@ -187,7 +184,7 @@ fn buffer_snapshot_defaults_to_zero_and_omits_zero() {
 }
 
 #[test]
-fn buffer_source_choice_uses_the_actual_receipt() {
+fn neither_buffer_nor_hours_change_the_source() {
     let mut b = SnapshotBuilder::default();
     let item = b.item("item");
     b.buy(&item, 1);
@@ -204,8 +201,9 @@ fn buffer_source_choice_uses_the_actual_receipt() {
     );
     cap(&mut s).capacity_buffer_days = 1;
     let r = plan(&s).unwrap();
-    assert_eq!(r.planned_orders[0].order_type, OrderType::Work);
-    assert_dates(&r, &[(2, 2, 4)]);
+    assert_eq!(r.planned_orders[0].order_type, OrderType::Purchase);
+    s.sources.remove(0);
+    assert_dates(&plan(&s).unwrap(), &[(2, 2, 4)]);
 }
 
 #[test]
@@ -246,25 +244,21 @@ fn buffer_does_not_follow_a_sale_through_a_transfer() {
 }
 
 #[test]
-fn plan_row_limit_counts_only_the_lots_kept_after_a_buffer_retry() {
+fn plan_row_limit_counts_each_lot_once_with_a_buffer() {
     let mut s = shop(1, 64, 4);
     s.sources[0].max_order_qty = Some(32.into());
-    let expected = plan(&s).unwrap();
-    // The first buffered lot leaves no room for its sibling. Retrying both
-    // without the buffer fits the four days and uses exactly three rows.
     cap(&mut s).capacity_buffer_days = 1;
     s.max_plan_rows = Some(3);
     let result = plan(&s).unwrap();
     assert_eq!(result.requirements.len(), 1);
     assert_eq!(result.planned_orders.len(), 2);
-    assert_eq!(result, expected);
 
     s.max_plan_rows = Some(2);
     assert!(plan(&s).unwrap_err().is_plan_row_limit_exceeded());
 }
 
 #[test]
-fn review_split_retries_the_whole_group_before_delaying_a_lot() {
+fn each_lot_of_a_split_uses_its_own_buffer() {
     let mut s = shop(1, 64, 4);
     s.sources[0].max_order_qty = Some(32.into());
     let zero = plan(&s).unwrap();
@@ -272,9 +266,11 @@ fn review_split_retries_the_whole_group_before_delaying_a_lot() {
     assert!(zero.actions.is_empty());
     cap(&mut s).capacity_buffer_days = 1;
     let r = plan(&s).unwrap();
-    assert_eq!(dates(&r), dates(&zero));
-    assert!(r.actions.is_empty());
-    assert_eq!(loads(&r), loads(&zero));
+    // The first lot keeps one day of buffer. Only one of the four days is left for the
+    // second lot, which would fit without the buffer.
+    assert_dates(&r, &[(1, 1, 4), (1, 1, 7)]);
+    assert_eq!(r.actions.len(), 1);
+    assert_eq!(r.actions[0].action_type, ActionType::CapacityDelay);
     assert_eq!(
         mrp_core::fixture::group_cutoffs(&s).unwrap()[&r.requirements[0].id],
         day(4)
@@ -285,13 +281,12 @@ fn review_split_retries_the_whole_group_before_delaying_a_lot() {
     cap(&mut s).capacity_buffer_days = 2;
     assert_dates(&plan(&s).unwrap(), &[(1, 1, 7), (3, 3, 7)]);
 
-    // A three-day lot cannot fit on either side of the first at two days.
-    // With one day of buffer both lots fit, so do not drop straight to zero.
-    let mut s = shop(1, 96, 9);
+    // Two lots of three days have room for the whole buffer.
+    let mut s = shop(1, 96, 10);
     s.sources[0].max_order_qty = Some(48.into());
     cap(&mut s).capacity_buffer_days = 2;
     let partial = plan(&s).unwrap();
-    assert_dates(&partial, &[(3, 3, 9), (0, 0, 4)]);
+    assert_dates(&partial, &[(3, 3, 10), (0, 0, 7)]);
     assert!(partial.actions.is_empty());
 }
 

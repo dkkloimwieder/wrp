@@ -1,12 +1,11 @@
 //! Convert a make lot to operation seconds and map its bookings to site dates.
 
 use super::{
-    Bookings, CapacityInput, CapacityOperation, Loads, PlannedOrderLoad, RemainingOperation,
+    Bookings, CapacityInput, CapacityOperation, RemainingOperation,
     place::{Direction, Shop, Slice},
 };
 use crate::{
-    ActionMessage, ActionTarget, ActionType, Calendar, ItemPlanningPolicy, PlanError, PlannedOrder,
-    PlanningSnapshot, TriggerType, error,
+    Calendar, ItemPlanningPolicy, PlanError, PlanningSnapshot, TriggerType, error,
     schedule::{self, Schedule},
 };
 use chrono::{Days, NaiveDate};
@@ -24,11 +23,12 @@ pub(crate) struct Production<'a> {
     pub buffer_days: u32,
 }
 
-pub(crate) struct Placement {
-    slices: Vec<Slice>,
-    /// Whether the lot takes its hours away from other lots.
-    reserves: bool,
-    delay: Option<(NaiveDate, String)>,
+/// Result of the search for hours before the need of a lot.
+pub(super) enum Place {
+    /// Dates and hours of the lot. The caller books them.
+    Booked(Schedule, Vec<Slice>),
+    /// The lot does not fit. The operations that found too few free hours are true.
+    Late(Vec<bool>),
 }
 
 impl Production<'_> {
@@ -99,106 +99,80 @@ impl Production<'_> {
         schedule::receipt_by(&self.site, self.day, self.policy.gr_processing_days).map(Some)
     }
 
-    // None asks the caller to retry the entire split with a smaller buffer.
-    pub fn place(
-        &self,
-        start_qty: Decimal,
-        booked: &Bookings,
-        trial: &mut Bookings,
-        fallback: impl FnOnce() -> Result<NaiveDate, PlanError>,
-    ) -> Result<Option<(Schedule, Placement, u32)>, PlanError> {
-        let today = self.snapshot.snapshot_date;
-        let shop = self.shop(booked, trial)?;
+    /// Returns the dates of the lot without other work, and whether it fits before its need.
+    ///
+    /// A lot that does not fit starts on the first allowed day.
+    pub fn alone(&self, start_qty: Decimal) -> Result<(Schedule, bool), PlanError> {
         let steps = self.steps(start_qty)?;
         let mut blocked = vec![false; steps.len()];
-        let deadline = self.deadline()?;
-        let (slices, buffer, backward) =
-            match self.backward(&shop, &steps, deadline, &mut blocked)? {
-                Some((rows, days)) => (rows, days, true),
-                None if self.buffer_days > 0 => return Ok(None),
-                None => (forward(&shop, &steps, &mut blocked)?, 0, false),
-            };
-        let (release_date, receipt_date, available_date) = self.dates(&slices, buffer)?;
-        let required_release_date = if backward { release_date } else { fallback()? };
-        let schedule = Schedule {
-            required_release_date,
+        let none = Bookings::default();
+        let shop = Shop {
+            unloaded: true,
+            ..self.shop(&none, &none)?
+        };
+        let found = self.backward(&shop, &steps, self.deadline()?, &mut blocked)?;
+        let fits = found.is_some();
+        let rows = match found {
+            Some((rows, _)) => rows,
+            None => forward(&shop, &steps, &mut blocked)?,
+        };
+        let (mut release_date, receipt_date, available_date) = self.dates(&rows, 0)?;
+        if !fits && self.trigger != TriggerType::RopTrigger {
+            release_date = shop.first;
+        }
+        let dates = Schedule {
+            required_release_date: release_date,
             release_date,
             receipt_date,
             available_date,
-            past_due: required_release_date < today,
+            past_due: false,
         };
-        let delay = if backward {
-            None
-        } else {
-            self.delay(&shop, &steps, &blocked, available_date)?
-        };
-        self.book_trial(&slices, booked, trial)?;
-        let placement = Placement {
-            slices,
-            reserves: true,
-            delay,
-        };
-        Ok(Some((schedule, placement, buffer)))
+        Ok((dates, fits))
     }
 
-    /// Releases a past due lot at once, without a reservation of hours.
-    ///
-    /// MRP plans a lot before its parts, so it does not know when a past due lot
-    /// gets them. If the lot reserves hours of today, they stay unused, and the
-    /// parts get later hours. Such a lot therefore sees only existing orders and
-    /// its own split. The finite schedule decides who gets the station.
-    ///
-    /// Call this only for the final lots of a split. The choice of the source and
-    /// the receipt cutoffs must still count all hours. The trial must contain the
-    /// lots of the split that keep their hours, see [Self::keep_hours].
-    pub fn release_past_due(
-        &self,
-        start_qty: Decimal,
-        planned: Schedule,
-        booked: &Loads,
-        trial: &mut Bookings,
-    ) -> Result<(Schedule, Placement), PlanError> {
-        let existing = &booked.existing;
-        let shop = self.shop(existing, trial)?;
+    /// Places the lot as late as possible in the free hours before its need.
+    pub(super) fn place(&self, start_qty: Decimal, booked: &Bookings) -> Result<Place, PlanError> {
+        let none = Bookings::default();
+        let shop = self.shop(booked, &none)?;
         let steps = self.steps(start_qty)?;
         let mut blocked = vec![false; steps.len()];
-        let slices = forward(&shop, &steps, &mut blocked)?;
-        let (_, receipt_date, available_date) = self.dates(&slices, 0)?;
-        let schedule = Schedule {
-            // The hours of an open job without parts can fill today again and
-            // again. The parts of this lot must still be due today, not later.
-            release_date: shop.first,
+        let deadline = self.deadline()?;
+        let (rows, buffer) = match self.backward(&shop, &steps, deadline, &mut blocked)? {
+            Some(found) => found,
+            // A reorder lot has no need date and takes the first free hours.
+            None if deadline.is_none() => (forward(&shop, &steps, &mut blocked)?, 0),
+            None => return Ok(Place::Late(blocked)),
+        };
+        let (release_date, receipt_date, available_date) = self.dates(&rows, buffer)?;
+        let dates = Schedule {
+            required_release_date: release_date,
+            release_date,
             receipt_date,
             available_date,
-            ..planned
+            past_due: false,
         };
-        let delay = self.delay(&shop, &steps, &blocked, available_date)?;
-        self.book_trial(&slices, existing, trial)?;
-        let placement = Placement {
-            slices,
-            reserves: false,
-            delay,
-        };
-        Ok((schedule, placement))
+        Ok(Place::Booked(dates, rows))
     }
 
-    /// Books a lot that can still start in time for the past due lots of its split.
-    pub fn keep_hours(
+    /// Returns the expected receipt of a late lot in the free hours from its release on.
+    ///
+    /// The trial holds the other late lots of its group. The lot itself books nothing
+    /// that another group can see.
+    pub fn finish(
         &self,
-        placement: &Placement,
-        booked: &Loads,
-        trial: &mut Bookings,
-    ) -> Result<(), PlanError> {
-        self.book_trial(&placement.slices, &booked.existing, trial)
-    }
-
-    fn book_trial(
-        &self,
-        slices: &[Slice],
+        start_qty: Decimal,
+        release: NaiveDate,
         booked: &Bookings,
         trial: &mut Bookings,
-    ) -> Result<(), PlanError> {
-        for row in slices {
+        blocked: &mut [bool],
+    ) -> Result<(NaiveDate, NaiveDate), PlanError> {
+        let steps = self.steps(start_qty)?;
+        let shop = Shop {
+            first: release,
+            ..self.shop(booked, trial)?
+        };
+        let rows = forward(&shop, &steps, blocked)?;
+        for row in &rows {
             trial.book(
                 self.input,
                 &self.route[row.index].work_center_id,
@@ -208,34 +182,29 @@ impl Production<'_> {
                 false,
             )?;
         }
-        Ok(())
+        let (_, receipt, available) = self.dates(&rows, 0)?;
+        Ok((receipt, available))
     }
 
-    // Date without other work and the reason, if other work delays a late lot.
-    fn delay(
+    /// Returns the date of a new lot in the hours that existing orders leave.
+    pub fn available_beside(
         &self,
-        shop: &Shop<'_>,
-        steps: &[RemainingOperation],
-        blocked: &[bool],
-        available_date: NaiveDate,
-    ) -> Result<Option<(NaiveDate, String)>, PlanError> {
-        let deadline = self.deadline()?;
-        if deadline.is_none() || !blocked.contains(&true) {
-            return Ok(None);
+        start_qty: Decimal,
+        existing: &Bookings,
+    ) -> Result<NaiveDate, PlanError> {
+        match self.place(start_qty, existing)? {
+            Place::Booked(dates, _) => Ok(dates.available_date),
+            Place::Late(mut blocked) => {
+                let release = self.first_release()?;
+                let mut trial = Bookings::default();
+                let dates = self.finish(start_qty, release, existing, &mut trial, &mut blocked)?;
+                Ok(dates.1)
+            }
         }
-        let solo = Shop {
-            unloaded: true,
-            ..*shop
-        };
-        let mut ignored = vec![false; steps.len()];
-        let rows = match self.backward(&solo, steps, deadline, &mut ignored)? {
-            Some((rows, _)) => rows,
-            None => forward(&solo, steps, &mut ignored)?,
-        };
-        let (_, _, alone) = self.dates(&rows, 0)?;
-        if available_date <= alone {
-            return Ok(None);
-        }
+    }
+
+    /// Names the work centers whose other work delays a late lot.
+    pub fn delay_reason(&self, blocked: &[bool]) -> String {
         let mut names = Vec::new();
         for (op, short) in self.route.iter().zip(blocked) {
             let name = self.input.work_centers[&op.work_center_id].number.as_str();
@@ -243,8 +212,7 @@ impl Production<'_> {
                 names.push(name);
             }
         }
-        let reason = format!("Insufficient capacity at {}.", names.join(", "));
-        Ok(Some((alone, reason)))
+        format!("Insufficient capacity at {}.", names.join(", "))
     }
 
     fn backward(
@@ -291,53 +259,4 @@ fn forward(
 ) -> Result<Vec<Slice>, PlanError> {
     shop.walk(steps, Direction::Forward, shop.first, blocked, false)?
         .ok_or_else(|| error::internal_invariant("forward search returns a schedule or an error"))
-}
-
-impl Placement {
-    pub fn commit(
-        self,
-        input: &CapacityInput,
-        order: &PlannedOrder,
-        need: NaiveDate,
-        booked: &mut Loads,
-        loads: &mut Vec<PlannedOrderLoad>,
-    ) -> Result<Option<ActionMessage>, PlanError> {
-        let revision = order
-            .bom_revision_id
-            .as_ref()
-            .ok_or_else(|| error::internal_invariant("placed lot has a rated revision"))?;
-        for row in self.slices {
-            let op = &input.routes[revision][row.index];
-            if self.reserves {
-                booked.all.book(
-                    input,
-                    &op.work_center_id,
-                    row.date,
-                    row.seconds,
-                    None,
-                    false,
-                )?;
-            }
-            loads.push(PlannedOrderLoad {
-                planned_order_id: order.id,
-                bom_operation_id: op.bom_operation_id.clone(),
-                work_center_id: op.work_center_id.clone(),
-                load_date: row.date,
-                load_s: row.seconds,
-            });
-        }
-        Ok(self
-            .delay
-            .filter(|_| order.available_date > need)
-            .map(|(alone, reason)| ActionMessage {
-                node: order.node.clone(),
-                target: ActionTarget::PlannedOrder(order.id),
-                action_type: ActionType::CapacityDelay,
-                scheduled_date: Some(order.available_date),
-                suggested_date: Some(alone),
-                scheduled_qty: Some(order.quantity),
-                suggested_qty: None,
-                reason,
-            }))
-    }
 }

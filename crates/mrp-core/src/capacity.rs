@@ -9,11 +9,23 @@ use serde::{Deserialize, Serialize};
 use crate::{ExtKey, PlanError, error, qty};
 
 mod bookings;
+pub(crate) mod by_date;
 mod closures;
 mod place;
 mod production;
-pub(crate) use bookings::{Bookings, Loads};
-pub(crate) use production::{Placement, Production};
+pub(crate) use bookings::Bookings;
+pub(crate) use production::Production;
+
+/// Returns the operations of a make source that takes hours, or none.
+pub(crate) fn rated_route<'a>(
+    snapshot: &'a crate::PlanningSnapshot,
+    source: &crate::ItemSource,
+) -> Option<(&'a CapacityInput, &'a [CapacityOperation])> {
+    let input = snapshot.capacity.as_ref()?;
+    let route = input.routes.get(source.bom_revision_id.as_ref()?)?;
+    let rated = source.source_type == crate::SourceType::Make && !route.is_empty();
+    rated.then_some((input, route))
+}
 
 fn no_buffer(days: &u32) -> bool {
     *days == 0
@@ -40,8 +52,6 @@ pub struct CapacityInput {
     /// These seconds can only delay the expected finish of a late lot. They take no
     /// place from another lot. Only [Self::add_released_order] fills them, for the
     /// simulation. A snapshot of the database books such seconds today.
-    ///
-    /// Not final: the planner checks these seconds, but does not use them yet.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub past_open_s: BTreeMap<ExtKey, i64>,
 }

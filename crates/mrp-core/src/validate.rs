@@ -736,7 +736,27 @@ fn validate_occurrences(
             needs.insert(id, (&row.node, row.quantity));
         }
     }
-    validate_allocations(snapshot, &mut supplies, &mut needs)
+    validate_allocations(snapshot, &mut supplies, &mut needs)?;
+    validate_history(snapshot)
+}
+
+fn validate_history(snapshot: &PlanningSnapshot) -> Result<(), PlanError> {
+    let Some(history) = &snapshot.history else {
+        return Ok(());
+    };
+    let orders = unique(history.orders.iter().map(|row| (&row.supply, row)), |key| {
+        error::duplicate_key("past order", &ExtKey(format!("{key:?}")))
+    })?;
+    for (key, order) in orders {
+        nonnegative("early_units", order.early_units)?;
+        for part in &order.early_parts {
+            positive("early part quantity", part.quantity)?;
+        }
+        if order.origin.number == 0 {
+            return Err(error::invalid_snapshot("lot number in the group", key));
+        }
+    }
+    Ok(())
 }
 
 fn validate_allocations(

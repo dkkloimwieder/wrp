@@ -129,8 +129,7 @@ pub enum ActionType {
 /// Complete business result of one planning run.
 ///
 /// [Planning](crate::plan) visits parents before components and transfer origins,
-/// choosing the smallest ready [node](crate::NodeKey) at each step. With capacity
-/// enabled, the earliest open need takes precedence over the node key. Within
+/// choosing the smallest ready [node](crate::NodeKey) at each step. Within
 /// each node the planner visits pools by ascending pool ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanningResult {
@@ -214,6 +213,16 @@ pub struct PlannedOrder {
     pub past_due: bool,
     /// Replenishment trigger.
     pub trigger_type: TriggerType,
+}
+
+impl PlannedOrder {
+    pub(crate) fn set_schedule(&mut self, dates: crate::schedule::Schedule) {
+        self.required_release_date = dates.required_release_date;
+        self.release_date = dates.release_date;
+        self.receipt_date = dates.receipt_date;
+        self.available_date = dates.available_date;
+        self.past_due = dates.past_due;
+    }
 }
 
 impl Serialize for PlannedOrder {

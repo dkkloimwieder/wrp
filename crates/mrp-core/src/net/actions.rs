@@ -3,7 +3,8 @@
 use super::{UnassignedReceipt, is_overdue, physical_date, state::PoolState};
 use crate::{
     ActionMessage, ActionTarget, ActionType, ItemPlanningPolicy, PlanError, PlannedOrder,
-    PlanningSnapshot, Requirement, SupplyOccurrence, SupplyRef, SupplyType, error,
+    PlannedOrderView, PlanningSnapshot, Requirement, SupplyOccurrence, SupplyRef, SupplyType,
+    error,
 };
 
 /// Emit shortages, overdue releases and lot expiries. Leave receipt advice to propagation.
@@ -35,23 +36,12 @@ pub(super) fn run<'a>(
             });
         }
     }
-    if !policy.phantom {
+    // With capacity, the lots get their dates after all items are netted.
+    if snapshot.capacity.is_none() {
         for order in orders.iter().filter(|order| order.past_due) {
-            actions.push(ActionMessage {
-                node: order.node.clone(),
-                target: ActionTarget::PlannedOrder(order.id),
-                action_type: ActionType::PastDueRelease,
-                scheduled_date: Some(order.required_release_date),
-                suggested_date: Some(order.release_date),
-                scheduled_qty: Some(order.quantity),
-                suggested_qty: None,
-                reason: format!(
-                    "The required release date for item {item} precedes the planning date."
-                ),
-            });
+            actions.push(past_due_message(&order.into()));
         }
     }
-    actions.extend_from_slice(&pool.delays);
     // Propagation inserts this pool's receipt advice before its expiry messages.
     let after_actions = actions.len();
     for (key, balance) in &pool.supplies {
@@ -101,6 +91,23 @@ pub(super) fn run<'a>(
             overdue,
             after_actions,
         });
+    }
+}
+
+/// Reports a lot whose required release date is before Day 0.
+pub(crate) fn past_due_message(order: &PlannedOrderView<'_>) -> ActionMessage {
+    ActionMessage {
+        node: order.node.clone(),
+        target: ActionTarget::PlannedOrder(order.id),
+        action_type: ActionType::PastDueRelease,
+        scheduled_date: Some(order.required_release_date),
+        suggested_date: Some(order.release_date),
+        scheduled_qty: Some(order.quantity),
+        suggested_qty: None,
+        reason: format!(
+            "The required release date for item {} precedes the planning date.",
+            order.node.item_id.0
+        ),
     }
 }
 

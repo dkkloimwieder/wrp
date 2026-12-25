@@ -410,8 +410,6 @@ pub struct SupplyOccurrence {
     ///
     /// Set it only if it is before the expected receipt. The order then still covers
     /// the need for which somebody placed it, and MRP plans no second order.
-    ///
-    /// Not final: the planner does not read this date yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wanted_date: Option<NaiveDate>,
     /// Revised receipt estimate, if supplied for an overdue order.

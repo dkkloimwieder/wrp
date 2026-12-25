@@ -104,14 +104,17 @@ fn plan_stages(
     let (calendars, graph) = validate::prepare(snapshot)?;
     finished("prepare");
     // Steps 3–4 group by pool and net each node in graph order.
-    let (mut result, inputs) = net::run(snapshot, &graph, &calendars)?;
+    let (mut result, mut inputs) = net::run(snapshot, &graph, &calendars)?;
     finished("net");
     drop(graph);
+    // With capacity, each lot now gets its hours and its real dates.
+    capacity::by_date::run(snapshot, &calendars, &mut inputs, &mut result)?;
+    finished("hours");
+    if snapshot.history.is_some() {
+        result.lot_origins = Some(history::lot_origins(&inputs.lots));
+    }
     // Steps 5–6 propagate delays, reconcile coverage and check conservation.
     propagate::run(snapshot, &calendars, inputs, &mut result)?;
     finished("propagate");
-    if snapshot.history.is_some() {
-        result.lot_origins = Some(history::lot_origins(snapshot, &result.planned_orders));
-    }
     Ok(result)
 }

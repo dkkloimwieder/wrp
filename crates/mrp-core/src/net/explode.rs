@@ -4,13 +4,13 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use super::{
-    Catalog, Lineage, PlanRows, PlanState, lineage,
+    Catalog, Lineage, PlanRows, PlanState, lineage, places,
     soft::Routes,
-    state::{DemandRank, Details, PendingDemand, PendingNodes, PoolState, Priority},
+    state::{Details, PendingDemand, PendingNodes, PoolState, Priority},
 };
 use crate::{
     DemandRef, EnabledSupply, ItemSource, NodeKey, OrderType, PlanError, PlannedOrder,
-    PlannedOrderId, PoolNodeKey, Requirement, TriggerType, error, graph::Dependencies, qty,
+    PlannedOrderId, PoolNodeKey, Requirement, error, graph::Dependencies, qty,
 };
 
 /// Expand only orders created by this pool, once per lot regardless of peg count.
@@ -22,12 +22,7 @@ pub(super) fn run<'a>(
     routes: &Routes<'_>,
 ) -> Result<(), PlanError> {
     for order in &plan.result.planned_orders {
-        // A POQ split can leave an entire lot for the floor without a peg.
-        let priority = match pool.planned_order_priority.get(&order.id) {
-            Some(&priority) => priority,
-            None if order.trigger_type == TriggerType::RopTrigger => (0, DemandRank::Regular),
-            None => (0, DemandRank::SafetyStockRefill),
-        };
+        let priority = places::priority(pool, order);
         match order.order_type {
             OrderType::Purchase => {}
             OrderType::Work => {
@@ -117,6 +112,7 @@ pub(super) fn components<'a>(
                         line: Some(line.bom_operation_line_id.clone()),
                         phantom_parent: None,
                         basis: Some(basis),
+                        part: None,
                     })
                 });
                 (Lineage::planned(id, Some(line)), details)
@@ -130,6 +126,7 @@ pub(super) fn components<'a>(
                     line: Some(line.bom_operation_line_id.clone()),
                     phantom_parent: Some(row.id),
                     basis: Some(basis),
+                    part: None,
                 })),
             ),
         };

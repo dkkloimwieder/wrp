@@ -24,7 +24,10 @@ pub(super) fn expand<'a, 's>(
             catalog,
             source(row.need_date)?,
             ComponentParent {
-                origin: explode::Parent::Phantom(row, &plan.requirement_keys[row.id.slot()].path()),
+                origin: explode::Parent::Phantom(
+                    row,
+                    &plan.keys[row.id.slot() - plan.completed.len()].path(),
+                ),
                 node: &row.node,
                 basis: pool.phantom_basis[&row.id],
                 need_date: row.need_date,

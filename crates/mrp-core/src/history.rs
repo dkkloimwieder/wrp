@@ -15,10 +15,7 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    DemandRef, LotSizingRule, PlanningSnapshot, PoolNodeKey, SupplyRef, TriggerType,
-    compact::Order, pages::Pages,
-};
+use crate::{DemandRef, PoolNodeKey, SupplyRef, TriggerType, net::LotPlan};
 
 /// Values of a planned lot that a later plan needs after the lot becomes real.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,8 +67,6 @@ pub struct LotGroupId(
 /// [CompactPlanningResult::lot_origin](crate::CompactPlanningResult::lot_origin).
 ///
 /// The caller removes each value when it ends. The fields say when this is.
-///
-/// Not final: the planner does not read the rows yet.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanHistory {
     /// Orders that came from a planned lot, one row for each order.
@@ -156,47 +151,27 @@ pub struct EarlyPart {
     pub quantity: Decimal,
 }
 
-// Simple values until the planner records the real ones: the group is the nominal
-// availability of the lot, and the dates already contain the hours of other work.
-pub(crate) fn lot_origins(
-    snapshot: &PlanningSnapshot,
-    orders: &Pages<Order<'_>>,
-) -> Vec<(LotOrigin, LotGroupId)> {
-    let periods: BTreeMap<_, _> = snapshot
-        .policies
-        .iter()
-        .map(|p| {
-            let period = p.lot_sizing_rule == LotSizingRule::Poq;
-            ((&p.item_id, &p.site_location_id), period)
-        })
-        .collect();
-    let mut groups = BTreeMap::<(&PoolNodeKey, LotGroup), (LotGroupId, u32)>::new();
-    let mut last = 0;
-    orders
-        .iter()
-        .map(|order| {
-            let node: &PoolNodeKey = &order.node;
-            let period = periods[&(&node.item_id, &node.site_location_id)];
-            let first_day = order.available_date;
+// Groups get their numbers in the order of their first lots.
+pub(crate) fn lot_origins(lots: &[LotPlan]) -> Vec<(LotOrigin, LotGroupId)> {
+    let mut groups = BTreeMap::<(&PoolNodeKey, LotGroup), LotGroupId>::new();
+    lots.iter()
+        .map(|lot| {
             let group = LotGroup {
-                first_day,
-                end: first_day.succ_opt().filter(|_| !period),
-                trigger_type: order.trigger_type(),
+                first_day: lot.place.first_day,
+                end: lot.end,
+                trigger_type: lot.place.trigger_type,
             };
-            let (id, number) = groups.entry((node, group)).or_insert_with(|| {
-                last += 1;
-                (LotGroupId(last), 0)
-            });
-            *number += 1;
+            let next = u64::try_from(groups.len()).map_or(u64::MAX, |n| n + 1);
+            let id = *groups.entry((&lot.node, group)).or_insert(LotGroupId(next));
             let origin = LotOrigin {
-                plan_date: order.available_date,
-                plan_release: order.release_date,
+                plan_date: lot.place.plan_date,
+                plan_release: lot.plan_release,
                 group,
-                number: *number,
-                priority: 0,
-                refill_rank: order.trigger_type() == TriggerType::SafetyStockRefill,
+                number: lot.place.number,
+                priority: lot.priority,
+                refill_rank: lot.refill_rank,
             };
-            (origin, *id)
+            (origin, id)
         })
         .collect()
 }

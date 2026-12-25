@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use mrp_core::fixture::{SnapshotBuilder, day};
 use mrp_core::{
     EarlyPart, ExtKey, LotSizingRule, OpenPart, PastGroup, PastOrder, PlanError, PlanHistory,
-    PlannedOrderId, PlanningSnapshot, TriggerType, plan_compact,
+    PlannedOrderId, PlanningSnapshot, SupplyRef, SupplyType, TriggerType, plan_compact,
 };
 use rust_decimal::Decimal;
 
@@ -113,6 +113,58 @@ fn only_a_period_group_has_no_end() -> Result<(), PlanError> {
             .expect("the snapshot has a history");
         assert_eq!(origin.group.end.is_none(), lot.node.item_id.0 == "motor");
     }
+    Ok(())
+}
+
+#[test]
+fn a_wrong_history_is_an_error() -> Result<(), PlanError> {
+    let mut s = purchases();
+    s.history = Some(PlanHistory::default());
+    let result = plan_compact(&s)?;
+    let first = PlannedOrderId(1);
+    let origin = result
+        .lot_origin(first)
+        .expect("the snapshot has a history")
+        .clone();
+    let order = PastOrder {
+        supply: SupplyRef::External {
+            supply_type: SupplyType::PurchaseOrderLine,
+            id: ExtKey("closed".into()),
+        },
+        node: result.planned_order_at(0).node.clone(),
+        release_date: origin.plan_release,
+        origin,
+        open_parts: Vec::new(),
+        early_units: Decimal::ONE,
+        early_parts: Vec::new(),
+    };
+    drop(result);
+    let part = EarlyPart {
+        node: order.node.clone(),
+        line_path: Vec::new(),
+        quantity: Decimal::ZERO,
+    };
+    let mut wrong = vec![
+        vec![order.clone(); 2],
+        vec![order.clone()],
+        vec![order.clone()],
+    ];
+    wrong[1][0].early_units = Decimal::NEGATIVE_ONE;
+    wrong[2][0].early_parts.push(part);
+    wrong.push(vec![order.clone()]);
+    wrong[3][0].origin.number = 0;
+    for orders in wrong {
+        s.history = Some(PlanHistory {
+            orders,
+            ..PlanHistory::default()
+        });
+        assert!(plan_compact(&s).is_err(), "{:?}", s.history);
+    }
+    s.history = Some(PlanHistory {
+        orders: vec![order],
+        ..PlanHistory::default()
+    });
+    plan_compact(&s)?;
     Ok(())
 }
 

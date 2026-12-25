@@ -6,7 +6,12 @@ use mrp_core::{PlanningSnapshot, SupplyType, plan};
 
 #[path = "by_date/plant.rs"]
 mod plant;
+#[path = "by_date/rules.rs"]
+mod rules;
+#[path = "by_date/world.rs"]
+mod world;
 use plant::{Features, Random, plant};
+use world::{Case, Mode, Outcome};
 
 /// Adds purchases and jobs with their parts. No order is late.
 fn with_orders(seed: u64, mut s: PlanningSnapshot) -> PlanningSnapshot {
@@ -89,4 +94,153 @@ fn plans_without_capacity_and_late_orders_keep_their_digest() {
         }
     }
     assert_eq!((lots, digest), expected);
+}
+
+const DAILY: Case = Case {
+    mode: Mode::Early,
+    replan: 1,
+    release: 7,
+    horizon: None,
+    capacity: true,
+    days: 40,
+};
+
+fn number(name: &str) -> Option<u64> {
+    std::env::var(name).ok()?.parse().ok()
+}
+
+/// Follows the plants with these features and prints one row of the table.
+fn follow(features: &str, case: Case, plants: u64) -> Outcome {
+    let first = number("BY_DATE_FIRST").unwrap_or(0);
+    let plants = number("BY_DATE_PLANTS").unwrap_or(plants);
+    let verbose = std::env::var("BY_DATE_VERBOSE").is_ok();
+    let mut total = Outcome::default();
+    let mut touched = 0;
+    for seed in first..first + plants {
+        let base = plant(seed, Features(features));
+        let out = world::run(seed, &base, case, verbose);
+        touched += u64::from(out.changed > 0);
+        if verbose && let Some(first) = &out.first {
+            eprintln!("{first}");
+        }
+        total.changed += out.changed;
+        total.compared += out.compared;
+        total.on_time += out.on_time;
+        total.sales += out.sales;
+        total.late_days += out.late_days;
+        total.late_lots += out.late_lots;
+        total.lots += out.lots;
+        total.first = total.first.or(out.first);
+    }
+    eprintln!(
+        "| {features} | {:?} {} {} {:?} {} | {touched} of {plants} | {} of {} | {} of {}, {} days | {} of {} |",
+        case.mode,
+        case.replan,
+        case.release,
+        case.horizon,
+        case.capacity,
+        total.changed,
+        total.compared,
+        total.on_time,
+        total.sales,
+        total.late_days,
+        total.late_lots,
+        total.lots
+    );
+    total
+}
+
+fn assert_same(features: &str, case: Case, plants: u64) {
+    let out = follow(features, case, plants);
+    assert_eq!(out.changed, 0, "{}", out.first.unwrap_or_default());
+}
+
+#[test]
+fn work_ahead_of_the_plan_changes_no_other_lot() {
+    assert_same("pslt", DAILY, 6);
+}
+
+#[test]
+fn all_features_together_change_no_other_lot() {
+    assert_same("psltvLbfy", DAILY, 6);
+}
+
+#[test]
+fn an_empty_history_does_not_change_the_first_plan() {
+    for seed in 0..10 {
+        let mut s = with_orders(seed, plant(seed, Features("psltvLbfykr")));
+        let without = plan(&s).unwrap();
+        s.history = Some(mrp_core::PlanHistory::default());
+        assert_eq!(plan(&s).unwrap(), without, "seed {seed}");
+    }
+}
+
+/// Prints the table of all features and ways to work.
+///
+/// BY_DATE_PLANTS=300 cargo test -p mrp-core --release --test by_date table -- --ignored --nocapture
+#[test]
+#[ignore = "follows many plants for the report"]
+fn table() {
+    let work = |mode| Case { mode, ..DAILY };
+    let weekly = |mode| Case {
+        replan: 7,
+        ..work(mode)
+    };
+    let all = "psltvLbfy";
+    let cases = [
+        ("pslt", work(Mode::Plan)),
+        ("pslt", work(Mode::Early)),
+        ("pslt", work(Mode::Late)),
+        ("pslt", work(Mode::Scrap)),
+        ("psltvL", work(Mode::Plan)),
+        ("psltvL", work(Mode::Early)),
+        ("psltvLy", work(Mode::Early)),
+        ("psltvLbf", work(Mode::Early)),
+        ("psltk", work(Mode::Early)),
+        (all, work(Mode::Plan)),
+        (all, work(Mode::Early)),
+        (all, work(Mode::Late)),
+        ("pslt", weekly(Mode::Plan)),
+        ("pslt", weekly(Mode::Early)),
+        (all, weekly(Mode::Plan)),
+        (all, weekly(Mode::Early)),
+        ("psltz", work(Mode::Early)),
+        ("psltvLbfykz", work(Mode::Early)),
+        ("psltr", work(Mode::Early)),
+        (
+            "pslt",
+            Case {
+                horizon: Some(45),
+                ..work(Mode::Early)
+            },
+        ),
+        (
+            "pslt",
+            Case {
+                capacity: false,
+                ..work(Mode::Early)
+            },
+        ),
+    ];
+    eprintln!(
+        "| Plants | Work, days between plans, release, horizon, capacity | Changed plants | Changed lots | Sales on time | Late lots |"
+    );
+    for (features, case) in cases {
+        let out = follow(features, case, 20);
+        if let Some(first) = out.first {
+            eprintln!("{first}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "shows one plant"]
+fn one() {
+    let features = std::env::var("BY_DATE_FEATURES").unwrap_or_default();
+    let case = Case {
+        capacity: std::env::var("BY_DATE_CAPACITY_OFF").is_err(),
+        horizon: number("BY_DATE_HORIZON").map(|days| i32::try_from(days).unwrap()),
+        ..DAILY
+    };
+    follow(&features, case, 1);
 }

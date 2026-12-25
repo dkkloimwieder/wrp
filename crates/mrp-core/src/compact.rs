@@ -120,10 +120,6 @@ impl CompactPlanningResult<'_> {
     /// does not need the memory. With a history, also an empty one, each lot has values.
     /// [PlanningResult] does not contain them.
     ///
-    /// Not final: the dates still contain the hours of other work. The group is
-    /// the nominal available date, so two groups can look like one, and one group
-    /// can look like several. Priority and refill rank do not follow the parents.
-    ///
     /// # Panics
     /// Panics if the snapshot has a history and the run has no such lot.
     pub fn lot_origin(&self, id: PlannedOrderId) -> Option<&LotOrigin> {
@@ -135,8 +131,6 @@ impl CompactPlanningResult<'_> {
     /// Lots with the same number belong together. Do not use the split index for this.
     /// `None` only if the snapshot has no history. Otherwise each lot has a group,
     /// also if it is the only lot in it.
-    ///
-    /// Not final: see [Self::lot_origin].
     ///
     /// # Panics
     /// Panics if the snapshot has a history and the run has no such lot.

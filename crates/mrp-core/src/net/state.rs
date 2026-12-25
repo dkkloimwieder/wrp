@@ -6,10 +6,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
+use super::{
+    early,
+    places::{LotPlan, Place},
+};
 use crate::{
-    DemandOccurrence, DemandRef, EnabledSupply, ExtKey, HardAllocation, NodeKey, PlanError,
-    PlannedOrderId, PlanningSnapshot, PoolNodeKey, ReqId, SupplyOccurrence, SupplyRef, SupplyType,
-    error,
+    DemandOccurrence, DemandRef, EnabledSupply, ExtKey, HardAllocation, NodeKey, PastOrder,
+    PlanError, PlannedOrderId, PlanningSnapshot, PoolNodeKey, ReqId, SupplyOccurrence, SupplyRef,
+    SupplyType, TriggerType, error,
     graph::SourcingGraph,
     qty,
     schedule::{CalendarIndex, add_gr_days},
@@ -36,12 +40,12 @@ pub(super) struct PendingDemand<'a> {
     pub(super) priority: Priority,
     pub(super) quantity: Decimal,
     pub(super) key: super::Lineage<'a>,
-    pub(super) details: Option<Box<Details>>,
+    pub(super) details: Option<Box<Details<'a>>>,
 }
 
 /// Snapshot references and phantom paths cannot be inferred from an order.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Details {
+pub(super) struct Details<'a> {
     pub(super) demand: DemandRef,
     pub(super) fulfilled_qty: Decimal,
     pub(super) enables_supply: Option<EnabledSupply>,
@@ -49,7 +53,30 @@ pub(super) struct Details {
     pub(super) phantom_parent: Option<ReqId>,
     // Keep the unrounded quantity through every phantom level.
     pub(super) basis: Option<qty::RequirementBasis>,
+    /// Set for the parts of real orders with a history.
+    pub(super) part: Option<RealPart<'a>>,
 }
+
+/// Part of a real order that takes the place of its planned lot.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct RealPart<'a> {
+    /// None for units that are missing in the stock. No order needs them.
+    pub(super) order: Option<&'a PastOrder>,
+    /// BOM lines from the order to the part, see [super::lineage::part_path].
+    pub(super) path: String,
+    pub(super) row: RealRow,
+}
+
+/// Real date of a need that netting sees on another date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RealRow {
+    pub(super) need_date: NaiveDate,
+    /// The order already took the units, so the output has no such need.
+    pub(super) early: bool,
+}
+
+/// Position of a parent among the parents of equal needs.
+type ParentKey<'k> = (&'k PoolNodeKey, TriggerType, NaiveDate, u32);
 
 impl From<DemandOccurrence> for PendingDemand<'_> {
     fn from(row: DemandOccurrence) -> Self {
@@ -65,16 +92,61 @@ impl From<DemandOccurrence> for PendingDemand<'_> {
                 line: row.bom_operation_line_id,
                 phantom_parent: None,
                 basis: None,
+                part: None,
             })),
         }
     }
 }
 
 impl PendingDemand<'_> {
-    pub(super) fn snapshot(&self) -> Option<&Details> {
+    pub(super) fn snapshot(&self) -> Option<&Details<'_>> {
         self.details
             .as_deref()
             .filter(|d| super::is_snapshot_requirement(&d.demand, d.phantom_parent))
+    }
+
+    // The planned lot of a parent and its real order give the same key.
+    fn parent<'k>(&'k self, lots: &'k [LotPlan]) -> Option<ParentKey<'k>> {
+        let details = self.details.as_deref();
+        if let Some(part) = details.and_then(|d| d.part.as_ref()) {
+            let order = part.order?;
+            let origin = &order.origin;
+            let trigger = origin.group.trigger_type;
+            return Some((&order.node, trigger, origin.plan_date, origin.number));
+        }
+        let id = match (&self.key, details) {
+            (super::Lineage::Planned(id, _), _) => PlannedOrderId(id.get()),
+            (_, Some(d)) => match d.enables_supply {
+                Some(EnabledSupply::PlannedOrder(id)) => id,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let lot = &lots[id.slot()];
+        let place = &lot.place;
+        Some((&lot.node, place.trigger_type, place.plan_date, place.number))
+    }
+
+    fn part_path(&self) -> Cow<'_, str> {
+        let part = self.details.as_deref().and_then(|d| d.part.as_ref());
+        part.map_or_else(|| self.key.below_order(), |part| part.path.as_str().into())
+    }
+
+    // Parents of one priority and date sort by their lots and not by their IDs. The
+    // IDs change after a release.
+    fn compare_parents(&self, other: &Self, lots: &[LotPlan]) -> std::cmp::Ordering {
+        // Texts of other needs keep their place before or after all orders.
+        const ORDERS: &str = "order:";
+        match (self.parent(lots), other.parent(lots)) {
+            (Some(a), Some(b)) => a
+                .cmp(&b)
+                .then_with(|| self.part_path().cmp(&other.part_path())),
+            (Some(_), None) => ORDERS.cmp(&other.key.path()).then(std::cmp::Ordering::Less),
+            (None, Some(_)) => (*self.key.path())
+                .cmp(ORDERS)
+                .then(std::cmp::Ordering::Greater),
+            (None, None) => self.key.compare(&other.key),
+        }
     }
 
     fn ties(&self) -> (Cow<'_, DemandRef>, Option<&ExtKey>, Option<ReqId>) {
@@ -89,8 +161,6 @@ impl PendingDemand<'_> {
 /// One balance per supply, shared by hard matching and the soft supply queue.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct PoolState<'a> {
-    pub(super) demands_ready: bool,
-    pub(super) delays: Vec<crate::ActionMessage>,
     pub(super) demands: Vec<PendingDemand<'a>>,
     /// Unassigned quantities in requirement order, independent of dated coverage.
     pub(super) open_qty: BTreeMap<ReqId, Decimal>,
@@ -115,6 +185,26 @@ pub(super) struct PoolState<'a> {
     pub(super) refill_receipt_date: Option<NaiveDate>,
     /// Verified receipts after the calculation horizon.
     pub(super) beyond_horizon: VecDeque<SupplyRef>,
+    /// Supplies that a second assignment gave back after they left their queue.
+    pub(super) returned: Vec<SupplyRef>,
+    /// Groups for shortages with a real order, by first day.
+    pub(super) groups: Vec<RealGroup>,
+    /// Highest number of a lot in each group.
+    pub(super) numbers: BTreeMap<(NaiveDate, TriggerType), u32>,
+    /// Needs of real orders with their real dates.
+    pub(super) real_rows: BTreeMap<ReqId, RealRow>,
+    /// Free stock before the units of early goods moved to their plan dates.
+    pub(super) early_stock: Option<Decimal>,
+}
+
+/// Group of lots that an earlier plan formed and that has a real order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct RealGroup {
+    pub(super) first_day: NaiveDate,
+    /// Day after the last need. No limit for period order quantity.
+    pub(super) end: Option<NaiveDate>,
+    /// First day whose needs do not belong to the orders of the group.
+    pub(super) served_until: NaiveDate,
 }
 
 /// Nominal timing and unassigned quantity before dependency propagation.
@@ -136,6 +226,10 @@ pub(super) struct SupplyBalance<'a> {
     pub(super) last_usable_date: Option<NaiveDate>,
     /// True for blocked inventory and receipts whose date cannot be used.
     pub(super) uncertain: bool,
+    /// Group of a new lot or of a real order with a history.
+    pub(super) place: Option<Place>,
+    /// Units that are already in stock, but only count from their plan date on.
+    pub(super) early: bool,
 }
 
 // Within a netting date, expiring stock precedes the aggregate and existing
@@ -148,6 +242,13 @@ enum QueueOrder {
 }
 
 impl SupplyBalance<'_> {
+    /// Whether this is a safety stock refill of this day or a later one.
+    pub(super) fn is_refill(&self, day: NaiveDate) -> bool {
+        self.place.is_some_and(|place| {
+            place.trigger_type == TriggerType::SafetyStockRefill && place.first_day >= day
+        })
+    }
+
     /// Returns the nominal date on which the units are usable.
     pub(super) fn expected_date(&self) -> Option<NaiveDate> {
         self.later_date.or(self.netting_date)
@@ -172,19 +273,16 @@ impl<'a> PoolState<'a> {
     pub(super) fn lookahead(
         &self,
         with_capacity: bool,
-    ) -> impl Iterator<Item = &SupplyBalance<'a>> + Clone {
-        let mut ordinary = self.queue.iter().map(|key| &self.supplies[key]).peekable();
-        let mut distant = self
-            .beyond_horizon
-            .iter()
-            .map(|key| &self.supplies[key])
-            .peekable();
+    ) -> impl Iterator<Item = (&SupplyRef, &SupplyBalance<'a>)> + Clone {
+        let balance = |key| (key, &self.supplies[key]);
+        let mut ordinary = self.queue.iter().map(balance).peekable();
+        let mut distant = self.beyond_horizon.iter().map(balance).peekable();
         std::iter::from_fn(move || {
             if with_capacity
-                && let Some(next) = distant.peek()
+                && let Some((_, next)) = distant.peek()
                 && ordinary
                     .peek()
-                    .is_none_or(|s| next.netting_date < s.netting_date)
+                    .is_none_or(|(_, s)| next.netting_date < s.netting_date)
             {
                 distant.next()
             } else {
@@ -212,13 +310,60 @@ impl<'a> PoolState<'a> {
             })
     }
 
-    pub(super) fn sort_demands(&mut self) {
+    /// Sorts the needs by date. The lots are there only with capacity.
+    pub(super) fn sort_demands(&mut self, lots: Option<&[LotPlan]>) {
         self.demands.sort_unstable_by(|a, b| {
             (a.need_date, a.priority)
                 .cmp(&(b.need_date, b.priority))
-                .then_with(|| a.key.compare(&b.key))
+                .then_with(|| match lots {
+                    Some(lots) => a.compare_parents(b, lots),
+                    None => a.key.compare(&b.key),
+                })
                 .then_with(|| a.ties().cmp(&b.ties()))
         });
+    }
+
+    /// Restores the order of both queues after a second assignment.
+    pub(super) fn sort_queue(&mut self, horizon: NaiveDate) {
+        for key in self.returned.drain(..) {
+            let balance = &self.supplies[&key];
+            if balance.receipt.is_some() && balance.netting_date > Some(horizon) {
+                self.beyond_horizon.push_back(key);
+            } else {
+                self.queue.push_back(key);
+            }
+        }
+        let supplies = &self.supplies;
+        for queue in [&mut self.queue, &mut self.beyond_horizon] {
+            queue.make_contiguous().sort_unstable_by(|a, b| {
+                let (left, right) = (&supplies[a], &supplies[b]);
+                left.queue_key(a).cmp(&right.queue_key(b))
+            });
+        }
+    }
+
+    /// Returns the first day and the end of the group with real orders on this day.
+    pub(super) fn real_group(&self, day: NaiveDate) -> Option<(NaiveDate, NaiveDate)> {
+        let group = self.group_on(day)?;
+        Some((group.first_day, group.served_until))
+    }
+
+    /// Returns the day before which a new shortage group must end.
+    pub(super) fn group_limit(&self, day: NaiveDate) -> Option<NaiveDate> {
+        self.group_on(day)?.end
+    }
+
+    fn group_on(&self, day: NaiveDate) -> Option<&RealGroup> {
+        self.groups
+            .iter()
+            .rev()
+            .find(|group| group.first_day <= day && day < group.served_until)
+    }
+
+    pub(super) fn next_number(&mut self, first_day: NaiveDate, trigger: TriggerType) -> u32 {
+        let number = self.numbers.entry((first_day, trigger)).or_default();
+        *number += 1;
+        *number
     }
 
     fn index_supplies(&mut self, snapshot: &PlanningSnapshot) {
@@ -302,12 +447,15 @@ pub(crate) fn receipt_timing(
 
 fn receipt_balance<'a>(
     receipt: &'a SupplyOccurrence,
+    past: Option<&PastOrder>,
     snapshot_date: NaiveDate,
     calendars: &CalendarIndex<'_>,
 ) -> Result<SupplyBalance<'a>, PlanError> {
     let expected = receipt_timing(receipt, snapshot_date, calendars)?;
     let mut netting_date = expected;
-    if let (Some(wanted), Some(expected)) = (receipt.wanted_date, expected) {
+    if let Some(order) = past {
+        netting_date = expected.map(|_| order.origin.plan_date);
+    } else if let (Some(wanted), Some(expected)) = (receipt.wanted_date, expected) {
         let site = calendars.site(&receipt.node.site_location_id)?;
         let wanted = add_gr_days(&site, wanted, receipt.gr_processing_days)?;
         netting_date = Some(wanted.min(expected));
@@ -320,11 +468,13 @@ fn receipt_balance<'a>(
         later_date: expected.filter(|_| expected != netting_date),
         last_usable_date: None,
         uncertain: expected.is_none(),
+        place: past.map(early::place),
+        early: false,
     })
 }
 
 /// Returns the pool only when its site is in the graph's subsidiary scope.
-fn pool_mut<'a, 's>(
+pub(super) fn pool_mut<'a, 's>(
     pending: &'a mut PendingNodes<'s>,
     key: &PoolNodeKey,
 ) -> Option<&'a mut PoolState<'s>> {
@@ -397,10 +547,13 @@ pub(super) fn group<'a>(
                     later_date: None,
                     last_usable_date: None,
                     uncertain: true,
+                    place: None,
+                    early: false,
                 },
             );
         }
     }
+    let history = early::History::new(snapshot);
     // Evaluate ETA arithmetic in key order so calendar errors are stable too.
     let mut receipts: Vec<_> = snapshot.supplies.iter().collect();
     receipts.sort_unstable_by_key(|r| (&r.durable_key, r.supply_type, &r.id));
@@ -410,10 +563,9 @@ pub(super) fn group<'a>(
                 supply_type: receipt.supply_type,
                 id: receipt.id.clone(),
             };
-            pool.supplies.insert(
-                key,
-                receipt_balance(receipt, snapshot.snapshot_date, calendars)?,
-            );
+            let past = history.order(&key);
+            let balance = receipt_balance(receipt, past, snapshot.snapshot_date, calendars)?;
+            pool.supplies.insert(key, balance);
         }
     }
 
@@ -449,9 +601,10 @@ pub(super) fn group<'a>(
             continue;
         }
         if let Some(pool) = pool_mut(&mut pending, &demand.node) {
-            pool.demands.push((*demand).clone().into());
+            pool.demands.push(history.demand(demand));
         }
     }
+    history.add_early_goods(&mut pending)?;
     for pool in pending.values_mut().flat_map(|pools| pools.values_mut()) {
         // A split hard claim can connect several receipts to one job. Its peg
         // order also determines which dependency propagation visits first.

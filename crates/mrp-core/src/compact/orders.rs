@@ -70,6 +70,19 @@ impl<'a> Order<'a> {
         self.trigger_type
     }
 
+    pub(crate) fn set_schedule(&mut self, dates: Schedule) {
+        self.required_release_date = dates.required_release_date;
+        self.release_date = dates.release_date;
+        self.receipt_date = dates.receipt_date;
+        self.available_date = dates.available_date;
+        self.past_due = dates.past_due;
+    }
+
+    pub(crate) fn set_finish(&mut self, receipt_date: NaiveDate, available_date: NaiveDate) {
+        self.receipt_date = receipt_date;
+        self.available_date = available_date;
+    }
+
     pub(crate) fn view(&self, position: usize) -> PlannedOrderView<'_> {
         PlannedOrderView {
             id: PlannedOrderId::from_slot(position),

@@ -374,10 +374,8 @@ fn row_218_forward_restart_after_full_tuesday() {
         .stored_operations
         .extend([stored("W", day(0), 12 * H), stored("W", day(1), 16 * H)]);
     let r = plan(&s).unwrap();
-    assert_eq!(
-        loads(&r),
-        [(1, "weld", day(2), 16 * H), (1, "weld", day(3), 4 * H)]
-    );
+    assert!(loads(&r).is_empty());
+    assert_dates(&r, &[(0, 0, 4)]);
     let delay = r
         .actions
         .iter()
@@ -398,14 +396,8 @@ fn restart_on_partial_day_reports_capacity_delay() {
         .stored_operations
         .push(stored("W", day(1), 4 * H));
     let r = plan(&s).unwrap();
-    assert_eq!(
-        loads(&r),
-        [
-            (1, "weld", day(1), 12 * H),
-            (1, "weld", day(2), 16 * H),
-            (1, "weld", day(3), 12 * H),
-        ]
-    );
+    // The lot restarts on Tuesday and books none of these hours.
+    assert!(loads(&r).is_empty());
     let delay = r
         .actions
         .iter()
@@ -546,24 +538,22 @@ fn capacity_08_closed_day_crosses_fence() {
             },
         );
     let r = plan(&s).unwrap();
-    assert_eq!(
-        loads(&r),
-        [(1, "weld", day(7), 16 * H), (1, "weld", day(8), 4 * H)]
-    );
-    assert_eq!(dates(&r), [day(9)]);
-    assert_eq!(r.planned_orders[0].required_release_date, day(3));
+    // The lot is late, so its hours on days 7 and 8 stay free for others.
+    assert!(loads(&r).is_empty());
+    assert_dates(&r, &[(3, 7, 9)]);
     assert!(r.actions.is_empty());
 }
 #[test]
 fn capacity_10_five_splits_and_three_delays() {
     let s = shop(16, 5, 2);
     let r = plan(&s).unwrap();
-    assert_dates(&r, &[(1, 1, 2), (0, 0, 1), (1, 2, 3), (1, 3, 4), (1, 4, 7)]);
+    assert_dates(&r, &[(1, 1, 2), (0, 0, 1), (1, 1, 3), (1, 1, 4), (1, 1, 7)]);
 
     assert_eq!(dates(&r), [1, 2, 3, 4, 7].map(day));
     assert_eq!(
         loads(&r),
-        [1, 0, 2, 3, 4]
+        // The late lots book no hours, but each one sees the other late lots.
+        [1, 0]
             .into_iter()
             .zip(1..)
             .map(|(d, n)| (n, "weld", day(d), 16 * H))
@@ -583,19 +573,13 @@ fn capacity_10_five_splits_and_three_delays() {
         );
         assert!(a.reason.contains("Mill"));
     }
-    assert!(
-        plan(&random::convert(s, &r, false))
-            .unwrap()
-            .planned_orders
-            .is_empty()
-    );
 }
 #[test]
-fn capacity_11_cutoff_uses_all_splits() {
+fn capacity_11_cutoff_counts_no_other_work() {
     let mut s = shop(20, 3, 3);
     cap(&mut s).work_centers.insert(key("W"), center(16, 51840));
     let r = plan(&s).unwrap();
-    assert_dates(&r, &[(1, 1, 3), (0, 0, 2), (1, 3, 7)]);
+    assert_dates(&r, &[(1, 1, 3), (0, 0, 2), (1, 1, 7)]);
 
     assert_eq!(dates(&r), [day(2), day(3), day(7)]);
     assert_eq!(r.actions.len(), 1);
@@ -615,23 +599,16 @@ fn capacity_11_cutoff_uses_all_splits() {
             (1, "weld", day(1), 20160),
             (1, "weld", day(2), 51840),
             (2, "weld", day(0), 40320),
-            (2, "weld", day(1), 31680),
-            (3, "weld", day(3), 51840),
-            (3, "weld", day(4), 20160)
+            (2, "weld", day(1), 31680)
         ]
-    );
-    assert!(
-        plan(&random::convert(s.clone(), &r, false))
-            .unwrap()
-            .planned_orders
-            .is_empty()
     );
     let mut b = SnapshotBuilder::default();
     let item = b.item("product");
-    b.po(&item, 1, 4);
-    b.po(&item, 2, 7);
+    b.po(&item, 1, 3);
+    b.po(&item, 2, 4);
     s.supplies = b.build().supplies;
-    assert!(plan(&s).unwrap().planned_orders.is_empty());
+    // Without other work, a new lot is ready on day 3. The later purchase does not count.
+    assert_eq!(plan(&s).unwrap().planned_orders.len(), 2);
 }
 
 #[test]
@@ -646,7 +623,7 @@ fn plan_row_limit_precedes_the_capacity_search_limit() {
 
 #[test]
 fn plan_row_limit_allows_a_receipt_on_the_attainable_day_after_the_horizon() {
-    let mut s = shop(1, 12, 0);
+    let mut s = shop(12, 1, 0);
     s.display_horizon_date = day(11);
     s.calc_horizon_date = day(11);
     s.calendars[0].workday_mask = 127;
@@ -655,7 +632,7 @@ fn plan_row_limit_allows_a_receipt_on_the_attainable_day_after_the_horizon() {
     cap(&mut s).work_centers.insert(key("W"), station);
     let mut b = SnapshotBuilder::default();
     let item = b.item("product");
-    let receipt = b.po(&item, 12, 12);
+    let receipt = b.po(&item, 1, 12);
     s.supplies = b.build().supplies;
     s.max_plan_rows = Some(1);
 
@@ -663,9 +640,10 @@ fn plan_row_limit_allows_a_receipt_on_the_attainable_day_after_the_horizon() {
     assert_eq!(result.requirements.len(), 1);
     assert!(result.planned_orders.is_empty());
     assert_eq!(result.peggings[0].supply, receipt);
-    assert_eq!(result.peggings[0].pegged_qty, Decimal::from(12));
+    assert_eq!(result.peggings[0].pegged_qty, Decimal::ONE);
 }
 
+#[expect(clippy::unwrap_used, reason = "the fixture rows exist")]
 fn component_shop(
     sale: i32,
     per_unit: i32,
@@ -691,10 +669,9 @@ fn component_shop(
     s.calc_horizon_date = day(horizon);
     s.calendars[0].workday_mask = 31;
     let mut capacity = CapacityInput::default();
-    for (rev, name, opens) in [
-        (assembly, "assemble", horizon + 1),
-        (fabrication, "cut", horizon),
-    ] {
+    // The fence puts the need of the part after the horizon.
+    s.policies[0].planning_time_fence_days = u32::try_from(horizon + 1).unwrap();
+    for (rev, name, opens) in [(assembly, "assemble", 0), (fabrication, "cut", horizon)] {
         let mut station = center(16, 16 * H);
         for d in 0..opens {
             station.dates.insert(day(d), CapacityDay::default());
@@ -730,25 +707,59 @@ fn check_component_cutoff_after_horizon(combine_days: u32) -> Result<(), mrp_cor
     Ok(())
 }
 
+// A second product for the same part. Its fence is one day longer.
+#[expect(clippy::unwrap_used, reason = "the fixture rows exist")]
+fn add_product(s: &mut PlanningSnapshot, units: i32) {
+    let other = |id: &ExtKey| key(&format!("{}-2", id.0));
+    let mut policy = s.policies[0].clone();
+    policy.item_id = other(&policy.item_id);
+    policy.planning_time_fence_days += 1;
+    let mut source = s.sources[0].clone();
+    let revision = source.bom_revision_id.clone().unwrap();
+    source.id = other(&source.id);
+    source.item_id = other(&source.item_id);
+    source.bom_id = source.bom_id.as_ref().map(other);
+    source.bom_revision_id = Some(other(&revision));
+    let mut bom = s.boms[0].clone();
+    bom.id = other(&revision);
+    bom.bom_id = other(&bom.bom_id);
+    bom.components[0].bom_operation_line_id = other(&bom.components[0].bom_operation_line_id);
+    let mut sale = s.demands[0].clone();
+    sale.node.item_id = other(&sale.node.item_id);
+    sale.demand = mrp_core::DemandRef::SalesOrderLine(key("second sale"));
+    sale.quantity = units.into();
+    s.policies.push(policy);
+    s.sources.push(source);
+    s.boms.push(bom);
+    s.demands.push(sale);
+    let route = cap(s).routes[&revision].clone();
+    cap(s).routes.insert(other(&revision), route);
+}
+
 fn check_later_component_receipt(
     rule: LotSizingRule,
     combine_days: u32,
     second: i32,
 ) -> Result<(), mrp_core::PlanError> {
-    let (mut s, part, receipts) = component_shop(24, 1, 2, [(8, 3), (second, 4)]);
-    s.sources[0].max_order_qty = Some(16.into());
+    let (mut s, part, receipts) = component_shop(16, 1, 2, [(8, 3), (second, 4)]);
+    add_product(&mut s, 8);
     s.policies[1].combine_days = combine_days;
     s.policies[1].lot_sizing_rule = rule;
     s.policies[1].period_order_days = (rule == LotSizingRule::Poq).then_some(2);
     let r = plan(&s)?;
     // The D3 receipt leaves eight hours to make on D2. The second receipt
     // is on time for its own need even though the first lot is ready on D3.
-    assert_eq!(r.requirements[1].need_date, day(3));
-    assert_eq!(r.requirements[2].need_date, day(4));
+    let needs: Vec<_> = r
+        .requirements
+        .iter()
+        .filter(|row| row.node == part)
+        .collect();
+    assert_eq!(needs[0].need_date, day(3));
+    assert_eq!(needs[1].need_date, day(4));
     assert_eq!(r.planned_orders.len(), 3);
     assert_eq!(r.planned_orders[2].node, part);
     assert_eq!(r.planned_orders[2].quantity, Decimal::from(16 - second));
-    for ((receipt, qty), need) in receipts.iter().zip([8, second]).zip(&r.requirements[1..]) {
+    for ((receipt, qty), need) in receipts.iter().zip([8, second]).zip(needs) {
         assert!(r.peggings.iter().any(|p| p.supply == *receipt
             && p.requirement_id == need.id
             && p.pegged_qty == Decimal::from(qty)));
@@ -770,8 +781,8 @@ fn poq_counts_each_on_time_receipt_after_horizon_once() -> Result<(), mrp_core::
 
 #[test]
 fn poq_refill_skips_counted_receipts_but_keeps_them_for_the_cutoff() {
-    let (mut s, part, [first, _]) = component_shop(24, 1, 2, [(16, 3), (1, 4)]);
-    s.sources[0].max_order_qty = Some(16.into());
+    let (mut s, part, [first, _]) = component_shop(16, 1, 2, [(16, 3), (1, 4)]);
+    add_product(&mut s, 8);
     let policy = &mut s.policies[1];
     policy.combine_days = 0;
     policy.lot_sizing_rule = LotSizingRule::Poq;
@@ -804,16 +815,14 @@ fn grouped_component_cutoff_after_horizon() -> Result<(), mrp_core::PlanError> {
 }
 
 #[test]
-fn capacity_14_vendor_and_discarded_attempts() {
+fn capacity_14_a_full_station_does_not_select_the_vendor() {
     let mut s = shop(16, 1, 2);
     cap(&mut s)
         .stored_operations
         .extend([stored("W", day(0), 16 * H), stored("W", day(1), 8 * H)]);
     let r = plan(&s).unwrap();
-    assert_eq!(
-        loads(&r),
-        [(1, "weld", day(1), 8 * H), (1, "weld", day(2), 8 * H)]
-    );
+    assert!(loads(&r).is_empty());
+    assert_eq!(dates(&r), [day(3)]);
     let mut b = SnapshotBuilder::default();
     let item = b.item("product");
     b.buy(&item, 2);
@@ -821,9 +830,10 @@ fn capacity_14_vendor_and_discarded_attempts() {
     vendor.priority = 2;
     s.sources.push(vendor);
     let r = plan(&s).unwrap();
-    assert_eq!(r.planned_orders[0].order_type, OrderType::Purchase);
-    assert_eq!(dates(&r), [day(2)]);
-    assert!(r.planned_order_loads.is_empty());
+    // The vendor could deliver on day 2. The item stays late, because the plan must not
+    // depend on the hours of other work.
+    assert_eq!(r.planned_orders[0].order_type, OrderType::Work);
+    assert_eq!(dates(&r), [day(3)]);
     assert!(r.capacity_loads.iter().all(|l| l.existing_s == l.load_s));
     let mut s = shop(16, 1, 1);
     s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
@@ -837,7 +847,9 @@ fn capacity_14_vendor_and_discarded_attempts() {
         loads(&r),
         [(1, "weld", day(0), 16 * H), (2, "weld", day(1), 16 * H)]
     );
-    assert_eq!(r.planned_orders[1].split_index, 1);
+    // One lot size for the whole window, and each lot has the date of its own need.
+    assert_eq!(r.planned_orders[1].split_index, 2);
+    assert_eq!(dates(&r), [day(1), day(2)]);
 }
 #[test]
 fn capacity_15_sale_before_refill() {
@@ -858,10 +870,12 @@ fn capacity_15_sale_before_refill() {
         s.capacity = Some(input);
         s.policies[0].safety_stock_qty = Decimal::ONE;
         let r = plan(&s).unwrap();
-        assert_eq!(
-            loads(&r),
-            [(1, second, day(0), 16 * H), (2, first, day(1), 16 * H)]
-        );
+        let sale = r.planned_orders.iter().find(|o| o.node.item_id.0 == second);
+        let sale = sale.unwrap();
+        assert_eq!(loads(&r), [(sale.id.0, second, day(0), 16 * H)]);
+        // The refill of today is late and gets the next free day.
+        let refill = r.planned_orders.iter().find(|o| o.id != sale.id).unwrap();
+        assert_eq!((refill.release_date, refill.receipt_date), (day(0), day(2)));
         s.policies.reverse();
         s.sources.reverse();
         s.boms.reverse();
@@ -955,8 +969,8 @@ fn capacity_existing_remaining_overload_and_overdue() {
         [
             (day(0), 18 * H, 18 * H),
             (day(1), 16 * H, 16 * H),
-            (day(2), 8 * H, 16 * H),
-            (day(3), 0, 8 * H)
+            // The new lot is late and books nothing.
+            (day(2), 8 * H, 8 * H)
         ]
     );
     cap(&mut s).existing_orders.reverse();
@@ -1073,21 +1087,13 @@ fn review_1_insufficient_hours_reconstruct_the_whole_order() {
             vec![[(day(4), 3 * H)].into(), [(day(0), 10 * H)].into()],
         );
         let r = plan(&s).unwrap();
-        assert_eq!(
-            loads(&r),
-            [(1, "weld", day(0), 4 * H), (1, "weld", day(1), 2 * H)],
-            "receipt {receipt}"
-        );
+        assert_eq!(dates(&r), [day(2)], "receipt {receipt}");
         assert_eq!(
             r.capacity_loads
                 .iter()
                 .map(|l| (l.work_center_id.0.as_str(), l.load_date, l.existing_s))
                 .collect::<Vec<_>>(),
-            [
-                ("P", day(0), 2 * H),
-                ("W", day(0), 12 * H),
-                ("W", day(1), 0)
-            ]
+            [("P", day(0), 2 * H), ("W", day(0), 12 * H)]
         );
     }
 }
@@ -1127,8 +1133,8 @@ fn row_264_past_due_lots_leave_their_hours_to_other_lots() {
         assert!(lot.past_due);
         assert_eq!((lot.release_date, lot.receipt_date), (day(0), day(1)));
     }
-    // Both lots have their days, but the station still has all its hours.
-    assert_eq!(r.planned_order_loads.len(), 2);
+    // Each lot expects the first free day, but the station still has all its hours.
+    assert!(r.planned_order_loads.is_empty());
     assert!(r.capacity_loads.is_empty());
 
     let mut b = SnapshotBuilder::default();
@@ -1161,7 +1167,7 @@ fn row_266_past_due_lots_are_released_today_beside_existing_orders() {
 }
 
 #[test]
-fn row_265_a_lot_that_waits_for_hours_still_reserves_them() {
+fn row_265_a_lot_that_finds_no_hours_books_none() {
     let (mut s, _) = chain(2);
     // Existing work takes the hours that the chain needs.
     cap(&mut s)
@@ -1174,7 +1180,7 @@ fn row_265_a_lot_that_waits_for_hours_still_reserves_them() {
         .map(|lot| (lot.past_due, lot.release_date, lot.receipt_date))
         .collect();
     // The pump takes the free day before its need. The motor is then past due.
-    assert_eq!(dates, [(false, day(0), day(1)), (true, day(0), day(1)),]);
+    assert_eq!(dates, [(false, day(0), day(1)), (true, day(0), day(3))]);
     cap(&mut s)
         .stored_operations
         .push(stored("W", day(0), 16 * H));
@@ -1182,15 +1188,18 @@ fn row_265_a_lot_that_waits_for_hours_still_reserves_them() {
     let pump = &r.planned_orders[0];
     assert!(!pump.past_due);
     assert_eq!(pump.required_release_date, day(1));
-    assert_eq!((pump.release_date, pump.receipt_date), (day(2), day(3)));
+    // The pump keeps the release that it would have alone, and so the need of its motor.
+    assert_eq!((pump.release_date, pump.receipt_date), (day(1), day(3)));
     let motor = &r.planned_orders[1];
-    assert_eq!((motor.past_due, motor.release_date), (false, day(3)));
+    assert_eq!((motor.past_due, motor.release_date), (false, day(0)));
+    assert_eq!(r.requirements[1].need_date, day(1));
     let hours: Vec<_> = r.capacity_loads.iter().map(|l| l.load_date).collect();
-    assert_eq!(hours, [day(0), day(1), day(2), day(3)]);
+    assert_eq!(hours, [day(0), day(1)]);
+    assert!(r.planned_order_loads.is_empty());
 }
 
 #[test]
-fn row_271_a_past_due_lot_counts_all_lots_of_its_split() {
+fn row_271_a_late_lot_counts_all_lots_with_hours() {
     let mut b = SnapshotBuilder::default();
     let product = b.item("product");
     let other = b.item("other");
@@ -1234,11 +1243,11 @@ fn row_271_a_past_due_lot_counts_all_lots_of_its_split() {
             )
         })
         .collect();
-    // The other item has day 1. The small lot fits on day 0, so the large lot follows it.
+    // The small lot has day 0 and the other item has day 1. The large lot follows them.
     assert_eq!(
         lots,
         [
-            (true, 3.into(), day(0), day(4)),
+            (true, 3.into(), day(0), day(5)),
             (false, 1.into(), day(0), day(1)),
         ]
     );
@@ -1251,7 +1260,7 @@ fn row_271_a_past_due_lot_counts_all_lots_of_its_split() {
             .map(|row| row.load_date)
             .collect()
     };
-    assert_eq!(days(3), [day(1), day(2), day(3)]);
+    assert!(days(3).is_empty());
     assert_eq!(days(1), [day(0)]);
 }
 
@@ -1272,11 +1281,11 @@ fn review_2_unused_legacy_forward_dates() {
             o.receipt_date,
             o.available_date
         ),
-        // A past due lot is released at once, even if existing work fills today.
-        (day(-4), day(0), day(2), day(2))
+        // Without the existing work, the lot could start today. The lead time does not count.
+        (day(0), day(0), day(2), day(2))
     );
-    assert!(o.past_due);
-    assert_eq!(r.planned_order_loads[0].load_date, day(1));
+    assert!(!o.past_due);
+    assert!(r.planned_order_loads.is_empty());
 }
 
 #[test]

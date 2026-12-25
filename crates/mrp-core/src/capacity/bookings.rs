@@ -6,26 +6,18 @@ use crate::{ExtKey, PlanError, error};
 use chrono::NaiveDate;
 use std::collections::BTreeMap;
 
-/// Hours that are taken when MRP places the next lot.
+/// Hours that existing orders and placed lots take, by work center and day.
 #[derive(Default, Debug)]
-pub(crate) struct Loads {
-    /// Existing orders and the new lots that reserve hours.
-    pub(crate) all: Bookings,
-    /// Existing orders alone.
-    pub(super) existing: Bookings,
-}
-
-#[derive(Default, Debug, Clone)]
 pub(crate) struct Bookings(BTreeMap<ExtKey, Center>);
 
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug)]
 struct Center {
     closed: Closures,
     station_closed: Closures,
     days: BTreeMap<NaiveDate, Balance>,
     full: BTreeMap<NaiveDate, NaiveDate>,
 }
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug)]
 struct Balance {
     existing: i64,
     load: i64,
@@ -130,11 +122,11 @@ impl Bookings {
         Ok(())
     }
 
-    fn totals(self, input: &CapacityInput) -> Vec<CapacityLoad> {
+    pub(super) fn totals(&self, input: &CapacityInput) -> Vec<CapacityLoad> {
         let mut rows = Vec::new();
-        for (id, center) in self.0 {
-            let wc = &input.work_centers[&id];
-            for (load_date, balance) in center.days {
+        for (id, center) in &self.0 {
+            let wc = &input.work_centers[id];
+            for (&load_date, balance) in &center.days {
                 rows.push(CapacityLoad {
                     work_center_id: id.clone(),
                     load_date,
@@ -148,23 +140,9 @@ impl Bookings {
     }
 }
 
-impl Loads {
+impl Bookings {
     /// Books the hours of existing orders.
     pub(crate) fn preload(snapshot: &crate::PlanningSnapshot) -> Result<Self, PlanError> {
-        let existing = Bookings::preload(snapshot)?;
-        Ok(Self {
-            all: existing.clone(),
-            existing,
-        })
-    }
-
-    pub(crate) fn totals(self, input: &CapacityInput) -> Vec<CapacityLoad> {
-        self.all.totals(input)
-    }
-}
-
-impl Bookings {
-    fn preload(snapshot: &crate::PlanningSnapshot) -> Result<Self, PlanError> {
         use super::place::{Direction, Shop};
         let mut booked = Self::default();
         let Some(input) = &snapshot.capacity else {

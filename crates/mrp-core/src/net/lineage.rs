@@ -29,6 +29,14 @@ pub(super) fn component_key(parent: &str, line: &BomComponentLine) -> String {
     }
 }
 
+/// Joins the BOM lines from an order to one of its parts, as [Lineage::below_order] does.
+pub(super) fn part_path(lines: &[String]) -> String {
+    lines
+        .iter()
+        .map(|line| format!("\0component:{line}"))
+        .collect()
+}
+
 impl<'a> Lineage<'a> {
     #[expect(clippy::expect_used, reason = "netting assigns order IDs from one")]
     pub(super) fn planned(id: PlannedOrderId, line: Option<&'a BomComponentLine>) -> Self {
@@ -70,6 +78,22 @@ impl<'a> Lineage<'a> {
                     Some(line) => component_key(&prefix, line).into(),
                     None => prefix.into(),
                 }
+            }
+        }
+    }
+
+    /// Returns the BOM lines from the planned order to its part, without the order.
+    pub(super) fn below_order(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Text(key) => key.find('\0').map_or("", |at| &key[at..]).into(),
+            Self::Planned(_, None) => "".into(),
+            Self::Planned(_, Some(line)) => {
+                let key = if line.durable_key.is_empty() {
+                    &line.bom_operation_line_id.0
+                } else {
+                    &line.durable_key
+                };
+                format!("\0component:{key}").into()
             }
         }
     }
