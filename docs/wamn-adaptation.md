@@ -15,6 +15,7 @@ The default is `operation`. The value `order` requires `material_mode = 'on'`.
 Keep `sched_transfer`, its triggers and `sched_exception_message.sched_transfer_id` from [migration 0010](../migrations/0010_sched_transfer.sql).
 Keep the six tables of the explanation, their triggers and the new columns of `sched_run` from [migration 0019](../migrations/0019_sched_explanation.sql).
 Keep the columns and checks from [migration 0011](../migrations/0011_planned_yield.sql). See [planned yield](#planned-yield).
+Keep the column and the function from [migration 0020](../migrations/0020_whole_units.sql). See [whole units](#whole-units).
 
 The Planning API in `wamn-planning-api` is a stand-in.
 In WAMN, generated operations replace the read calls and the import.
@@ -91,6 +92,16 @@ MRP and the scheduler convert built units to processed units before they compare
 
 The import accepts older documents without `start_qty`. A new work order then starts `quantity` units.
 For an existing order with equal quantities, `start_qty` follows a new `quantity`. Otherwise it stays, because the lot has its own yield.
+
+### Whole units
+
+`unit_of_measure_type.whole_units` is new, with the default `false`. The base catalog has no such column.
+With `true`, each stored quantity of an item of this type is a whole number in the base unit. The application checks this, not the database.
+
+- The SQL function `open_need(quantity, whole_units)` rounds an open need. With the flag it rounds up to a whole number, and else half-up to six places.
+- `crates/wamn-mrp/src/whole_units.rs` lists all checked columns and the rows that a plan or an action still reads. Add each new column with a quantity of an item.
+- Postings and firming lock the rows of `unit_of_measure_type` and then the rows of `item`, in share mode and in the order of their IDs. A change of the type waits for them.
+- A change of `unit_of_measure.conversion_rate` does not wait for a posting. If it makes a fraction, the next MRP run refuses it.
 
 ## Adapt work center capacity
 
@@ -202,6 +213,7 @@ Keep these tables. Only `wamn-sim` writes them. Exclude them from the generated 
 | [0016](../migrations/0016_simulation_cancel.sql) | `sim_run.cancel_requested_at` and the status `canceled` |
 | [0017](../migrations/0017_simulation_charts.sql) | `sim_daily`, `sim_site_daily`, `sim_line_result`, `sim_item_stock`, `condition_number` and `condition_name` in `sim_result` and `sim_item_cost`, `sim_result.extra_days` |
 | [0018](../migrations/0018_simulation_cases.sql) | `sim_case` and its triggers, `sim_run.calculation_started_at`, `sim_run.seconds_per_replan`, `sim_run.open_replans`, `sim_run.start_data` |
+| [0021](../migrations/0021_scrap.sql) | `sim_result.scrapped_value`, `sim_result.reduced_orders`. Both are null for an older run. |
 
 Also keep the triggers of migration 0017. They refuse each change of a finished run and of its results. Only the delete of the run removes them.
 The [simulation document](plan/wamn_sim_v0_1.md) defines the loop and the results.
@@ -470,7 +482,7 @@ Keep this behavior without extra sequence columns, a custom generator or a separ
 Conservation means assignments cannot exceed supply or demand. The planner returns a `PlanError`
 if an internal check fails. Use `PlanError::is_internal_invariant()` to identify these failures.
 
-Preserve intermediate precision. Round each final component requirement half-up once to six decimal places.
+Preserve intermediate precision. Round each final component requirement half-up once to six decimal places. For an item with whole units, round it up once to a whole number.
 For work orders, apply the scrap allowance once in the line unit. Subtract actual consumption before conversion to base units.
 If the initial positive requirement rounds to zero in base units, reject it.
 If the gross input rounds to a positive quantity and the balance rounds to zero, the job has no remaining demand for that input.

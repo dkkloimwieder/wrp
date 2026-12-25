@@ -109,6 +109,8 @@ The repository separates planning, database access, and migrations.
   `capacity/by_date.rs` gives hours to the lots after netting, the latest need first. Netting must not read the hours of other work. `history.rs` has the values that the simulation keeps from one plan to the next.
 - `crates/mrp-core/src/pooling.rs` decides which items get the grouping window of a run. The extraction and the item settings of the simulation use this one rule.
 - `crates/wamn-mrp/` is the Postgres layer and the `wamn-mrp` command.
+- `crates/wamn-mrp/src/whole_units.rs` lists the stored quantities of items. Add each new column with a quantity of an item there, or to the list of columns that its test leaves out.
+  A new posting locks the unit types with `lock_types` and checks its quantity with `posting_quantity`.
 - `crates/sched-core/` schedules operations and verifies results in memory.
   The due date of a late planned order is the last receipt date in time for its first need. Only `schedule::due_date` in `mrp-core` has this rule. The simulation calls it, and `advisory.rs` and `convert.rs` call `schedule::stored_due_date`.
   `src/explain.rs` and its submodules explain a finite schedule. They read the finished result and never change a decision. The rules for sales there and in `wamn-sched/src/extract/sales.rs` are those of `wamn-planning-api/src/read/summary.sql`. Change both together.
@@ -128,7 +130,8 @@ The repository separates planning, database access, and migrations.
   Count the schedules of a policy only with `RunSettings::plans`, and its MRP runs with `RunSettings::mrp_runs`. The totals and the progress count schedules. A replan that nobody calculates goes to `Progress::skip_replans`, so that the speed leaves it out.
 - `crates/sim-core/src/charts.rs` records the values of days, sites, sales lines and items for charts, one value for each trial. Never store a statistic over trials there. Only the counted days change these values, also if the factory works on after them.
   `crates/wamn-sim/src/metric.rs` is the registry of the metrics. A new metric is one entry there. Do not add an endpoint for a chart. Rebuild `docs/openapi.json` after a change.
-  `crates/wamn-sim/src/metric/compare.rs` compares each metric with a base. If a missing group of a new metric means 0, add the metric to `Metric::is_sum`.
+  `crates/wamn-sim/src/metric/compare.rs` compares each metric with a base. If a missing group of a new metric means 0, add the metric to `Metric::is_sum`. A metric from `sim_result` is never a sum there.
+  A new result that old runs do not have is an `Option` in `TrialValues` and a column that can be null. Never read it as 0.
 - After the counted days, a trial of the simulation works on in extra days until each due line is shipped. `Ledger::close` ends the books at the last counted day.
   Only the shipments of the due lines can use the extra days. A test in `sim-core/tests/extra_days.rs` compares all other values, so add each new value of a trial there.
   Data that is wrong only in the extra days shortens them and gives a warning. It must not prevent the run.
@@ -136,6 +139,9 @@ The repository separates planning, database access, and migrations.
   Do not repeat a rule of `wamn-mrp` or `wamn-sched` there. Move such a rule to `mrp-core` or `sched-core`. The `row_23` and `row_24` tests compare both paths.
   `crates/wamn-sim/src/problems.rs` has the texts for data that prevents a run. Keep each message on one line, because the API shows only the first line of `error_message`.
   `crates/wamn-sim/src/message.rs` replaces IDs by business numbers in the message of a failed run. If an error can name another table, add the table there.
+- `crates/sim-core/src/world/short.rs` has the rules for lost units. Only a lost unit can make a real order smaller, never a late date.
+  Read the units of a job with `Job::units()` and never with `start_qty`.
+  `FactoryData.whole_items` has the items with whole units and `FactoryData.made_items` the items that a site makes. A new calculation of a quantity must keep whole items whole. The `Log` of the sim-core tests checks it.
 - `crates/sim-core/src/fixture/plant.rs` describes small plants for the simulation and for a database, and `fixture/changes.rs` compares two MRP runs of a plant.
   `crates/wamn-sim/tests/common/plant.rs` writes such a plant to a database and repeats there what the simulation does. `common/record.rs` records it. If you change a plant, both sides must stay equal.
 - `migrations/0001_wamn_base_standin.sql` creates the base catalog stand-ins and lookup rows for MRP, the shift calendars, `work_center_shift_calendar` and `system_setting`.
@@ -158,6 +164,8 @@ The repository separates planning, database access, and migrations.
 - `migrations/0018_simulation_cases.sql` creates `sim_case` for the end of each policy in each condition. It adds the speed and `start_data` to `sim_run`.
   If a migration adds a table with start data, add it to `wamn-sim/src/fingerprint.rs`.
 - `migrations/0019_sched_explanation.sql` adds six tables with the explanation of a finite schedule and `explained` with the numbers of holders to `sched_run`. Keep these tables out of `SCHEDULING_RESULTS`, because the read of a whole run has a limit of rows.
+- `migrations/0020_whole_units.sql` adds `whole_units` to `unit_of_measure_type` and the SQL function `open_need`. Use `open_need` for each open need of a job line.
+- `migrations/0021_scrap.sql` adds `scrapped_quantity` to work orders and their operations and two results to `sim_result`.
 
 ### Scheduling milestone 3
 
@@ -191,7 +199,7 @@ Use `--fail-fast` to fail on the first order error. Configuration errors always 
 
 - A quantity is a `rust_decimal::Decimal` in the base unit of the item UOM family. Do not use floats.
 - Use checked arithmetic. Multiply before you divide.
-- Round half-up to 6 decimal places one time, at the final requirement.
+- Round half-up to 6 decimal places one time, at the final requirement. For an item with whole units, round up to a whole number one time.
 - A date is a `chrono::NaiveDate`. An unknown date is `None`.
 
 ### Rust

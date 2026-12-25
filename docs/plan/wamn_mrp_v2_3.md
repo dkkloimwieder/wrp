@@ -138,6 +138,7 @@ A null work center limit uses the system percentage.
 Migration 0012 adds `combine_days` to `system_setting` and `mrp_run`. The number replaces the grouping of made items for a whole run (section 4.2).
 `ExtractOptions.combine_days` overrides this setting for one run with `Days(n)` or `Item`. With `None`, read the system setting.
 Migration 0013 adds the inputs and the result of the standard cost (section 4.6). MRP does not read them.
+Migration 0020 adds `whole_units` to `unit_of_measure_type` for items that nobody can split (section 4.1).
 
 ```sql
 ALTER TABLE system_setting
@@ -786,7 +787,32 @@ The two are equal for purchases and transfers and for a yield of 100.
 * Firming and conversion keep both quantities. A later edit of the source yield does not change an existing order.
 * A phantom item with an active make source below 100 is an error, because MRP makes no order for it.
 
-For example, a need of 100 at a yield of 95 with a multiple of 1 starts 106 units and supplies 100.7.
+For example, a need of 100 at a yield of 95 with a multiple of 1 starts 106 units and supplies 100.7. An item with whole units supplies 100.
+
+#### Whole units
+
+The column `whole_units` of a unit type says that its items have whole units. Each quantity of the item in the base unit is then a whole number. The default is false.
+For all other items, each rule and each result of this document stays the same.
+
+* **Units started and good units.** Round the units started of an order up and its good units down: $\text{good} = \lfloor \text{start} \cdot \text{yield} / 100 \rfloor$.
+  Start the smallest whole number whose good units cover the need. The lot limits still count units started.
+* **Several lots with a yield below 100.** Split the good units and not the units started, because each lot rounds down.
+  Use the lowest number of lots. Give each lot the good units of its legal minimum. Then fill the first lots first, up to the good units of the maximum.
+* **Fixed quantity.** Repeat the batch until its good units cover the shortage.
+* **Part need.** Round the need of each order line up once, after the allowance. Two orders of 3 units with 0.5 brackets each need 2 and 2 brackets.
+  The unit type of the part decides and not the one of the parent. 4.08 motors become 5, and 4.08 kg of grease stay 4.08 kg.
+* **Phantoms.** The row of a phantom shows its own need rounded up. Its parts use the exact need along the path, so each part rounds once.
+* **Advice.** To reduce an order, round its units started up and its good units down.
+* **Errors.** Refuse a stored quantity with a fraction. Name the field, the value, the record and the item.
+  If the largest order of a source gives no good unit, the source is infeasible. Each order of a fixed quantity also needs a good unit. This rule applies to the sources that a plan can use.
+* A stored `quantity_per_unit` and an `expected_quantity` can stay fractions. Only the need of an order is whole.
+
+| Need | Yield | Maximum | Units started | Good units |
+| --- | --- | --- | --- | --- |
+| 100 | 95 | none | 106 | 100 |
+| 100 | 95 | 50 | 50, 50 and 7 | 47, 47 and 6 |
+| 1 | 99 | none | 2 | 1 |
+| 3 | 99 | 1 | error | 0 |
 
 #### Daily placement of make lots
 
@@ -931,7 +957,7 @@ Executed in one `REPEATABLE READ READ ONLY` transaction, normalizing **all** qua
      For a duration estimate, check the work centers and units. Use `day_s` and setup seconds from section 4.1.
      Sum all operations, round the total days half-up to nine decimal places, then round up once to whole days.
      `remaining_run_days = ceil(round_half_up(sum((setup_time + q * 3600 / run_rate) / day_s), 9))`.
-   * In the line unit, compute `remaining = max(0, expected * (1 + scrap) - consumed)`. Apply `scrap_allowance_rate` once to `expected_quantity` before subtracting actual `consumed_quantity`. Convert the balance to base units, then round half-up once to 6 decimal places.
+   * In the line unit, compute `remaining = max(0, expected * (1 + scrap) - consumed)`. Apply `scrap_allowance_rate` once to `expected_quantity` before subtracting actual `consumed_quantity`. Convert the balance to base units, then round half-up once to 6 decimal places. For an item with whole units, round up to a whole number instead. With 4 expected, an allowance of 2 percent and 2 consumed, 3 are open.
    * Material can be issued in advance. Once all gross input is issued, remaining input is zero even with unfinished output. If the original gross requirement rounds to a positive base quantity and the remaining balance rounds to zero, treat the input as exhausted. Never infer consumption from remaining output. Record additional requirements explicitly.
    * Reject incompatible units on every retained outstanding input, including required future dependency chains. Identify the work order, operation and input line.
 4. **Orders, Releases, Transfers & Firm Planned Orders:**
@@ -1555,8 +1581,9 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
      3. Set `suggested_qty = total - received_qty`. If `suggested_qty >= whole`,
         issue no message for this balance. Otherwise recommend `decrease_qty` with
         `scheduled_qty = whole`. Both quantities include the withheld units.
-   * Good units round up, so a lot can exceed its need by one millionth. For an order with a yield loss,
+   * For an item without whole units, good units round up, so a lot can exceed its need by one millionth. For an order with a yield loss,
      convert the good units still needed to units started and back. If the result reaches the whole order, issue no quantity message.
+     Example with whole units: an order has 106 units started and 100 good ones, and 90 are needed. The advice is 90 good units from 96 started ones.
    * Only `cancel` and `decrease_qty` use the whole outstanding receipt. Leave
      `suggested_date` empty. A receipt can have one date message (`reschedule_in` or
      `reschedule_out`) and one `decrease_qty`. Date dampeners do not limit decreases.
@@ -1627,6 +1654,8 @@ For example, a release on Day 0 with availability on D2 misses a Day 0 refill ev
      These rows survive conversion and do not depend on the original run.
      Copy the planned order's `item_source_id` and route fields. Conversion uses the frozen
      route even after a change of source.
+  4. Lock the unit types of the item and of the frozen parts in share mode, in the order of their IDs. Then lock the rows of these items.
+     If one of them has whole units and its quantity in the plan is a fraction, firming fails and writes nothing. The planner runs MRP again.
 * **Guarded Conversion of Firm Planned Orders (`mrp_firm_planned_order` $\to$ Operational PO/WO/TO):**
   1. Lock the `mrp_planning_control` row first, then the target `mrp_firm_planned_order` row.
      Use `SELECT ... FOR UPDATE` for both locks.
@@ -2010,6 +2039,13 @@ The rest has one known reason: the hours move a need to a day before every open 
 | 290. The sales of another item take the station for three days, so a refill of today comes on D4. Firm it, plan again, convert it and plan again. | Order no second refill. Each sale keeps its own lot. |
 | 291. Follow random plants without a history. All work is as planned. | The units ordered differ by less than 0.2 percent from the plants with a history. |
 | 292. A bolt has a lead time of 4 days, one day of processing and 5 early days. A sale is due on D30, a Wednesday. Repeat with needs that leave less time. `row_292_a_purchase_arrives_five_working_days_before_its_need` | The bolt is usable on D23, the Wednesday before. With less time the days shrink, and no need is later than with 0 early days. |
+| 293. 4 pumps need 1 motor and 1 kg of grease each, with an allowance of 2 percent. Motors have whole units. `the_need_of_a_whole_part_rounds_up_after_the_allowance` | Order 5 motors and 4.08 kg of grease. |
+| 294. An order of 3 pumps needs 0.5 brackets each. Repeat with 6 pumps and a maximum of 3, and with two lines. `each_order_and_each_line_rounds_once` | Need 2 brackets. Then need 2 and 2 for the two orders, and 2 and 2 for the two lines. |
+| 295. 4 pumps need 1.02 kits each, and a phantom kit needs 2 bolts. `a_part_below_a_phantom_rounds_once` | The row of the kit has 5. Need 9 bolts and not 10. |
+| 296. 100 pumps with whole units and a yield of 95. `a_yield_starts_the_smallest_whole_number` | Start 106 and supply 100. Need 106 motors. |
+| 297. FOQ 10 with a yield of 95 and a need of 19. Repeat with FOQ 1. `a_fixed_batch_counts_its_whole_good_units` | Three lots of 10 with 9 good units each. FOQ 1 gives no good unit and is an error. |
+| 298. An open job has 106 units started and 100 good ones. Only 90 are needed. `advice_for_an_open_job_gives_whole_good_units` | Recommend `decrease_qty` to 90. |
+| 299. Put a fraction into each stored quantity of an item with whole units. `each_stored_fraction_of_a_whole_item_is_an_error` | Refuse the snapshot. The error names the field, the value, the record and the item. |
 
 Two earlier tests also cover dated sources. `adjacent_dated_routes_are_accepted` accepts a
 change from D90 to D91. `fenced_release_after_expiry_keeps_the_need_date_source` keeps the

@@ -160,6 +160,7 @@ Family of compatible units with one base unit.
 | `id` | uuid PK | UOM-type identity |
 | `code` | text UQ | Type code, e.g. `quantity`, `weight`, `volume` |
 | `name` | text | Display name |
+| `whole_units` | boolean NOT NULL DEFAULT false | True if each quantity in the base unit is a whole number for the items of this type. 0.5 dozen is allowed, because it is 6 each |
 
 **Note:** This is a UUID-identified unit family, not an integer-valued `*_type` classification lookup.
 
