@@ -35,6 +35,15 @@ pub struct CapacityInput {
     /// Dated jobs with known remaining work but no usable bookings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub existing_orders: Vec<ExistingOrder>,
+    /// Open seconds by work center of released work that was booked on days before today.
+    ///
+    /// These seconds can only delay the expected finish of a late lot. They take no
+    /// place from another lot. Only [Self::add_released_order] fills them, for the
+    /// simulation. A snapshot of the database books such seconds today.
+    ///
+    /// Not final: the planner checks these seconds, but does not use them yet.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub past_open_s: BTreeMap<ExtKey, i64>,
 }
 
 /// Seconds available on one local date.
@@ -135,6 +144,19 @@ pub struct ExistingOrder {
     pub operations: Vec<RemainingOperation>,
 }
 
+/// Hours of one operation of a released order, as MRP planned them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReleasedOperation<'a> {
+    /// Center performing the work.
+    pub work_center_id: &'a ExtKey,
+    /// Whole seconds still required, zero for finished work.
+    pub open_s: i64,
+    /// Seconds per day from the plan that released the order, also for days that are over.
+    ///
+    /// Empty only for a lot that was late in this plan. Such a lot has no hours.
+    pub booked: &'a BTreeMap<NaiveDate, i64>,
+}
+
 /// Setup and processing still required by one operation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RemainingOperation {
@@ -206,6 +228,57 @@ impl CapacityInput {
         } else {
             self.existing_orders.push(order);
         }
+    }
+
+    /// Books the hours of a released order on the days of its plan.
+    ///
+    /// Each booked day from today on keeps all its seconds, also if the work is
+    /// already done. So no other lot moves when work is early. Open seconds
+    /// above this sum belong to days that are over. They go to [Self::past_open_s].
+    /// A late lot without booked days books nothing.
+    ///
+    /// Use this for each order that the simulation released. Do not use
+    /// [Self::add_started_order] for it, which drops the first days of early work.
+    ///
+    /// # Errors
+    ///
+    /// Rejects negative seconds and an overflow of the sum.
+    pub fn add_released_order<'a>(
+        &mut self,
+        operations: impl IntoIterator<Item = ReleasedOperation<'a>>,
+        today: NaiveDate,
+    ) -> Result<(), PlanError> {
+        for op in operations {
+            if op.open_s < 0 || op.booked.values().any(|&s| s < 0) {
+                return Err(error::invalid_snapshot(
+                    "released operation seconds",
+                    "negative",
+                ));
+            }
+            if op.booked.is_empty() {
+                continue;
+            }
+            let days: BTreeMap<_, _> = op.booked.range(today..).map(|(&d, &s)| (d, s)).collect();
+            let overflow = || error::arithmetic_overflow("released operation seconds");
+            let kept = days
+                .values()
+                .try_fold(0_i64, |sum, &s| sum.checked_add(s))
+                .ok_or_else(overflow)?;
+            if op.open_s > kept {
+                let past = self
+                    .past_open_s
+                    .entry(op.work_center_id.clone())
+                    .or_default();
+                *past = past.checked_add(op.open_s - kept).ok_or_else(overflow)?;
+            }
+            if !days.is_empty() {
+                self.stored_operations.push(StoredOperation {
+                    work_center_id: op.work_center_id.clone(),
+                    days,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn center(&self, id: &ExtKey) -> Result<&WorkCenterCapacity, PlanError> {
@@ -317,6 +390,12 @@ impl CapacityInput {
             if op.remaining_s > 0 {
                 centers.insert(&op.work_center_id);
             }
+        }
+        for (id, &seconds) in &self.past_open_s {
+            if seconds < 0 {
+                return Err(error::invalid_snapshot("past open seconds", "negative"));
+            }
+            centers.insert(id);
         }
         for id in centers {
             self.check_week(id)?;

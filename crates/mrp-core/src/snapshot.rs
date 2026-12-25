@@ -10,7 +10,9 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::{DemandRef, EnabledSupply, ExtKey, OrderType, PoolNodeKey, SupplyRef, SupplyType};
+use crate::{
+    DemandRef, EnabledSupply, ExtKey, OrderType, PlanHistory, PoolNodeKey, SupplyRef, SupplyType,
+};
 
 /// All data needed to replay one planning run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +59,12 @@ pub struct PlanningSnapshot {
     /// one whose future lines were omitted. Older snapshots make no such claim.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub retained_orders: BTreeSet<EnabledSupply>,
+    /// Values of earlier plans, only from the simulation.
+    ///
+    /// `None` for a snapshot of the database. An empty history is not the same,
+    /// because it asks for the [origin of each lot](crate::CompactPlanningResult::lot_origin).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<PlanHistory>,
 }
 
 impl PlanningSnapshot {
@@ -398,6 +406,14 @@ pub struct SupplyOccurrence {
     pub started: bool,
     /// Scheduled physical receipt before goods processing, if known.
     pub fixed_receipt_date: Option<NaiveDate>,
+    /// First receipt date of the order, before goods processing.
+    ///
+    /// Set it only if it is before the expected receipt. The order then still covers
+    /// the need for which somebody placed it, and MRP plans no second order.
+    ///
+    /// Not final: the planner does not read this date yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wanted_date: Option<NaiveDate>,
     /// Revised receipt estimate, if supplied for an overdue order.
     pub revised_eta_date: Option<NaiveDate>,
     /// Nominal usable date after processing, including a firm planned order's frozen floor.

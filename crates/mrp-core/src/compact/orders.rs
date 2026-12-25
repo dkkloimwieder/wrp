@@ -66,6 +66,10 @@ impl<'a> Order<'a> {
             .expect("the good units of a planned lot must stay in range")
     }
 
+    pub(crate) fn trigger_type(&self) -> TriggerType {
+        self.trigger_type
+    }
+
     pub(crate) fn view(&self, position: usize) -> PlannedOrderView<'_> {
         PlannedOrderView {
             id: PlannedOrderId::from_slot(position),

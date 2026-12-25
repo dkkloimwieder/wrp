@@ -1,0 +1,163 @@
+//! Values that a later plan needs, and the first need of each lot.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use mrp_core::fixture::{SnapshotBuilder, day};
+use mrp_core::{
+    EarlyPart, ExtKey, LotSizingRule, PastGroup, PastOrder, PlanError, PlanHistory, PlannedOrderId,
+    PlanningSnapshot, TriggerType, plan_compact,
+};
+use rust_decimal::Decimal;
+
+/// Sales on days 10 and 13 in one lot, one sale on day 30, and a refill without a need.
+fn purchases() -> PlanningSnapshot {
+    let mut b = SnapshotBuilder::default();
+    let motor = b.item("motor");
+    let bolt = b.item("bolt");
+    b.buy(&motor, 2);
+    b.buy(&bolt, 2);
+    for due in [10, 13, 30] {
+        b.sale(&motor, 5, due);
+    }
+    let mut s = b.build();
+    s.policies[0].combine_days = 7;
+    s.policies[1].safety_stock_qty = Decimal::TEN;
+    s
+}
+
+#[test]
+fn first_needs_have_the_earliest_need_of_each_pegged_lot() -> Result<(), PlanError> {
+    let s = purchases();
+    let result = plan_compact(&s)?;
+    let needs = result.first_needs();
+    let mut found: Vec<_> = result
+        .planned_orders()
+        .map(|lot| {
+            let item = lot.node.item_id.0.clone();
+            (item, lot.quantity, needs.get(&lot.id).copied())
+        })
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            ("bolt".to_owned(), Decimal::TEN, None),
+            ("motor".to_owned(), Decimal::from(5), Some(day(30))),
+            ("motor".to_owned(), Decimal::TEN, Some(day(10))),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn only_a_history_asks_for_the_origins() -> Result<(), PlanError> {
+    let mut s = purchases();
+    let without = plan_compact(&s)?;
+    let first = PlannedOrderId(1);
+    assert_eq!(without.lot_origin(first), None);
+    assert_eq!(without.lot_group_id(first), None);
+    let without = without.into_owned();
+
+    s.history = Some(PlanHistory::default());
+    let with = plan_compact(&s)?;
+    assert!(with.lot_origin(first).is_some());
+    assert!(with.lot_group_id(first).is_some());
+    // An empty history does not change the plan.
+    assert_eq!(with.into_owned(), without);
+    Ok(())
+}
+
+#[test]
+fn lots_with_one_group_number_belong_together() -> Result<(), PlanError> {
+    let mut s = purchases();
+    s.sources[0].max_order_qty = Some(Decimal::from(4));
+    s.history = Some(PlanHistory::default());
+    let result = plan_compact(&s)?;
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for lot in result.planned_orders() {
+        let origin = result
+            .lot_origin(lot.id)
+            .expect("the snapshot has a history");
+        let id = result
+            .lot_group_id(lot.id)
+            .expect("the snapshot has a history");
+        assert_eq!(origin.group.trigger_type, lot.trigger_type);
+        assert!(origin.plan_release <= origin.plan_date);
+        assert!(origin.group.end > Some(origin.group.first_day));
+        let key = (lot.node.clone(), origin.group);
+        groups.entry(id).or_default().push((key, origin.number));
+    }
+    // Ten motors, five motors and the refill of the bolts.
+    let sizes: Vec<_> = groups.values().map(Vec::len).collect();
+    assert_eq!(sizes, [1, 3, 2]);
+    let mut keys = BTreeSet::new();
+    for rows in groups.values() {
+        assert!(keys.insert(&rows[0].0), "two groups have the same key");
+        assert!(rows.iter().all(|row| row.0 == rows[0].0));
+        let numbers: Vec<_> = rows.iter().map(|row| row.1).collect();
+        assert_eq!(numbers, (1..).take(rows.len()).collect::<Vec<u32>>());
+    }
+    Ok(())
+}
+
+#[test]
+fn only_a_period_group_has_no_end() -> Result<(), PlanError> {
+    let mut s = purchases();
+    s.policies[0].lot_sizing_rule = LotSizingRule::Poq;
+    s.policies[0].period_order_days = Some(10);
+    s.history = Some(PlanHistory::default());
+    let result = plan_compact(&s)?;
+    for lot in result.planned_orders() {
+        let origin = result
+            .lot_origin(lot.id)
+            .expect("the snapshot has a history");
+        assert_eq!(origin.group.end.is_none(), lot.node.item_id.0 == "motor");
+    }
+    Ok(())
+}
+
+#[test]
+fn snapshot_json_contains_the_new_fields_only_if_they_have_a_value()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut b = SnapshotBuilder::default();
+    let motor = b.item("motor");
+    b.buy(&motor, 2);
+    b.sale(&motor, 5, 10);
+    let purchase = b.po(&motor, 5, 12);
+    let mut s = b.build();
+    let text = serde_json::to_string(&s)?;
+    assert!(!text.contains("history") && !text.contains("wanted_date"));
+    assert_eq!(serde_json::from_str::<PlanningSnapshot>(&text)?, s);
+
+    s.history = Some(PlanHistory::default());
+    s.demands.push(s.demands[0].clone());
+    s.demands[1].demand = mrp_core::DemandRef::SalesOrderLine(ExtKey("second".into()));
+    let result = plan_compact(&s)?;
+    let origin = result
+        .lot_origin(PlannedOrderId(1))
+        .expect("one lot is planned")
+        .clone();
+    assert_eq!(origin.group.trigger_type, TriggerType::MrpShortage);
+    drop(result);
+    s.supplies[0].wanted_date = Some(day(10));
+    s.history = Some(PlanHistory {
+        groups: vec![PastGroup {
+            node: motor.clone(),
+            group: origin.group,
+        }],
+        orders: vec![PastOrder {
+            supply: purchase,
+            node: motor.clone(),
+            origin,
+            early_units: Decimal::TWO,
+            early_parts: vec![EarlyPart {
+                node: motor,
+                line_path: vec!["10".into(), "20".into()],
+                quantity: Decimal::ONE,
+            }],
+        }],
+    });
+    let text = serde_json::to_string(&s)?;
+    assert_eq!(serde_json::from_str::<PlanningSnapshot>(&text)?, s);
+    Ok(())
+}

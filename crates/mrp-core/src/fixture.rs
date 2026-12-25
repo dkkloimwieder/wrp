@@ -137,6 +137,7 @@ impl Default for SnapshotBuilder {
                 demands: vec![],
                 hard_allocations: vec![],
                 retained_orders: Default::default(),
+                history: None,
             },
         }
     }
@@ -370,6 +371,7 @@ impl SnapshotBuilder {
             start_qty: None,
             started: false,
             fixed_receipt_date: Some(day(receipt)),
+            wanted_date: None,
             revised_eta_date: None,
             available_date: (receipt >= 0).then(|| day(receipt)),
             start_date: None,

@@ -184,6 +184,7 @@ impl<'a> Occurrences<'a> {
             start_qty: None,
             started: false,
             fixed_receipt_date,
+            wanted_date: None,
             revised_eta_date: None,
             available_date,
             start_date: None,
@@ -343,6 +344,7 @@ async fn read_inputs(
         demands: Vec::new(),
         hard_allocations: Vec::new(),
         retained_orders: Default::default(),
+        history: None,
     };
     let catalog_only = editing.is_some();
     let revisions =

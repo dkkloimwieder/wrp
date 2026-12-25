@@ -19,6 +19,7 @@ mod error;
 )]
 pub mod fixture;
 pub mod graph;
+mod history;
 pub mod horizon;
 mod ids;
 pub mod lot_sizing;
@@ -38,12 +39,14 @@ pub use calendar::Calendar;
 #[doc(inline)]
 pub use capacity::{
     CapacityDay, CapacityInput, CapacityLoad, CapacityOperation, ExistingOrder, PlannedOrderLoad,
-    RemainingOperation, StoredOperation, WorkCenterCapacity,
+    ReleasedOperation, RemainingOperation, StoredOperation, WorkCenterCapacity,
 };
 #[doc(inline)]
 pub use compact::{CompactPlanningResult, PeggingView, PlannedOrderView, RequirementView};
 #[doc(inline)]
 pub use error::PlanError;
+#[doc(inline)]
+pub use history::{EarlyPart, LotGroup, LotGroupId, LotOrigin, PastGroup, PastOrder, PlanHistory};
 #[doc(inline)]
 pub use ids::{
     DemandRef, EnabledSupply, ExtKey, NodeKey, PlannedOrderId, PoolNodeKey, ReqId, SupplyRef,
@@ -105,5 +108,8 @@ fn plan_stages(
     // Steps 5–6 propagate delays, reconcile coverage and check conservation.
     propagate::run(snapshot, &calendars, inputs, &mut result)?;
     finished("propagate");
+    if snapshot.history.is_some() {
+        result.lot_origins = Some(history::lot_origins(snapshot, &result.planned_orders));
+    }
     Ok(result)
 }

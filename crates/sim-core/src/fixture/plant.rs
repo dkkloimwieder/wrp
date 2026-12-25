@@ -510,6 +510,7 @@ impl PlantSpec {
                 .collect(),
             hard_allocations: Vec::new(),
             retained_orders: BTreeSet::new(),
+            history: None,
         }
     }
 

@@ -182,6 +182,7 @@ async fn partial_job_uses_site_workdays_and_input_line_pool(pool: PgPool) -> Tes
             start_qty: None,
             started: true,
             fixed_receipt_date: Some(day(4)),
+            wanted_date: None,
             revised_eta_date: None,
             available_date: Some(day(8)),
             start_date: Some(day(-4)),

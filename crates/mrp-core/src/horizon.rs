@@ -344,6 +344,7 @@ impl<'a> Routes<'a> {
                 demands: Vec::new(),
                 hard_allocations: Vec::new(),
                 retained_orders: Default::default(),
+                history: None,
             },
         }
     }

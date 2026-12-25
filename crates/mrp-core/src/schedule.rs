@@ -407,6 +407,33 @@ pub(crate) fn receipt_by(
     destination.sub_working_days(deadline, gr_days)
 }
 
+/// Returns the due date of an order from its planned receipt and its first need.
+///
+/// This is the earlier of the planned receipt and the last receipt that is in time
+/// for the first need. An order that fits keeps its planned receipt. A late order
+/// gets the date of its need, so it keeps its place before newer work. Without a
+/// need, the planned receipt counts.
+///
+/// Take the first need from
+/// [first_needs](crate::CompactPlanningResult::first_needs) or from the stored pegs of
+/// the run that planned the order. Set the due date at the release or at the
+/// conversion, and do not change it later.
+///
+/// # Errors
+///
+/// Returns a scheduling conflict if the calendar has too many closed days before the need.
+pub fn due_date(
+    site: &Calendar<'_>,
+    receipt_date: NaiveDate,
+    first_need: Option<NaiveDate>,
+    gr_days: u32,
+) -> Result<NaiveDate, PlanError> {
+    match first_need {
+        Some(need) => Ok(receipt_date.min(receipt_by(site, need, gr_days)?)),
+        None => Ok(receipt_date),
+    }
+}
+
 /// Counts the working days of a run that ends on the given date.
 ///
 /// Propagation starts on the first working day and adds the run duration
@@ -443,7 +470,7 @@ mod tests {
     use chrono::NaiveDate;
     use proptest::prelude::*;
 
-    use super::{CalendarIndex, Route, Schedule, add_gr_days, add_run_days};
+    use super::{CalendarIndex, Route, Schedule, add_gr_days, add_run_days, due_date};
     use crate::{
         ExtKey, PlanError, PlanningSnapshot, SourceType,
         fixture::{SnapshotBuilder, day},
@@ -484,6 +511,28 @@ mod tests {
 
     fn route(snapshot: &PlanningSnapshot) -> Result<Route<'_>, PlanError> {
         CalendarIndex::new(snapshot)?.for_source(&snapshot.sources[0])
+    }
+
+    #[test]
+    fn only_a_late_order_gets_the_due_date_of_its_need() -> Result<(), PlanError> {
+        // Day 11 is a Friday, and the site is closed on weekends.
+        let data = snapshot(SourceType::Buy, DAILY, WEEKDAYS, 1);
+        let route = route(&data)?;
+        let site = &route.destination;
+        for (receipt, need, gr, due) in [
+            (8, Some(11), 0, 8),
+            (11, Some(11), 0, 11),
+            // Other work took the hours, and the receipt is late.
+            (18, Some(11), 0, 11),
+            // Goods processing needs Thursday and Friday for a need on Sunday.
+            (18, Some(13), 2, 9),
+            // A refill can serve a sale far away. It keeps its day.
+            (8, Some(60), 0, 8),
+            (8, None, 2, 8),
+        ] {
+            assert_eq!(due_date(site, day(receipt), need.map(day), gr)?, day(due));
+        }
+        Ok(())
     }
 
     #[test]

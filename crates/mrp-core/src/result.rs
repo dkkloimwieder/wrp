@@ -43,8 +43,7 @@ pub enum OrderType {
 }
 
 /// Reason a new order was planned.
-#[cfg_attr(feature = "test-util", derive(PartialOrd, Ord))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TriggerType {
     /// Dated demand exceeded available supply.

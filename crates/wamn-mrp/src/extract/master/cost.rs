@@ -68,6 +68,7 @@ pub async fn cost_snapshot(
         demands: Vec::new(),
         hard_allocations: Vec::new(),
         retained_orders: Default::default(),
+        history: None,
     })
 }
 

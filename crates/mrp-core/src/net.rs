@@ -408,6 +408,7 @@ fn net_pools<'a>(
             actions: plan.result.actions,
             planned_order_loads: plan.result.planned_order_loads,
             capacity_loads: plan.result.capacity_loads,
+            lot_origins: None,
         },
         ProjectionInputs {
             requirement_keys: plan.requirement_keys,

@@ -2,8 +2,8 @@
 use chrono::NaiveDate;
 use mrp_core::{
     ActionType, CapacityDay, CapacityInput, CapacityOperation, ExistingOrder, ExtKey,
-    LotSizingRule, OrderType, PlanningMethod, PlanningResult, PlanningSnapshot, RemainingOperation,
-    StoredOperation, WorkCenterCapacity,
+    LotSizingRule, OrderType, PlanError, PlanningMethod, PlanningResult, PlanningSnapshot,
+    ReleasedOperation, RemainingOperation, StoredOperation, WorkCenterCapacity,
     fixture::{SnapshotBuilder, day},
     plan,
 };
@@ -32,6 +32,56 @@ fn center(hours: i64, bucket: i64) -> WorkCenterCapacity {
         dates: BTreeMap::new(),
     }
 }
+fn released(
+    open_h: i64,
+    booked: &[(i32, i64)],
+) -> Result<(Vec<StoredOperation>, BTreeMap<ExtKey, i64>), PlanError> {
+    let booked = booked.iter().map(|&(d, h)| (day(d), h * H)).collect();
+    let work_center_id = key("W");
+    let mut c = CapacityInput::default();
+    c.add_released_order(
+        [ReleasedOperation {
+            work_center_id: &work_center_id,
+            open_s: open_h * H,
+            booked: &booked,
+        }],
+        day(3),
+    )?;
+    Ok((c.stored_operations, c.past_open_s))
+}
+
+#[test]
+fn a_released_order_keeps_its_booked_days_and_counts_older_hours_apart() -> Result<(), PlanError> {
+    let past = |hours: i64| BTreeMap::from([(key("W"), hours * H)]);
+    let days = |rows: &[(i32, i64)]| {
+        vec![StoredOperation {
+            work_center_id: key("W"),
+            days: rows.iter().map(|&(d, h)| (day(d), h * H)).collect(),
+        }]
+    };
+    let plan = [(2, 8), (3, 8), (4, 2)];
+    // The work waits, is on time, and is done early.
+    assert_eq!(released(18, &plan)?, (days(&plan[1..]), past(8)));
+    assert_eq!(released(10, &plan)?, (days(&plan[1..]), BTreeMap::new()));
+    assert_eq!(released(0, &plan)?, (days(&plan[1..]), BTreeMap::new()));
+    // All booked days are over, and the lot is still open.
+    assert_eq!(released(5, &plan[..1])?, (vec![], past(5)));
+    // The lot was late when the plan released it.
+    assert_eq!(released(18, &[])?, (vec![], BTreeMap::new()));
+    assert!(released(-1, &plan).is_err());
+    assert!(released(1, &[(4, -1)]).is_err());
+    Ok(())
+}
+
+#[test]
+fn past_open_seconds_need_a_known_center_and_no_minus() {
+    for (center, seconds, valid) in [("W", 5, true), ("W", -1, false), ("other", 5, false)] {
+        let mut s = shop(8, 1, 10);
+        cap(&mut s).past_open_s.insert(key(center), seconds);
+        assert_eq!(plan(&s).is_ok(), valid, "{center} {seconds}");
+    }
+}
+
 fn op(name: &str, wc: &str, hours: i64) -> CapacityOperation {
     CapacityOperation {
         bom_operation_id: key(name),
