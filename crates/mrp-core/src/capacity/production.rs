@@ -233,11 +233,9 @@ impl Production<'_> {
         }
         loop {
             if let Some(rows) = shop.walk(steps, Direction::Backward, date, blocked, false)? {
-                // A source gap can move the scheduling day beyond the original need.
-                // A late zero-day placement can also be due to a buffered sibling.
-                if self.buffer_days == 0
-                    || self.day <= self.need
-                    || self.dates(&rows, buffer)?.2 <= self.need
+                // A source gap can move the scheduling day beyond the original need. A lot
+                // without any buffer is right there, also if it is late.
+                if buffer == 0 || self.day <= self.need || self.dates(&rows, buffer)?.2 <= self.need
                 {
                     return Ok(Some((rows, buffer)));
                 }

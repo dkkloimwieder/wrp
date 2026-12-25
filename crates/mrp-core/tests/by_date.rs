@@ -6,6 +6,8 @@ use mrp_core::{PlanningSnapshot, SupplyType, plan};
 
 #[path = "by_date/plant.rs"]
 mod plant;
+#[path = "by_date/review.rs"]
+mod review;
 #[path = "by_date/rules.rs"]
 mod rules;
 #[path = "by_date/timing.rs"]

@@ -16,7 +16,7 @@ use super::plant::key;
 const HOUR: i64 = 3600;
 
 /// Adds a station with eight hours on each day and a rate of one unit in one hour.
-fn hours(s: &mut PlanningSnapshot) {
+pub fn hours(s: &mut PlanningSnapshot) {
     let mut c = CapacityInput::default();
     let day = CapacityDay {
         station_s: 8 * HOUR,
@@ -44,7 +44,7 @@ fn hours(s: &mut PlanningSnapshot) {
 }
 
 /// A pump with a lead time of 12 days that needs one hour of work, and its sales.
-fn pumps(sales: &[(i32, i32)]) -> (PlanningSnapshot, PoolNodeKey) {
+pub fn pumps(sales: &[(i32, i32)]) -> (PlanningSnapshot, PoolNodeKey) {
     let mut b = SnapshotBuilder::default();
     let pump = b.item("pump");
     let bom = b.bom(&pump);
@@ -59,7 +59,7 @@ fn pumps(sales: &[(i32, i32)]) -> (PlanningSnapshot, PoolNodeKey) {
 }
 
 /// A motor that takes three days to buy, and its sales.
-fn motors(sales: &[(i32, i32)], combine_days: u32) -> (PlanningSnapshot, PoolNodeKey) {
+pub fn motors(sales: &[(i32, i32)], combine_days: u32) -> (PlanningSnapshot, PoolNodeKey) {
     let mut b = SnapshotBuilder::default();
     let motor = b.item("motor");
     b.buy(&motor, 3);
@@ -74,14 +74,14 @@ fn motors(sales: &[(i32, i32)], combine_days: u32) -> (PlanningSnapshot, PoolNod
 }
 
 /// A purchase of an earlier plan. Early units are in stock before the plan date.
-struct Purchase {
-    ordered: i32,
-    early: i32,
+pub struct Purchase {
+    pub ordered: i32,
+    pub early: i32,
     /// Plan date, first day and end of the group.
-    dates: (i32, i32, i32),
+    pub dates: (i32, i32, i32),
 }
 
-fn add(s: &mut PlanningSnapshot, node: &PoolNodeKey, order: &Purchase) {
+pub fn add(s: &mut PlanningSnapshot, node: &PoolNodeKey, order: &Purchase) {
     let (plan_date, first_day, end) = order.dates;
     let group = LotGroup {
         first_day: day(first_day),
@@ -123,15 +123,52 @@ fn add(s: &mut PlanningSnapshot, node: &PoolNodeKey, order: &Purchase) {
     });
 }
 
+/// Adds a closed job for a pump that took motors early.
+///
+/// The dates are the release of its plan and its real release.
+pub fn add_closed_job(s: &mut PlanningSnapshot, part: &PoolNodeKey, units: i32, dates: (i32, i32)) {
+    let (plan_release, release) = dates;
+    s.history.as_mut().unwrap().orders.push(PastOrder {
+        supply: SupplyRef::External {
+            supply_type: SupplyType::WorkOrder,
+            id: key("closed job"),
+        },
+        node: PoolNodeKey {
+            item_id: key("pump"),
+            ..part.clone()
+        },
+        origin: LotOrigin {
+            plan_date: day(plan_release + 1),
+            plan_release: day(plan_release),
+            group: LotGroup {
+                first_day: day(plan_release + 1),
+                end: Some(day(plan_release + 2)),
+                trigger_type: TriggerType::MrpShortage,
+            },
+            number: 1,
+            priority: 0,
+            refill_rank: false,
+        },
+        release_date: day(release),
+        open_parts: Vec::new(),
+        early_units: Decimal::ZERO,
+        early_parts: vec![EarlyPart {
+            node: part.clone(),
+            line_path: vec!["10".into()],
+            quantity: units.into(),
+        }],
+    });
+}
+
 /// Quantity, release and receipt of each new lot.
-fn new_lots(s: &PlanningSnapshot) -> Vec<(Decimal, NaiveDate, NaiveDate)> {
+pub fn new_lots(s: &PlanningSnapshot) -> Vec<(Decimal, NaiveDate, NaiveDate)> {
     let result = plan(s).unwrap();
     let rows = result.planned_orders.iter();
     rows.map(|o| (o.quantity, o.release_date, o.receipt_date))
         .collect()
 }
 
-fn lot(units: i32, release: i32, receipt: i32) -> (Decimal, NaiveDate, NaiveDate) {
+pub fn lot(units: i32, release: i32, receipt: i32) -> (Decimal, NaiveDate, NaiveDate) {
     (units.into(), day(release), day(receipt))
 }
 
@@ -271,24 +308,7 @@ fn early_parts_do_not_change_the_order_for_another_need() {
             dates: (20, 20, 21),
         },
     );
-    let pump = PoolNodeKey {
-        item_id: key("pump"),
-        ..motor.clone()
-    };
-    let mut job = s.history.as_ref().unwrap().orders[0].clone();
-    job.supply = SupplyRef::External {
-        supply_type: SupplyType::WorkOrder,
-        id: key("closed job"),
-    };
-    job.node = pump;
-    job.early_parts.push(EarlyPart {
-        node: motor,
-        line_path: vec!["10".into()],
-        quantity: Decimal::TEN,
-    });
-    job.origin.plan_release = day(20);
-    job.release_date = day(19);
-    s.history.as_mut().unwrap().orders.push(job);
+    add_closed_job(&mut s, &motor, 10, (20, 19));
     let result = plan(&s).unwrap();
     // MRP orders nothing. The purchase for the job now covers the sale and is late.
     assert!(
