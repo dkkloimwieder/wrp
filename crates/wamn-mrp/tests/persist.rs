@@ -416,7 +416,7 @@ async fn phantom_leaves_retain_parent_while_hold_and_shortage_stay_distinct(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn hard_inventory_blocked_stock_and_overdue_receipts_remain_distinct(
+async fn hard_inventory_blocked_stock_and_undated_receipts_remain_distinct(
     pool: PgPool,
 ) -> TestResult {
     let f = Fixture::new(pool.clone()).await?;
@@ -425,7 +425,11 @@ async fn hard_inventory_blocked_stock_and_overdue_receipts_remain_distinct(
     let bin = f.stock("bin", item, 2).await?;
     let hold = f.inspection_stock("hold", item, 3).await?;
     let po = f.purchase_order("po").await?;
-    let line = f.purchase_line(po, 1, item, 5, 0, -2).await?;
+    let line = f.purchase_line(po, 1, item, 5, 0, 2).await?;
+    // Without a date, nobody knows when the units arrive.
+    sqlx::query("UPDATE purchase_order_line SET requested_at = NULL, promised_at = NULL")
+        .execute(&pool)
+        .await?;
     let sale = f
         .sales_line(f.sales_order("sale").await?, 1, item, 10, 0, 4)
         .await?;

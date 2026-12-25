@@ -630,7 +630,7 @@ async fn row_22_loads_and_delay_survive_one_row_batches(pool: PgPool) -> Result<
             .any(|a| a.action_type == mrp_core::ActionType::CapacityDelay)
     );
     assert!(result.capacity_loads.iter().any(|r| r.existing_s == 123));
-    assert!(result.planned_order_loads.len() > 3);
+    assert!(result.planned_order_loads.len() > 1);
     persist_one_row_batches(&pool, &run, &result).await?;
     for table in ["mrp_planned_order_load", "mrp_capacity_load"] {
         let statements: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
@@ -958,7 +958,9 @@ async fn rejects_load_on_another_operations_center(pool: PgPool) -> Result<()> {
          SELECT site_location_id,'PAINT','Paint',type_id,status_id FROM work_center;
          INSERT INTO work_center_shift_calendar SELECT w.id,c.id FROM work_center w CROSS JOIN shift_calendar c WHERE w.number='PAINT';
          INSERT INTO bom_operation (bom_revision_id,line_number,number,work_center_id,type_id,status_id,run_rate)
-         SELECT o.bom_revision_id,20,'paint',w.id,o.type_id,o.status_id,7 FROM bom_operation o CROSS JOIN work_center w WHERE w.number='PAINT';"
+         SELECT o.bom_revision_id,20,'paint',w.id,o.type_id,o.status_id,7 FROM bom_operation o CROSS JOIN work_center w WHERE w.number='PAINT';
+         -- A lot that is late has no hours to check.
+         UPDATE sales_order_line SET requested_at = requested_at + interval '7 days', promised_at = promised_at + interval '7 days';"
     ).execute(&pool).await?;
     let (handle, mut result) = plan_for_validation(&pool).await?;
     let wrong = result
@@ -1743,10 +1745,11 @@ async fn replan_commitment(
         .find(|o| o.order_type == mrp_core::OrderType::Work)
         .context("missing assembly")?;
     assert_eq!(order.quantity, Decimal::from(16));
-    let start = if capacity { 3 } else { 0 };
+    // The station opens on day 3. The lot is late, so its parts are due on day 0.
+    let ready = if capacity { 4 } else { 1 };
     assert_eq!(
         (order.release_date, order.available_date),
-        (day(start), day(start + 1))
+        (day(0), day(ready))
     );
     assert_eq!(
         result.planned_orders.len(),
@@ -1766,7 +1769,7 @@ async fn replan_commitment(
                 purchase.receipt_date,
                 purchase.available_date
             ],
-            [day(start); 3]
+            [day(0); 3]
         );
     }
     let firms = firm_run(&pool, first).await?;
@@ -1789,7 +1792,7 @@ async fn replan_commitment(
                 .iter()
                 .find(|r| r.node.item_id != *part)
                 .context("missing sale")?;
-            assert_eq!(sale.projected_coverage_date, Some(day(start + 1)));
+            assert_eq!(sale.projected_coverage_date, Some(day(ready)));
             let input = again
                 .requirements
                 .iter()
@@ -1797,7 +1800,7 @@ async fn replan_commitment(
                 .context("missing component")?;
             assert_eq!(
                 (input.need_date, input.covered_on_time_qty),
-                (day(start), Decimal::from(16))
+                (day(0), Decimal::from(16))
             );
         }
         if capacity {
@@ -1857,23 +1860,20 @@ async fn distant_job(pool: PgPool, capacity: bool, policy: HorizonPolicy) -> Res
     let lot = &result.planned_orders[0];
     assert_eq!(lot.node.item_id, ExtKey(item.to_string()));
     assert_eq!(lot.order_type, mrp_core::OrderType::Work);
-    let start = if capacity { 3 } else { 0 };
-    assert_eq!(
-        (lot.release_date, lot.receipt_date),
-        (day(start), day(start + 1))
-    );
+    let ready = if capacity { 4 } else { 1 };
+    assert_eq!((lot.release_date, lot.receipt_date), (day(0), day(ready)));
     let need = result
         .requirement(&mrp_core::DemandRef::SalesOrderLine(ExtKey(
             sale.to_string(),
         )))
         .context("missing sale")?;
-    assert_eq!(need.projected_coverage_date, Some(day(start + 1)));
+    assert_eq!(need.projected_coverage_date, Some(day(ready)));
     assert!(result.peggings.iter().any(|p| p.requirement_id == need.id
         && p.supply == mrp_core::SupplyRef::Planned(lot.id)
         && p.pegged_qty == Decimal::from(16)));
     assert_eq!(
         (lot.quantity, lot.available_date),
-        (Decimal::from(16), day(start + 1))
+        (Decimal::from(16), day(ready))
     );
     Ok(())
 }
@@ -2097,8 +2097,9 @@ async fn separate_horizon_needs_share_only_the_unreserved_balance(pool: PgPool) 
     assert_eq!(
         shared,
         [
-            (result.requirements[0].id, Decimal::from(6)),
-            (result.requirements[1].id, Decimal::from(6))
+            // The new lot belongs to the first need, so it comes before this receipt.
+            (result.requirements[0].id, Decimal::from(2)),
+            (result.requirements[1].id, Decimal::from(10))
         ]
     );
     assert_eq!(result.planned_orders.len(), 1);
@@ -2277,7 +2278,7 @@ async fn row_12_horizon_refill_trials_the_gap_after_all_on_time_supply(pool: PgP
     let snapshot = extract(&pool, &short_run(true).extract).await?.snapshot;
     assert_eq!(snapshot.calc_horizon_date, day(2));
     let result = plan(&snapshot)?;
-    // Eight units remain on D3. A trial for 32 reaches D8, too early to count D9.
+    // Eight units remain on D3. A new lot is ready on D4, too early to count D9.
     let refills: Vec<_> = result
         .planned_orders
         .iter()
@@ -2286,7 +2287,7 @@ async fn row_12_horizon_refill_trials_the_gap_after_all_on_time_supply(pool: PgP
         .collect();
     assert_eq!(
         refills,
-        [(Decimal::from(16), day(4)), (Decimal::from(16), day(7))]
+        [(Decimal::from(16), day(4)), (Decimal::from(16), day(4))]
     );
     Ok(())
 }

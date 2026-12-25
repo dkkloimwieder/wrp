@@ -16,14 +16,12 @@
     JOIN unit_of_measure wu ON wu.id = s.order_unit
     UNION ALL
     -- A firm order without bookings uses its own revision, even if the
-    -- source no longer selects that revision for new lots. An order from a past due
-    -- lot has no bookings. Its required release is over, so the search goes forward.
-    SELECT true, f.id, coalesce(p.required_release_date, f.receipt_date), l.subsidiary_id, o.id, o.work_center_id,
+    -- source no longer selects that revision for new lots. An order from a late lot
+    -- has no bookings either.
+    SELECT true, f.id, f.receipt_date, l.subsidiary_id, o.id, o.work_center_id,
            o.line_number, coalesce(o.number, f.id::text), o.setup_time, o.run_rate, 1, false,
            f.start_qty, f.start_qty, true
     FROM mrp_firm_planned_order f JOIN location l ON l.id = f.site_location_id
-    LEFT JOIN mrp_planned_order p
-           ON p.mrp_run_id = f.origin_run_id AND p.id = f.origin_planned_order_id AND p.past_due
     LEFT JOIN (bom_operation o JOIN bom_operation_status os ON os.id = o.status_id AND os.code = 'active')
            ON o.bom_revision_id = f.bom_revision_id
     WHERE f.status = 'firmed' AND f.order_type = 'work'
