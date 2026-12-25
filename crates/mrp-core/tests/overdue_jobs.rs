@@ -2,8 +2,8 @@
 
 use mrp_core::fixture::{SnapshotBuilder, day};
 use mrp_core::{
-    ActionType, LotSizingRule, PlanError, PlanningMethod, PlanningResult, PlanningSnapshot,
-    PoolNodeKey, plan,
+    ActionType, CapacityInput, LotSizingRule, PlanError, PlanningMethod, PlanningResult,
+    PlanningSnapshot, PoolNodeKey, SupplyOccurrence, plan,
 };
 use rust_decimal::Decimal;
 
@@ -53,9 +53,8 @@ fn row_258_an_overdue_job_covers_its_need_on_each_later_day() -> Result<(), Plan
         assert!(peg.late && !peg.supply_uncertain);
         // The planner still sees that the date of the job is over.
         let available = day(today + 2);
-        let reason = format!(
-            "Receipt job-5 for item pump is overdue. It is projected to be available on {available}."
-        );
+        let reason =
+            format!("Receipt job-5 for item pump is overdue. It is expected on {available}.");
         let messages = messages(result);
         assert_eq!(
             messages[0],
@@ -94,20 +93,99 @@ fn row_260_an_overdue_job_without_a_need_keeps_its_message() -> Result<(), PlanE
 }
 
 #[test]
-fn row_261_an_overdue_purchase_or_transfer_stays_uncertain() -> Result<(), PlanError> {
+fn row_261_an_overdue_purchase_or_transfer_covers_its_need_today() -> Result<(), PlanError> {
+    for transfer in [false, true] {
+        let (mut b, pump) = pump();
+        let origin = b.site(&mrp_core::ExtKey("daily".into()));
+        b.sale(&pump, 5, -1);
+        if transfer {
+            b.transfer_in_transit("transfer", &pump, &origin, 5, -1);
+        } else {
+            b.po(&pump, 5, -1);
+        }
+        on_five_days(b.build(), |today, result| {
+            assert!(result.planned_orders.is_empty(), "day {today}");
+            let peg = &result.peggings[0];
+            assert_eq!(peg.effective_avail_date, Some(day(today)));
+            assert!(peg.late && !peg.supply_uncertain);
+            let first = &result.actions[0];
+            assert_eq!(first.action_type, ActionType::LateComponent);
+            let expected = format!(
+                "for item pump is overdue. It is expected on {}.",
+                day(today)
+            );
+            assert!(first.reason.ends_with(&expected), "{}", first.reason);
+        })?;
+    }
+    Ok(())
+}
+
+// A purchase of 5 units for the sale of day 5 and a second sale far away.
+fn purchase(capacity: bool, change: impl FnOnce(&mut SupplyOccurrence)) -> PlanningSnapshot {
     let (mut b, pump) = pump();
-    let origin = b.site(&mrp_core::ExtKey("daily".into()));
-    b.sale(&pump, 5, 9);
-    b.po(&pump, 5, -1);
-    b.transfer_in_transit("transfer", &pump, &origin, 5, -1);
-    let result = plan(&b.build())?;
-    assert_eq!(new_units(&result), 5.into());
-    assert_eq!(
-        result
-            .actions_by_type(ActionType::ReviewDisplacedReceipt)
-            .count(),
-        2
-    );
+    b.sale(&pump, 5, 5);
+    b.sale(&pump, 5, 40);
+    b.po(&pump, 5, 5);
+    let mut s = b.build();
+    change(&mut s.supplies[0]);
+    if capacity {
+        s.capacity = Some(CapacityInput::default());
+    }
+    s
+}
+
+#[test]
+fn a_late_purchase_gets_no_second_order() -> Result<(), PlanError> {
+    for capacity in [false, true] {
+        // The purchase does not come, and nobody gives a new date.
+        for late in [1, 5, 10] {
+            let mut s = purchase(capacity, |_| {});
+            s.snapshot_date = day(5 + late);
+            let result = plan(&s)?;
+            assert_eq!(new_units(&result), 5.into(), "{late} days, {capacity}");
+            assert_eq!(result.peggings[0].effective_avail_date, Some(day(5 + late)));
+        }
+        // The vendor promises a later day. The purchase stays the order for day 5.
+        for late in [1, 5, 10] {
+            let s = purchase(capacity, |row| {
+                row.wanted_date = Some(day(5));
+                row.fixed_receipt_date = Some(day(5 + late));
+                row.available_date = row.fixed_receipt_date;
+            });
+            let result = plan(&s)?;
+            assert_eq!(new_units(&result), 5.into(), "{late} days, {capacity}");
+            let row = &result.requirements[0];
+            assert_eq!((row.need_date, row.covered_late_qty), (day(5), 5.into()));
+            assert_eq!(row.projected_coverage_date, Some(day(5 + late)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_moved_purchase_counts_from_the_earlier_date() -> Result<(), PlanError> {
+    for (wanted, expected) in [(5, 3), (3, 5), (3, 30)] {
+        let s = purchase(false, |row| {
+            row.wanted_date = Some(day(wanted));
+            row.fixed_receipt_date = Some(day(expected));
+            row.available_date = row.fixed_receipt_date;
+        });
+        let result = plan(&s)?;
+        assert_eq!(new_units(&result), 5.into(), "{wanted} {expected}");
+        let row = &result.requirements[0];
+        let covered = result
+            .pegs(row.id)
+            .next()
+            .and_then(|peg| peg.effective_avail_date);
+        assert_eq!((row.need_date, covered), (day(5), Some(day(expected))));
+    }
+    // Without the first date, a distant receipt covers only the distant need.
+    let s = purchase(false, |row| {
+        row.fixed_receipt_date = Some(day(30));
+        row.available_date = row.fixed_receipt_date;
+    });
+    let first = plan(&s)?.planned_orders.remove(0);
+    assert_eq!(first.available_date, day(5));
     Ok(())
 }
 

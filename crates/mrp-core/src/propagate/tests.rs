@@ -588,7 +588,7 @@ fn overdue_work_order_with_stocked_input_keeps_a_date() -> Result<(), PlanError>
     );
     assert_eq!(
         result.actions[0].reason,
-        "Receipt work:WO1 for item product is overdue. It is projected to be available on 2026-01-06."
+        "Receipt work:WO1 for item product is overdue. It is expected on 2026-01-06."
     );
     Ok(())
 }
@@ -685,7 +685,7 @@ fn one_uncertain_hard_unit_invalidates_otherwise_dated_coverage() -> Result<(), 
         let locked = if blocked {
             b.blocked_inventory(&child, 1)
         } else {
-            b.po(&child, 1, -1)
+            b.undated_po(&child, 1)
         };
         b.hard_allocation(&locked, &input, 1);
         b.po(&child, 1, 3);

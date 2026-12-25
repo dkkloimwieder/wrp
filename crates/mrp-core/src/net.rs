@@ -33,7 +33,7 @@ mod state;
 
 pub(crate) use actions::receipt_target;
 pub(crate) use lineage::Lineage;
-pub(crate) use state::{is_overdue_job, receipt_timing};
+pub(crate) use state::{is_overdue, physical_date, receipt_timing};
 
 /// Run-local output and the pools still waiting for their parents to finish.
 #[derive(Debug)]
@@ -143,6 +143,8 @@ pub(crate) struct UnassignedReceipt<'a> {
     pub(crate) quantity: Decimal,
     pub(crate) scheduled_date: Option<NaiveDate>,
     pub(crate) uncertain: bool,
+    /// The original date is over. MRP proposes no change of such an order.
+    pub(crate) overdue: bool,
     /// Position after past-due releases and before lot expiries in this pool.
     pub(crate) after_actions: usize,
 }
@@ -903,7 +905,8 @@ mod tests {
     }
 
     #[test]
-    fn past_revised_eta_date_keeps_a_po_out_of_the_reorder_position() -> Result<(), PlanError> {
+    fn an_overdue_po_counts_for_the_reorder_position_and_an_undated_one_does_not()
+    -> Result<(), PlanError> {
         let mut b = SnapshotBuilder::default();
         let item = b.item("gear");
         b.buy(&item, 1);
@@ -914,23 +917,25 @@ mod tests {
         policy.reorder_point_qty = Some(5.into());
         policy.lot_sizing_rule = crate::LotSizingRule::MinMax;
         policy.max_stock_qty = Some(12.into());
-        snapshot.supplies[0].revised_eta_date = Some(day(-1));
 
+        for eta in [None, Some(-1), Some(0), Some(1)] {
+            snapshot.supplies[0].revised_eta_date = eta.map(day);
+            assert!(!pool(&grouped(&snapshot)?, &item).supplies[&po].uncertain);
+            assert!(crate::plan(&snapshot)?.planned_orders.is_empty());
+        }
+
+        snapshot.supplies[0].revised_eta_date = None;
+        snapshot.supplies[0].fixed_receipt_date = None;
+        snapshot.supplies[0].available_date = None;
         let result = crate::plan(&snapshot)?;
         assert_eq!(result.planned_orders.len(), 1);
         assert_eq!(result.planned_orders[0].quantity, Decimal::from(12));
         assert!(pool(&grouped(&snapshot)?, &item).supplies[&po].uncertain);
-
-        for eta in [0, 1] {
-            snapshot.supplies[0].revised_eta_date = Some(day(eta));
-            assert!(!pool(&grouped(&snapshot)?, &item).supplies[&po].uncertain);
-            assert!(crate::plan(&snapshot)?.planned_orders.is_empty());
-        }
         Ok(())
     }
 
     #[test]
-    fn only_a_revised_eta_date_restores_an_overdue_po_to_the_queue() -> Result<(), PlanError> {
+    fn overdue_pos_join_the_queue_today_and_undated_ones_stay_out() -> Result<(), PlanError> {
         let mut b = SnapshotBuilder::default();
         let weekdays = b.calendar(0b001_1111);
         let site = b.site(&weekdays);
@@ -947,12 +952,13 @@ mod tests {
 
         let nodes = grouped(&snapshot)?;
         let pool = pool(&nodes, &item);
-        assert!(pool.supplies[&overdue].uncertain);
+        assert_eq!(pool.supplies[&overdue].netting_date, Some(day(0)));
+        assert!(!pool.supplies[&overdue].uncertain);
         assert!(pool.supplies[&undated].uncertain);
-        assert_eq!(pool.uncertain, [overdue, undated]);
+        assert_eq!(pool.uncertain, [undated]);
         assert_eq!(pool.supplies[&revised].netting_date, Some(day(7))); // Monday
         assert!(!pool.supplies[&revised].uncertain);
-        assert_eq!(pool.queue, [revised]);
+        assert_eq!(pool.queue, [overdue, revised]);
         Ok(())
     }
 

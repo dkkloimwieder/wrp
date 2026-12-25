@@ -58,7 +58,7 @@ pub(super) fn pre_match(
         *open = qty::checked_sub(*open, quantity)?;
         supply.remaining_qty = qty::checked_sub(supply.remaining_qty, quantity)?;
 
-        let effective_avail_date = supply.netting_date.filter(|_| !supply.uncertain);
+        let effective_avail_date = supply.expected_date().filter(|_| !supply.uncertain);
         peggings.push(Pegging {
             requirement_id: requirement.id,
             pegging_type: PeggingType::Hard,
@@ -211,16 +211,14 @@ mod tests {
     }
 
     #[test]
-    fn overdue_po_stays_reserved_without_a_date_or_blocked_action() -> Result<(), PlanError> {
+    fn undated_po_stays_reserved_without_a_date_or_blocked_action() -> Result<(), PlanError> {
         let mut b = SnapshotBuilder::default();
         let item = b.item("part");
         b.buy(&item, 1);
-        let po = b.po(&item, 5, -1);
+        let po = b.undated_po(&item, 5);
         let sale = b.sale(&item, 5, 2);
         b.hard_allocation(&po, &sale, 5);
-        let mut snapshot = b.build();
-        // Even a nominal availability after need is unreliable without a revised ETA.
-        snapshot.supplies[0].available_date = Some(day(3));
+        let snapshot = b.build();
         let (pool, result) = matched(&snapshot)?;
 
         let peg = &result.peggings[0];

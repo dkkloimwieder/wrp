@@ -212,6 +212,11 @@ fn working_days(calendar: &Calendar<'_>, start: NaiveDate, end: NaiveDate) -> Re
     schedule::working_days(calendar, start, end).map_err(error::receipt_schedule)
 }
 
+// The first date of an order counts only if the order is now expected later.
+fn before(first: Option<NaiveDate>, expected: Option<NaiveDate>) -> Option<NaiveDate> {
+    first.filter(|date| expected.is_some_and(|day| *date < day))
+}
+
 fn elapsed_days(start: NaiveDate, end: NaiveDate) -> Option<u32> {
     u32::try_from((end - start).num_days()).ok()
 }

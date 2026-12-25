@@ -1,6 +1,6 @@
 //! Messages and unassigned receipts from the final balances of one pool.
 
-use super::{UnassignedReceipt, is_overdue_job, state::PoolState};
+use super::{UnassignedReceipt, is_overdue, physical_date, state::PoolState};
 use crate::{
     ActionMessage, ActionTarget, ActionType, ItemPlanningPolicy, PlanError, PlannedOrder,
     PlanningSnapshot, Requirement, SupplyOccurrence, SupplyRef, SupplyType, error,
@@ -83,12 +83,12 @@ pub(super) fn run<'a>(
         let Some(receipt) = balance.receipt else {
             continue;
         };
-        // Units of an overdue job that no need uses get the advice of an uncertain receipt.
-        let uncertain = balance.uncertain || is_overdue_job(receipt, snapshot.snapshot_date);
-        let scheduled_date = if uncertain {
-            receipt.fixed_receipt_date
+        // The planner knows an overdue order by its old date.
+        let overdue = is_overdue(receipt, snapshot.snapshot_date);
+        let scheduled_date = if balance.uncertain || overdue {
+            physical_date(receipt)
         } else {
-            balance.netting_date
+            balance.expected_date()
         };
         if scheduled_date.is_some_and(|date| date > snapshot.calc_horizon_date) {
             continue;
@@ -97,7 +97,8 @@ pub(super) fn run<'a>(
             receipt,
             quantity: remaining,
             scheduled_date,
-            uncertain,
+            uncertain: balance.uncertain,
+            overdue,
             after_actions,
         });
     }
@@ -152,14 +153,14 @@ mod tests {
         action_type: ActionType,
         target: ActionTarget,
         quantity: i32,
-        scheduled: i32,
+        scheduled: impl Into<Option<i32>>,
         suggested: Option<i32>,
     ) {
         assert_eq!(&message.node, item);
         assert_eq!(message.action_type, action_type);
         assert_eq!(message.target, target);
         assert_eq!(message.scheduled_qty, Some(Decimal::from(quantity)));
-        assert_eq!(message.scheduled_date, Some(day(scheduled)));
+        assert_eq!(message.scheduled_date, scheduled.into().map(day));
         assert_eq!(
             message.suggested_qty,
             (action_type == ActionType::Cancel).then_some(Decimal::ZERO)
@@ -191,15 +192,12 @@ mod tests {
     }
 
     #[test]
-    fn row_08_replacement_purchase_prompts_review_of_overdue_receipt() -> Result<(), PlanError> {
+    fn replacement_purchase_prompts_review_of_undated_receipt() -> Result<(), PlanError> {
         let (mut b, item) = buy(2);
         b.sale(&item, 10, 2);
         b.free_stock(&item, 4);
-        let po = b.po(&item, 6, -3);
-        let mut snapshot = b.build();
-        // A stale availability date must not replace the original receipt date.
-        snapshot.supplies[0].available_date = Some(day(1));
-        let result = plan(&snapshot)?;
+        let po = b.undated_po(&item, 6);
+        let result = plan(&b.build())?;
         assert_eq!(result.planned_orders.len(), 1);
         assert_eq!(result.planned_orders[0].quantity, Decimal::from(6));
         assert_eq!(result.actions.len(), 1);
@@ -209,7 +207,7 @@ mod tests {
             ActionType::ReviewDisplacedReceipt,
             ActionTarget::PurchaseOrderLine(id(po)),
             6,
-            -3,
+            None,
             None,
         );
         Ok(())
@@ -220,7 +218,8 @@ mod tests {
         let (mut b, item) = buy(2);
         let po = b.po(&item, 6, -2);
         let result = plan(&b.build())?;
-        assert_eq!(result.actions.len(), 1);
+        assert_eq!(result.actions.len(), 2);
+        assert_eq!(result.actions[1].action_type, ActionType::LateComponent);
         assert_message(
             &result.actions[0],
             &item,
@@ -293,7 +292,7 @@ mod tests {
             b.sale(&item, 2, 7);
             b.sale(&item, 10, 3);
             b.free_stock(&item, 4);
-            let overdue = b.po(&item, 5, -2);
+            let undated = b.undated_po(&item, 5);
             let mut snapshot = b.build();
             let policy = &mut snapshot.policies[0];
             policy.planning_method = method;
@@ -320,9 +319,9 @@ mod tests {
                 &result.actions[2],
                 &item,
                 ActionType::ReviewDisplacedReceipt,
-                ActionTarget::PurchaseOrderLine(id(overdue)),
+                ActionTarget::PurchaseOrderLine(id(undated)),
                 5,
-                -2,
+                None,
                 None,
             );
         }
@@ -333,9 +332,9 @@ mod tests {
     fn split_releases_then_excess_then_reviews_follow_key_order() -> Result<(), PlanError> {
         let (mut b, item) = buy(5);
         b.sale(&item, 10, 2);
-        let first_review = b.po(&item, 1, -1);
+        let first_review = b.undated_po(&item, 1);
         let first_excess = b.po(&item, 2, 50);
-        let second_review = b.po(&item, 3, -4);
+        let second_review = b.undated_po(&item, 3);
         let second_excess = b.po(&item, 4, 30);
         let mut snapshot = b.build();
         snapshot.sources[0].max_order_qty = Some(Decimal::from(6));
@@ -355,10 +354,16 @@ mod tests {
             );
         }
         for (index, action_type, po, qty, date) in [
-            (2, ActionType::Cancel, first_excess, 2, 50),
-            (3, ActionType::Cancel, second_excess, 4, 30),
-            (4, ActionType::ReviewDisplacedReceipt, first_review, 1, -1),
-            (5, ActionType::ReviewDisplacedReceipt, second_review, 3, -4),
+            (2, ActionType::Cancel, first_excess, 2, Some(50)),
+            (3, ActionType::Cancel, second_excess, 4, Some(30)),
+            (4, ActionType::ReviewDisplacedReceipt, first_review, 1, None),
+            (
+                5,
+                ActionType::ReviewDisplacedReceipt,
+                second_review,
+                3,
+                None,
+            ),
         ] {
             assert_message(
                 &result.actions[index],
@@ -422,8 +427,8 @@ mod tests {
     fn uncertain_receipts_report_only_the_unreserved_balance() -> Result<(), PlanError> {
         let (mut b, item) = buy(1);
         let sale = b.sale(&item, 10, 3);
-        let full = b.po(&item, 2, -1);
-        let partial = b.po(&item, 9, -2);
+        let full = b.undated_po(&item, 2);
+        let partial = b.undated_po(&item, 9);
         b.hard_allocation(&full, &sale, 2);
         b.hard_allocation(&partial, &sale, 4);
         let result = plan(&b.build())?;
@@ -435,7 +440,7 @@ mod tests {
             ActionType::ReviewDisplacedReceipt,
             ActionTarget::PurchaseOrderLine(id(partial)),
             5,
-            -2,
+            None,
             None,
         );
         Ok(())
@@ -450,13 +455,14 @@ mod tests {
             ..item.clone()
         };
         b.sale(&item, 8, 3);
-        let overdue = b.po(&item, 6, -1);
+        let undated = b.undated_po(&item, 6);
         let other = b.po(&project, 7, -2);
         let spare = b.po(&project, 9, 4);
         let mut snapshot = b.build();
         snapshot.policies[0].requires_engineering_def = true;
         let result = plan(&snapshot)?;
-        assert_eq!(result.actions.len(), 4);
+        assert_eq!(result.actions.len(), 5);
+        assert_eq!(result.actions[4].action_type, ActionType::LateComponent);
         assert_message(
             &result.actions[0],
             &item,
@@ -470,9 +476,9 @@ mod tests {
             &result.actions[1],
             &item,
             ActionType::ReviewDisplacedReceipt,
-            ActionTarget::PurchaseOrderLine(id(overdue)),
+            ActionTarget::PurchaseOrderLine(id(undated)),
             6,
-            -1,
+            None,
             None,
         );
         for (index, po, action, qty, date) in [
@@ -500,7 +506,7 @@ mod tests {
         b.make(&kit, &bom, 1);
         b.sale(&kit, 4, 5);
         b.po(&kit, 7, 3);
-        b.po(&kit, 9, -2);
+        b.undated_po(&kit, 9);
         let mut snapshot = b.build();
         snapshot.policies[0].phantom = true;
         let result = plan(&snapshot)?;

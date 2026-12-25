@@ -371,7 +371,7 @@ fn poq_counts_only_free_balances_once_and_excludes_the_end_date() -> Result<(), 
     b.hard_allocation(&reserved, &third, 1);
     let po = b.po(&item, 10, 2);
     b.hard_allocation(&po, &outside, 3);
-    b.po(&item, 20, -1);
+    b.undated_po(&item, 20);
     let mut snapshot = b.build();
     snapshot.policies[0].lot_sizing_rule = LotSizingRule::Poq;
     snapshot.policies[0].period_order_days = Some(3);
@@ -441,11 +441,12 @@ fn f9_future_production_is_only_for_retained_inputs() -> Result<(), PlanError> {
     policy.period_order_days = None;
     assert_eq!(plan(&s)?.planned_orders_for_node(&motor).count(), 1);
 
-    // An open job past its receipt date still covers the need. An estimate in the
-    // past makes it uncertain, even with a future availability date.
+    // An open job past its receipt date still covers the need. Without a date
+    // it is uncertain.
     s.supplies[1].fixed_receipt_date = Some(day(-1));
     assert!(plan(&s)?.peggings.iter().any(|p| p.supply == production));
-    s.supplies[1].revised_eta_date = Some(day(-1));
+    s.supplies[1].fixed_receipt_date = None;
+    s.supplies[1].available_date = None;
     assert!(!plan(&s)?.peggings.iter().any(|p| p.supply == production));
     Ok(())
 }
@@ -880,16 +881,13 @@ fn future_input_cannot_rely_on_a_job_with_unverified_inputs() -> Result<(), Plan
 }
 
 #[test]
-fn rop_excludes_overdue_undated_and_beyond_horizon_supply() -> Result<(), PlanError> {
+fn rop_excludes_undated_and_beyond_horizon_supply() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("gear");
     b.buy(&item, 2);
-    b.po(&item, 10, -1);
-    b.po(&item, 10, 0);
+    b.undated_po(&item, 10);
     b.po(&item, 10, 181);
     let mut snapshot = b.build();
-    snapshot.supplies[1].fixed_receipt_date = None;
-    snapshot.supplies[1].available_date = None;
     let policy = &mut snapshot.policies[0];
     policy.planning_method = PlanningMethod::Rop;
     policy.reorder_point_qty = Some(Decimal::ZERO);
@@ -1505,11 +1503,8 @@ fn safety_stock_nets_only_the_free_common_balance() -> Result<(), PlanError> {
     let later = b.sale(&item, 4, 5);
     let receipt = b.po(&item, 6, 1);
     b.hard_allocation(&receipt, &later, 4);
-    b.po(&item, 8, -1);
-    b.po(&item, 8, 2);
+    b.undated_po(&item, 8);
     let mut s = b.build();
-    s.supplies[2].fixed_receipt_date = None;
-    s.supplies[2].available_date = None;
     s.policies[0].safety_stock_qty = 5.into();
     let result = plan(&s)?;
     assert_eq!(result.planned_orders.len(), 1);
@@ -2003,7 +1998,7 @@ fn no_reschedule_for_in_transit_uncertain_frozen_or_unpegged_receipts() -> Resul
     b.buy(&item, 10);
     b.transfer_in_transit("shipped", &item, &site, 1, 3);
     b.firm_planned_order(&item, 1, 4, OrderType::Purchase);
-    let stale = b.po(&item, 1, -1);
+    let stale = b.undated_po(&item, 1);
     let sale = b.sale(&item, 3, 1);
     b.hard_allocation(&stale, &sale, 1);
     b.po(&item, 1, 12);

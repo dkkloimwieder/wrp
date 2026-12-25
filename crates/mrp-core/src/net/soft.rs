@@ -755,11 +755,11 @@ impl Need<'_> {
             pegging_type: PeggingType::Soft,
             allocation_line_id: None,
             supply: key.clone(),
-            effective_avail_date: supply.netting_date,
+            effective_avail_date: supply.expected_date(),
             supply_uncertain: false,
             pegged_qty: quantity,
             late: supply
-                .netting_date
+                .expected_date()
                 .is_some_and(|date| date > self.requirement.need_date),
         });
         Ok(())
@@ -1322,6 +1322,7 @@ impl Routes<'_> {
                 receipt: None,
                 remaining_qty: size.good,
                 netting_date: Some(schedule.available_date),
+                later_date: None,
                 last_usable_date: None,
                 uncertain: false,
             };
@@ -1537,14 +1538,14 @@ mod tests {
     }
 
     #[test]
-    fn row_08_unreserved_overdue_po_cannot_cover_the_shortfall() -> Result<(), PlanError> {
+    fn unreserved_undated_po_cannot_cover_the_shortfall() -> Result<(), PlanError> {
         let (mut b, item) = buy(2);
         b.sale(&item, 10, 2);
         let free = b.free_stock(&item, 4);
-        let overdue = b.po(&item, 6, -1);
+        let undated = b.undated_po(&item, 6);
         let snapshot = b.build();
         let (pool, result) = single_pool(&snapshot)?;
-        assert_eq!(pool.uncertain, [overdue]);
+        assert_eq!(pool.uncertain, [undated]);
         assert!(pool.queue.is_empty());
         assert_eq!(result.planned_orders.len(), 1);
         let order = &result.planned_orders[0];
@@ -1762,6 +1763,7 @@ mod tests {
                     receipt: None,
                     remaining_qty: Decimal::ONE,
                     netting_date: Some(day(3)),
+                    later_date: None,
                     last_usable_date: None,
                     uncertain: false,
                 },

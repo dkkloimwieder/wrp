@@ -3,6 +3,7 @@
 mod common;
 
 use common::{Fixture, at};
+use mrp_core::SupplyType;
 use mrp_core::fixture::day;
 use sqlx::PgPool;
 use wamn_mrp::{ExtractOptions, RunOptions, RunType};
@@ -71,7 +72,7 @@ async fn row_262_five_daily_runs_order_nothing_for_the_need_of_a_late_job(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn row_263_an_overdue_purchase_is_still_replaced(pool: PgPool) -> TestResult {
+async fn row_263_an_overdue_purchase_is_not_ordered_again(pool: PgPool) -> TestResult {
     let f = Fixture::new(pool.clone()).await?;
     let motor = f.item("motor").await?;
     f.buy(motor, 2).await?;
@@ -79,14 +80,67 @@ async fn row_263_an_overdue_purchase_is_still_replaced(pool: PgPool) -> TestResu
     f.sales_line(sale, 1, motor, 5, 0, 9).await?;
     let order = f.purchase_order("late").await?;
     f.purchase_line(order, 1, motor, 5, 0, 2).await?;
-    for (today, expected) in [(2, 0), (3, 1)] {
+    for today in [2, 3, 12] {
         let id = run(&pool, today).await?;
         let lots: i64 =
             sqlx::query_scalar("SELECT count(*) FROM mrp_planned_order WHERE mrp_run_id = $1")
                 .bind(id)
                 .fetch_one(&pool)
                 .await?;
-        assert_eq!(lots, expected, "day {today}");
+        assert_eq!(lots, 0, "day {today}");
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_order_that_comes_later_keeps_its_first_date(pool: PgPool) -> TestResult {
+    let f = Fixture::new(pool.clone()).await?;
+    let motor = f.item("motor").await?;
+    f.buy(motor, 5).await?;
+    let sale = f.sales_order("sale").await?;
+    f.sales_line(sale, 1, motor, 5, 0, 2).await?;
+    // The run orders five motors too late for the sale. Somebody firms them.
+    let id = run(&pool, 0).await?;
+    let lot: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM mrp_planned_order WHERE mrp_run_id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await?;
+    wamn_mrp::firm_planned_order(&pool, lot).await?;
+    // A purchase and a job have two dates.
+    let order = f.purchase_order("other").await?;
+    let line = f.purchase_line(order, 1, motor, 1, 0, 9).await?;
+    sqlx::query("UPDATE purchase_order_line SET requested_at = $2 WHERE id = $1")
+        .bind(line)
+        .bind(at(4))
+        .execute(&pool)
+        .await?;
+    let job = f.work_order("job", motor, 1, 0, 3, 8).await?;
+    let read = async || -> Result<_, wamn_mrp::Error> {
+        let input = wamn_mrp::extract(&pool, &ExtractOptions::new(at(0))).await?;
+        let rows = input.snapshot.supplies.into_iter();
+        let mut rows: Vec<_> = rows
+            .map(|row| (row.supply_type, row.wanted_date, row.fixed_receipt_date))
+            .collect();
+        rows.sort();
+        Ok(rows)
+    };
+    let set = async |date: i32| {
+        sqlx::query("UPDATE work_order SET required_completion_at = $2 WHERE id = $1")
+            .bind(job.id)
+            .bind(at(date))
+            .execute(&pool)
+            .await
+    };
+    set(6).await?;
+    let purchase = (SupplyType::PurchaseOrderLine, Some(day(4)), Some(day(9)));
+    let firm = (SupplyType::FirmPlannedOrder, Some(day(2)), Some(day(5)));
+    let work = |wanted: Option<i32>| (SupplyType::WorkOrder, wanted.map(day), Some(day(8)));
+    assert_eq!(read().await?, [purchase, work(Some(6)), firm]);
+    // A later or equal first date says nothing.
+    for date in [8, 11] {
+        set(date).await?;
+        assert_eq!(read().await?, [purchase, work(None), firm]);
     }
     Ok(())
 }

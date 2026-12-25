@@ -417,8 +417,8 @@ fn walk<'a>(
                     });
                     let projected = supply.timing.project(inputs, snapshot_date, calendars)?;
                     // Only dependent supplies can have a late component. An overdue
-                    // job covers its needs, so this message must report it in any case.
-                    if supply.timing.is_overdue_job(snapshot_date)
+                    // order covers its needs, so this message must report it in any case.
+                    if supply.timing.is_overdue(snapshot_date)
                         || !supply.inputs.is_empty() && supply.timing.late_or_unknown(projected)
                     {
                         delayed.insert(key);
@@ -444,13 +444,11 @@ fn walk<'a>(
         let item = &timing.node().item_id.0;
         let date = dates.values[key].and_then(Projected::date);
         let reason = match (date, timing) {
-            (Some(day), Timing::Existing(receipt)) if timing.is_overdue_job(snapshot_date) => {
+            (Some(day), Timing::Existing(receipt)) if timing.is_overdue(snapshot_date) => {
                 let key = receipt_name(receipt);
-                format!(
-                    "Receipt {key} for item {item} is overdue. It is projected to be available on {day}."
-                )
+                format!("Receipt {key} for item {item} is overdue. It is expected on {day}.")
             }
-            (None, Timing::Existing(receipt)) if timing.is_overdue_job(snapshot_date) => {
+            (None, Timing::Existing(receipt)) if timing.is_overdue(snapshot_date) => {
                 let key = receipt_name(receipt);
                 format!(
                     "Receipt {key} for item {item} is overdue. An input prevents a reliable availability date."
@@ -458,7 +456,7 @@ fn walk<'a>(
             }
             (Some(day), _) => format!("Item {item} is projected to be available late on {day}."),
             (None, Timing::Existing(receipt))
-                if net::receipt_timing(receipt, snapshot_date, calendars)?.1 =>
+                if net::receipt_timing(receipt, snapshot_date, calendars)?.is_none() =>
             {
                 let key = receipt_name(receipt);
                 format!("Receipt {key} for item {item} is uncertain.")
@@ -479,8 +477,8 @@ fn receipt_name(receipt: &SupplyOccurrence) -> &str {
 }
 
 impl Timing<'_> {
-    fn is_overdue_job(&self, snapshot_date: NaiveDate) -> bool {
-        matches!(self, Self::Existing(receipt) if net::is_overdue_job(receipt, snapshot_date))
+    fn is_overdue(&self, snapshot_date: NaiveDate) -> bool {
+        matches!(self, Self::Existing(receipt) if net::is_overdue(receipt, snapshot_date))
     }
 
     fn node(&self) -> &PoolNodeKey {
@@ -551,20 +549,19 @@ impl Timing<'_> {
                 ))
             }
             Self::Existing(receipt) => {
-                let (date, uncertain) = net::receipt_timing(receipt, snapshot_date, calendars)?;
-                if uncertain {
+                let Some(date) = net::receipt_timing(receipt, snapshot_date, calendars)? else {
                     return Ok(Projected::Unknown);
-                }
+                };
                 // Work needs production time even without materials, before and after conversion.
                 let work = receipt.supply_type == SupplyType::WorkOrder
                     || (receipt.supply_type == SupplyType::FirmPlannedOrder
                         && receipt.firm_planned_order_type == Some(OrderType::Work));
                 if inputs.len() == 0 && (!work || receipt.remaining_run_days.is_none()) {
-                    return Ok(date.map_or(Projected::Unknown, Projected::On));
+                    return Ok(Projected::On(date));
                 }
                 // Keep the original floor and honor a later revised ETA so propagation
                 // never promises availability earlier than netting did.
-                let floor = receipt.available_date.max(date);
+                let floor = receipt.available_date.max(Some(date));
                 existing(receipt, floor, inputs, snapshot_date, calendars)
             }
         }

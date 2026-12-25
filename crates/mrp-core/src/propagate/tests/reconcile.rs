@@ -60,12 +60,12 @@ fn row_08_blocked_allocation_prevents_replacement() -> Result<(), PlanError> {
 }
 
 #[test]
-fn row_08_overdue_unreserved_purchase_is_replaced_on_day_five() -> Result<(), PlanError> {
+fn undated_unreserved_purchase_is_replaced_on_day_five() -> Result<(), PlanError> {
     let mut b = SnapshotBuilder::default();
     let item = b.item("part");
     b.buy(&item, 5);
     b.free_stock(&item, 4);
-    b.po(&item, 6, -1);
+    b.undated_po(&item, 6);
     let sale = b.sale(&item, 10, 2);
 
     let result = project(&b.build())?;

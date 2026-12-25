@@ -125,8 +125,13 @@ pub(super) struct SupplyBalance<'a> {
     /// Original receipt for action targeting and the fixed date of uncertain supply.
     pub(super) receipt: Option<&'a SupplyOccurrence>,
     pub(super) remaining_qty: Decimal,
-    /// On-hand inventory has no date. An overdue receipt can retain a stale date.
+    /// Date from which the supply covers needs. On-hand inventory has no date.
+    ///
+    /// An order that comes later than planned keeps its place, so MRP plans no
+    /// second order for its need.
     pub(super) netting_date: Option<NaiveDate>,
+    /// Date on which a receipt is really expected, if it is not the netting date.
+    pub(super) later_date: Option<NaiveDate>,
     /// Only free stock from an expiring lot has a last usable day.
     pub(super) last_usable_date: Option<NaiveDate>,
     /// True for blocked inventory and receipts whose date cannot be used.
@@ -143,6 +148,11 @@ enum QueueOrder {
 }
 
 impl SupplyBalance<'_> {
+    /// Returns the nominal date on which the units are usable.
+    pub(super) fn expected_date(&self) -> Option<NaiveDate> {
+        self.later_date.or(self.netting_date)
+    }
+
     fn queue_key<'a>(
         &'a self,
         key: &'a SupplyRef,
@@ -260,39 +270,34 @@ impl<'a> PoolState<'a> {
     }
 }
 
-/// Whether an open work order is past its receipt date and has no revised one.
-///
-/// Its work still happens. MRP therefore expects the units on Day 0, so the
-/// need of the order does not get a second lot.
-pub(crate) fn is_overdue_job(receipt: &SupplyOccurrence, snapshot_date: NaiveDate) -> bool {
-    receipt.supply_type == SupplyType::WorkOrder
-        && receipt.revised_eta_date.is_none()
-        && receipt
-            .fixed_receipt_date
-            .is_some_and(|date| date < snapshot_date)
+/// Returns the physical receipt date that counts, before goods processing.
+pub(crate) fn physical_date(receipt: &SupplyOccurrence) -> Option<NaiveDate> {
+    receipt.revised_eta_date.or(receipt.fixed_receipt_date)
 }
 
-/// Returns the netting date and whether it is unreliable, even if a stale date remains.
+/// Whether an open order is past its receipt date.
+///
+/// MRP expects its units on Day 0, so its need does not get a second order.
+pub(crate) fn is_overdue(receipt: &SupplyOccurrence, snapshot_date: NaiveDate) -> bool {
+    physical_date(receipt).is_some_and(|date| date < snapshot_date)
+}
+
+/// Returns the nominal usable date of a receipt. `None` marks an uncertain receipt.
 pub(crate) fn receipt_timing(
     receipt: &SupplyOccurrence,
     snapshot_date: NaiveDate,
     calendars: &CalendarIndex<'_>,
-) -> Result<(Option<NaiveDate>, bool), PlanError> {
-    let revised = if is_overdue_job(receipt, snapshot_date) {
+) -> Result<Option<NaiveDate>, PlanError> {
+    let changed = if is_overdue(receipt, snapshot_date) {
         Some(snapshot_date)
     } else {
         receipt.revised_eta_date
     };
-    let netting_date = match revised {
-        Some(eta) => {
-            let site = calendars.site(&receipt.node.site_location_id)?;
-            Some(add_gr_days(&site, eta, receipt.gr_processing_days)?)
-        }
-        None => receipt.available_date,
+    let Some(date) = changed else {
+        return Ok(receipt.available_date);
     };
-    let physical = revised.or(receipt.fixed_receipt_date);
-    let uncertain = netting_date.is_none() || physical.is_some_and(|date| date < snapshot_date);
-    Ok((netting_date, uncertain))
+    let site = calendars.site(&receipt.node.site_location_id)?;
+    add_gr_days(&site, date, receipt.gr_processing_days).map(Some)
 }
 
 fn receipt_balance<'a>(
@@ -300,14 +305,21 @@ fn receipt_balance<'a>(
     snapshot_date: NaiveDate,
     calendars: &CalendarIndex<'_>,
 ) -> Result<SupplyBalance<'a>, PlanError> {
-    let (netting_date, uncertain) = receipt_timing(receipt, snapshot_date, calendars)?;
+    let expected = receipt_timing(receipt, snapshot_date, calendars)?;
+    let mut netting_date = expected;
+    if let (Some(wanted), Some(expected)) = (receipt.wanted_date, expected) {
+        let site = calendars.site(&receipt.node.site_location_id)?;
+        let wanted = add_gr_days(&site, wanted, receipt.gr_processing_days)?;
+        netting_date = Some(wanted.min(expected));
+    }
     Ok(SupplyBalance {
         durable_key: &receipt.durable_key,
         receipt: Some(receipt),
         remaining_qty: receipt.remaining_qty,
         netting_date,
+        later_date: expected.filter(|_| expected != netting_date),
         last_usable_date: None,
-        uncertain,
+        uncertain: expected.is_none(),
     })
 }
 
@@ -382,6 +394,7 @@ pub(super) fn group<'a>(
                     receipt: None,
                     remaining_qty: blocked.quantity,
                     netting_date: None,
+                    later_date: None,
                     last_usable_date: None,
                     uncertain: true,
                 },

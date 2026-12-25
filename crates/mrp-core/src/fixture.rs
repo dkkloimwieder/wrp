@@ -397,6 +397,15 @@ impl SnapshotBuilder {
             .reference()
     }
 
+    /// Adds an open purchase line without any date, so its receipt is uncertain.
+    pub fn undated_po(&mut self, node: &PoolNodeKey, qty: impl Into<Decimal>) -> SupplyRef {
+        let id = self.id("po");
+        let row = self.receipt(SupplyType::PurchaseOrderLine, id, node, qty.into(), 0);
+        row.fixed_receipt_date = None;
+        row.available_date = None;
+        row.reference()
+    }
+
     /// Adds a scheduled purchase release.
     pub fn po_release(
         &mut self,

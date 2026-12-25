@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{ExtractOptions, Occurrences, key, node};
+use super::{ExtractOptions, Occurrences, before, key, node};
 use crate::{Error, base_quantity, error};
 
 #[derive(sqlx::FromRow)]
@@ -29,6 +29,7 @@ struct ScheduleRow {
     line_eligible: bool,
     release_eligible: bool,
     line_date: Option<NaiveDate>,
+    wanted_date: Option<NaiveDate>,
     start_date: Option<NaiveDate>,
     release_id: Option<Uuid>,
     release_date: Option<NaiveDate>,
@@ -94,7 +95,7 @@ pub(super) async fn load(
              SELECT true AS purchase, l.purchase_order_id, h.id::text AS order_key,
                     l.line_number, l.id AS line_id, l.item_id, h.site_location_id,
                     l.demand_pool_id, l.uom_id, l.ordered_quantity, l.received_quantity AS cumulative,
-                    coalesce(l.promised_at, l.requested_at) AS due_at,
+                    coalesce(l.promised_at, l.requested_at) AS due_at, l.requested_at AS wanted_at,
                     CASE WHEN EXISTS (
                         SELECT 1 FROM mrp_firm_planned_order c
                         WHERE c.converted_purchase_order_id = h.id
@@ -110,7 +111,7 @@ pub(super) async fn load(
              UNION ALL
              SELECT false, NULL, h.number, l.line_number, l.id, l.item_id, h.site_location_id, l.demand_pool_id, l.uom_id,
                     CASE WHEN hs.open AND ls.open THEN l.ordered_quantity ELSE 0 END,
-                    l.fulfilled_quantity, coalesce(l.promised_at, l.requested_at),
+                    l.fulfilled_quantity, coalesce(l.promised_at, l.requested_at), NULL,
                     NULL, NULL, NULL
              FROM sales_order_line l
              JOIN sales_order h ON h.id = l.sales_order_id
@@ -156,6 +157,7 @@ pub(super) async fn load(
                 CASE WHEN l.ordered_quantity IS NOT NULL
                      THEN greatest(0, l.ordered_quantity - l.cumulative) END AS line_open,
                 (l.due_at AT TIME ZONE $1::text)::date AS line_date,
+                (l.wanted_at AT TIME ZONE $1::text)::date AS wanted_date,
                 (l.start_at AT TIME ZONE $1::text)::date AS start_date,
                 r.id AS release_id, (r.scheduled_at AT TIME ZONE $1::text)::date AS release_date,
                 coalesce(r.quantity, 0) AS release_qty, coalesce(r.named_base, 0) AS named_base,
@@ -306,6 +308,10 @@ fn emit(
             quantity,
             date,
         )?;
+        if release.is_none() {
+            // A release has only one date. The line keeps the date of the request.
+            supply.wanted_date = before(line.wanted_date, date);
+        }
         supply.received_qty = fulfilled_qty;
         // Only conversion defines the PO issue date as the frozen release date.
         supply.start_date = line.start_date;

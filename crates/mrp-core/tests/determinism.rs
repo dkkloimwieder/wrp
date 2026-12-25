@@ -64,7 +64,7 @@ fn pump_snapshot() -> PlanningSnapshot {
     b.sale(&motor, 2, 5);
     b.free_stock(&project_motor, 1);
     b.free_stock(&bolt, 8);
-    b.po(&seal, 10, -1);
+    b.undated_po(&seal, 10);
 
     // Two reserved panels are usable, two await inspection and two need engineering.
     let custom = b.sale(&panel, 6, 7);

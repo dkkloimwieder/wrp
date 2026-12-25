@@ -15,7 +15,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use sqlx::{FromRow, PgConnection, Row};
 use uuid::Uuid;
 
-use super::{ExtractOptions, Occurrences, duration, key, node, working_days};
+use super::{ExtractOptions, Occurrences, before, duration, key, node, working_days};
 use crate::{Error, base_quantity, error};
 
 #[derive(Clone, sqlx::FromRow)]
@@ -103,6 +103,7 @@ pub(super) async fn load(
             base_quantity(row.remaining, rate)?,
             row.planned_end_date.or(row.required_completion_date),
         )?;
+        supply.wanted_date = before(row.required_completion_date, row.planned_end_date);
         supply.bom_id = row.bom_id.map(key);
         supply.received_qty = base_quantity(row.built_quantity, rate)?;
         // Built units are good units. The rest of the units started is still to be processed.

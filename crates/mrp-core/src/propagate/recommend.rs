@@ -181,7 +181,7 @@ impl<'a> ReceiptSources<'a> {
             let Some(route) = receipt_route(receipt.supply_type) else {
                 continue;
             };
-            let Some(day) = receipt.revised_eta_date.or(receipt.fixed_receipt_date) else {
+            let Some(day) = net::physical_date(receipt) else {
                 continue;
             };
             let node = &receipt.node;
@@ -330,6 +330,7 @@ fn eligible_date(
 ) -> Option<NaiveDate> {
     let scheduled = balance.scheduled_date?;
     if balance.uncertain
+        || balance.overdue
         || balance.receipt.started
         || scheduled > snapshot.display_horizon_date
         || (fence_days > 0
@@ -430,7 +431,7 @@ fn classify(
         let pool = pools.remove(node).unwrap_or_default();
         let margin = margins.get(node);
         let fence_days = policies[&key].planning_time_fence_days;
-        let quantities = receipt_quantities(group, dates, &pool, margin, snapshot.snapshot_date)?;
+        let quantities = receipt_quantities(group, dates, &pool, margin)?;
         let mut reviews = Vec::new();
         for (balance, (amount, excess)) in group.iter().zip(quantities) {
             let receipt = balance.receipt;
@@ -522,7 +523,7 @@ fn dated_receipt(
     balance: &net::UnassignedReceipt<'_>,
     dates: &Dates,
 ) -> Option<(SupplyRef, NaiveDate)> {
-    // An uncertain receipt has no projected date. An overdue job has one, unless
+    // An uncertain receipt has no projected date. An overdue order has one, unless
     // an input has no reliable date.
     let key = SupplyRef::External {
         supply_type: balance.receipt.supply_type,
@@ -575,14 +576,13 @@ fn find_alternatives(
 }
 
 // Return the displaced and excess quantities in the original receipt order.
-// Netting counts on an overdue job, even if a missing input hides its date, and
-// orders no refill. Such a job covers what the receipts with a date leave open.
+// Netting counts on an overdue order, even if a missing input hides its date, and
+// orders no refill. Such an order covers what the receipts with a date leave open.
 fn receipt_quantities(
     group: &[net::UnassignedReceipt<'_>],
     dates: &Dates,
     pool: &PoolDemand,
     margin: Option<&Margin>,
-    snapshot_date: NaiveDate,
 ) -> Result<Vec<(Decimal, Decimal)>, PlanError> {
     let mut quantities: Vec<_> = group.iter().map(|b| (Decimal::ZERO, b.quantity)).collect();
     if pool.alternatives.is_empty() && margin.is_none() {
@@ -592,7 +592,7 @@ fn receipt_quantities(
     let mut without_date = Vec::new();
     for (index, balance) in group.iter().enumerate() {
         let Some((key, date)) = dated_receipt(balance, dates) else {
-            if net::is_overdue_job(balance.receipt, snapshot_date) {
+            if balance.overdue {
                 without_date.push((balance.scheduled_date, &balance.receipt.durable_key, index));
             }
             continue;
@@ -638,11 +638,11 @@ fn receipt_dates(
     need: NaiveDate,
 ) -> Option<(NaiveDate, NaiveDate, NaiveDate)> {
     let snapshot_date = sources.snapshot.snapshot_date;
-    let physical = receipt.revised_eta_date.or(receipt.fixed_receipt_date)?;
+    let physical = net::physical_date(receipt)?;
     let site = calendars.site(&receipt.node.site_location_id).ok()?;
     let processing = receipt.gr_processing_days;
     // A delayed input can move the projected receipt past its original date.
-    let (nominal, _) = net::receipt_timing(receipt, snapshot_date, calendars).ok()?;
+    let nominal = net::receipt_timing(receipt, snapshot_date, calendars).ok()?;
     let scheduled = if nominal == Some(available) {
         physical
     } else {

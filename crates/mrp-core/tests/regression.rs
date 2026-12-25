@@ -435,7 +435,7 @@ fn row_07_uncertain_job_keeps_its_peg_without_coverage() -> Result<(), PlanError
 
 /// 10 needed: 4 on-hand + 6 unreserved overdue PO (no ETA) vs. 6 hard-locked inspection stock.
 #[test]
-fn row_08_replace_overdue_receipts_but_respect_inspection_locks() -> Result<(), PlanError> {
+fn row_08_overdue_receipts_cover_and_inspection_locks_stay() -> Result<(), PlanError> {
     let setup = || {
         let mut b = SnapshotBuilder::default();
         let item = b.item("motor");
@@ -448,32 +448,21 @@ fn row_08_replace_overdue_receipts_but_respect_inspection_locks() -> Result<(), 
     let (mut b, item, sale, stock) = setup();
     let overdue = b.po(&item, 6, -1);
     let result = plan(&b.build())?;
-    assert_eq!(result.planned_orders.len(), 1);
-    let order = &result.planned_orders[0];
-    let buy = assert_order(order, &item, OrderType::Purchase, 6, [-3, 0, 5, 5]);
-    let row = assert_coverage(&result, &sale, 2, 10, [4, 6, 0], Some(5), true);
+    assert!(result.planned_orders.is_empty());
+    let row = assert_coverage(&result, &sale, 2, 10, [10, 0, 0], Some(0), false);
     assert_pegs(
         &result,
         row,
-        &[(&stock, 4, OnHand, None), (&buy, 6, Late(5), None)],
+        &[(&stock, 4, OnHand, None), (&overdue, 6, OnTime(0), None)],
     );
     assert_eq!(result.actions.len(), 2);
-    assert_action(
-        &result.actions[0],
-        ActionType::PastDueRelease,
-        ActionTarget::PlannedOrder(order.id),
-        6,
-        Some(-3),
-        Some(0),
-    );
-    assert_action(
-        &result.actions[1],
-        ActionType::ReviewDisplacedReceipt,
-        ActionTarget::PurchaseOrderLine(external_id(&overdue)),
-        6,
-        Some(-1),
-        None,
-    );
+    for (message, code, scheduled, suggested) in [
+        (&result.actions[0], ActionType::LateComponent, None, 0),
+        (&result.actions[1], ActionType::RescheduleOut, Some(-1), 2),
+    ] {
+        let target = ActionTarget::PurchaseOrderLine(external_id(&overdue));
+        assert_action(message, code, target, 6, scheduled, Some(suggested));
+    }
 
     let (mut b, item, sale, stock) = setup();
     let inspection = b.blocked_inventory(&item, 6);
