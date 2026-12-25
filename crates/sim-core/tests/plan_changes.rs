@@ -301,13 +301,8 @@ fn known_fault_case_d_changes_its_plan_on_most_days() -> TestResult {
     Ok(())
 }
 
-/// A smaller case of the second fault: the group of needs instead of the order of the items.
-///
-/// Two sales of one pump lie three days apart, and MRP joins the needs of seven days. So it
-/// plans both lots for the first sale. As soon as the first lot is done, the other one is
-/// alone, and MRP plans it for the second sale.
-#[test]
-fn known_fault_the_rest_of_a_group_gets_a_later_day() -> TestResult {
+/// One group with two sales and one lot for each day.
+fn group() -> PlantSpec {
     let mut plant = PlantSpec::new("group", 16);
     plant.combine_days = 7;
     plant.station("machine", "main");
@@ -315,6 +310,40 @@ fn known_fault_the_rest_of_a_group_gets_a_later_day() -> TestResult {
     plant.make("pump", "main", 1, &[("machine", 8)], &[("wire", 2, 0)]);
     plant.sale("pump", 1, 10);
     plant.sale("pump", 1, 13);
+    plant
+}
+
+/// Runs a plant with daily plans that release each lot this many days ahead.
+fn run_release(plant: &PlantSpec, release_days: u32) -> TestResult<Followed> {
+    let mut inputs = plant.inputs()?;
+    // The setting does not exist yet, so its name is only known as text.
+    let policy = &mut inputs.settings.policies[0];
+    let mut text = serde_json::to_value(&*policy)?;
+    text["release_days"] = release_days.into();
+    *policy = serde_json::from_value(text)?;
+    Ok(follow(&inputs, &plant.sale_names())?)
+}
+
+/// The first lot is in the window and the second one is not. Both belong to one group, so
+/// both become jobs together, and the next plan has nothing to change.
+#[test]
+#[ignore = "needs the release of whole groups and the final planner of wrp-66c"]
+fn a_group_keeps_its_plan_with_a_release_seven_days_ahead() -> TestResult {
+    let plant = group();
+    let run = run_release(&plant, 7)?;
+    assert_eq!(differences(&plant, &run), []);
+    assert_eq!(late_sales(&plant, &run), []);
+    Ok(())
+}
+
+/// A smaller case of the second fault: the group of needs instead of the order of the items.
+///
+/// Two sales of one pump lie three days apart, and MRP joins the needs of seven days. So it
+/// plans both lots for the first sale. As soon as the first lot is done, the other one is
+/// alone, and MRP plans it for the second sale.
+#[test]
+fn known_fault_the_rest_of_a_group_gets_a_later_day() -> TestResult {
+    let mut plant = group();
     let run = run_every(&plant, 1)?;
     assert_eq!(differences(&plant, &run), counts(&[("2026-01-14", 2)]));
     let found = all_changes(&run.days);
