@@ -14,7 +14,7 @@ use sched_core::{SchedTime, SchedulingSnapshot};
 use super::changes::{Day, Hours, NeedView, OrderView, PegView, Place, PlanView, Progress, User};
 use super::plant::PlantInputs;
 use crate::assign::NewPlan;
-use crate::engine::{NoObserver, Observer, Planner, TrialPlan, simulate};
+use crate::engine::{NoObserver, Observer, Planner, RandomEvents, TrialPlan, simulate};
 use crate::ids::{JobId, PegSupply, PurchaseId, SupplyKey, TransferId, WorkRef};
 use crate::planner::{PlanWatch, PolicyPlanner, Stage};
 use crate::release::ReleaseRule;
@@ -41,6 +41,19 @@ pub struct Followed {
 ///
 /// Returns the errors of the simulation.
 pub fn follow(plant: &PlantInputs, sales: &BTreeMap<String, String>) -> Result<Followed, SimError> {
+    follow_with(plant, sales, None)
+}
+
+/// Runs a plant with these random events and keeps every plan.
+///
+/// # Errors
+///
+/// Returns the errors of the simulation.
+pub fn follow_with(
+    plant: &PlantInputs,
+    sales: &BTreeMap<String, String>,
+    events: Option<&RandomEvents>,
+) -> Result<Followed, SimError> {
     let settings = &plant.settings;
     let policy = &settings.policies[0];
     let names = Names { plant, sales };
@@ -59,6 +72,7 @@ pub fn follow(plant: &PlantInputs, sales: &BTreeMap<String, String>) -> Result<F
         seen: &seen,
         progress: &progress,
         open: None,
+        receipts: BTreeMap::new(),
         days: Vec::new(),
         inputs: Vec::new(),
     };
@@ -74,7 +88,7 @@ pub fn follow(plant: &PlantInputs, sales: &BTreeMap<String, String>) -> Result<F
         counted_from: settings.counted_from().ok_or_else(outside)?,
         end_date: settings.end_date().ok_or_else(outside)?,
         last_date: settings.last_date().ok_or_else(outside)?,
-        events: None,
+        events,
     };
     let ended = simulate(
         &plant.factory.factory(),
@@ -262,7 +276,12 @@ impl Names<'_> {
         NaiveDateTime::from(self.plant.settings.start_date) + TimeDelta::seconds(at.0)
     }
 
-    fn released(&self, world: &World) -> Result<Vec<OrderView>, SimError> {
+    // `receipts` has the planned receipt of each transfer that left.
+    fn released(
+        &self,
+        world: &World,
+        receipts: &BTreeMap<TransferId, NaiveDate>,
+    ) -> Result<Vec<OrderView>, SimError> {
         let mut rows = Vec::new();
         for (id, job) in world.jobs() {
             let mut parts = BTreeMap::<_, Decimal>::new();
@@ -304,14 +323,16 @@ impl Names<'_> {
             });
         }
         for (id, row) in world.transfers() {
-            let promised = self.time(row.promised_arrival_at);
+            // A late departure moves the promise, but not the order.
+            let promised = self.time(row.promised_arrival_at).date();
+            let receipt_date = receipts.get(id).copied().unwrap_or(promised);
             rows.push(OrderView {
                 order_type: OrderType::Transfer,
                 source: row.item_source_id.0.clone(),
                 quantity: row.quantity,
                 release_date: self.time(row.dispatched_at).date(),
-                receipt_date: promised.date(),
-                due_at: promised.date().into(),
+                receipt_date,
+                due_at: receipt_date.into(),
                 ..self.moving(SupplyKey::Transfer(*id), &row.node)?
             });
         }
@@ -369,6 +390,7 @@ struct Follower<'a> {
     seen: &'a RefCell<Seen>,
     progress: &'a RefCell<Progress>,
     open: Option<Open>,
+    receipts: BTreeMap<TransferId, NaiveDate>,
     days: Vec<Day>,
     inputs: Vec<PlanningSnapshot>,
 }
@@ -392,7 +414,7 @@ impl Planner for Follower<'_> {
         self.open = Some(Open {
             date,
             seen: self.seen.take(),
-            released: self.names.released(world)?,
+            released: self.names.released(world, &self.receipts)?,
             progress: self.progress.take(),
         });
         Ok(plan)
@@ -405,6 +427,9 @@ impl Planner for Follower<'_> {
         world: &World,
     ) -> Result<Schedule, SimError> {
         let answer = self.planner.schedule(date, now, world)?;
+        let ordered = world.ordered().iter();
+        self.receipts
+            .extend(ordered.map(|(id, row)| (*id, row.receipt_date)));
         let schedule = self.seen.borrow_mut().schedule.take();
         // A day with only a schedule has no new plan to compare.
         let Some(mut open) = self.open.take() else {

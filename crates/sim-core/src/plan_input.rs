@@ -439,6 +439,8 @@ impl<'a> PlanInput<'a> {
                 self.processing_days(&purchase.node),
             )?;
             row.received_qty = purchase.received_qty;
+            row.wanted_date = first_date(world, SupplyKey::Purchase(*id), purchase.first_date)
+                .filter(|date| *date < purchase.promised_date);
             row.start_date = purchase.issue_date;
             let vendor = purchase.vendor_id.as_ref();
             row.vendor_calendar_id = vendor
@@ -489,6 +491,10 @@ impl<'a> PlanInput<'a> {
             let usable = self.date_at(lot.usable_at)?;
             let mut row = self.receipt(*key, durable_key, &lot.node, lot.quantity, usable, 0)?;
             row.available_date = Some(usable);
+            row.wanted_date = lot
+                .first_date
+                .and_then(|date| first_date(world, *key, date))
+                .filter(|date| *date < usable);
             if row.supply_type == SupplyType::TransferInTransit {
                 // The origin has no meaning after the arrival, but MRP asks for one.
                 row.src_site_location_id = Some(lot.node.site_location_id.clone());
@@ -725,6 +731,13 @@ fn history(world: &World, today: NaiveDate) -> PlanHistory {
         orders: orders.collect(),
         groups: groups.collect(),
     }
+}
+
+// The first date of an order from before the start. For every other order, the history has
+// the date of the need that it covers.
+fn first_date(world: &World, order: SupplyKey, date: NaiveDate) -> Option<NaiveDate> {
+    let known = world.history().orders().contains_key(&order);
+    (!known).then_some(date)
 }
 
 // An ordered transfer has another type until it leaves.

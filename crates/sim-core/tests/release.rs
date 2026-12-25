@@ -7,7 +7,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{Days, NaiveDate};
-use common::random_plant::{plant, with_capacity};
+use common::random_plant::{all_events, plant, with_capacity};
 use common::{Options, Plant, PlantBuilder, Run, hour, step, units};
 use mrp_core::{
     DemandRef, LotGroup, LotOrigin, OrderType, PlannedOrderId, SupplyRef, SupplyType, TriggerType,
@@ -17,9 +17,12 @@ use sched_core::SchedTime;
 use sched_core::material::MaterialScope;
 use sim_core::SimError;
 use sim_core::assign::{NewPlan, PlannedLot};
+use sim_core::engine::RandomEvents;
 use sim_core::fixture::{DAY_S, date, lot, midnight, node, part, peg, run as work, sale};
 use sim_core::history::{BookedOperation, LotMemory};
 use sim_core::ids::{JobId, PegSupply, SupplyKey, WorkRef};
+use sim_core::random::Trial;
+use sim_core::settings::PriorityRule;
 use sim_core::world::{Opening, QueuedOperation, World};
 
 /// The lots that the rule makes real at the plan, with whole groups.
@@ -118,6 +121,37 @@ fn row_11_a_time_fence_makes_the_window_longer() {
     );
     // Without a release ahead, the fence makes no job real.
     assert_eq!(created(&plant, 0, 0), []);
+}
+
+/// The scheduler sorts waiting work by priority, due time and key. A job keeps all three.
+#[test]
+fn row_09_waiting_jobs_never_change_their_order() {
+    let mut compared = 0;
+    for seed in 0..60 {
+        let (plant, mut options) = plant(seed);
+        let events = RandomEvents::new(Trial { seed, number: 1 }, &all_events()).unwrap();
+        options.events = Some(&events);
+        options.release_days = 7;
+        for rule in [PriorityRule::DueDate, PriorityRule::PriorityDueDate] {
+            let mut prepared = plant.prepare(&options);
+            prepared.policy.priority_policy = rule;
+            let run = plant.run_prepared(&prepared, &options);
+            let mut known = BTreeMap::new();
+            for plan in &run.plans {
+                for order in &plan.sched_input().orders {
+                    // The times of the scheduler begin with its own start.
+                    let due_at = plan.at.0 + order.due_at.0;
+                    let place = (order.priority, due_at, order.durable_key.clone());
+                    let first = known
+                        .entry(order.order_ref.clone())
+                        .or_insert(place.clone());
+                    compared += usize::from(*first == place);
+                    assert_eq!(*first, place, "plant {seed}");
+                }
+            }
+        }
+    }
+    assert!(compared > 1_000, "{compared}");
 }
 
 fn origin(plan_date: u32, plan_release: u32, trigger_type: TriggerType) -> LotOrigin {

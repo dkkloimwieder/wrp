@@ -334,7 +334,10 @@ async fn stored(pool: &PgPool, policy: &Policy, date: NaiveDate) -> TestResult<R
         )
         .await?
         .into_iter()
-        .map(|row| row.replace(" t", " true").replace(" f", " false"))
+        .map(|row| match row.strip_suffix(" t") {
+            Some(start) => format!("{start} true"),
+            None => row.strip_suffix(" f").map_or(row.clone(), |start| format!("{start} false")),
+        })
         .collect(),
         operations: texts(
             pool,

@@ -52,6 +52,8 @@ pub struct OpenPurchase {
     pub issue_date: Option<NaiveDate>,
     /// Promised receipt date.
     pub promised_date: NaiveDate,
+    /// Receipt date for which somebody ordered the goods, if it is before the promised one.
+    pub wanted_date: Option<NaiveDate>,
     /// Vendor, if known.
     pub vendor_id: Option<ExtKey>,
 }
@@ -103,6 +105,9 @@ pub struct Purchase {
     pub received_qty: Decimal,
     /// Date on which the purchase was placed, if known.
     pub issue_date: Option<NaiveDate>,
+    /// First receipt date of the order, which never changes. A late purchase still covers
+    /// the need of this date.
+    pub first_date: NaiveDate,
     /// Receipt date that the planner knows.
     pub promised_date: NaiveDate,
     /// Real receipt date. The planner must not see it before the promised date.
@@ -162,6 +167,8 @@ pub struct ProcessingLot {
     pub node: Arc<PoolNodeKey>,
     /// Units in the lot.
     pub quantity: Decimal,
+    /// First receipt date of the purchase that brought them, if there is one.
+    pub first_date: Option<NaiveDate>,
     /// Time at which the goods become usable.
     pub usable_at: SchedTime,
     /// Value of the goods.
@@ -400,6 +407,7 @@ impl World {
                     quantity: row.quantity,
                     received_qty: row.received_qty,
                     issue_date: row.issue_date,
+                    first_date: row.wanted_date.unwrap_or(row.promised_date),
                     promised_date: row.promised_date,
                     arrival_date: row.promised_date,
                 },
@@ -801,6 +809,7 @@ impl World {
                 quantity: row.quantity,
                 received_qty: Decimal::ZERO,
                 issue_date: Some(issue_date),
+                first_date: row.receipt_date,
                 promised_date: row.receipt_date,
                 arrival_date: row.receipt_date,
             },
@@ -859,6 +868,7 @@ impl World {
         let lot = ProcessingLot {
             node: purchase.node.clone(),
             quantity: purchase.quantity,
+            first_date: Some(purchase.first_date),
             usable_at,
             value,
         };
@@ -1045,6 +1055,7 @@ impl World {
         let lot = ProcessingLot {
             node: transfer.node.clone(),
             quantity: transfer.quantity,
+            first_date: None,
             usable_at,
             value: transfer.value,
         };
@@ -1318,6 +1329,7 @@ impl World {
             let lot = ProcessingLot {
                 node: job.node.clone(),
                 quantity: good,
+                first_date: None,
                 usable_at,
                 value,
             };

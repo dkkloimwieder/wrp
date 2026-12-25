@@ -155,6 +155,7 @@ impl PlanningInputs {
                 received_qty: row.received_qty,
                 issue_date: row.start_date,
                 promised_date,
+                wanted_date: row.wanted_date,
                 vendor_id: row.vendor_id,
             });
         }

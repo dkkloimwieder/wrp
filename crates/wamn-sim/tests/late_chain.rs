@@ -333,12 +333,11 @@ async fn a_late_open_job_does_not_block_other_work_for_long(pool: PgPool) -> Tes
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_late_open_job_holds_other_work_only_until_it_is_past_due(pool: PgPool) -> TestResult {
-    // With zero days early, the chain waits until its required release is over.
-    // On day 5 it is past due, so both lots can start. This takes two days.
+async fn a_late_open_job_does_not_delay_a_chain_with_zero_days_early(pool: PgPool) -> TestResult {
+    // Its hours count on the day of each plan. The chain keeps its own days before the sale.
     let shop = Shop::new(&pool, 5).await?;
     shop.add_stuck_job().await?;
-    assert_eq!(produce(&shop, Case::default()).await?, Some(6));
+    assert_eq!(produce(&shop, Case::default()).await?, Some(4));
     let jobs: Vec<i64> = sqlx::query_scalar(
         "SELECT count(*) FROM mrp_planned_order p JOIN item i ON i.id = p.item_id
          WHERE i.number LIKE '%gear' GROUP BY p.mrp_run_id",

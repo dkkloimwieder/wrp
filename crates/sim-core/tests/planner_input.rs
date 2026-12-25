@@ -318,6 +318,41 @@ fn part_use_follows_the_units_and_phantoms_without_the_allowance() {
 }
 
 #[test]
+fn a_late_purchase_from_before_the_start_still_covers_its_need() {
+    let mut b = PlantBuilder::new(60);
+    let p = b.item("P");
+    b.catalog.buy(&p, 1);
+    b.processing(&p, 2);
+    let plant = b.build(Opening {
+        purchases: vec![purchase("1", &p, 4, 3)],
+        sales: vec![sale("1", &p, 4, 5)],
+        ..Opening::default()
+    });
+    let events = random(&Events {
+        late_purchases: Some(LateVariant {
+            percent: Decimal::ONE_HUNDRED,
+            days: Range::normal(units(5), units(5)),
+        }),
+        ..Events::default()
+    });
+    let run = plant.run(&Options {
+        days: 14,
+        events: Some(&events),
+        ..Options::default()
+    });
+    // It arrives on day 8 and not on day 3, and its goods are usable on day 10.
+    let first = |day: usize| supply_of(&run, day, &p).wanted_date;
+    assert_eq!(
+        (first(2), first(4), first(9)),
+        (None, Some(date(3)), Some(date(3)))
+    );
+    for day in 0..14 {
+        assert_eq!(run.plan_of(day).ordered(&p), units(0), "day {day}");
+    }
+    assert_eq!(run.shipped(0), Some(hour(10, 0)));
+}
+
+#[test]
 fn an_ordered_transfer_keeps_its_identifier_and_its_dates_until_its_goods_come() {
     let mut b = PlantBuilder::new(60);
     let west = b.item("P");

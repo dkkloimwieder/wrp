@@ -109,6 +109,7 @@ pub fn purchase(
         received_qty: Decimal::ZERO,
         issue_date: None,
         promised_date: date(day),
+        wanted_date: None,
         vendor_id: Some(ExtKey("vendor".to_owned())),
     }
 }
