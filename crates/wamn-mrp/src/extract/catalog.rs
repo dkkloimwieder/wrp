@@ -194,10 +194,9 @@ async fn collect(
     }
     for fault in mrp_core::catalog_faults(&snapshot)? {
         // Tell apart two rules that fail for the same record.
-        let rule = match fault.error.invalid_quantity() {
-            Some((field, _)) => field,
-            None => "record",
-        };
+        let fraction = fault.error.fraction().map(|(field, ..)| field);
+        let sign = fault.error.invalid_quantity().map(|(field, _)| field);
+        let rule = fraction.or(sign).unwrap_or("record");
         items.push((vec![fault.node], fault.record, rule, fault.error.into()));
     }
     let policies: BTreeMap<_, _> = snapshot

@@ -17,7 +17,7 @@ mod rules;
 mod timing;
 #[path = "by_date/world.rs"]
 mod world;
-use plant::{Features, Random, plant};
+use plant::{Features, Random, plant, with_whole_units};
 use world::{Case, Mode, Outcome};
 
 /// Adds purchases and jobs with their parts. No order is late.
@@ -166,6 +166,70 @@ fn advice_with_fractions_keeps_its_digest() {
     assert_eq!(plan_digest(plants), expected);
 }
 
+#[test]
+fn whole_quantities_give_the_same_plan_with_and_without_whole_units() {
+    let plants = if cfg!(debug_assertions) { 60 } else { 300 };
+    for seed in 0..plants {
+        let mut s = with_orders(seed, plant(seed, Features("psltvkr")));
+        let without = serde_json::to_string(&plan(&s).unwrap()).unwrap();
+        with_whole_units(&mut s);
+        let with = serde_json::to_string(&plan(&s).unwrap()).unwrap();
+        assert!(with == without, "seed {seed}");
+    }
+}
+
+/// Names each quantity with a fraction in the JSON of a result.
+fn fractions(name: &str, value: &serde_json::Value, found: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for (name, value) in fields {
+                fractions(name, value, found);
+            }
+        }
+        serde_json::Value::Array(rows) => {
+            for row in rows {
+                fractions(name, row, found);
+            }
+        }
+        serde_json::Value::String(text) => {
+            let quantity = name.ends_with("qty") || name.ends_with("quantity");
+            if quantity && !text.parse::<Decimal>().unwrap().is_integer() {
+                found.push(format!("{name} {text}"));
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn each_quantity_of_a_plan_with_whole_units_is_whole() {
+    let plants = if cfg!(debug_assertions) { 100 } else { 1000 };
+    let mut reduced = 0;
+    for seed in 0..plants {
+        let mut s = with_fractions(plant(seed, Features("psltwykr")));
+        if seed % 2 == 0 {
+            s = with_orders(seed, s);
+            for job in &mut s.supplies {
+                if job.supply_type == SupplyType::WorkOrder {
+                    job.start_qty = Some((job.remaining_qty * Decimal::new(107, 2)).ceil());
+                }
+            }
+        }
+        let result = plan(&s).unwrap();
+        let mut found = Vec::new();
+        fractions("", &serde_json::to_value(&result).unwrap(), &mut found);
+        assert!(found.is_empty(), "seed {seed}: {found:?}");
+        for order in &result.planned_orders {
+            let source = s.sources.iter().find(|x| x.id == order.item_source_id);
+            let good = order.start_qty * source.unwrap().yield_pct / Decimal::ONE_HUNDRED;
+            assert_eq!(order.quantity, good.floor(), "seed {seed}");
+            assert!(order.quantity >= Decimal::ONE, "seed {seed}");
+        }
+        reduced += result.actions_by_type(ActionType::DecreaseQty).count();
+    }
+    assert!(reduced > 0);
+}
+
 const DAILY: Case = Case {
     mode: Mode::Early,
     replan: 1,
@@ -236,6 +300,11 @@ fn work_ahead_of_the_plan_changes_no_other_lot() {
 #[test]
 fn all_features_together_change_no_other_lot() {
     assert_same("psltvLbfy", DAILY, 6);
+}
+
+#[test]
+fn whole_units_change_no_other_lot() {
+    assert_same("psltvLbfyw", DAILY, 6);
 }
 
 #[test]

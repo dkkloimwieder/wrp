@@ -100,8 +100,7 @@ impl Routes<'_> {
         };
         for source in sources {
             let bounds = self.by_id[&source.id].bounds;
-            let need = target.starts(&bounds)?;
-            if bounds.size(need, fixed.unwrap_or(need))?.count() <= rows.remaining {
+            if bounds.count_for(target, fixed)? <= rows.remaining {
                 return Ok(());
             }
         }
@@ -135,7 +134,7 @@ impl Routes<'_> {
                     let units = lots
                         .iter()
                         .try_fold(real, |sum, (lot, _)| qty::checked_add(sum, lot.good))?;
-                    let sizes = route.split_target(route.bounds.starts_for(units)?)?;
+                    let sizes = route.split_target(units)?;
                     available = available.max(latest_available(&schedule(route, sizes)?)?);
                 }
                 candidates.push((source, (lots, available, source.source_type)));
@@ -168,7 +167,7 @@ impl Routes<'_> {
                 }
                 if latest_available(&lots)? > cutoff {
                     let target = qty::checked_add(trigger.need()?, trigger.floor)?;
-                    let sizes = route.split_target(route.bounds.starts_for(target)?)?;
+                    let sizes = route.split_target(target)?;
                     lots = schedule(route, sizes)?;
                 }
             }
@@ -250,7 +249,6 @@ impl Routes<'_> {
         self.earliest(trigger, day, quantity, &sources)
     }
 
-    // No lot of a split waits for another one here, so one maximum lot is enough.
     fn earliest(
         &self,
         trigger: TriggerType,
@@ -261,15 +259,7 @@ impl Routes<'_> {
         let mut earliest = None;
         for source in sources {
             let route = &self.by_id[&source.id];
-            let need = route.bounds.starts_for(quantity)?;
-            let target = match self.policy.lot_sizing_rule {
-                LotSizingRule::L4l | LotSizingRule::Poq => route
-                    .bounds
-                    .upper()
-                    .map_or(need, |max| need.min(StartQty::new(max))),
-                _ => need,
-            };
-            let sizes = route.split_target(target)?;
+            let sizes = route.trial(quantity)?;
             let lots = route.schedule_lots(trigger, day, sizes)?;
             let available = latest_available(&lots)?;
             if earliest.is_none_or(|date| available < date) {
@@ -291,10 +281,7 @@ impl Routes<'_> {
         let mut earliest = NaiveDate::MAX;
         for source in sources {
             let route = &self.by_id[&source.id];
-            let need = route.bounds.starts_for(quantity)?;
-            let max = route.bounds.upper();
-            let start = max.map_or(need, |max| need.min(StartQty::new(max)));
-            for lot in route.split_target(start)? {
+            for lot in route.trial(quantity)? {
                 let available = match route.production(trigger, target)? {
                     Some(production) => production.available_beside(lot.start, existing)?,
                     None => route.schedule(trigger, target, lot.start)?.available_date,
@@ -600,7 +587,7 @@ impl Routes<'_> {
             let mut fits = false;
             for source in sources.iter().filter(|s| s.valid_on(choice)) {
                 let bounds = self.by_id[&source.id].bounds;
-                fits = bounds.fits_split(bounds.starts_for(target)?);
+                fits = bounds.fits(target)?;
                 if !fits {
                     break;
                 }
@@ -1139,17 +1126,26 @@ impl Routes<'_> {
 }
 
 impl Replenishment<'_> {
-    // Apply the source's lot limits after choosing the target for a cutoff or order.
-    fn split_target(&self, target: StartQty) -> Result<Vec<Lot>, PlanError> {
+    // No lot of a split waits for another one when only the first date matters, so one
+    // maximum lot is enough.
+    fn trial(&self, good: Decimal) -> Result<Vec<Lot>, PlanError> {
         match self.policy.lot_sizing_rule {
-            LotSizingRule::L4l | LotSizingRule::Poq => self.bounds.split(target),
+            LotSizingRule::L4l | LotSizingRule::Poq => self.bounds.one_lot_for(good),
+            _ => self.split_target(good),
+        }
+    }
+
+    // Apply the source's lot limits after choosing the good units for a cutoff or order.
+    fn split_target(&self, good: Decimal) -> Result<Vec<Lot>, PlanError> {
+        match self.policy.lot_sizing_rule {
+            LotSizingRule::L4l | LotSizingRule::Poq => self.bounds.lots_for(good),
             LotSizingRule::Foq => {
                 let Some(fixed) = self.policy.fixed_order_qty else {
                     return Err(error::internal_invariant(
                         "validated FOQ policy must have a fixed quantity",
                     ));
                 };
-                self.bounds.split_fixed(target, StartQty::new(fixed))
+                self.bounds.batches_for(good, StartQty::new(fixed))
             }
             LotSizingRule::MinMax => Err(error::internal_invariant(
                 "min/max requires reorder-point planning",
@@ -1165,10 +1161,9 @@ impl Replenishment<'_> {
         chosen: Option<(&Routes<'_>, NaiveDate, NaiveDate)>,
     ) -> Result<(Vec<Lot>, Option<NaiveDate>), PlanError> {
         if trigger.trigger_type == TriggerType::RopTrigger {
-            let starts = trigger.target.starts(&self.bounds)?;
             let lots = match trigger.target {
-                ReorderTarget::Starts(_) => self.bounds.split_fixed(starts, starts),
-                ReorderTarget::Good(_) => self.bounds.split(starts),
+                ReorderTarget::Starts(batch) => self.bounds.batch(batch),
+                ReorderTarget::Good(units) => self.bounds.lots_for(units),
             };
             return Ok((lots?, None));
         }
@@ -1255,7 +1250,7 @@ impl Replenishment<'_> {
                     if trigger.trigger_type == TriggerType::MrpShortage && policy.combine_days > 0 {
                         // Stock can exceed the needs so far. Then nothing must start.
                         let window = qty::checked_add(deficit, trigger.floor)?.max(Decimal::ZERO);
-                        if !self.bounds.fits_split(self.bounds.starts_for(window)?) {
+                        if !self.bounds.fits(window)? {
                             break;
                         }
                     }
@@ -1266,8 +1261,7 @@ impl Replenishment<'_> {
             }
             _ => trigger.need()?,
         };
-        let starts = self.bounds.starts_for(target)?;
-        Ok((self.split_target(starts)?, shortened_cutoff))
+        Ok((self.split_target(target)?, shortened_cutoff))
     }
 }
 

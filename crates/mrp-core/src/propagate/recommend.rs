@@ -120,12 +120,13 @@ pub(super) fn run(
         }
     }
     drop(assignments);
+    let whole_items = snapshot.whole_items();
     // Decide which receipts must stay early before moving any receipts later.
     for group in unassigned.chunk_by(|a, b| a.receipt.node == b.receipt.node) {
         if let Some(pool) = pools.get_mut(&group[0].receipt.node)
             && !pool.late_pegs.is_empty()
         {
-            find_alternatives(group, dates, pool)?;
+            find_alternatives(group, dates, &whole_items, pool)?;
         }
     }
     if earliest.is_empty() && pools.is_empty() {
@@ -356,23 +357,39 @@ fn eligible_date(
 struct OrderYield {
     start: Decimal,
     good: Decimal,
+    whole_units: bool,
 }
 
 impl OrderYield {
-    fn new(receipt: &SupplyOccurrence) -> Result<Option<Self>, PlanError> {
+    fn new(receipt: &SupplyOccurrence, whole_units: bool) -> Result<Option<Self>, PlanError> {
         let Some(start) = receipt.start_qty.filter(|qty| *qty > Decimal::ZERO) else {
             return Ok(None);
         };
         let good = order_total(receipt, Decimal::ZERO)?;
-        Ok((good > Decimal::ZERO && good != start).then_some(Self { start, good }))
+        Ok((good > Decimal::ZERO && good != start).then_some(Self {
+            start,
+            good,
+            whole_units,
+        }))
     }
 
+    // Both directions round like a new lot of the item.
     fn starts(&self, good: Decimal) -> Result<Decimal, PlanError> {
-        qty::ceil_ratio(good, self.start, self.good)
+        let start = qty::ceil_ratio(good, self.start, self.good)?;
+        Ok(if self.whole_units {
+            start.ceil()
+        } else {
+            start
+        })
     }
 
     fn good_units(&self, start: Decimal) -> Result<Decimal, PlanError> {
-        qty::ceil_ratio(start, self.good, self.start)
+        let round = if self.whole_units {
+            qty::floor_ratio
+        } else {
+            qty::ceil_ratio
+        };
+        round(start, self.good, self.start)
     }
 }
 
@@ -386,8 +403,9 @@ fn decreased_quantity(
     receipt: &SupplyOccurrence,
     excess: Decimal,
     source: Option<&ItemSource>,
+    whole_units: bool,
 ) -> Result<Decimal, PlanError> {
-    let order = OrderYield::new(receipt)?;
+    let order = OrderYield::new(receipt, whole_units)?;
     let mut total = order_total(receipt, excess)?;
     if let Some(order) = &order {
         total = order.starts(total)?;
@@ -406,8 +424,12 @@ fn decreased_quantity(
 
 // The good units of a lot round up, so a lot can exceed its need by one millionth.
 // Starting less would then not produce less than the whole order.
-fn only_rounding(receipt: &SupplyOccurrence, unused: Decimal) -> Result<bool, PlanError> {
-    let Some(order) = OrderYield::new(receipt)? else {
+fn only_rounding(
+    receipt: &SupplyOccurrence,
+    unused: Decimal,
+    whole_units: bool,
+) -> Result<bool, PlanError> {
+    let Some(order) = OrderYield::new(receipt, whole_units)? else {
         return Ok(false);
     };
     let needed = order_total(receipt, unused)?;
@@ -440,12 +462,13 @@ fn classify(
         let pool = pools.remove(node).unwrap_or_default();
         let margin = margins.get(node);
         let fence_days = policies[&key].planning_time_fence_days;
+        let whole_units = policies[&key].whole_units;
         let quantities = receipt_quantities(group, dates, &pool, margin)?;
         let mut reviews = Vec::new();
         for (balance, (amount, excess)) in group.iter().zip(quantities) {
             let receipt = balance.receipt;
-            if only_rounding(receipt, balance.quantity)?
-                || (!excess.is_zero() && only_rounding(receipt, excess)?)
+            if only_rounding(receipt, balance.quantity, whole_units)?
+                || (!excess.is_zero() && only_rounding(receipt, excess, whole_units)?)
             {
                 continue;
             }
@@ -477,7 +500,7 @@ fn classify(
                     Some(_) => {
                         let whole = qty::checked_add(remaining, receipt.withheld_qty)?;
                         let matching = sources.matching(receipt);
-                        let suggested = decreased_quantity(receipt, excess, matching)?;
+                        let suggested = decreased_quantity(receipt, excess, matching, whole_units)?;
                         if suggested >= whole {
                             continue;
                         }
@@ -547,12 +570,14 @@ fn dated_receipt(
 fn find_alternatives(
     group: &[net::UnassignedReceipt<'_>],
     dates: &Dates,
+    whole_items: &BTreeSet<&ExtKey>,
     pool: &mut PoolDemand,
 ) -> Result<(), PlanError> {
     let late = &mut pool.late_pegs;
     let mut candidates = Vec::new();
     for (index, balance) in group.iter().enumerate() {
-        if only_rounding(balance.receipt, balance.quantity)? {
+        let whole_units = whole_items.contains(&balance.receipt.node.item_id);
+        if only_rounding(balance.receipt, balance.quantity, whole_units)? {
             continue;
         }
         if let Some((key, date)) = dated_receipt(balance, dates) {

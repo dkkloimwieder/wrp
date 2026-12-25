@@ -66,6 +66,13 @@ enum ErrorType {
     DivisionByZero(&'static str),
     #[error("invalid {field} value {value}")]
     InvalidQuantity { field: &'static str, value: Decimal },
+    #[error("{field} is {value} for {record}, but item {} has whole units", item.0)]
+    Fraction {
+        field: &'static str,
+        value: Decimal,
+        item: Box<ExtKey>,
+        record: Box<str>,
+    },
     #[error("positive component requirement rounds to zero at six decimal places")]
     RequirementRoundsToZero,
     #[error("planning horizon is out of range")]
@@ -172,6 +179,21 @@ pub(crate) fn division_by_zero(field: &'static str) -> PlanError {
 
 pub(crate) fn invalid_quantity(field: &'static str, value: Decimal) -> PlanError {
     capture(ErrorType::InvalidQuantity { field, value })
+}
+
+/// Report a stored quantity with a fraction for an item with whole units.
+pub(crate) fn fraction(
+    field: &'static str,
+    value: Decimal,
+    item: &ExtKey,
+    record: impl fmt::Display,
+) -> PlanError {
+    capture(ErrorType::Fraction {
+        field,
+        value: value.normalize(),
+        item: Box::new(item.clone()),
+        record: record.to_string().into(),
+    })
 }
 
 pub(crate) fn requirement_rounds_to_zero() -> PlanError {
@@ -350,6 +372,24 @@ impl PlanError {
     pub fn invalid_quantity(&self) -> Option<(&'static str, Decimal)> {
         match self.error_type {
             ErrorType::InvalidQuantity { field, value } => Some((field, value)),
+            _ => None,
+        }
+    }
+
+    /// Whether an item with whole units has a quantity with a fraction.
+    pub fn is_fraction(&self) -> bool {
+        matches!(self.error_type, ErrorType::Fraction { .. })
+    }
+
+    /// Field, value, item and record of a fraction for an item with whole units.
+    pub fn fraction(&self) -> Option<(&'static str, Decimal, &ExtKey, &str)> {
+        match &self.error_type {
+            ErrorType::Fraction {
+                field,
+                value,
+                item,
+                record,
+            } => Some((field, *value, item, record)),
             _ => None,
         }
     }

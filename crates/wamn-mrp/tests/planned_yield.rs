@@ -143,6 +143,61 @@ async fn firming_and_conversion_keep_both_quantities_and_the_booked_days(
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn whole_units_stay_whole_from_the_plan_to_the_work_order(pool: PgPool) -> Result<()> {
+    let (f, gear, _) = gear(&pool).await?;
+    sqlx::raw_sql(
+        "UPDATE unit_of_measure_type SET whole_units=true;
+         UPDATE item_source SET yield_pct=95 WHERE source_type='make';
+         UPDATE bom_operation_line SET quantity_per_unit=0.5,scrap_allowance_rate=0.02;",
+    )
+    .execute(&pool)
+    .await?;
+    let sale = f.sales_order("sale").await?;
+    f.sales_line(sale, 1, gear, 100, 0, 10).await?;
+    let first = publish(&pool).await?;
+    let orders: Vec<(String, Decimal, Decimal)> = sqlx::query_as(
+        "SELECT order_type,start_qty,quantity FROM mrp_planned_order WHERE mrp_run_id=$1
+         ORDER BY order_type DESC",
+    )
+    .bind(first)
+    .fetch_all(&pool)
+    .await?;
+    // 106 starts at 95 percent give 100.7. They need 54.06 blanks.
+    let expected = [
+        ("work".to_owned(), 106.into(), 100.into()),
+        ("purchase".to_owned(), 55.into(), 55.into()),
+    ];
+    assert_eq!(orders, expected);
+
+    let planned: Uuid = sqlx::query_scalar(
+        "SELECT id FROM mrp_planned_order WHERE mrp_run_id=$1 AND order_type='work'",
+    )
+    .bind(first)
+    .fetch_one(&pool)
+    .await?;
+    let firm = firm_planned_order(&pool, planned).await?;
+    convert_firm_planned_order(&pool, firm.id).await?;
+    let open = snapshot(&pool).await?;
+    assert_eq!(open.supplies[0].remaining_qty, 100.into());
+    assert_eq!(open.supplies[0].start_qty, Some(106.into()));
+    let part = open.demands.iter().find(|row| row.enables_supply.is_some());
+    assert_eq!(part.context("missing part")?.quantity, 55.into());
+    let result = plan(&open)?;
+    assert!(result.actions.is_empty(), "{:?}", result.actions);
+    assert_eq!(result.planned_orders.len(), 1);
+
+    sqlx::query("UPDATE item_source SET max_order_qty=7.5 WHERE source_type='make'")
+        .execute(&pool)
+        .await?;
+    let error = publish(&pool).await.err().context("a fraction must fail")?;
+    assert!(
+        error.to_string().contains("max_order_qty is 7.5"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn hours_without_bookings_use_the_units_started(pool: PgPool) -> Result<()> {
     let firm = firm_gears(&pool).await?;
     sqlx::query("DELETE FROM mrp_firm_planned_order_load")

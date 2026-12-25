@@ -37,13 +37,24 @@ pub fn key(text: &str) -> ExtKey {
 ///
 /// p: period order quantity, s: safety stock, l: limits on lots, t: two sites,
 /// v: hours on Saturday and a second vendor, L: long lead times, z: no combined
-/// needs, b: buffer, f: time fence, y: yield, r: reorder points, k: a phantom.
+/// needs, b: buffer, f: time fence, y: yield, r: reorder points, k: a phantom,
+/// w: whole units.
 #[derive(Clone, Copy)]
 pub struct Features<'a>(pub &'a str);
 
 impl Features<'_> {
     pub fn has(self, letter: char) -> bool {
         self.0.contains(letter)
+    }
+}
+
+/// Gives each item whole units.
+pub fn with_whole_units(s: &mut PlanningSnapshot) {
+    for policy in &mut s.policies {
+        policy.whole_units = true;
+    }
+    for source in &mut s.sources {
+        source.whole_units = true;
     }
 }
 
@@ -253,6 +264,9 @@ pub fn plant(seed: u64, features: Features<'_>) -> PlanningSnapshot {
         if has('f') {
             policy.planning_time_fence_days = 2;
         }
+    }
+    if has('w') {
+        with_whole_units(&mut s);
     }
     if has('b') {
         c.capacity_buffer_days = 2;

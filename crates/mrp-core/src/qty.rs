@@ -4,6 +4,7 @@
 //! with magnitude at least 1e-10. If a product loses nonzero digits, a quotient
 //! within the error bound of a six-place midpoint reports arithmetic overflow.
 //! The final requirement rounds half-up once. A positive result cannot vanish.
+//! The requirement of an item with whole units rounds up to a whole number instead.
 
 use rust_decimal::{Decimal, RoundingStrategy};
 
@@ -114,8 +115,39 @@ impl RequirementBasis {
             .ok_or_else(|| error::arithmetic_overflow("component conversion"))
     }
 
+    /// Rounds the requirement of one order and one line, up to a whole number or half-up
+    /// to six places.
+    ///
+    /// The basis does not change, so the parts below a phantom round only once.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the result is out of range or if lost digits could change it.
+    /// Without whole units, a positive requirement that rounds to zero is also an error.
+    pub fn required(self, whole: bool) -> Result<Decimal, PlanError> {
+        if whole {
+            self.rounded_up()
+        } else {
+            self.rounded()
+        }
+    }
+
+    fn rounded_up(self) -> Result<Decimal, PlanError> {
+        let overflow = || error::arithmetic_overflow("component conversion");
+        if self.inexact_levels > 0 {
+            let gross = self
+                .numerator
+                .checked_div(self.denominator)
+                .ok_or_else(overflow)?;
+            if near_whole(gross, self.inexact_levels) {
+                return Err(error::arithmetic_overflow("component rounding"));
+            }
+        }
+        ceil_quotient(self.numerator, self.denominator).ok_or_else(overflow)
+    }
+
     /// Round this row without changing the basis used by its children.
-    pub(crate) fn rounded(self) -> Result<Decimal, PlanError> {
+    fn rounded(self) -> Result<Decimal, PlanError> {
         let required = round_requirement(self.numerator, self.denominator, self.inexact_levels)?;
         if required.is_zero() {
             return Err(error::requirement_rounds_to_zero());
@@ -169,9 +201,50 @@ fn near_midpoint(gross: Decimal, inexact_levels: u32) -> bool {
     let units = gross.mantissa().unsigned_abs() * 10_u128.pow(scale - gross.scale());
     let step = 10_u128.pow(scale - REQUIREMENT_SCALE);
     let distance = (units % step).abs_diff(step / 2);
+    distance <= known_error(units, inexact_levels)
+}
+
+fn known_error(units: u128, inexact_levels: u32) -> u128 {
     let factor = 5 * u128::from(inexact_levels);
     let divisor = 10_u128.pow(18);
-    distance <= (units / divisor) * factor + (units % divisor) * factor / divisor
+    (units / divisor) * factor + (units % divisor) * factor / divisor
+}
+
+// The error bound of [near_midpoint] also holds here, because the quotient is close to one
+// or more. A smaller quotient has no whole number below it that it could pass.
+fn near_whole(gross: Decimal, inexact_levels: u32) -> bool {
+    let units = gross.mantissa().unsigned_abs();
+    let step = 10_u128.pow(gross.scale());
+    let above = units % step;
+    let below = step - above;
+    let distance = if units < step {
+        below
+    } else {
+        above.min(below)
+    };
+    distance <= known_error(units, inexact_levels)
+}
+
+// Divides nonnegative numbers and rounds up to a whole number. A division of whole numbers
+// with a remainder keeps each digit. None means that the result is out of range.
+fn ceil_quotient(numerator: Decimal, denominator: Decimal) -> Option<Decimal> {
+    let divisor = denominator.mantissa().unsigned_abs();
+    let dividend = numerator.mantissa().unsigned_abs();
+    // Cut the places that only the numerator has, and remember whether they were zero.
+    let cut = 10_u128.pow(numerator.scale().saturating_sub(denominator.scale()));
+    let mut exact = dividend.is_multiple_of(cut);
+    let dividend = dividend / cut;
+    let mut quotient = dividend.checked_div(divisor)?;
+    let mut remainder = dividend % divisor;
+    // Append the places that only the denominator has. The remainder stays below 96 bits.
+    for _ in numerator.scale()..denominator.scale() {
+        remainder *= 10;
+        quotient = quotient.checked_mul(10)?.checked_add(remainder / divisor)?;
+        remainder %= divisor;
+    }
+    exact &= remainder == 0;
+    let whole = quotient.checked_add(u128::from(!exact))?;
+    Decimal::try_from_i128_with_scale(i128::try_from(whole).ok()?, 0).ok()
 }
 
 // Compare the truncated quotient with the apparent midpoint. Long division
@@ -272,6 +345,41 @@ pub fn ceil_ratio(
     numerator: Decimal,
     denominator: Decimal,
 ) -> Result<Decimal, PlanError> {
+    let (dividend, divisor) = ratio(qty, numerator, denominator, REQUIREMENT_SCALE)?;
+    decimal(dividend.div_ceil(divisor), REQUIREMENT_SCALE)
+}
+
+/// Returns `qty * numerator / denominator`, rounded down once to a whole number.
+///
+/// Like [ceil_ratio], this rounds the exact quotient.
+///
+/// # Errors
+///
+/// Returns an error for a negative number, a zero denominator or a result out of range.
+pub fn floor_ratio(
+    qty: Decimal,
+    numerator: Decimal,
+    denominator: Decimal,
+) -> Result<Decimal, PlanError> {
+    let (dividend, divisor) = ratio(qty, numerator, denominator, 0)?;
+    decimal(dividend / divisor, 0)
+}
+
+fn decimal(units: u128, scale: u32) -> Result<Decimal, PlanError> {
+    i128::try_from(units)
+        .ok()
+        .and_then(|units| Decimal::try_from_i128_with_scale(units, scale).ok())
+        .map(|rounded| rounded.normalize())
+        .ok_or_else(|| error::arithmetic_overflow("quantity ratio"))
+}
+
+// Returns whole numbers whose quotient is the ratio in units of the given scale.
+fn ratio(
+    qty: Decimal,
+    numerator: Decimal,
+    denominator: Decimal,
+    scale: u32,
+) -> Result<(u128, u128), PlanError> {
     if qty < Decimal::ZERO {
         return Err(error::invalid_quantity("quantity to convert", qty));
     }
@@ -287,7 +395,7 @@ pub fn ceil_ratio(
     let overflow = || error::arithmetic_overflow("quantity ratio");
     let (qty, numerator) = (qty.normalize(), numerator.normalize());
     let denominator = denominator.normalize();
-    let up = REQUIREMENT_SCALE + denominator.scale();
+    let up = scale + denominator.scale();
     let down = qty.scale() + numerator.scale();
     let power = |places: u32| 10_u128.checked_pow(places).ok_or_else(overflow);
     let product = qty
@@ -301,11 +409,7 @@ pub fn ceil_ratio(
         .unsigned_abs()
         .checked_mul(power(down.saturating_sub(up))?)
         .ok_or_else(overflow)?;
-    i128::try_from(product.div_ceil(divisor))
-        .ok()
-        .and_then(|units| Decimal::try_from_i128_with_scale(units, REQUIREMENT_SCALE).ok())
-        .map(|rounded| rounded.normalize())
-        .ok_or_else(overflow)
+    Ok((product, divisor))
 }
 
 /// Rounds a nonnegative quantity down to a positive lot multiple.
@@ -573,6 +677,98 @@ mod tests {
                 .unwrap_err()
                 .is_arithmetic_overflow()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_whole_quotient_rounds_down_exactly() -> Result<(), PlanError> {
+        for (units, percent, good) in [
+            ("106", "95", 100),
+            ("1", "99.999999", 0),
+            ("100", "99", 99),
+            ("200", "99.5", 199),
+            ("0", "95", 0),
+        ] {
+            let (units, percent): (Decimal, Decimal) =
+                (units.parse().unwrap(), percent.parse().unwrap());
+            let whole = floor_ratio(units, percent, ONE_HUNDRED)?;
+            assert_eq!(whole, good.into(), "{units} at {percent}");
+            assert_eq!(whole.scale(), 0);
+        }
+        assert!(
+            floor_ratio(-ONE, ONE, ONE)
+                .unwrap_err()
+                .is_invalid_quantity()
+        );
+        assert!(
+            floor_ratio(ONE, ONE, ZERO)
+                .unwrap_err()
+                .is_division_by_zero()
+        );
+        assert!(
+            floor_ratio(Decimal::MAX, Decimal::MAX, ONE)
+                .unwrap_err()
+                .is_arithmetic_overflow()
+        );
+        Ok(())
+    }
+
+    fn whole_need(numerator: &str, denominator: &str) -> Result<Decimal, PlanError> {
+        let numerator: Decimal = numerator.parse().unwrap();
+        component_basis(
+            ONE.into(),
+            numerator,
+            ONE,
+            denominator.parse().unwrap(),
+            ZERO,
+        )?
+        .required(true)
+    }
+
+    #[test]
+    fn a_whole_need_rounds_up_without_a_tolerance() -> Result<(), PlanError> {
+        for (numerator, denominator, need) in [
+            ("4.08", "1", 5),
+            ("4", "1", 4),
+            ("100.0002", "1", 101),
+            ("3", "3", 1),
+            ("4", "3", 2),
+            ("0.0000000000000000000000000001", "1", 1),
+            // The quotients of Decimal are 1 and 3 here.
+            ("1", "0.9999999999999999999999999999", 2),
+            ("1", "1.0000000000000000000000000001", 1),
+            ("3", "0.9999999999999999999999999999", 4),
+            ("1", "3333333333333333333333333333", 1),
+            ("1000", "0.333333333333333333333333333", 3001),
+        ] {
+            let need = Decimal::from(need);
+            assert_eq!(
+                whole_need(numerator, denominator)?,
+                need,
+                "{numerator} / {denominator}"
+            );
+        }
+        let huge = whole_need("79228162514264337593543950335", "0.5").unwrap_err();
+        assert!(huge.is_arithmetic_overflow());
+        // Other items keep the rounding to six places.
+        let basis = component_basis(ONE.into(), Decimal::new(408, 2), ONE, ONE, ZERO)?;
+        assert_eq!(basis.required(false)?, Decimal::new(408, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn an_inexact_product_cannot_decide_a_whole_need() -> Result<(), PlanError> {
+        // The exact product is 1 - 1e-30, but Decimal stores 1.
+        let per_unit = Decimal::new(999_999_999_999_999, 15);
+        let rate = Decimal::new(1_000_000_000_000_001, 15);
+        let near = component_basis(ONE.into(), per_unit, rate, ONE, ZERO)?;
+        assert!(near.required(true).unwrap_err().is_arithmetic_overflow());
+        // Far from a whole number the lost digits do not matter.
+        let far = component_basis(near, Decimal::new(15, 1), ONE, ONE, ZERO)?;
+        assert_eq!(far.required(true)?, Decimal::TWO);
+        // Nothing lies below a small need, so it is one unit.
+        let small = component_basis(near, Decimal::new(1, 9), ONE, ONE, ZERO)?;
+        assert_eq!(small.required(true)?, ONE);
         Ok(())
     }
 

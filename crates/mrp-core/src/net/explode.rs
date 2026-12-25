@@ -140,7 +140,7 @@ pub(super) fn components<'a>(
                 details,
                 need_date: parent.need_date,
                 priority: parent.priority,
-                quantity: basis.rounded()?,
+                quantity: basis.required(child.whole_units)?,
             },
         )?;
     }

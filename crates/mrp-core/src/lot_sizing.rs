@@ -2,11 +2,16 @@
 //!
 //! Lot limits apply to units started. Needs and supplies are in good units.
 //! Only this module converts between the two with the yield of a source.
+//!
+//! For an item with whole units, the units started round up and the good units of each
+//! order round down to a whole number. So a split of such an item begins with the good
+//! units. Splitting the units started would cover too little.
 
 use rust_decimal::Decimal;
 
 use crate::qty::{
-    ceil_ratio, ceil_to_multiple, checked_add, checked_mul, checked_sub, floor_to_multiple,
+    ceil_ratio, ceil_to_multiple, checked_add, checked_mul, checked_sub, floor_ratio,
+    floor_to_multiple,
 };
 use crate::{ItemSource, PlanError, error};
 
@@ -68,40 +73,57 @@ pub struct LotBounds {
     upper: Option<Decimal>,
     multiple: Option<Decimal>,
     yield_pct: Decimal,
+    whole_units: bool,
+    // Only for an item with whole units and a yield below 100. All others split the starts.
+    whole_good: Option<WholeGood>,
+}
+
+/// Whole good units of the smallest and of the largest order of a source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WholeGood {
+    least: Decimal,
+    most: Option<Decimal>,
 }
 
 // The whole quantity keeps its scale, which is part of the serialized result.
-fn good_units(start: Decimal, yield_pct: Decimal) -> Result<Decimal, PlanError> {
+fn good_units(start: Decimal, yield_pct: Decimal, whole_units: bool) -> Result<Decimal, PlanError> {
     if yield_pct == Decimal::ONE_HUNDRED {
         return Ok(start);
     }
-    ceil_ratio(start, yield_pct, Decimal::ONE_HUNDRED)
+    let round = if whole_units { floor_ratio } else { ceil_ratio };
+    round(start, yield_pct, Decimal::ONE_HUNDRED)
 }
 
-fn starts_for(good: Decimal, yield_pct: Decimal) -> Result<StartQty, PlanError> {
+fn starts_for(good: Decimal, yield_pct: Decimal, whole_units: bool) -> Result<StartQty, PlanError> {
     if yield_pct == Decimal::ONE_HUNDRED {
         return Ok(StartQty(good));
     }
-    ceil_ratio(good, Decimal::ONE_HUNDRED, yield_pct).map(StartQty)
+    let start = ceil_ratio(good, Decimal::ONE_HUNDRED, yield_pct)?;
+    // Whole numbers have at most six places, so the second rounding stays exact.
+    Ok(StartQty(if whole_units { start.ceil() } else { start }))
 }
 
 impl ItemSource {
     /// Returns the units to start for a need in good units, rounded up to six places.
     ///
+    /// For an item with whole units, they round up to a whole number.
+    ///
     /// # Errors
     ///
     /// Returns an overflow error if the result is out of range.
     pub fn starts_for(&self, good: Decimal) -> Result<StartQty, PlanError> {
-        starts_for(good, self.yield_pct)
+        starts_for(good, self.yield_pct, self.whole_units)
     }
 
     /// Returns the good units expected from a start quantity, rounded up to six places.
+    ///
+    /// For an item with whole units, they round down to a whole number.
     ///
     /// # Errors
     ///
     /// Returns an overflow error if the result is out of range.
     pub fn good_units(&self, start: Decimal) -> Result<Decimal, PlanError> {
-        good_units(start, self.yield_pct)
+        good_units(start, self.yield_pct, self.whole_units)
     }
 }
 
@@ -121,7 +143,8 @@ impl SplitSize {
 
 /// Validates one source before netting, even if it will have no shortage.
 ///
-/// An [infeasible lot error](PlanError::is_infeasible_lot) identifies the source.
+/// An [infeasible lot error](PlanError::is_infeasible_lot) identifies the source. For an
+/// item with whole units, the largest order must give at least one good unit.
 pub fn validate(source: &ItemSource) -> Result<LotBounds, PlanError> {
     validate_constraints(source)?;
     let min = source.min_order_qty;
@@ -141,12 +164,41 @@ pub fn validate(source: &ItemSource) -> Result<LotBounds, PlanError> {
         (min, max)
     };
 
+    let whole_good = if source.whole_units && source.yield_pct != Decimal::ONE_HUNDRED {
+        let most = upper.map(|units| source.good_units(units)).transpose()?;
+        if most.is_some_and(|units| units.is_zero()) {
+            return Err(infeasible());
+        }
+        let least = source.good_units(lower)?;
+        Some(WholeGood { least, most })
+    } else {
+        None
+    };
     Ok(LotBounds {
         lower,
         upper,
         multiple,
         yield_pct: source.yield_pct,
+        whole_units: source.whole_units,
+        whole_good,
     })
+}
+
+/// Rejects a fixed batch if one of its orders gives no whole good unit.
+///
+/// A batch that is too large to split is no fault here, because no plan may need it.
+pub(crate) fn validate_batch(source: &ItemSource, fixed: Decimal) -> Result<(), PlanError> {
+    let Ok(bounds) = validate(source) else {
+        // The check of the source has its own message.
+        return Ok(());
+    };
+    if bounds.whole_good.is_some()
+        && let Ok(lots) = bounds.batch(StartQty(fixed))
+        && lots.iter().any(|lot| lot.good.is_zero())
+    {
+        return Err(error::infeasible_lot(source.id.clone()));
+    }
+    Ok(())
 }
 
 // Section 3.1 also constrains inactive sources, even when no lot will be split.
@@ -158,6 +210,18 @@ pub(crate) fn validate_constraints(source: &ItemSource) -> Result<(), PlanError>
         || source.order_multiple.is_some_and(|m| m <= Decimal::ZERO)
     {
         return Err(error::infeasible_lot(source.id.clone()));
+    }
+    if source.whole_units {
+        for (field, value) in [
+            ("min_order_qty", Some(source.min_order_qty)),
+            ("max_order_qty", source.max_order_qty),
+            ("order_multiple", source.order_multiple),
+        ] {
+            if let Some(value) = value.filter(|value| !value.is_integer()) {
+                let record = format_args!("source {}", source.id.0);
+                return Err(error::fraction(field, value, &source.item_id, record));
+            }
+        }
     }
     Ok(())
 }
@@ -175,25 +239,122 @@ impl LotBounds {
 
     /// Returns the units to start for a need in good units, rounded up to six places.
     ///
+    /// For an item with whole units, they round up to a whole number.
+    ///
     /// # Errors
     ///
     /// Returns an overflow error if the result is out of range.
     pub fn starts_for(&self, good: Decimal) -> Result<StartQty, PlanError> {
-        starts_for(good, self.yield_pct)
+        starts_for(good, self.yield_pct, self.whole_units)
     }
 
     fn lot(&self, start: Decimal) -> Result<Lot, PlanError> {
         Ok(Lot {
             start,
-            good: good_units(start, self.yield_pct)?,
+            good: good_units(start, self.yield_pct, self.whole_units)?,
         })
     }
 
-    /// Check the split limit without building the lots.
-    pub(crate) fn fits_split(&self, need: StartQty) -> bool {
-        self.upper
+    /// Splits a need in good units into the fewest feasible lots.
+    pub(crate) fn lots_for(&self, good: Decimal) -> Result<Vec<Lot>, PlanError> {
+        let Some(whole) = &self.whole_good else {
+            return self.split(self.starts_for(good)?);
+        };
+        let count = within_limit(whole.count(good)?)?;
+        let Some(most) = whole.most else {
+            return Ok(vec![self.whole_lot(good)?]);
+        };
+        // As in split_fixed, reserve the minimum of each order and fill the first ones first.
+        let minimum = checked_mul(count.into(), whole.least)?;
+        let mut remaining = checked_sub(good.max(minimum), minimum)?;
+        let capacity = checked_sub(most, whole.least)?;
+        let mut lots = Vec::with_capacity(count);
+        for _ in 0..count {
+            let extra = remaining.min(capacity);
+            lots.push(self.whole_lot(checked_add(whole.least, extra)?)?);
+            remaining = checked_sub(remaining, extra)?;
+        }
+        if !remaining.is_zero() {
+            return Err(error::internal_invariant(
+                "whole lots must cover the order total",
+            ));
+        }
+        Ok(lots)
+    }
+
+    // The smallest order with at least these whole good units.
+    fn whole_lot(&self, good: Decimal) -> Result<Lot, PlanError> {
+        let start = self.starts_for(good)?.0;
+        let start = match self.multiple {
+            None => start,
+            Some(m) => ceil_to_multiple(start, m)?,
+        };
+        self.lot(start.max(self.lower))
+    }
+
+    /// Splits one fixed batch.
+    pub(crate) fn batch(&self, batch: StartQty) -> Result<Vec<Lot>, PlanError> {
+        self.split_fixed(batch, batch)
+    }
+
+    /// Repeats a fixed batch until its good units cover the need.
+    pub(crate) fn batches_for(
+        &self,
+        good: Decimal,
+        batch: StartQty,
+    ) -> Result<Vec<Lot>, PlanError> {
+        if self.whole_good.is_none() {
+            return self.split_fixed(self.starts_for(good)?, batch);
+        }
+        let mut lots = self.batch(batch)?;
+        let batches = whole_batches(&lots, good)?;
+        let length = lots.len();
+        lots.reserve_exact(within_limit(length.saturating_mul(batches))? - length);
+        for _ in 1..batches {
+            lots.extend_from_within(..length);
+        }
+        Ok(lots)
+    }
+
+    /// Splits a need of at most one maximum order.
+    ///
+    /// No order of a split waits for another one, so this is enough to find a date.
+    pub(crate) fn one_lot_for(&self, good: Decimal) -> Result<Vec<Lot>, PlanError> {
+        if let Some(whole) = &self.whole_good {
+            return self.lots_for(whole.most.map_or(good, |most| good.min(most)));
+        }
+        let need = self.starts_for(good)?;
+        self.split(self.upper.map_or(need, |max| need.min(StartQty(max))))
+    }
+
+    /// Returns the number of orders for a target, without a check of the limit.
+    pub(crate) fn count_for(
+        &self,
+        target: ReorderTarget,
+        batch: Option<StartQty>,
+    ) -> Result<usize, PlanError> {
+        if let (Some(whole), ReorderTarget::Good(good)) = (&self.whole_good, target) {
+            return match batch {
+                None => whole.count(good),
+                Some(batch) => {
+                    let lots = self.batch(batch)?;
+                    Ok(lots.len().saturating_mul(whole_batches(&lots, good)?))
+                }
+            };
+        }
+        let need = target.starts(self)?;
+        Ok(self.size(need, batch.unwrap_or(need))?.count())
+    }
+
+    /// Checks the split limit for a need in good units without building the lots.
+    pub(crate) fn fits(&self, good: Decimal) -> Result<bool, PlanError> {
+        let (need, cap) = match &self.whole_good {
+            Some(whole) => (good, whole.most),
+            None => (self.starts_for(good)?.0, self.upper),
+        };
+        Ok(cap
             .and_then(|cap| cap.checked_mul(Decimal::from(MAX_LOTS_PER_SPLIT)))
-            .is_none_or(|limit| need.0 <= limit)
+            .is_none_or(|limit| need <= limit))
     }
 
     /// Splits the units to start into the fewest feasible lots.
@@ -226,8 +387,8 @@ impl LotBounds {
             start = checked_add(start, lot.start)?;
             good = checked_add(good, lot.good)?;
         }
-        let mut surplus = checked_sub(good, good_units(start, self.yield_pct)?)?;
-        let lower = good_units(self.lower, self.yield_pct)?;
+        let mut surplus = checked_sub(good, self.lot(start)?.good)?;
+        let lower = self.lot(self.lower)?.good;
         for index in (0..lots.len()).rev() {
             if surplus <= Decimal::ZERO {
                 break;
@@ -240,7 +401,7 @@ impl LotBounds {
                 lots.truncate(index);
             } else if target < good {
                 // The rounded start can give one millionth too much. One less never gives too little.
-                let mut lot = self.lot(starts_for(target, self.yield_pct)?.0)?;
+                let mut lot = self.lot(self.starts_for(target)?.0)?;
                 if lot.good > target {
                     lot = self.lot(checked_sub(lot.start, Decimal::new(1, 6))?)?;
                 }
@@ -293,10 +454,7 @@ impl LotBounds {
 
     fn checked_size(&self, need: StartQty, fixed: StartQty) -> Result<SplitSize, PlanError> {
         let size = self.size(need, fixed)?;
-        let lot_count = size.count();
-        if lot_count > MAX_LOTS_PER_SPLIT {
-            return Err(error::lot_limit_exceeded(MAX_LOTS_PER_SPLIT, lot_count));
-        }
+        within_limit(size.count())?;
         Ok(size)
     }
 
@@ -337,6 +495,41 @@ impl LotBounds {
         }
         Ok(lots)
     }
+}
+
+impl WholeGood {
+    // The fewest orders whose good units can cover the need.
+    fn count(&self, good: Decimal) -> Result<usize, PlanError> {
+        if good <= Decimal::ZERO {
+            return Err(error::internal_invariant(
+                "lot splitting requires a positive shortage",
+            ));
+        }
+        let count = self.most.map(|most| count_needed(good, most)).transpose()?;
+        Ok(count.map_or(1, |count| usize::try_from(count).unwrap_or(usize::MAX)))
+    }
+}
+
+fn whole_batches(lots: &[Lot], good: Decimal) -> Result<usize, PlanError> {
+    let batch = lots
+        .iter()
+        .try_fold(Decimal::ZERO, |sum, lot| checked_add(sum, lot.good))?;
+    if batch.is_zero() {
+        return Err(error::internal_invariant(
+            "a validated batch must have good units",
+        ));
+    }
+    if good <= batch {
+        return Ok(1);
+    }
+    Ok(usize::try_from(count_needed(good, batch)?).unwrap_or(usize::MAX))
+}
+
+fn within_limit(count: usize) -> Result<usize, PlanError> {
+    if count > MAX_LOTS_PER_SPLIT {
+        return Err(error::lot_limit_exceeded(MAX_LOTS_PER_SPLIT, count));
+    }
+    Ok(count)
 }
 
 // Divide only an exact multiple. Rounding the quotient directly can lose
@@ -595,7 +788,190 @@ mod tests {
         Ok(())
     }
 
+    /// A source of an item with whole units.
+    fn whole(yield_pct: Decimal, min: u32, max: Option<u32>, multiple: Option<u32>) -> ItemSource {
+        ItemSource {
+            whole_units: true,
+            yield_pct,
+            min_order_qty: min.into(),
+            max_order_qty: max.map(Decimal::from),
+            order_multiple: multiple.map(Decimal::from),
+            ..source(0, None, None)
+        }
+    }
+
+    fn sizes(lots: &[Lot]) -> Vec<(Decimal, Decimal)> {
+        lots.iter().map(|lot| (lot.start, lot.good)).collect()
+    }
+
+    fn pairs(rows: &[(u32, u32)]) -> Vec<(Decimal, Decimal)> {
+        rows.iter().map(|&(s, g)| (s.into(), g.into())).collect()
+    }
+
+    #[test]
+    fn whole_items_start_the_smallest_whole_number() -> Result<(), PlanError> {
+        for (need, yield_pct, multiple, lot) in [
+            (100_u32, 95, None, (106, 100)),
+            (100, 99, None, (102, 100)),
+            (9, 99, None, (10, 9)),
+            (1, 99, None, (2, 1)),
+            (100, 95, Some(5), (110, 104)),
+        ] {
+            let source = whole(yield_pct.into(), 0, None, multiple);
+            let lots = validate(&source)?.lots_for(need.into())?;
+            assert_eq!(sizes(&lots), pairs(&[lot]), "{need} at {yield_pct}");
+            assert_eq!(source.good_units(lot.0.into())?, lot.1.into());
+        }
+        // A quotient with six places would round up to one good unit.
+        let almost = whole(Decimal::new(99_999_999, 6), 0, None, None);
+        assert_eq!(almost.good_units(Decimal::ONE)?, Decimal::ZERO);
+        assert_eq!(almost.starts_for(Decimal::ONE)?.units(), Decimal::TWO);
+        Ok(())
+    }
+
+    #[test]
+    fn whole_items_split_the_good_units() -> Result<(), PlanError> {
+        let ninety_nine = [vec![(10, 9); 11], vec![(2, 1)]].concat();
+        for (need, yield_pct, min, max, multiple, expected) in [
+            (100_u32, 95, 0, 50, None, vec![(50, 47), (50, 47), (7, 6)]),
+            (100, 95, 30, 60, None, vec![(60, 57), (46, 43)]),
+            (50, 95, 0, 20, Some(5), vec![(20, 19), (20, 19), (15, 14)]),
+            (100, 99, 0, 10, None, ninety_nine),
+        ] {
+            let bounds = validate(&whole(yield_pct.into(), min, Some(max), multiple))?;
+            let lots = bounds.lots_for(need.into())?;
+            assert_eq!(sizes(&lots), pairs(&expected), "{need} at {yield_pct}");
+        }
+        let none = whole(99.into(), 0, Some(1), None);
+        let error = validate(&none).unwrap_err();
+        assert!(error.is_infeasible_lot());
+        assert_eq!(error.item_source_id(), Some(&none.id));
+        Ok(())
+    }
+
+    #[test]
+    fn whole_batches_repeat_until_their_good_units_cover_the_need() -> Result<(), PlanError> {
+        let bounds = validate(&whole(95.into(), 0, None, None))?;
+        let ten = StartQty(Decimal::TEN);
+        let lots = bounds.batches_for(19.into(), ten)?;
+        assert_eq!(sizes(&lots), pairs(&[(10, 9); 3]));
+        assert_eq!(bounds.batches_for(18.into(), ten)?.len(), 2);
+        assert_eq!(
+            bounds.count_for(ReorderTarget::Good(19.into()), Some(ten))?,
+            3
+        );
+        // One batch of 25 has two full orders and a smaller one.
+        let capped = validate(&whole(95.into(), 0, Some(10), None))?;
+        let batch = StartQty(25.into());
+        let one = pairs(&[(10, 9), (10, 9), (5, 4)]);
+        assert_eq!(sizes(&capped.batch(batch)?), one);
+        assert_eq!(sizes(&capped.batches_for(22.into(), batch)?), one);
+        assert_eq!(capped.batches_for(23.into(), batch)?.len(), 6);
+        assert_eq!(
+            capped.count_for(ReorderTarget::Starts(batch), Some(batch))?,
+            3
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn whole_items_respect_the_split_limit() -> Result<(), PlanError> {
+        let bounds = validate(&whole(95.into(), 0, Some(10), None))?;
+        let most = Decimal::from(90_000);
+        assert!(bounds.fits(most)?);
+        assert_eq!(bounds.lots_for(most)?.len(), 10_000);
+        assert!(!bounds.fits(most + Decimal::ONE)?);
+        for error in [
+            bounds.lots_for(most + Decimal::ONE).unwrap_err(),
+            bounds.lots_for(Decimal::MAX).unwrap_err(),
+            bounds
+                .batches_for(most + Decimal::ONE, StartQty(Decimal::TEN))
+                .unwrap_err(),
+        ] {
+            assert!(error.is_lot_limit_exceeded(), "{error}");
+        }
+        assert_eq!(sizes(&bounds.one_lot_for(most)?), pairs(&[(10, 9)]));
+        let error = bounds.lots_for(Decimal::ZERO).unwrap_err();
+        assert!(error.is_internal_invariant());
+        Ok(())
+    }
+
+    #[test]
+    fn limits_of_a_whole_item_have_no_fraction() {
+        let half = Decimal::new(75, 1);
+        let mut rows = [(); 3].map(|()| whole(Decimal::ONE_HUNDRED, 0, None, None));
+        rows[0].min_order_qty = half;
+        rows[1].max_order_qty = Some(half);
+        rows[2].order_multiple = Some(half);
+        let fields = ["min_order_qty", "max_order_qty", "order_multiple"];
+        for (mut source, field) in rows.into_iter().zip(fields) {
+            let error = validate(&source).unwrap_err();
+            let found = error.fraction().map(|(field, value, ..)| (field, value));
+            assert_eq!(found, Some((field, half)));
+            source.whole_units = false;
+            assert!(validate(&source).is_ok());
+        }
+    }
+
     proptest! {
+        // The feasible sizes come from plain integers, independently of Decimal.
+        #[test]
+        fn whole_lots_cover_the_need_with_the_fewest_orders(
+            need in 1_u64..=400,
+            yield_pct in 1_u64..=9_999,
+            min in 0_u64..=40,
+            max in prop::option::of(1_u64..=120),
+            multiple in prop::option::of(1_u64..=12),
+            batch in 1_u64..=60,
+        ) {
+            let small = |n: u64| u32::try_from(n).unwrap();
+            let source = whole(
+                Decimal::new(i64::try_from(yield_pct).unwrap(), 2),
+                small(min),
+                max.map(small),
+                multiple.map(small),
+            );
+            let good = |start: u64| start * yield_pct / 10_000;
+            let legal = |start: u64| {
+                start >= min.max(1)
+                    && max.is_none_or(|max| start <= max)
+                    && multiple.is_none_or(|m| start.is_multiple_of(m))
+            };
+            let most = max.map(|max| (1..=max).filter(|n| legal(*n)).map(good).max());
+            let Some(most) = most.unwrap_or(Some(u64::MAX)).filter(|most| *most > 0) else {
+                prop_assert!(validate(&source).unwrap_err().is_infeasible_lot());
+                return Ok(());
+            };
+            let bounds = validate(&source)?;
+            let lots = bounds.lots_for(need.into())?;
+            let rows: Vec<(u64, u64)> = lots
+                .iter()
+                .map(|lot| (lot.start.try_into().unwrap(), lot.good.try_into().unwrap()))
+                .collect();
+            prop_assert!(rows.iter().all(|&(s, g)| legal(s) && g == good(s) && g > 0));
+            prop_assert!(rows.iter().map(|row| row.1).sum::<u64>() >= need);
+            prop_assert_eq!(rows.len() as u64, need.div_ceil(most));
+            prop_assert_eq!(bounds.count_for(ReorderTarget::Good(need.into()), None)?, rows.len());
+            if let [(start, _)] = rows[..] {
+                prop_assert!((1..start).all(|n| !legal(n) || good(n) < need));
+            }
+            // A smaller last order must not cover the need too.
+            let (start, last) = rows[rows.len() - 1];
+            let others = need.saturating_sub(rows.iter().map(|row| row.1).sum::<u64>() - last);
+            prop_assert!((1..start).all(|n| !legal(n) || good(n) < others.max(good(min))));
+
+            let batch = StartQty(batch.into());
+            let one = bounds.batch(batch)?;
+            let per: Decimal = one.iter().map(|lot| lot.good).sum();
+            if one.iter().all(|lot| lot.good > Decimal::ZERO) {
+                let lots = bounds.batches_for(need.into(), batch)?;
+                let count = (Decimal::from(need) / per).ceil();
+                prop_assert_eq!(Decimal::from(lots.len()), count * Decimal::from(one.len()));
+                let target = ReorderTarget::Good(need.into());
+                prop_assert_eq!(bounds.count_for(target, Some(batch))?, lots.len());
+            }
+        }
+
         #[test]
         fn lots_cover_the_need_at_any_yield(
             need in 1_i64..=5_000_000_000,

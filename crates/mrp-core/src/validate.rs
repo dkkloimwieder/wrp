@@ -1,6 +1,7 @@
 //! Consistency checks for normalized snapshot rows and their relationships.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::fmt;
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -8,7 +9,8 @@ use rust_decimal::Decimal;
 use crate::{
     BomRevisionDef, DemandRef, EnabledSupply, ExtKey, ItemPlanningPolicy, ItemSource,
     LotSizingRule, NodeKey, OrderType, PlanError, PlanningMethod, PlanningSnapshot, PoolNodeKey,
-    SourceType, SupplyRef, SupplyType, error, graph, lot_sizing, qty, schedule::CalendarIndex,
+    SourceType, SupplyOccurrence, SupplyRef, SupplyType, error, graph, lot_sizing, qty,
+    schedule::CalendarIndex,
 };
 
 /// Validates a snapshot and checks its sourcing graph for cycles.
@@ -194,6 +196,10 @@ fn validate_master_data(
     let revisions = unique(snapshot.boms.iter().map(|b| (&b.id, b)), |id| {
         error::duplicate_key("BOM revision", id)
     })?;
+    let whole_items = snapshot.whole_items();
+    if !whole_items.is_empty() {
+        validate_whole_units(snapshot, &whole_items)?;
+    }
     unique(
         snapshot
             .boms
@@ -273,6 +279,16 @@ fn validate_master_data(
             continue;
         }
         let candidates = routes.get(key).map(Vec::as_slice).unwrap_or_default();
+        if policy.lot_sizing_rule == LotSizingRule::Foq
+            && policy.whole_units
+            && let Some(fixed) = policy.fixed_order_qty
+        {
+            for source in candidates {
+                if let Err(error) = lot_sizing::validate_batch(source, fixed) {
+                    report(key, Some(&source.id), error)?;
+                }
+            }
+        }
         if policy.phantom {
             for source in candidates
                 .iter()
@@ -372,14 +388,97 @@ fn validate_coverage(
     Err(error::missing_route(key.clone(), day, ids.into()))
 }
 
+// The unit type belongs to the item, so its rows cannot disagree.
+fn validate_whole_units(
+    snapshot: &PlanningSnapshot,
+    whole_items: &BTreeSet<&ExtKey>,
+) -> Result<(), PlanError> {
+    let policies = snapshot.policies.iter();
+    let policies = policies.map(|row| (&row.item_id, row.whole_units));
+    let sources = snapshot.sources.iter();
+    let sources = sources.map(|row| (&row.item_id, row.whole_units));
+    let mixed = policies
+        .chain(sources)
+        .filter(|(item, whole)| !whole && whole_items.contains(item))
+        .min();
+    match mixed {
+        Some((item, _)) => Err(error::invalid_snapshot("whole_units", item)),
+        None => Ok(()),
+    }
+}
+
+/// Items with whole units, for the checks of the operational rows.
+struct WholeItems<'a>(BTreeSet<&'a ExtKey>);
+
+impl WholeItems<'_> {
+    fn check(
+        &self,
+        field: &'static str,
+        value: Decimal,
+        item: &ExtKey,
+        record: impl fmt::Display,
+    ) -> Result<(), PlanError> {
+        // Most plans have no such item or only whole numbers. Then the search is not needed.
+        if self.0.is_empty() || value.is_integer() || !self.0.contains(item) {
+            return Ok(());
+        }
+        Err(error::fraction(field, value, item, record))
+    }
+}
+
+/// Plain words for a record of an operational row.
+struct Record<'a, T>(&'a T);
+
+impl fmt::Display for Record<'_, DemandRef> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, id) = match self.0 {
+            DemandRef::SalesOrderLine(id) => ("sales order line", id),
+            DemandRef::SalesOrderLineRelease(id) => ("sales order line release", id),
+            DemandRef::Forecast(id) => ("forecast", id),
+            DemandRef::WorkOrderOperationLine(id) => ("work order input", id),
+            DemandRef::TransferOrderLine(id) => ("transfer order line", id),
+            DemandRef::FirmPlannedOrderLine(id) => ("firm planned order line", id),
+            DemandRef::PlannedWorkOrder(id) | DemandRef::PlannedTransferOrder(id) => {
+                return write!(f, "planned order {}", id.0);
+            }
+        };
+        write!(f, "{name} {}", id.0)
+    }
+}
+
+impl fmt::Display for Record<'_, SupplyOccurrence> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self.0.supply_type {
+            SupplyType::Inventory => "inventory",
+            SupplyType::PurchaseOrderLine => "purchase order line",
+            SupplyType::PurchaseOrderLineRelease => "purchase order line release",
+            SupplyType::WorkOrder => "work order",
+            SupplyType::TransferInTransit | SupplyType::TransferAwaitingDispatch => {
+                "transfer order line"
+            }
+            SupplyType::FirmPlannedOrder => "firm planned order",
+            SupplyType::PlannedOrder => "planned order",
+        };
+        write!(f, "{name} {}", self.0.id.0)
+    }
+}
+
 fn validate_policy(key: &NodeKey, p: &ItemPlanningPolicy) -> Result<(), PlanError> {
     use LotSizingRule::{Foq, MinMax, Poq};
     let invalid = |field| error::invalid_snapshot(field, key);
+    let whole = |field, value: Option<Decimal>| match value {
+        Some(value) if p.whole_units && !value.is_integer() => {
+            let record = format_args!("the policy at site {}", key.site_location_id.0);
+            Err(error::fraction(field, value, &key.item_id, record))
+        }
+        _ => Ok(()),
+    };
     if p.fixed_order_qty.is_some_and(|q| q <= Decimal::ZERO)
         || (p.lot_sizing_rule == Foq && p.fixed_order_qty.is_none())
     {
         return Err(invalid("fixed_order_qty"));
     }
+    whole("fixed_order_qty", p.fixed_order_qty)?;
     if p.period_order_days == Some(0) || (p.lot_sizing_rule == Poq && p.period_order_days.is_none())
     {
         return Err(invalid("period_order_days"));
@@ -387,11 +486,13 @@ fn validate_policy(key: &NodeKey, p: &ItemPlanningPolicy) -> Result<(), PlanErro
     if p.safety_stock_qty < Decimal::ZERO {
         return Err(invalid("safety_stock_qty"));
     }
+    whole("safety_stock_qty", Some(p.safety_stock_qty))?;
     if p.reorder_point_qty.is_some_and(|q| q < Decimal::ZERO)
         || (p.planning_method == PlanningMethod::Rop && p.reorder_point_qty.is_none())
     {
         return Err(invalid("reorder_point_qty"));
     }
+    whole("reorder_point_qty", p.reorder_point_qty)?;
     if (p.lot_sizing_rule == MinMax && p.max_stock_qty.is_none())
         || p.max_stock_qty
             .zip(p.reorder_point_qty)
@@ -399,6 +500,7 @@ fn validate_policy(key: &NodeKey, p: &ItemPlanningPolicy) -> Result<(), PlanErro
     {
         return Err(invalid("max_stock_qty"));
     }
+    whole("max_stock_qty", p.max_stock_qty)?;
     if (p.planning_method == PlanningMethod::Mrp && p.lot_sizing_rule == MinMax)
         || (p.planning_method == PlanningMethod::Rop && !matches!(p.lot_sizing_rule, Foq | MinMax))
     {
@@ -572,17 +674,21 @@ fn validate_enabled_supply(
     Ok(())
 }
 
-fn validate_expiring_stock(snapshot: &PlanningSnapshot) -> Result<(), PlanError> {
+fn validate_expiring_stock(
+    snapshot: &PlanningSnapshot,
+    whole: &WholeItems<'_>,
+) -> Result<(), PlanError> {
     let mut lots: Vec<_> = snapshot
         .opening_stock
         .iter()
-        .flat_map(|stock| &stock.expiring)
-        .map(|(id, lot)| (id, lot.last_usable_date, lot.free_qty))
+        .flat_map(|stock| stock.expiring.iter().map(|lot| (&stock.node.item_id, lot)))
+        .map(|(item, (id, lot))| (id, lot.last_usable_date, lot.free_qty, item))
         .collect();
     lots.sort_unstable();
     let mut previous = None;
-    for (id, date, qty) in lots {
+    for (id, date, qty, item) in lots {
         positive("expiring.free_qty", qty)?;
+        whole.check("free_qty", qty, item, format_args!("lot {}", id.0))?;
         if date < snapshot.snapshot_date
             || previous.is_some_and(|(other, last)| id == other && date != last)
         {
@@ -596,6 +702,7 @@ fn validate_expiring_stock(snapshot: &PlanningSnapshot) -> Result<(), PlanError>
 fn supply_balances<'a>(
     snapshot: &'a PlanningSnapshot,
     calendars: &CalendarIndex<'_>,
+    whole: &WholeItems<'_>,
 ) -> Result<BTreeMap<SupplyRef, Balance<'a>>, PlanError> {
     let receipts = unique(
         snapshot
@@ -628,14 +735,18 @@ fn supply_balances<'a>(
         .map(|s| (&s.node, s.free_qty))
         .collect();
     free.sort_unstable();
-    for (_, qty) in free {
+    for (node, qty) in free {
         nonnegative("free_qty", qty)?;
+        let record = format_args!("the stock at site {}", node.site_location_id.0);
+        whole.check("free_qty", qty, &node.item_id, record)?;
     }
-    validate_expiring_stock(snapshot)?;
+    validate_expiring_stock(snapshot, whole)?;
 
     let mut balances = BTreeMap::new();
     for (id, (node, qty)) in inventory {
         nonnegative("inventory quantity", qty)?;
+        let record = format_args!("inventory {}", id.0);
+        whole.check("quantity", qty, &node.item_id, record)?;
         balances.insert(
             SupplyRef::HardInventory {
                 inventory_id: id.clone(),
@@ -677,9 +788,17 @@ fn supply_balances<'a>(
         } else if transfer {
             return Err(error::missing_calendar("dispatch site", id));
         }
-        nonnegative("remaining_qty", receipt.remaining_qty)?;
-        nonnegative("received_qty", receipt.received_qty)?;
-        nonnegative("withheld_qty", receipt.withheld_qty)?;
+        for (field, qty) in [
+            ("remaining_qty", receipt.remaining_qty),
+            ("received_qty", receipt.received_qty),
+            ("withheld_qty", receipt.withheld_qty),
+        ] {
+            nonnegative(field, qty)?;
+            whole.check(field, qty, &receipt.node.item_id, Record(receipt))?;
+        }
+        if let Some(start) = receipt.start_qty {
+            whole.check("start_qty", start, &receipt.node.item_id, Record(receipt))?;
+        }
         if receipt.started && supply_type != SupplyType::WorkOrder {
             return Err(error::invalid_snapshot("started", id));
         }
@@ -698,7 +817,8 @@ fn validate_occurrences(
     snapshot: &PlanningSnapshot,
     calendars: &CalendarIndex<'_>,
 ) -> Result<(), PlanError> {
-    let mut supplies = supply_balances(snapshot, calendars)?;
+    let whole = WholeItems(snapshot.whole_items());
+    let mut supplies = supply_balances(snapshot, calendars, &whole)?;
     let demands = unique(snapshot.demands.iter().map(|d| (&d.demand, d)), |key| {
         error::duplicate_key("demand", &ExtKey(format!("{key:?}")))
     })?;
@@ -706,6 +826,8 @@ fn validate_occurrences(
     let mut buckets = BTreeSet::new();
     for (&id, row) in &demands {
         nonnegative("fulfilled_qty", row.fulfilled_qty)?;
+        let item = &row.node.item_id;
+        whole.check("fulfilled_qty", row.fulfilled_qty, item, Record(id))?;
         if !row.fulfilled_qty.is_zero()
             && !matches!(
                 id,
@@ -720,6 +842,7 @@ fn validate_occurrences(
         } else {
             positive("demand quantity", row.quantity)?;
         }
+        whole.check("quantity", row.quantity, item, Record(id))?;
         validate_enabled_supply(id, row.enables_supply.as_ref(), &supplies)?;
         if let Some(parent) = &row.parent
             && !demands.contains_key(parent)
@@ -736,7 +859,7 @@ fn validate_occurrences(
             needs.insert(id, (&row.node, row.quantity));
         }
     }
-    validate_allocations(snapshot, &mut supplies, &mut needs)?;
+    validate_allocations(snapshot, &whole, &mut supplies, &mut needs)?;
     validate_history(snapshot)
 }
 
@@ -761,6 +884,7 @@ fn validate_history(snapshot: &PlanningSnapshot) -> Result<(), PlanError> {
 
 fn validate_allocations(
     snapshot: &PlanningSnapshot,
+    whole: &WholeItems<'_>,
     supplies: &mut BTreeMap<SupplyRef, Balance<'_>>,
     demands: &mut BTreeMap<&DemandRef, Balance<'_>>,
 ) -> Result<(), PlanError> {
@@ -774,6 +898,8 @@ fn validate_allocations(
         let (origin, supply) = supplies
             .get_mut(&a.supply)
             .ok_or_else(|| invalid("allocation supply"))?;
+        let record = format_args!("allocation line {}", a.allocation_line_id.0);
+        whole.check("open_qty", a.open_qty, &origin.item_id, record)?;
         let (destination, demand) = demands
             .get_mut(&a.demand)
             .ok_or_else(|| invalid("allocation demand"))?;
